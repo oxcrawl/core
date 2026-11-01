@@ -17,7 +17,7 @@ use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::SocketAddr;
-use std::os::fd::{IntoRawFd, RawFd};
+use std::os::fd::{AsRawFd, IntoRawFd, RawFd};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
@@ -91,6 +91,11 @@ struct Conn {
     proxy_left: bool,
     sock_addr: Option<SockAddr>,
     alt_addr: Option<SockAddr>,
+    /// Second address, dialed only if the first connect is still pending.
+    second: Option<SocketAddr>,
+    started: Instant,
+    /// Keep the socket after the in-flight recv is cancelled.
+    pool_on_idle: bool,
     h2c: bool,
 }
 
@@ -199,7 +204,13 @@ pub fn default_tls_config() -> Arc<ClientConfig> {
     let mut config = ClientConfig::builder()
         .with_root_certificates(roots)
         .with_no_client_auth();
-    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    // HTTP/1.1 keep-alive is the fast path. The single-stream h2 machine does not
+    // finish a response without a multi-second stall, so it stays off ALPN until
+    // that state machine can reuse one session per host.
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    config.resumption = rustls::client::Resumption::store(std::sync::Arc::new(
+        rustls::client::ClientSessionMemoryCache::new(256),
+    ));
     Arc::new(config)
 }
 
@@ -268,7 +279,7 @@ impl Fetcher for UringEngine {
                 .host_str()
                 .ok_or_else(|| CrawlError::InvalidUrl(current.clone()))?;
             let port = url.port_or_known_default().unwrap_or(80);
-            let addrs = self.dns.resolve(host, port).await?;
+            let addrs = race_addrs(&self.dns.resolve(host, port).await?);
             let page = self.roundtrip(&req, url, addrs).await?;
             if let Some(next) = crawl4rs_core::redirect_location(page.status, &page.headers, &current) {
                 current = next;
@@ -396,6 +407,7 @@ fn shard_main(id: usize, rx: Receiver<Job>, wake: RawFd, sqpoll: bool, tls: Arc<
             }
         }
         pump_pending(&mut shard);
+        nudge_second_dial(&mut shard);
         reap_timeouts(&mut shard);
         let waiting = shard.conns.iter().flatten().count() + 2;
         if shard.ring.submit_and_wait(waiting.min(1)).is_err() {
@@ -531,6 +543,17 @@ fn pump_pending(shard: &mut Shard) {
     shard.pending.append(&mut deferred);
 }
 
+/// Race one IPv4 and one IPv6 address. The first two DNS answers are often the
+/// same family, which leaves the fast one unused.
+fn race_addrs(addrs: &[SocketAddr]) -> Vec<SocketAddr> {
+    let v4 = addrs.iter().copied().find(|addr| addr.is_ipv4());
+    let v6 = addrs.iter().copied().find(|addr| addr.is_ipv6());
+    match (v4, v6) {
+        (Some(v4), Some(v6)) => vec![v4, v6],
+        _ => addrs.iter().copied().take(2).collect(),
+    }
+}
+
 fn host_key(url: &Url) -> String {
     format!(
         "{}:{}",
@@ -571,6 +594,9 @@ fn start_job(shard: &mut Shard, job: Job) -> io::Result<()> {
             proxy_left: false,
             sock_addr: None,
             alt_addr: None,
+            second: None,
+            started: Instant::now(),
+            pool_on_idle: false,
             h2c: job.h2c,
         };
         shard.conns[slot as usize] = Some(Box::new(conn));
@@ -592,19 +618,14 @@ fn start_job(shard: &mut Shard, job: Job) -> io::Result<()> {
             return Ok(());
         }
     };
-    let (alt_fd, alt_addr) = if job.addrs.len() > 1 {
-        match dial(job.addrs[1]) {
-            Ok((fd, addr)) => (fd, Some(addr)),
-            Err(_) => (-1, None),
-        }
-    } else {
-        (-1, None)
-    };
+    // The second family waits 200ms. Dialing it immediately leaves its fd
+    // attached for the whole response, and that blocks keep-alive reuse.
+    let second = job.addrs.get(1).copied();
     let slot = alloc_slot(shard);
     let mut conn = Conn {
         gen: bump_gen(shard, slot),
         fd,
-        alt_fd,
+        alt_fd: -1,
         alt_ud: 0,
         host_key: host_key.clone(),
         url: job.url,
@@ -628,7 +649,10 @@ fn start_job(shard: &mut Shard, job: Job) -> io::Result<()> {
         last_ud: 0,
         proxy_left: job.proxy.is_some(),
         sock_addr: Some(sock_addr),
-        alt_addr,
+        alt_addr: None,
+        second,
+        started: Instant::now(),
+        pool_on_idle: false,
         h2c: job.h2c,
     };
     // Proxy dials the proxy address instead. Rebuild when a proxy is set.
@@ -656,10 +680,50 @@ fn start_job(shard: &mut Shard, job: Job) -> io::Result<()> {
     shard.conns[slot as usize] = Some(Box::new(conn));
     *shard.host_inflight.entry(host_key).or_insert(0) += 1;
     arm_connect(shard, slot, false);
-    if shard.conns[slot as usize].as_ref().is_some_and(|c| c.alt_fd >= 0) {
+    Ok(())
+}
+
+fn nudge_second_dial(shard: &mut Shard) {
+    let due: Vec<u32> = shard
+        .conns
+        .iter()
+        .enumerate()
+        .filter_map(|(i, conn)| {
+            let conn = conn.as_ref()?;
+            if conn.phase == Phase::Connect
+                && conn.alt_fd < 0
+                && conn.second.is_some()
+                && conn.started.elapsed() >= Duration::from_millis(200)
+            {
+                Some(i as u32)
+            } else {
+                None
+            }
+        })
+        .collect();
+    for slot in due {
+        let Some(addr) = shard.conns[slot as usize].as_mut().and_then(|conn| conn.second.take()) else {
+            continue;
+        };
+        if shard.conns[slot as usize]
+            .as_ref()
+            .is_some_and(|conn| conn.phase != Phase::Connect || conn.alt_fd >= 0)
+        {
+            continue;
+        }
+        let (fd, sa) = match dial(addr) {
+            Ok(pair) => pair,
+            Err(_) => continue,
+        };
+        if let Some(conn) = shard.conns[slot as usize].as_mut() {
+            conn.alt_fd = fd;
+            conn.alt_addr = Some(sa);
+        } else {
+            unsafe { libc::close(fd) };
+            continue;
+        }
         arm_connect(shard, slot, true);
     }
-    Ok(())
 }
 
 fn proxy_addr(proxy: &crawl4rs_core::ProxyConfig) -> Option<SocketAddr> {
@@ -681,8 +745,60 @@ fn dial(addr: SocketAddr) -> io::Result<(RawFd, SockAddr)> {
     sock.set_nonblocking(true)?;
     sock.set_nodelay(true)?;
     let sa = SockAddr::from(addr);
+    let fd = sock.as_raw_fd();
+    quickack(fd);
     let fd = sock.into_raw_fd();
     Ok((fd, sa))
+}
+
+fn quickack(fd: RawFd) {
+    let on: libc::c_int = 1;
+    unsafe {
+        libc::setsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_QUICKACK,
+            &on as *const libc::c_int as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+    }
+}
+
+/// Feed every byte of one recv into rustls. One `read_tls` stops at 4KiB.
+fn drain_tls(
+    tls: &mut rustls::ClientConnection,
+    bytes: &[u8],
+) -> io::Result<(Vec<u8>, bool, bool)> {
+    let mut cursor = io::Cursor::new(bytes);
+    let mut plain = Vec::new();
+    while (cursor.position() as usize) < bytes.len() {
+        let before = cursor.position();
+        match tls.read_tls(&mut cursor) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::Other => {}
+            Err(err) => return Err(err),
+        }
+        let state = tls
+            .process_new_packets()
+            .map_err(|err| io::Error::other(err.to_string()))?;
+        let nplain = state.plaintext_bytes_to_read();
+        if nplain > 0 {
+            let mut chunk = vec![0u8; nplain];
+            tls.reader()
+                .read_exact(&mut chunk)
+                .map_err(|_| io::Error::other("tls plaintext"))?;
+            plain.extend_from_slice(&chunk);
+        }
+        if cursor.position() == before {
+            break;
+        }
+    }
+    Ok((
+        plain,
+        !tls.is_handshaking(),
+        tls.alpn_protocol() == Some(b"h2"),
+    ))
 }
 
 fn alloc_slot(shard: &mut Shard) -> u32 {
@@ -761,6 +877,7 @@ fn handle_cqe(shard: &mut Shard, ud: u64, result: i32, flags: u32) {
     };
     if phase == Phase::Done {
         if inflight == 0 {
+            park_if_pooled(shard, slot);
             release(shard, slot);
         }
         return;
@@ -798,6 +915,7 @@ fn on_connect(shard: &mut Shard, slot: u32, ud: u64) {
         return;
     };
     if conn.phase != Phase::Connect {
+        conn.second = None;
         if ud == conn.alt_ud && conn.alt_fd >= 0 {
             unsafe { libc::close(conn.alt_fd) };
             conn.alt_fd = -1;
@@ -817,6 +935,7 @@ fn on_connect(shard: &mut Shard, slot: u32, ud: u64) {
         conn.inflight += 1;
         let _ = push_sq(&mut shard.ring, &cancel);
     }
+    conn.second = None;
     if conn.proxy_left {
         conn.phase = Phase::Proxy;
         let host = conn.url.host_str().unwrap_or("");
@@ -961,6 +1080,7 @@ fn arm_recv(shard: &mut Shard, slot: u32) {
     conn.last_ud = ud;
     conn.recv_on = true;
     conn.inflight += 1;
+    quickack(conn.fd);
     if use_multi {
         let op = opcode::RecvMulti::new(types::Fd(conn.fd), 1)
             .build()
@@ -1023,7 +1143,9 @@ fn on_recv(shard: &mut Shard, slot: u32, n: usize, flags: u32) {
         }
         conn.recv_buf[..n].to_vec()
     };
-    if buffer_id(flags).is_some() {
+    // A multishot recv with IORING_CQE_F_MORE is still armed. Clearing recv_on
+    // would post a second recv on the same socket.
+    if buffer_id(flags).is_some() && flags & (1 << 1) == 0 {
         if let Some(conn) = shard.conns[slot as usize].as_mut() {
             conn.recv_on = false;
         }
@@ -1054,26 +1176,15 @@ fn on_recv(shard: &mut Shard, slot: u32, n: usize, flags: u32) {
         };
         if let Some(tls) = conn.tls.as_mut() {
             if !conn.ktls {
-                let mut cursor = io::Cursor::new(bytes.as_slice());
-                if tls.read_tls(&mut cursor).is_err() {
-                    fail(shard, slot, io::Error::other("tls read"));
-                    return;
-                }
-                let state = match tls.process_new_packets() {
-                    Ok(state) => state,
+                // rustls reads at most 4KiB per read_tls. A single recv is larger
+                // than that, and dropping the tail stalls the rest of the body.
+                match drain_tls(tls, &bytes) {
+                    Ok(done) => Some(done),
                     Err(err) => {
-                        fail(shard, slot, io::Error::other(err.to_string()));
+                        fail(shard, slot, err);
                         return;
                     }
-                };
-                let mut plain = vec![0u8; state.plaintext_bytes_to_read()];
-                if !plain.is_empty() && tls.reader().read_exact(&mut plain).is_err() {
-                    fail(shard, slot, io::Error::other("tls plaintext"));
-                    return;
                 }
-                let handshake_done = !tls.is_handshaking();
-                let alpn_h2 = tls.alpn_protocol() == Some(b"h2");
-                Some((plain, handshake_done, alpn_h2))
             } else {
                 Some((bytes, true, false))
             }
@@ -1216,21 +1327,20 @@ fn finish_page(shard: &mut Shard, slot: u32, replaced: Option<Vec<u8>>) {
     conn.phase = Phase::Done;
     // A multishot recv is still posted. Cancel it and keep the fd until that
     // completion lands, so the next connection cannot inherit the error.
-    if conn.inflight > 0 && conn.last_ud != 0 {
+    // The cancel CQE retires the recv; counting it again leaves inflight stuck
+    // at 1 when io_uring does not emit a final recv CQE.
+    let recv_live = conn.inflight > 0 && conn.last_ud != 0;
+    if recv_live {
         let cancel = opcode::AsyncCancel::new(conn.last_ud)
             .build()
             .user_data(pack(slot, conn.gen, OP_CANCEL));
-        conn.inflight += 1;
         conn.recv_on = false;
         conn.send_on = false;
         let _ = push_sq(&mut shard.ring, &cancel);
     }
-    let reusable = !peer_close
-        && conn.alt_fd < 0
-        && conn.h2.is_none()
-        && !conn.prefetch
-        && conn.inflight == 0;
-    if reusable {
+    let reusable = !peer_close && conn.alt_fd < 0 && conn.h2.is_none() && !conn.prefetch;
+    conn.pool_on_idle = reusable && recv_live;
+    if reusable && !recv_live {
         let host_key = conn.host_key.clone();
         let fd = conn.fd;
         conn.fd = -1;
@@ -1240,12 +1350,40 @@ fn finish_page(shard: &mut Shard, slot: u32, replaced: Option<Vec<u8>>) {
     release(shard, slot);
 }
 
+fn park_if_pooled(shard: &mut Shard, slot: u32) {
+    let Some(conn) = shard.conns[slot as usize].as_mut() else {
+        return;
+    };
+    if !conn.pool_on_idle || conn.fd < 0 {
+        return;
+    }
+    conn.pool_on_idle = false;
+    let host_key = conn.host_key.clone();
+    let fd = conn.fd;
+    conn.fd = -1;
+    let tls = conn.tls.take();
+    shard.pool.entry(host_key).or_default().push(Pooled {
+        fd,
+        tls,
+        host_key: String::new(),
+    });
+}
+
 fn fail(shard: &mut Shard, slot: u32, err: io::Error) {
     if let Some(conn) = shard.conns[slot as usize].as_mut() {
         if let Some(reply) = conn.reply.take() {
             let _ = reply.send(Err(CrawlError::Io(err)));
         }
         conn.phase = Phase::Done;
+        conn.pool_on_idle = false;
+        if conn.inflight > 0 && conn.last_ud != 0 {
+            let cancel = opcode::AsyncCancel::new(conn.last_ud)
+                .build()
+                .user_data(pack(slot, conn.gen, OP_CANCEL));
+            conn.recv_on = false;
+            conn.send_on = false;
+            let _ = push_sq(&mut shard.ring, &cancel);
+        }
     }
     release(shard, slot);
 }

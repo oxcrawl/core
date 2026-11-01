@@ -60,6 +60,19 @@ fn proc_pressure() -> MemorySnapshot {
     }
 }
 
+fn cached_pressure() -> f64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TICK: AtomicU64 = AtomicU64::new(0);
+    static CACHED: AtomicU64 = AtomicU64::new(0);
+    let tick = TICK.fetch_add(1, Ordering::Relaxed);
+    if tick % 32 != 0 {
+        return f64::from_bits(CACHED.load(Ordering::Relaxed));
+    }
+    let pressure = memory_pressure().pressure;
+    CACHED.store(pressure.to_bits(), Ordering::Relaxed);
+    pressure
+}
+
 fn parse_kb(text: &str) -> u64 {
     text.split_whitespace().next().and_then(|n| n.parse().ok()).unwrap_or(0) * 1024
 }
@@ -82,7 +95,7 @@ impl AdaptiveMemory {
     }
 
     pub fn limit(&self) -> usize {
-        let pressure = memory_pressure().pressure;
+        let pressure = cached_pressure();
         if pressure > 0.90 {
             self.min
         } else if pressure > 0.75 {

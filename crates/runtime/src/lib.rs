@@ -35,7 +35,10 @@ impl Default for Options {
             shards,
             sqpoll: std::env::var("CRAWL4RS_SQPOLL").ok().as_deref() == Some("1"),
             cache_dir: PathBuf::from(".crawl4rs"),
-            per_host_rps: 10.0,
+            per_host_rps: std::env::var("CRAWL4RS_RPS")
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(10.0),
             max_in_flight: 64,
             browser: BrowserConfig::default(),
         }
