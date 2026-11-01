@@ -1,5 +1,5 @@
 use crawl4rs_html::decode_full;
-use crawl4rs_simd::{harvest_urls, parse_response_head};
+use crawl4rs_simd::{harvest_urls, parse_response_head, HttpVersion};
 use flate2::write::{DeflateDecoder, GzDecoder};
 use std::io::Write;
 
@@ -23,6 +23,7 @@ pub struct Http1 {
     raw: Vec<u8>,
     pub parsed: bool,
     pub status: u16,
+    pub version: HttpVersion,
     pub headers: Vec<(String, String)>,
     mode: BodyMode,
     got: usize,
@@ -45,6 +46,7 @@ impl Http1 {
             raw: Vec::new(),
             parsed: false,
             status: 0,
+            version: HttpVersion::Other,
             headers: Vec::new(),
             mode: BodyMode::Unknown,
             got: 0,
@@ -72,6 +74,7 @@ impl Http1 {
                 return;
             };
             self.status = head.status;
+            self.version = head.version;
             self.headers = head.headers;
             let rest = self.raw[head.total..].to_vec();
             self.raw.clear();
@@ -81,6 +84,16 @@ impl Http1 {
             return;
         }
         self.push_body(data);
+    }
+
+    /// HTTP/1.1 stays open unless the peer sent `Connection: close`.
+    /// HTTP/1.0 stays open only when the peer sent `Connection: keep-alive`.
+    /// A body that runs until EOF has already consumed the connection.
+    pub fn reusable(&self) -> bool {
+        if !self.parsed || matches!(self.mode, BodyMode::UntilEof) {
+            return false;
+        }
+        connection_reusable(self.version, &self.headers)
     }
 
     pub fn eof(&mut self) {
@@ -263,6 +276,26 @@ impl Http1 {
     }
 }
 
+fn connection_reusable(version: HttpVersion, headers: &[(String, String)]) -> bool {
+    let mut keep = false;
+    let mut close = false;
+    if let Some(value) = headers.iter().find(|(name, _)| name == "connection").map(|(_, value)| value) {
+        for part in value.split(',') {
+            let part = part.trim();
+            if part.eq_ignore_ascii_case("close") {
+                close = true;
+            } else if part.eq_ignore_ascii_case("keep-alive") {
+                keep = true;
+            }
+        }
+    }
+    match version {
+        HttpVersion::Http10 => keep && !close,
+        HttpVersion::Http11 => !close,
+        HttpVersion::Other => false,
+    }
+}
+
 fn find_crlf(buf: &[u8]) -> Option<usize> {
     buf.windows(2).position(|w| w == b"\r\n")
 }
@@ -292,4 +325,43 @@ pub fn build_request(url: &url::Url, ua: &str, extra: &[(String, String)]) -> Ve
     }
     req.push_str("\r\n");
     req.into_bytes()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn push(raw: &[u8]) -> Http1 {
+        let mut http = Http1::new(false);
+        http.push(raw);
+        http
+    }
+
+    #[test]
+    fn http11_without_connection_is_reusable() {
+        let http = push(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        assert!(http.done);
+        assert!(http.reusable());
+        assert_eq!(http.version, HttpVersion::Http11);
+    }
+
+    #[test]
+    fn http11_close_is_not_reusable() {
+        let http = push(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+        assert!(!http.reusable());
+    }
+
+    #[test]
+    fn http10_defaults_to_close() {
+        let http = push(b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        assert_eq!(http.version, HttpVersion::Http10);
+        assert!(!http.reusable());
+    }
+
+    #[test]
+    fn http10_keep_alive_is_reusable() {
+        let http = push(b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok");
+        assert!(http.reusable());
+        assert_eq!(http.decoded, b"ok");
+    }
 }

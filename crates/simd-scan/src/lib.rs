@@ -26,9 +26,17 @@ pub fn find_header_end_scalar(buf: &[u8]) -> Option<usize> {
     memchr::memmem::find(buf, b"\r\n\r\n")
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HttpVersion {
+    Http10,
+    Http11,
+    Other,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedHeaders {
     pub status: u16,
+    pub version: HttpVersion,
     pub headers: Vec<(String, String)>,
     /// Bytes consumed, including the blank line.
     pub total: usize,
@@ -41,7 +49,7 @@ pub fn parse_response_head(buf: &[u8]) -> Option<ParsedHeaders> {
     let mut lines = head.split(|&b| b == b'\n');
     let status_line = lines.next()?;
     let status_line = status_line.strip_suffix(b"\r").unwrap_or(status_line);
-    let status = parse_status(status_line)?;
+    let (version, status) = parse_status(status_line)?;
     let mut headers = Vec::new();
     for line in lines {
         let line = line.strip_suffix(b"\r").unwrap_or(line);
@@ -55,17 +63,23 @@ pub fn parse_response_head(buf: &[u8]) -> Option<ParsedHeaders> {
     }
     Some(ParsedHeaders {
         status,
+        version,
         headers,
         total,
     })
 }
 
-fn parse_status(line: &[u8]) -> Option<u16> {
+fn parse_status(line: &[u8]) -> Option<(HttpVersion, u16)> {
     // HTTP/1.1 200 OK
     let mut parts = line.split(|b| *b == b' ');
-    let _version = parts.next()?;
+    let version = match parts.next()? {
+        b"HTTP/1.0" => HttpVersion::Http10,
+        b"HTTP/1.1" => HttpVersion::Http11,
+        _ => HttpVersion::Other,
+    };
     let code = parts.next()?;
-    std::str::from_utf8(code).ok()?.parse().ok()
+    let status = std::str::from_utf8(code).ok()?.parse().ok()?;
+    Some((version, status))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -204,8 +218,18 @@ mod tests {
         assert_eq!(find_header_end(buf), find_header_end_scalar(buf));
         let parsed = parse_response_head(buf).unwrap();
         assert_eq!(parsed.status, 200);
+        assert_eq!(parsed.version, HttpVersion::Http11);
         assert_eq!(parsed.headers[0].0, "content-type");
         assert!(buf[parsed.total..].starts_with(b"<body>"));
+    }
+
+    #[test]
+    fn http10_version_is_distinct() {
+        let buf = b"HTTP/1.0 204 No Content\r\nConnection: keep-alive\r\n\r\n";
+        let parsed = parse_response_head(buf).unwrap();
+        assert_eq!(parsed.version, HttpVersion::Http10);
+        assert_eq!(parsed.status, 204);
+        assert_eq!(parsed.headers[0], ("connection".into(), "keep-alive".into()));
     }
 
     #[test]

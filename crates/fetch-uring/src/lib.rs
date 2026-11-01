@@ -106,4 +106,317 @@ mod tests {
         assert_eq!(page.status, 200);
         assert_eq!(page.body, b"chunk-body");
     }
+
+    fn serve_version(status_line: &'static str, connection: Option<&'static str>) -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = accepts.clone();
+        let keep = connection != Some("close") && (status_line.contains("HTTP/1.1") || connection == Some("keep-alive"));
+        thread::spawn(move || {
+            for _ in 0..8 {
+                let Ok((mut sock, _)) = listener.accept() else { break };
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                sock.set_read_timeout(Some(Duration::from_secs(2))).ok();
+                loop {
+                    let mut buf = [0u8; 2048];
+                    let Ok(n) = sock.read(&mut buf) else { break };
+                    if n == 0 {
+                        break;
+                    }
+                    let mut msg = format!("{status_line}\r\nContent-Length: 2\r\n");
+                    if let Some(connection) = connection {
+                        msg.push_str(&format!("Connection: {connection}\r\n"));
+                    }
+                    msg.push_str("\r\nok");
+                    let _ = sock.write_all(msg.as_bytes());
+                    if !keep {
+                        break;
+                    }
+                }
+            }
+        });
+        (port, accepts)
+    }
+
+    async fn two(url_prefix: &str) -> (UringEngine, crawl4rs_core::FetchedPage, crawl4rs_core::FetchedPage) {
+        let engine = UringEngine::spawn(1, false).unwrap();
+        let first = engine.fetch(req(format!("{url_prefix}/a"))).await.unwrap();
+        let second = engine.fetch(req(format!("{url_prefix}/b"))).await.unwrap();
+        (engine, first, second)
+    }
+
+    #[tokio::test]
+    async fn http10_without_keep_alive_opens_a_new_connection() {
+        let (port, accepts) = serve_version("HTTP/1.0 200 OK", None);
+        let (_engine, first, second) = two(&format!("http://127.0.0.1:{port}")).await;
+        assert_eq!(first.body, b"ok");
+        assert_eq!(second.status, 200);
+        assert_eq!(accepts.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn http10_keep_alive_reuses_the_connection() {
+        let (port, accepts) = serve_version("HTTP/1.0 200 OK", Some("keep-alive"));
+        let (_engine, first, second) = two(&format!("http://127.0.0.1:{port}")).await;
+        assert_eq!(first.body, b"ok");
+        assert_eq!(second.body, b"ok");
+        assert_eq!(accepts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn http11_without_connection_reuses_the_connection() {
+        let (port, accepts) = serve_version("HTTP/1.1 200 OK", None);
+        let (_engine, first, second) = two(&format!("http://127.0.0.1:{port}")).await;
+        assert_eq!(first.status, 200);
+        assert_eq!(second.body, b"ok");
+        assert_eq!(accepts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn http11_close_opens_a_new_connection() {
+        let (port, accepts) = serve_version("HTTP/1.1 200 OK", Some("close"));
+        let (_engine, first, second) = two(&format!("http://127.0.0.1:{port}")).await;
+        assert_eq!(first.body, b"ok");
+        assert_eq!(second.body, b"ok");
+        assert_eq!(accepts.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn default_alpn_offers_h2_and_http11() {
+        let config = default_tls_config();
+        assert_eq!(
+            config.alpn_protocols,
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+        );
+    }
+
+    fn local_tls(server_alpn: Vec<Vec<u8>>) -> (std::sync::Arc<rustls::ClientConfig>, std::sync::Arc<rustls::ServerConfig>) {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.subject_alt_names.push(rcgen::SanType::IpAddress(std::net::IpAddr::V4(
+            std::net::Ipv4Addr::LOCALHOST,
+        )));
+        let cert = params.self_signed(&key).unwrap();
+        let cert_der = cert.der().clone();
+        let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
+            key.serialize_der(),
+        ));
+        let mut server = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der.clone()], key_der)
+            .unwrap();
+        server.alpn_protocols = server_alpn;
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert_der).unwrap();
+        let mut client = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        client.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        (std::sync::Arc::new(client), std::sync::Arc::new(server))
+    }
+
+    fn h2_body(path: &str) -> (Vec<u8>, Option<&'static str>) {
+        if path == "/gzip" {
+            let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            enc.write_all(b"gzip-body").unwrap();
+            (enc.finish().unwrap(), Some("gzip"))
+        } else if path == "/big" {
+            (vec![b'x'; 100_000], None)
+        } else {
+            (b"hello-h2".to_vec(), None)
+        }
+    }
+
+    fn h2_call(
+        req: hyper::Request<hyper::body::Incoming>,
+    ) -> impl std::future::Future<
+        Output = Result<
+            hyper::Response<http_body_util::Full<hyper::body::Bytes>>,
+            std::convert::Infallible,
+        >,
+    > {
+        let path = req.uri().path().to_string();
+        async move {
+            let (body, encoding) = h2_body(&path);
+            let mut builder = hyper::Response::builder().status(200).header("x-test", "yes");
+            if let Some(encoding) = encoding {
+                builder = builder.header("content-encoding", encoding);
+            }
+            let response = builder
+                .body(http_body_util::Full::new(hyper::body::Bytes::from(body)))
+                .unwrap();
+            Ok(response)
+        }
+    }
+
+    #[tokio::test]
+    async fn http2_prior_knowledge_reuses_one_connection() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = accepts.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((sock, _)) = listener.accept().await else { break };
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let io = hyper_util::rt::TokioIo::new(sock);
+                    let _ = hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
+                        .serve_connection(io, hyper::service::service_fn(h2_call))
+                        .await;
+                });
+            }
+        });
+        let engine = UringEngine::spawn(1, false).unwrap();
+        let mut first_req = req(format!("http://127.0.0.1:{port}/big"));
+        first_req.http2_prior_knowledge = true;
+        first_req.timeout = Duration::from_secs(5);
+        let first = engine
+            .fetch(first_req)
+            .await
+            .unwrap_or_else(|err| panic!("h2c first: {err}"));
+        assert_eq!(first.status, 200);
+        assert_eq!(first.body.len(), 100_000);
+        assert_eq!(first.header("x-test"), Some("yes"));
+        let started = std::time::Instant::now();
+        let mut second_req = req(format!("http://127.0.0.1:{port}/gzip"));
+        second_req.http2_prior_knowledge = true;
+        second_req.timeout = Duration::from_secs(5);
+        let second = engine
+            .fetch(second_req)
+            .await
+            .unwrap_or_else(|err| panic!("h2c second: {err}"));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "second h2 request took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(second.status, 200);
+        assert_eq!(second.body, b"gzip-body");
+        assert_eq!(second.header("content-encoding"), Some("gzip"));
+        assert_eq!(accepts.load(std::sync::atomic::Ordering::SeqCst), 1);
+        drop(engine);
+    }
+
+    #[tokio::test]
+    async fn https_alpn_h2_reuses_one_connection() {
+        let (client, server) = local_tls(vec![b"h2".to_vec()]);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = accepts.clone();
+        let acceptor = tokio_rustls::TlsAcceptor::from(server);
+        tokio::spawn(async move {
+            loop {
+                let Ok((sock, _)) = listener.accept().await else { break };
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(tls) = acceptor.accept(sock).await else { return };
+                    let io = hyper_util::rt::TokioIo::new(tls);
+                    let _ = hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
+                        .serve_connection(io, hyper::service::service_fn(h2_call))
+                        .await;
+                });
+            }
+        });
+        let engine = UringEngine::spawn_with_tls(1, false, client).unwrap();
+        let mut first_req = req(format!("https://127.0.0.1:{port}/"));
+        first_req.timeout = Duration::from_secs(5);
+        let first = engine
+            .fetch(first_req)
+            .await
+            .unwrap_or_else(|err| panic!("h2 tls first: {err}"));
+        assert_eq!(first.status, 200, "{:?}", first.headers);
+        assert_eq!(first.body, b"hello-h2");
+        assert_eq!(first.header("x-test"), Some("yes"));
+        let started = std::time::Instant::now();
+        let mut second_req = req(format!("https://127.0.0.1:{port}/b"));
+        second_req.timeout = Duration::from_secs(5);
+        let second = engine
+            .fetch(second_req)
+            .await
+            .unwrap_or_else(|err| panic!("h2 tls second: {err}"));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "second https h2 request took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(second.body, b"hello-h2");
+        assert_eq!(accepts.load(std::sync::atomic::Ordering::SeqCst), 1);
+        drop(engine);
+    }
+
+    #[tokio::test]
+    async fn https_http11_only_stays_on_keep_alive() {
+        let (client, server) = local_tls(vec![b"http/1.1".to_vec()]);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = accepts.clone();
+        let acceptor = tokio_rustls::TlsAcceptor::from(server);
+        tokio::spawn(async move {
+            loop {
+                let Ok((sock, _)) = listener.accept().await else { break };
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(tls) = acceptor.accept(sock).await else { return };
+                    let io = hyper_util::rt::TokioIo::new(tls);
+                    let svc = hyper::service::service_fn(|_req: hyper::Request<hyper::body::Incoming>| async move {
+                        let response = hyper::Response::builder()
+                            .status(200)
+                            .header("x-from", "http1")
+                            .body(http_body_util::Full::new(hyper::body::Bytes::from_static(b"plain-tls")))
+                            .unwrap();
+                        Ok::<_, std::convert::Infallible>(response)
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(io, svc)
+                        .await;
+                });
+            }
+        });
+        let engine = UringEngine::spawn_with_tls(1, false, client).unwrap();
+        let page = engine
+            .fetch(req(format!("https://127.0.0.1:{port}/")))
+            .await
+            .unwrap_or_else(|err| panic!("http1 tls: {err}"));
+        assert_eq!(page.status, 200);
+        assert_eq!(page.body, b"plain-tls");
+        assert_eq!(page.header("x-from"), Some("http1"));
+        let again = engine
+            .fetch(req(format!("https://127.0.0.1:{port}/b")))
+            .await
+            .unwrap_or_else(|err| panic!("http1 tls reuse: {err}"));
+        assert_eq!(again.body, b"plain-tls");
+        assert_eq!(accepts.load(std::sync::atomic::Ordering::SeqCst), 1);
+        drop(engine);
+    }
+
+    #[tokio::test]
+    async fn h2c_goaway_before_response_is_an_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        thread::spawn(move || {
+            let Ok((mut sock, _)) = listener.accept() else { return };
+            sock.set_read_timeout(Some(Duration::from_secs(2))).ok();
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf);
+            let payload = [0u8; 8];
+            let _ = sock.write_all(&crate::h2::frame(0x7, 0, 0, &payload));
+        });
+        let engine = UringEngine::spawn(1, false).unwrap();
+        let mut request = req(format!("http://127.0.0.1:{port}/"));
+        request.http2_prior_knowledge = true;
+        let err = engine.fetch(request).await.unwrap_err();
+        let text = err.to_string();
+        assert!(
+            text.contains("goaway") || text.contains("http2"),
+            "{text}"
+        );
+        drop(engine);
+    }
 }
