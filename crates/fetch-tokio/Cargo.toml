@@ -1,0 +1,20 @@
+[package]
+name = "crawl4rs-fetch-tokio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+async-trait = { workspace = true }
+bytes = { workspace = true }
+crawl4rs-core = { workspace = true }
+crawl4rs-html = { workspace = true }
+http = { workspace = true }
+http-body-util = { workspace = true }
+hyper = { workspace = true }
+hyper-rustls = { workspace = true }
+hyper-util = { workspace = true }
+rustls = { workspace = true }
+tokio = { workspace = true }
+url = { workspace = true }

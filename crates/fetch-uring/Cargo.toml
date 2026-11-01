@@ -1,0 +1,32 @@
+[package]
+name = "crawl4rs-fetch-uring"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+async-trait = { workspace = true }
+base64 = { workspace = true }
+crawl4rs-core = { workspace = true }
+crawl4rs-html = { workspace = true }
+crawl4rs-simd = { workspace = true }
+core_affinity = { workspace = true }
+crossbeam-channel = { workspace = true }
+flate2 = { workspace = true }
+hpack = { workspace = true }
+io-uring = { workspace = true }
+libc = { workspace = true }
+rustls = { workspace = true }
+socket2 = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+url = { workspace = true }
+webpki-roots = { workspace = true }
+
+[dev-dependencies]
+hyper = { workspace = true }
+http-body-util = { workspace = true }
+hyper-util = { workspace = true }
+rcgen = { workspace = true }
+tokio-rustls = { workspace = true }

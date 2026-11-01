@@ -1,0 +1,19 @@
+[package]
+name = "crawl4rs-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "crawl4rs-bench"
+path = "src/main.rs"
+
+[dependencies]
+crawl4rs-core = { workspace = true }
+crawl4rs-fetch-tokio = { workspace = true }
+crawl4rs-fetch-uring = { workspace = true }
+crawl4rs-simd = { workspace = true }
+flate2 = { workspace = true }
+memchr = { workspace = true }
+tokio = { workspace = true }

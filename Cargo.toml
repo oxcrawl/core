@@ -1,0 +1,81 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/core",
+    "crates/simd-scan",
+    "crates/html",
+    "crates/fetch-uring",
+    "crates/fetch-tokio",
+    "crates/fetch-browser",
+    "crates/extract",
+    "crates/schedule",
+    "crates/cache",
+    "crates/observe",
+    "crates/runtime",
+    "crates/server",
+    "crates/cli",
+    "crates/bench",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+crawl4rs-core = { path = "crates/core" }
+crawl4rs-simd = { path = "crates/simd-scan" }
+crawl4rs-html = { path = "crates/html" }
+crawl4rs-fetch-uring = { path = "crates/fetch-uring" }
+crawl4rs-fetch-tokio = { path = "crates/fetch-tokio" }
+crawl4rs-fetch-browser = { path = "crates/fetch-browser" }
+crawl4rs-extract = { path = "crates/extract" }
+crawl4rs-schedule = { path = "crates/schedule" }
+crawl4rs-cache = { path = "crates/cache" }
+crawl4rs-observe = { path = "crates/observe" }
+crawl4rs = { path = "crates/runtime" }
+crawl4rs-server = { path = "crates/server" }
+
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "net", "process"] }
+async-trait = "0.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+bytes = "1"
+memchr = "2"
+url = "2"
+tracing = "0.1"
+aho-corasick = "1"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+flate2 = { version = "1", features = ["zlib-rs"] }
+brotli = "7"
+ruzstd = "0.8"
+encoding_rs = "0.8"
+scraper = "0.23"
+io-uring = "0.7"
+libc = "0.2"
+socket2 = "0.5"
+core_affinity = "0.8"
+crossbeam-channel = "0.5"
+rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs", "tls12", "logging"] }
+webpki-roots = "0.26"
+tokio-rustls = "0.26"
+hyper = { version = "1", features = ["client", "http1", "http2", "server"] }
+hyper-util = { version = "0.1", features = ["client", "client-legacy", "http1", "http2", "tokio"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "webpki-roots", "native-tokio", "aws-lc-rs"] }
+http-body-util = "0.1"
+http = "1"
+axum = "0.8"
+clap = { version = "4", features = ["derive"] }
+tokio-tungstenite = { version = "0.26", features = ["connect", "rustls-tls-webpki-roots"] }
+futures-util = "0.3"
+base64 = "0.22"
+simd-json = "0.15"
+rusqlite = { version = "0.32", features = ["bundled"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+hpack = "0.3"
+rcgen = "0.13"
+tempfile = "3"
+parking_lot = "0.12"

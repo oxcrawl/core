@@ -1,0 +1,295 @@
+use crawl4rs_html::decode_full;
+use crawl4rs_simd::{harvest_urls, parse_response_head};
+use flate2::write::{DeflateDecoder, GzDecoder};
+use std::io::Write;
+
+#[derive(Debug)]
+enum BodyMode {
+    Unknown,
+    Length(usize),
+    Chunked,
+    UntilEof,
+}
+
+#[derive(Debug)]
+enum Coding {
+    Identity,
+    Gzip(GzDecoder<Vec<u8>>),
+    Deflate(DeflateDecoder<Vec<u8>>),
+    Buffered(&'static str, Vec<u8>),
+}
+
+pub struct Http1 {
+    raw: Vec<u8>,
+    pub parsed: bool,
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    mode: BodyMode,
+    got: usize,
+    chunk_buf: Vec<u8>,
+    chunk_need: Option<usize>,
+    chunk_reading_crlf: bool,
+    chunk_done: bool,
+    coding: Coding,
+    emitted: usize,
+    pub decoded: Vec<u8>,
+    pub done: bool,
+    pub early_links: Vec<String>,
+    carry: Vec<u8>,
+    prefetch: bool,
+}
+
+impl Http1 {
+    pub fn new(prefetch: bool) -> Self {
+        Self {
+            raw: Vec::new(),
+            parsed: false,
+            status: 0,
+            headers: Vec::new(),
+            mode: BodyMode::Unknown,
+            got: 0,
+            chunk_buf: Vec::new(),
+            chunk_need: None,
+            chunk_reading_crlf: false,
+            chunk_done: false,
+            coding: Coding::Identity,
+            emitted: 0,
+            decoded: Vec::new(),
+            done: false,
+            early_links: Vec::new(),
+            carry: Vec::new(),
+            prefetch,
+        }
+    }
+
+    pub fn push(&mut self, data: &[u8]) {
+        if self.done {
+            return;
+        }
+        if !self.parsed {
+            self.raw.extend_from_slice(data);
+            let Some(head) = parse_response_head(&self.raw) else {
+                return;
+            };
+            self.status = head.status;
+            self.headers = head.headers;
+            let rest = self.raw[head.total..].to_vec();
+            self.raw.clear();
+            self.parsed = true;
+            self.choose_mode();
+            self.push_body(&rest);
+            return;
+        }
+        self.push_body(data);
+    }
+
+    pub fn eof(&mut self) {
+        if self.done {
+            return;
+        }
+        if matches!(self.mode, BodyMode::UntilEof) || !self.parsed {
+            self.finish_coding();
+            self.done = self.parsed;
+        }
+    }
+
+    fn choose_mode(&mut self) {
+        let encoding = self
+            .header("content-encoding")
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        self.coding = if encoding.contains("gzip") {
+            Coding::Gzip(GzDecoder::new(Vec::new()))
+        } else if encoding.contains("deflate") {
+            Coding::Deflate(DeflateDecoder::new(Vec::new()))
+        } else if encoding.contains("br") {
+            Coding::Buffered("br", Vec::new())
+        } else if encoding.contains("zstd") {
+            Coding::Buffered("zstd", Vec::new())
+        } else {
+            Coding::Identity
+        };
+        let te = self.header("transfer-encoding").unwrap_or("").to_ascii_lowercase();
+        if te.contains("chunked") {
+            self.mode = BodyMode::Chunked;
+            return;
+        }
+        if let Some(len) = self.header("content-length").and_then(|v| v.parse().ok()) {
+            self.mode = BodyMode::Length(len);
+            if len == 0 {
+                self.finish_coding();
+                self.done = true;
+            }
+            return;
+        }
+        self.mode = BodyMode::UntilEof;
+    }
+
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    }
+
+    fn push_body(&mut self, data: &[u8]) {
+        if data.is_empty() || self.done {
+            return;
+        }
+        match self.mode {
+            BodyMode::Length(n) => {
+                let room = n.saturating_sub(self.got);
+                let take = room.min(data.len());
+                self.emit(&data[..take]);
+                self.got += take;
+                if self.got >= n {
+                    self.finish_coding();
+                    self.done = true;
+                }
+            }
+            BodyMode::Chunked => self.push_chunked(data),
+            BodyMode::UntilEof => self.emit(data),
+            BodyMode::Unknown => {}
+        }
+        if self.prefetch && !self.early_links.is_empty() && !self.decoded.is_empty() {
+            self.done = true;
+        }
+    }
+
+    fn push_chunked(&mut self, data: &[u8]) {
+        self.chunk_buf.extend_from_slice(data);
+        loop {
+            if self.chunk_done {
+                self.finish_coding();
+                self.done = true;
+                return;
+            }
+            if self.chunk_reading_crlf {
+                if self.chunk_buf.len() < 2 {
+                    return;
+                }
+                self.chunk_buf.drain(..2);
+                self.chunk_reading_crlf = false;
+                continue;
+            }
+            if let Some(need) = self.chunk_need {
+                if self.chunk_buf.len() < need {
+                    return;
+                }
+                let piece = self.chunk_buf.drain(..need).collect::<Vec<_>>();
+                self.chunk_need = None;
+                self.chunk_reading_crlf = true;
+                if need == 0 {
+                    self.chunk_done = true;
+                } else {
+                    self.emit(&piece);
+                }
+                continue;
+            }
+            let Some(pos) = find_crlf(&self.chunk_buf) else {
+                return;
+            };
+            let line = self.chunk_buf[..pos].to_vec();
+            self.chunk_buf.drain(..pos + 2);
+            let line = String::from_utf8_lossy(&line);
+            let size_txt = line.split(';').next().unwrap_or("0").trim();
+            let size = usize::from_str_radix(size_txt, 16).unwrap_or(0);
+            if size == 0 {
+                self.chunk_done = true;
+                self.finish_coding();
+                self.done = true;
+                return;
+            }
+            self.chunk_need = Some(size);
+        }
+    }
+
+    fn emit(&mut self, plain: &[u8]) {
+        match &mut self.coding {
+            Coding::Identity => self.decoded.extend_from_slice(plain),
+            Coding::Gzip(dec) => {
+                let _ = dec.write_all(plain);
+                let all = dec.get_ref();
+                if all.len() > self.emitted {
+                    self.decoded.extend_from_slice(&all[self.emitted..]);
+                    self.emitted = all.len();
+                }
+            }
+            Coding::Deflate(dec) => {
+                let _ = dec.write_all(plain);
+                let all = dec.get_ref();
+                if all.len() > self.emitted {
+                    self.decoded.extend_from_slice(&all[self.emitted..]);
+                    self.emitted = all.len();
+                }
+            }
+            Coding::Buffered(_, buf) => buf.extend_from_slice(plain),
+        }
+        let start = self.decoded.len().saturating_sub(plain.len().saturating_add(64));
+        if self.prefetch {
+            let slice = &self.decoded[start..];
+            self.early_links.extend(harvest_urls(slice, &mut self.carry));
+        }
+    }
+
+    fn finish_coding(&mut self) {
+        match &mut self.coding {
+            Coding::Gzip(dec) => {
+                if let Ok(finished) = std::mem::replace(dec, GzDecoder::new(Vec::new())).finish() {
+                    if finished.len() > self.emitted {
+                        self.decoded.extend_from_slice(&finished[self.emitted..]);
+                    }
+                }
+            }
+            Coding::Deflate(dec) => {
+                if let Ok(finished) = std::mem::replace(dec, DeflateDecoder::new(Vec::new())).finish()
+                {
+                    if finished.len() > self.emitted {
+                        self.decoded.extend_from_slice(&finished[self.emitted..]);
+                    }
+                }
+            }
+            Coding::Buffered(kind, buf) => {
+                let buf = std::mem::take(buf);
+                if let Ok(out) = decode_full(Some(kind), &buf) {
+                    self.decoded.extend_from_slice(&out);
+                }
+            }
+            Coding::Identity => {}
+        }
+        if self.prefetch {
+            self.early_links.extend(harvest_urls(&self.decoded, &mut self.carry));
+        }
+    }
+}
+
+fn find_crlf(buf: &[u8]) -> Option<usize> {
+    buf.windows(2).position(|w| w == b"\r\n")
+}
+
+pub fn build_request(url: &url::Url, ua: &str, extra: &[(String, String)]) -> Vec<u8> {
+    let mut path = url.path().to_string();
+    if path.is_empty() {
+        path = "/".into();
+    }
+    if let Some(q) = url.query() {
+        path.push('?');
+        path.push_str(q);
+    }
+    let host = match (url.host_str(), url.port()) {
+        (Some(host), Some(port)) => format!("{host}:{port}"),
+        (Some(host), None) => host.to_string(),
+        _ => String::new(),
+    };
+    let mut req = format!(
+        "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: {ua}\r\nAccept: */*\r\nAccept-Encoding: gzip, deflate, br, zstd\r\nConnection: keep-alive\r\n"
+    );
+    for (k, v) in extra {
+        req.push_str(k);
+        req.push_str(": ");
+        req.push_str(v);
+        req.push_str("\r\n");
+    }
+    req.push_str("\r\n");
+    req.into_bytes()
+}
