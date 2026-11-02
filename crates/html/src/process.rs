@@ -18,20 +18,33 @@ impl PageProcessor for HtmlProcessor {
             walk(&toks, &base, cfg, &page.final_url);
         let cleaned_html = serialize(&filtered);
         let markdown_raw = markdown_from(&filtered, cfg.word_count_threshold, &base);
-        let fit_blocks = match cfg.content_filter {
-            ContentFilterKind::Bm25 => {
-                let query = cfg.bm25_query.clone().unwrap_or_default();
-                bm25(split_blocks(&filtered), &query)
+        // No content filter means the fit document is the cleaned one. Building
+        // it again walks, serializes, and renders markdown a second time.
+        let (fit_html, fit_md) = if matches!(cfg.content_filter, ContentFilterKind::None) {
+            let mut fit_html = cleaned_html.clone();
+            if fit_html.len() > 300_000 {
+                fit_html.truncate(300_000);
             }
-            ContentFilterKind::Pruning => prune(split_blocks(&filtered), cfg.word_count_threshold.max(1)),
-            ContentFilterKind::None => split_blocks(&filtered),
+            (fit_html, markdown_raw.clone())
+        } else {
+            let fit_blocks = match cfg.content_filter {
+                ContentFilterKind::Bm25 => {
+                    let query = cfg.bm25_query.clone().unwrap_or_default();
+                    bm25(split_blocks(&filtered), &query)
+                }
+                ContentFilterKind::Pruning => {
+                    prune(split_blocks(&filtered), cfg.word_count_threshold.max(1))
+                }
+                ContentFilterKind::None => Vec::new(),
+            };
+            let fit_toks = flatten_blocks(&fit_blocks);
+            let mut fit_html = serialize(&fit_toks);
+            if fit_html.len() > 300_000 {
+                fit_html.truncate(300_000);
+            }
+            let fit_md = markdown_from(&fit_toks, cfg.word_count_threshold, &base);
+            (fit_html, fit_md)
         };
-        let fit_toks = flatten_blocks(&fit_blocks);
-        let mut fit_html = serialize(&fit_toks);
-        if fit_html.len() > 300_000 {
-            fit_html.truncate(300_000);
-        }
-        let fit_md = markdown_from(&fit_toks, cfg.word_count_threshold, &base);
         let chosen = match cfg.markdown_source {
             MarkdownSource::Raw => markdown_from(&toks, cfg.word_count_threshold, &base),
             MarkdownSource::Cleaned => markdown_raw.clone(),

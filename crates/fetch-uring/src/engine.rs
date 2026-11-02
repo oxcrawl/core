@@ -57,6 +57,9 @@ struct Job {
     h2c: bool,
     deadline: Instant,
     reply: oneshot::Sender<Result<FetchedPage, CrawlError>>,
+    /// When false, do not piggyback on a handshake that is still in progress.
+    /// HTTP/1.1 spills use this so each request dials instead of lining up.
+    coalesce: bool,
 }
 
 struct H2Live {
@@ -200,10 +203,14 @@ impl DnsCache {
                 return Ok(addrs.clone());
             }
         }
-        let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
-            .await
-            .map_err(|err| CrawlError::fetch(err.to_string()))?
-            .collect();
+        let addrs = if let Some(addrs) = crate::dns::lookup(host, port).await {
+            addrs
+        } else {
+            tokio::net::lookup_host((host, port))
+                .await
+                .map_err(|err| CrawlError::fetch(err.to_string()))?
+                .collect()
+        };
         if addrs.is_empty() {
             return Err(CrawlError::fetch(format!("dns returned no addresses for {host}")));
         }
@@ -347,6 +354,7 @@ impl UringEngine {
             h2c: req.http2_prior_knowledge,
             deadline: Instant::now() + req.timeout,
             reply: tx,
+            coalesce: true,
         };
         let sender = self.shards[idx]
             .tx
@@ -649,9 +657,11 @@ fn dial_key(url: &Url) -> String {
 
 fn start_job(shard: &mut Shard, job: Job) -> io::Result<()> {
     let host_key = pool_key(&job.url, job.h2c);
-    if let Some(slot) = h2_slot(shard, &host_key, job.h2c) {
-        attach_h2(shard, slot, job);
-        return Ok(());
+    if job.coalesce {
+        if let Some(slot) = h2_slot(shard, &host_key, job.h2c) {
+            attach_h2(shard, slot, job);
+            return Ok(());
+        }
     }
     let dkey = dial_key(&job.url);
     if let Some(mut pooled) = shard.pool.get_mut(&host_key).and_then(|v| v.pop()) {
@@ -1222,8 +1232,17 @@ fn after_tcp(shard: &mut Shard, slot: u32) {
         fail(shard, slot, io::Error::other(err));
         return;
     }
-    flush_h2_queue(shard, slot);
+    dispatch_queued(shard, slot);
     pump_conn(shard, slot);
+}
+
+/// Parallel requests share a handshake, but not one congestion window.
+/// Two streams ride the connection that is already opening. The rest dial
+/// another socket, so four large pages are not stuck behind a single download.
+const STREAMS_PER_CONN: usize = 2;
+
+fn conn_load(conn: &Conn) -> usize {
+    usize::from(conn.reply.is_some()) + conn.h2_live.len() + conn.h2_queue.len()
 }
 
 fn h2_slot(shard: &Shard, host_key: &str, h2c: bool) -> Option<u32> {
@@ -1232,13 +1251,19 @@ fn h2_slot(shard: &Shard, host_key: &str, h2c: bool) -> Option<u32> {
         if conn.host_key != host_key
             || conn.saw_eof
             || conn.phase == Phase::Done
+            || conn_load(conn) >= STREAMS_PER_CONN
         {
             return None;
         }
         let join = if let Some(h2) = &conn.h2 {
             h2.accepting()
+        } else if h2c && conn.h2c {
+            true
         } else {
-            h2c && conn.h2c
+            // HTTPS to this host is already dialing. Share that handshake and
+            // turn the queued requests into streams once ALPN is known.
+            conn.url.scheme() == "https"
+                && matches!(conn.phase, Phase::Connect | Phase::Tls | Phase::Proxy)
         };
         join.then_some(index as u32)
     })
@@ -1296,6 +1321,44 @@ fn open_h2_stream(
     }
     queue_app(conn, &bytes);
     Ok(())
+}
+
+fn dispatch_queued(shard: &mut Shard, slot: u32) {
+    let h2 = shard
+        .conns
+        .get(slot as usize)
+        .and_then(|conn| conn.as_ref())
+        .is_some_and(|conn| conn.h2.is_some() || conn.h2c);
+    if h2 {
+        flush_h2_queue(shard, slot);
+    } else {
+        spill_queued(shard, slot);
+    }
+}
+
+/// The handshake picked HTTP/1.1. Each queued request needs its own socket.
+fn spill_queued(shard: &mut Shard, slot: u32) {
+    let jobs = match shard.conns[slot as usize].as_mut() {
+        Some(conn) => std::mem::take(&mut conn.h2_queue),
+        None => return,
+    };
+    if jobs.is_empty() {
+        return;
+    }
+    let n = jobs.len() as u32;
+    if let Some(conn) = shard.conns[slot as usize].as_mut() {
+        conn.credited = conn.credited.saturating_sub(n);
+        let host = conn.host_key.clone();
+        if let Some(count) = shard.host_inflight.get_mut(&host) {
+            *count = count.saturating_sub(n);
+        }
+    }
+    for mut job in jobs {
+        job.coalesce = false;
+        if let Err(err) = start_job(shard, job) {
+            let _ = err;
+        }
+    }
 }
 
 fn flush_h2_queue(shard: &mut Shard, slot: u32) {
@@ -1665,6 +1728,7 @@ fn on_recv(shard: &mut Shard, slot: u32, n: usize, flags: u32) {
                 return;
             }
         }
+        dispatch_queued(shard, slot);
     }
     if !plain.is_empty() && shard.conns[slot as usize].as_ref().unwrap().phase == Phase::Body {
         accept_plain(shard, slot, &plain);
