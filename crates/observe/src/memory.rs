@@ -108,6 +108,10 @@ impl AdaptiveMemory {
 
 #[async_trait]
 impl MemoryGate for AdaptiveMemory {
+    fn limit(&self) -> usize {
+        AdaptiveMemory::limit(self)
+    }
+
     async fn enter(&self) {
         loop {
             let notified = self.notify.notified();

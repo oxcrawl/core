@@ -421,12 +421,18 @@ dependencies = [
 name = "crawl4rs-bench"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "crawl4rs-core",
  "crawl4rs-fetch-tokio",
  "crawl4rs-fetch-uring",
+ "crawl4rs-schedule",
  "crawl4rs-simd",
  "flate2",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "memchr",
+ "serde_json",
  "tokio",
 ]
 

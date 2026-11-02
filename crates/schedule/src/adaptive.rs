@@ -1,7 +1,16 @@
 use crawl4rs_core::{CrawlerRunConfig, Pipeline};
 use crawl4rs_core::CrawlResult;
 use crawl4rs_simd::dot_f32;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use tokio::task::JoinHandle;
+
+/// High-score pages stay ahead of a wide fan-out. Fetches inside the window overlap.
+const SCORE_WINDOW: usize = 8;
+
+struct Started {
+    seq: u64,
+    url: String,
+}
 
 pub async fn adaptive_crawl(pipeline: &Pipeline, start: &str, cfg: CrawlerRunConfig) -> Vec<CrawlResult> {
     let adaptive = cfg.adaptive.clone().unwrap_or_default();
@@ -12,58 +21,131 @@ pub async fn adaptive_crawl(pipeline: &Pipeline, start: &str, cfg: CrawlerRunCon
     let mut visited = HashSet::new();
     let mut prev_coverage = 0.0f64;
     let query_vec = embed(&adaptive.query);
-    while results.len() < adaptive.max_pages {
-        frontier.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-        let Some((url, _)) = frontier.pop() else { break };
-        if !visited.insert(url.clone()) {
-            continue;
-        }
-        let mut one = cfg.clone();
-        one.adaptive = None;
-        one.deep = None;
-        one.fetch_mode = crawl4rs_core::FetchMode::Http;
-        let result = pipeline.arun(&url, &one).await;
-        let page_terms = terms(&format!("{} {}", result.markdown.raw, result.plain_text()));
-        let new_terms: HashSet<String> = page_terms.difference(&seen_terms).cloned().collect();
-        let gain = new_terms.len() as f64 / query_terms.len().max(1) as f64;
-        seen_terms.extend(page_terms.iter().cloned());
-        results.push(result);
-        let coverage = if query_terms.is_empty() {
-            1.0
-        } else {
-            query_terms.intersection(&seen_terms).count() as f64 / query_terms.len() as f64
-        };
-        let consistency = if results.len() < 2 {
-            1.0
-        } else {
-            1.0 - (gain - (coverage - prev_coverage)).abs().min(1.0)
-        };
-        let saturation = 1.0 - gain.min(1.0);
-        let confidence = 0.5 * coverage + 0.3 * consistency + 0.2 * saturation;
-        prev_coverage = coverage;
-        if confidence >= adaptive.confidence_threshold || gain < adaptive.min_gain && !results.is_empty() && results.len() > 1 {
+    let mut next_seq = 0u64;
+    let mut next_commit = 0u64;
+    let mut started: Vec<Started> = Vec::new();
+    let mut inflight: Vec<JoinHandle<CrawlResult>> = Vec::new();
+    let mut finished: BTreeMap<u64, CrawlResult> = BTreeMap::new();
+    let mut stop = false;
+
+    loop {
+        if stop || results.len() >= adaptive.max_pages {
+            for handle in inflight.drain(..) {
+                handle.abort();
+            }
             break;
         }
-        if let Some(last) = results.last() {
-            let mut scored = Vec::new();
-            for link in last.links.internal.iter().take(32) {
-                let link_vec = embed(&format!("{} {}", link.href, link.text));
-                let score = if adaptive.use_embeddings {
-                    dot_f32(&query_vec, &link_vec) as f64
-                } else {
-                    terms(&format!("{} {}", link.href, link.text))
-                        .intersection(&query_terms)
-                        .count() as f64
-                };
-                scored.push((link.href.clone(), score));
+        let cap = pipeline.memory.limit().max(1).min(SCORE_WINDOW);
+        while results.len() + inflight.len() + finished.len() < adaptive.max_pages && inflight.len() < cap {
+            frontier.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+            let Some((url, _)) = frontier.pop() else { break };
+            if !visited.insert(url.clone()) {
+                continue;
             }
-            scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-            for (href, score) in scored.into_iter().take(adaptive.top_k_links) {
-                frontier.push((href, score));
+            let seq = next_seq;
+            next_seq += 1;
+            inflight.push(spawn_page(pipeline, &cfg, &url));
+            started.push(Started { seq, url });
+        }
+        if inflight.is_empty() && finished.is_empty() {
+            break;
+        }
+        if !inflight.is_empty() {
+            let (index, joined) = crate::window::wait_first(&mut inflight).await;
+            let flight = started.swap_remove(index);
+            let result = match joined {
+                Ok(result) => result,
+                Err(err) => CrawlResult::failure(&flight.url, format!("crawl task failed: {err}")),
+            };
+            finished.insert(flight.seq, result);
+        }
+        while let Some(result) = finished.remove(&next_commit) {
+            next_commit += 1;
+            if commit_page(
+                result,
+                &adaptive,
+                &query_terms,
+                &query_vec,
+                &mut seen_terms,
+                &mut results,
+                &mut frontier,
+                &mut prev_coverage,
+            ) {
+                stop = true;
+                break;
+            }
+            if results.len() >= adaptive.max_pages {
+                stop = true;
+                break;
             }
         }
     }
     results
+}
+
+fn spawn_page(pipeline: &Pipeline, cfg: &CrawlerRunConfig, url: &str) -> JoinHandle<CrawlResult> {
+    let pipeline = pipeline.clone();
+    let mut one = cfg.clone();
+    one.adaptive = None;
+    one.deep = None;
+    one.fetch_mode = crawl4rs_core::FetchMode::Http;
+    let url = url.to_string();
+    tokio::spawn(async move { pipeline.arun(&url, &one).await })
+}
+
+/// Returns true when the crawl should stop. Pages already in flight are dropped by the caller.
+fn commit_page(
+    result: CrawlResult,
+    adaptive: &crawl4rs_core::AdaptiveConfig,
+    query_terms: &HashSet<String>,
+    query_vec: &[f32],
+    seen_terms: &mut HashSet<String>,
+    results: &mut Vec<CrawlResult>,
+    frontier: &mut Vec<(String, f64)>,
+    prev_coverage: &mut f64,
+) -> bool {
+    let page_terms = terms(&format!("{} {}", result.markdown.raw, result.plain_text()));
+    let new_terms: HashSet<String> = page_terms.difference(seen_terms).cloned().collect();
+    let gain = new_terms.len() as f64 / query_terms.len().max(1) as f64;
+    seen_terms.extend(page_terms.iter().cloned());
+    results.push(result);
+    let coverage = if query_terms.is_empty() {
+        1.0
+    } else {
+        query_terms.intersection(seen_terms).count() as f64 / query_terms.len() as f64
+    };
+    let consistency = if results.len() < 2 {
+        1.0
+    } else {
+        1.0 - (gain - (coverage - *prev_coverage)).abs().min(1.0)
+    };
+    let saturation = 1.0 - gain.min(1.0);
+    let confidence = 0.5 * coverage + 0.3 * consistency + 0.2 * saturation;
+    *prev_coverage = coverage;
+    if confidence >= adaptive.confidence_threshold
+        || gain < adaptive.min_gain && !results.is_empty() && results.len() > 1
+    {
+        return true;
+    }
+    if let Some(last) = results.last() {
+        let mut scored = Vec::new();
+        for link in last.links.internal.iter().take(32) {
+            let link_vec = embed(&format!("{} {}", link.href, link.text));
+            let score = if adaptive.use_embeddings {
+                dot_f32(query_vec, &link_vec) as f64
+            } else {
+                terms(&format!("{} {}", link.href, link.text))
+                    .intersection(query_terms)
+                    .count() as f64
+            };
+            scored.push((link.href.clone(), score));
+        }
+        scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        for (href, score) in scored.into_iter().take(adaptive.top_k_links) {
+            frontier.push((href, score));
+        }
+    }
+    false
 }
 
 trait Plain {

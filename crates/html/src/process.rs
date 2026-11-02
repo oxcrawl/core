@@ -11,10 +11,9 @@ pub struct HtmlProcessor;
 
 impl PageProcessor for HtmlProcessor {
     fn process(&self, page: &FetchedPage, cfg: &CrawlerRunConfig) -> ProcessedPage {
-        let html = String::from_utf8_lossy(&page.body);
-        let html = select_region(&html, cfg.css_selector.as_deref());
-        let base = resolve_base(&page.final_url, &html);
+        let html = page_html(&page.body, cfg.css_selector.as_deref());
         let toks = tokenize(&html);
+        let base = base_from_tokens(&toks, &page.final_url);
         let (filtered, meta, links, media, tables) =
             walk(&toks, &base, cfg, &page.final_url);
         let cleaned_html = serialize(&filtered);
@@ -70,10 +69,15 @@ fn flatten_blocks<'a>(blocks: &[Block<'a>]) -> Vec<Tok<'a>> {
     blocks.iter().flat_map(|b| b.toks.iter().cloned()).collect()
 }
 
-fn select_region(html: &str, selector: Option<&str>) -> String {
-    let Some(selector) = selector else {
-        return html.to_string();
-    };
+fn page_html<'a>(body: &'a [u8], selector: Option<&str>) -> std::borrow::Cow<'a, str> {
+    let text = String::from_utf8_lossy(body);
+    match selector {
+        Some(selector) => std::borrow::Cow::Owned(select_region(text.as_ref(), selector)),
+        None => text,
+    }
+}
+
+fn select_region(html: &str, selector: &str) -> String {
     let Ok(sel) = scraper::Selector::parse(selector) else {
         return html.to_string();
     };
@@ -84,9 +88,8 @@ fn select_region(html: &str, selector: Option<&str>) -> String {
         .unwrap_or_default()
 }
 
-fn resolve_base(page_url: &str, html: &str) -> String {
-    let toks = tokenize(html);
-    for tok in &toks {
+fn base_from_tokens(toks: &[Tok<'_>], page_url: &str) -> String {
+    for tok in toks {
         if let Tok::Start { name, attrs, .. } = tok {
             if name.eq_ignore_ascii_case("base") {
                 if let Some((_, href)) = attrs.iter().find(|(k, _)| k.eq_ignore_ascii_case("href")) {

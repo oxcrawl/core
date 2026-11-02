@@ -50,6 +50,10 @@ pub trait HostLimiter: Send + Sync {
 pub trait MemoryGate: Send + Sync {
     async fn enter(&self);
     fn exit(&self);
+    /// How many page fetches may overlap. The scheduler uses this as its window.
+    fn limit(&self) -> usize {
+        64
+    }
 }
 
 /// LLM calls stay off the byte path. The default client refuses.

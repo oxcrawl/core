@@ -1,4 +1,4 @@
-use crawl4rs_html::decode_full;
+use crawl4rs_html::{BrotliDecoder, ZstdDecoder};
 use crawl4rs_simd::{harvest_urls, parse_response_head, HttpVersion};
 use flate2::write::{DeflateDecoder, GzDecoder};
 use std::io::Write;
@@ -11,12 +11,12 @@ enum BodyMode {
     UntilEof,
 }
 
-#[derive(Debug)]
 enum Coding {
     Identity,
     Gzip(GzDecoder<Vec<u8>>),
     Deflate(DeflateDecoder<Vec<u8>>),
-    Buffered(&'static str, Vec<u8>),
+    Brotli(BrotliDecoder),
+    Zstd(ZstdDecoder),
 }
 
 pub struct Http1 {
@@ -116,9 +116,9 @@ impl Http1 {
         } else if encoding.contains("deflate") {
             Coding::Deflate(DeflateDecoder::new(Vec::new()))
         } else if encoding.contains("br") {
-            Coding::Buffered("br", Vec::new())
+            Coding::Brotli(BrotliDecoder::new())
         } else if encoding.contains("zstd") {
-            Coding::Buffered("zstd", Vec::new())
+            Coding::Zstd(ZstdDecoder::new())
         } else {
             Coding::Identity
         };
@@ -236,7 +236,18 @@ impl Http1 {
                     self.emitted = all.len();
                 }
             }
-            Coding::Buffered(_, buf) => buf.extend_from_slice(plain),
+            Coding::Brotli(dec) => {
+                dec.write(plain);
+                let all = dec.output();
+                if all.len() > self.emitted {
+                    self.decoded.extend_from_slice(&all[self.emitted..]);
+                    self.emitted = all.len();
+                }
+            }
+            Coding::Zstd(dec) => {
+                let produced = dec.write(plain);
+                self.decoded.extend_from_slice(&produced);
+            }
         }
         let start = self.decoded.len().saturating_sub(plain.len().saturating_add(64));
         if self.prefetch {
@@ -262,11 +273,15 @@ impl Http1 {
                     }
                 }
             }
-            Coding::Buffered(kind, buf) => {
-                let buf = std::mem::take(buf);
-                if let Ok(out) = decode_full(Some(kind), &buf) {
-                    self.decoded.extend_from_slice(&out);
+            Coding::Brotli(dec) => {
+                let finished = std::mem::replace(dec, BrotliDecoder::new()).finish();
+                if finished.len() > self.emitted {
+                    self.decoded.extend_from_slice(&finished[self.emitted..]);
                 }
+            }
+            Coding::Zstd(dec) => {
+                let tail = dec.finish();
+                self.decoded.extend_from_slice(&tail);
             }
             Coding::Identity => {}
         }

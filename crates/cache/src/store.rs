@@ -5,11 +5,11 @@ use rusqlite::{params, Connection};
 use std::io::{self, Write};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use xxhash_rust::xxh3::xxh3_64;
 
 pub struct SqliteCache {
-    conn: Mutex<Connection>,
+    conn: Arc<Mutex<Connection>>,
     dir: PathBuf,
 }
 
@@ -30,8 +30,12 @@ impl SqliteCache {
             );",
         )
         .map_err(io::Error::other)?;
+        conn.pragma_update(None, "journal_mode", "WAL")
+            .map_err(io::Error::other)?;
+        conn.pragma_update(None, "synchronous", "NORMAL")
+            .map_err(io::Error::other)?;
         Ok(Self {
-            conn: Mutex::new(conn),
+            conn: Arc::new(Mutex::new(conn)),
             dir,
         })
     }
@@ -44,73 +48,96 @@ impl SqliteCache {
 #[async_trait]
 impl CacheStore for SqliteCache {
     async fn lookup(&self, url: &str) -> Option<CachedPage> {
-        let conn = self.conn.lock().ok()?;
-        let mut stmt = conn
-            .prepare("SELECT etag, last_modified, head_fingerprint, result_json FROM pages WHERE url = ?1")
-            .ok()?;
-        let mut rows = stmt
-            .query_map(params![url], |row| {
-                Ok((
-                    row.get::<_, Option<String>>(0)?,
-                    row.get::<_, Option<String>>(1)?,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, String>(3)?,
-                ))
-            })
-            .ok()?;
-        let (etag, last_modified, fingerprint, json) = rows.next()?.ok()?;
-        let result: CrawlResult = serde_json::from_str(&json).ok()?;
-        Some(CachedPage {
-            result,
-            etag,
-            last_modified,
-            head_fingerprint: fingerprint as u64,
-        })
+        let conn = Arc::clone(&self.conn);
+        let url = url.to_string();
+        tokio::task::spawn_blocking(move || lookup_sync(&conn, &url))
+            .await
+            .ok()
+            .flatten()
     }
 
     async fn store(&self, page: &CrawlResult) {
+        let conn = Arc::clone(&self.conn);
         let path = self.body_path(&page.url);
-        let bytes = page.html.as_bytes();
-        if splice_to_file(&path, bytes).is_err() && write_uring(&path, bytes).is_err() {
-            let _ = std::fs::write(&path, bytes);
-        }
-        let json = match serde_json::to_string(page) {
-            Ok(json) => json,
-            Err(_) => return,
-        };
-        let conn = match self.conn.lock() {
-            Ok(conn) => conn,
-            Err(_) => return,
-        };
-        let _ = conn.execute(
-            "INSERT INTO pages (url, etag, last_modified, head_fingerprint, body_path, result_json, fetched_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-             ON CONFLICT(url) DO UPDATE SET
-                etag=excluded.etag,
-                last_modified=excluded.last_modified,
-                head_fingerprint=excluded.head_fingerprint,
-                body_path=excluded.body_path,
-                result_json=excluded.result_json,
-                fetched_at=excluded.fetched_at",
-            params![
-                page.url,
-                page.etag,
-                page.last_modified,
-                page.head_fingerprint as i64,
-                path.to_string_lossy().to_string(),
-                json,
-                now_secs()
-            ],
-        );
+        let mut meta = page.clone();
+        let html = std::mem::take(&mut meta.html);
+        let _ = tokio::task::spawn_blocking(move || store_sync(&conn, &path, &html, &meta)).await;
     }
 
     async fn touch(&self, url: &str, etag: Option<String>, last_modified: Option<String>, fingerprint: u64) {
-        let Ok(conn) = self.conn.lock() else { return };
-        let _ = conn.execute(
-            "UPDATE pages SET etag=?2, last_modified=?3, head_fingerprint=?4, fetched_at=?5 WHERE url=?1",
-            params![url, etag, last_modified, fingerprint as i64, now_secs()],
-        );
+        let conn = Arc::clone(&self.conn);
+        let url = url.to_string();
+        let _ = tokio::task::spawn_blocking(move || {
+            let Ok(conn) = conn.lock() else { return };
+            let _ = conn.execute(
+                "UPDATE pages SET etag=?2, last_modified=?3, head_fingerprint=?4, fetched_at=?5 WHERE url=?1",
+                params![url, etag, last_modified, fingerprint as i64, now_secs()],
+            );
+        })
+        .await;
     }
+}
+
+fn lookup_sync(conn: &Mutex<Connection>, url: &str) -> Option<CachedPage> {
+    let conn = conn.lock().ok()?;
+    let mut stmt = conn
+        .prepare("SELECT etag, last_modified, head_fingerprint, body_path, result_json FROM pages WHERE url = ?1")
+        .ok()?;
+    let mut rows = stmt
+        .query_map(params![url], |row| {
+            Ok((
+                row.get::<_, Option<String>>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        })
+        .ok()?;
+    let (etag, last_modified, fingerprint, body_path, json) = rows.next()?.ok()?;
+    let mut result: CrawlResult = serde_json::from_str(&json).ok()?;
+    if result.html.is_empty() {
+        if let Ok(bytes) = std::fs::read(&body_path) {
+            result.html = String::from_utf8_lossy(&bytes).into_owned();
+        }
+    }
+    Some(CachedPage {
+        result,
+        etag,
+        last_modified,
+        head_fingerprint: fingerprint as u64,
+    })
+}
+
+fn store_sync(conn: &Mutex<Connection>, path: &Path, html: &str, meta: &CrawlResult) {
+    let bytes = html.as_bytes();
+    if splice_to_file(path, bytes).is_err() && write_uring(path, bytes).is_err() {
+        let _ = std::fs::write(path, bytes);
+    }
+    let Ok(json) = serde_json::to_string(meta) else {
+        return;
+    };
+    let Ok(conn) = conn.lock() else { return };
+    let _ = conn.execute(
+        "INSERT INTO pages (url, etag, last_modified, head_fingerprint, body_path, result_json, fetched_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT(url) DO UPDATE SET
+            etag=excluded.etag,
+            last_modified=excluded.last_modified,
+            head_fingerprint=excluded.head_fingerprint,
+            body_path=excluded.body_path,
+            result_json=excluded.result_json,
+            fetched_at=excluded.fetched_at",
+        params![
+            meta.url,
+            meta.etag,
+            meta.last_modified,
+            meta.head_fingerprint as i64,
+            path.to_string_lossy().to_string(),
+            json,
+            now_secs()
+        ],
+    );
 }
 
 fn now_secs() -> i64 {

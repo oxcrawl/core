@@ -302,6 +302,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn http2_two_streams_share_one_connection() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = accepts.clone();
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+        tokio::spawn(async move {
+            loop {
+                let Ok((sock, _)) = listener.accept().await else { break };
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let barrier = barrier.clone();
+                tokio::spawn(async move {
+                    let io = hyper_util::rt::TokioIo::new(sock);
+                    let svc = hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                        let barrier = barrier.clone();
+                        let path = req.uri().path().to_string();
+                        async move {
+                            barrier.wait().await;
+                            let body = if path.ends_with("/b") { "two" } else { "one" };
+                            let response = hyper::Response::builder()
+                                .status(200)
+                                .body(http_body_util::Full::new(hyper::body::Bytes::from(body)))
+                                .unwrap();
+                            Ok::<_, std::convert::Infallible>(response)
+                        }
+                    });
+                    let _ = hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
+                        .serve_connection(io, svc)
+                        .await;
+                });
+            }
+        });
+        let engine = UringEngine::spawn(1, false).unwrap();
+        let mut left = req(format!("http://127.0.0.1:{port}/a"));
+        let mut right = req(format!("http://127.0.0.1:{port}/b"));
+        left.http2_prior_knowledge = true;
+        right.http2_prior_knowledge = true;
+        left.timeout = Duration::from_secs(4);
+        right.timeout = Duration::from_secs(4);
+        let (first, second) = tokio::join!(engine.fetch(left), engine.fetch(right));
+        let first = first.unwrap_or_else(|err| panic!("h2c stream a: {err}"));
+        let second = second.unwrap_or_else(|err| panic!("h2c stream b: {err}"));
+        let mut bodies = vec![
+            String::from_utf8(first.body).unwrap(),
+            String::from_utf8(second.body).unwrap(),
+        ];
+        bodies.sort();
+        assert_eq!(bodies, vec!["one".to_string(), "two".to_string()]);
+        assert_eq!(accepts.load(std::sync::atomic::Ordering::SeqCst), 1);
+        drop(engine);
+    }
+
+    #[tokio::test]
     async fn https_alpn_h2_reuses_one_connection() {
         let (client, server) = local_tls(vec![b"h2".to_vec()]);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

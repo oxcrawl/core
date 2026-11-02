@@ -9,7 +9,7 @@ use crate::http1::{build_request, Http1};
 use crate::ktls::{offload_aes128_gcm, probe as ktls_probe, Aes128GcmMaterial, TLS_RX, TLS_TX};
 use async_trait::async_trait;
 use crawl4rs_core::{CrawlError, FetchRequest, FetchedPage, Fetcher};
-use crawl4rs_simd::{classify_html, xxh3};
+use crawl4rs_simd::xxh3;
 use crossbeam_channel::{Receiver, Sender};
 use io_uring::{cqueue, opcode, squeue, types, IoUring};
 use rustls::ClientConfig;
@@ -33,7 +33,6 @@ const OP_PROVIDE: u8 = 7;
 const OP_RECV_MULTI: u8 = 8;
 const OP_SEND_ZC: u8 = 9;
 const HOST_CAP: u32 = 8;
-const OFFLOAD_AT: usize = 1024 * 1024;
 const SEND_BUFS: usize = 32;
 const SEND_LEN: usize = 16 * 1024;
 
@@ -58,6 +57,17 @@ struct Job {
     h2c: bool,
     deadline: Instant,
     reply: oneshot::Sender<Result<FetchedPage, CrawlError>>,
+}
+
+struct H2Live {
+    id: u32,
+    url: Url,
+    reply: oneshot::Sender<Result<FetchedPage, CrawlError>>,
+}
+
+struct HeldReply {
+    reply: oneshot::Sender<Result<FetchedPage, CrawlError>>,
+    result: Result<FetchedPage, CrawlError>,
 }
 
 struct Pooled {
@@ -101,6 +111,12 @@ struct Conn {
     /// Keep the socket after the in-flight recv is cancelled.
     pool_on_idle: bool,
     h2c: bool,
+    /// Jobs this socket still owes `host_inflight`. Decremented per finished stream.
+    credited: u32,
+    h2_queue: Vec<Job>,
+    h2_live: Vec<H2Live>,
+    /// Replies held until the socket is back in the pool, so the next request cannot dial early.
+    held: Vec<HeldReply>,
     /// Plaintext bytes queued while a send is still reading `out_buf`.
     pending_app: Vec<u8>,
     dial_key: String,
@@ -119,7 +135,6 @@ enum Phase {
     Proxy,
     Tls,
     Body,
-    Scan,
     Done,
 }
 
@@ -139,8 +154,6 @@ struct Shard {
     provided: bool,
     buffers: Vec<u8>,
     buf_len: usize,
-    compute_tx: Sender<ScanJob>,
-    compute_rx: Receiver<ScanDone>,
     shutting_down: bool,
     wake_armed: bool,
     timeout_armed: bool,
@@ -154,19 +167,6 @@ struct Shard {
     send_free: Vec<u16>,
     zc_pending: HashMap<u64, u16>,
     shutdown_spins: u32,
-}
-
-struct ScanJob {
-    slot: u32,
-    gen: u16,
-    body: Vec<u8>,
-}
-
-struct ScanDone {
-    slot: u32,
-    gen: u16,
-    body: Vec<u8>,
-    fingerprint: u64,
 }
 
 pub struct UringEngine {
@@ -385,23 +385,6 @@ fn shard_main(id: usize, rx: Receiver<Job>, wake: RawFd, sqpoll: bool, tls: Arc<
             return;
         }
     };
-    let (compute_tx, compute_rx_thread) = crossbeam_channel::unbounded::<ScanJob>();
-    let (done_tx, compute_rx) = crossbeam_channel::unbounded::<ScanDone>();
-    let compute = std::thread::Builder::new()
-        .name(format!("crawl4rs-scan-{id}"))
-        .spawn(move || {
-            while let Ok(job) = compute_rx_thread.recv() {
-                let _spans = classify_html(&job.body);
-                let fingerprint = xxh3(&job.body);
-                let _ = done_tx.send(ScanDone {
-                    slot: job.slot,
-                    gen: job.gen,
-                    body: job.body,
-                    fingerprint,
-                });
-            }
-        })
-        .ok();
     let mut shard = Shard {
         id,
         rx,
@@ -418,8 +401,6 @@ fn shard_main(id: usize, rx: Receiver<Job>, wake: RawFd, sqpoll: bool, tls: Arc<
         provided: false,
         buffers: vec![0u8; 32 * 8192],
         buf_len: 8192,
-        compute_tx,
-        compute_rx,
         shutting_down: false,
         wake_armed: false,
         timeout_armed: false,
@@ -453,6 +434,24 @@ fn shard_main(id: usize, rx: Receiver<Job>, wake: RawFd, sqpoll: bool, tls: Arc<
                 }
             }
         }
+        if shard.shutting_down {
+            let slots: Vec<u32> = shard
+                .conns
+                .iter()
+                .enumerate()
+                .filter_map(|(index, conn)| {
+                    conn.as_ref()
+                        .filter(|conn| conn.phase != Phase::Done)
+                        .map(|_| index as u32)
+                })
+                .collect();
+            for slot in slots {
+                fail(&mut shard, slot, io::Error::other("shutdown"));
+            }
+            if shard.conns.iter().any(|conn| conn.is_some()) {
+                arm_timeout(&mut shard);
+            }
+        }
         pump_pending(&mut shard);
         nudge_second_dial(&mut shard);
         reap_timeouts(&mut shard);
@@ -466,9 +465,6 @@ fn shard_main(id: usize, rx: Receiver<Job>, wake: RawFd, sqpoll: bool, tls: Arc<
         }
         for (ud, result, flags) in cqes {
             handle_cqe(&mut shard, ud, result, flags);
-        }
-        while let Ok(done) = shard.compute_rx.try_recv() {
-            finish_scan(&mut shard, done);
         }
         if !shard.shutting_down {
             arm_wake(&mut shard);
@@ -487,10 +483,6 @@ fn shard_main(id: usize, rx: Receiver<Job>, wake: RawFd, sqpoll: bool, tls: Arc<
         for item in pooled {
             unsafe { libc::close(item.fd) };
         }
-    }
-    drop(shard.compute_tx);
-    if let Some(compute) = compute {
-        let _ = compute.join();
     }
     let _ = shard.id;
 }
@@ -657,6 +649,10 @@ fn dial_key(url: &Url) -> String {
 
 fn start_job(shard: &mut Shard, job: Job) -> io::Result<()> {
     let host_key = pool_key(&job.url, job.h2c);
+    if let Some(slot) = h2_slot(shard, &host_key, job.h2c) {
+        attach_h2(shard, slot, job);
+        return Ok(());
+    }
     let dkey = dial_key(&job.url);
     if let Some(mut pooled) = shard.pool.get_mut(&host_key).and_then(|v| v.pop()) {
         let slot = alloc_slot(shard);
@@ -692,6 +688,10 @@ fn start_job(shard: &mut Shard, job: Job) -> io::Result<()> {
             started: Instant::now(),
             pool_on_idle: false,
             h2c: job.h2c,
+            credited: 1,
+            h2_queue: Vec::new(),
+            h2_live: Vec::new(),
+            held: Vec::new(),
             pending_app: Vec::new(),
             dial_key: dkey,
             peer: None,
@@ -709,6 +709,7 @@ fn start_job(shard: &mut Shard, job: Job) -> io::Result<()> {
             return Ok(());
         }
         let _ = pooled.fd;
+        flush_h2_queue(shard, slot);
         pump_conn(shard, slot);
         return Ok(());
     }
@@ -760,6 +761,10 @@ fn start_job(shard: &mut Shard, job: Job) -> io::Result<()> {
         started: Instant::now(),
         pool_on_idle: false,
         h2c: job.h2c,
+        credited: 1,
+        h2_queue: Vec::new(),
+        h2_live: Vec::new(),
+        held: Vec::new(),
         pending_app: Vec::new(),
         dial_key: dkey,
         peer: Some(first),
@@ -1217,24 +1222,116 @@ fn after_tcp(shard: &mut Shard, slot: u32) {
         fail(shard, slot, io::Error::other(err));
         return;
     }
+    flush_h2_queue(shard, slot);
     pump_conn(shard, slot);
+}
+
+fn h2_slot(shard: &Shard, host_key: &str, h2c: bool) -> Option<u32> {
+    shard.conns.iter().enumerate().find_map(|(index, conn)| {
+        let conn = conn.as_ref()?;
+        if conn.host_key != host_key
+            || conn.saw_eof
+            || conn.phase == Phase::Done
+        {
+            return None;
+        }
+        let join = if let Some(h2) = &conn.h2 {
+            h2.accepting()
+        } else {
+            h2c && conn.h2c
+        };
+        join.then_some(index as u32)
+    })
+}
+
+fn attach_h2(shard: &mut Shard, slot: u32, job: Job) {
+    let host_key = shard.conns[slot as usize].as_ref().unwrap().host_key.clone();
+    let open_now = {
+        let conn = shard.conns[slot as usize].as_mut().unwrap();
+        conn.credited = conn.credited.saturating_add(1);
+        if job.deadline < conn.deadline {
+            conn.deadline = job.deadline;
+        }
+        conn.phase == Phase::Body && conn.h2.as_ref().is_some_and(|h2| h2.can_open())
+    };
+    *shard.host_inflight.entry(host_key).or_insert(0) += 1;
+    let opened = if open_now {
+        let conn = shard.conns[slot as usize].as_mut().unwrap();
+        open_h2_stream(conn, job.url, job.ua, job.headers, Some(job.reply))
+    } else {
+        shard.conns[slot as usize].as_mut().unwrap().h2_queue.push(job);
+        Ok(())
+    };
+    if let Err(err) = opened {
+        fail(shard, slot, io::Error::other(err));
+        return;
+    }
+    flush_h2_queue(shard, slot);
+    if shard.conns.get(slot as usize).and_then(|conn| conn.as_ref()).is_some() {
+        pump_conn(shard, slot);
+    }
+}
+
+fn open_h2_stream(
+    conn: &mut Conn,
+    url: Url,
+    ua: String,
+    extra: Vec<(String, String)>,
+    reply: Option<oneshot::Sender<Result<FetchedPage, CrawlError>>>,
+) -> Result<(), String> {
+    if conn.h2.is_none() {
+        conn.h2 = Some(H2Machine::new());
+    }
+    let bytes = conn.h2.as_mut().unwrap().request_bytes(&url, &ua, &extra);
+    if let Some(err) = conn.h2.as_ref().unwrap().fatal() {
+        let err = err.to_string();
+        if let Some(reply) = reply {
+            let _ = reply.send(Err(CrawlError::fetch(err.clone())));
+        }
+        return Err(err);
+    }
+    let id = conn.h2.as_ref().unwrap().opened_stream();
+    if let Some(reply) = reply {
+        conn.h2_live.push(H2Live { id, url, reply });
+    }
+    queue_app(conn, &bytes);
+    Ok(())
+}
+
+fn flush_h2_queue(shard: &mut Shard, slot: u32) {
+    loop {
+        let ready = shard.conns.get(slot as usize).and_then(|conn| conn.as_ref()).is_some_and(|conn| {
+            conn.phase == Phase::Body
+                && conn.h2.as_ref().is_some_and(|h2| h2.can_open())
+                && !conn.h2_queue.is_empty()
+        });
+        if !ready {
+            return;
+        }
+        let opened = {
+            let Some(conn) = shard.conns[slot as usize].as_mut() else {
+                return;
+            };
+            let Some(job) = conn.h2_queue.pop() else {
+                return;
+            };
+            open_h2_stream(conn, job.url, job.ua, job.headers, Some(job.reply))
+        };
+        if let Err(err) = opened {
+            fail(shard, slot, io::Error::other(err));
+            return;
+        }
+    }
 }
 
 fn begin_request(conn: &mut Conn) -> Result<(), String> {
     let alpn_h2 = conn.tls.as_ref().and_then(|t| t.alpn_protocol()) == Some(b"h2");
     if conn.h2.is_some() || conn.h2c || alpn_h2 {
-        if conn.h2.is_none() {
-            conn.h2 = Some(H2Machine::new());
-        }
+        let reply = conn.reply.take();
         let url = conn.url.clone();
         let ua = conn.ua.clone();
         let extra = conn.extra.clone();
-        let bytes = conn.h2.as_mut().unwrap().request_bytes(&url, &ua, &extra);
-        if let Some(err) = conn.h2.as_ref().unwrap().fatal() {
-            return Err(err.to_string());
-        }
-        queue_app(conn, &bytes);
-        return Ok(());
+        return open_h2_stream(conn, url, ua, extra, reply);
     }
     let bytes = build_request(&conn.url, &conn.ua, &conn.extra);
     queue_app(conn, &bytes);
@@ -1263,7 +1360,7 @@ fn pump_conn(shard: &mut Shard, slot: u32) {
         let Some(conn) = shard.conns[slot as usize].as_mut() else {
             return;
         };
-        if conn.phase == Phase::Done || conn.phase == Phase::Scan {
+        if conn.phase == Phase::Done {
             return;
         }
         if let Some(tls) = conn.tls.as_mut() {
@@ -1305,7 +1402,14 @@ fn pump_conn(shard: &mut Shard, slot: u32) {
         }
         let need_read = match &conn.phase {
             Phase::Tls => conn.tls.as_ref().is_some_and(|t| t.wants_read() || t.is_handshaking()),
-            Phase::Proxy | Phase::Body => !conn.http.done && conn.h2.as_ref().map(|h| !h.stream_done && h.fatal().is_none()).unwrap_or(true),
+            Phase::Proxy | Phase::Body => {
+                if let Some(h2) = &conn.h2 {
+                    h2.fatal().is_none()
+                        && (h2.busy() || !conn.h2_live.is_empty() || !conn.h2_queue.is_empty())
+                } else {
+                    !conn.http.done
+                }
+            }
             _ => false,
         };
         if need_read && !conn.recv_on {
@@ -1446,12 +1550,10 @@ fn on_recv(shard: &mut Shard, slot: u32, n: usize, flags: u32) {
         };
         conn.saw_eof = true;
         conn.recv_on = false;
-        let h2_done = conn
-            .h2
-            .as_ref()
-            .is_some_and(|h| h.stream_done && h.fatal().is_none() && h.status != 0);
-        if h2_done {
-            complete(shard, slot);
+        let h2_idle = conn.h2.as_ref().is_some_and(|h| !h.busy() && h.fatal().is_none())
+            && conn.h2_live.is_empty();
+        if h2_idle {
+            finish_page(shard, slot, None);
             return;
         }
         if conn.h2.is_none() {
@@ -1567,7 +1669,7 @@ fn on_recv(shard: &mut Shard, slot: u32, n: usize, flags: u32) {
     if !plain.is_empty() && shard.conns[slot as usize].as_ref().unwrap().phase == Phase::Body {
         accept_plain(shard, slot, &plain);
     }
-    if shard.conns.get(slot as usize).and_then(|c| c.as_ref()).is_some_and(|c| c.phase != Phase::Done && c.phase != Phase::Scan)
+    if shard.conns.get(slot as usize).and_then(|c| c.as_ref()).is_some_and(|c| c.phase != Phase::Done)
     {
         pump_conn(shard, slot);
     }
@@ -1591,27 +1693,14 @@ fn maybe_ktls(shard: &mut Shard, slot: u32) {
 }
 
 fn accept_plain(shard: &mut Shard, slot: u32, plain: &[u8]) {
-    let (control, done, fatal) = {
-        let conn = shard.conns[slot as usize].as_mut().unwrap();
-        if conn.h2.is_some() {
-            let h2 = conn.h2.as_mut().unwrap();
-            let control = h2.push(plain);
-            let fatal = h2.fatal().map(|err| err.to_string());
-            let done = fatal.is_none() && h2.stream_done;
-            (control, done, fatal)
-        } else {
-            conn.http.push(plain);
-            (Vec::new(), conn.http.done, None)
-        }
-    };
-    if let Some(err) = fatal {
-        fail(shard, slot, io::Error::other(err));
+    let is_h2 = shard.conns[slot as usize].as_ref().is_some_and(|conn| conn.h2.is_some());
+    if is_h2 {
+        settle_h2(shard, slot, plain);
         return;
     }
-    if !control.is_empty() {
-        let conn = shard.conns[slot as usize].as_mut().unwrap();
-        queue_app(conn, &control);
-    }
+    let conn = shard.conns[slot as usize].as_mut().unwrap();
+    conn.http.push(plain);
+    let done = conn.http.done;
     if done {
         let pending = shard.conns[slot as usize].as_ref().is_some_and(|conn| {
             conn.send_on
@@ -1630,37 +1719,112 @@ fn accept_plain(shard: &mut Shard, slot: u32, plain: &[u8]) {
     }
 }
 
-fn complete(shard: &mut Shard, slot: u32) {
-    let large = shard.conns[slot as usize]
-        .as_ref()
-        .is_some_and(|c| c.http.decoded.len() >= OFFLOAD_AT || c.h2.as_ref().is_some_and(|h| h.body.len() >= OFFLOAD_AT));
-    if large {
+fn settle_h2(shard: &mut Shard, slot: u32, plain: &[u8]) {
+    let (control, fatal, finished) = {
         let conn = shard.conns[slot as usize].as_mut().unwrap();
-        let body = if conn.h2.is_some() {
-            conn.h2.as_ref().unwrap().body.clone()
-        } else {
-            conn.http.decoded.clone()
-        };
-        conn.phase = Phase::Scan;
-        let _ = shard.compute_tx.send(ScanJob {
-            slot,
-            gen: conn.gen,
-            body,
-        });
+        let h2 = conn.h2.as_mut().unwrap();
+        let control = h2.push(plain);
+        let fatal = h2.fatal().map(|err| err.to_string());
+        let finished = h2.drain_finished();
+        (control, fatal, finished)
+    };
+    if !control.is_empty() {
+        if let Some(conn) = shard.conns[slot as usize].as_mut() {
+            queue_app(conn, &control);
+        }
+    }
+    let mut held = Vec::new();
+    for stream in finished {
+        if let Some(reply) = take_h2_reply(shard, slot, stream) {
+            held.push(reply);
+        }
+    }
+    if let Some(err) = fatal {
+        for reply in held {
+            let _ = reply.reply.send(reply.result);
+        }
+        fail(shard, slot, io::Error::other(err));
         return;
     }
-    finish_page(shard, slot, None);
+    flush_h2_queue(shard, slot);
+    let idle = shard.conns.get(slot as usize).and_then(|conn| conn.as_ref()).is_some_and(|conn| {
+        conn.h2_live.is_empty()
+            && conn.h2_queue.is_empty()
+            && conn.h2.as_ref().is_some_and(|h2| !h2.busy() && h2.can_reuse())
+    });
+    if !idle {
+        for reply in held {
+            let _ = reply.reply.send(reply.result);
+        }
+        return;
+    }
+    if let Some(conn) = shard.conns[slot as usize].as_mut() {
+        conn.held.extend(held);
+    }
+    let pending = shard.conns[slot as usize].as_ref().is_some_and(|conn| {
+        conn.send_on
+            || conn.out_off < conn.out_buf.len()
+            || !conn.pending_app.is_empty()
+            || conn.tls.as_ref().is_some_and(|tls| !conn.ktls && tls.wants_write())
+    });
+    if pending {
+        if let Some(conn) = shard.conns[slot as usize].as_mut() {
+            conn.finish_after_flush = true;
+        }
+        pump_conn(shard, slot);
+    } else {
+        finish_page(shard, slot, None);
+    }
 }
 
-fn finish_scan(shard: &mut Shard, done: ScanDone) {
-    let Some(conn) = shard.conns.get(done.slot as usize).and_then(|c| c.as_ref()) else {
-        return;
+fn take_h2_reply(shard: &mut Shard, slot: u32, stream: crate::h2::FinishedStream) -> Option<HeldReply> {
+    let Some((live, host)) = ({
+        let Some(conn) = shard.conns[slot as usize].as_mut() else {
+            return None;
+        };
+        let Some(index) = conn.h2_live.iter().position(|live| live.id == stream.id) else {
+            return None;
+        };
+        let live = conn.h2_live.swap_remove(index);
+        if conn.credited > 0 {
+            conn.credited -= 1;
+        }
+        Some((live, conn.host_key.clone()))
+    }) else {
+        return None;
     };
-    if conn.gen != done.gen {
-        return;
+    if let Some(count) = shard.host_inflight.get_mut(&host) {
+        *count = count.saturating_sub(1);
     }
-    let _ = done.fingerprint;
-    finish_page(shard, done.slot, Some(done.body));
+    let result = if let Some(err) = stream.error {
+        Err(CrawlError::fetch(err))
+    } else {
+        Ok(FetchedPage {
+            url: live.url.to_string(),
+            final_url: live.url.to_string(),
+            status: stream.status,
+            headers: stream.headers,
+            body: stream.body,
+            early_links: Vec::new(),
+            screenshot: None,
+            pdf: None,
+            js_result: None,
+        })
+    };
+    Some(HeldReply {
+        reply: live.reply,
+        result,
+    })
+}
+
+fn flush_held(conn: &mut Conn) {
+    for held in conn.held.drain(..) {
+        let _ = held.reply.send(held.result);
+    }
+}
+
+fn complete(shard: &mut Shard, slot: u32) {
+    finish_page(shard, slot, None);
 }
 
 fn finish_page(shard: &mut Shard, slot: u32, replaced: Option<Vec<u8>>) {
@@ -1717,6 +1881,9 @@ fn finish_page(shard: &mut Shard, slot: u32, replaced: Option<Vec<u8>>) {
     }
     let reusable = protocol_reuse && !conn.saw_eof && conn.alt_fd < 0 && !conn.prefetch;
     conn.pool_on_idle = reusable && recv_live;
+    if !conn.pool_on_idle {
+        flush_held(conn);
+    }
     if reusable && !recv_live {
         let host_key = conn.host_key.clone();
         let fd = conn.fd;
@@ -1752,12 +1919,21 @@ fn park_if_pooled(shard: &mut Shard, slot: u32) {
         h2,
         host_key: String::new(),
     });
+    flush_held(conn);
 }
 
 fn fail(shard: &mut Shard, slot: u32, err: io::Error) {
     if let Some(conn) = shard.conns[slot as usize].as_mut() {
+        flush_held(conn);
+        let message = err.to_string();
         if let Some(reply) = conn.reply.take() {
             let _ = reply.send(Err(CrawlError::Io(err)));
+        }
+        for live in conn.h2_live.drain(..) {
+            let _ = live.reply.send(Err(CrawlError::fetch(message.clone())));
+        }
+        for job in conn.h2_queue.drain(..) {
+            let _ = job.reply.send(Err(CrawlError::fetch(message.clone())));
         }
         conn.phase = Phase::Done;
         conn.pool_on_idle = false;
@@ -1783,6 +1959,7 @@ fn release(shard: &mut Shard, slot: u32) {
         return;
     }
     let host = conn.host_key.clone();
+    let leftover = conn.credited;
     if conn.fd >= 0 {
         unsafe { libc::close(conn.fd) };
     }
@@ -1790,7 +1967,7 @@ fn release(shard: &mut Shard, slot: u32) {
         unsafe { libc::close(conn.alt_fd) };
     }
     if let Some(count) = shard.host_inflight.get_mut(&host) {
-        *count = count.saturating_sub(1);
+        *count = count.saturating_sub(leftover);
     }
     shard.free.push(slot);
 }
@@ -1803,7 +1980,7 @@ fn reap_timeouts(shard: &mut Shard) {
         .enumerate()
         .filter_map(|(i, c)| {
             c.as_ref()
-                .filter(|c| c.phase != Phase::Done && c.phase != Phase::Scan && c.deadline <= now)
+                .filter(|c| c.phase != Phase::Done && c.deadline <= now)
                 .map(|_| i as u32)
         })
         .collect();

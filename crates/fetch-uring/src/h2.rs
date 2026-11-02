@@ -1,9 +1,10 @@
 //! One HTTP/2 connection, driven by plaintext bytes.
 //! The io_uring shard pushes socket bytes in and pulls frames out. No futures.
-//! The HPACK encoder and decoder stay with the connection so later streams reuse them.
+//! Several streams share the connection HPACK encoder and decoder.
 
 use crawl4rs_html::decode_full;
 use hpack::{Decoder, Encoder};
+use std::collections::HashMap;
 
 pub const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
@@ -13,85 +14,139 @@ const END_HEADERS: u8 = 0x4;
 const PADDED: u8 = 0x8;
 const PRIORITY: u8 = 0x20;
 const WINDOW_STEP: usize = 32 * 1024;
+const LOCAL_STREAM_CAP: usize = 8;
+
+struct StreamState {
+    status: u16,
+    body: Vec<u8>,
+    headers: Vec<(String, String)>,
+    header_block: Vec<u8>,
+    headers_done: bool,
+    stream_done: bool,
+    body_decoded: bool,
+    stream_taken: usize,
+    error: Option<String>,
+}
+
+impl StreamState {
+    fn new() -> Self {
+        Self {
+            status: 0,
+            body: Vec::new(),
+            headers: Vec::new(),
+            header_block: Vec::new(),
+            headers_done: false,
+            stream_done: false,
+            body_decoded: false,
+            stream_taken: 0,
+            error: None,
+        }
+    }
+}
+
+pub struct FinishedStream {
+    pub id: u32,
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+    pub error: Option<String>,
+}
 
 pub struct H2Machine {
     inbound: Vec<u8>,
-    header_block: Vec<u8>,
+    /// Mirrors the most recently opened stream so single-stream callers keep working.
     pub status: u16,
     pub body: Vec<u8>,
     pub headers: Vec<(String, String)>,
     pub headers_done: bool,
     pub stream_done: bool,
     pub goaway: bool,
-    error: Option<String>,
+    conn_error: Option<String>,
     decoder: Decoder<'static>,
     encoder: Encoder<'static>,
     next_stream: u32,
     stream_id: u32,
     preface_sent: bool,
-    body_decoded: bool,
     conn_taken: usize,
-    stream_taken: usize,
+    streams: HashMap<u32, StreamState>,
+    max_streams: usize,
 }
 
 impl H2Machine {
     pub fn new() -> Self {
         Self {
             inbound: Vec::new(),
-            header_block: Vec::new(),
             status: 0,
             body: Vec::new(),
             headers: Vec::new(),
             headers_done: false,
             stream_done: false,
             goaway: false,
-            error: None,
+            conn_error: None,
             decoder: Decoder::new(),
             encoder: Encoder::new(),
             next_stream: 1,
             stream_id: 0,
             preface_sent: false,
-            body_decoded: false,
             conn_taken: 0,
-            stream_taken: 0,
+            streams: HashMap::new(),
+            max_streams: LOCAL_STREAM_CAP,
         }
     }
 
     pub fn fatal(&self) -> Option<&str> {
-        self.error.as_deref()
+        self.conn_error.as_deref()
     }
 
-    /// The connection can carry another request: the preface was sent, this
-    /// stream finished cleanly, and the peer has not gone away.
+    pub fn opened_stream(&self) -> u32 {
+        self.stream_id
+    }
+
+    /// Another request can share this connection.
+    pub fn can_open(&self) -> bool {
+        self.preface_sent
+            && self.conn_error.is_none()
+            && !self.goaway
+            && self.next_stream < 0x7fff_ffff
+            && self.inflight() < self.max_streams
+    }
+
+    /// Queue a job on a connection whose preface is not on the wire yet.
+    pub fn accepting(&self) -> bool {
+        self.conn_error.is_none() && !self.goaway && (self.can_open() || !self.preface_sent)
+    }
+
+    pub fn busy(&self) -> bool {
+        self.conn_error.is_none() && self.streams.values().any(|stream| !stream.stream_done)
+    }
+
+    fn inflight(&self) -> usize {
+        self.streams.values().filter(|stream| !stream.stream_done).count()
+    }
+
+    /// The connection can be parked: preface sent, no incomplete stream, no error.
     pub fn can_reuse(&self) -> bool {
         self.preface_sent
-            && self.error.is_none()
+            && self.conn_error.is_none()
             && !self.goaway
-            && self.stream_done
-            && self.status != 0
             && self.next_stream < 0x7fff_ffff
+            && self.streams.values().all(|stream| {
+                stream.stream_done && stream.error.is_none() && stream.status != 0
+            })
     }
 
     /// Bytes for the next request. The first call on a connection includes the
     /// preface, SETTINGS, and a connection-level WINDOW_UPDATE. Later calls
     /// only send HEADERS on the next odd stream id.
     pub fn request_bytes(&mut self, url: &url::Url, ua: &str, extra: &[(String, String)]) -> Vec<u8> {
-        self.header_block.clear();
-        self.status = 0;
-        self.body.clear();
-        self.headers.clear();
-        self.headers_done = false;
-        self.stream_done = false;
-        self.body_decoded = false;
-        self.stream_taken = 0;
-        self.error = None;
-        if self.goaway {
-            self.error = Some("http2 connection is going away".into());
+        if self.goaway || self.conn_error.is_some() {
+            self.conn_error = Some("http2 connection is going away".into());
             return Vec::new();
         }
         let stream = self.next_stream;
         self.stream_id = stream;
         self.next_stream = stream.saturating_add(2);
+        self.streams.insert(stream, StreamState::new());
 
         let mut out = Vec::new();
         if !self.preface_sent {
@@ -114,6 +169,32 @@ impl H2Machine {
         }
         let block = self.encode_request(url, ua, extra);
         out.extend(frame(0x1, END_HEADERS | END_STREAM, stream, &block));
+        self.sync_focus();
+        out
+    }
+
+    /// Finished streams, removed so the connection can carry more.
+    pub fn drain_finished(&mut self) -> Vec<FinishedStream> {
+        let ids: Vec<u32> = self
+            .streams
+            .iter()
+            .filter(|(_, stream)| stream.stream_done)
+            .map(|(id, _)| *id)
+            .collect();
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            let Some(stream) = self.streams.remove(&id) else {
+                continue;
+            };
+            out.push(FinishedStream {
+                id,
+                status: stream.status,
+                headers: stream.headers,
+                body: stream.body,
+                error: stream.error,
+            });
+        }
+        self.sync_focus();
         out
     }
 
@@ -123,7 +204,7 @@ impl H2Machine {
 
     /// Feed plaintext. Returns control frames that must be written back.
     pub fn push(&mut self, data: &[u8]) -> Vec<u8> {
-        if self.error.is_some() {
+        if self.conn_error.is_some() {
             return Vec::new();
         }
         self.inbound.extend_from_slice(data);
@@ -136,7 +217,7 @@ impl H2Machine {
                 | ((self.inbound[1] as usize) << 8)
                 | self.inbound[2] as usize;
             if len > 2 * 1024 * 1024 {
-                self.error = Some("http2 frame too large".into());
+                self.conn_error = Some("http2 frame too large".into());
                 self.inbound.clear();
                 break;
             }
@@ -150,49 +231,49 @@ impl H2Machine {
             self.inbound.drain(..9 + len);
             match ty {
                 0x0 => {
-                    if self.stream_id != 0 && stream != self.stream_id {
-                        continue;
-                    }
                     let Some(data) = data_block(flags, &payload) else {
-                        self.error = Some("http2 bad data padding".into());
-                        break;
+                        self.fail_stream(stream, "http2 bad data padding");
+                        control.extend(rst(stream));
+                        continue;
                     };
-                    self.body.extend_from_slice(data);
-                    self.note_data(stream, payload.len(), &mut control);
-                    if flags & END_STREAM != 0 {
-                        self.stream_done = true;
+                    if let Some(state) = self.streams.get_mut(&stream) {
+                        state.body.extend_from_slice(data);
+                        if flags & END_STREAM != 0 {
+                            state.stream_done = true;
+                        }
                     }
+                    self.note_data(stream, payload.len(), &mut control);
                 }
                 0x1 => {
-                    if self.stream_id != 0 && stream != self.stream_id {
+                    let Some(block) = header_block(flags, &payload) else {
+                        self.fail_stream(stream, "http2 bad headers");
+                        control.extend(rst(stream));
+                        continue;
+                    };
+                    let end_headers = flags & END_HEADERS != 0;
+                    let end_stream = flags & END_STREAM != 0;
+                    if let Some(state) = self.streams.get_mut(&stream) {
+                        state.header_block.extend_from_slice(block);
+                        if end_stream {
+                            state.stream_done = true;
+                        }
+                    } else if stream != 0 {
                         continue;
                     }
-                    let Some(block) = header_block(flags, &payload) else {
-                        self.error = Some("http2 bad headers".into());
-                        break;
-                    };
-                    self.header_block.extend_from_slice(block);
-                    if flags & END_HEADERS != 0 {
-                        self.decode_headers();
-                    }
-                    if flags & END_STREAM != 0 {
-                        self.stream_done = true;
+                    if end_headers {
+                        self.decode_headers(stream);
                     }
                 }
                 0x9 => {
-                    if self.stream_id != 0 && stream != self.stream_id {
-                        continue;
+                    if let Some(state) = self.streams.get_mut(&stream) {
+                        state.header_block.extend_from_slice(&payload);
                     }
-                    self.header_block.extend_from_slice(&payload);
                     if flags & END_HEADERS != 0 {
-                        self.decode_headers();
+                        self.decode_headers(stream);
                     }
                 }
                 0x3 => {
-                    if stream == self.stream_id && !self.stream_done {
-                        self.error = Some("http2 stream reset".into());
-                        self.stream_done = true;
-                    }
+                    self.fail_stream(stream, "http2 stream reset");
                 }
                 0x4 => {
                     if flags & ACK == 0 {
@@ -207,20 +288,58 @@ impl H2Machine {
                 }
                 0x7 => {
                     self.goaway = true;
-                    if !self.stream_done {
-                        self.error = Some("http2 goaway before the response finished".into());
+                    let mut pending = false;
+                    for state in self.streams.values_mut() {
+                        if !state.stream_done {
+                            pending = true;
+                            state.error = Some("http2 goaway before the response finished".into());
+                            state.stream_done = true;
+                        }
+                    }
+                    if pending {
+                        self.conn_error = Some("http2 goaway before the response finished".into());
                     }
                 }
                 _ => {}
             }
-            if self.stream_done {
-                self.finish_body();
+            let done_ids: Vec<u32> = self
+                .streams
+                .iter()
+                .filter(|(_, state)| state.stream_done)
+                .map(|(id, _)| *id)
+                .collect();
+            for id in done_ids {
+                self.finish_body(id);
             }
-            if self.error.is_some() {
+            if self.conn_error.is_some() {
                 break;
             }
         }
+        self.sync_focus();
         control
+    }
+
+    fn fail_stream(&mut self, id: u32, message: &str) {
+        if let Some(state) = self.streams.get_mut(&id) {
+            if state.error.is_none() {
+                state.error = Some(message.into());
+            }
+            state.stream_done = true;
+        }
+    }
+
+    fn sync_focus(&mut self) {
+        if let Some(state) = self.streams.get(&self.stream_id) {
+            self.status = state.status;
+            self.headers_done = state.headers_done;
+            self.stream_done = state.stream_done;
+            self.headers.clone_from(&state.headers);
+            if state.stream_done {
+                self.body.clone_from(&state.body);
+            }
+        } else {
+            self.stream_done = true;
+        }
     }
 
     fn encode_request(&mut self, url: &url::Url, ua: &str, extra: &[(String, String)]) -> Vec<u8> {
@@ -275,6 +394,8 @@ impl H2Machine {
             ]);
             if id == 1 {
                 self.decoder.set_max_table_size(val as usize);
+            } else if id == 3 {
+                self.max_streams = (val as usize).min(LOCAL_STREAM_CAP);
             }
             i += 6;
         }
@@ -288,26 +409,36 @@ impl H2Machine {
             control.extend(frame(0x8, 0, 0, &inc.to_be_bytes()));
         }
         if stream != 0 {
-            self.stream_taken += n;
-            if self.stream_taken >= WINDOW_STEP {
-                let inc = self.stream_taken as u32;
-                self.stream_taken = 0;
-                control.extend(frame(0x8, 0, stream, &inc.to_be_bytes()));
+            if let Some(state) = self.streams.get_mut(&stream) {
+                state.stream_taken += n;
+                if state.stream_taken >= WINDOW_STEP {
+                    let inc = state.stream_taken as u32;
+                    state.stream_taken = 0;
+                    control.extend(frame(0x8, 0, stream, &inc.to_be_bytes()));
+                }
             }
         }
     }
 
-    fn decode_headers(&mut self) {
-        let block = std::mem::take(&mut self.header_block);
-        self.headers_done = true;
+    fn decode_headers(&mut self, stream: u32) {
+        let block = {
+            let Some(state) = self.streams.get_mut(&stream) else {
+                return;
+            };
+            state.headers_done = true;
+            std::mem::take(&mut state.header_block)
+        };
         match self.decoder.decode(&block) {
             Ok(list) => {
+                let Some(state) = self.streams.get_mut(&stream) else {
+                    return;
+                };
                 for (name, value) in list {
                     if name.as_slice() == b":status" {
-                        if self.status == 0 {
+                        if state.status == 0 {
                             if let Ok(text) = std::str::from_utf8(&value) {
                                 if let Ok(code) = text.parse::<u16>() {
-                                    self.status = code;
+                                    state.status = code;
                                 }
                             }
                         }
@@ -318,34 +449,42 @@ impl H2Machine {
                     }
                     let key = String::from_utf8_lossy(&name).to_ascii_lowercase();
                     let val = String::from_utf8_lossy(&value).into_owned();
-                    self.headers.push((key, val));
+                    state.headers.push((key, val));
                 }
-                if self.status == 0 && self.error.is_none() {
-                    self.error = Some("http2 response missing :status".into());
+                if state.status == 0 && state.error.is_none() {
+                    state.error = Some("http2 response missing :status".into());
+                    state.stream_done = true;
                 }
             }
             Err(_) => {
-                self.error = Some("http2 header decode failed".into());
+                self.conn_error = Some("http2 header decode failed".into());
             }
         }
     }
 
-    fn finish_body(&mut self) {
-        if self.body_decoded || !self.stream_done || !self.headers_done || self.error.is_some() {
+    fn finish_body(&mut self, stream: u32) {
+        let Some(state) = self.streams.get_mut(&stream) else {
+            return;
+        };
+        if state.body_decoded || !state.stream_done || !state.headers_done || state.error.is_some() {
             return;
         }
-        self.body_decoded = true;
-        let encoding = self
+        state.body_decoded = true;
+        let encoding = state
             .headers
             .iter()
             .find(|(name, _)| name == "content-encoding")
             .map(|(_, value)| value.clone());
         if let Some(encoding) = encoding {
-            if let Ok(out) = decode_full(Some(encoding.trim()), &self.body) {
-                self.body = out;
+            if let Ok(out) = decode_full(Some(encoding.trim()), &state.body) {
+                state.body = out;
             }
         }
     }
+}
+
+fn rst(stream: u32) -> Vec<u8> {
+    frame(0x3, 0, stream, &0u32.to_be_bytes())
 }
 
 pub fn frame(ty: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
@@ -539,6 +678,72 @@ mod tests {
         respond(&mut machine, "200", &[], b"two", false);
         assert_eq!(machine.body, b"two");
         assert!(machine.can_reuse());
+    }
+
+    fn respond_id(machine: &mut H2Machine, stream: u32, status: &str, body: &[u8]) {
+        let mut encoder = Encoder::new();
+        let block = encoder.encode([(b":status".as_slice(), status.as_bytes())]);
+        machine.push(&frame(0x1, END_HEADERS, stream, &block));
+        machine.push(&frame(0x0, END_STREAM, stream, body));
+    }
+
+    #[test]
+    fn two_streams_share_one_connection() {
+        let first_url = url::Url::parse("https://example.com/a").unwrap();
+        let second_url = url::Url::parse("https://example.com/b").unwrap();
+        let mut machine = H2Machine::new();
+        let first = machine.request_bytes(&first_url, "ua", &[]);
+        assert!(first.starts_with(PREFACE));
+        assert!(machine.can_open());
+        let second = machine.request_bytes(&second_url, "ua", &[]);
+        assert!(!second.starts_with(PREFACE));
+        assert_eq!(frames_of(&second), vec![(0x1, 3)]);
+        assert!(!machine.can_open() || machine.inflight() == 2);
+        respond_id(&mut machine, 3, "200", b"two");
+        respond_id(&mut machine, 1, "200", b"one");
+        let mut done = machine.drain_finished();
+        done.sort_by_key(|stream| stream.id);
+        assert_eq!(done.len(), 2);
+        assert_eq!(done[0].id, 1);
+        assert_eq!(done[0].body, b"one");
+        assert!(done[0].error.is_none());
+        assert_eq!(done[1].id, 3);
+        assert_eq!(done[1].body, b"two");
+        assert!(machine.fatal().is_none());
+        assert!(machine.can_reuse());
+        assert!(machine.can_open());
+    }
+
+    #[test]
+    fn reset_leaves_the_other_stream_open() {
+        let first_url = url::Url::parse("https://example.com/a").unwrap();
+        let second_url = url::Url::parse("https://example.com/b").unwrap();
+        let mut machine = H2Machine::new();
+        let _ = machine.request_bytes(&first_url, "ua", &[]);
+        let _ = machine.request_bytes(&second_url, "ua", &[]);
+        machine.push(&frame(0x3, 0, 1, &0u32.to_be_bytes()));
+        respond_id(&mut machine, 3, "200", b"ok");
+        let done = machine.drain_finished();
+        let reset = done.iter().find(|stream| stream.id == 1).unwrap();
+        let live = done.iter().find(|stream| stream.id == 3).unwrap();
+        assert!(reset.error.as_deref().unwrap().contains("reset"));
+        assert_eq!(live.body, b"ok");
+        assert!(live.error.is_none());
+        assert!(machine.fatal().is_none());
+        assert!(machine.can_reuse());
+    }
+
+    #[test]
+    fn peer_stream_limit_is_capped_at_eight() {
+        let url = url::Url::parse("https://example.com/a").unwrap();
+        let mut machine = H2Machine::new();
+        let _ = machine.request_bytes(&url, "ua", &[]);
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&3u16.to_be_bytes());
+        payload.extend_from_slice(&1u32.to_be_bytes());
+        let ack = machine.push(&frame(0x4, 0, 0, &payload));
+        assert_eq!(ack, H2Machine::settings_ack());
+        assert!(!machine.can_open());
     }
 
     #[test]
