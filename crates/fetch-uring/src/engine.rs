@@ -173,6 +173,7 @@ pub struct UringEngine {
     shards: Vec<ShardHandle>,
     dns: DnsCache,
     tls: Arc<ClientConfig>,
+    h3: crate::h3::H3Pool,
 }
 
 struct ShardHandle {
@@ -264,6 +265,7 @@ impl UringEngine {
             shards: handles,
             dns: DnsCache::new(),
             tls,
+            h3: crate::h3::H3Pool::new(),
         })
     }
 
@@ -302,7 +304,19 @@ impl Fetcher for UringEngine {
                 .ok_or_else(|| CrawlError::InvalidUrl(current.clone()))?;
             let port = url.port_or_known_default().unwrap_or(80);
             let addrs = race_addrs(&self.dns.resolve(host, port).await?);
-            let page = self.roundtrip(&req, url, addrs).await?;
+            let page = if url.scheme() == "https" {
+                if let Some(page) = self.h3.try_fetch(&req, &url, &addrs).await {
+                    page
+                } else {
+                    let page = self.roundtrip(&req, url.clone(), addrs.clone()).await?;
+                    if let Some(host) = url.host_str() {
+                        self.h3.note(host, &page.headers, &addrs);
+                    }
+                    page
+                }
+            } else {
+                self.roundtrip(&req, url, addrs).await?
+            };
             if let Some(next) = crawl4rs_core::redirect_location(page.status, &page.headers, &current) {
                 current = next;
                 continue;
@@ -897,6 +911,11 @@ fn dial(addr: SocketAddr) -> io::Result<(RawFd, SockAddr)> {
     let sock = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
     sock.set_nonblocking(true)?;
     sock.set_nodelay(true)?;
+    // A large receive window lets the server put a small page in the first
+    // flight. The default autotune window starts too small and the next
+    // flight waits out a full RTT.
+    let _ = sock.set_recv_buffer_size(256 * 1024);
+    let _ = sock.set_send_buffer_size(256 * 1024);
     let sa = SockAddr::from(addr);
     let fd = sock.as_raw_fd();
     quickack(fd);
@@ -1265,8 +1284,9 @@ fn pump_conn(shard: &mut Shard, slot: u32) {
             !conn.out_buf.is_empty() && conn.out_off < conn.out_buf.len() && !conn.send_on
         };
         if send_now {
+            // The response can already be sitting in the socket while this
+            // ACK or request is queued. Post the recv in the same submit.
             arm_send_buf(shard, slot);
-            return;
         }
         let flush = {
             let conn = shard.conns[slot as usize].as_ref().unwrap();
@@ -1361,10 +1381,13 @@ fn arm_send_buf(shard: &mut Shard, slot: u32) {
 }
 
 fn arm_recv(shard: &mut Shard, slot: u32) {
+    // Multishot stays armed across TLS records. Single-shot left a gap after
+    // every record, and books.toscrape.com then withheld the rest of the body
+    // until the next ACK round-trip.
     let use_multi = shard.provided
         && shard.conns[slot as usize]
             .as_ref()
-            .is_some_and(|c| c.tls.is_none() && !c.ktls);
+            .is_some_and(|c| !c.ktls);
     let Some(conn) = shard.conns[slot as usize].as_mut() else {
         return;
     };
@@ -1389,6 +1412,7 @@ fn arm_recv(shard: &mut Shard, slot: u32) {
             .user_data(ud);
         let _ = push_sq(&mut shard.ring, &op);
     }
+    let _ = shard.ring.submit();
 }
 
 fn on_send(shard: &mut Shard, slot: u32, n: usize) {
@@ -1448,6 +1472,13 @@ fn on_recv(shard: &mut Shard, slot: u32, n: usize, flags: u32) {
         fail(shard, slot, io::Error::other(msg));
         return;
     }
+    // TCP_QUICKACK is one-shot. A multishot recv stays armed, so without this
+    // the second window of a cleartext body waits out delayed ACK.
+    if let Some(conn) = shard.conns[slot as usize].as_mut() {
+        if conn.fd >= 0 {
+            quickack(conn.fd);
+        }
+    }
     let bytes = if let Some(id) = buffer_id(flags) {
         let start = id as usize * shard.buf_len;
         let end = start + n.min(shard.buf_len);
@@ -1459,6 +1490,7 @@ fn on_recv(shard: &mut Shard, slot: u32, n: usize, flags: u32) {
                 .build()
                 .user_data(pack(u32::MAX, 0, OP_PROVIDE));
             let _ = push_sq(&mut shard.ring, &op);
+            let _ = shard.ring.submit();
         }
         copied
     } else {
@@ -1788,6 +1820,7 @@ fn recycle_provided(shard: &mut Shard, id: u16) {
             .build()
             .user_data(pack(u32::MAX, 0, OP_PROVIDE));
         let _ = push_sq(&mut shard.ring, &op);
+        let _ = shard.ring.submit();
     }
 }
 

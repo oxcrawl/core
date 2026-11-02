@@ -7,10 +7,11 @@ use base64::Engine;
 use crawl4rs_core::{BrowserConfig, CrawlError, FetchRequest, FetchedPage};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::process::{Child, Command};
 use tokio::time::timeout;
@@ -45,17 +46,26 @@ impl BrowserFactory for CdpFactory {
             CrawlError::fetch("chromium not found on PATH; use fetch_mode=http")
         })?;
         let port = free_port().await?;
-        let mut cmd = Command::new(binary);
+        let profile = std::env::temp_dir().join(format!("crawl4rs-chrome-{port}"));
+        let _ = std::fs::create_dir_all(&profile);
+        let mut cmd = Command::new(&binary);
         cmd.arg(format!("--remote-debugging-port={port}"))
-            .arg("--headless=new")
+            .arg("--remote-allow-origins=*")
             .arg("--disable-gpu")
             .arg("--disable-dev-shm-usage")
-            .arg(format!("--window-size={},{}", cfg.viewport_width, cfg.viewport_height))
+            .arg("--disable-extensions")
+            .arg("--no-first-run")
+            .arg("--no-default-browser-check")
+            .arg(format!("--user-data-dir={}", profile.display()))
+            .arg(format!(
+                "--window-size={},{}",
+                cfg.viewport_width, cfg.viewport_height
+            ))
             .arg(format!("--user-agent={}", cfg.user_agent))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
-        if !cfg.headless {
+        if cfg.headless {
             cmd.arg("--headless=new");
         }
         let mut child = cmd
@@ -63,14 +73,48 @@ impl BrowserFactory for CdpFactory {
             .map_err(|err| CrawlError::fetch(format!("spawn chromium: {err}")))?;
         let stderr = child.stderr.take();
         wait_devtools(stderr, port).await?;
-        let ws = tab_websocket(port).await?;
-        let (socket, _) = connect_async(&ws)
+        let browser_ws = browser_websocket(port).await?;
+        let (mut socket, _) = connect_async(&browser_ws)
             .await
             .map_err(|err| CrawlError::fetch(format!("cdp websocket: {err}")))?;
+        let mut next_id = 1i64;
+        let mut events = VecDeque::new();
+        let created = cdp_call(
+            &mut socket,
+            &mut next_id,
+            &mut events,
+            None,
+            "Target.createTarget",
+            json!({"url": "about:blank"}),
+        )
+        .await?;
+        let target_id = created["result"]["targetId"]
+            .as_str()
+            .ok_or_else(|| CrawlError::fetch("cdp createTarget missing targetId"))?
+            .to_string();
+        let attached = cdp_call(
+            &mut socket,
+            &mut next_id,
+            &mut events,
+            None,
+            "Target.attachToTarget",
+            json!({"targetId": target_id, "flatten": true}),
+        )
+        .await?;
+        let session_id = attached["result"]["sessionId"]
+            .as_str()
+            .ok_or_else(|| CrawlError::fetch("cdp attachToTarget missing sessionId"))?
+            .to_string();
         Ok(Box::new(CdpSession {
             child,
             socket,
-            next_id: 1,
+            next_id,
+            session_id,
+            events,
+            loaded: false,
+            status: 0,
+            final_url: String::new(),
+            headers: Vec::new(),
         }))
     }
 }
@@ -79,6 +123,12 @@ struct CdpSession {
     child: Child,
     socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
     next_id: i64,
+    session_id: String,
+    events: VecDeque<Value>,
+    loaded: bool,
+    status: u16,
+    final_url: String,
+    headers: Vec<(String, String)>,
 }
 
 impl Drop for CdpSession {
@@ -90,8 +140,14 @@ impl Drop for CdpSession {
 #[async_trait]
 impl BrowserSession for CdpSession {
     async fn go(&mut self, req: &FetchRequest) -> Result<FetchedPage, CrawlError> {
+        self.loaded = false;
+        self.status = 0;
+        self.final_url.clear();
+        self.headers.clear();
+        self.events.clear();
         self.call("Page.enable", json!({})).await?;
         self.call("Runtime.enable", json!({})).await?;
+        self.call("Network.enable", json!({})).await?;
         for (name, value) in &req.cookies {
             let _ = self
                 .call(
@@ -139,11 +195,22 @@ impl BrowserSession for CdpSession {
         } else {
             None
         };
+        let status = if self.status == 0 { 200 } else { self.status };
+        let final_url = if self.final_url.is_empty() {
+            req.url.clone()
+        } else {
+            self.final_url.clone()
+        };
+        let headers = if self.headers.is_empty() {
+            vec![("content-type".into(), "text/html".into())]
+        } else {
+            self.headers.clone()
+        };
         Ok(FetchedPage {
             url: req.url.clone(),
-            final_url: req.url.clone(),
-            status: 200,
-            headers: vec![("content-type".into(), "text/html".into())],
+            final_url,
+            status,
+            headers,
             body: html.into_bytes(),
             early_links: Vec::new(),
             screenshot,
@@ -155,57 +222,108 @@ impl BrowserSession for CdpSession {
 
 impl CdpSession {
     async fn call(&mut self, method: &str, params: Value) -> Result<Value, CrawlError> {
-        let id = self.next_id;
-        self.next_id += 1;
-        let payload = json!({"id": id, "method": method, "params": params});
-        self.socket
-            .send(Message::Text(payload.to_string().into()))
-            .await
-            .map_err(|err| CrawlError::fetch(err.to_string()))?;
-        let deadline = Duration::from_secs(20);
-        timeout(deadline, async {
-            while let Some(message) = self.socket.next().await {
-                let message = message.map_err(|err| CrawlError::fetch(err.to_string()))?;
-                let text = match message {
-                    Message::Text(text) => text.to_string(),
-                    Message::Binary(bin) => String::from_utf8_lossy(&bin).into_owned(),
-                    _ => continue,
-                };
-                let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-                if value.get("id").and_then(|v| v.as_i64()) == Some(id) {
-                    if let Some(error) = value.get("error") {
-                        return Err(CrawlError::fetch(error.to_string()));
+        let session = self.session_id.clone();
+        let value = cdp_call(
+            &mut self.socket,
+            &mut self.next_id,
+            &mut self.events,
+            Some(session.as_str()),
+            method,
+            params,
+        )
+        .await?;
+        self.drain_notes();
+        Ok(value)
+    }
+
+    fn drain_notes(&mut self) {
+        let pending: Vec<Value> = self.events.iter().cloned().collect();
+        for value in pending {
+            self.note(&value);
+        }
+    }
+
+    fn note(&mut self, value: &Value) {
+        let method = value.get("method").and_then(|m| m.as_str()).unwrap_or("");
+        if method == "Page.loadEventFired"
+            || method == "Page.frameStoppedLoading"
+            || method == "Page.domContentEventFired"
+        {
+            self.loaded = true;
+        }
+        if method == "Network.responseReceived" {
+            let params = &value["params"];
+            let kind = params["type"].as_str().unwrap_or("");
+            if kind == "Document" {
+                if let Some(status) = params["response"]["status"].as_u64() {
+                    self.status = status as u16;
+                }
+                if let Some(url) = params["response"]["url"].as_str() {
+                    if !url.is_empty() && url != "about:blank" {
+                        self.final_url = url.to_string();
                     }
-                    return Ok(value);
+                }
+                if let Some(map) = params["response"]["headers"].as_object() {
+                    self.headers = map
+                        .iter()
+                        .map(|(k, v)| {
+                            (
+                                k.to_ascii_lowercase(),
+                                v.as_str().unwrap_or("").to_string(),
+                            )
+                        })
+                        .collect();
                 }
             }
-            Err(CrawlError::fetch("cdp socket closed"))
-        })
-        .await
-        .map_err(|_| CrawlError::fetch("cdp timeout"))?
+        }
     }
 
     async fn wait_load(&mut self, budget: Duration) -> Result<(), CrawlError> {
+        self.drain_notes();
+        if self.loaded {
+            return Ok(());
+        }
+        let session = self.session_id.clone();
         timeout(budget, async {
-            while let Some(message) = self.socket.next().await {
-                let message = message.map_err(|err| CrawlError::fetch(err.to_string()))?;
-                let Message::Text(text) = message else { continue };
-                if text.contains("Page.loadEventFired") || text.contains("Page.frameStoppedLoading") {
+            loop {
+                if let Some(value) = self.events.pop_front() {
+                    self.note(&value);
+                    if self.loaded {
+                        return Ok(());
+                    }
+                    continue;
+                }
+                let value = read_cdp(&mut self.socket).await?;
+                if value.get("id").is_some() {
+                    continue;
+                }
+                if let Some(sid) = value.get("sessionId").and_then(|v| v.as_str()) {
+                    if sid != session {
+                        continue;
+                    }
+                }
+                self.note(&value);
+                if self.loaded {
                     return Ok(());
                 }
             }
-            Err(CrawlError::fetch("cdp closed before load"))
         })
         .await
         .map_err(|_| CrawlError::fetch("load timeout"))?
     }
 
     async fn wait_selector(&mut self, selector: &str, budget: Duration) -> Result<(), CrawlError> {
-        let expr = format!("document.querySelector({}) !== null", serde_json::to_string(selector).unwrap_or_else(|_| "\"\"".into()));
+        let expr = format!(
+            "document.querySelector({}) !== null",
+            serde_json::to_string(selector).unwrap_or_else(|_| "\"\"".into())
+        );
         let start = std::time::Instant::now();
         while start.elapsed() < budget {
             let value = self
-                .call("Runtime.evaluate", json!({"expression": expr, "returnByValue": true}))
+                .call(
+                    "Runtime.evaluate",
+                    json!({"expression": expr, "returnByValue": true}),
+                )
                 .await?;
             if value["result"]["result"]["value"].as_bool() == Some(true) {
                 return Ok(());
@@ -214,6 +332,74 @@ impl CdpSession {
         }
         Err(CrawlError::fetch(format!("wait_for timed out: {selector}")))
     }
+}
+
+async fn cdp_call(
+    socket: &mut WebSocketStream<MaybeTlsStream<TcpStream>>,
+    next_id: &mut i64,
+    events: &mut VecDeque<Value>,
+    session_id: Option<&str>,
+    method: &str,
+    params: Value,
+) -> Result<Value, CrawlError> {
+    let id = *next_id;
+    *next_id += 1;
+    let mut payload = json!({"id": id, "method": method, "params": params});
+    if let Some(session_id) = session_id {
+        payload["sessionId"] = json!(session_id);
+    }
+    socket
+        .send(Message::Text(payload.to_string().into()))
+        .await
+        .map_err(|err| CrawlError::fetch(err.to_string()))?;
+    let deadline = Duration::from_secs(20);
+    timeout(deadline, async {
+        let mut held = VecDeque::new();
+        while let Some(value) = events.pop_front() {
+            if value.get("id").and_then(|v| v.as_i64()) == Some(id) {
+                while let Some(item) = held.pop_back() {
+                    events.push_front(item);
+                }
+                if let Some(error) = value.get("error") {
+                    return Err(CrawlError::fetch(error.to_string()));
+                }
+                return Ok(value);
+            }
+            held.push_back(value);
+        }
+        while let Some(item) = held.pop_back() {
+            events.push_front(item);
+        }
+        loop {
+            let value = read_cdp(socket).await?;
+            if value.get("id").and_then(|v| v.as_i64()) == Some(id) {
+                if let Some(error) = value.get("error") {
+                    return Err(CrawlError::fetch(error.to_string()));
+                }
+                return Ok(value);
+            }
+            if value.get("method").is_some() {
+                events.push_back(value);
+            }
+        }
+    })
+    .await
+    .map_err(|_| CrawlError::fetch("cdp timeout"))?
+}
+
+async fn read_cdp(
+    socket: &mut WebSocketStream<MaybeTlsStream<TcpStream>>,
+) -> Result<Value, CrawlError> {
+    while let Some(message) = socket.next().await {
+        let message = message.map_err(|err| CrawlError::fetch(err.to_string()))?;
+        let text = match message {
+            Message::Text(text) => text.to_string(),
+            Message::Binary(bin) => String::from_utf8_lossy(&bin).into_owned(),
+            _ => continue,
+        };
+        return Ok(serde_json::from_str(&text).unwrap_or(Value::Null));
+    }
+    Err(CrawlError::fetch("cdp socket closed"))
 }
 
 fn decode_data(value: &Value) -> Option<Vec<u8>> {
@@ -233,7 +419,10 @@ async fn free_port() -> Result<u16, CrawlError> {
     Ok(port)
 }
 
-async fn wait_devtools(stderr: Option<tokio::process::ChildStderr>, port: u16) -> Result<(), CrawlError> {
+async fn wait_devtools(
+    stderr: Option<tokio::process::ChildStderr>,
+    port: u16,
+) -> Result<(), CrawlError> {
     let Some(stderr) = stderr else {
         tokio::time::sleep(Duration::from_millis(200)).await;
         return Ok(());
@@ -251,39 +440,144 @@ async fn wait_devtools(stderr: Option<tokio::process::ChildStderr>, port: u16) -
     match result {
         Ok(inner) => inner,
         Err(_) => {
-            // The port may still be open even if the banner was missed.
             let _ = port;
             Ok(())
         }
     }
 }
 
-async fn tab_websocket(port: u16) -> Result<String, CrawlError> {
-    let url = format!("http://127.0.0.1:{port}/json/new");
-    let mut stream = TcpStream::connect(format!("127.0.0.1:{port}"))
-        .await
-        .map_err(|err| CrawlError::fetch(format!("devtools http: {err}")))?;
-    let req = format!("PUT /json/new HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    stream
-        .write_all(req.as_bytes())
-        .await
-        .map_err(|err| CrawlError::Io(err))?;
-    let mut buf = Vec::new();
-    stream
-        .read_to_end(&mut buf)
-        .await
-        .map_err(|err| CrawlError::Io(err))?;
-    let text = String::from_utf8_lossy(&buf);
-    let json_start = text.find('{').ok_or_else(|| CrawlError::fetch(format!("devtools list: {text}")))?;
+async fn browser_websocket(port: u16) -> Result<String, CrawlError> {
+    let text = devtools_get(port, "/json/version").await?;
+    let json_start = text
+        .find('{')
+        .ok_or_else(|| CrawlError::fetch(format!("devtools version: {text}")))?;
     let value: Value = serde_json::from_str(&text[json_start..])
         .map_err(|err| CrawlError::fetch(format!("devtools json: {err}")))?;
     value["webSocketDebuggerUrl"]
         .as_str()
         .map(|s| s.to_string())
-        .ok_or_else(|| CrawlError::fetch("missing webSocketDebuggerUrl"))
-        .or_else(|_| {
-            let _ = url;
-            Err(CrawlError::fetch("missing webSocketDebuggerUrl"))
-        })
+        .ok_or_else(|| CrawlError::fetch("missing browser webSocketDebuggerUrl"))
+}
+
+async fn devtools_get(port: u16, path: &str) -> Result<String, CrawlError> {
+    let mut last = CrawlError::fetch("devtools http closed");
+    for _ in 0..25 {
+        match read_devtools(port, path).await {
+            Ok(body) => return Ok(body),
+            Err(err) => {
+                last = err;
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+        }
+    }
+    Err(last)
+}
+
+/// Chrome answers `/json/version` with `Content-Length` and then leaves the
+/// socket open. Reading until EOF never returns.
+async fn read_devtools(port: u16, path: &str) -> Result<String, CrawlError> {
+    let mut stream = timeout(Duration::from_secs(2), TcpStream::connect(format!("127.0.0.1:{port}")))
+        .await
+        .map_err(|_| CrawlError::fetch("devtools http timeout"))?
+        .map_err(|err| CrawlError::fetch(format!("devtools http: {err}")))?;
+    let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    stream
+        .write_all(req.as_bytes())
+        .await
+        .map_err(|err| CrawlError::Io(err))?;
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let split = loop {
+        let n = timeout(Duration::from_secs(2), stream.read(&mut tmp))
+            .await
+            .map_err(|_| CrawlError::fetch("devtools http timeout"))?
+            .map_err(|err| CrawlError::Io(err))?;
+        if n == 0 {
+            return Err(CrawlError::fetch("devtools http closed"));
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        if buf.len() > 64 * 1024 {
+            return Err(CrawlError::fetch("devtools http header too large"));
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..split]);
+    let status_ok = head.lines().next().is_some_and(|line| line.contains(" 200 "));
+    if !status_ok {
+        return Err(CrawlError::fetch(format!("devtools http: {head}")));
+    }
+    let length = head.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        if name.eq_ignore_ascii_case("content-length") {
+            value.trim().parse::<usize>().ok()
+        } else {
+            None
+        }
+    });
+    let mut body = buf[split + 4..].to_vec();
+    if let Some(length) = length {
+        while body.len() < length {
+            let n = timeout(Duration::from_secs(2), stream.read(&mut tmp))
+                .await
+                .map_err(|_| CrawlError::fetch("devtools http timeout"))?
+                .map_err(|err| CrawlError::Io(err))?;
+            if n == 0 {
+                break;
+            }
+            body.extend_from_slice(&tmp[..n]);
+        }
+        body.truncate(length);
+    }
+    Ok(String::from_utf8_lossy(&body).into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pool::BrowserPool;
+    use std::sync::Arc;
+
+    fn request(url: &str) -> FetchRequest {
+        FetchRequest {
+            url: url.to_string(),
+            timeout: Duration::from_secs(25),
+            user_agent: crawl4rs_core::default_user_agent(),
+            headers: Vec::new(),
+            proxy: None,
+            prefetch: false,
+            http2_prior_knowledge: false,
+            screenshot: false,
+            pdf: false,
+            js_code: None,
+            wait_for: None,
+            session_id: None,
+            cookies: Vec::new(),
+            browser: BrowserConfig::default(),
+        }
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn leaves_about_blank_and_reuses_one_chrome() {
+        if find_browser().is_none() {
+            return;
+        }
+        let pool = BrowserPool::new(Arc::new(CdpFactory));
+        let first = pool
+            .run(&request("https://example.com/"))
+            .await
+            .expect("first navigation");
+        let html = String::from_utf8_lossy(&first.body);
+        assert!(html.contains("Example Domain"), "{html}");
+        assert!(!first.final_url.starts_with("about:"), "{}", first.final_url);
+        assert_eq!(first.status, 200);
+        let second = pool
+            .run(&request("https://example.com/"))
+            .await
+            .expect("second navigation");
+        assert!(String::from_utf8_lossy(&second.body).contains("Example Domain"));
+        assert_eq!(pool.len().await, 1);
+    }
 }

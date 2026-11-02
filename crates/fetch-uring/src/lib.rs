@@ -5,6 +5,7 @@
 
 mod engine;
 mod h2;
+mod h3;
 mod http1;
 mod ktls;
 
@@ -417,6 +418,122 @@ mod tests {
             text.contains("goaway") || text.contains("http2"),
             "{text}"
         );
+        drop(engine);
+    }
+
+    #[tokio::test]
+    async fn http_307_reuses_the_https_connection() {
+        let (client, server) = local_tls(vec![b"http/1.1".to_vec()]);
+        let https = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let https_port = https.local_addr().unwrap().port();
+        let https_accepts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let https_count = https_accepts.clone();
+        let acceptor = tokio_rustls::TlsAcceptor::from(server);
+        tokio::spawn(async move {
+            loop {
+                let Ok((sock, _)) = https.accept().await else { break };
+                https_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(tls) = acceptor.accept(sock).await else { return };
+                    let io = hyper_util::rt::TokioIo::new(tls);
+                    let svc = hyper::service::service_fn(|_req: hyper::Request<hyper::body::Incoming>| async move {
+                        let response = hyper::Response::builder()
+                            .status(200)
+                            .header("x-from", "https")
+                            .body(http_body_util::Full::new(hyper::body::Bytes::from_static(b"secure")))
+                            .unwrap();
+                        Ok::<_, std::convert::Infallible>(response)
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(io, svc)
+                        .await;
+                });
+            }
+        });
+        let http = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let http_port = http.local_addr().unwrap().port();
+        let http_accepts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let http_count = http_accepts.clone();
+        thread::spawn(move || {
+            for _ in 0..4 {
+                let Ok((mut sock, _)) = http.accept() else { break };
+                http_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                sock.set_read_timeout(Some(Duration::from_secs(2))).ok();
+                let mut buf = [0u8; 2048];
+                for _ in 0..2 {
+                    let Ok(n) = sock.read(&mut buf) else { break };
+                    if n == 0 {
+                        break;
+                    }
+                    let body = format!(
+                        "HTTP/1.1 307 Temporary Redirect\r\nLocation: https://127.0.0.1:{https_port}/\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"
+                    );
+                    if sock.write_all(body.as_bytes()).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        let engine = UringEngine::spawn_with_tls(1, false, client).unwrap();
+        let mut request = req(format!("http://127.0.0.1:{http_port}/start"));
+        request.timeout = Duration::from_secs(5);
+        let page = engine
+            .fetch(request)
+            .await
+            .unwrap_or_else(|err| panic!("redirect: {err}"));
+        assert_eq!(page.status, 200);
+        assert_eq!(page.body, b"secure");
+        assert!(page.final_url.starts_with("https://"), "{}", page.final_url);
+        assert_eq!(page.header("x-from"), Some("https"));
+        let mut again_req = req(format!("http://127.0.0.1:{http_port}/start"));
+        again_req.timeout = Duration::from_secs(5);
+        let again = engine
+            .fetch(again_req)
+            .await
+            .unwrap_or_else(|err| panic!("redirect reuse: {err}"));
+        assert_eq!(again.body, b"secure");
+        assert_eq!(http_accepts.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(https_accepts.load(std::sync::atomic::Ordering::SeqCst), 1);
+        drop(engine);
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn live_warm_h2_phase() {
+        let urls = [
+            "https://example.com/",
+            "https://httpbin.org/html",
+            "https://quotes.toscrape.com/",
+            "https://books.toscrape.com/",
+            "http://books.toscrape.com/",
+        ];
+        let engine = UringEngine::spawn(1, false).unwrap();
+        for url in urls {
+            for sample in 0..6 {
+                let started = std::time::Instant::now();
+                let page = engine.fetch(req(url.to_string())).await;
+                let label = if sample == 0 { "cold" } else { "warm" };
+                match page {
+                    Ok(page) => {
+                        let alt = page
+                            .headers
+                            .iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case("alt-svc"))
+                            .map(|(_, v)| v.as_str())
+                            .unwrap_or("-");
+                        eprintln!(
+                            "live {label} url={url} status={} final={} bytes={} ms={} alt={alt}",
+                            page.status,
+                            page.final_url,
+                            page.body.len(),
+                            started.elapsed().as_millis()
+                        );
+                    }
+                    Err(err) => eprintln!("live {label} url={url} err={err}"),
+                }
+            }
+        }
         drop(engine);
     }
 }
