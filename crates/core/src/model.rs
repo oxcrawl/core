@@ -180,24 +180,251 @@ pub fn redirect_location(status: u16, headers: &[(String, String)], base: &str) 
     base.join(loc.trim()).ok().map(|u| u.to_string())
 }
 
-/// Classify obvious interstitials. This is status and marker matching, not a bypass.
+/// Why this response cannot be used. A real article is not blocked just because
+/// it mentions captcha, and a 403 that still carries the page is kept.
+/// 429 and empty or challenge-only bodies are the failures.
 pub fn block_reason(status: u16, body: &[u8]) -> Option<&'static str> {
-    if matches!(status, 403 | 429 | 503) {
-        return Some("http-status");
+    if status == 429 {
+        return Some("HTTP 429 Too Many Requests");
     }
-    let sample = &body[..body.len().min(16 * 1024)];
-    const NEEDLES: &[(&[u8], &str)] = &[
-        (b"cf-browser-verification", "cloudflare"),
-        (b"Just a moment", "cloudflare"),
-        (b"Attention Required", "cloudflare"),
-        (b"captcha", "captcha"),
+    if looks_like_data(body) || usable_content(body) {
+        return None;
+    }
+    challenge_reason(body).or(Some("Near-empty content"))
+}
+
+/// Visible text long enough to keep, or a content tag that actually has text.
+pub fn usable_content(body: &[u8]) -> bool {
+    let cleaned = strip_embedded(body);
+    let mut text = visible_text(&cleaned);
+    for phrase in [
+        "Pardon Our Interruption",
+        "blocked by network security",
+        "Sucuri WebSite Firewall",
+        "Incapsula incident ID",
+    ] {
+        text = remove_ci(&text, phrase);
+    }
+    let trimmed = text.trim();
+    if trimmed.chars().count() >= 50 {
+        return true;
+    }
+    !trimmed.is_empty() && has_content_tag(&cleaned)
+}
+
+fn remove_ci(hay: &str, needle: &str) -> String {
+    let lower = hay.to_ascii_lowercase();
+    let target = needle.to_ascii_lowercase();
+    let mut out = String::new();
+    let mut i = 0;
+    let bytes = hay.as_bytes();
+    while i < bytes.len() {
+        if lower[i..].starts_with(&target) {
+            i += needle.len();
+            continue;
+        }
+        let ch = hay[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn looks_like_data(body: &[u8]) -> bool {
+    let trimmed = trim_ascii(body);
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed[0] == b'{' || trimmed[0] == b'[' {
+        return true;
+    }
+    if starts_ci(trimmed, b"<?xml") {
+        return true;
+    }
+    let head = &trimmed[..trimmed.len().min(800)];
+    find_ci(head, b"<pre").is_some() && (find_ci(head, b"{").is_some() || find_ci(head, b"[").is_some())
+}
+
+fn challenge_reason(body: &[u8]) -> Option<&'static str> {
+    let sample = &body[..body.len().min(200_000)];
+    if find_ci(sample, b"Pardon Our Interruption").is_some() {
+        return Some("Akamai challenge (Pardon Our Interruption)");
+    }
+    if akamai_reference(sample) {
+        return Some("Akamai block (Reference #)");
+    }
+    if find_ci(sample, b"challenge-form").is_some() && find_ci(sample, b"__cf_chl_f_tk=").is_some() {
+        return Some("Cloudflare challenge form");
+    }
+    if cf_error_code(sample) {
+        return Some("Cloudflare firewall block");
+    }
+    if find_ci(sample, b"/cdn-cgi/challenge-platform/").is_some() && find_ci(sample, b"orchestrate").is_some()
+    {
+        return Some("Cloudflare JS challenge");
+    }
+    if find_ci(sample, b"window._pxAppId").is_some() {
+        return Some("PerimeterX block");
+    }
+    if find_ci(sample, b"captcha.px-cdn.net").is_some() {
+        return Some("PerimeterX captcha");
+    }
+    if find_ci(sample, b"captcha-delivery.com").is_some() {
+        return Some("DataDome captcha");
+    }
+    if find_ci(sample, b"_Incapsula_Resource").is_some() {
+        return Some("Imperva/Incapsula block");
+    }
+    if find_ci(sample, b"Incapsula incident ID").is_some() {
+        return Some("Imperva/Incapsula incident");
+    }
+    if find_ci(sample, b"Sucuri WebSite Firewall").is_some() {
+        return Some("Sucuri firewall block");
+    }
+    if find_ci(sample, b"KPSDK.scriptStart").is_some() && find_ci(sample, b"KPSDK.now()").is_some() {
+        return Some("Kasada challenge");
+    }
+    if find_ci(sample, b"blocked by network security").is_some() {
+        return Some("Network security block");
+    }
+    None
+}
+
+fn akamai_reference(hay: &[u8]) -> bool {
+    let needle = b"reference #";
+    let mut rest = hay;
+    while let Some(pos) = find_ci(rest, needle) {
+        if akamai_tail(&rest[pos + needle.len()..]) {
+            return true;
+        }
+        rest = &rest[pos + needle.len()..];
+    }
+    false
+}
+
+fn akamai_tail(mut s: &[u8]) -> bool {
+    while s.first().is_some_and(|b| b.is_ascii_whitespace()) {
+        s = &s[1..];
+    }
+    let (digits, s) = take_while(s, |b| b.is_ascii_digit());
+    if digits == 0 || !s.starts_with(b".") {
+        return false;
+    }
+    let (hex, s) = take_while(&s[1..], |b| b.is_ascii_hexdigit());
+    if hex == 0 || !s.starts_with(b".") {
+        return false;
+    }
+    let (digits, s) = take_while(&s[1..], |b| b.is_ascii_digit());
+    if digits == 0 || !s.starts_with(b".") {
+        return false;
+    }
+    let (hex, _) = take_while(&s[1..], |b| b.is_ascii_hexdigit());
+    hex > 0
+}
+
+fn cf_error_code(hay: &[u8]) -> bool {
+    let needle = b"cf-error-code";
+    let mut rest = hay;
+    while let Some(pos) = find_ci(rest, needle) {
+        let after = &rest[pos + needle.len()..];
+        let window = &after[..after.len().min(48)];
+        if window.windows(4).any(|w| w.iter().all(|b| b.is_ascii_digit())) {
+            return true;
+        }
+        rest = &rest[pos + needle.len()..];
+    }
+    false
+}
+
+fn take_while(s: &[u8], pred: impl Fn(u8) -> bool) -> (usize, &[u8]) {
+    let n = s.iter().take_while(|b| pred(**b)).count();
+    (n, &s[n..])
+}
+
+fn has_content_tag(html: &[u8]) -> bool {
+    const TAGS: &[&[u8]] = &[
+        b"article", b"section", b"pre", b"td", b"li", b"h1", b"h2", b"h3", b"h4", b"h5", b"h6", b"p", b"a",
     ];
-    for (needle, reason) in NEEDLES {
-        if memchr::memmem::find(sample, needle).is_some() {
-            return Some(reason);
+    let mut i = 0;
+    while i < html.len() {
+        if html[i] == b'<' {
+            let rest = &html[i + 1..];
+            for tag in TAGS {
+                if rest.len() >= tag.len() && rest[..tag.len()].eq_ignore_ascii_case(tag) {
+                    let boundary = rest.get(tag.len()).copied().unwrap_or(b' ');
+                    if !boundary.is_ascii_alphanumeric() {
+                        return true;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn visible_text(html: &[u8]) -> String {
+    let mut out = String::new();
+    let mut i = 0;
+    while i < html.len() {
+        if html[i] == b'<' {
+            if let Some(end) = html[i + 1..].iter().position(|b| *b == b'>') {
+                i += end + 2;
+                continue;
+            }
+        }
+        out.push(html[i] as char);
+        i += 1;
+    }
+    out
+}
+
+fn strip_embedded(html: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(html.len());
+    let mut i = 0;
+    while i < html.len() {
+        if starts_ci(&html[i..], b"<script") {
+            i = skip_until(&html[i..], b"</script>").map(|n| i + n).unwrap_or(html.len());
+            continue;
+        }
+        if starts_ci(&html[i..], b"<style") {
+            i = skip_until(&html[i..], b"</style>").map(|n| i + n).unwrap_or(html.len());
+            continue;
+        }
+        out.push(html[i]);
+        i += 1;
+    }
+    out
+}
+
+fn skip_until(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    find_ci(hay, needle).map(|pos| pos + needle.len())
+}
+
+fn starts_ci(hay: &[u8], needle: &[u8]) -> bool {
+    hay.len() >= needle.len() && hay[..needle.len()].eq_ignore_ascii_case(needle)
+}
+
+fn find_ci(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || hay.len() < needle.len() {
+        return None;
+    }
+    let first = needle[0].to_ascii_lowercase();
+    for i in 0..=hay.len() - needle.len() {
+        if hay[i].to_ascii_lowercase() != first {
+            continue;
+        }
+        if hay[i..i + needle.len()].eq_ignore_ascii_case(needle) {
+            return Some(i);
         }
     }
     None
+}
+
+fn trim_ascii(body: &[u8]) -> &[u8] {
+    let start = body.iter().position(|b| !b.is_ascii_whitespace()).unwrap_or(body.len());
+    let end = body.iter().rposition(|b| !b.is_ascii_whitespace()).map(|i| i + 1).unwrap_or(start);
+    &body[start..end]
 }
 
 /// Heuristic used by `FetchMode::Auto`: little text and several script tags.

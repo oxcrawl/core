@@ -134,13 +134,45 @@ mod tests {
         let loc = redirect_location(302, &headers, "https://example.com/a").unwrap();
         assert_eq!(loc, "https://example.com/next");
         assert!(block_reason(403, b"").is_some());
-        assert!(block_reason(200, b"hello").is_none());
+        assert!(block_reason(200, b"hello").is_some());
         assert!(looks_like_shell(b"<script></script><script></script><script></script>"));
+    }
+
+    fn article(extra: &str) -> String {
+        format!("<html><body><p>{extra} {}</p></body></html>", "word ".repeat(2_500))
+    }
+
+    #[test]
+    fn real_pages_stay_successful() {
+        let long = article("the page mentions captcha and Just a moment");
+        assert!(long.len() > 10_000);
+        assert!(block_reason(200, long.as_bytes()).is_none());
+        let short = b"<html><body><p>Hello there.</p><div class=\"g-recaptcha\"></div></body></html>";
+        assert!(block_reason(200, short).is_none());
+        let forbidden = article("the article itself");
+        assert!(block_reason(403, forbidden.as_bytes()).is_none());
+        assert!(block_reason(403, b"{\"ok\":false}").is_none());
+        let missing = b"<html><body><p>That page was not found here.</p></body></html>";
+        assert!(block_reason(404, missing).is_none());
+    }
+
+    #[test]
+    fn empty_and_challenge_pages_fail() {
+        assert_eq!(block_reason(429, article("still limited").as_bytes()), Some("HTTP 429 Too Many Requests"));
+        assert_eq!(block_reason(200, b""), Some("Near-empty content"));
+        assert_eq!(block_reason(403, b""), Some("Near-empty content"));
+        let challenge = b"<html><body><p>Pardon Our Interruption</p></body></html>";
+        assert_eq!(
+            block_reason(200, challenge),
+            Some("Akamai challenge (Pardon Our Interruption)")
+        );
+        let form = b"<form id=\"challenge-form\"><input name=\"__cf_chl_f_tk=\" value=\"1\"></form>";
+        assert!(block_reason(200, form).unwrap().contains("Cloudflare"));
     }
 
     #[tokio::test]
     async fn single_page_pipeline_writes_cache() {
-        let p = pipeline(200, "<html><head></head><body>Hi</body></html>", vec![]);
+        let p = pipeline(200, "<html><head></head><body><p>Hi</p></body></html>", vec![]);
         let mut cfg = CrawlerRunConfig::default();
         cfg.fetch_mode = FetchMode::Http;
         let result = p.arun("https://example.com/", &cfg).await;
@@ -167,6 +199,66 @@ mod tests {
         let result = p.arun("https://example.com/secret", &cfg).await;
         assert!(!result.success);
         assert_eq!(result.status_code, Some(403));
+    }
+
+    struct CountingFetch {
+        status: u16,
+        body: Vec<u8>,
+        hits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl Fetcher for CountingFetch {
+        async fn fetch(&self, req: FetchRequest) -> Result<FetchedPage, CrawlError> {
+            self.hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(FetchedPage {
+                url: req.url.clone(),
+                final_url: req.url,
+                status: self.status,
+                headers: Vec::new(),
+                body: self.body.clone(),
+                early_links: Vec::new(),
+                screenshot: None,
+                pdf: None,
+                js_result: None,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn http_challenge_is_rendered_once() {
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut p = pipeline(200, "<html><body>Pardon Our Interruption</body></html>", vec![]);
+        p.browser = std::sync::Arc::new(CountingFetch {
+            status: 200,
+            body: article("rendered article").into_bytes(),
+            hits: hits.clone(),
+        });
+        let mut cfg = CrawlerRunConfig::default();
+        cfg.fetch_mode = FetchMode::Http;
+        cfg.cache_mode = CacheMode::Disabled;
+        let result = p.arun("https://example.com/blocked", &cfg).await;
+        assert!(result.success, "{}", result.error_message);
+        assert!(result.html.contains("rendered article"));
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn article_status_codes_succeed() {
+        for status in [200u16, 403, 404] {
+            let p = pipeline(status, &article("captcha appears in the essay"), vec![]);
+            let mut cfg = CrawlerRunConfig::default();
+            cfg.fetch_mode = FetchMode::Http;
+            cfg.cache_mode = CacheMode::Disabled;
+            let result = p.arun("https://example.com/page", &cfg).await;
+            assert!(result.success, "status {status}: {}", result.error_message);
+        }
+        let empty = pipeline(200, "", vec![]);
+        let mut cfg = CrawlerRunConfig::default();
+        cfg.fetch_mode = FetchMode::Http;
+        cfg.cache_mode = CacheMode::Disabled;
+        let result = empty.arun("https://example.com/empty", &cfg).await;
+        assert!(!result.success);
     }
 
     #[test]

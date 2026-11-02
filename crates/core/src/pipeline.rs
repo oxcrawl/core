@@ -1,7 +1,7 @@
 use crate::config::{CacheMode, CrawlerRunConfig, FetchMode, FetchRequest};
 use crate::error::CrawlError;
 use crate::model::{
-    block_reason, header_value, looks_like_shell, CacheStatus, CrawlResult, FetchedPage,
+    block_reason, header_value, CacheStatus, CrawlResult, FetchedPage,
 };
 use crate::traits::Pipeline;
 use std::time::Instant;
@@ -67,6 +67,10 @@ impl Pipeline {
         self.limiter.acquire(&host).await;
         let fetched = self.fetch_with_retries(url, cfg).await;
         self.memory.exit();
+        let fetched = match fetched {
+            Ok(page) => self.recover_unusable(url, cfg, page).await,
+            Err(err) => Err(err),
+        };
 
         match fetched {
             Ok(page) => {
@@ -163,7 +167,9 @@ impl Pipeline {
             };
             match self.fetch_once(url, cfg, proxy).await {
                 Ok(page) => {
-                    if block_reason(page.status, &page.body).is_some() && attempt + 1 < attempts {
+                    let blocked = block_reason(page.status, &page.body);
+                    let retry = blocked.is_some_and(|reason| reason != "Near-empty content");
+                    if retry && attempt + 1 < attempts {
                         last_err = CrawlError::fetch(format!(
                             "blocked status {}",
                             page.status
@@ -202,6 +208,26 @@ impl Pipeline {
         Err(CrawlError::fetch("too many redirects"))
     }
 
+    /// HTTP that only captured a challenge or an empty shell gets one browser try.
+    /// Browser mode already rendered, so it is not fetched again.
+    async fn recover_unusable(
+        &self,
+        url: &str,
+        cfg: &CrawlerRunConfig,
+        page: FetchedPage,
+    ) -> Result<FetchedPage, CrawlError> {
+        let http_mode = matches!(cfg.fetch_mode, FetchMode::Http | FetchMode::Auto);
+        let empty_or_challenge = page.status != 429 && block_reason(page.status, &page.body).is_some();
+        if http_mode && page.pdf.is_none() && empty_or_challenge {
+            let mut rendered = FetchRequest::from_run(url, cfg, &self.browser_config);
+            rendered.url = page.final_url.clone();
+            if let Ok(next) = self.browser.fetch(rendered).await {
+                return Ok(next);
+            }
+        }
+        Ok(page)
+    }
+
     async fn dispatch(
         &self,
         req: &FetchRequest,
@@ -210,14 +236,7 @@ impl Pipeline {
         match mode {
             FetchMode::Http => self.http.fetch(req.clone()).await,
             FetchMode::Browser => self.browser.fetch(req.clone()).await,
-            FetchMode::Auto => {
-                let page = self.http.fetch(req.clone()).await?;
-                if looks_like_shell(&page.body) {
-                    self.browser.fetch(req.clone()).await
-                } else {
-                    Ok(page)
-                }
-            }
+            FetchMode::Auto => self.http.fetch(req.clone()).await,
         }
     }
 
@@ -241,7 +260,12 @@ impl Pipeline {
         let etag = page.header("etag").map(|s| s.to_string());
         let last_modified = page.header("last-modified").map(|s| s.to_string());
         let fingerprint = header_fingerprint(html.as_bytes());
-        let blocked = block_reason(page.status, html.as_bytes());
+        let has_pdf = page.pdf.as_ref().is_some_and(|bytes| !bytes.is_empty());
+        let blocked = if has_pdf {
+            None
+        } else {
+            block_reason(page.status, html.as_bytes())
+        };
         let mut result = CrawlResult {
             url: url.to_string(),
             final_url: page.final_url,
@@ -254,7 +278,7 @@ impl Pipeline {
             metadata: processed.metadata,
             tables: processed.tables,
             extracted,
-            success: blocked.is_none() && (page.status == 0 || (200..400).contains(&page.status)),
+            success: has_pdf || blocked.is_none(),
             status_code: Some(page.status),
             error_message: blocked
                 .map(|r| format!("Blocked by anti-bot protection: {r}"))
