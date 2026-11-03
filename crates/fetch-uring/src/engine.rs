@@ -37,15 +37,15 @@ const HOST_CAP: u32 = 8;
 const SEND_BUFS: usize = 32;
 const SEND_LEN: usize = 16 * 1024;
 
-fn pack(slot: u32, gen: u16, op: u8) -> u64 {
-    ((op as u64) << 48) | ((gen as u64) << 32) | (slot as u64)
+fn pack(slot: u32, generation: u16, op: u8) -> u64 {
+    ((op as u64) << 48) | ((generation as u64) << 32) | (slot as u64)
 }
 
 fn unpack(ud: u64) -> (u32, u16, u8) {
     let op = (ud >> 48) as u8;
-    let gen = (ud >> 32) as u16;
+    let generation = (ud >> 32) as u16;
     let slot = ud as u32;
-    (slot, gen, op)
+    (slot, generation, op)
 }
 
 struct Job {
@@ -84,7 +84,7 @@ struct Pooled {
 }
 
 struct Conn {
-    gen: u16,
+    generation: u16,
     fd: RawFd,
     alt_fd: RawFd,
     alt_ud: u64,
@@ -166,7 +166,7 @@ struct Shard {
     shutting_down: bool,
     wake_armed: bool,
     timeout_armed: bool,
-    gens: Vec<u16>,
+    generations: Vec<u16>,
     /// Destinations whose first TCP handshake succeeded. The next dial sets
     /// TCP_FASTOPEN_CONNECT.
     seen_tcp: HashSet<String>,
@@ -420,7 +420,7 @@ fn shard_main(id: usize, rx: Receiver<Job>, wake: RawFd, sqpoll: bool, tls: Arc<
         shutting_down: false,
         wake_armed: false,
         timeout_armed: false,
-        gens: Vec::new(),
+        generations: Vec::new(),
         seen_tcp: HashSet::new(),
         zc_send: false,
         send_slab: Vec::new(),
@@ -675,7 +675,7 @@ fn start_job(shard: &mut Shard, job: Job) -> io::Result<()> {
     if let Some(mut pooled) = shard.pool.get_mut(&host_key).and_then(|v| v.pop()) {
         let slot = alloc_slot(shard);
         let conn = Conn {
-            gen: bump_gen(shard, slot),
+            generation: bump_generation(shard, slot),
             fd: pooled.fd,
             alt_fd: -1,
             alt_ud: 0,
@@ -751,7 +751,7 @@ fn start_job(shard: &mut Shard, job: Job) -> io::Result<()> {
     let second = job.addrs.get(1).copied();
     let slot = alloc_slot(shard);
     let mut conn = Conn {
-        gen: bump_gen(shard, slot),
+        generation: bump_generation(shard, slot),
         fd,
         alt_fd: -1,
         alt_ud: 0,
@@ -1011,13 +1011,13 @@ fn alloc_slot(shard: &mut Shard) -> u32 {
     slot
 }
 
-fn bump_gen(shard: &mut Shard, slot: u32) -> u16 {
+fn bump_generation(shard: &mut Shard, slot: u32) -> u16 {
     let idx = slot as usize;
-    if shard.gens.len() <= idx {
-        shard.gens.resize(idx + 1, 0);
+    if shard.generations.len() <= idx {
+        shard.generations.resize(idx + 1, 0);
     }
-    let next = shard.gens[idx].wrapping_add(1).max(1);
-    shard.gens[idx] = next;
+    let next = shard.generations[idx].wrapping_add(1).max(1);
+    shard.generations[idx] = next;
     next
 }
 
@@ -1033,7 +1033,7 @@ fn arm_connect(shard: &mut Shard, slot: u32, alt: bool) {
     let Some(addr) = addr else {
         return;
     };
-    let ud = pack(slot, conn.gen, OP_CONNECT);
+    let ud = pack(slot, conn.generation, OP_CONNECT);
     if alt {
         conn.alt_ud = ud;
     } else {
@@ -1053,7 +1053,7 @@ fn release_zc(shard: &mut Shard, ud: u64) {
 }
 
 fn handle_cqe(shard: &mut Shard, ud: u64, result: i32, flags: u32) {
-    let (slot, gen, op) = unpack(ud);
+    let (slot, generation, op) = unpack(ud);
     // Zerocopy send posts a second CQE when the kernel drops the buffer.
     // That notification is not a byte count and must not touch inflight.
     if op == OP_SEND_ZC && cqueue::notif(flags) {
@@ -1078,7 +1078,7 @@ fn handle_cqe(shard: &mut Shard, ud: u64, result: i32, flags: u32) {
             }
             return;
         };
-        if conn.gen != gen {
+        if conn.generation != generation {
             if op == OP_SEND_ZC && flags & (1 << 1) == 0 {
                 release_zc(shard, ud);
             }
@@ -1207,7 +1207,7 @@ fn on_connect(shard: &mut Shard, slot: u32, ud: u64) {
         // Leave the loser open until its completion. Closing now can reuse the fd.
         let cancel = opcode::AsyncCancel::new(conn.alt_ud)
             .build()
-            .user_data(pack(slot, conn.gen, OP_CANCEL));
+            .user_data(pack(slot, conn.generation, OP_CANCEL));
         conn.inflight += 1;
         let _ = push_sq(&mut shard.ring, &cancel);
     }
@@ -1524,7 +1524,7 @@ fn arm_send_buf(shard: &mut Shard, slot: u32) {
     let fd = conn.fd;
     let off = conn.out_off;
     let remaining = conn.out_buf.len() - off;
-    let gen = conn.gen;
+    let generation = conn.generation;
     let plain = conn.plain_send;
     let use_zc = shard.zc_send && !plain && remaining <= shard.send_len && !shard.send_free.is_empty();
     if use_zc {
@@ -1537,7 +1537,7 @@ fn arm_send_buf(shard: &mut Shard, slot: u32) {
             .to_vec();
         shard.send_slab[start..start + remaining].copy_from_slice(&copied);
         let ptr = unsafe { shard.send_slab.as_ptr().add(start) };
-        let ud = pack(slot, gen, OP_SEND_ZC);
+        let ud = pack(slot, generation, OP_SEND_ZC);
         {
             let conn = shard.conns[slot as usize].as_mut().unwrap();
             conn.last_ud = ud;
@@ -1566,7 +1566,7 @@ fn arm_send_buf(shard: &mut Shard, slot: u32) {
     if conn.send_on || conn.out_off >= conn.out_buf.len() {
         return;
     }
-    let ud = pack(slot, conn.gen, OP_SEND);
+    let ud = pack(slot, conn.generation, OP_SEND);
     conn.last_ud = ud;
     conn.send_on = true;
     conn.inflight += 1;
@@ -1593,7 +1593,7 @@ fn arm_recv(shard: &mut Shard, slot: u32) {
     if conn.recv_on {
         return;
     }
-    let ud = pack(slot, conn.gen, if use_multi { OP_RECV_MULTI } else { OP_RECV });
+    let ud = pack(slot, conn.generation, if use_multi { OP_RECV_MULTI } else { OP_RECV });
     conn.last_ud = ud;
     conn.recv_on = true;
     conn.inflight += 1;
@@ -1972,7 +1972,7 @@ fn finish_page(shard: &mut Shard, slot: u32, replaced: Option<Vec<u8>>) {
     if recv_live {
         let cancel = opcode::AsyncCancel::new(conn.last_ud)
             .build()
-            .user_data(pack(slot, conn.gen, OP_CANCEL));
+            .user_data(pack(slot, conn.generation, OP_CANCEL));
         conn.recv_on = false;
         conn.send_on = false;
         let _ = push_sq(&mut shard.ring, &cancel);
@@ -2038,7 +2038,7 @@ fn fail(shard: &mut Shard, slot: u32, err: io::Error) {
         if conn.inflight > 0 && conn.last_ud != 0 {
             let cancel = opcode::AsyncCancel::new(conn.last_ud)
                 .build()
-                .user_data(pack(slot, conn.gen, OP_CANCEL));
+                .user_data(pack(slot, conn.generation, OP_CANCEL));
             conn.recv_on = false;
             conn.send_on = false;
             let _ = push_sq(&mut shard.ring, &cancel);
