@@ -82,7 +82,7 @@ pub async fn deep_crawl(
         }
     }
     if visited.is_empty() && bfs.is_empty() && dfs.is_empty() && best.is_empty() {
-        push_strategy(&deep.strategy, &mut bfs, &mut dfs, &mut best, normalize(start), 0, 1.0);
+        push_strategy(&deep.strategy, &mut bfs, &mut dfs, &mut best, strip_fragment(start), 0, 1.0);
     }
     let mut inflight_meta: Vec<Queued> = Vec::new();
     let mut inflight: Vec<JoinHandle<CrawlResult>> = Vec::new();
@@ -138,7 +138,12 @@ pub async fn deep_crawl(
         }
         if item.depth < deep.max_depth {
             let links = follow_links(&result, &deep, &matcher);
+            let mut queued = HashSet::new();
             for link in links {
+                let href = strip_fragment(&link.href);
+                if visited.contains(&href) || !queued.insert(href.clone()) {
+                    continue;
+                }
                 let score = score_link(&link, &matcher);
                 if score < deep.score_threshold {
                     continue;
@@ -148,7 +153,7 @@ pub async fn deep_crawl(
                     &mut bfs,
                     &mut dfs,
                     &mut best,
-                    link.href,
+                    href,
                     item.depth + 1,
                     score,
                 );
@@ -222,6 +227,9 @@ fn follow_links(result: &CrawlResult, deep: &crawl4rs_core::DeepCrawlConfig, _ma
 }
 
 fn allowed(link: &Link, deep: &crawl4rs_core::DeepCrawlConfig) -> bool {
+    if is_cdn_cgi(&link.href) {
+        return false;
+    }
     let Ok(url) = Url::parse(&link.href) else {
         return false;
     };
@@ -277,7 +285,7 @@ fn score_link(link: &Link, matcher: &Option<AhoCorasick>) -> f64 {
     matcher.find_iter(&hay).count() as f64
 }
 
-fn normalize(url: &str) -> String {
+pub(crate) fn strip_fragment(url: &str) -> String {
     match Url::parse(url) {
         Ok(mut url) => {
             url.set_fragment(None);
@@ -285,6 +293,14 @@ fn normalize(url: &str) -> String {
         }
         Err(_) => url.to_string(),
     }
+}
+
+pub(crate) fn is_cdn_cgi(url: &str) -> bool {
+    let Ok(parsed) = Url::parse(url) else {
+        return false;
+    };
+    let path = parsed.path();
+    path.eq_ignore_ascii_case("/cdn-cgi") || path.to_ascii_lowercase().starts_with("/cdn-cgi/")
 }
 
 fn save_checkpoint(
@@ -426,6 +442,78 @@ mod tests {
         assert!(urls[0].contains("/start"));
         assert!(urls[1].contains("/next"));
         assert_eq!(pages[1].depth, 1);
+    }
+
+    struct NoiseProc;
+
+    impl PageProcessor for NoiseProc {
+        fn process(&self, page: &FetchedPage, _cfg: &CrawlerRunConfig) -> ProcessedPage {
+            let mut links = LinkSet::default();
+            if page.final_url.contains("/start") {
+                links.internal.push(Link {
+                    href: "https://example.com/start#section".into(),
+                    text: "here".into(),
+                });
+                links.internal.push(Link {
+                    href: "https://example.com/cdn-cgi/content?id=1".into(),
+                    text: String::new(),
+                });
+                links.internal.push(Link {
+                    href: "https://example.com/post#top".into(),
+                    text: "post".into(),
+                });
+                links.internal.push(Link {
+                    href: "https://example.com/post".into(),
+                    text: "post again".into(),
+                });
+            }
+            ProcessedPage {
+                cleaned_html: String::new(),
+                fit_html: String::new(),
+                markdown: MarkdownBody { raw: String::new(), fit: String::new() },
+                links,
+                media: MediaSet::default(),
+                metadata: BTreeMap::new(),
+                tables: Vec::new(),
+                plain_text: String::new(),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn bfs_skips_fragment_and_cdn_cgi() {
+        let fetch = Arc::new(MapFetch);
+        let pipeline = Pipeline {
+            http: fetch.clone(),
+            browser: fetch,
+            cache: Arc::new(NullCache),
+            robots: Arc::new(AllowAllRobots),
+            process: Arc::new(NoiseProc),
+            extract: Arc::new(NoExtract),
+            limiter: Arc::new(NoLimit),
+            memory: Arc::new(NoMemoryGate),
+            browser_config: BrowserConfig::default(),
+            default_user_agent: "test".into(),
+        };
+        let mut cfg = CrawlerRunConfig::default();
+        cfg.fetch_mode = FetchMode::Http;
+        cfg.cache_mode = CacheMode::Bypass;
+        cfg.check_robots_txt = false;
+        cfg.deep = Some(crawl4rs_core::DeepCrawlConfig {
+            strategy: DeepStrategy::Bfs,
+            max_depth: 1,
+            max_pages: 8,
+            ..crawl4rs_core::DeepCrawlConfig::default()
+        });
+        let pages = deep_crawl(&pipeline, "https://example.com/start#ignored", cfg, None).await;
+        let urls: Vec<_> = pages.iter().map(|page| page.url.clone()).collect();
+        assert_eq!(
+            urls,
+            vec![
+                "https://example.com/start".to_string(),
+                "https://example.com/post".to_string(),
+            ]
+        );
     }
 
     struct FanProc;
