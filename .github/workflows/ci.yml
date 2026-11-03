@@ -17,9 +17,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
       - uses: dtolnay/rust-toolchain@1.99.1
       - name: Install native build dependencies
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential cmake pkg-config ccache
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential cmake ccache mold
       - name: Run sccache
         uses: mozilla-actions/sccache-action@v0.0.11
         with:
@@ -35,6 +37,7 @@ jobs:
           echo "CCACHE_DIR=${GITHUB_WORKSPACE}/.ccache" >> "$GITHUB_ENV"
           echo "CCACHE_MAXSIZE=500M" >> "$GITHUB_ENV"
           echo "CCACHE_COMPRESS=true" >> "$GITHUB_ENV"
+          echo "RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
       - name: Cache ccache
         uses: actions/cache@v6
         with:
@@ -46,6 +49,9 @@ jobs:
       - name: Reset ccache stats
         run: ccache --zero-stats
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci
+          cache-on-failure: true
       - name: Build the workspace
         run: cargo build --workspace --locked --all-targets
       - name: Show compiler cache stats
@@ -59,9 +65,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
       - uses: dtolnay/rust-toolchain@1.99.1
       - name: Install native build dependencies
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential cmake pkg-config ccache
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential cmake ccache mold
       - name: Run sccache
         uses: mozilla-actions/sccache-action@v0.0.11
         with:
@@ -77,6 +85,7 @@ jobs:
           echo "CCACHE_DIR=${GITHUB_WORKSPACE}/.ccache" >> "$GITHUB_ENV"
           echo "CCACHE_MAXSIZE=500M" >> "$GITHUB_ENV"
           echo "CCACHE_COMPRESS=true" >> "$GITHUB_ENV"
+          echo "RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
       - name: Cache ccache
         uses: actions/cache@v6
         with:
@@ -88,6 +97,9 @@ jobs:
       - name: Reset ccache stats
         run: ccache --zero-stats
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci
+          cache-on-failure: true
       - name: Run unit tests
         run: cargo test --workspace --locked --lib --bins
       - name: Show compiler cache stats
@@ -101,9 +113,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
       - uses: dtolnay/rust-toolchain@1.99.1
       - name: Install native build dependencies
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential cmake pkg-config ccache
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential cmake ccache mold
       - name: Run sccache
         uses: mozilla-actions/sccache-action@v0.0.11
         with:
@@ -119,6 +133,7 @@ jobs:
           echo "CCACHE_DIR=${GITHUB_WORKSPACE}/.ccache" >> "$GITHUB_ENV"
           echo "CCACHE_MAXSIZE=500M" >> "$GITHUB_ENV"
           echo "CCACHE_COMPRESS=true" >> "$GITHUB_ENV"
+          echo "RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
       - name: Cache ccache
         uses: actions/cache@v6
         with:
@@ -130,6 +145,9 @@ jobs:
       - name: Reset ccache stats
         run: ccache --zero-stats
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci
+          cache-on-failure: true
       - name: Run integration tests
         run: cargo test --workspace --locked --test '*'
       - name: Show compiler cache stats
@@ -144,9 +162,11 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
       - uses: dtolnay/rust-toolchain@1.99.1
       - name: Install native build dependencies
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential cmake pkg-config python3 python3-venv python3-pip ccache
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential cmake ccache mold python3 python3-venv
       - name: Run sccache
         uses: mozilla-actions/sccache-action@v0.0.11
         with:
@@ -162,6 +182,7 @@ jobs:
           echo "CCACHE_DIR=${GITHUB_WORKSPACE}/.ccache" >> "$GITHUB_ENV"
           echo "CCACHE_MAXSIZE=500M" >> "$GITHUB_ENV"
           echo "CCACHE_COMPRESS=true" >> "$GITHUB_ENV"
+          echo "RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
       - name: Cache ccache
         uses: actions/cache@v6
         with:
@@ -173,6 +194,9 @@ jobs:
       - name: Reset ccache stats
         run: ccache --zero-stats
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci
+          cache-on-failure: true
       - name: Note the Python version for the crawl4ai cache
         id: c4ai-python
         run: echo "version=$(python3 -c 'import sys; print(f"{sys.version_info[0]}.{sys.version_info[1]}")')" >> "$GITHUB_OUTPUT"
@@ -199,13 +223,15 @@ jobs:
           fi
           python3 -m venv "$venv"
           "$venv/bin/pip" install --cache-dir "${GITHUB_WORKSPACE}/.cache/pip" -r scripts/requirements-compare.txt
+      - name: Build release compare binaries
+        run: cargo build -p crawl4rs-bench --release --locked --bin crawl4rs-compare --bin crawl4rs-site
       - name: Compare crawl4rs with crawl4ai
         env:
           CRAWL4AI_PYTHON: ${{ github.workspace }}/.cache/c4ai-venv/bin/python
           CRAWL4AI_NO_CLOUD_NOTICE: "1"
         run: |
           set -o pipefail
-          cargo run -p crawl4rs-bench --bin crawl4rs-compare --release --locked | tee "$RUNNER_TEMP/compare.txt"
+          ./target/release/crawl4rs-compare | tee "$RUNNER_TEMP/compare.txt"
           {
             echo '```'
             cat "$RUNNER_TEMP/compare.txt"
@@ -217,7 +243,7 @@ jobs:
           CRAWL4AI_NO_CLOUD_NOTICE: "1"
         run: |
           set -o pipefail
-          cargo run -p crawl4rs-bench --bin crawl4rs-site --release --locked | tee "$RUNNER_TEMP/site.txt"
+          ./target/release/crawl4rs-site | tee "$RUNNER_TEMP/site.txt"
           {
             echo '```'
             cat "$RUNNER_TEMP/site.txt"
