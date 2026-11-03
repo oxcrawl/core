@@ -453,6 +453,7 @@ fn time_markdown(html: &str) -> Side {
         screenshot: None,
         pdf: None,
         js_result: None,
+        ..crawl4rs::FetchedPage::default()
     };
     let cfg = CrawlerRunConfig::default();
     let started = Instant::now();

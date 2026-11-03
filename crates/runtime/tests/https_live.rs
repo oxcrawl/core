@@ -37,6 +37,7 @@ fn http_cfg(deep: Option<DeepCrawlConfig>) -> CrawlerRunConfig {
         check_robots_txt: true,
         fetch_mode: FetchMode::Http,
         page_timeout_ms: 20_000,
+        word_count_threshold: 0,
         deep,
         ..CrawlerRunConfig::default()
     }

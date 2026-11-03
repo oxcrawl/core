@@ -225,6 +225,7 @@ async fn request_page(
         screenshot: None,
         pdf: None,
         js_result: None,
+    ..FetchedPage::default()
     })
 }
 

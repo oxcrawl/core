@@ -104,17 +104,7 @@ async fn time_fetch(n: usize, url: &str, fetcher: &impl crawl4rs_core::Fetcher) 
             url: url.to_string(),
             timeout: std::time::Duration::from_secs(2),
             user_agent: "bench".into(),
-            headers: Vec::new(),
-            proxy: None,
-            prefetch: false,
-            http2_prior_knowledge: false,
-            screenshot: false,
-            pdf: false,
-            js_code: None,
-            wait_for: None,
-            session_id: None,
-            cookies: Vec::new(),
-            browser: crawl4rs_core::BrowserConfig::default(),
+            ..crawl4rs_core::FetchRequest::default()
         };
         fetcher.fetch(req).await.unwrap_or_else(|err| panic!("fetch {i}: {err}"));
     }
@@ -209,6 +199,7 @@ async fn time_deep(port: u16, window: usize, pages: usize) -> std::time::Duratio
                 internal.push(Link {
                     href: rest[..end].to_string(),
                     text: String::new(),
+                    ..Link::default()
                 });
                 rest = &rest[end..];
             }
@@ -241,6 +232,8 @@ async fn time_deep(port: u16, window: usize, pages: usize) -> std::time::Duratio
         memory: Arc::new(Cap(window)),
         browser_config: crawl4rs_core::BrowserConfig::default(),
         default_user_agent: "bench".into(),
+        hooks: Arc::new(crawl4rs_core::NoHooks),
+        proxy_cursor: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
     };
     let cfg = CrawlerRunConfig {
         cache_mode: CacheMode::Disabled,
@@ -334,17 +327,8 @@ async fn h2_fetch(engine: &UringEngine, port: u16, path: &str) -> Vec<u8> {
         url: format!("http://127.0.0.1:{port}{path}"),
         timeout: std::time::Duration::from_secs(4),
         user_agent: "bench".into(),
-        headers: Vec::new(),
-        proxy: None,
-        prefetch: false,
         http2_prior_knowledge: true,
-        screenshot: false,
-        pdf: false,
-        js_code: None,
-        wait_for: None,
-        session_id: None,
-        cookies: Vec::new(),
-        browser: crawl4rs_core::BrowserConfig::default(),
+        ..crawl4rs_core::FetchRequest::default()
     };
     engine
         .fetch(req)

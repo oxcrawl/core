@@ -13,6 +13,7 @@ crawl4rs = { workspace = true }
 crawl4rs-core = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+futures-util = { workspace = true }
 tokio = { workspace = true }
 uuid = { workspace = true }
 

@@ -1,4 +1,7 @@
-use serde::{Deserialize, Serialize};
+use async_trait::async_trait;
+use serde::{Deserialize, Deserializer, Serialize};
+use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 pub fn default_user_agent() -> String {
@@ -16,6 +19,18 @@ pub struct BrowserConfig {
     pub user_agent: String,
     pub proxy: Option<ProxyConfig>,
     pub verbose: bool,
+    #[serde(default)]
+    pub user_data_dir: Option<String>,
+    #[serde(default = "default_true")]
+    pub ignore_https_errors: bool,
+    #[serde(default)]
+    pub text_mode: bool,
+    #[serde(default)]
+    pub extra_args: Vec<String>,
+    #[serde(default)]
+    pub headers: Vec<(String, String)>,
+    #[serde(default)]
+    pub cookies: Vec<Cookie>,
 }
 
 impl Default for BrowserConfig {
@@ -28,8 +43,18 @@ impl Default for BrowserConfig {
             user_agent: default_user_agent(),
             proxy: None,
             verbose: false,
+            user_data_dir: None,
+            ignore_https_errors: true,
+            text_mode: false,
+            extra_args: Vec::new(),
+            headers: Vec::new(),
+            cookies: Vec::new(),
         }
     }
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -37,6 +62,20 @@ impl Default for BrowserConfig {
 pub enum BrowserKind {
     #[default]
     Chromium,
+    Firefox,
+    Webkit,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct Cookie {
+    pub name: String,
+    pub value: String,
+    #[serde(default)]
+    pub domain: Option<String>,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -118,6 +157,8 @@ pub struct DeepCrawlConfig {
     pub keywords: Vec<String>,
     pub checkpoint_path: Option<String>,
     pub resume: bool,
+    #[serde(default = "default_true")]
+    pub seed_sitemap: bool,
 }
 
 impl Default for DeepCrawlConfig {
@@ -134,6 +175,7 @@ impl Default for DeepCrawlConfig {
             keywords: Vec::new(),
             checkpoint_path: None,
             resume: false,
+            seed_sitemap: true,
         }
     }
 }
@@ -161,31 +203,102 @@ impl Default for AdaptiveConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CssField {
-    pub name: String,
-    pub selector: String,
-    #[serde(default)]
-    pub attr: Option<String>,
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum FieldType {
+    #[default]
+    Text,
+    Attribute,
+    Html,
+    Regex,
+    List,
+    Nested,
+    NestedList,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CssSchema {
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct CssField {
     pub name: String,
-    pub base_selector: String,
+    #[serde(default)]
+    pub selector: String,
+    #[serde(default, alias = "attribute")]
+    pub attr: Option<String>,
+    #[serde(default, rename = "type")]
+    pub kind: FieldType,
+    #[serde(default)]
+    pub pattern: Option<String>,
+    #[serde(default)]
     pub fields: Vec<CssField>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct XPathField {
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct CssSchema {
+    #[serde(default)]
     pub name: String,
-    pub expression: String,
+    #[serde(default, alias = "baseSelector")]
+    pub base_selector: String,
+    #[serde(default, alias = "baseFields")]
+    pub base_fields: Vec<CssField>,
+    #[serde(default)]
+    pub fields: Vec<CssField>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct XPathSchema {
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct XPathField {
     pub name: String,
+    #[serde(default)]
+    pub expression: String,
+    #[serde(default, alias = "selector")]
+    pub selector: String,
+    #[serde(default, rename = "type")]
+    pub kind: FieldType,
+    #[serde(default, alias = "attribute")]
+    pub attr: Option<String>,
+    #[serde(default)]
+    pub pattern: Option<String>,
+    #[serde(default)]
     pub fields: Vec<XPathField>,
+}
+
+impl XPathField {
+    pub fn query(&self) -> &str {
+        if self.expression.is_empty() {
+            &self.selector
+        } else {
+            &self.expression
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct XPathSchema {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default, alias = "baseSelector")]
+    pub base_selector: String,
+    #[serde(default, alias = "baseFields")]
+    pub base_fields: Vec<XPathField>,
+    #[serde(default)]
+    pub fields: Vec<XPathField>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ChunkKind {
+    #[default]
+    Words,
+    Sentence,
+    Regex,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RegexInput {
+    Html,
+    #[default]
+    Markdown,
+    FitHtml,
+    Text,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -199,11 +312,237 @@ pub enum ExtractionMode {
         instruction: String,
         #[serde(default = "default_chunk_words")]
         chunk_words: usize,
+        #[serde(default)]
+        overlap_words: usize,
+        #[serde(default)]
+        schema: Option<serde_json::Value>,
+        #[serde(default)]
+        chunking: ChunkKind,
+        #[serde(default)]
+        chunk_pattern: String,
+    },
+    Regex {
+        #[serde(default)]
+        patterns: Vec<String>,
+        #[serde(default)]
+        custom: BTreeMap<String, String>,
+        #[serde(default)]
+        input: RegexInput,
     },
 }
 
 fn default_chunk_words() -> usize {
     800
+}
+
+fn default_word_count() -> usize {
+    200
+}
+
+fn default_image_words() -> usize {
+    1
+}
+
+fn default_page_timeout() -> u64 {
+    30_000
+}
+
+fn default_scroll_delay() -> u64 {
+    200
+}
+
+fn default_method() -> String {
+    "GET".into()
+}
+
+fn default_semaphore() -> usize {
+    5
+}
+
+fn default_scroll_count() -> u32 {
+    10
+}
+
+fn default_scroll_by() -> String {
+    "container_height".into()
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitUntil {
+    #[default]
+    DomContentLoaded,
+    Load,
+    NetworkIdle,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MatchMode {
+    #[default]
+    Or,
+    And,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum UrlMatcher {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl UrlMatcher {
+    pub fn matches(&self, url: &str, mode: MatchMode) -> bool {
+        match self {
+            Self::One(pattern) => glob_url(pattern, url),
+            Self::Many(patterns) => match mode {
+                MatchMode::Or => patterns.iter().any(|pattern| glob_url(pattern, url)),
+                MatchMode::And => !patterns.is_empty() && patterns.iter().all(|pattern| glob_url(pattern, url)),
+            },
+        }
+    }
+}
+
+pub fn glob_url(pattern: &str, url: &str) -> bool {
+    if pattern == "*" {
+        return true;
+    }
+    let parts: Vec<&str> = pattern.split('*').collect();
+    if parts.len() == 1 {
+        return url.contains(pattern);
+    }
+    let mut rest = url;
+    if !pattern.starts_with('*') {
+        if !rest.starts_with(parts[0]) {
+            return false;
+        }
+        rest = &rest[parts[0].len()..];
+    }
+    for (i, part) in parts.iter().enumerate() {
+        if part.is_empty() {
+            continue;
+        }
+        if i + 1 == parts.len() && !pattern.ends_with('*') {
+            return rest.ends_with(part);
+        }
+        if let Some(pos) = rest.find(part) {
+            rest = &rest[pos + part.len()..];
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GeolocationConfig {
+    pub latitude: f64,
+    pub longitude: f64,
+    #[serde(default = "default_geo_accuracy")]
+    pub accuracy: f64,
+}
+
+fn default_geo_accuracy() -> f64 {
+    100.0
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VirtualScrollConfig {
+    pub container_selector: String,
+    #[serde(default = "default_scroll_count")]
+    pub scroll_count: u32,
+    #[serde(default = "default_scroll_by")]
+    pub scroll_by: String,
+    #[serde(default = "default_scroll_delay")]
+    pub wait_after_scroll_ms: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct HookAction {
+    pub js: Vec<String>,
+    pub headers: Vec<(String, String)>,
+}
+
+/// Browser callbacks. They return CDP-sized actions, not a Playwright page.
+#[async_trait]
+pub trait PageHooks: Send + Sync {
+    async fn before_goto(&self, _url: &str) -> HookAction {
+        HookAction::default()
+    }
+    async fn after_goto(&self, _url: &str) -> HookAction {
+        HookAction::default()
+    }
+    async fn before_retrieve_html(&self, _url: &str) -> HookAction {
+        HookAction::default()
+    }
+    async fn before_return_html(&self, _url: &str, html: &str) -> String {
+        html.to_string()
+    }
+}
+
+pub struct NoHooks;
+
+#[async_trait]
+impl PageHooks for NoHooks {}
+
+#[derive(Clone)]
+pub struct SharedHooks(pub Arc<dyn PageHooks>);
+
+impl std::fmt::Debug for SharedHooks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SharedHooks")
+    }
+}
+
+fn string_or_list<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    match value {
+        serde_json::Value::Null => Ok(Vec::new()),
+        serde_json::Value::String(text) => Ok(vec![text]),
+        serde_json::Value::Array(items) => items
+            .into_iter()
+            .map(|item| {
+                item.as_str()
+                    .map(|s| s.to_string())
+                    .ok_or_else(|| serde::de::Error::custom("js_code entries must be strings"))
+            })
+            .collect(),
+        _ => Err(serde::de::Error::custom("js_code must be a string or a list")),
+    }
+}
+
+fn cookies_flexible<'de, D>(deserializer: D) -> Result<Vec<Cookie>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    match value {
+        serde_json::Value::Null => Ok(Vec::new()),
+        serde_json::Value::Array(items) => items
+            .into_iter()
+            .map(|item| match item {
+                serde_json::Value::Array(pair) if pair.len() == 2 => Ok(Cookie {
+                    name: pair[0].as_str().unwrap_or("").to_string(),
+                    value: pair[1].as_str().unwrap_or("").to_string(),
+                    ..Cookie::default()
+                }),
+                serde_json::Value::Object(_) => serde_json::from_value(item).map_err(serde::de::Error::custom),
+                _ => Err(serde::de::Error::custom("cookie must be an object or a pair")),
+            })
+            .collect(),
+        serde_json::Value::Object(map) => Ok(map
+            .into_iter()
+            .map(|(name, value)| Cookie {
+                name,
+                value: value.as_str().unwrap_or("").to_string(),
+                ..Cookie::default()
+            })
+            .collect()),
+        _ => Err(serde::de::Error::custom("cookies must be a list or an object")),
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -215,28 +554,105 @@ pub struct CrawlerRunConfig {
     pub fetch_mode: FetchMode,
     pub markdown_source: MarkdownSource,
     pub content_filter: ContentFilterKind,
+    #[serde(default = "default_word_count")]
     pub word_count_threshold: usize,
     pub excluded_tags: Vec<String>,
     pub exclude_external_links: bool,
     pub css_selector: Option<String>,
+    #[serde(default)]
+    pub target_elements: Vec<String>,
+    #[serde(default)]
+    pub excluded_selector: Option<String>,
+    #[serde(default)]
+    pub only_text: bool,
+    #[serde(default)]
+    pub keep_data_attributes: bool,
+    #[serde(default)]
+    pub remove_forms: bool,
+    #[serde(default)]
+    pub exclude_social_media_links: bool,
+    #[serde(default)]
+    pub exclude_domains: Vec<String>,
+    #[serde(default)]
+    pub exclude_external_images: bool,
+    #[serde(default)]
+    pub image_score_threshold: i32,
+    #[serde(default = "default_image_words")]
+    pub image_description_min_word_threshold: usize,
     pub screenshot: bool,
     pub pdf: bool,
+    #[serde(default)]
+    pub capture_mhtml: bool,
+    #[serde(default)]
+    pub capture_network_requests: bool,
+    #[serde(default)]
+    pub capture_console_messages: bool,
     pub prefetch: bool,
     pub prettiify: bool,
+    #[serde(default = "default_page_timeout", alias = "page_timeout")]
     pub page_timeout_ms: u64,
     pub max_retries: u32,
     pub proxies: Vec<ProxyConfig>,
     pub user_agent: Option<String>,
     pub session_id: Option<String>,
     pub headers: Vec<(String, String)>,
-    pub cookies: Vec<(String, String)>,
-    pub js_code: Option<String>,
+    #[serde(default, deserialize_with = "cookies_flexible")]
+    pub cookies: Vec<Cookie>,
+    #[serde(default, deserialize_with = "string_or_list")]
+    pub js_code: Vec<String>,
+    #[serde(default, deserialize_with = "string_or_list")]
+    pub js_code_before_wait: Vec<String>,
+    #[serde(default)]
+    pub js_only: bool,
     pub wait_for: Option<String>,
+    #[serde(default)]
+    pub wait_until: WaitUntil,
+    #[serde(default)]
+    pub delay_before_return_html_ms: u64,
+    #[serde(default)]
+    pub scan_full_page: bool,
+    #[serde(default = "default_scroll_delay")]
+    pub scroll_delay_ms: u64,
+    #[serde(default)]
+    pub process_iframes: bool,
+    #[serde(default)]
+    pub flatten_shadow_dom: bool,
+    #[serde(default)]
+    pub remove_overlay_elements: bool,
+    #[serde(default)]
+    pub virtual_scroll: Option<VirtualScrollConfig>,
+    #[serde(default)]
+    pub locale: Option<String>,
+    #[serde(default)]
+    pub timezone_id: Option<String>,
+    #[serde(default)]
+    pub geolocation: Option<GeolocationConfig>,
     pub bm25_query: Option<String>,
+    #[serde(default, alias = "extraction_strategy")]
     pub extraction: ExtractionMode,
     pub deep: Option<DeepCrawlConfig>,
     pub adaptive: Option<AdaptiveConfig>,
     pub http2_prior_knowledge: bool,
+    #[serde(default = "default_method")]
+    pub method: String,
+    #[serde(default)]
+    pub body: Option<String>,
+    #[serde(default = "default_semaphore")]
+    pub semaphore_count: usize,
+    #[serde(default)]
+    pub mean_delay_ms: u64,
+    #[serde(default)]
+    pub max_range_ms: u64,
+    #[serde(default)]
+    pub stream: bool,
+    #[serde(default)]
+    pub url_matcher: Option<UrlMatcher>,
+    #[serde(default)]
+    pub match_mode: MatchMode,
+    #[serde(default)]
+    pub c4a_script: Option<String>,
+    #[serde(default)]
+    pub configs: Vec<CrawlerRunConfig>,
 }
 
 impl Default for CrawlerRunConfig {
@@ -248,28 +664,64 @@ impl Default for CrawlerRunConfig {
             fetch_mode: FetchMode::Browser,
             markdown_source: MarkdownSource::Cleaned,
             content_filter: ContentFilterKind::None,
-            word_count_threshold: 0,
+            word_count_threshold: default_word_count(),
             excluded_tags: Vec::new(),
             exclude_external_links: false,
             css_selector: None,
+            target_elements: Vec::new(),
+            excluded_selector: None,
+            only_text: false,
+            keep_data_attributes: false,
+            remove_forms: false,
+            exclude_social_media_links: false,
+            exclude_domains: Vec::new(),
+            exclude_external_images: false,
+            image_score_threshold: 0,
+            image_description_min_word_threshold: default_image_words(),
             screenshot: false,
             pdf: false,
+            capture_mhtml: false,
+            capture_network_requests: false,
+            capture_console_messages: false,
             prefetch: false,
             prettiify: false,
-            page_timeout_ms: 30_000,
+            page_timeout_ms: default_page_timeout(),
             max_retries: 0,
             proxies: Vec::new(),
             user_agent: None,
             session_id: None,
             headers: Vec::new(),
             cookies: Vec::new(),
-            js_code: None,
+            js_code: Vec::new(),
+            js_code_before_wait: Vec::new(),
+            js_only: false,
             wait_for: None,
+            wait_until: WaitUntil::DomContentLoaded,
+            delay_before_return_html_ms: 0,
+            scan_full_page: false,
+            scroll_delay_ms: default_scroll_delay(),
+            process_iframes: false,
+            flatten_shadow_dom: false,
+            remove_overlay_elements: false,
+            virtual_scroll: None,
+            locale: None,
+            timezone_id: None,
+            geolocation: None,
             bm25_query: None,
             extraction: ExtractionMode::None,
             deep: None,
             adaptive: None,
             http2_prior_knowledge: false,
+            method: default_method(),
+            body: None,
+            semaphore_count: default_semaphore(),
+            mean_delay_ms: 0,
+            max_range_ms: 0,
+            stream: false,
+            url_matcher: None,
+            match_mode: MatchMode::Or,
+            c4a_script: None,
+            configs: Vec::new(),
         }
     }
 }
@@ -296,21 +748,84 @@ pub struct FetchRequest {
     pub http2_prior_knowledge: bool,
     pub screenshot: bool,
     pub pdf: bool,
-    pub js_code: Option<String>,
+    pub capture_mhtml: bool,
+    pub capture_network_requests: bool,
+    pub capture_console_messages: bool,
+    pub method: String,
+    pub body: Vec<u8>,
+    pub js_code: Vec<String>,
+    pub js_code_before_wait: Vec<String>,
+    pub js_only: bool,
     pub wait_for: Option<String>,
+    pub wait_until: WaitUntil,
+    pub delay_before_return_html: Duration,
+    pub scan_full_page: bool,
+    pub scroll_delay: Duration,
+    pub process_iframes: bool,
+    pub flatten_shadow_dom: bool,
+    pub remove_overlay_elements: bool,
+    pub virtual_scroll: Option<VirtualScrollConfig>,
+    pub locale: Option<String>,
+    pub timezone_id: Option<String>,
+    pub geolocation: Option<GeolocationConfig>,
+    pub text_mode: bool,
     pub session_id: Option<String>,
-    pub cookies: Vec<(String, String)>,
+    pub cookies: Vec<Cookie>,
     pub browser: BrowserConfig,
+    pub hooks: Option<SharedHooks>,
+}
+
+impl Default for FetchRequest {
+    fn default() -> Self {
+        Self {
+            url: String::new(),
+            timeout: Duration::from_secs(30),
+            user_agent: default_user_agent(),
+            headers: Vec::new(),
+            proxy: None,
+            prefetch: false,
+            http2_prior_knowledge: false,
+            screenshot: false,
+            pdf: false,
+            capture_mhtml: false,
+            capture_network_requests: false,
+            capture_console_messages: false,
+            method: "GET".into(),
+            body: Vec::new(),
+            js_code: Vec::new(),
+            js_code_before_wait: Vec::new(),
+            js_only: false,
+            wait_for: None,
+            wait_until: WaitUntil::DomContentLoaded,
+            delay_before_return_html: Duration::ZERO,
+            scan_full_page: false,
+            scroll_delay: Duration::from_millis(200),
+            process_iframes: false,
+            flatten_shadow_dom: false,
+            remove_overlay_elements: false,
+            virtual_scroll: None,
+            locale: None,
+            timezone_id: None,
+            geolocation: None,
+            text_mode: false,
+            session_id: None,
+            cookies: Vec::new(),
+            browser: BrowserConfig::default(),
+            hooks: None,
+        }
+    }
 }
 
 impl FetchRequest {
     pub fn from_run(url: &str, cfg: &CrawlerRunConfig, browser: &BrowserConfig) -> Self {
         let mut headers = cfg.headers.clone();
-        if !cfg.cookies.is_empty() {
-            let cookie = cfg
-                .cookies
+        headers.extend(browser.headers.clone());
+        let mut cookies = browser.cookies.clone();
+        cookies.extend(cfg.cookies.clone());
+        if !cookies.is_empty() {
+            let cookie = cookies
                 .iter()
-                .map(|(k, v)| format!("{k}={v}"))
+                .map(|cookie| format!("{}={}", cookie.name, cookie.value))
                 .collect::<Vec<_>>()
                 .join("; ");
             headers.push(("Cookie".into(), cookie));
@@ -328,11 +843,42 @@ impl FetchRequest {
             http2_prior_knowledge: cfg.http2_prior_knowledge,
             screenshot: cfg.screenshot,
             pdf: cfg.pdf,
+            capture_mhtml: cfg.capture_mhtml,
+            capture_network_requests: cfg.capture_network_requests,
+            capture_console_messages: cfg.capture_console_messages,
+            method: cfg.method.clone(),
+            body: cfg.body.clone().unwrap_or_default().into_bytes(),
             js_code: cfg.js_code.clone(),
+            js_code_before_wait: cfg.js_code_before_wait.clone(),
+            js_only: cfg.js_only,
             wait_for: cfg.wait_for.clone(),
+            wait_until: cfg.wait_until,
+            delay_before_return_html: Duration::from_millis(cfg.delay_before_return_html_ms),
+            scan_full_page: cfg.scan_full_page,
+            scroll_delay: Duration::from_millis(cfg.scroll_delay_ms),
+            process_iframes: cfg.process_iframes,
+            flatten_shadow_dom: cfg.flatten_shadow_dom,
+            remove_overlay_elements: cfg.remove_overlay_elements,
+            virtual_scroll: cfg.virtual_scroll.clone(),
+            locale: cfg.locale.clone(),
+            timezone_id: cfg.timezone_id.clone(),
+            geolocation: cfg.geolocation.clone(),
+            text_mode: browser.text_mode,
             session_id: cfg.session_id.clone(),
-            cookies: cfg.cookies.clone(),
+            cookies,
             browser: browser.clone(),
+            hooks: None,
         }
     }
+}
+
+pub fn match_config<'a>(url: &str, configs: &'a [CrawlerRunConfig]) -> &'a CrawlerRunConfig {
+    configs
+        .iter()
+        .find(|cfg| match &cfg.url_matcher {
+            Some(matcher) => matcher.matches(url, cfg.match_mode),
+            None => false,
+        })
+        .or_else(|| configs.iter().find(|cfg| cfg.url_matcher.is_none()))
+        .unwrap_or(&configs[0])
 }

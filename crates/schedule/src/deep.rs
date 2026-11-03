@@ -83,6 +83,20 @@ pub async fn deep_crawl(
     }
     if visited.is_empty() && bfs.is_empty() && dfs.is_empty() && best.is_empty() {
         push_strategy(&deep.strategy, &mut bfs, &mut dfs, &mut best, strip_fragment(start), 0, 1.0);
+        if deep.seed_sitemap {
+            if let Ok(origin) = Url::parse(start) {
+                let origin = format!("{}://{}", origin.scheme(), origin.host_str().unwrap_or(""));
+                if let Ok(urls) = crate::seed_sitemaps(pipeline.http.as_ref(), &origin, &pipeline.default_user_agent).await {
+                    for url in urls {
+                        let url = strip_fragment(&url);
+                        if url == strip_fragment(start) {
+                            continue;
+                        }
+                        push_strategy(&deep.strategy, &mut bfs, &mut dfs, &mut best, url, 1, 0.5);
+                    }
+                }
+            }
+        }
     }
     let mut inflight_meta: Vec<Queued> = Vec::new();
     let mut inflight: Vec<JoinHandle<CrawlResult>> = Vec::new();
@@ -137,7 +151,14 @@ pub async fn deep_crawl(
             let _ = tx.send(result.clone());
         }
         if item.depth < deep.max_depth {
-            let links = follow_links(&result, &deep, &matcher);
+            let mut links = follow_links(&result, &deep, &matcher);
+            for href in &result.early_links {
+                links.push(Link {
+                    href: href.clone(),
+                    text: String::new(),
+                    ..Link::default()
+                });
+            }
             let mut queued = HashSet::new();
             for link in links {
                 let href = strip_fragment(&link.href);
@@ -278,11 +299,33 @@ fn glob_match(pattern: &str, path: &str) -> bool {
 }
 
 fn score_link(link: &Link, matcher: &Option<AhoCorasick>) -> f64 {
+    let intrinsic = intrinsic_score(link);
     let Some(matcher) = matcher else {
-        return 1.0;
+        return intrinsic;
     };
     let hay = format!("{} {}", link.href, link.text).to_ascii_lowercase();
-    matcher.find_iter(&hay).count() as f64
+    let hits = matcher.find_iter(&hay).count() as f64;
+    let contextual = (hits / matcher.patterns_len().max(1) as f64).min(1.0);
+    intrinsic * 0.3 + contextual * 0.7
+}
+
+fn intrinsic_score(link: &Link) -> f64 {
+    let mut score: f64 = 0.2;
+    let text = link.text.trim();
+    if !text.is_empty() && !matches!(text.to_ascii_lowercase().as_str(), "click here" | "here" | "read more") {
+        score += 0.3;
+    }
+    if let Ok(url) = Url::parse(&link.href) {
+        let path = url.path();
+        let segments = path.split('/').filter(|part| !part.is_empty()).count();
+        if segments > 0 && segments <= 4 && !path.contains('?') {
+            score += 0.3;
+        }
+        if path.chars().any(|ch| ch.is_ascii_alphabetic()) {
+            score += 0.2;
+        }
+    }
+    score.min(1.0)
 }
 
 pub(crate) fn strip_fragment(url: &str) -> String {
@@ -369,6 +412,7 @@ mod tests {
                 screenshot: None,
                 pdf: None,
                 js_result: None,
+            ..FetchedPage::default()
             })
         }
     }
@@ -382,12 +426,13 @@ mod tests {
                 links.internal.push(Link {
                     href: "https://example.com/next".into(),
                     text: "next".into(),
+                    ..Link::default()
                 });
             }
             ProcessedPage {
                 cleaned_html: String::new(),
                 fit_html: String::new(),
-                markdown: MarkdownBody { raw: String::new(), fit: String::new() },
+                markdown: MarkdownBody { raw: String::new(), fit: String::new(), ..MarkdownBody::default() },
                 links,
                 media: MediaSet::default(),
                 metadata: BTreeMap::new(),
@@ -425,6 +470,8 @@ mod tests {
             memory: Arc::new(NoMemoryGate),
             browser_config: BrowserConfig::default(),
             default_user_agent: "test".into(),
+            hooks: Arc::new(crawl4rs_core::NoHooks),
+            proxy_cursor: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
         let mut cfg = CrawlerRunConfig::default();
         cfg.fetch_mode = FetchMode::Http;
@@ -453,24 +500,28 @@ mod tests {
                 links.internal.push(Link {
                     href: "https://example.com/start#section".into(),
                     text: "here".into(),
+                    ..Link::default()
                 });
                 links.internal.push(Link {
                     href: "https://example.com/cdn-cgi/content?id=1".into(),
                     text: String::new(),
+                    ..Link::default()
                 });
                 links.internal.push(Link {
                     href: "https://example.com/post#top".into(),
                     text: "post".into(),
+                    ..Link::default()
                 });
                 links.internal.push(Link {
                     href: "https://example.com/post".into(),
                     text: "post again".into(),
+                    ..Link::default()
                 });
             }
             ProcessedPage {
                 cleaned_html: String::new(),
                 fit_html: String::new(),
-                markdown: MarkdownBody { raw: String::new(), fit: String::new() },
+                markdown: MarkdownBody { raw: String::new(), fit: String::new(), ..MarkdownBody::default() },
                 links,
                 media: MediaSet::default(),
                 metadata: BTreeMap::new(),
@@ -494,6 +545,8 @@ mod tests {
             memory: Arc::new(NoMemoryGate),
             browser_config: BrowserConfig::default(),
             default_user_agent: "test".into(),
+            hooks: Arc::new(crawl4rs_core::NoHooks),
+            proxy_cursor: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
         let mut cfg = CrawlerRunConfig::default();
         cfg.fetch_mode = FetchMode::Http;
@@ -525,16 +578,18 @@ mod tests {
                 links.internal.push(Link {
                     href: "https://example.com/a".into(),
                     text: "a".into(),
+                    ..Link::default()
                 });
                 links.internal.push(Link {
                     href: "https://example.com/b".into(),
                     text: "b".into(),
+                    ..Link::default()
                 });
             }
             ProcessedPage {
                 cleaned_html: String::new(),
                 fit_html: String::new(),
-                markdown: MarkdownBody { raw: String::new(), fit: String::new() },
+                markdown: MarkdownBody { raw: String::new(), fit: String::new(), ..MarkdownBody::default() },
                 links,
                 media: MediaSet::default(),
                 metadata: BTreeMap::new(),
@@ -568,6 +623,7 @@ mod tests {
                 screenshot: None,
                 pdf: None,
                 js_result: None,
+            ..FetchedPage::default()
             })
         }
     }
@@ -591,6 +647,8 @@ mod tests {
             memory: Arc::new(NoMemoryGate),
             browser_config: BrowserConfig::default(),
             default_user_agent: "test".into(),
+            hooks: Arc::new(crawl4rs_core::NoHooks),
+            proxy_cursor: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
         let mut cfg = CrawlerRunConfig::default();
         cfg.fetch_mode = FetchMode::Http;

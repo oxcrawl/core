@@ -10,6 +10,7 @@ publish.workspace = true
 async-trait = { workspace = true }
 crawl4rs-core = { workspace = true }
 crawl4rs-html = { workspace = true }
+regex = "1"
 scraper = { workspace = true }
 serde_json = { workspace = true }
 simd-json = { workspace = true }

@@ -40,6 +40,7 @@ mod tests {
                 screenshot: None,
                 pdf: None,
                 js_result: None,
+            ..FetchedPage::default()
             })
         }
     }
@@ -55,6 +56,7 @@ mod tests {
                 markdown: MarkdownBody {
                     raw: text.clone(),
                     fit: text,
+                    ..MarkdownBody::default()
                 },
                 ..ProcessedPage::default()
             }
@@ -125,6 +127,8 @@ mod tests {
             memory: std::sync::Arc::new(NoMemoryGate),
             browser_config: BrowserConfig::default(),
             default_user_agent: default_user_agent(),
+            hooks: std::sync::Arc::new(NoHooks),
+            proxy_cursor: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
     }
 
@@ -223,6 +227,7 @@ mod tests {
                 screenshot: None,
                 pdf: None,
                 js_result: None,
+            ..FetchedPage::default()
             })
         }
     }
@@ -261,6 +266,40 @@ mod tests {
         cfg.cache_mode = CacheMode::Disabled;
         let result = empty.arun("https://example.com/empty", &cfg).await;
         assert!(!result.success);
+    }
+
+    #[test]
+    fn config_aliases_match_crawl4ai_names() {
+        let cfg: CrawlerRunConfig = serde_json::from_str(
+            r#"{"page_timeout":1500,"wait_for":"css:.ready","word_count_threshold":200,"extraction_strategy":{"css":{"name":"rows","baseSelector":"div.crypto-row","fields":[{"name":"coin","selector":"h2","type":"text"}]}}}"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.page_timeout_ms, 1500);
+        assert_eq!(cfg.wait_for.as_deref(), Some("css:.ready"));
+        match cfg.extraction {
+            ExtractionMode::Css(schema) => {
+                assert_eq!(schema.base_selector, "div.crypto-row");
+                assert_eq!(schema.fields[0].name, "coin");
+            }
+            other => panic!("expected css, {other:?}"),
+        }
+        assert_eq!(CrawlerRunConfig::default().word_count_threshold, 200);
+        let (cited, refs) = cite_markdown("[Ada](https://example.com/a)");
+        assert!(cited.contains("Ada[1]"));
+        assert!(refs.contains("https://example.com/a"));
+    }
+
+    #[tokio::test]
+    async fn raw_url_skips_the_network() {
+        let p = pipeline(200, "unused", vec![]);
+        let mut cfg = CrawlerRunConfig::default();
+        cfg.fetch_mode = FetchMode::Http;
+        cfg.cache_mode = CacheMode::Disabled;
+        cfg.word_count_threshold = 0;
+        let html = "<html><body><h1>Inline</h1><p>from raw</p></body></html>";
+        let result = p.arun(&format!("raw://{html}"), &cfg).await;
+        assert!(result.success, "{}", result.error_message);
+        assert!(result.markdown.raw.contains("Inline"));
     }
 
     #[test]
