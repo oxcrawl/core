@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 async-trait = { workspace = true }
+base64 = { workspace = true }
 bytes = { workspace = true }
 crawl4rs-core = { workspace = true }
 crawl4rs-html = { workspace = true }
@@ -18,4 +19,6 @@ hyper-rustls = { workspace = true }
 hyper-util = { workspace = true }
 rustls = { workspace = true }
 tokio = { workspace = true }
+tokio-rustls = { workspace = true }
 url = { workspace = true }
+webpki-roots = { workspace = true }

@@ -17,9 +17,19 @@ pub async fn seed_sitemaps(fetcher: &dyn Fetcher, origin: &str, user_agent: &str
         maps.push(format!("{origin}/sitemap.xml"));
     }
     let mut urls = Vec::new();
-    for map in maps {
+    let mut pending = maps;
+    let mut seen = std::collections::HashSet::new();
+    while let Some(map) = pending.pop() {
+        if !seen.insert(map.clone()) {
+            continue;
+        }
         let body = fetch_text(fetcher, &map, user_agent).await.unwrap_or_default();
-        urls.extend(extract_locs(&body));
+        let locs = extract_locs(&body);
+        if body.to_ascii_lowercase().contains("<sitemapindex") {
+            pending.extend(locs);
+        } else {
+            urls.extend(locs);
+        }
     }
     urls.sort();
     urls.dedup();
@@ -32,17 +42,7 @@ async fn fetch_text(fetcher: &dyn Fetcher, url: &str, user_agent: &str) -> Resul
             url: url.to_string(),
             timeout: Duration::from_secs(15),
             user_agent: user_agent.to_string(),
-            headers: Vec::new(),
-            proxy: None,
-            prefetch: false,
-            http2_prior_knowledge: false,
-            screenshot: false,
-            pdf: false,
-            js_code: None,
-            wait_for: None,
-            session_id: None,
-            cookies: Vec::new(),
-            browser: crawl4rs_core::BrowserConfig::default(),
+            ..FetchRequest::default()
         })
         .await?;
     Ok(String::from_utf8_lossy(&page.body).into_owned())
