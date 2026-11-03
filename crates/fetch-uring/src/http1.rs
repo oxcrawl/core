@@ -315,7 +315,7 @@ fn find_crlf(buf: &[u8]) -> Option<usize> {
     buf.windows(2).position(|w| w == b"\r\n")
 }
 
-pub fn build_request(url: &url::Url, ua: &str, extra: &[(String, String)]) -> Vec<u8> {
+pub fn build_request(url: &url::Url, ua: &str, extra: &[(String, String)], method: &str, body: &[u8]) -> Vec<u8> {
     let mut path = url.path().to_string();
     if path.is_empty() {
         path = "/".into();
@@ -329,9 +329,13 @@ pub fn build_request(url: &url::Url, ua: &str, extra: &[(String, String)]) -> Ve
         (Some(host), None) => host.to_string(),
         _ => String::new(),
     };
+    let method = if method.is_empty() { "GET" } else { method };
     let mut req = format!(
-        "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: {ua}\r\nAccept: */*\r\nAccept-Encoding: gzip, deflate, br, zstd\r\nConnection: keep-alive\r\n"
+        "{method} {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: {ua}\r\nAccept: */*\r\nAccept-Encoding: gzip, deflate, br, zstd\r\nConnection: keep-alive\r\n"
     );
+    if !body.is_empty() {
+        req.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
     for (k, v) in extra {
         req.push_str(k);
         req.push_str(": ");
@@ -339,7 +343,9 @@ pub fn build_request(url: &url::Url, ua: &str, extra: &[(String, String)]) -> Ve
         req.push_str("\r\n");
     }
     req.push_str("\r\n");
-    req.into_bytes()
+    let mut bytes = req.into_bytes();
+    bytes.extend_from_slice(body);
+    bytes
 }
 
 #[cfg(test)]

@@ -5,6 +5,7 @@
 //! thread never awaits a future.
 
 use crate::h2::H2Machine;
+use base64::Engine;
 use crate::http1::{build_request, Http1};
 use crate::ktls::{offload_aes128_gcm, probe as ktls_probe, Aes128GcmMaterial, TLS_RX, TLS_TX};
 use async_trait::async_trait;
@@ -36,15 +37,15 @@ const HOST_CAP: u32 = 8;
 const SEND_BUFS: usize = 32;
 const SEND_LEN: usize = 16 * 1024;
 
-fn pack(slot: u32, gen: u16, op: u8) -> u64 {
-    ((op as u64) << 48) | ((gen as u64) << 32) | (slot as u64)
+fn pack(slot: u32, generation: u16, op: u8) -> u64 {
+    ((op as u64) << 48) | ((generation as u64) << 32) | (slot as u64)
 }
 
 fn unpack(ud: u64) -> (u32, u16, u8) {
     let op = (ud >> 48) as u8;
-    let gen = (ud >> 32) as u16;
+    let generation = (ud >> 32) as u16;
     let slot = ud as u32;
-    (slot, gen, op)
+    (slot, generation, op)
 }
 
 struct Job {
@@ -52,6 +53,8 @@ struct Job {
     addrs: Vec<SocketAddr>,
     ua: String,
     headers: Vec<(String, String)>,
+    method: String,
+    body: Vec<u8>,
     proxy: Option<crawl4rs_core::ProxyConfig>,
     prefetch: bool,
     h2c: bool,
@@ -80,13 +83,16 @@ struct Pooled {
 }
 
 struct Conn {
-    gen: u16,
+    generation: u16,
     fd: RawFd,
     alt_fd: RawFd,
     alt_ud: u64,
     host_key: String,
     url: Url,
     ua: String,
+    method: String,
+    body: Vec<u8>,
+    proxy_auth: String,
     extra: Vec<(String, String)>,
     prefetch: bool,
     deadline: Instant,
@@ -159,7 +165,7 @@ struct Shard {
     shutting_down: bool,
     wake_armed: bool,
     timeout_armed: bool,
-    gens: Vec<u16>,
+    generations: Vec<u16>,
     /// Destinations whose first TCP handshake succeeded. The next dial sets
     /// TCP_FASTOPEN_CONNECT.
     seen_tcp: HashSet<String>,
@@ -346,6 +352,8 @@ impl UringEngine {
             addrs,
             ua: req.user_agent.clone(),
             headers: req.headers.clone(),
+            method: req.method.clone(),
+            body: req.body.clone(),
             proxy: req.proxy.clone(),
             prefetch: req.prefetch,
             h2c: req.http2_prior_knowledge,
@@ -409,7 +417,7 @@ fn shard_main(id: usize, rx: Receiver<Job>, wake: RawFd, sqpoll: bool, tls: Arc<
         shutting_down: false,
         wake_armed: false,
         timeout_armed: false,
-        gens: Vec::new(),
+        generations: Vec::new(),
         seen_tcp: HashSet::new(),
         zc_send: false,
         send_slab: Vec::new(),
@@ -664,13 +672,16 @@ fn start_job(shard: &mut Shard, job: Job) -> io::Result<()> {
     if let Some(mut pooled) = shard.pool.get_mut(&host_key).and_then(|v| v.pop()) {
         let slot = alloc_slot(shard);
         let conn = Conn {
-            gen: bump_gen(shard, slot),
+            generation: bump_generation(shard, slot),
             fd: pooled.fd,
             alt_fd: -1,
             alt_ud: 0,
             host_key: host_key.clone(),
             url: job.url.clone(),
             ua: job.ua,
+            method: job.method.clone(),
+            body: job.body.clone(),
+            proxy_auth: proxy_authorization(job.proxy.as_ref()),
             extra: job.headers,
             prefetch: job.prefetch,
             deadline: job.deadline,
@@ -737,13 +748,16 @@ fn start_job(shard: &mut Shard, job: Job) -> io::Result<()> {
     let second = job.addrs.get(1).copied();
     let slot = alloc_slot(shard);
     let mut conn = Conn {
-        gen: bump_gen(shard, slot),
+        generation: bump_generation(shard, slot),
         fd,
         alt_fd: -1,
         alt_ud: 0,
         host_key: host_key.clone(),
         url: job.url,
         ua: job.ua,
+        method: job.method,
+        body: job.body,
+        proxy_auth: proxy_authorization(job.proxy.as_ref()),
         extra: job.headers,
         prefetch: job.prefetch,
         deadline: job.deadline,
@@ -994,13 +1008,13 @@ fn alloc_slot(shard: &mut Shard) -> u32 {
     slot
 }
 
-fn bump_gen(shard: &mut Shard, slot: u32) -> u16 {
+fn bump_generation(shard: &mut Shard, slot: u32) -> u16 {
     let idx = slot as usize;
-    if shard.gens.len() <= idx {
-        shard.gens.resize(idx + 1, 0);
+    if shard.generations.len() <= idx {
+        shard.generations.resize(idx + 1, 0);
     }
-    let next = shard.gens[idx].wrapping_add(1).max(1);
-    shard.gens[idx] = next;
+    let next = shard.generations[idx].wrapping_add(1).max(1);
+    shard.generations[idx] = next;
     next
 }
 
@@ -1016,7 +1030,7 @@ fn arm_connect(shard: &mut Shard, slot: u32, alt: bool) {
     let Some(addr) = addr else {
         return;
     };
-    let ud = pack(slot, conn.gen, OP_CONNECT);
+    let ud = pack(slot, conn.generation, OP_CONNECT);
     if alt {
         conn.alt_ud = ud;
     } else {
@@ -1036,7 +1050,7 @@ fn release_zc(shard: &mut Shard, ud: u64) {
 }
 
 fn handle_cqe(shard: &mut Shard, ud: u64, result: i32, flags: u32) {
-    let (slot, gen, op) = unpack(ud);
+    let (slot, generation, op) = unpack(ud);
     // Zerocopy send posts a second CQE when the kernel drops the buffer.
     // That notification is not a byte count and must not touch inflight.
     if op == OP_SEND_ZC && cqueue::notif(flags) {
@@ -1061,7 +1075,7 @@ fn handle_cqe(shard: &mut Shard, ud: u64, result: i32, flags: u32) {
             }
             return;
         };
-        if conn.gen != gen {
+        if conn.generation != generation {
             if op == OP_SEND_ZC && flags & (1 << 1) == 0 {
                 release_zc(shard, ud);
             }
@@ -1156,6 +1170,19 @@ fn handle_cqe(shard: &mut Shard, ud: u64, result: i32, flags: u32) {
     }
 }
 
+fn proxy_authorization(proxy: Option<&crawl4rs_core::ProxyConfig>) -> String {
+    let Some(proxy) = proxy else {
+        return String::new();
+    };
+    match (&proxy.username, &proxy.password) {
+        (Some(user), Some(pass)) => {
+            let token = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"));
+            format!("Proxy-Authorization: Basic {token}\r\n")
+        }
+        _ => String::new(),
+    }
+}
+
 fn on_connect(shard: &mut Shard, slot: u32, ud: u64) {
     let Some(conn) = shard.conns[slot as usize].as_mut() else {
         return;
@@ -1177,7 +1204,7 @@ fn on_connect(shard: &mut Shard, slot: u32, ud: u64) {
         // Leave the loser open until its completion. Closing now can reuse the fd.
         let cancel = opcode::AsyncCancel::new(conn.alt_ud)
             .build()
-            .user_data(pack(slot, conn.gen, OP_CANCEL));
+            .user_data(pack(slot, conn.generation, OP_CANCEL));
         conn.inflight += 1;
         let _ = push_sq(&mut shard.ring, &cancel);
     }
@@ -1188,7 +1215,11 @@ fn on_connect(shard: &mut Shard, slot: u32, ud: u64) {
         conn.phase = Phase::Proxy;
         let host = conn.url.host_str().unwrap_or("");
         let port = conn.url.port_or_known_default().unwrap_or(80);
-        conn.out_buf = format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n").into_bytes();
+        conn.out_buf = format!(
+            "CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n{}\r\n",
+            conn.proxy_auth
+        )
+        .into_bytes();
         conn.out_off = 0;
         arm_send_buf(shard, slot);
         return;
@@ -1386,14 +1417,15 @@ fn flush_h2_queue(shard: &mut Shard, slot: u32) {
 
 fn begin_request(conn: &mut Conn) -> Result<(), String> {
     let alpn_h2 = conn.tls.as_ref().and_then(|t| t.alpn_protocol()) == Some(b"h2");
-    if conn.h2.is_some() || conn.h2c || alpn_h2 {
+    let has_body = !conn.body.is_empty() || !(conn.method.eq_ignore_ascii_case("GET") || conn.method.eq_ignore_ascii_case("HEAD") || conn.method.is_empty());
+    if !has_body && (conn.h2.is_some() || conn.h2c || alpn_h2) {
         let reply = conn.reply.take();
         let url = conn.url.clone();
         let ua = conn.ua.clone();
         let extra = conn.extra.clone();
         return open_h2_stream(conn, url, ua, extra, reply);
     }
-    let bytes = build_request(&conn.url, &conn.ua, &conn.extra);
+    let bytes = build_request(&conn.url, &conn.ua, &conn.extra, &conn.method, &conn.body);
     queue_app(conn, &bytes);
     Ok(())
 }
@@ -1489,7 +1521,7 @@ fn arm_send_buf(shard: &mut Shard, slot: u32) {
     let fd = conn.fd;
     let off = conn.out_off;
     let remaining = conn.out_buf.len() - off;
-    let gen = conn.gen;
+    let generation = conn.generation;
     let plain = conn.plain_send;
     let use_zc = shard.zc_send && !plain && remaining <= shard.send_len && !shard.send_free.is_empty();
     if use_zc {
@@ -1502,7 +1534,7 @@ fn arm_send_buf(shard: &mut Shard, slot: u32) {
             .to_vec();
         shard.send_slab[start..start + remaining].copy_from_slice(&copied);
         let ptr = unsafe { shard.send_slab.as_ptr().add(start) };
-        let ud = pack(slot, gen, OP_SEND_ZC);
+        let ud = pack(slot, generation, OP_SEND_ZC);
         {
             let conn = shard.conns[slot as usize].as_mut().unwrap();
             conn.last_ud = ud;
@@ -1531,7 +1563,7 @@ fn arm_send_buf(shard: &mut Shard, slot: u32) {
     if conn.send_on || conn.out_off >= conn.out_buf.len() {
         return;
     }
-    let ud = pack(slot, conn.gen, OP_SEND);
+    let ud = pack(slot, conn.generation, OP_SEND);
     conn.last_ud = ud;
     conn.send_on = true;
     conn.inflight += 1;
@@ -1558,7 +1590,7 @@ fn arm_recv(shard: &mut Shard, slot: u32) {
     if conn.recv_on {
         return;
     }
-    let ud = pack(slot, conn.gen, if use_multi { OP_RECV_MULTI } else { OP_RECV });
+    let ud = pack(slot, conn.generation, if use_multi { OP_RECV_MULTI } else { OP_RECV });
     conn.last_ud = ud;
     conn.recv_on = true;
     conn.inflight += 1;
@@ -1870,6 +1902,7 @@ fn take_h2_reply(shard: &mut Shard, slot: u32, stream: crate::h2::FinishedStream
             screenshot: None,
             pdf: None,
             js_result: None,
+        ..FetchedPage::default()
         })
     };
     Some(HeldReply {
@@ -1922,6 +1955,7 @@ fn finish_page(shard: &mut Shard, slot: u32, replaced: Option<Vec<u8>>) {
         screenshot: None,
         pdf: None,
         js_result: None,
+    ..FetchedPage::default()
     };
     // Do not answer until the socket is back in the pool. A multishot recv is
     // still posted; the caller would dial again before this fd can be reused.
@@ -1935,7 +1969,7 @@ fn finish_page(shard: &mut Shard, slot: u32, replaced: Option<Vec<u8>>) {
     if recv_live {
         let cancel = opcode::AsyncCancel::new(conn.last_ud)
             .build()
-            .user_data(pack(slot, conn.gen, OP_CANCEL));
+            .user_data(pack(slot, conn.generation, OP_CANCEL));
         conn.recv_on = false;
         conn.send_on = false;
         let _ = push_sq(&mut shard.ring, &cancel);
@@ -2001,7 +2035,7 @@ fn fail(shard: &mut Shard, slot: u32, err: io::Error) {
         if conn.inflight > 0 && conn.last_ud != 0 {
             let cancel = opcode::AsyncCancel::new(conn.last_ud)
                 .build()
-                .user_data(pack(slot, conn.gen, OP_CANCEL));
+                .user_data(pack(slot, conn.generation, OP_CANCEL));
             conn.recv_on = false;
             conn.send_on = false;
             let _ = push_sq(&mut shard.ring, &cancel);

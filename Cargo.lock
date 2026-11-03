@@ -562,6 +562,7 @@ name = "crawl4rs"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "bytes",
  "crawl4rs-cache",
  "crawl4rs-core",
  "crawl4rs-extract",
@@ -573,7 +574,10 @@ dependencies = [
  "crawl4rs-schedule",
  "http-body-util",
  "hyper",
+ "hyper-rustls",
  "hyper-util",
+ "rustls",
+ "serde_json",
  "tokio",
  "tracing",
  "wreq",
@@ -622,7 +626,9 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "crawl4rs",
+ "crawl4rs-fetch-browser",
  "crawl4rs-server",
+ "serde_json",
  "tokio",
  "tracing-subscriber",
 ]
@@ -650,6 +656,7 @@ dependencies = [
  "async-trait",
  "crawl4rs-core",
  "crawl4rs-html",
+ "regex",
  "scraper",
  "serde_json",
  "simd-json",
@@ -675,6 +682,7 @@ name = "crawl4rs-fetch-tokio"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "base64",
  "bytes",
  "crawl4rs-core",
  "crawl4rs-html",
@@ -685,7 +693,9 @@ dependencies = [
  "hyper-util",
  "rustls",
  "tokio",
+ "tokio-rustls",
  "url",
+ "webpki-roots 1.0.11",
 ]
 
 [[package]]
@@ -774,6 +784,7 @@ dependencies = [
  "crawl4rs-core",
  "crawl4rs-extract",
  "crawl4rs-html",
+ "futures-util",
  "serde",
  "serde_json",
  "tokio",

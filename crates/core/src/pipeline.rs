@@ -1,9 +1,11 @@
 use crate::config::{CacheMode, CrawlerRunConfig, FetchMode, FetchRequest};
 use crate::error::CrawlError;
 use crate::model::{
-    block_reason, header_value, CacheStatus, CrawlResult, FetchedPage,
+    block_reason, header_value, looks_like_shell, meta_charset, CacheStatus, CrawlResult, FetchedPage,
 };
 use crate::traits::Pipeline;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::time::Instant;
 use tracing::debug;
 use url::Url;
@@ -12,6 +14,12 @@ impl Pipeline {
     /// Single page. Deep crawl and adaptive crawl sit above this.
     pub async fn arun(&self, url: &str, cfg: &CrawlerRunConfig) -> CrawlResult {
         let started = Instant::now();
+        if cfg.c4a_script.is_some() {
+            return CrawlResult::failure(url, "c4a_script is not supported; pass js_code");
+        }
+        if let Some(page) = inline_page(url) {
+            return self.finish(url, cfg, page, started, CacheStatus::Bypassed).await;
+        }
         let parsed = match Url::parse(url) {
             Ok(u) => u,
             Err(err) => return CrawlResult::failure(url, format!("invalid url: {err}")),
@@ -49,6 +57,10 @@ impl Pipeline {
         }
 
         if cfg.check_robots_txt && parsed.scheme().starts_with("http") {
+            let delay = self.robots.pace(url, ua).await;
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
             match self.robots.allowed(url, ua).await {
                 Ok(false) => {
                     let mut result = CrawlResult::failure(url, "Access denied by robots.txt");
@@ -85,14 +97,34 @@ impl Pipeline {
     }
 
     pub async fn arun_many(&self, urls: &[String], cfg: &CrawlerRunConfig) -> Vec<CrawlResult> {
+        let configs = if cfg.configs.is_empty() {
+            vec![cfg.clone()]
+        } else {
+            cfg.configs.clone()
+        };
+        self.arun_matched(urls, &configs).await
+    }
+
+    pub async fn arun_matched(&self, urls: &[String], configs: &[CrawlerRunConfig]) -> Vec<CrawlResult> {
         let mut out = Vec::with_capacity(urls.len());
-        // MemoryGate is the concurrency bound. Each call enters it.
-        // Run sequentially here only when the gate's limit is 1; otherwise overlap.
+        let limit = configs.first().map(|cfg| cfg.semaphore_count.max(1)).unwrap_or(1);
+        let gate = Arc::new(tokio::sync::Semaphore::new(limit));
         let mut set = tokio::task::JoinSet::new();
         for (idx, url) in urls.iter().cloned().enumerate() {
             let pipeline = self.clone();
-            let cfg = cfg.clone();
+            let configs = configs.to_vec();
+            let gate = gate.clone();
             set.spawn(async move {
+                let _permit = gate.acquire_owned().await.ok();
+                let cfg = crate::config::match_config(&url, &configs).clone();
+                if cfg.mean_delay_ms > 0 {
+                    let jitter = if cfg.max_range_ms == 0 {
+                        0
+                    } else {
+                        (idx as u64).wrapping_mul(17) % cfg.max_range_ms
+                    };
+                    tokio::time::sleep(std::time::Duration::from_millis(cfg.mean_delay_ms + jitter)).await;
+                }
                 let result = pipeline.arun(&url, &cfg).await;
                 (idx, result)
             });
@@ -158,11 +190,16 @@ impl Pipeline {
         }
         let attempts = cfg.max_retries.saturating_add(1).max(1);
         let mut last_err = CrawlError::fetch("no attempt");
+        let start = if proxies.is_empty() {
+            0
+        } else {
+            self.proxy_cursor.fetch_add(1, Ordering::Relaxed)
+        };
         for attempt in 0..attempts {
             let proxy = if proxies.is_empty() {
                 None
             } else {
-                proxies.get((attempt as usize) % proxies.len()).cloned()
+                proxies.get((start + attempt as usize) % proxies.len()).cloned()
             };
             match self.fetch_once(url, cfg, proxy).await {
                 Ok(page) => {
@@ -193,6 +230,7 @@ impl Pipeline {
     ) -> Result<FetchedPage, CrawlError> {
         let mut req = FetchRequest::from_run(url, cfg, &self.browser_config);
         req.proxy = proxy.or(req.proxy);
+        req.hooks = Some(crate::config::SharedHooks(self.hooks.clone()));
         let mut current = req.url.clone();
         for _hop in 0..5 {
             req.url = current.clone();
@@ -216,8 +254,9 @@ impl Pipeline {
         page: FetchedPage,
     ) -> Result<FetchedPage, CrawlError> {
         let http_mode = matches!(cfg.fetch_mode, FetchMode::Http | FetchMode::Auto);
+        let shell = matches!(cfg.fetch_mode, FetchMode::Auto) && looks_like_shell(&page.body);
         let empty_or_challenge = page.status != 429 && block_reason(page.status, &page.body).is_some();
-        if http_mode && page.pdf.is_none() && empty_or_challenge {
+        if http_mode && page.pdf.is_none() && (shell || empty_or_challenge) {
             let mut rendered = FetchRequest::from_run(url, cfg, &self.browser_config);
             rendered.url = page.final_url.clone();
             if let Ok(next) = self.browser.fetch(rendered).await {
@@ -295,6 +334,11 @@ impl Pipeline {
             js_result: page.js_result,
             fetch_us,
             process_us,
+            mhtml: page.mhtml,
+            network_requests: page.network_requests,
+            console_messages: page.console_messages,
+            session_id: cfg.session_id.clone(),
+            set_cookies: page.set_cookies,
         };
         if !result.success && result.error_message.is_empty() && page.status >= 400 {
             result.error_message = format!("http status {}", page.status);
@@ -312,6 +356,60 @@ enum Revalidate {
     Stale(FetchedPage),
 }
 
+fn inline_page(url: &str) -> Option<FetchedPage> {
+    if let Some(rest) = url.strip_prefix("raw://") {
+        let html = percent_decode(rest);
+        return Some(FetchedPage {
+            url: url.to_string(),
+            final_url: url.to_string(),
+            status: 200,
+            headers: vec![("content-type".into(), "text/html; charset=utf-8".into())],
+            body: html.into_bytes(),
+            ..FetchedPage::default()
+        });
+    }
+    if let Some(rest) = url.strip_prefix("file://") {
+        let path = file_path(rest);
+        let body = std::fs::read(&path).ok()?;
+        return Some(FetchedPage {
+            url: url.to_string(),
+            final_url: url.to_string(),
+            status: 200,
+            headers: vec![("content-type".into(), "text/html; charset=utf-8".into())],
+            body,
+            ..FetchedPage::default()
+        });
+    }
+    None
+}
+
+fn file_path(rest: &str) -> String {
+    let rest = rest.strip_prefix("localhost").unwrap_or(rest);
+    if rest.starts_with('/') {
+        rest.to_string()
+    } else {
+        format!("/{rest}")
+    }
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(value) = u8::from_str_radix(std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or(""), 16) {
+                out.push(value);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn page_with_text(page: &FetchedPage, html: &str) -> FetchedPage {
     let mut cloned = page.clone();
     cloned.body = html.as_bytes().to_vec();
@@ -321,8 +419,10 @@ fn page_with_text(page: &FetchedPage, html: &str) -> FetchedPage {
 fn decode_body(page: &FetchedPage) -> String {
     let charset = page
         .header("content-type")
-        .and_then(charset_from_content_type);
-    decode_bytes(&page.body, charset)
+        .and_then(charset_from_content_type)
+        .map(|s| s.to_string())
+        .or_else(|| meta_charset(&page.body));
+    decode_bytes(&page.body, charset.as_deref())
 }
 
 pub fn decode_bytes(body: &[u8], charset: Option<&str>) -> String {

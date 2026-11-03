@@ -13,6 +13,8 @@ path = "src/main.rs"
 [dependencies]
 clap = { workspace = true }
 crawl4rs = { workspace = true }
+crawl4rs-fetch-browser = { workspace = true }
+serde_json = { workspace = true }
 crawl4rs-server = { workspace = true }
 tokio = { workspace = true }
 tracing-subscriber = { workspace = true }

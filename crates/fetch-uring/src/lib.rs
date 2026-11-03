@@ -57,17 +57,7 @@ mod tests {
             url,
             timeout: Duration::from_secs(3),
             user_agent: "crawl4rs-test".into(),
-            headers: Vec::new(),
-            proxy: None,
-            prefetch: false,
-            http2_prior_knowledge: false,
-            screenshot: false,
-            pdf: false,
-            js_code: None,
-            wait_for: None,
-            session_id: None,
-            cookies: Vec::new(),
-            browser: crawl4rs_core::BrowserConfig::default(),
+            ..FetchRequest::default()
         }
     }
 

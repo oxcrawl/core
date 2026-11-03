@@ -61,12 +61,14 @@ impl BrowserPool {
 
     pub fn signature(cfg: &BrowserConfig) -> u64 {
         let key = format!(
-            "{}:{}:{}:{}:{:?}",
+            "{}:{}:{}:{}:{:?}:{:?}:{}",
             cfg.headless,
             cfg.viewport_width,
             cfg.viewport_height,
             cfg.user_agent,
-            cfg.proxy.as_ref().map(|p| &p.server)
+            cfg.proxy.as_ref().map(|p| &p.server),
+            cfg.user_data_dir,
+            cfg.text_mode
         );
         xxh3_64(key.as_bytes())
     }
@@ -220,6 +222,7 @@ mod tests {
                 screenshot: None,
                 pdf: None,
                 js_result: Some("ok".into()),
+            ..FetchedPage::default()
             })
         }
     }
@@ -240,17 +243,7 @@ mod tests {
             url: "https://example.com".into(),
             timeout: Duration::from_secs(1),
             user_agent: "ua".into(),
-            headers: vec![],
-            proxy: None,
-            prefetch: false,
-            http2_prior_knowledge: false,
-            screenshot: false,
-            pdf: false,
-            js_code: None,
-            wait_for: None,
-            session_id: None,
-            cookies: vec![],
-            browser: BrowserConfig::default(),
+            ..FetchRequest::default()
         }
     }
 

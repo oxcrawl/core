@@ -4,7 +4,7 @@
 use crate::pool::{BrowserFactory, BrowserSession};
 use async_trait::async_trait;
 use base64::Engine;
-use crawl4rs_core::{BrowserConfig, CrawlError, FetchRequest, FetchedPage};
+use crawl4rs_core::{BrowserConfig, BrowserKind, CrawlError, FetchRequest, FetchedPage, VirtualScrollConfig};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
@@ -42,11 +42,20 @@ pub struct CdpFactory;
 #[async_trait]
 impl BrowserFactory for CdpFactory {
     async fn launch(&self, cfg: &BrowserConfig) -> Result<Box<dyn BrowserSession>, CrawlError> {
+        if cfg.browser_type != BrowserKind::Chromium {
+            return Err(CrawlError::fetch(
+                "only browser_type=chromium is available; firefox and webkit are not bundled",
+            ));
+        }
         let binary = find_browser().ok_or_else(|| {
             CrawlError::fetch("chromium not found on PATH; use fetch_mode=http")
         })?;
         let port = free_port().await?;
-        let profile = std::env::temp_dir().join(format!("crawl4rs-chrome-{port}"));
+        let profile = cfg
+            .user_data_dir
+            .as_ref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join(format!("crawl4rs-chrome-{port}")));
         let _ = std::fs::create_dir_all(&profile);
         let mut cmd = Command::new(&binary);
         cmd.arg(format!("--remote-debugging-port={port}"))
@@ -67,6 +76,15 @@ impl BrowserFactory for CdpFactory {
             .stderr(Stdio::piped());
         if cfg.headless {
             cmd.arg("--headless=new");
+        }
+        if cfg.ignore_https_errors {
+            cmd.arg("--ignore-certificate-errors");
+        }
+        if let Some(proxy) = &cfg.proxy {
+            cmd.arg(format!("--proxy-server={}", proxy_server(proxy)));
+        }
+        for arg in &cfg.extra_args {
+            cmd.arg(arg);
         }
         let mut child = cmd
             .spawn()
@@ -115,6 +133,9 @@ impl BrowserFactory for CdpFactory {
             status: 0,
             final_url: String::new(),
             headers: Vec::new(),
+            last_js: None,
+            network: Vec::new(),
+            console: Vec::new(),
         }))
     }
 }
@@ -129,7 +150,47 @@ struct CdpSession {
     status: u16,
     final_url: String,
     headers: Vec<(String, String)>,
+    last_js: Option<String>,
+    network: Vec<Value>,
+    console: Vec<Value>,
 }
+
+const FLATTEN_SHADOW: &str = r#"(() => {
+  const visit = (root) => {
+    root.querySelectorAll('*').forEach((el) => {
+      if (el.shadowRoot) {
+        const wrap = document.createElement('div');
+        wrap.setAttribute('data-crawl4rs-shadow', el.tagName.toLowerCase());
+        wrap.innerHTML = el.shadowRoot.innerHTML;
+        el.appendChild(wrap);
+        visit(el.shadowRoot);
+      }
+    });
+  };
+  visit(document);
+})()"#;
+
+const INLINE_IFRAMES: &str = r#"(() => {
+  document.querySelectorAll('iframe').forEach((frame) => {
+    try {
+      const body = frame.contentDocument && frame.contentDocument.body;
+      if (!body) return;
+      const wrap = document.createElement('div');
+      wrap.setAttribute('data-crawl4rs-iframe', frame.src || '');
+      wrap.innerHTML = body.innerHTML;
+      frame.replaceWith(wrap);
+    } catch (err) {}
+  });
+})()"#;
+
+const REMOVE_OVERLAYS: &str = r#"(() => {
+  const selectors = [
+    '#onetrust-consent-sdk', '.ot-sdk-container', '#CybotCookiebotDialog',
+    '#truste-consent-track', '.qc-cmp2-container', '#didomi-host',
+    '.sp_choice_type_11', '.fc-consent-root', '[class*="cookie"]', '[id*="consent"]'
+  ];
+  selectors.forEach((sel) => document.querySelectorAll(sel).forEach((el) => el.remove()));
+})()"#;
 
 impl Drop for CdpSession {
     fn drop(&mut self) {
@@ -148,39 +209,81 @@ impl BrowserSession for CdpSession {
         self.call("Page.enable", json!({})).await?;
         self.call("Runtime.enable", json!({})).await?;
         self.call("Network.enable", json!({})).await?;
-        for (name, value) in &req.cookies {
+        if !req.headers.is_empty() {
+            let mut map = serde_json::Map::new();
+            for (name, value) in &req.headers {
+                map.insert(name.clone(), json!(value));
+            }
+            let _ = self.call("Network.setExtraHTTPHeaders", json!({"headers": map})).await;
+        }
+        if req.text_mode {
             let _ = self
                 .call(
-                    "Network.setCookie",
-                    json!({"name": name, "value": value, "url": req.url}),
+                    "Network.setBlockedURLs",
+                    json!({"urls": ["*.png", "*.jpg", "*.jpeg", "*.gif", "*.webp", "*.svg", "*.avif", "*.mp4", "*.webm"]}),
                 )
                 .await;
         }
-        self.call("Page.navigate", json!({"url": req.url})).await?;
-        self.wait_load(req.timeout).await?;
+        self.apply_identity(req).await;
+        for cookie in &req.cookies {
+            let mut params = json!({
+                "name": cookie.name,
+                "value": cookie.value,
+                "url": cookie.url.clone().unwrap_or_else(|| req.url.clone()),
+            });
+            if let Some(domain) = &cookie.domain {
+                params["domain"] = json!(domain);
+            }
+            if let Some(path) = &cookie.path {
+                params["path"] = json!(path);
+            }
+            let _ = self.call("Network.setCookie", params).await;
+        }
+        self.run_hook(req, "before").await;
+        if !(req.js_only && self.loaded) {
+            self.call("Page.navigate", json!({"url": req.url})).await?;
+            self.wait_until(req).await?;
+        }
+        self.run_hook(req, "after").await;
+        self.run_js(&req.js_code_before_wait).await;
         if let Some(selector) = &req.wait_for {
-            self.wait_selector(selector, req.timeout).await?;
+            self.wait_for_condition(selector, req.timeout).await?;
         }
-        let mut js_result = None;
-        if let Some(code) = &req.js_code {
-            let value = self
-                .call(
-                    "Runtime.evaluate",
-                    json!({"expression": code, "returnByValue": true}),
-                )
-                .await?;
-            js_result = Some(value.to_string());
+        if !req.delay_before_return_html.is_zero() {
+            tokio::time::sleep(req.delay_before_return_html).await;
         }
+        if req.scan_full_page {
+            self.scroll_document(req.scroll_delay).await;
+        }
+        if let Some(scroll) = &req.virtual_scroll {
+            self.virtual_scroll(scroll).await;
+        }
+        if req.flatten_shadow_dom {
+            let _ = self.eval(FLATTEN_SHADOW, false).await;
+        }
+        if req.process_iframes {
+            let _ = self.eval(INLINE_IFRAMES, false).await;
+        }
+        if req.remove_overlay_elements {
+            let _ = self.eval(REMOVE_OVERLAYS, false).await;
+        }
+        self.run_js(&req.js_code).await;
+        let mut js_result = self.last_js.clone();
+        self.run_hook(req, "retrieve").await;
         let eval = self
             .call(
                 "Runtime.evaluate",
                 json!({"expression": "document.documentElement ? document.documentElement.outerHTML : ''", "returnByValue": true}),
             )
             .await?;
-        let html = eval["result"]["result"]["value"]
+        let mut html = eval["result"]["result"]["value"]
             .as_str()
             .unwrap_or("")
             .to_string();
+        if let Some(hooks) = &req.hooks {
+            html = hooks.0.before_return_html(&req.url, &html).await;
+        }
+        let _ = &mut js_result;
         let screenshot = if req.screenshot {
             let shot = self
                 .call("Page.captureScreenshot", json!({"format": "png"}))
@@ -192,6 +295,14 @@ impl BrowserSession for CdpSession {
         let pdf = if req.pdf {
             let doc = self.call("Page.printToPDF", json!({})).await?;
             decode_data(&doc)
+        } else {
+            None
+        };
+        let mhtml = if req.capture_mhtml {
+            self.call("Page.captureSnapshot", json!({"format": "mhtml"}))
+                .await
+                .ok()
+                .and_then(|value| value["result"]["data"].as_str().map(|s| s.to_string()))
         } else {
             None
         };
@@ -216,6 +327,10 @@ impl BrowserSession for CdpSession {
             screenshot,
             pdf,
             js_result,
+            mhtml,
+            network_requests: std::mem::take(&mut self.network),
+            console_messages: std::mem::take(&mut self.console),
+            ..FetchedPage::default()
         })
     }
 }
@@ -250,6 +365,12 @@ impl CdpSession {
             || method == "Page.domContentEventFired"
         {
             self.loaded = true;
+        }
+        if method == "Network.requestWillBeSent" || method == "Network.responseReceived" || method == "Network.loadingFailed" {
+            self.network.push(value.clone());
+        }
+        if method == "Runtime.consoleAPICalled" {
+            self.console.push(value.clone());
         }
         if method == "Network.responseReceived" {
             let params = &value["params"];
@@ -312,25 +433,123 @@ impl CdpSession {
         .map_err(|_| CrawlError::fetch("load timeout"))?
     }
 
-    async fn wait_selector(&mut self, selector: &str, budget: Duration) -> Result<(), CrawlError> {
+    async fn apply_identity(&mut self, req: &FetchRequest) {
+        if let Some(locale) = &req.locale {
+            let _ = self.call("Emulation.setLocaleOverride", json!({"locale": locale})).await;
+        }
+        if let Some(zone) = &req.timezone_id {
+            let _ = self.call("Emulation.setTimezoneOverride", json!({"timezoneId": zone})).await;
+        }
+        if let Some(geo) = &req.geolocation {
+            let _ = self.call("Emulation.setGeolocationOverride", json!({
+                "latitude": geo.latitude,
+                "longitude": geo.longitude,
+                "accuracy": geo.accuracy,
+            })).await;
+        }
+    }
+
+    async fn run_hook(&mut self, req: &FetchRequest, which: &str) {
+        let Some(hooks) = &req.hooks else {
+            return;
+        };
+        let action = match which {
+            "before" => hooks.0.before_goto(&req.url).await,
+            "after" => hooks.0.after_goto(&req.url).await,
+            _ => hooks.0.before_retrieve_html(&req.url).await,
+        };
+        if !action.headers.is_empty() {
+            let mut map = serde_json::Map::new();
+            for (name, value) in action.headers {
+                map.insert(name, json!(value));
+            }
+            let _ = self.call("Network.setExtraHTTPHeaders", json!({"headers": map})).await;
+        }
+        self.run_js(&action.js).await;
+    }
+
+    async fn wait_until(&mut self, req: &FetchRequest) -> Result<(), CrawlError> {
+        self.wait_load(req.timeout).await?;
+        if matches!(req.wait_until, crawl4rs_core::WaitUntil::NetworkIdle) {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        Ok(())
+    }
+
+    async fn run_js(&mut self, scripts: &[String]) {
+        for code in scripts {
+            if let Ok(value) = self.eval(code, true).await {
+                self.last_js = Some(value.to_string());
+            }
+        }
+    }
+
+    async fn eval(&mut self, expression: &str, value: bool) -> Result<Value, CrawlError> {
+        self.call(
+            "Runtime.evaluate",
+            json!({"expression": expression, "returnByValue": value, "awaitPromise": true}),
+        )
+        .await
+    }
+
+    async fn scroll_document(&mut self, delay: Duration) {
+        let ms = delay.as_millis();
         let expr = format!(
-            "document.querySelector({}) !== null",
-            serde_json::to_string(selector).unwrap_or_else(|_| "\"\"".into())
+            r#"(async () => {{
+                const step = window.innerHeight || 800;
+                const height = Math.max(document.body.scrollHeight, document.documentElement.scrollHeight);
+                for (let y = 0; y < height; y += step) {{
+                    window.scrollTo(0, y);
+                    await new Promise((resolve) => setTimeout(resolve, {ms}));
+                }}
+            }})()"#
         );
+        let _ = self.eval(&expr, false).await;
+    }
+
+    async fn virtual_scroll(&mut self, scroll: &VirtualScrollConfig) {
+        let by = if scroll.scroll_by == "page_height" {
+            "window.innerHeight".to_string()
+        } else if scroll.scroll_by == "container_height" {
+            "el.clientHeight".to_string()
+        } else {
+            scroll.scroll_by.clone()
+        };
+        let expr = format!(
+            r#"(async () => {{
+                const el = document.querySelector({});
+                if (!el) return;
+                for (let i = 0; i < {}; i++) {{
+                    el.scrollBy(0, {by});
+                    await new Promise((resolve) => setTimeout(resolve, {}));
+                }}
+            }})()"#,
+            serde_json::to_string(&scroll.container_selector).unwrap_or_else(|_| "\"\"".into()),
+            scroll.scroll_count,
+            scroll.wait_after_scroll_ms,
+        );
+        let _ = self.eval(&expr, false).await;
+    }
+
+    async fn wait_for_condition(&mut self, spec: &str, budget: Duration) -> Result<(), CrawlError> {
+        let expr = if let Some(js) = spec.strip_prefix("js:") {
+            js.to_string()
+        } else {
+            let selector = spec.strip_prefix("css:").unwrap_or(spec);
+            format!(
+                "document.querySelector({}) !== null",
+                serde_json::to_string(selector).unwrap_or_else(|_| "\"\"".into())
+            )
+        };
         let start = std::time::Instant::now();
         while start.elapsed() < budget {
-            let value = self
-                .call(
-                    "Runtime.evaluate",
-                    json!({"expression": expr, "returnByValue": true}),
-                )
-                .await?;
+            let value = self.eval(&expr, true).await?;
             if value["result"]["result"]["value"].as_bool() == Some(true) {
                 return Ok(());
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        Err(CrawlError::fetch(format!("wait_for timed out: {selector}")))
+        Err(CrawlError::fetch(format!("wait_for timed out: {spec}")))
     }
 }
 
@@ -400,6 +619,19 @@ async fn read_cdp(
         return Ok(serde_json::from_str(&text).unwrap_or(Value::Null));
     }
     Err(CrawlError::fetch("cdp socket closed"))
+}
+
+fn proxy_server(proxy: &crawl4rs_core::ProxyConfig) -> String {
+    match (&proxy.username, &proxy.password) {
+        (Some(user), Some(pass)) => {
+            if let Some((scheme, rest)) = proxy.server.split_once("://") {
+                format!("{scheme}://{user}:{pass}@{rest}")
+            } else {
+                format!("http://{user}:{pass}@{}", proxy.server)
+            }
+        }
+        _ => proxy.server.clone(),
+    }
 }
 
 fn decode_data(value: &Value) -> Option<Vec<u8>> {
@@ -544,17 +776,7 @@ mod tests {
             url: url.to_string(),
             timeout: Duration::from_secs(25),
             user_agent: crawl4rs_core::default_user_agent(),
-            headers: Vec::new(),
-            proxy: None,
-            prefetch: false,
-            http2_prior_knowledge: false,
-            screenshot: false,
-            pdf: false,
-            js_code: None,
-            wait_for: None,
-            session_id: None,
-            cookies: Vec::new(),
-            browser: BrowserConfig::default(),
+            ..FetchRequest::default()
         }
     }
 
