@@ -1,5 +1,5 @@
 ---
-description: crawl4rs 的 AI 编码必读。Git Flow 管理分支；合入 main 前 CI 全绿，且速度、延迟、内容、成功率全部超过 Crawl4AI。每次 CI 都要爬 blog.ffgan.com 全站并和原版对比。
+description: crawl4rs 的 AI 编码必读。Git Flow 管理分支；并行任务各用一个 worktree。合入 main 前 CI 全绿，且速度、延迟、内容、成功率全部超过 Crawl4AI。每次 CI 都要爬 blog.ffgan.com 全站并和原版对比。提交前清掉 rustc 警告。
 alwaysApply: true
 ---
 
@@ -15,7 +15,21 @@ alwaysApply: true
 - `release/<version>`：从 `develop` 拉出。达标后合入 `main`，再回合 `develop`。
 - `hotfix/<name>`：从 `main` 拉出。修复后同时合入 `main` 和 `develop`。
 
-只有 `release/*` 和 `hotfix/*` 合入 `main`。功能分支合回 `develop`。
+只有 `release/*` 和 `hotfix/*` 合入 `main`。功能分支合回 `develop`。不要在 `main` 上开发。
+
+如果还没有 `develop`，先从 `main` 建出 `develop`，再拉 `feature/<name>`。不要另起一条集成分支。
+
+## 并行任务
+
+动手改文件之前先看 `git status`。工作区里如果已经有这次任务没写过的未提交改动，不要在这些文件上接着改，也不要 `reset`、`stash` 或覆盖。那份工作区属于另一个任务。
+
+并行的任务用单独的 git worktree，和自己的分支。分支从正确的 Git Flow 基线拉：功能从 `develop`，热修从 `main`。两个同时进行的任务不要共用同一个检出目录。
+
+已经在 `main` 上的代码，CI 挂了，用 `hotfix/<name>` 修。不要直接在 `main` 上提交，也不要把修复合在别人没提交的功能改动上面。
+
+## 提交前
+
+每次提交之前，先清掉 rustc 警告。`cargo build --workspace --locked --all-targets` 和这次要跑的 `cargo test` 都不能再打出 warning。死代码、未使用字段、不必要的 `mut` 都要改掉。不要用 `#[allow(...)]` 把警告藏起来。警告还在就不提交。
 
 ## 合入 main 的门槛
 
@@ -48,9 +62,11 @@ alwaysApply: true
 # 不合要求
 git checkout main && git merge feature/faster-fetch
 # CI 有一项失败，或延迟仍高于 Crawl4AI，仍合入 main
+# 两个任务同时改同一个检出目录，或把 CI 修复合在别人没提交的改动上
 
 # 符合要求
 git checkout develop && git checkout -b feature/faster-fetch
 # PR 合回 develop
 # 发布：release/x.y 上 CI 全绿，四项都超过 Crawl4AI，失败已修完，再 PR 合入 main
+# main 上的 CI 挂了：git worktree add -b hotfix/<name> ../crawl4rs-hotfix main
 ```
