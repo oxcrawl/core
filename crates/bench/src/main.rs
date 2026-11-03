@@ -330,7 +330,7 @@ async fn bench_h2_mux() {
 }
 
 async fn h2_fetch(engine: &UringEngine, port: u16, path: &str) -> Vec<u8> {
-    let mut req = crawl4rs_core::FetchRequest {
+    let req = crawl4rs_core::FetchRequest {
         url: format!("http://127.0.0.1:{port}{path}"),
         timeout: std::time::Duration::from_secs(4),
         user_agent: "bench".into(),
