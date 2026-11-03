@@ -70,3 +70,15 @@ jobs:
             cat "$RUNNER_TEMP/compare.txt"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+      - name: Compare full site blog.ffgan.com
+        env:
+          CRAWL4AI_PYTHON: ${{ runner.temp }}/c4ai/bin/python
+          CRAWL4AI_NO_CLOUD_NOTICE: "1"
+        run: |
+          set -o pipefail
+          cargo run -p crawl4rs-bench --bin crawl4rs-site --release --locked | tee "$RUNNER_TEMP/site.txt"
+          {
+            echo '```'
+            cat "$RUNNER_TEMP/site.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
