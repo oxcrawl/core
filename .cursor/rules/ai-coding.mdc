@@ -1,0 +1,41 @@
+---
+description: crawl4rs 的 AI 编码必读。Git Flow 管理分支；合入 main 前 CI 全绿，且速度、延迟、内容、成功率全部超过 Crawl4AI。
+alwaysApply: true
+---
+
+# AI 编码必读
+
+本仓库是 Crawl4AI（unclecode/crawl4ai）的 Rust 实现。下文的「原版」指 Crawl4AI，不是本仓库的上一笔提交。
+
+## 分支：Git Flow
+
+- `main`：发布分支。日常开发不在这里提交。
+- `develop`：集成分支。功能从这里拉出，再合回这里。
+- `feature/<name>`：从 `develop` 拉出，用 PR 合回 `develop`。
+- `release/<version>`：从 `develop` 拉出。达标后合入 `main`，再回合 `develop`。
+- `hotfix/<name>`：从 `main` 拉出。修复后同时合入 `main` 和 `develop`。
+
+只有 `release/*` 和 `hotfix/*` 合入 `main`。功能分支合回 `develop`。
+
+## 合入 main 的门槛
+
+下面三条都要满足，才能把 `release/*` 或 `hotfix/*` 合入 `main`：
+
+1. **CI 全部成功。** 仓库里配置的每一项检查都要绿。失败的先修好再合。不跳过，不把失败记成已知问题后合入。
+2. **四项全部超过原版。** 同一批 URL、同一套运行配置下，和 Crawl4AI 比：速度更快、延迟更低、内容更完整、成功率更高。一项落后就不合。
+3. **失败先修再合。** 爬取失败、对比失败、测试失败，都先修到通过。
+
+对比用 HTTP 抓取和同一个 User-Agent，并包含真实网站。localhost 微基准不能代替对 Crawl4AI 的对比。成功率要靠真正抓到页面，不靠把正常页面判成拦截。
+
+## 例子
+
+```text
+# 不合要求
+git checkout main && git merge feature/faster-fetch
+# CI 有一项失败，或延迟仍高于 Crawl4AI，仍合入 main
+
+# 符合要求
+git checkout develop && git checkout -b feature/faster-fetch
+# PR 合回 develop
+# 发布：release/x.y 上 CI 全绿，四项都超过 Crawl4AI，失败已修完，再 PR 合入 main
+```
