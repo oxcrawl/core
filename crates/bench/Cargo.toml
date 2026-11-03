@@ -14,6 +14,10 @@ path = "src/main.rs"
 name = "crawl4rs-compare"
 path = "src/compare.rs"
 
+[[bin]]
+name = "crawl4rs-site"
+path = "src/site.rs"
+
 [dependencies]
 async-trait = { workspace = true }
 crawl4rs = { workspace = true }
@@ -30,3 +34,4 @@ hyper-util = { workspace = true }
 memchr = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
+url = { workspace = true }

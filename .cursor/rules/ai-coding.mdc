@@ -1,5 +1,5 @@
 ---
-description: crawl4rs 的 AI 编码必读。Git Flow 管理分支；合入 main 前 CI 全绿，且速度、延迟、内容、成功率全部超过 Crawl4AI。
+description: crawl4rs 的 AI 编码必读。Git Flow 管理分支；合入 main 前 CI 全绿，且速度、延迟、内容、成功率全部超过 Crawl4AI。每次 CI 都要爬 blog.ffgan.com 全站并和原版对比。
 alwaysApply: true
 ---
 
@@ -26,6 +26,21 @@ alwaysApply: true
 3. **失败先修再合。** 爬取失败、对比失败、测试失败，都先修到通过。
 
 对比用 HTTP 抓取和同一个 User-Agent，并包含真实网站。localhost 微基准不能代替对 Crawl4AI 的对比。成功率要靠真正抓到页面，不靠把正常页面判成拦截。
+
+## CI：blog.ffgan.com 全站对比
+
+每次 CI 都要跑这一项，和 localhost、公开页对比并列。`push` 和 `pull_request` 都跑。不能删，不能跳过，不能改成只在发版时跑。
+
+全站是 `https://blog.ffgan.com/sitemap.xml` 里的每一个 `<loc>`。用 HTTP、与其他对比相同的 User-Agent、关闭缓存，和原版爬同一份 URL 列表。日志里要有这四项：
+
+- **速度：** 并发抓完整站的耗时。
+- **延迟：** 单页耗时，至少写出中位、平均和 p95。
+- **内容：** 抓到的 Markdown 是否更完整。
+- **成功率：** sitemap 里的页面有没有真正抓到。
+
+从首页出发的深爬也要跑，并写明站点地图覆盖了多少页。对比程序没跑完，或 crawl4rs 没抓到 sitemap 里的页面，这一项 CI 失败。
+
+合入 `main` 时，这次全站对比的四项也要超过原版。CI 变绿只说明对比跑完了；四项里有一项落后，仍然不能合。
 
 ## 例子
 
