@@ -13,6 +13,7 @@ use crawl4rs_observe::AdaptiveMemory;
 use crawl4rs_schedule::{adaptive_crawl, deep_crawl, RobotsCache, TokenLimiter};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::mpsc::UnboundedSender;
 
 pub use crawl4rs_core::*;
@@ -126,14 +127,31 @@ struct HybridHttp {
 #[async_trait]
 impl Fetcher for HybridHttp {
     async fn fetch(&self, req: FetchRequest) -> Result<FetchedPage, crawl4rs_core::CrawlError> {
-        if let Some(uring) = &self.uring {
-            match uring.fetch(req.clone()).await {
-                Ok(page) => return Ok(page),
+        let page = if let Some(uring) = &self.uring {
+            // A blackholed address or a stalled handshake used to burn the
+            // whole page timeout before hyper could answer. The shard still
+            // owns the job until this await finishes, so the cap is the job
+            // deadline, not a dropped receiver.
+            let mut quick = req.clone();
+            quick.timeout = quick.timeout.min(Duration::from_secs(5));
+            match uring.fetch(quick).await {
+                Ok(page) => page,
                 Err(err) => {
                     tracing::debug!(%err, "uring fetch failed, falling back to hyper");
+                    self.tokio.fetch(req.clone()).await?
                 }
             }
+        } else {
+            self.tokio.fetch(req.clone()).await?
+        };
+        if block_reason(page.status, &page.body).is_none() {
+            return Ok(page);
         }
-        self.tokio.fetch(req).await
+        match impersonate::fetch(&req).await {
+            Ok(next) if block_reason(next.status, &next.body).is_none() => Ok(next),
+            Ok(_) | Err(_) => Ok(page),
+        }
     }
 }
+
+mod impersonate;

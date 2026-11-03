@@ -64,6 +64,26 @@ pub async fn lookup(host: &str, port: u16) -> Option<Vec<SocketAddr>> {
             break;
         }
     }
+    // A v6-only answer blackholes on hosts where IPv6 is routed nowhere.
+    // The system resolver usually still has the A record.
+    if !addrs.iter().any(|addr| addr.is_ipv4()) {
+        let host_name = host.to_string();
+        let looked = tokio::time::timeout(
+            Duration::from_millis(800),
+            tokio::task::spawn_blocking(move || {
+                use std::net::ToSocketAddrs;
+                (host_name.as_str(), port).to_socket_addrs()
+            }),
+        )
+        .await;
+        if let Ok(Ok(Ok(found))) = looked {
+            for addr in found {
+                if !addrs.contains(&addr) {
+                    addrs.push(addr);
+                }
+            }
+        }
+    }
     if addrs.is_empty() {
         None
     } else {

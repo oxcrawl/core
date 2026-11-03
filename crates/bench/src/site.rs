@@ -56,10 +56,21 @@ async fn main() {
     let urls = sitemap_locs(body);
     if urls.is_empty() {
         match page {
-            Some(page) => eprintln!(
-                "sitemap has no URLs status={:?} success={} error={} bytes={}",
-                page.status_code, page.success, page.error_message, page.html.len()
-            ),
+            Some(page) => {
+                let snippet: String = page
+                    .html
+                    .chars()
+                    .filter(|ch| !ch.is_control())
+                    .take(180)
+                    .collect();
+                eprintln!(
+                    "sitemap has no URLs status={:?} success={} error={} bytes={} body={snippet}",
+                    page.status_code,
+                    page.success,
+                    page.error_message,
+                    page.html.len()
+                );
+            }
             None => eprintln!("sitemap has no URLs: no crawl result"),
         }
         std::process::exit(1);

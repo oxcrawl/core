@@ -187,10 +187,13 @@ pub fn block_reason(status: u16, body: &[u8]) -> Option<&'static str> {
     if status == 429 {
         return Some("HTTP 429 Too Many Requests");
     }
+    if let Some(reason) = challenge_reason(body) {
+        return Some(reason);
+    }
     if looks_like_data(body) || usable_content(body) {
         return None;
     }
-    challenge_reason(body).or(Some("Near-empty content"))
+    Some("Near-empty content")
 }
 
 /// Visible text long enough to keep, or a content tag that actually has text.
@@ -255,6 +258,11 @@ fn challenge_reason(body: &[u8]) -> Option<&'static str> {
     }
     if find_ci(sample, b"challenge-form").is_some() && find_ci(sample, b"__cf_chl_f_tk=").is_some() {
         return Some("Cloudflare challenge form");
+    }
+    if find_ci(sample, b"Sorry, you have been blocked").is_some()
+        || find_ci(sample, b"Attention Required! | Cloudflare").is_some()
+    {
+        return Some("Cloudflare firewall block");
     }
     if cf_error_code(sample) {
         return Some("Cloudflare firewall block");
