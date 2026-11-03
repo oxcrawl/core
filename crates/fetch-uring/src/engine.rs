@@ -925,7 +925,7 @@ fn dial(addr: SocketAddr) -> io::Result<(RawFd, SockAddr)> {
     let domain = if addr.is_ipv4() { Domain::IPV4 } else { Domain::IPV6 };
     let sock = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
     sock.set_nonblocking(true)?;
-    sock.set_nodelay(true)?;
+    sock.set_tcp_nodelay(true)?;
     // A large receive window lets the server put a small page in the first
     // flight. The default autotune window starts too small and the next
     // flight waits out a full RTT.
