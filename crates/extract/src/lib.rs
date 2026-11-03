@@ -94,10 +94,11 @@ fn css_value(node: scraper::ElementRef<'_>, field: &crawl4rs_core::CssField) -> 
     use crawl4rs_core::FieldType;
     let selected: Vec<scraper::ElementRef<'_>> = if field.selector.is_empty() {
         vec![node]
-    } else if let Ok(sel) = Selector::parse(&field.selector) {
-        node.select(&sel).collect()
     } else {
-        Vec::new()
+        match Selector::parse(&field.selector) {
+            Ok(sel) => node.select(&sel).collect(),
+            _ => Vec::new(),
+        }
     };
     match field.kind {
         FieldType::List => Value::Array(selected.iter().map(|el| Value::String(field_text(*el, field.attr.as_deref()))).collect()),
