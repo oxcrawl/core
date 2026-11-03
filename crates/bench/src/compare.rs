@@ -509,6 +509,7 @@ async fn crawl4ai(
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("scripts/crawl4ai_compare.py"));
     let spec = json!({
+        "ua": crawl4rs::default_user_agent(),
         "origin": origin,
         "single_url": single,
         "batch_urls": batch,

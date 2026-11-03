@@ -1,8 +1,9 @@
 //! Chrome-shaped HTTPS fallback.
 //!
-//! Datacenter addresses often receive a Cloudflare block page from a rustls
-//! handshake. BoringSSL with a browser profile can still read the same URL.
-//! The caller keeps its own User-Agent so both sides of a comparison match.
+//! Datacenter addresses often receive a Cloudflare challenge from a rustls
+//! handshake. BoringSSL with a matching browser profile can still read the
+//! same URL. The User-Agent stays the shared comparison string, and the
+//! client hints stay the Linux Chrome 147 set that belongs with it.
 
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -10,13 +11,17 @@ use std::time::Duration;
 use crawl4rs_core::{redirect_location, CrawlError, FetchRequest, FetchedPage};
 use crawl4rs_html::decode_full;
 use wreq::Client;
-use wreq_util::Emulation;
+use wreq_util::{Emulation, Platform, Profile};
 
 fn client() -> Result<&'static Client, CrawlError> {
     static SLOT: OnceLock<Result<Client, String>> = OnceLock::new();
     match SLOT.get_or_init(|| {
+        let emulation = Emulation::builder()
+            .profile(Profile::Chrome147)
+            .platform(Platform::Linux)
+            .build();
         Client::builder()
-            .emulation(Emulation::Chrome147)
+            .emulation(emulation)
             .no_proxy()
             .connect_timeout(Duration::from_secs(5))
             .build()
@@ -33,7 +38,6 @@ pub async fn fetch(req: &FetchRequest) -> Result<FetchedPage, CrawlError> {
     for _ in 0..5 {
         let response = client
             .get(&current)
-            .header(wreq::header::USER_AGENT, &req.user_agent)
             .timeout(req.timeout)
             .send()
             .await
@@ -88,11 +92,7 @@ mod tests {
     async fn chrome_profile_reads_the_sitemap() {
         let cfg = CrawlerRunConfig::default();
         let browser = BrowserConfig::default();
-        let mut req = FetchRequest::from_run(
-            "https://blog.ffgan.com/sitemap.xml",
-            &cfg,
-            &browser,
-        );
+        let mut req = FetchRequest::from_run("https://blog.ffgan.com/sitemap.xml", &cfg, &browser);
         req.timeout = Duration::from_secs(20);
         let page = super::fetch(&req).await.expect("impersonate fetch");
         let text = String::from_utf8_lossy(&page.body);

@@ -31,7 +31,9 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        let shards = std::thread::available_parallelism().map(|n| n.get().min(8)).unwrap_or(2);
+        let shards = std::thread::available_parallelism()
+            .map(|n| n.get().min(8))
+            .unwrap_or(2);
         Self {
             shards,
             sqpoll: std::env::var("CRAWL4RS_SQPOLL").ok().as_deref() == Some("1"),
@@ -57,7 +59,9 @@ impl Crawler {
 
     pub fn bootstrap(opts: Options) -> std::io::Result<Self> {
         let tokio_http = Arc::new(TokioFetcher::new());
-        let uring = UringEngine::spawn(opts.shards, opts.sqpoll).ok().map(Arc::new);
+        let uring = UringEngine::spawn(opts.shards, opts.sqpoll)
+            .ok()
+            .map(Arc::new);
         let http: Arc<dyn Fetcher> = Arc::new(HybridHttp {
             uring,
             tokio: tokio_http.clone(),
@@ -73,7 +77,10 @@ impl Crawler {
             robots: Arc::new(robots),
             process: Arc::new(HtmlProcessor),
             extract: Arc::new(StrategyExtractor::new(Arc::new(DisabledLlm))),
-            limiter: Arc::new(TokenLimiter::new(opts.per_host_rps, opts.per_host_rps.max(1.0))),
+            limiter: Arc::new(TokenLimiter::new(
+                opts.per_host_rps,
+                opts.per_host_rps.max(1.0),
+            )),
             memory: AdaptiveMemory::new(1, opts.max_in_flight),
             browser_config: opts.browser.clone(),
             default_user_agent: opts.browser.user_agent,
@@ -133,7 +140,7 @@ impl Fetcher for HybridHttp {
             // owns the job until this await finishes, so the cap is the job
             // deadline, not a dropped receiver.
             let mut quick = req.clone();
-            quick.timeout = quick.timeout.min(Duration::from_secs(5));
+            quick.timeout = quick.timeout.min(Duration::from_secs(2));
             match uring.fetch(quick).await {
                 Ok(page) => page,
                 Err(err) => {
