@@ -25,6 +25,15 @@ pub fn tokenize(html: &str) -> Vec<Tok<'_>> {
                 }
                 continue;
             }
+            // Declarations such as `<!doctype html>` and processing instructions are
+            // not elements. Leaving them as text leaks the doctype into markdown.
+            if matches!(bytes.get(i + 1), Some(b'!') | Some(b'?')) {
+                let Some(end) = memchr::memchr(b'>', &bytes[i + 2..]) else {
+                    break;
+                };
+                i = i + 2 + end + 1;
+                continue;
+            }
             if bytes.get(i + 1) == Some(&b'/') {
                 let start = i + 2;
                 let end = memchr::memchr(b'>', &bytes[start..]).map(|p| start + p);
@@ -149,5 +158,13 @@ mod tests {
         assert!(matches!(toks[1], Tok::Text("Hi")));
         assert!(matches!(toks[2], Tok::Start { name: "br", self_closing: true, .. }));
         assert!(matches!(toks[3], Tok::End { name: "p" }));
+    }
+
+    #[test]
+    fn skips_doctype_and_processing_instruction() {
+        let toks = tokenize("<!DOCTYPE html><?xml version=\"1.0\"?><p>Hi</p>");
+        assert!(toks.iter().all(|tok| !matches!(tok, Tok::Text(text) if text.contains("<!"))));
+        assert!(matches!(toks[0], Tok::Start { name: "p", .. }));
+        assert!(matches!(toks[1], Tok::Text("Hi")));
     }
 }

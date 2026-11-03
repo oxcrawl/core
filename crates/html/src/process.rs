@@ -142,6 +142,9 @@ fn walk<'a>(
     let mut skip_depth = 0usize;
     let mut current_link: Option<String> = None;
     let mut link_text = String::new();
+    let mut link_title = String::new();
+    let mut in_title = false;
+    let mut title_text = String::new();
     let page_host = Url::parse(page_url).ok().and_then(|u| u.host_str().map(|h| h.to_string()));
     let mut table: Option<TableBuild> = None;
     let mut in_cell = false;
@@ -168,11 +171,20 @@ fn walk<'a>(
                 if lname == "meta" {
                     capture_meta(attrs, &mut meta);
                 }
+                if lname == "title" {
+                    in_title = true;
+                    title_text.clear();
+                }
                 if lname == "a" {
+                    current_link = None;
+                    link_text.clear();
+                    link_title.clear();
                     if let Some(href) = attr(attrs, "href") {
                         if let Some(abs) = absolute(base, href) {
-                            current_link = Some(abs);
-                            link_text.clear();
+                            if !is_infrastructure_url(&abs) {
+                                current_link = Some(abs);
+                                link_title = attr(attrs, "title").unwrap_or("").trim().to_string();
+                            }
                         }
                     }
                 }
@@ -221,7 +233,11 @@ fn walk<'a>(
                 }
                 if lname == "a" {
                     if let Some(href) = current_link.take() {
-                        let text = link_text.trim().to_string();
+                        let mut text = link_text.trim().to_string();
+                        let title = std::mem::take(&mut link_title);
+                        if text.is_empty() {
+                            text = title;
+                        }
                         let link = Link { href: href.clone(), text };
                         let host = Url::parse(&href).ok().and_then(|u| u.host_str().map(|h| h.to_string()));
                         let external = match (&page_host, &host) {
@@ -235,7 +251,17 @@ fn walk<'a>(
                                 links.internal.push(link);
                             }
                         }
+                    } else {
+                        link_title.clear();
                     }
+                }
+                if lname == "title" {
+                    in_title = false;
+                    let title = collapse_ws(&title_text);
+                    if !title.is_empty() {
+                        meta.insert("title".into(), title);
+                    }
+                    title_text.clear();
                 }
                 if in_cell && (lname == "td" || lname == "th") {
                     row.push(cell.trim().to_string());
@@ -268,6 +294,9 @@ fn walk<'a>(
             Tok::Text(text) => {
                 if skip_depth > 0 {
                     continue;
+                }
+                if in_title {
+                    title_text.push_str(text);
                 }
                 if current_link.is_some() {
                     link_text.push_str(text);
@@ -323,6 +352,20 @@ fn absolute(base: &str, href: &str) -> Option<String> {
     base.join(href).ok().map(|u| u.to_string())
 }
 
+/// Cloudflare injects hidden `/cdn-cgi/` links. Following them fetches a decoy
+/// page and spends a crawl slot that should have gone to a real document.
+fn is_infrastructure_url(url: &str) -> bool {
+    let Ok(parsed) = Url::parse(url) else {
+        return false;
+    };
+    let path = parsed.path();
+    path.eq_ignore_ascii_case("/cdn-cgi") || path.to_ascii_lowercase().starts_with("/cdn-cgi/")
+}
+
+fn collapse_ws(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 fn serialize(toks: &[Tok<'_>]) -> String {
     let mut out = String::new();
     for tok in toks {
@@ -366,6 +409,7 @@ pub fn markdown_from(toks: &[Tok<'_>], word_threshold: usize, base: &str) -> Str
     let mut in_pre = false;
     let mut link: Option<String> = None;
     let mut link_text = String::new();
+    let mut link_title = String::new();
     let mut skip_title = false;
     for tok in toks {
         match tok {
@@ -418,6 +462,7 @@ pub fn markdown_from(toks: &[Tok<'_>], word_threshold: usize, base: &str) -> Str
                     "code" if !in_pre => out.push('`'),
                     "a" => {
                         link = attr(attrs, "href").map(|s| s.to_string());
+                        link_title = attr(attrs, "title").unwrap_or("").trim().to_string();
                         link_text.clear();
                     }
                     "img" => {
@@ -446,14 +491,29 @@ pub fn markdown_from(toks: &[Tok<'_>], word_threshold: usize, base: &str) -> Str
                     }
                     "code" if !in_pre => out.push('`'),
                     "a" => {
-                        let text = link_text.trim().replace('\n', " ");
-                        if let Some(href) = link.take() {
-                            let href = absolute(base, &href).unwrap_or(href);
-                            out.push_str(&format!("[{text}]({href})"));
-                        } else {
-                            out.push_str(&text);
-                        }
+                        let visible = link_text.trim().replace('\n', " ");
+                        let title = std::mem::take(&mut link_title);
                         link_text.clear();
+                        if let Some(href) = link.take() {
+                            match absolute(base, &href) {
+                                Some(href) if !is_infrastructure_url(&href) => {
+                                    let text = if visible.is_empty() { title.clone() } else { visible };
+                                    let quoted = if !title.is_empty() && title != text {
+                                        title.as_str()
+                                    } else {
+                                        ""
+                                    };
+                                    out.push_str(&markdown_link(&text, &href, quoted));
+                                }
+                                _ => {
+                                    if !visible.is_empty() {
+                                        out.push_str(&visible);
+                                    }
+                                }
+                            }
+                        } else if !visible.is_empty() {
+                            out.push_str(&visible);
+                        }
                     }
                     "strong" | "b" => out.push_str("**"),
                     "em" | "i" => out.push('*'),
@@ -477,6 +537,28 @@ pub fn markdown_from(toks: &[Tok<'_>], word_threshold: usize, base: &str) -> Str
         }
     }
     collapse_blank(&out)
+}
+
+fn markdown_link(text: &str, href: &str, title: &str) -> String {
+    if title.is_empty() {
+        format!("[{text}]({href})")
+    } else {
+        format!("[{text}]({href} \"{}\")", escape_markdown_title(title))
+    }
+}
+
+fn escape_markdown_title(title: &str) -> String {
+    let mut out = String::with_capacity(title.len());
+    for ch in title.chars() {
+        match ch {
+            '\\' | '"' | '(' | ')' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 fn collapse_blank(input: &str) -> String {
@@ -519,6 +601,7 @@ mod tests {
         cfg.excluded_tags = vec!["nav".into()];
         let processed = HtmlProcessor.process(&page, &cfg);
         assert_eq!(processed.metadata.get("description").map(String::as_str), Some("Desc"));
+        assert_eq!(processed.metadata.get("title").map(String::as_str), Some("Hello"));
         assert!(processed.markdown.raw.contains("# Title"));
         assert!(processed.markdown.raw.contains("[world](https://example.com/a)"));
         assert!(processed.markdown.raw.contains("![pic](/i.png)"));
@@ -526,5 +609,35 @@ mod tests {
         assert!(!processed.cleaned_html.contains("<nav"));
         assert_eq!(processed.tables.len(), 1);
         assert_eq!(processed.media.images.len(), 1);
+    }
+
+    #[test]
+    fn drops_doctype_honeypot_and_keeps_link_titles() {
+        let html = "<!doctype html><html><head><title> \n 容器与动态链接 \n </title></head><body><a href=\"/cdn-cgi/content?id=1\"></a><a href=\"/about\" title=\"关于\">关于</a><a href=\"#top\" title=\"回到顶部 (Alt + G)\"></a><a href=\"/logo\" title=\"ffgan's blog (Alt + H)\">logo</a><p>正文</p></body></html>";
+        let page = FetchedPage {
+            url: "https://example.com/post".into(),
+            final_url: "https://example.com/post".into(),
+            status: 200,
+            headers: vec![],
+            body: html.as_bytes().to_vec(),
+            early_links: vec![],
+            screenshot: None,
+            pdf: None,
+            js_result: None,
+        };
+        let processed = HtmlProcessor.process(&page, &CrawlerRunConfig::default());
+        let md = &processed.markdown.raw;
+        assert!(!md.to_ascii_lowercase().contains("<!doctype"));
+        assert!(!md.contains("cdn-cgi"));
+        assert!(md.contains("[关于](https://example.com/about)"));
+        assert!(md.contains("[回到顶部 (Alt + G)](https://example.com/post#top)"));
+        assert!(md.contains("[logo](https://example.com/logo \"ffgan's blog \\(Alt + H\\)\")"));
+        assert!(md.contains("正文"));
+        assert_eq!(
+            processed.metadata.get("title").map(String::as_str),
+            Some("容器与动态链接")
+        );
+        assert!(processed.links.internal.iter().any(|link| link.text == "回到顶部 (Alt + G)"));
+        assert!(processed.links.internal.iter().all(|link| !link.href.contains("cdn-cgi")));
     }
 }

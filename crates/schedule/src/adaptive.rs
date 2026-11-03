@@ -17,7 +17,7 @@ pub async fn adaptive_crawl(pipeline: &Pipeline, start: &str, cfg: CrawlerRunCon
     let query_terms = terms(&adaptive.query);
     let mut seen_terms: HashSet<String> = HashSet::new();
     let mut results = Vec::new();
-    let mut frontier = vec![(start.to_string(), 1.0f64)];
+    let mut frontier = vec![(crate::deep::strip_fragment(start), 1.0f64)];
     let mut visited = HashSet::new();
     let mut prev_coverage = 0.0f64;
     let query_vec = embed(&adaptive.query);
@@ -142,7 +142,10 @@ fn commit_page(
         }
         scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
         for (href, score) in scored.into_iter().take(adaptive.top_k_links) {
-            frontier.push((href, score));
+            if crate::deep::is_cdn_cgi(&href) {
+                continue;
+            }
+            frontier.push((crate::deep::strip_fragment(&href), score));
         }
     }
     false
