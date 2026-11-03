@@ -1,7 +1,10 @@
-//! Localhost comparison against crawl4ai's HTTP crawler.
+//! Comparison against crawl4ai's HTTP crawler.
 //!
-//! Serves one small site, times crawl4rs, then asks `scripts/crawl4ai_compare.py`
-//! to time crawl4ai on the same URLs. The table is the CI log.
+//! Serves one small localhost site, then crawls a few public HTTPS pages that
+//! show up in real runs: a short document, a cross-host redirect, catalogue
+//! pages, a www-to-apex redirect, a two-URL batch, and a shallow deep crawl.
+//! `scripts/crawl4ai_compare.py` times crawl4ai on the same URLs. The table is
+//! the CI log.
 
 use crawl4rs::{
     CacheMode, Crawler, CrawlerRunConfig, DeepCrawlConfig, DeepStrategy, FetchMode, Options,
@@ -20,9 +23,81 @@ use tokio::io::AsyncWriteExt;
 
 const LEAVES: usize = 8;
 const MARKDOWN_ITERS: usize = 30;
+const NAME_WIDTH: usize = 20;
 const NEEDLE_SINGLE: &str = "Integration";
 const NEEDLE_INDEX: &str = "Index of the comparison site";
 const NEEDLE_LEAF: &str = "Leaf page";
+
+struct LiveCase {
+    name: &'static str,
+    kind: &'static str,
+    urls: &'static [&'static str],
+    needle: &'static str,
+    final_prefix: &'static str,
+    expect_pages: usize,
+}
+
+const LIVE: &[LiveCase] = &[
+    LiveCase {
+        name: "https example",
+        kind: "single",
+        urls: &["https://example.com/"],
+        needle: "documentation examples",
+        final_prefix: "https://example.com",
+        expect_pages: 1,
+    },
+    LiveCase {
+        name: "https 302 redirect",
+        kind: "single",
+        urls: &["https://httpbin.org/redirect-to?url=https://example.com/&status_code=302"],
+        needle: "documentation examples",
+        final_prefix: "https://example.com",
+        expect_pages: 1,
+    },
+    LiveCase {
+        name: "https books",
+        kind: "single",
+        urls: &["https://books.toscrape.com/"],
+        needle: "Books to Scrape",
+        final_prefix: "https://books.toscrape.com",
+        expect_pages: 1,
+    },
+    LiveCase {
+        name: "https quotes",
+        kind: "single",
+        urls: &["https://quotes.toscrape.com/"],
+        needle: "Albert Einstein",
+        final_prefix: "https://quotes.toscrape.com",
+        expect_pages: 1,
+    },
+    LiveCase {
+        name: "https rust apex",
+        kind: "single",
+        urls: &["https://www.rust-lang.org/"],
+        needle: "Install",
+        final_prefix: "https://rust-lang.org/",
+        expect_pages: 1,
+    },
+    LiveCase {
+        name: "https books batch",
+        kind: "batch",
+        urls: &[
+            "https://books.toscrape.com/",
+            "https://books.toscrape.com/catalogue/page-2.html",
+        ],
+        needle: "Books to Scrape",
+        final_prefix: "https://books.toscrape.com",
+        expect_pages: 2,
+    },
+    LiveCase {
+        name: "https books deep",
+        kind: "deep",
+        urls: &["https://books.toscrape.com/"],
+        needle: "Books to Scrape",
+        final_prefix: "https://books.toscrape.com",
+        expect_pages: 3,
+    },
+];
 
 struct Side {
     ms: f64,
@@ -68,6 +143,12 @@ async fn main() {
     let rs_deep = time_deep(&crawler, &deep).await;
     eprintln!("time crawl4rs markdown");
     let rs_markdown = time_markdown(&article);
+    eprintln!("time crawl4rs live https");
+    let mut rs_live = Vec::with_capacity(LIVE.len());
+    for item in LIVE {
+        eprintln!("time crawl4rs {}", item.name);
+        rs_live.push(time_live(&crawler, item).await);
+    }
 
     eprintln!("time crawl4ai");
     let ai = match crawl4ai(&origin, &single, &batch, &deep, &article).await {
@@ -101,8 +182,13 @@ async fn main() {
     println!("speedup = crawl4ai time / crawl4rs time");
     println!();
     println!(
-        "{:<16} {:>12} {:>12} {:>10}  {}",
-        "scenario", "crawl4rs", "crawl4ai", "speedup", "result"
+        "{:<width$} {:>12} {:>12} {:>10}  {}",
+        "scenario",
+        "crawl4rs",
+        "crawl4ai",
+        "speedup",
+        "result",
+        width = NAME_WIDTH
     );
     let mut failed = false;
     failed |= print_row(
@@ -133,6 +219,17 @@ async fn main() {
         "iters",
         "same HTML, both contain \"Integration\"",
     );
+    println!();
+    println!("public HTTPS, cache bypass, robots on, page timeout 20s");
+    for (item, rs) in LIVE.iter().zip(&rs_live) {
+        failed |= print_row(
+            item.name,
+            rs,
+            &live_side(&ai, item.name),
+            "pages",
+            &live_expect(item),
+        );
+    }
     if failed {
         println!();
         println!("result: fail");
@@ -163,14 +260,53 @@ fn print_row(name: &str, rs: &Side, ai: &Side, count: &str, expect: &str) -> boo
         notes.push(format!("crawl4ai: {}", ai.error));
     }
     println!(
-        "{:<16} {:>12} {:>12} {:>10}  {}",
+        "{:<width$} {:>12} {:>12} {:>10}  {}",
         name,
         format!("{:.2} ms", rs.ms),
         format!("{:.2} ms", ai.ms),
         speedup,
-        notes.join("; ")
+        notes.join("; "),
+        width = NAME_WIDTH
     );
     !(rs.ok && ai.ok)
+}
+
+fn live_expect(item: &LiveCase) -> String {
+    format!(
+        "both contain \"{}\", final {}",
+        item.needle, item.final_prefix
+    )
+}
+
+fn live_side(value: &Value, name: &str) -> Side {
+    let Some(items) = value.get("live").and_then(|item| item.as_array()) else {
+        return Side {
+            ms: 0.0,
+            pages: 0,
+            ok_pages: 0,
+            ok: false,
+            error: "missing live".into(),
+        };
+    };
+    let Some(item) = items
+        .iter()
+        .find(|item| item.get("name").and_then(|name| name.as_str()) == Some(name))
+    else {
+        return Side {
+            ms: 0.0,
+            pages: 0,
+            ok_pages: 0,
+            ok: false,
+            error: format!("missing {name}"),
+        };
+    };
+    Side {
+        ms: item["ms"].as_f64().unwrap_or(0.0),
+        pages: item["pages"].as_u64().unwrap_or(0) as usize,
+        ok_pages: item["ok_pages"].as_u64().unwrap_or(0) as usize,
+        ok: item["ok"].as_bool().unwrap_or(false),
+        error: item["error"].as_str().unwrap_or("").to_string(),
+    }
 }
 
 fn side(value: &Value, name: &str) -> Side {
@@ -189,6 +325,17 @@ fn run_cfg(deep: Option<DeepCrawlConfig>) -> CrawlerRunConfig {
         cache_mode: CacheMode::Bypass,
         check_robots_txt: false,
         fetch_mode: FetchMode::Http,
+        deep,
+        ..CrawlerRunConfig::default()
+    }
+}
+
+fn live_cfg(deep: Option<DeepCrawlConfig>) -> CrawlerRunConfig {
+    CrawlerRunConfig {
+        cache_mode: CacheMode::Bypass,
+        check_robots_txt: true,
+        fetch_mode: FetchMode::Http,
+        page_timeout_ms: 20_000,
         deep,
         ..CrawlerRunConfig::default()
     }
@@ -221,6 +368,62 @@ async fn time_batch(crawler: &Crawler, urls: &[String]) -> Side {
         side.error = format!("expected {} urls, got {}", urls.len(), pages.len());
     }
     side
+}
+
+async fn time_live(crawler: &Crawler, item: &LiveCase) -> Side {
+    let mut side = time_live_once(crawler, item).await;
+    if !side.ok {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        side = time_live_once(crawler, item).await;
+    }
+    side
+}
+
+async fn time_live_once(crawler: &Crawler, item: &LiveCase) -> Side {
+    let deep = (item.kind == "deep").then(|| DeepCrawlConfig {
+        strategy: DeepStrategy::Bfs,
+        max_depth: 1,
+        max_pages: item.expect_pages,
+        include_external: false,
+        ..DeepCrawlConfig::default()
+    });
+    let cfg = live_cfg(deep);
+    let started = Instant::now();
+    let pages = if item.kind == "batch" {
+        let urls: Vec<String> = item.urls.iter().map(|url| (*url).to_string()).collect();
+        crawler.arun_many(&urls, cfg).await
+    } else {
+        crawler.arun(item.urls[0], cfg).await
+    };
+    let ms = millis(started.elapsed());
+    let needle = item.needle;
+    let mut side = note_pages(ms, &pages, |text| text.contains(needle));
+    if pages.len() != item.expect_pages {
+        side.ok = false;
+        let msg = format!("expected {} pages, got {}", item.expect_pages, pages.len());
+        side.error = join_note(side.error, msg);
+    }
+    if pages
+        .iter()
+        .any(|page| !page.final_url.starts_with(item.final_prefix))
+    {
+        side.ok = false;
+        let finals = pages
+            .iter()
+            .map(|page| page.final_url.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        side.error = join_note(side.error, format!("final {finals}"));
+    }
+    side
+}
+
+fn join_note(error: String, msg: String) -> String {
+    if error.is_empty() {
+        msg
+    } else {
+        format!("{error}; {msg}")
+    }
 }
 
 async fn time_deep(crawler: &Crawler, url: &str) -> Side {
@@ -313,6 +516,16 @@ async fn crawl4ai(
         "expect_pages": LEAVES + 1,
         "markdown_html": article,
         "markdown_iters": MARKDOWN_ITERS,
+        "live": LIVE.iter().map(|item| json!({
+            "name": item.name,
+            "kind": item.kind,
+            "url": item.urls.first().copied().unwrap_or(""),
+            "urls": item.urls,
+            "needle": item.needle,
+            "final_prefix": item.final_prefix,
+            "expect_pages": item.expect_pages,
+            "robots": true,
+        })).collect::<Vec<_>>(),
         "needles": {
             "single": NEEDLE_SINGLE,
             "batch": NEEDLE_LEAF,
@@ -332,7 +545,7 @@ async fn crawl4ai(
     let mut stdin = child.stdin.take().expect("stdin");
     stdin.write_all(spec.to_string().as_bytes()).await?;
     drop(stdin);
-    let output = tokio::time::timeout(Duration::from_secs(180), child.wait_with_output())
+    let output = tokio::time::timeout(Duration::from_secs(360), child.wait_with_output())
         .await
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "crawl4ai timed out"))??;
     let text = String::from_utf8_lossy(&output.stdout);
