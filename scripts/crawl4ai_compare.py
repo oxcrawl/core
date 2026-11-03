@@ -141,7 +141,12 @@ async def main():
     spec = json.loads(sys.stdin.read())
     needles = spec["needles"]
     iters = int(spec["markdown_iters"])
-    strategy = AsyncHTTPCrawlerStrategy(browser_config=HTTPCrawlerConfig(verify_ssl=True))
+    strategy = AsyncHTTPCrawlerStrategy(
+        browser_config=HTTPCrawlerConfig(
+            verify_ssl=True,
+            headers={"User-Agent": spec["ua"]},
+        )
+    )
     report = {"version": CRAWL4AI_VERSION}
     async with AsyncWebCrawler(crawler_strategy=strategy, verbose=False) as crawler:
         cfg = run_config()
