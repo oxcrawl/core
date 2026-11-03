@@ -80,7 +80,6 @@ struct Pooled {
     fd: RawFd,
     tls: Option<rustls::ClientConnection>,
     h2: Option<H2Machine>,
-    host_key: String,
 }
 
 struct Conn {
@@ -181,7 +180,6 @@ struct Shard {
 pub struct UringEngine {
     shards: Vec<ShardHandle>,
     dns: DnsCache,
-    tls: Arc<ClientConfig>,
     h3: crate::h3::H3Pool,
 }
 
@@ -277,7 +275,6 @@ impl UringEngine {
         Ok(Self {
             shards: handles,
             dns: DnsCache::new(),
-            tls,
             h3: crate::h3::H3Pool::new(),
         })
     }
@@ -1960,14 +1957,14 @@ fn finish_page(shard: &mut Shard, slot: u32, replaced: Option<Vec<u8>>) {
         js_result: None,
     ..FetchedPage::default()
     };
-    if let Some(reply) = conn.reply.take() {
-        let _ = reply.send(Ok(page));
-    }
+    // Do not answer until the socket is back in the pool. A multishot recv is
+    // still posted; the caller would dial again before this fd can be reused.
+    let reply = conn.reply.take();
     conn.phase = Phase::Done;
-    // A multishot recv is still posted. Cancel it and keep the fd until that
-    // completion lands, so the next connection cannot inherit the error.
-    // The cancel CQE retires the recv; counting it again leaves inflight stuck
-    // at 1 when io_uring does not emit a final recv CQE.
+    // Cancel the live recv and keep the fd until that completion lands, so the
+    // next connection cannot inherit the error. The cancel CQE retires the
+    // recv; counting it again leaves inflight stuck at 1 when io_uring does
+    // not emit a final recv CQE.
     let recv_live = conn.inflight > 0 && conn.last_ud != 0;
     if recv_live {
         let cancel = opcode::AsyncCancel::new(conn.last_ud)
@@ -1979,21 +1976,26 @@ fn finish_page(shard: &mut Shard, slot: u32, replaced: Option<Vec<u8>>) {
     }
     let reusable = protocol_reuse && !conn.saw_eof && conn.alt_fd < 0 && !conn.prefetch;
     conn.pool_on_idle = reusable && recv_live;
-    if !conn.pool_on_idle {
-        flush_held(conn);
-    }
     if reusable && !recv_live {
         let host_key = conn.host_key.clone();
         let fd = conn.fd;
         conn.fd = -1;
         let tls = conn.tls.take();
         let h2 = conn.h2.take();
-        shard.pool.entry(host_key).or_default().push(Pooled {
-            fd,
-            tls,
-            h2,
-            host_key: String::new(),
-        });
+        shard.pool.entry(host_key).or_default().push(Pooled { fd, tls, h2 });
+    }
+    if conn.pool_on_idle {
+        if let Some(reply) = reply {
+            conn.held.push(HeldReply {
+                reply,
+                result: Ok(page),
+            });
+        }
+    } else {
+        if let Some(reply) = reply {
+            let _ = reply.send(Ok(page));
+        }
+        flush_held(conn);
     }
     release(shard, slot);
 }
@@ -2011,12 +2013,7 @@ fn park_if_pooled(shard: &mut Shard, slot: u32) {
     conn.fd = -1;
     let tls = conn.tls.take();
     let h2 = conn.h2.take();
-    shard.pool.entry(host_key).or_default().push(Pooled {
-        fd,
-        tls,
-        h2,
-        host_key: String::new(),
-    });
+    shard.pool.entry(host_key).or_default().push(Pooled { fd, tls, h2 });
     flush_held(conn);
 }
 
@@ -2048,14 +2045,16 @@ fn fail(shard: &mut Shard, slot: u32, err: io::Error) {
 }
 
 fn release(shard: &mut Shard, slot: u32) {
-    let Some(conn) = shard.conns[slot as usize].take() else {
+    let Some(mut conn) = shard.conns[slot as usize].take() else {
         return;
     };
     if conn.inflight > 0 {
-        // Put it back until the cancel/recv completion arrives. The reply is gone.
+        // Put it back until the cancel/recv completion arrives. A pooled reply
+        // stays in `held` until `park_if_pooled`.
         shard.conns[slot as usize] = Some(conn);
         return;
     }
+    flush_held(&mut conn);
     let host = conn.host_key.clone();
     let leftover = conn.credited;
     if conn.fd >= 0 {

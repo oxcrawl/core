@@ -44,7 +44,6 @@ impl Pipeline {
                                 .finish(url, cfg, page, started, CacheStatus::Miss)
                                 .await;
                         }
-                        Revalidate::Miss => {}
                     }
                 } else {
                     let mut result = hit.result;
@@ -355,7 +354,6 @@ impl Pipeline {
 enum Revalidate {
     Fresh(CrawlResult),
     Stale(FetchedPage),
-    Miss,
 }
 
 fn inline_page(url: &str) -> Option<FetchedPage> {

@@ -551,27 +551,6 @@ impl CdpSession {
         }
         Err(CrawlError::fetch(format!("wait_for timed out: {spec}")))
     }
-
-    async fn wait_selector(&mut self, selector: &str, budget: Duration) -> Result<(), CrawlError> {
-        let expr = format!(
-            "document.querySelector({}) !== null",
-            serde_json::to_string(selector).unwrap_or_else(|_| "\"\"".into())
-        );
-        let start = std::time::Instant::now();
-        while start.elapsed() < budget {
-            let value = self
-                .call(
-                    "Runtime.evaluate",
-                    json!({"expression": expr, "returnByValue": true}),
-                )
-                .await?;
-            if value["result"]["result"]["value"].as_bool() == Some(true) {
-                return Ok(());
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        Err(CrawlError::fetch(format!("wait_for timed out: {selector}")))
-    }
 }
 
 async fn cdp_call(

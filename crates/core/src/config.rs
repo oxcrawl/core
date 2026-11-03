@@ -5,7 +5,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub fn default_user_agent() -> String {
-    "Crawl4rs/0.1 (+https://github.com/unclecode/crawl4ai; research crawler)".into()
+    // Same string the Chrome 147 Linux profile sends, and the string both
+    // comparison jobs pass to Crawl4AI.
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36".into()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

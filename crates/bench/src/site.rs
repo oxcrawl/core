@@ -51,10 +51,28 @@ async fn main() {
 
     eprintln!("fetch sitemap");
     let sitemap = crawler.arun(SITEMAP, cfg(&ua, None)).await;
-    let body = sitemap.first().map(|page| page.html.as_str()).unwrap_or("");
+    let page = sitemap.first();
+    let body = page.map(|page| page.html.as_str()).unwrap_or("");
     let urls = sitemap_locs(body);
     if urls.is_empty() {
-        eprintln!("sitemap has no URLs");
+        match page {
+            Some(page) => {
+                let snippet: String = page
+                    .html
+                    .chars()
+                    .filter(|ch| !ch.is_control())
+                    .take(180)
+                    .collect();
+                eprintln!(
+                    "sitemap has no URLs status={:?} success={} error={} bytes={} body={snippet}",
+                    page.status_code,
+                    page.success,
+                    page.error_message,
+                    page.html.len()
+                );
+            }
+            None => eprintln!("sitemap has no URLs: no crawl result"),
+        }
         std::process::exit(1);
     }
     eprintln!("sitemap {}", urls.len());

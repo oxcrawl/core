@@ -172,6 +172,8 @@ mod tests {
         );
         let form = b"<form id=\"challenge-form\"><input name=\"__cf_chl_f_tk=\" value=\"1\"></form>";
         assert!(block_reason(200, form).unwrap().contains("Cloudflare"));
+        let blocked = b"<html><head><title>Attention Required! | Cloudflare</title></head><body><h1>Sorry, you have been blocked</h1><p>You are unable to access this website from a datacenter address.</p><span class=\"cf-error-code\">1010</span></body></html>";
+        assert!(block_reason(403, blocked).unwrap().contains("Cloudflare"));
     }
 
     #[tokio::test]
