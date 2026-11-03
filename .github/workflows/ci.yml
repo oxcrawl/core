@@ -173,13 +173,35 @@ jobs:
       - name: Reset ccache stats
         run: ccache --zero-stats
       - uses: Swatinem/rust-cache@v2
+      - name: Note the Python version for the crawl4ai cache
+        id: c4ai-python
+        run: echo "version=$(python3 -c 'import sys; print(f"{sys.version_info[0]}.{sys.version_info[1]}")')" >> "$GITHUB_OUTPUT"
+      - name: Cache crawl4ai pip wheels
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ github.workspace }}/.cache/pip
+            ${{ github.workspace }}/.cache/c4ai-venv
+          key: crawl4ai-${{ runner.os }}-py${{ steps.c4ai-python.outputs.version }}-${{ hashFiles('scripts/requirements-compare.txt') }}
+          restore-keys: |
+            crawl4ai-${{ runner.os }}-py${{ steps.c4ai-python.outputs.version }}-
+            crawl4ai-${{ runner.os }}-
       - name: Install crawl4ai
         run: |
-          python3 -m venv "$RUNNER_TEMP/c4ai"
-          "$RUNNER_TEMP/c4ai/bin/pip" install -r scripts/requirements-compare.txt
+          venv="${GITHUB_WORKSPACE}/.cache/c4ai-venv"
+          py="$(readlink -f "$(command -v python3)")"
+          if [ -f "$venv/pyvenv.cfg" ]; then
+            home="$(awk -F' = ' '/^home / {print $2}' "$venv/pyvenv.cfg")"
+            case "$py" in
+              "$home"/*) ;;
+              *) rm -rf "$venv" ;;
+            esac
+          fi
+          python3 -m venv "$venv"
+          "$venv/bin/pip" install --cache-dir "${GITHUB_WORKSPACE}/.cache/pip" -r scripts/requirements-compare.txt
       - name: Compare crawl4rs with crawl4ai
         env:
-          CRAWL4AI_PYTHON: ${{ runner.temp }}/c4ai/bin/python
+          CRAWL4AI_PYTHON: ${{ github.workspace }}/.cache/c4ai-venv/bin/python
           CRAWL4AI_NO_CLOUD_NOTICE: "1"
         run: |
           set -o pipefail
@@ -191,7 +213,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Compare full site blog.ffgan.com
         env:
-          CRAWL4AI_PYTHON: ${{ runner.temp }}/c4ai/bin/python
+          CRAWL4AI_PYTHON: ${{ github.workspace }}/.cache/c4ai-venv/bin/python
           CRAWL4AI_NO_CLOUD_NOTICE: "1"
         run: |
           set -o pipefail
