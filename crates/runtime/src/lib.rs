@@ -16,6 +16,7 @@ mod llm;
 pub use llm::{llm_from_env, LlmSettings, OpenAiLlm};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::mpsc::UnboundedSender;
 
 pub use crawl4rs_core::*;
@@ -33,7 +34,9 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        let shards = std::thread::available_parallelism().map(|n| n.get().min(8)).unwrap_or(2);
+        let shards = std::thread::available_parallelism()
+            .map(|n| n.get().min(8))
+            .unwrap_or(2);
         Self {
             shards,
             sqpoll: std::env::var("CRAWL4RS_SQPOLL").ok().as_deref() == Some("1"),
@@ -59,7 +62,9 @@ impl Crawler {
 
     pub fn bootstrap(opts: Options) -> std::io::Result<Self> {
         let tokio_http = Arc::new(TokioFetcher::new());
-        let uring = UringEngine::spawn(opts.shards, opts.sqpoll).ok().map(Arc::new);
+        let uring = UringEngine::spawn(opts.shards, opts.sqpoll)
+            .ok()
+            .map(Arc::new);
         let http: Arc<dyn Fetcher> = Arc::new(HybridHttp {
             uring,
             tokio: tokio_http.clone(),
@@ -131,14 +136,31 @@ struct HybridHttp {
 #[async_trait]
 impl Fetcher for HybridHttp {
     async fn fetch(&self, req: FetchRequest) -> Result<FetchedPage, crawl4rs_core::CrawlError> {
-        if let Some(uring) = &self.uring {
-            match uring.fetch(req.clone()).await {
-                Ok(page) => return Ok(page),
+        let page = if let Some(uring) = &self.uring {
+            // A blackholed address or a stalled handshake used to burn the
+            // whole page timeout before hyper could answer. The shard still
+            // owns the job until this await finishes, so the cap is the job
+            // deadline, not a dropped receiver.
+            let mut quick = req.clone();
+            quick.timeout = quick.timeout.min(Duration::from_secs(2));
+            match uring.fetch(quick).await {
+                Ok(page) => page,
                 Err(err) => {
                     tracing::debug!(%err, "uring fetch failed, falling back to hyper");
+                    self.tokio.fetch(req.clone()).await?
                 }
             }
+        } else {
+            self.tokio.fetch(req.clone()).await?
+        };
+        if block_reason(page.status, &page.body).is_none() {
+            return Ok(page);
         }
-        self.tokio.fetch(req).await
+        match impersonate::fetch(&req).await {
+            Ok(next) if block_reason(next.status, &next.body).is_none() => Ok(next),
+            Ok(_) | Err(_) => Ok(page),
+        }
     }
 }
+
+mod impersonate;

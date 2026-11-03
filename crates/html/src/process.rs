@@ -148,10 +148,6 @@ fn base_from_tokens(toks: &[Tok<'_>], page_url: &str) -> String {
     page_url.to_string()
 }
 
-struct WalkOut<'a> {
-    toks: Vec<Tok<'a>>,
-}
-
 fn walk<'a>(
     toks: &[Tok<'a>],
     base: &str,
@@ -352,7 +348,6 @@ fn walk<'a>(
             }
         }
     }
-    let _ = WalkOut { toks: Vec::new() };
     media.images.retain(|item| item.score >= cfg.image_score_threshold);
     if cfg.exclude_external_images {
         let page_host = page_host.clone();
