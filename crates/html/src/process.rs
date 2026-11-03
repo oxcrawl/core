@@ -11,16 +11,17 @@ pub struct HtmlProcessor;
 
 impl PageProcessor for HtmlProcessor {
     fn process(&self, page: &FetchedPage, cfg: &CrawlerRunConfig) -> ProcessedPage {
-        let html = page_html(&page.body, cfg.css_selector.as_deref());
+        let mut html = page_html(&page.body, cfg.css_selector.as_deref()).into_owned();
+        if let Some(selector) = &cfg.excluded_selector {
+            html = strip_selector(&html, selector);
+        }
         let toks = tokenize(&html);
         let base = base_from_tokens(&toks, &page.final_url);
-        let (filtered, meta, links, media, tables) =
-            walk(&toks, &base, cfg, &page.final_url);
-        let cleaned_html = serialize(&filtered);
-        let markdown_raw = markdown_from(&filtered, cfg.word_count_threshold, &base);
-        // No content filter means the fit document is the cleaned one. Building
-        // it again walks, serializes, and renders markdown a second time.
-        let (fit_html, fit_md) = if matches!(cfg.content_filter, ContentFilterKind::None) {
+        let (filtered, meta, links, media, tables) = walk(&toks, &base, cfg, &page.final_url);
+        let mut cleaned_html = serialize(&filtered, cfg.keep_data_attributes);
+        let markdown_raw = markdown_for_targets(&html, &filtered, cfg, &base);
+        let filtered_on = !matches!(cfg.content_filter, ContentFilterKind::None);
+        let (fit_html, fit_md) = if !filtered_on {
             let mut fit_html = cleaned_html.clone();
             if fit_html.len() > 300_000 {
                 fit_html.truncate(300_000);
@@ -32,22 +33,19 @@ impl PageProcessor for HtmlProcessor {
                     let query = cfg.bm25_query.clone().unwrap_or_default();
                     bm25(split_blocks(&filtered), &query)
                 }
-                ContentFilterKind::Pruning => {
-                    prune(split_blocks(&filtered), cfg.word_count_threshold.max(1))
-                }
+                ContentFilterKind::Pruning => prune(split_blocks(&filtered), cfg.word_count_threshold.max(1)),
                 ContentFilterKind::None => Vec::new(),
             };
             let fit_toks = flatten_blocks(&fit_blocks);
-            let mut fit_html = serialize(&fit_toks);
+            let mut fit_html = serialize(&fit_toks, cfg.keep_data_attributes);
             if fit_html.len() > 300_000 {
                 fit_html.truncate(300_000);
             }
-            let fit_md = markdown_from(&fit_toks, cfg.word_count_threshold, &base);
-            (fit_html, fit_md)
+            (fit_html, render_markdown(&fit_toks, cfg, &base))
         };
         let chosen = match cfg.markdown_source {
-            MarkdownSource::Raw => markdown_from(&toks, cfg.word_count_threshold, &base),
-            MarkdownSource::Cleaned => markdown_raw.clone(),
+            MarkdownSource::Raw => render_markdown(&toks, cfg, &base),
+            MarkdownSource::Cleaned => markdown_raw,
             MarkdownSource::Fit => fit_md.clone(),
         };
         let plain_text = filtered
@@ -58,17 +56,13 @@ impl PageProcessor for HtmlProcessor {
             })
             .collect::<Vec<_>>()
             .join(" ");
-        let mut cleaned_html = cleaned_html;
         if cfg.prettiify {
             cleaned_html = prettify(&cleaned_html);
         }
         ProcessedPage {
             cleaned_html,
-            fit_html,
-            markdown: MarkdownBody {
-                raw: chosen,
-                fit: fit_md,
-            },
+            fit_html: fit_html.clone(),
+            markdown: MarkdownBody::from_parts(chosen, fit_md, fit_html, filtered_on),
             links,
             media,
             metadata: meta,
@@ -76,6 +70,42 @@ impl PageProcessor for HtmlProcessor {
             plain_text,
         }
     }
+}
+
+fn render_markdown(toks: &[Tok<'_>], cfg: &CrawlerRunConfig, base: &str) -> String {
+    let md = markdown_from(toks, cfg.word_count_threshold, base);
+    if cfg.only_text {
+        md.chars().filter(|ch| *ch != '#' && *ch != '*' && *ch != '`').collect()
+    } else {
+        md
+    }
+}
+
+fn markdown_for_targets(html: &str, filtered: &[Tok<'_>], cfg: &CrawlerRunConfig, base: &str) -> String {
+    if cfg.target_elements.is_empty() {
+        return render_markdown(filtered, cfg, base);
+    }
+    let mut combined = String::new();
+    for selector in &cfg.target_elements {
+        combined.push_str(&select_region(html, selector));
+    }
+    let toks = tokenize(&combined);
+    render_markdown(&toks, cfg, base)
+}
+
+fn strip_selector(html: &str, selector: &str) -> String {
+    let Ok(sel) = scraper::Selector::parse(selector) else {
+        return html.to_string();
+    };
+    let doc = scraper::Html::parse_document(html);
+    let mut out = html.to_string();
+    for el in doc.select(&sel) {
+        let snippet = el.html();
+        if let Some(pos) = out.find(&snippet) {
+            out.replace_range(pos..pos + snippet.len(), "");
+        }
+    }
+    out
 }
 
 fn flatten_blocks<'a>(blocks: &[Block<'a>]) -> Vec<Tok<'a>> {
@@ -162,7 +192,7 @@ fn walk<'a>(
                     }
                     continue;
                 }
-                if is_dropped(&lname) || cfg.excluded_tags.iter().any(|t| t.eq_ignore_ascii_case(&lname)) {
+                if dropped_tag(&lname, cfg) {
                     if !self_closing && !is_void(&lname) {
                         skip_depth = 1;
                     }
@@ -191,7 +221,14 @@ fn walk<'a>(
                 if matches!(lname.as_str(), "img" | "video" | "audio" | "source") {
                     if let Some(src) = attr(attrs, "src").and_then(|s| absolute(base, s)) {
                         let alt = attr(attrs, "alt").unwrap_or("").to_string();
-                        let item = MediaItem { src, alt };
+                        let srcset = attr(attrs, "srcset").unwrap_or("").to_string();
+                        let desc = if word_count(&alt) >= cfg.image_description_min_word_threshold {
+                            alt.clone()
+                        } else {
+                            String::new()
+                        };
+                        let score = image_score(&src, &alt, &desc);
+                        let item = MediaItem { src, alt, desc, srcset, score };
                         match lname.as_str() {
                             "img" => media.images.push(item),
                             "video" | "source" => media.videos.push(item),
@@ -221,12 +258,10 @@ fn walk<'a>(
             Tok::End { name } => {
                 let lname = name.to_ascii_lowercase();
                 if skip_depth > 0 {
-                    if is_dropped(&lname) || cfg.excluded_tags.iter().any(|t| t.eq_ignore_ascii_case(&lname)) || skip_depth > 1
-                    {
+                    if dropped_tag(&lname, cfg) || skip_depth > 1 {
                         skip_depth = skip_depth.saturating_sub(1);
                     }
-                    if skip_depth > 0 && (is_dropped(&lname) || cfg.excluded_tags.iter().any(|t| t.eq_ignore_ascii_case(&lname)))
-                    {
+                    if skip_depth > 0 && dropped_tag(&lname, cfg) {
                         skip_depth = 0;
                     }
                     continue;
@@ -236,19 +271,28 @@ fn walk<'a>(
                         let mut text = link_text.trim().to_string();
                         let title = std::mem::take(&mut link_title);
                         if text.is_empty() {
-                            text = title;
+                            text = title.clone();
                         }
-                        let link = Link { href: href.clone(), text };
                         let host = Url::parse(&href).ok().and_then(|u| u.host_str().map(|h| h.to_string()));
                         let external = match (&page_host, &host) {
                             (Some(a), Some(b)) => !a.eq_ignore_ascii_case(b),
                             _ => false,
                         };
-                        if !(external && cfg.exclude_external_links) {
-                            if external {
-                                links.external.push(link);
-                            } else {
-                                links.internal.push(link);
+                        if !social_or_blocked(host.as_deref(), cfg) {
+                            let link = Link {
+                                href: href.clone(),
+                                text,
+                                title,
+                                domain: host.unwrap_or_default(),
+                                context: context_window(&link_text),
+                                ..Link::default()
+                            };
+                            if !(external && cfg.exclude_external_links) {
+                                if external {
+                                    links.external.push(link);
+                                } else {
+                                    links.internal.push(link);
+                                }
                             }
                         }
                     } else {
@@ -309,7 +353,54 @@ fn walk<'a>(
         }
     }
     let _ = WalkOut { toks: Vec::new() };
+    media.images.retain(|item| item.score >= cfg.image_score_threshold);
+    if cfg.exclude_external_images {
+        let page_host = page_host.clone();
+        media.images.retain(|item| {
+            let host = Url::parse(&item.src).ok().and_then(|u| u.host_str().map(|h| h.to_string()));
+            match (&page_host, host) {
+                (Some(page), Some(image)) => page.eq_ignore_ascii_case(&image),
+                _ => true,
+            }
+        });
+    }
     (filtered, meta, links, media, tables)
+}
+
+fn social_or_blocked(host: Option<&str>, cfg: &CrawlerRunConfig) -> bool {
+    let Some(host) = host else {
+        return false;
+    };
+    if cfg.exclude_domains.iter().any(|domain| host_matches(host, domain)) {
+        return true;
+    }
+    cfg.exclude_social_media_links && SOCIAL_HOSTS.iter().any(|domain| host_matches(host, domain))
+}
+
+fn host_matches(host: &str, domain: &str) -> bool {
+    host.eq_ignore_ascii_case(domain)
+        || host.to_ascii_lowercase().ends_with(&format!(".{domain}"))
+}
+
+const SOCIAL_HOSTS: &[&str] = &[
+    "facebook.com",
+    "twitter.com",
+    "x.com",
+    "instagram.com",
+    "linkedin.com",
+    "youtube.com",
+    "tiktok.com",
+    "pinterest.com",
+    "reddit.com",
+];
+
+fn context_window(text: &str) -> String {
+    let collapsed = collapse_ws(text);
+    let chars: Vec<char> = collapsed.chars().collect();
+    if chars.len() <= 160 {
+        return collapsed;
+    }
+    chars[chars.len() - 160..].iter().collect()
 }
 
 #[derive(Default)]
@@ -320,6 +411,12 @@ struct TableBuild {
 
 fn is_dropped(name: &str) -> bool {
     matches!(name, "script" | "style" | "noscript")
+}
+
+fn dropped_tag(name: &str, cfg: &CrawlerRunConfig) -> bool {
+    is_dropped(name)
+        || cfg.excluded_tags.iter().any(|tag| tag.eq_ignore_ascii_case(name))
+        || (cfg.remove_forms && name == "form")
 }
 
 fn is_void(name: &str) -> bool {
@@ -366,7 +463,25 @@ fn collapse_ws(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn serialize(toks: &[Tok<'_>]) -> String {
+fn image_score(src: &str, alt: &str, desc: &str) -> i32 {
+    let mut score = 1;
+    if !alt.is_empty() {
+        score += 1;
+    }
+    if !desc.is_empty() {
+        score += 2;
+    }
+    let lower = src.to_ascii_lowercase();
+    if lower.contains("pixel") || lower.contains("1x1") || lower.contains("spacer") || lower.contains("sprite") {
+        score -= 2;
+    }
+    if lower.contains("icon") || lower.contains("logo") {
+        score -= 1;
+    }
+    score
+}
+
+fn serialize(toks: &[Tok<'_>], keep_data: bool) -> String {
     let mut out = String::new();
     for tok in toks {
         match tok {
@@ -374,6 +489,9 @@ fn serialize(toks: &[Tok<'_>]) -> String {
                 out.push('<');
                 out.push_str(name);
                 for (k, v) in attrs {
+                    if !keep_data && k.to_ascii_lowercase().starts_with("data-") {
+                        continue;
+                    }
                     out.push(' ');
                     out.push_str(k);
                     out.push_str("=\"");
@@ -407,6 +525,7 @@ pub fn markdown_from(toks: &[Tok<'_>], word_threshold: usize, base: &str) -> Str
     let mut ol = false;
     let mut ol_index = 0i32;
     let mut in_pre = false;
+    let mut heading = 0i32;
     let mut link: Option<String> = None;
     let mut link_text = String::new();
     let mut link_title = String::new();
@@ -418,6 +537,7 @@ pub fn markdown_from(toks: &[Tok<'_>], word_threshold: usize, base: &str) -> Str
                 match lname.as_str() {
                     "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
                         let level = lname.as_bytes()[1] - b'0';
+                        heading += 1;
                         if !out.is_empty() && !out.ends_with('\n') {
                             out.push('\n');
                         }
@@ -480,7 +600,11 @@ pub fn markdown_from(toks: &[Tok<'_>], word_threshold: usize, base: &str) -> Str
             Tok::End { name } => {
                 let lname = name.to_ascii_lowercase();
                 match lname.as_str() {
-                    "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "p" => out.push('\n'),
+                    "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                        heading = (heading - 1).max(0);
+                        out.push('\n');
+                    }
+                    "p" => out.push('\n'),
                     "ul" | "ol" => {
                         list_depth = (list_depth - 1).max(0);
                         out.push('\n');
@@ -525,7 +649,13 @@ pub fn markdown_from(toks: &[Tok<'_>], word_threshold: usize, base: &str) -> Str
                 if skip_title {
                     continue;
                 }
-                if word_threshold > 0 && !in_pre && link.is_none() && word_count(text) < word_threshold && text.trim().len() < 40 {
+                if heading == 0
+                    && word_threshold > 0
+                    && !in_pre
+                    && link.is_none()
+                    && word_count(text) < word_threshold
+                    && text.trim().len() < 40
+                {
                     continue;
                 }
                 if link.is_some() {
@@ -596,6 +726,7 @@ mod tests {
             screenshot: None,
             pdf: None,
             js_result: None,
+        ..FetchedPage::default()
         };
         let mut cfg = CrawlerRunConfig::default();
         cfg.excluded_tags = vec!["nav".into()];
@@ -604,6 +735,9 @@ mod tests {
         assert_eq!(processed.metadata.get("title").map(String::as_str), Some("Hello"));
         assert!(processed.markdown.raw.contains("# Title"));
         assert!(processed.markdown.raw.contains("[world](https://example.com/a)"));
+        assert!(processed.markdown.markdown_with_citations.contains("world[1]"));
+        assert!(processed.markdown.references_markdown.contains("https://example.com/a"));
+        assert!(!processed.markdown.filtered);
         assert!(processed.markdown.raw.contains("![pic](/i.png)"));
         assert!(processed.links.internal.iter().any(|l| l.href.ends_with("/a")));
         assert!(!processed.cleaned_html.contains("<nav"));
@@ -624,8 +758,11 @@ mod tests {
             screenshot: None,
             pdf: None,
             js_result: None,
+        ..FetchedPage::default()
         };
-        let processed = HtmlProcessor.process(&page, &CrawlerRunConfig::default());
+        let mut cfg = CrawlerRunConfig::default();
+        cfg.word_count_threshold = 0;
+        let processed = HtmlProcessor.process(&page, &cfg);
         let md = &processed.markdown.raw;
         assert!(!md.to_ascii_lowercase().contains("<!doctype"));
         assert!(!md.contains("cdn-cgi"));

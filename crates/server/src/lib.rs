@@ -2,11 +2,14 @@
 //! `/screenshot`, `/pdf`, `/llm/{path}`, and `/crawl/job`.
 
 use async_trait::async_trait;
+use axum::body::Body;
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
-use axum::response::IntoResponse;
+use axum::http::{Request, StatusCode};
+use axum::middleware::{from_fn_with_state, Next};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use futures_util::stream::unfold;
 use crawl4rs::Crawler;
 use crawl4rs_core::{CrawlError, CrawlerRunConfig, ExtractionMode, LlmClient};
 use serde::Deserialize;
@@ -21,6 +24,7 @@ pub struct AppState {
     pub crawler: Arc<Crawler>,
     pub llm: Arc<dyn LlmClient>,
     pub jobs: Arc<RwLock<HashMap<String, Job>>>,
+    pub token: Option<String>,
 }
 
 #[derive(Clone)]
@@ -38,6 +42,7 @@ pub struct CrawlBody {
 }
 
 pub fn router(state: AppState) -> Router {
+    let state = Arc::new(state);
     Router::new()
         .route("/health", get(health))
         .route("/crawl", post(crawl))
@@ -46,10 +51,37 @@ pub fn router(state: AppState) -> Router {
         .route("/md", post(markdown))
         .route("/screenshot", post(screenshot))
         .route("/pdf", post(pdf))
+        .route("/execute_js", post(execute_js))
         .route("/llm/{path}", post(llm))
         .route("/crawl/job", post(create_job))
         .route("/crawl/job/{id}", get(read_job))
-        .with_state(Arc::new(state))
+        .layer(from_fn_with_state(state.clone(), authorize))
+        .with_state(state)
+}
+
+async fn authorize(State(state): State<Arc<AppState>>, request: Request<Body>, next: Next) -> Result<Response, StatusCode> {
+    if request.uri().path() == "/health" {
+        return Ok(next.run(request).await);
+    }
+    let Some(token) = &state.token else {
+        return Ok(next.run(request).await);
+    };
+    let header = request
+        .headers()
+        .get("x-api-token")
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.to_string());
+    let bearer = request
+        .headers()
+        .get("authorization")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .map(|value| value.to_string());
+    if header.as_deref() == Some(token) || bearer.as_deref() == Some(token) {
+        Ok(next.run(request).await)
+    } else {
+        Err(StatusCode::UNAUTHORIZED)
+    }
 }
 
 pub async fn serve(addr: &str, state: AppState) -> std::io::Result<()> {
@@ -80,9 +112,28 @@ async fn html(State(state): State<Arc<AppState>>, Json(mut body): Json<CrawlBody
 
 async fn markdown(State(state): State<Arc<AppState>>, Json(body): Json<CrawlBody>) -> impl IntoResponse {
     let results = state.crawler.arun(urls_of(&body).first().map(String::as_str).unwrap_or(""), body.config).await;
-    let md = results.first().map(|r| r.markdown.raw.clone()).unwrap_or_default();
-    let fit = results.first().map(|r| r.markdown.fit.clone()).unwrap_or_default();
-    Json(json!({"markdown": md, "fit_markdown": fit}))
+    let markdown = results.first().map(|r| r.markdown.clone());
+    let Some(markdown) = markdown else {
+        return Json(json!({"markdown": ""}));
+    };
+    Json(json!({
+        "markdown": markdown.raw,
+        "markdown_with_citations": markdown.markdown_with_citations,
+        "references_markdown": markdown.references_markdown,
+        "fit_markdown": markdown.fit_markdown_api(),
+        "fit_html": markdown.fit_html_api(),
+    }))
+}
+
+async fn execute_js(State(state): State<Arc<AppState>>, Json(mut body): Json<CrawlBody>) -> impl IntoResponse {
+    body.config.fetch_mode = crawl4rs_core::FetchMode::Browser;
+    let results = state.crawler.arun(urls_of(&body).first().map(String::as_str).unwrap_or(""), body.config).await;
+    let page = results.first();
+    Json(json!({
+        "success": page.map(|r| r.success).unwrap_or(false),
+        "html": page.map(|r| r.html.clone()).unwrap_or_default(),
+        "js_result": page.and_then(|r| r.js_result.clone()),
+    }))
 }
 
 async fn screenshot(State(state): State<Arc<AppState>>, Json(mut body): Json<CrawlBody>) -> impl IntoResponse {
@@ -112,6 +163,10 @@ async fn llm(
     body.config.extraction = ExtractionMode::Llm {
         instruction,
         chunk_words: 800,
+        overlap_words: 0,
+        schema: None,
+        chunking: crawl4rs::ChunkKind::Words,
+        chunk_pattern: String::new(),
     };
     // Swap the pipeline extractor by calling the llm directly when the crawler
     // still has the disabled client. The endpoint returns the model output.
@@ -136,7 +191,12 @@ async fn create_job(State(state): State<Arc<AppState>>, Json(body): Json<CrawlBo
     let state2 = state.clone();
     let id2 = id.clone();
     tokio::spawn(async move {
-        let results = state2.crawler.arun(urls_of(&body).first().map(String::as_str).unwrap_or(""), body.config).await;
+        let urls = urls_of(&body);
+        let results = if urls.len() <= 1 {
+            state2.crawler.arun(urls.first().map(String::as_str).unwrap_or(""), body.config).await
+        } else {
+            state2.crawler.arun_many(&urls, body.config).await
+        };
         let values = serde_json::to_value(&results).unwrap_or(Value::Null);
         let mut jobs = state2.jobs.write().await;
         if let Some(job) = jobs.get_mut(&id2) {
@@ -156,20 +216,33 @@ async fn read_job(State(state): State<Arc<AppState>>, Path(id): Path<String>) ->
 }
 
 async fn crawl_stream(State(state): State<Arc<AppState>>, Json(body): Json<CrawlBody>) -> impl IntoResponse {
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let crawler = state.crawler.clone();
-    let url = urls_of(&body).first().cloned().unwrap_or_default();
+    let urls = urls_of(&body);
     tokio::spawn(async move {
-        crawler.crawl_stream(&url, body.config, tx).await;
-    });
-    let mut lines = String::new();
-    while let Some(result) = rx.recv().await {
-        if let Ok(json) = serde_json::to_string(&result) {
-            lines.push_str(&json);
-            lines.push('\n');
+        if body.config.deep.is_some() || body.config.adaptive.is_some() {
+            let url = urls.first().cloned().unwrap_or_default();
+            crawler.crawl_stream(&url, body.config, tx).await;
+            return;
         }
-    }
-    (StatusCode::OK, lines)
+        for url in urls {
+            for result in crawler.arun(&url, body.config.clone()).await {
+                if tx.send(result).is_err() {
+                    return;
+                }
+            }
+        }
+    });
+    let stream = unfold(rx, |mut rx| async move {
+        let result = rx.recv().await?;
+        let line = serde_json::to_string(&result).unwrap_or_else(|_| "{}".into());
+        Some((Ok::<String, std::convert::Infallible>(format!("{line}\n")), rx))
+    });
+    (
+        StatusCode::OK,
+        [(axum::http::header::CONTENT_TYPE, "application/x-ndjson")],
+        Body::from_stream(stream),
+    )
 }
 
 fn urls_of(body: &CrawlBody) -> Vec<String> {
@@ -222,6 +295,7 @@ mod tests {
                 screenshot: Some(b"png".to_vec()),
                 pdf: Some(b"pdf".to_vec()),
                 js_result: None,
+                ..FetchedPage::default()
             })
         }
     }
@@ -238,11 +312,14 @@ mod tests {
             memory: Arc::new(NoMemoryGate),
             browser_config: BrowserConfig::default(),
             default_user_agent: default_user_agent(),
+            hooks: Arc::new(NoHooks),
+            proxy_cursor: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
         AppState {
             crawler: Arc::new(Crawler::from_pipeline(pipeline)),
             llm: Arc::new(FnLlm(|prompt: String| Ok(format!("{{\"echo\":{}}}", prompt.len())))),
             jobs: Arc::new(RwLock::new(HashMap::new())),
+            token: None,
         }
     }
 

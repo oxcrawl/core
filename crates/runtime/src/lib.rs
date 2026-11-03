@@ -11,6 +11,9 @@ use crawl4rs_fetch_uring::UringEngine;
 use crawl4rs_html::HtmlProcessor;
 use crawl4rs_observe::AdaptiveMemory;
 use crawl4rs_schedule::{adaptive_crawl, deep_crawl, RobotsCache, TokenLimiter};
+
+mod llm;
+pub use llm::{llm_from_env, LlmSettings, OpenAiLlm};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::mpsc::UnboundedSender;
@@ -71,11 +74,13 @@ impl Crawler {
             cache: Arc::new(cache),
             robots: Arc::new(robots),
             process: Arc::new(HtmlProcessor),
-            extract: Arc::new(StrategyExtractor::new(Arc::new(DisabledLlm))),
+            extract: Arc::new(StrategyExtractor::new(llm_from_env())),
             limiter: Arc::new(TokenLimiter::new(opts.per_host_rps, opts.per_host_rps.max(1.0))),
             memory: AdaptiveMemory::new(1, opts.max_in_flight),
             browser_config: opts.browser.clone(),
             default_user_agent: opts.browser.user_agent,
+            hooks: Arc::new(NoHooks),
+            proxy_cursor: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
         Ok(Self { pipeline })
     }

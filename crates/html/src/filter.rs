@@ -57,6 +57,15 @@ pub fn bm25<'a>(blocks: Vec<Block<'a>>, query: &str) -> Vec<Block<'a>> {
     let docs: Vec<Vec<String>> = blocks.iter().map(|b| tokenize_terms(&b.text)).collect();
     let avgdl = docs.iter().map(|d| d.len()).sum::<usize>() as f32 / docs.len().max(1) as f32;
     let n = docs.len() as f32;
+    let mut df_of: std::collections::HashMap<String, f32> = std::collections::HashMap::new();
+    for doc in &docs {
+        let mut seen = std::collections::HashSet::new();
+        for term in doc {
+            if seen.insert(term.clone()) {
+                *df_of.entry(term.clone()).or_insert(0.0) += 1.0;
+            }
+        }
+    }
     let k1 = 1.5f32;
     let b = 0.75f32;
     let mut scored: Vec<(f32, Block<'a>)> = blocks
@@ -69,7 +78,7 @@ pub fn bm25<'a>(blocks: Vec<Block<'a>>, query: &str) -> Vec<Block<'a>> {
                 if tf == 0.0 {
                     continue;
                 }
-                let df = 1.0f32;
+                let df = df_of.get(term).copied().unwrap_or(0.0);
                 let idf = ((n - df + 0.5) / (df + 0.5) + 1.0).ln();
                 let dl = doc.len() as f32;
                 score += idf * (tf * (k1 + 1.0)) / (tf + k1 * (1.0 - b + b * dl / avgdl.max(1.0)));

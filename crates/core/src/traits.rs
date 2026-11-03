@@ -1,8 +1,10 @@
-use crate::config::{BrowserConfig, CrawlerRunConfig, FetchRequest};
+use crate::config::{BrowserConfig, CrawlerRunConfig, FetchRequest, PageHooks};
 use crate::error::CrawlError;
 use crate::model::{CachedPage, CrawlResult, FetchedPage, ProcessedPage};
 use async_trait::async_trait;
+use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
+use std::time::Duration;
 
 #[async_trait]
 pub trait Fetcher: Send + Sync {
@@ -39,6 +41,11 @@ pub trait CacheStore: Send + Sync {
 #[async_trait]
 pub trait RobotsPolicy: Send + Sync {
     async fn allowed(&self, url: &str, user_agent: &str) -> Result<bool, CrawlError>;
+
+    /// Wait out a robots `Crawl-delay` for this host. The default is a no-op.
+    async fn pace(&self, _url: &str, _user_agent: &str) -> Duration {
+        Duration::ZERO
+    }
 }
 
 #[async_trait]
@@ -85,6 +92,8 @@ pub struct Pipeline {
     pub memory: Arc<dyn MemoryGate>,
     pub browser_config: BrowserConfig,
     pub default_user_agent: String,
+    pub hooks: Arc<dyn PageHooks>,
+    pub proxy_cursor: Arc<AtomicUsize>,
 }
 
 pub struct AllowAllRobots;

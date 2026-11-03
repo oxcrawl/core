@@ -431,6 +431,7 @@ name = "crawl4rs"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "bytes",
  "crawl4rs-cache",
  "crawl4rs-core",
  "crawl4rs-extract",
@@ -442,7 +443,10 @@ dependencies = [
  "crawl4rs-schedule",
  "http-body-util",
  "hyper",
+ "hyper-rustls",
  "hyper-util",
+ "rustls",
+ "serde_json",
  "tokio",
  "tracing",
 ]
@@ -489,7 +493,9 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "crawl4rs",
+ "crawl4rs-fetch-browser",
  "crawl4rs-server",
+ "serde_json",
  "tokio",
  "tracing-subscriber",
 ]
@@ -517,6 +523,7 @@ dependencies = [
  "async-trait",
  "crawl4rs-core",
  "crawl4rs-html",
+ "regex",
  "scraper",
  "serde_json",
  "simd-json",
@@ -542,6 +549,7 @@ name = "crawl4rs-fetch-tokio"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "base64",
  "bytes",
  "crawl4rs-core",
  "crawl4rs-html",
@@ -552,7 +560,9 @@ dependencies = [
  "hyper-util",
  "rustls",
  "tokio",
+ "tokio-rustls",
  "url",
+ "webpki-roots 1.0.11",
 ]
 
 [[package]]
@@ -641,6 +651,7 @@ dependencies = [
  "crawl4rs-core",
  "crawl4rs-extract",
  "crawl4rs-html",
+ "futures-util",
  "serde",
  "serde_json",
  "tokio",
@@ -1904,6 +1915,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed2bf2547551a7053d6fdfafda3f938979645c44812fbfcda098faae3f1a362d"
 dependencies = [
  "bitflags",
+]
+
+[[package]]
+name = "regex"
+version = "1.13.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f020237b6c8eed93db2e2cb53c00c60a8e1bc73da7d073199a1180401450218d"
+dependencies = [
+ "aho-corasick",
+ "memchr",
+ "regex-automata",
+ "regex-syntax",
 ]
 
 [[package]]

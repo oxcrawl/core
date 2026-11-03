@@ -5,6 +5,7 @@
 //! thread never awaits a future.
 
 use crate::h2::H2Machine;
+use base64::Engine;
 use crate::http1::{build_request, Http1};
 use crate::ktls::{offload_aes128_gcm, probe as ktls_probe, Aes128GcmMaterial, TLS_RX, TLS_TX};
 use async_trait::async_trait;
@@ -52,6 +53,8 @@ struct Job {
     addrs: Vec<SocketAddr>,
     ua: String,
     headers: Vec<(String, String)>,
+    method: String,
+    body: Vec<u8>,
     proxy: Option<crawl4rs_core::ProxyConfig>,
     prefetch: bool,
     h2c: bool,
@@ -88,6 +91,9 @@ struct Conn {
     host_key: String,
     url: Url,
     ua: String,
+    method: String,
+    body: Vec<u8>,
+    proxy_auth: String,
     extra: Vec<(String, String)>,
     prefetch: bool,
     deadline: Instant,
@@ -349,6 +355,8 @@ impl UringEngine {
             addrs,
             ua: req.user_agent.clone(),
             headers: req.headers.clone(),
+            method: req.method.clone(),
+            body: req.body.clone(),
             proxy: req.proxy.clone(),
             prefetch: req.prefetch,
             h2c: req.http2_prior_knowledge,
@@ -674,6 +682,9 @@ fn start_job(shard: &mut Shard, job: Job) -> io::Result<()> {
             host_key: host_key.clone(),
             url: job.url.clone(),
             ua: job.ua,
+            method: job.method.clone(),
+            body: job.body.clone(),
+            proxy_auth: proxy_authorization(job.proxy.as_ref()),
             extra: job.headers,
             prefetch: job.prefetch,
             deadline: job.deadline,
@@ -747,6 +758,9 @@ fn start_job(shard: &mut Shard, job: Job) -> io::Result<()> {
         host_key: host_key.clone(),
         url: job.url,
         ua: job.ua,
+        method: job.method,
+        body: job.body,
+        proxy_auth: proxy_authorization(job.proxy.as_ref()),
         extra: job.headers,
         prefetch: job.prefetch,
         deadline: job.deadline,
@@ -1159,6 +1173,19 @@ fn handle_cqe(shard: &mut Shard, ud: u64, result: i32, flags: u32) {
     }
 }
 
+fn proxy_authorization(proxy: Option<&crawl4rs_core::ProxyConfig>) -> String {
+    let Some(proxy) = proxy else {
+        return String::new();
+    };
+    match (&proxy.username, &proxy.password) {
+        (Some(user), Some(pass)) => {
+            let token = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"));
+            format!("Proxy-Authorization: Basic {token}\r\n")
+        }
+        _ => String::new(),
+    }
+}
+
 fn on_connect(shard: &mut Shard, slot: u32, ud: u64) {
     let Some(conn) = shard.conns[slot as usize].as_mut() else {
         return;
@@ -1191,7 +1218,11 @@ fn on_connect(shard: &mut Shard, slot: u32, ud: u64) {
         conn.phase = Phase::Proxy;
         let host = conn.url.host_str().unwrap_or("");
         let port = conn.url.port_or_known_default().unwrap_or(80);
-        conn.out_buf = format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n").into_bytes();
+        conn.out_buf = format!(
+            "CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n{}\r\n",
+            conn.proxy_auth
+        )
+        .into_bytes();
         conn.out_off = 0;
         arm_send_buf(shard, slot);
         return;
@@ -1389,14 +1420,15 @@ fn flush_h2_queue(shard: &mut Shard, slot: u32) {
 
 fn begin_request(conn: &mut Conn) -> Result<(), String> {
     let alpn_h2 = conn.tls.as_ref().and_then(|t| t.alpn_protocol()) == Some(b"h2");
-    if conn.h2.is_some() || conn.h2c || alpn_h2 {
+    let has_body = !conn.body.is_empty() || !(conn.method.eq_ignore_ascii_case("GET") || conn.method.eq_ignore_ascii_case("HEAD") || conn.method.is_empty());
+    if !has_body && (conn.h2.is_some() || conn.h2c || alpn_h2) {
         let reply = conn.reply.take();
         let url = conn.url.clone();
         let ua = conn.ua.clone();
         let extra = conn.extra.clone();
         return open_h2_stream(conn, url, ua, extra, reply);
     }
-    let bytes = build_request(&conn.url, &conn.ua, &conn.extra);
+    let bytes = build_request(&conn.url, &conn.ua, &conn.extra, &conn.method, &conn.body);
     queue_app(conn, &bytes);
     Ok(())
 }
@@ -1873,6 +1905,7 @@ fn take_h2_reply(shard: &mut Shard, slot: u32, stream: crate::h2::FinishedStream
             screenshot: None,
             pdf: None,
             js_result: None,
+        ..FetchedPage::default()
         })
     };
     Some(HeldReply {
@@ -1925,6 +1958,7 @@ fn finish_page(shard: &mut Shard, slot: u32, replaced: Option<Vec<u8>>) {
         screenshot: None,
         pdf: None,
         js_result: None,
+    ..FetchedPage::default()
     };
     if let Some(reply) = conn.reply.take() {
         let _ = reply.send(Ok(page));
