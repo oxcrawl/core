@@ -452,9 +452,11 @@ name = "crawl4rs-bench"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "crawl4rs",
  "crawl4rs-core",
  "crawl4rs-fetch-tokio",
  "crawl4rs-fetch-uring",
+ "crawl4rs-html",
  "crawl4rs-schedule",
  "crawl4rs-simd",
  "flate2",
