@@ -20,6 +20,7 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.99"
 license = "Apache-2.0"
 publish = false
 
@@ -49,17 +50,17 @@ tracing = "0.1"
 aho-corasick = "1"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 flate2 = { version = "1", features = ["zlib-rs"] }
-brotli = "7"
-ruzstd = "0.8"
+brotli = "9"
+ruzstd = "0.9"
 encoding_rs = "0.8"
-scraper = "0.23"
+scraper = "0.29"
 io-uring = "0.7"
 libc = "0.2"
-socket2 = "0.5"
+socket2 = "0.6"
 core_affinity = "0.8"
 crossbeam-channel = "0.5"
 rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs", "tls12", "logging"] }
-webpki-roots = "0.26"
+webpki-roots = "1"
 tokio-rustls = "0.26"
 hyper = { version = "1", features = ["client", "http1", "http2", "server"] }
 hyper-util = { version = "0.1", features = ["client", "client-legacy", "http1", "http2", "tokio"] }
@@ -68,14 +69,14 @@ http-body-util = "0.1"
 http = "1"
 axum = "0.8"
 clap = { version = "4", features = ["derive"] }
-tokio-tungstenite = { version = "0.26", features = ["connect", "rustls-tls-webpki-roots"] }
+tokio-tungstenite = { version = "0.30", features = ["connect", "rustls-tls-webpki-roots"] }
 futures-util = "0.3"
-base64 = "0.22"
-simd-json = "0.15"
-rusqlite = { version = "0.32", features = ["bundled"] }
+base64 = "0.23"
+simd-json = "0.19"
+rusqlite = { version = "0.41", features = ["bundled"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 hpack = "0.3"
-rcgen = "0.13"
+rcgen = "0.14"
 tempfile = "3"
-parking_lot = "0.12"
+parking_lot = "0.13"
