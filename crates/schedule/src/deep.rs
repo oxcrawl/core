@@ -245,7 +245,9 @@ fn window_cap(strategy: &DeepStrategy, memory_limit: usize) -> usize {
     let limit = memory_limit.max(1);
     match strategy {
         DeepStrategy::BestFirst => limit.min(SCORE_WINDOW),
-        DeepStrategy::Bfs | DeepStrategy::Dfs => limit,
+        // The memory gate still caps bodies in flight. The extra tasks are
+        // the ones waiting to dial while a finished page is parsed.
+        DeepStrategy::Bfs | DeepStrategy::Dfs => limit.saturating_mul(2),
     }
 }
 

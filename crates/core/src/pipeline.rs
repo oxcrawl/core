@@ -170,11 +170,14 @@ impl Pipeline {
             .first()
             .map(|cfg| cfg.semaphore_count.max(1))
             .unwrap_or(1);
-        let workers = requested.min(self.memory.limit().max(1)).max(1);
+        let slots = requested.min(self.memory.limit().max(1)).max(1);
+        // Parsing runs after the memory permit is dropped. Extra workers sit
+        // on that gate so the next dial starts while the previous page is
+        // still being turned into markdown.
         let workers = if urls.is_empty() {
             0
         } else {
-            workers.min(urls.len())
+            slots.saturating_mul(2).min(urls.len())
         };
         let (out_tx, out_rx) = mpsc::channel(workers.saturating_mul(2).max(1));
         let jobs: Vec<(usize, String)> = urls.iter().cloned().enumerate().collect();
