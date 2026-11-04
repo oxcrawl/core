@@ -27,13 +27,17 @@ jobs:
     steps:
       - name: Use the local CI cache
         run: |
-          echo "CARGO_HOME=${RUNNER_TOOL_CACHE}/ci-cache/cargo" >> "$GITHUB_ENV"
+          echo "CARGO_HOME=${HOME}/.cargo" >> "$GITHUB_ENV"
           echo "CARGO_TARGET_DIR=${RUNNER_TOOL_CACHE}/ci-cache/cargo-target" >> "$GITHUB_ENV"
-          echo "RUSTUP_HOME=${RUNNER_TOOL_CACHE}/ci-cache/rustup" >> "$GITHUB_ENV"
       - uses: actions/checkout@v7
         with:
           fetch-depth: 1
-      - uses: dtolnay/rust-toolchain@1.99.1
+      - name: Use the installed Rust 1.99.1
+        run: |
+          set -euo pipefail
+          rustc --version
+          cargo --version
+          rustc --version | grep -q '1.99.1'
       - name: Install native build dependencies
         run: |
           set -euo pipefail
@@ -64,6 +68,12 @@ jobs:
           echo "CCACHE_MAXSIZE=500M" >> "$GITHUB_ENV"
           echo "CCACHE_COMPRESS=true" >> "$GITHUB_ENV"
           echo "RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
+          if cargo fetch --locked --offline; then
+            echo "crate cache hit"
+          else
+            cargo fetch --locked
+          fi
+          echo "CARGO_NET_OFFLINE=true" >> "$GITHUB_ENV"
       - name: Reset ccache stats
         run: ccache --zero-stats
       - name: Build the workspace
@@ -80,13 +90,17 @@ jobs:
     steps:
       - name: Use the local CI cache
         run: |
-          echo "CARGO_HOME=${RUNNER_TOOL_CACHE}/ci-cache/cargo" >> "$GITHUB_ENV"
+          echo "CARGO_HOME=${HOME}/.cargo" >> "$GITHUB_ENV"
           echo "CARGO_TARGET_DIR=${RUNNER_TOOL_CACHE}/ci-cache/cargo-target" >> "$GITHUB_ENV"
-          echo "RUSTUP_HOME=${RUNNER_TOOL_CACHE}/ci-cache/rustup" >> "$GITHUB_ENV"
       - uses: actions/checkout@v7
         with:
           fetch-depth: 1
-      - uses: dtolnay/rust-toolchain@1.99.1
+      - name: Use the installed Rust 1.99.1
+        run: |
+          set -euo pipefail
+          rustc --version
+          cargo --version
+          rustc --version | grep -q '1.99.1'
       - name: Install native build dependencies
         run: |
           set -euo pipefail
@@ -117,6 +131,12 @@ jobs:
           echo "CCACHE_MAXSIZE=500M" >> "$GITHUB_ENV"
           echo "CCACHE_COMPRESS=true" >> "$GITHUB_ENV"
           echo "RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
+          if cargo fetch --locked --offline; then
+            echo "crate cache hit"
+          else
+            cargo fetch --locked
+          fi
+          echo "CARGO_NET_OFFLINE=true" >> "$GITHUB_ENV"
       - name: Reset ccache stats
         run: ccache --zero-stats
       - name: Run unit tests
@@ -133,13 +153,17 @@ jobs:
     steps:
       - name: Use the local CI cache
         run: |
-          echo "CARGO_HOME=${RUNNER_TOOL_CACHE}/ci-cache/cargo" >> "$GITHUB_ENV"
+          echo "CARGO_HOME=${HOME}/.cargo" >> "$GITHUB_ENV"
           echo "CARGO_TARGET_DIR=${RUNNER_TOOL_CACHE}/ci-cache/cargo-target" >> "$GITHUB_ENV"
-          echo "RUSTUP_HOME=${RUNNER_TOOL_CACHE}/ci-cache/rustup" >> "$GITHUB_ENV"
       - uses: actions/checkout@v7
         with:
           fetch-depth: 1
-      - uses: dtolnay/rust-toolchain@1.99.1
+      - name: Use the installed Rust 1.99.1
+        run: |
+          set -euo pipefail
+          rustc --version
+          cargo --version
+          rustc --version | grep -q '1.99.1'
       - name: Install native build dependencies
         run: |
           set -euo pipefail
@@ -170,6 +194,12 @@ jobs:
           echo "CCACHE_MAXSIZE=500M" >> "$GITHUB_ENV"
           echo "CCACHE_COMPRESS=true" >> "$GITHUB_ENV"
           echo "RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
+          if cargo fetch --locked --offline; then
+            echo "crate cache hit"
+          else
+            cargo fetch --locked
+          fi
+          echo "CARGO_NET_OFFLINE=true" >> "$GITHUB_ENV"
       - name: Reset ccache stats
         run: ccache --zero-stats
       - name: Run integration tests
@@ -187,13 +217,17 @@ jobs:
     steps:
       - name: Use the local CI cache
         run: |
-          echo "CARGO_HOME=${RUNNER_TOOL_CACHE}/ci-cache/cargo" >> "$GITHUB_ENV"
+          echo "CARGO_HOME=${HOME}/.cargo" >> "$GITHUB_ENV"
           echo "CARGO_TARGET_DIR=${RUNNER_TOOL_CACHE}/ci-cache/cargo-target" >> "$GITHUB_ENV"
-          echo "RUSTUP_HOME=${RUNNER_TOOL_CACHE}/ci-cache/rustup" >> "$GITHUB_ENV"
       - uses: actions/checkout@v7
         with:
           fetch-depth: 1
-      - uses: dtolnay/rust-toolchain@1.99.1
+      - name: Use the installed Rust 1.99.1
+        run: |
+          set -euo pipefail
+          rustc --version
+          cargo --version
+          rustc --version | grep -q '1.99.1'
       - name: Install native build dependencies
         run: |
           set -euo pipefail
@@ -230,6 +264,12 @@ jobs:
           echo "CCACHE_MAXSIZE=500M" >> "$GITHUB_ENV"
           echo "CCACHE_COMPRESS=true" >> "$GITHUB_ENV"
           echo "RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
+          if cargo fetch --locked --offline; then
+            echo "crate cache hit"
+          else
+            cargo fetch --locked
+          fi
+          echo "CARGO_NET_OFFLINE=true" >> "$GITHUB_ENV"
       - name: Reset ccache stats
         run: ccache --zero-stats
       - name: Install crawl4ai and build release compare binaries
