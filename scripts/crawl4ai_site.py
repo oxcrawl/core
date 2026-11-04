@@ -42,11 +42,11 @@ def cjk(text):
     return sum(1 for ch in text if "\u4e00" <= ch <= "\u9fff")
 
 
-def page_row(result, wall_ms):
+def page_row(result, wall_ms, include_md=False):
     md = markdown_text(result)
     metadata = getattr(result, "metadata", None) or {}
     title = metadata.get("title") if isinstance(metadata, dict) else ""
-    return {
+    row = {
         "url": result.url or "",
         "final_url": getattr(result, "redirected_url", None) or result.url or "",
         "ok": bool(result.success),
@@ -58,6 +58,9 @@ def page_row(result, wall_ms):
         "cjk": cjk(md),
         "title": title or "",
     }
+    if include_md:
+        row["markdown"] = md
+    return row
 
 
 def run_config(deep=False, expect_pages=80):
@@ -109,7 +112,13 @@ async def main():
             pages = []
             for url in urls:
                 elapsed, value = await timed(crawler.arun(url, config=cfg))
-                pages.append(page_row(flatten(value)[0], elapsed))
+                pages.append(
+                    page_row(
+                        flatten(value)[0],
+                        elapsed,
+                        include_md=bool(os.environ.get("CRAWL4RS_SITE_OUT")),
+                    )
+                )
             runs.append(pages)
         sequential = []
         for index, url in enumerate(urls):
