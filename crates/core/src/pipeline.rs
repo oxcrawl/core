@@ -1,14 +1,18 @@
 use crate::config::{CacheMode, CrawlerRunConfig, FetchMode, FetchRequest};
 use crate::error::CrawlError;
 use crate::model::{
-    block_reason, header_value, looks_like_shell, meta_charset, CacheStatus, CrawlResult, FetchedPage,
+    CacheStatus, CrawlResult, FetchedPage, block_reason, header_value, html_redirect_location,
+    looks_like_shell, meta_charset, response_set_cookies,
 };
 use crate::traits::Pipeline;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::Instant;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
 use tracing::debug;
 use url::Url;
+
+const RETRY_BACKOFF: Duration = Duration::from_millis(200);
 
 impl Pipeline {
     /// Single page. Deep crawl and adaptive crawl sit above this.
@@ -17,8 +21,31 @@ impl Pipeline {
         if cfg.c4a_script.is_some() {
             return CrawlResult::failure(url, "c4a_script is not supported; pass js_code");
         }
+        if let Some(rest) = url.strip_prefix("file://") {
+            let path = file_path(rest);
+            let body = tokio::task::spawn_blocking(move || std::fs::read(path))
+                .await
+                .ok()
+                .and_then(|read| read.ok());
+            let Some(body) = body else {
+                return CrawlResult::failure(url, "file read failed");
+            };
+            let page = FetchedPage {
+                url: url.to_string(),
+                final_url: url.to_string(),
+                status: 200,
+                headers: vec![("content-type".into(), "text/html; charset=utf-8".into())],
+                body,
+                ..FetchedPage::default()
+            };
+            return self
+                .finish(url, cfg, page, started, CacheStatus::Bypassed)
+                .await;
+        }
         if let Some(page) = inline_page(url) {
-            return self.finish(url, cfg, page, started, CacheStatus::Bypassed).await;
+            return self
+                .finish(url, cfg, page, started, CacheStatus::Bypassed)
+                .await;
         }
         let parsed = match Url::parse(url) {
             Ok(u) => u,
@@ -74,14 +101,17 @@ impl Pipeline {
         }
 
         let host = parsed.host_str().unwrap_or("").to_string();
-        self.memory.enter().await;
+        // Politeness waits on the host queue. It must not hold a global
+        // in-flight permit, or a slow host stalls every other origin.
         self.limiter.acquire(&host).await;
+        self.memory.enter().await;
+        let permit = MemoryPermit(Arc::clone(&self.memory));
         let fetched = self.fetch_with_retries(url, cfg).await;
-        self.memory.exit();
         let fetched = match fetched {
             Ok(page) => self.recover_unusable(url, cfg, page).await,
             Err(err) => Err(err),
         };
+        drop(permit);
 
         match fetched {
             Ok(page) => {
@@ -105,42 +135,91 @@ impl Pipeline {
         self.arun_matched(urls, &configs).await
     }
 
-    pub async fn arun_matched(&self, urls: &[String], configs: &[CrawlerRunConfig]) -> Vec<CrawlResult> {
-        let mut out = Vec::with_capacity(urls.len());
-        let limit = configs.first().map(|cfg| cfg.semaphore_count.max(1)).unwrap_or(1);
-        let gate = Arc::new(tokio::sync::Semaphore::new(limit));
-        let mut set = tokio::task::JoinSet::new();
-        for (idx, url) in urls.iter().cloned().enumerate() {
-            let pipeline = self.clone();
-            let configs = configs.to_vec();
-            let gate = gate.clone();
-            set.spawn(async move {
-                let _permit = gate.acquire_owned().await.ok();
-                let cfg = crate::config::match_config(&url, &configs).clone();
-                if cfg.mean_delay_ms > 0 {
-                    let jitter = if cfg.max_range_ms == 0 {
-                        0
-                    } else {
-                        (idx as u64).wrapping_mul(17) % cfg.max_range_ms
-                    };
-                    tokio::time::sleep(std::time::Duration::from_millis(cfg.mean_delay_ms + jitter)).await;
-                }
-                let result = pipeline.arun(&url, &cfg).await;
-                (idx, result)
-            });
-        }
+    pub async fn arun_matched(
+        &self,
+        urls: &[String],
+        configs: &[CrawlerRunConfig],
+    ) -> Vec<CrawlResult> {
+        let mut rx = self.spawn_matched(urls, configs);
         let mut slotted = vec![None; urls.len()];
-        while let Some(joined) = set.join_next().await {
-            if let Ok((idx, result)) = joined {
+        while let Some((idx, result)) = rx.recv().await {
+            if idx < slotted.len() {
                 slotted[idx] = Some(result);
             }
         }
-        for item in slotted {
+        let mut out = Vec::with_capacity(urls.len());
+        for (idx, item) in slotted.into_iter().enumerate() {
             if let Some(result) = item {
                 out.push(result);
+            } else {
+                let url = urls.get(idx).map(String::as_str).unwrap_or("");
+                out.push(CrawlResult::failure(url, "crawl task panicked"));
             }
         }
         out
+    }
+
+    /// Fixed worker count. The receiver is bounded, so a slow consumer stalls
+    /// fetch instead of storing every result.
+    pub fn spawn_matched(
+        &self,
+        urls: &[String],
+        configs: &[CrawlerRunConfig],
+    ) -> mpsc::Receiver<(usize, CrawlResult)> {
+        let requested = configs
+            .first()
+            .map(|cfg| cfg.semaphore_count.max(1))
+            .unwrap_or(1);
+        let workers = requested.min(self.memory.limit().max(1)).max(1);
+        let workers = if urls.is_empty() {
+            0
+        } else {
+            workers.min(urls.len())
+        };
+        let (out_tx, out_rx) = mpsc::channel(workers.saturating_mul(2).max(1));
+        let jobs: Vec<(usize, String)> = urls.iter().cloned().enumerate().collect();
+        let configs = configs.to_vec();
+        let pipeline = self.clone();
+        tokio::spawn(async move {
+            if workers == 0 {
+                return;
+            }
+            let queue = Arc::new(tokio::sync::Mutex::new(jobs.into_iter()));
+            let mut set = tokio::task::JoinSet::new();
+            for _ in 0..workers {
+                let queue = Arc::clone(&queue);
+                let pipeline = pipeline.clone();
+                let configs = configs.clone();
+                let out_tx = out_tx.clone();
+                set.spawn(async move {
+                    loop {
+                        let next = queue.lock().await.next();
+                        let Some((idx, url)) = next else {
+                            break;
+                        };
+                        let cfg = crate::config::match_config(&url, &configs).clone();
+                        if cfg.mean_delay_ms > 0 {
+                            let jitter = if cfg.max_range_ms == 0 {
+                                0
+                            } else {
+                                (idx as u64).wrapping_mul(17) % cfg.max_range_ms
+                            };
+                            tokio::time::sleep(std::time::Duration::from_millis(
+                                cfg.mean_delay_ms + jitter,
+                            ))
+                            .await;
+                        }
+                        let result = pipeline.arun(&url, &cfg).await;
+                        if out_tx.send((idx, result)).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+            drop(out_tx);
+            while set.join_next().await.is_some() {}
+        });
+        out_rx
     }
 
     async fn revalidate(
@@ -153,12 +232,10 @@ impl Pipeline {
         cfg.check_cache_freshness = false;
         cfg.cache_mode = CacheMode::Bypass;
         if let Some(etag) = &hit.etag {
-            cfg.headers
-                .push(("If-None-Match".into(), etag.clone()));
+            cfg.headers.push(("If-None-Match".into(), etag.clone()));
         }
         if let Some(lm) = &hit.last_modified {
-            cfg.headers
-                .push(("If-Modified-Since".into(), lm.clone()));
+            cfg.headers.push(("If-Modified-Since".into(), lm.clone()));
         }
         match self.fetch_with_retries(url, &cfg).await {
             Ok(page) if page.status == 304 => {
@@ -188,34 +265,58 @@ impl Pipeline {
                 proxies.push(proxy.clone());
             }
         }
-        let attempts = cfg.max_retries.saturating_add(1).max(1);
+        let attempts =
+            usize::try_from(cfg.max_retries.saturating_add(1).max(1)).unwrap_or(usize::MAX);
+        let cap = attempts.saturating_add(1);
         let mut last_err = CrawlError::fetch("no attempt");
+        let mut bonus_transport = true;
+        let mut bonus_status = true;
         let start = if proxies.is_empty() {
             0
         } else {
             self.proxy_cursor.fetch_add(1, Ordering::Relaxed)
         };
-        for attempt in 0..attempts {
+        let mut attempt = 0usize;
+        loop {
+            if attempt >= cap {
+                break;
+            }
             let proxy = if proxies.is_empty() {
                 None
             } else {
-                proxies.get((start + attempt as usize) % proxies.len()).cloned()
+                proxies.get((start + attempt) % proxies.len()).cloned()
             };
             match self.fetch_once(url, cfg, proxy).await {
                 Ok(page) => {
                     let blocked = block_reason(page.status, &page.body);
-                    let retry = blocked.is_some_and(|reason| reason != "Near-empty content");
-                    if retry && attempt + 1 < attempts {
-                        last_err = CrawlError::fetch(format!(
-                            "blocked status {}",
-                            page.status
-                        ));
+                    let configured = attempt + 1 < attempts
+                        && blocked.is_some_and(|reason| reason != "Near-empty content");
+                    let status_retry = bonus_status && matches!(page.status, 429 | 503);
+                    if (configured || status_retry) && attempt + 1 < cap {
+                        if status_retry {
+                            bonus_status = false;
+                        }
+                        if matches!(page.status, 429 | 503) {
+                            tokio::time::sleep(RETRY_BACKOFF).await;
+                        }
+                        last_err = CrawlError::fetch(format!("blocked status {}", page.status));
+                        attempt += 1;
                         continue;
                     }
                     return Ok(page);
                 }
                 Err(err) => {
                     last_err = err;
+                    let configured = attempt + 1 < attempts;
+                    if (configured || bonus_transport) && attempt + 1 < cap {
+                        if !configured {
+                            bonus_transport = false;
+                        }
+                        tokio::time::sleep(RETRY_BACKOFF).await;
+                        attempt += 1;
+                        continue;
+                    }
+                    break;
                 }
             }
         }
@@ -235,8 +336,11 @@ impl Pipeline {
         for _hop in 0..5 {
             req.url = current.clone();
             let page = self.dispatch(&req, cfg.fetch_mode).await?;
-            if let Some(next) = crate::model::redirect_location(page.status, &page.headers, &current)
-            {
+            let next = crate::model::redirect_location(page.status, &page.headers, &current)
+                .or_else(|| html_redirect_location(page.status, &page.body, &current));
+            if let Some(next) = next {
+                let cookies = response_set_cookies(&page.headers);
+                req.carry_same_host_cookies(&current, &next, &cookies);
                 current = next;
                 continue;
             }
@@ -255,12 +359,17 @@ impl Pipeline {
     ) -> Result<FetchedPage, CrawlError> {
         let http_mode = matches!(cfg.fetch_mode, FetchMode::Http | FetchMode::Auto);
         let shell = matches!(cfg.fetch_mode, FetchMode::Auto) && looks_like_shell(&page.body);
-        let empty_or_challenge = page.status != 429 && block_reason(page.status, &page.body).is_some();
+        let empty_or_challenge =
+            page.status != 429 && block_reason(page.status, &page.body).is_some();
         if http_mode && page.pdf.is_none() && (shell || empty_or_challenge) {
             let mut rendered = FetchRequest::from_run(url, cfg, &self.browser_config);
             rendered.url = page.final_url.clone();
             if let Ok(next) = self.browser.fetch(rendered).await {
-                return Ok(next);
+                let usable = next.pdf.as_ref().is_some_and(|bytes| !bytes.is_empty())
+                    || block_reason(next.status, &next.body).is_none();
+                if usable {
+                    return Ok(next);
+                }
             }
         }
         Ok(page)
@@ -288,8 +397,34 @@ impl Pipeline {
     ) -> CrawlResult {
         let fetch_us = started.elapsed().as_micros();
         let process_started = Instant::now();
-        let html = decode_body(&page);
-        let processed = self.process.process(&page_with_text(&page, &html), cfg);
+        let process = Arc::clone(&self.process);
+        let cfg_cpu = cfg.clone();
+        let (html, processed, page) = crate::run_cpu(move || {
+            let html = decode_body(&page);
+            let processed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                process.process(&page_with_text(&page, &html), &cfg_cpu)
+            }));
+            (html, processed, page)
+        })
+        .await;
+        let mut page = page;
+        if page.truncated {
+            page.headers
+                .push(("x-crawl4rs-truncated".into(), "1".into()));
+        }
+        let processed = match processed {
+            Ok(processed) => processed,
+            Err(_) => {
+                tracing::error!("html processing panicked for {url}");
+                let mut result = CrawlResult::failure(url, "html processing panicked");
+                result.fetch_us = fetch_us;
+                result.status_code = Some(page.status);
+                result.final_url = page.final_url.clone();
+                result.html = html;
+                result.response_headers = page.headers.clone();
+                return result;
+            }
+        };
         let extracted = match self.extract.extract(&processed, &html, cfg).await {
             Ok(value) => value,
             Err(err) => Some(serde_json::json!({"error": err.to_string()})),
@@ -368,19 +503,15 @@ fn inline_page(url: &str) -> Option<FetchedPage> {
             ..FetchedPage::default()
         });
     }
-    if let Some(rest) = url.strip_prefix("file://") {
-        let path = file_path(rest);
-        let body = std::fs::read(&path).ok()?;
-        return Some(FetchedPage {
-            url: url.to_string(),
-            final_url: url.to_string(),
-            status: 200,
-            headers: vec![("content-type".into(), "text/html; charset=utf-8".into())],
-            body,
-            ..FetchedPage::default()
-        });
-    }
     None
+}
+
+struct MemoryPermit(Arc<dyn crate::MemoryGate>);
+
+impl Drop for MemoryPermit {
+    fn drop(&mut self) {
+        self.0.exit();
+    }
 }
 
 fn file_path(rest: &str) -> String {
@@ -398,7 +529,9 @@ fn percent_decode(input: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(value) = u8::from_str_radix(std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or(""), 16) {
+            if let Ok(value) =
+                u8::from_str_radix(std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or(""), 16)
+            {
                 out.push(value);
                 i += 3;
                 continue;

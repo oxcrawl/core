@@ -52,6 +52,102 @@ pub fn probe() -> bool {
     )
 }
 
+pub fn take_offload(fd: RawFd, tls: rustls::ClientConnection) -> io::Result<()> {
+    let secrets = tls
+        .dangerous_extract_secrets()
+        .map_err(|err| io::Error::other(err.to_string()))?;
+    install(fd, TLS_TX, secrets.tx.0, &secrets.tx.1)?;
+    install(fd, TLS_RX, secrets.rx.0, &secrets.rx.1)?;
+    Ok(())
+}
+
+fn install(
+    fd: RawFd,
+    dir: i32,
+    seq: u64,
+    secret: &rustls::ConnectionTrafficSecrets,
+) -> io::Result<()> {
+    match secret {
+        rustls::ConnectionTrafficSecrets::Aes128Gcm { key, iv } => {
+            let (salt, explicit) = split_iv(iv.as_ref())?;
+            let mut key_bytes = [0u8; 16];
+            key_bytes.copy_from_slice(key.as_ref());
+            offload_aes128_gcm(
+                fd,
+                dir,
+                &Aes128GcmMaterial {
+                    key: key_bytes,
+                    salt,
+                    iv: explicit,
+                    seq,
+                },
+            )
+        }
+        rustls::ConnectionTrafficSecrets::Aes256Gcm { key, iv } => {
+            let (salt, explicit) = split_iv(iv.as_ref())?;
+            let mut key_bytes = [0u8; 32];
+            key_bytes.copy_from_slice(key.as_ref());
+            offload_aes256_gcm(fd, dir, &key_bytes, salt, explicit, seq)
+        }
+        rustls::ConnectionTrafficSecrets::Chacha20Poly1305 { .. } => {
+            Err(io::Error::other("ktls does not offload this cipher"))
+        }
+        _ => Err(io::Error::other("ktls does not offload this cipher")),
+    }
+}
+
+fn split_iv(iv: &[u8]) -> io::Result<([u8; 4], [u8; 8])> {
+    if iv.len() != 12 {
+        return Err(io::Error::other("ktls iv must be 12 bytes"));
+    }
+    let mut salt = [0u8; 4];
+    let mut explicit = [0u8; 8];
+    salt.copy_from_slice(&iv[..4]);
+    explicit.copy_from_slice(&iv[4..]);
+    Ok((salt, explicit))
+}
+
+fn offload_aes256_gcm(
+    fd: RawFd,
+    dir: i32,
+    key: &[u8; 32],
+    salt: [u8; 4],
+    iv: [u8; 8],
+    seq: u64,
+) -> io::Result<()> {
+    #[repr(C)]
+    struct Info {
+        version: u16,
+        cipher_type: u16,
+        iv: [u8; 8],
+        key: [u8; 32],
+        salt: [u8; 4],
+        rec_seq: [u8; 8],
+    }
+    let info = Info {
+        version: TLS_1_3_VERSION,
+        cipher_type: 52,
+        iv,
+        key: *key,
+        salt,
+        rec_seq: seq.to_be_bytes(),
+    };
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            SOL_TLS,
+            dir,
+            &info as *const _ as *const libc::c_void,
+            std::mem::size_of::<Info>() as libc::socklen_t,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
 pub fn offload_aes128_gcm(fd: RawFd, dir: i32, material: &Aes128GcmMaterial) -> io::Result<()> {
     let mut seq = [0u8; 8];
     seq.copy_from_slice(&material.seq.to_be_bytes());

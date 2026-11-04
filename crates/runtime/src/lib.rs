@@ -17,7 +17,7 @@ pub use llm::{llm_from_env, LlmSettings, OpenAiLlm};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::mpsc::{self, Sender};
 
 pub use crawl4rs_core::*;
 pub use crawl4rs_observe::{memory_pressure, try_load_probe};
@@ -112,19 +112,52 @@ impl Crawler {
         self.pipeline.arun_many(urls, &cfg).await
     }
 
+    /// Completion order. The server uses this when `config.stream` is set.
+    pub fn arun_many_stream(
+        &self,
+        urls: &[String],
+        cfg: CrawlerRunConfig,
+    ) -> mpsc::Receiver<crawl4rs_core::CrawlResult> {
+        let configs = if cfg.configs.is_empty() {
+            vec![cfg]
+        } else {
+            cfg.configs.clone()
+        };
+        let bound = configs
+            .first()
+            .map(|item| item.semaphore_count.max(1))
+            .unwrap_or(1);
+        let mut indexed = self.pipeline.spawn_matched(urls, &configs);
+        let (tx, rx) = mpsc::channel(bound);
+        tokio::spawn(async move {
+            while let Some((_idx, result)) = indexed.recv().await {
+                if tx.send(result).await.is_err() {
+                    break;
+                }
+            }
+        });
+        rx
+    }
+
     pub async fn crawl_stream(
         &self,
         url: &str,
         cfg: CrawlerRunConfig,
-        tx: UnboundedSender<crawl4rs_core::CrawlResult>,
+        tx: Sender<crawl4rs_core::CrawlResult>,
     ) {
         if cfg.deep.is_some() {
             let _ = deep_crawl(&self.pipeline, url, cfg, Some(tx)).await;
             return;
         }
-        for result in self.arun(url, cfg).await {
-            let _ = tx.send(result);
+        if cfg.adaptive.is_some() {
+            for result in self.arun(url, cfg).await {
+                if tx.send(result).await.is_err() {
+                    return;
+                }
+            }
+            return;
         }
+        if tx.send(self.pipeline.arun(url, &cfg).await).await.is_err() {}
     }
 }
 
@@ -136,7 +169,20 @@ struct HybridHttp {
 #[async_trait]
 impl Fetcher for HybridHttp {
     async fn fetch(&self, req: FetchRequest) -> Result<FetchedPage, crawl4rs_core::CrawlError> {
-        let page = if let Some(uring) = &self.uring {
+        let primary = self.fetch_rustls(&req).await;
+        if matches!(&primary, Ok(page) if block_reason(page.status, &page.body).is_none()) {
+            return primary;
+        }
+        // A rustls reset never produces a body, so the challenge check above
+        // cannot reach BoringSSL on its own. Keep the impersonated page only
+        // when that body is itself usable.
+        adopt_fetch(primary, impersonate::fetch(&req).await)
+    }
+}
+
+impl HybridHttp {
+    async fn fetch_rustls(&self, req: &FetchRequest) -> Result<FetchedPage, CrawlError> {
+        if let Some(uring) = &self.uring {
             // A blackholed address or a stalled handshake used to burn the
             // whole page timeout before hyper could answer. The shard still
             // owns the job until this await finishes, so the cap is the job
@@ -144,23 +190,64 @@ impl Fetcher for HybridHttp {
             let mut quick = req.clone();
             quick.timeout = quick.timeout.min(Duration::from_secs(2));
             match uring.fetch(quick).await {
-                Ok(page) => page,
+                Ok(page) => Ok(page),
                 Err(err) => {
                     tracing::debug!(%err, "uring fetch failed, falling back to hyper");
-                    self.tokio.fetch(req.clone()).await?
+                    self.tokio.fetch(req.clone()).await
                 }
             }
         } else {
-            self.tokio.fetch(req.clone()).await?
-        };
-        if block_reason(page.status, &page.body).is_none() {
-            return Ok(page);
-        }
-        match impersonate::fetch(&req).await {
-            Ok(next) if block_reason(next.status, &next.body).is_none() => Ok(next),
-            Ok(_) | Err(_) => Ok(page),
+            self.tokio.fetch(req.clone()).await
         }
     }
 }
 
+fn adopt_fetch(
+    primary: Result<FetchedPage, CrawlError>,
+    fallback: Result<FetchedPage, CrawlError>,
+) -> Result<FetchedPage, CrawlError> {
+    match primary {
+        Ok(page) if block_reason(page.status, &page.body).is_none() => Ok(page),
+        other => match fallback {
+            Ok(next) if block_reason(next.status, &next.body).is_none() => Ok(next),
+            _ => other,
+        },
+    }
+}
+
 mod impersonate;
+
+#[cfg(test)]
+mod adopt_tests {
+    use super::*;
+
+    fn page(body: &str) -> FetchedPage {
+        FetchedPage {
+            status: 200,
+            body: body.as_bytes().to_vec(),
+            ..FetchedPage::default()
+        }
+    }
+
+    #[test]
+    fn clean_primary_is_kept() {
+        let primary = page("<html><body><p>real article text that is long enough to keep as content.</p></body></html>");
+        let fallback = page("<html><body><p>other article text that is also long enough to keep.</p></body></html>");
+        let kept = adopt_fetch(Ok(primary.clone()), Ok(fallback)).unwrap();
+        assert_eq!(kept.body, primary.body);
+    }
+
+    #[test]
+    fn transport_error_adopts_a_clean_impersonated_page() {
+        let fallback = page("<html><body><p>real article text that is long enough to keep as content.</p></body></html>");
+        let kept = adopt_fetch(Err(CrawlError::fetch("connection reset")), Ok(fallback.clone())).unwrap();
+        assert_eq!(kept.body, fallback.body);
+    }
+
+    #[test]
+    fn transport_error_stays_when_impersonation_is_still_blocked() {
+        let fallback = page("<html><body><p>Just a moment...</p></body></html>");
+        let err = adopt_fetch(Err(CrawlError::fetch("connection reset")), Ok(fallback)).unwrap_err();
+        assert!(err.to_string().contains("connection reset"));
+    }
+}

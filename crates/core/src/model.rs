@@ -200,7 +200,11 @@ pub struct FetchedPage {
     pub network_requests: Vec<serde_json::Value>,
     pub console_messages: Vec<serde_json::Value>,
     pub set_cookies: Vec<(String, String)>,
+    /// Body was cut at [`MAX_BODY_BYTES`]. The connection is not reused.
+    pub truncated: bool,
 }
+
+pub const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 
 impl Default for FetchedPage {
     fn default() -> Self {
@@ -218,6 +222,7 @@ impl Default for FetchedPage {
             network_requests: Vec::new(),
             console_messages: Vec::new(),
             set_cookies: Vec::new(),
+            truncated: false,
         }
     }
 }
@@ -266,6 +271,214 @@ pub fn redirect_location(status: u16, headers: &[(String, String)], base: &str) 
     let loc = header_value(headers, "location")?;
     let base = url::Url::parse(base).ok()?;
     base.join(loc.trim()).ok().map(|u| u.to_string())
+}
+
+pub fn response_set_cookies(headers: &[(String, String)]) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("set-cookie"))
+        .filter_map(|(_, value)| {
+            let (name, rest) = value.split_once('=')?;
+            let name = name.trim();
+            if name.is_empty() {
+                return None;
+            }
+            let cookie = rest.split(';').next().unwrap_or("").trim();
+            Some((name.to_string(), cookie.to_string()))
+        })
+        .collect()
+}
+
+/// One hop from a short HTML stub: a meta refresh, or a single same-host
+/// "Click here" link. A long page that mentions those words stays put.
+pub fn html_redirect_location(status: u16, body: &[u8], base: &str) -> Option<String> {
+    if !(200..300).contains(&status) {
+        return None;
+    }
+    let cleaned = strip_embedded(body);
+    if visible_text(&cleaned).trim().chars().count() > 160 {
+        return None;
+    }
+    if let Some(next) = meta_refresh_url(&cleaned, base) {
+        return Some(next);
+    }
+    click_here_url(&cleaned, base)
+}
+
+fn meta_refresh_url(html: &[u8], base: &str) -> Option<String> {
+    let mut i = 0;
+    while i + 5 < html.len() {
+        if html[i] == b'<' && starts_ci(&html[i..], b"<meta") {
+            let end = html[i..]
+                .iter()
+                .position(|byte| *byte == b'>')
+                .map(|pos| i + pos)
+                .unwrap_or(html.len());
+            let tag = &html[i..end];
+            if attr_value(tag, b"http-equiv")
+                .is_some_and(|value| value.eq_ignore_ascii_case("refresh"))
+            {
+                if let Some(content) = attr_value(tag, b"content") {
+                    if let Some(target) = refresh_target(&content) {
+                        if let Some(next) = resolve_http(base, &target) {
+                            return Some(next);
+                        }
+                    }
+                }
+            }
+            i = end.saturating_add(1);
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
+fn refresh_target(content: &str) -> Option<String> {
+    let lower = content.to_ascii_lowercase();
+    let idx = lower.find("url=")?;
+    let mut rest = content[idx + 4..].trim();
+    if let Some(stripped) = rest.strip_prefix('"').or_else(|| rest.strip_prefix('\'')) {
+        rest = stripped;
+    }
+    let end = rest
+        .find(|ch: char| ch == ';' || ch == '"' || ch == '\'' || ch.is_whitespace())
+        .unwrap_or(rest.len());
+    let target = rest[..end].trim();
+    if target.is_empty() {
+        None
+    } else {
+        Some(target.to_string())
+    }
+}
+
+fn click_here_url(html: &[u8], base: &str) -> Option<String> {
+    let mut found = None;
+    let mut i = 0;
+    while i + 2 < html.len() {
+        if html[i] == b'<' && starts_ci(&html[i..], b"<a") {
+            let boundary = html.get(i + 2).copied().unwrap_or(b' ');
+            if boundary.is_ascii_alphanumeric() {
+                i += 1;
+                continue;
+            }
+            let Some(end_tag) = find_ci(&html[i..], b">").map(|pos| i + pos) else {
+                break;
+            };
+            let tag = &html[i..end_tag];
+            let Some(close) = find_ci(&html[end_tag..], b"</a>").map(|pos| end_tag + pos) else {
+                i = end_tag + 1;
+                continue;
+            };
+            let text = visible_text(&html[end_tag + 1..close]);
+            let label = text.trim().trim_end_matches('.');
+            if label.eq_ignore_ascii_case("click here") {
+                let Some(href) = attr_value(tag, b"href") else {
+                    i = close + 4;
+                    continue;
+                };
+                let Some(next) = resolve_http(base, href.trim()) else {
+                    i = close + 4;
+                    continue;
+                };
+                if !same_host(base, &next) {
+                    i = close + 4;
+                    continue;
+                }
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(next);
+            }
+            i = close + 4;
+            continue;
+        }
+        i += 1;
+    }
+    found
+}
+
+fn resolve_http(base: &str, target: &str) -> Option<String> {
+    let base_url = url::Url::parse(base).ok()?;
+    let joined = base_url.join(target).ok()?;
+    if joined.scheme() != "http" && joined.scheme() != "https" {
+        return None;
+    }
+    let next = joined.to_string();
+    if same_document(base, &next) {
+        None
+    } else {
+        Some(next)
+    }
+}
+
+fn same_host(left: &str, right: &str) -> bool {
+    match (url::Url::parse(left), url::Url::parse(right)) {
+        (Ok(a), Ok(b)) => a.host_str() == b.host_str(),
+        _ => false,
+    }
+}
+
+fn same_document(left: &str, right: &str) -> bool {
+    match (url::Url::parse(left), url::Url::parse(right)) {
+        (Ok(a), Ok(b)) => {
+            a.scheme() == b.scheme()
+                && a.host_str() == b.host_str()
+                && a.port_or_known_default() == b.port_or_known_default()
+                && a.path().trim_end_matches('/') == b.path().trim_end_matches('/')
+                && a.query() == b.query()
+        }
+        _ => left == right,
+    }
+}
+
+fn attr_value(tag: &[u8], name: &[u8]) -> Option<String> {
+    let mut start = 0;
+    while let Some(pos) = find_ci(&tag[start..], name) {
+        let abs = start + pos;
+        let before = if abs == 0 { b' ' } else { tag[abs - 1] };
+        if !before.is_ascii_whitespace() && before != b'<' {
+            start = abs + 1;
+            continue;
+        }
+        let mut rest = &tag[abs + name.len()..];
+        rest = trim_ascii_start(rest);
+        if !rest.starts_with(b"=") {
+            start = abs + 1;
+            continue;
+        }
+        rest = trim_ascii_start(&rest[1..]);
+        return Some(read_attr_value(rest));
+    }
+    None
+}
+
+fn read_attr_value(value: &[u8]) -> String {
+    if value
+        .first()
+        .is_some_and(|byte| *byte == b'"' || *byte == b'\'')
+    {
+        let quote = value[0];
+        let inner = &value[1..];
+        let end = inner
+            .iter()
+            .position(|byte| *byte == quote)
+            .unwrap_or(inner.len());
+        return String::from_utf8_lossy(&inner[..end]).into_owned();
+    }
+    let end = value
+        .iter()
+        .position(|byte| byte.is_ascii_whitespace() || *byte == b'>')
+        .unwrap_or(value.len());
+    String::from_utf8_lossy(&value[..end]).into_owned()
+}
+
+fn trim_ascii_start(body: &[u8]) -> &[u8] {
+    let start = body
+        .iter()
+        .position(|byte| !byte.is_ascii_whitespace())
+        .unwrap_or(body.len());
+    &body[start..]
 }
 
 /// Why this response cannot be used. A real article is not blocked just because
@@ -333,18 +546,48 @@ fn looks_like_data(body: &[u8]) -> bool {
         return true;
     }
     let head = &trimmed[..trimmed.len().min(800)];
-    find_ci(head, b"<pre").is_some() && (find_ci(head, b"{").is_some() || find_ci(head, b"[").is_some())
+    find_ci(head, b"<pre").is_some()
+        && (find_ci(head, b"{").is_some() || find_ci(head, b"[").is_some())
 }
+
+const ARTICLE_CHARS: usize = 800;
 
 fn challenge_reason(body: &[u8]) -> Option<&'static str> {
     let sample = &body[..body.len().min(200_000)];
+    let reason = challenge_signature(sample)?;
+    if substantial_article(sample) {
+        None
+    } else {
+        Some(reason)
+    }
+}
+
+fn substantial_article(body: &[u8]) -> bool {
+    let cleaned = strip_embedded(body);
+    let mut text = visible_text(&cleaned);
+    for phrase in [
+        "Pardon Our Interruption",
+        "Sorry, you have been blocked",
+        "Attention Required! | Cloudflare",
+        "blocked by network security",
+        "Sucuri WebSite Firewall",
+        "Incapsula incident ID",
+        "Just a moment",
+    ] {
+        text = remove_ci(&text, phrase);
+    }
+    text.trim().chars().count() >= ARTICLE_CHARS
+}
+
+fn challenge_signature(sample: &[u8]) -> Option<&'static str> {
     if find_ci(sample, b"Pardon Our Interruption").is_some() {
         return Some("Akamai challenge (Pardon Our Interruption)");
     }
     if akamai_reference(sample) {
         return Some("Akamai block (Reference #)");
     }
-    if find_ci(sample, b"challenge-form").is_some() && find_ci(sample, b"__cf_chl_f_tk=").is_some() {
+    if find_ci(sample, b"challenge-form").is_some() && find_ci(sample, b"__cf_chl_f_tk=").is_some()
+    {
         return Some("Cloudflare challenge form");
     }
     if find_ci(sample, b"Sorry, you have been blocked").is_some()
@@ -355,7 +598,8 @@ fn challenge_reason(body: &[u8]) -> Option<&'static str> {
     if cf_error_code(sample) {
         return Some("Cloudflare firewall block");
     }
-    if find_ci(sample, b"/cdn-cgi/challenge-platform/").is_some() && find_ci(sample, b"orchestrate").is_some()
+    if find_ci(sample, b"/cdn-cgi/challenge-platform/").is_some()
+        && find_ci(sample, b"orchestrate").is_some()
     {
         return Some("Cloudflare JS challenge");
     }
@@ -377,11 +621,15 @@ fn challenge_reason(body: &[u8]) -> Option<&'static str> {
     if find_ci(sample, b"Sucuri WebSite Firewall").is_some() {
         return Some("Sucuri firewall block");
     }
-    if find_ci(sample, b"KPSDK.scriptStart").is_some() && find_ci(sample, b"KPSDK.now()").is_some() {
+    if find_ci(sample, b"KPSDK.scriptStart").is_some() && find_ci(sample, b"KPSDK.now()").is_some()
+    {
         return Some("Kasada challenge");
     }
     if find_ci(sample, b"blocked by network security").is_some() {
         return Some("Network security block");
+    }
+    if find_ci(sample, b"Just a moment").is_some() {
+        return Some("Cloudflare interstitial (Just a moment)");
     }
     None
 }
@@ -424,7 +672,10 @@ fn cf_error_code(hay: &[u8]) -> bool {
     while let Some(pos) = find_ci(rest, needle) {
         let after = &rest[pos + needle.len()..];
         let window = &after[..after.len().min(48)];
-        if window.windows(4).any(|w| w.iter().all(|b| b.is_ascii_digit())) {
+        if window
+            .windows(4)
+            .any(|w| w.iter().all(|b| b.is_ascii_digit()))
+        {
             return true;
         }
         rest = &rest[pos + needle.len()..];
@@ -439,7 +690,8 @@ fn take_while(s: &[u8], pred: impl Fn(u8) -> bool) -> (usize, &[u8]) {
 
 fn has_content_tag(html: &[u8]) -> bool {
     const TAGS: &[&[u8]] = &[
-        b"article", b"section", b"pre", b"td", b"li", b"h1", b"h2", b"h3", b"h4", b"h5", b"h6", b"p", b"a",
+        b"article", b"section", b"pre", b"td", b"li", b"h1", b"h2", b"h3", b"h4", b"h5", b"h6",
+        b"p", b"a",
     ];
     let mut i = 0;
     while i < html.len() {
@@ -480,11 +732,15 @@ fn strip_embedded(html: &[u8]) -> Vec<u8> {
     let mut i = 0;
     while i < html.len() {
         if starts_ci(&html[i..], b"<script") {
-            i = skip_until(&html[i..], b"</script>").map(|n| i + n).unwrap_or(html.len());
+            i = skip_until(&html[i..], b"</script>")
+                .map(|n| i + n)
+                .unwrap_or(html.len());
             continue;
         }
         if starts_ci(&html[i..], b"<style") {
-            i = skip_until(&html[i..], b"</style>").map(|n| i + n).unwrap_or(html.len());
+            i = skip_until(&html[i..], b"</style>")
+                .map(|n| i + n)
+                .unwrap_or(html.len());
             continue;
         }
         out.push(html[i]);
@@ -518,8 +774,15 @@ fn find_ci(hay: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 fn trim_ascii(body: &[u8]) -> &[u8] {
-    let start = body.iter().position(|b| !b.is_ascii_whitespace()).unwrap_or(body.len());
-    let end = body.iter().rposition(|b| !b.is_ascii_whitespace()).map(|i| i + 1).unwrap_or(start);
+    let start = body
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .unwrap_or(body.len());
+    let end = body
+        .iter()
+        .rposition(|b| !b.is_ascii_whitespace())
+        .map(|i| i + 1)
+        .unwrap_or(start);
     &body[start..end]
 }
 
@@ -593,7 +856,11 @@ fn split_md_link(s: &str) -> Option<(String, String, usize)> {
     let tail = &s[url_start..];
     let end = find_link_end(tail)?;
     let inside = tail[..end].trim();
-    let url = inside.split_whitespace().next()?.trim_matches('"').to_string();
+    let url = inside
+        .split_whitespace()
+        .next()?
+        .trim_matches('"')
+        .to_string();
     if url.is_empty() || url.contains(' ') {
         return None;
     }
@@ -620,7 +887,10 @@ pub fn meta_charset(body: &[u8]) -> Option<String> {
     let key = b"charset=";
     let pos = lower.windows(key.len()).position(|w| w == key)?;
     let rest = &head[pos + key.len()..];
-    let rest = rest.strip_prefix(b"\"").or_else(|| rest.strip_prefix(b"'")).unwrap_or(rest);
+    let rest = rest
+        .strip_prefix(b"\"")
+        .or_else(|| rest.strip_prefix(b"'"))
+        .unwrap_or(rest);
     let end = rest
         .iter()
         .position(|b| !b.is_ascii_alphanumeric() && *b != b'-' && *b != b'_')

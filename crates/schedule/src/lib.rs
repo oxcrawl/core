@@ -6,6 +6,7 @@ mod deep;
 mod limit;
 mod robots;
 mod seed;
+mod spill;
 mod window;
 
 pub use adaptive::adaptive_crawl;

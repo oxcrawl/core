@@ -109,9 +109,10 @@ impl CacheMode {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum FetchMode {
-    /// Match Crawl4AI: render with Chromium unless the caller opts into HTTP.
-    #[default]
+    /// Render with Chromium. Large crawls stay on [`FetchMode::Http`] unless
+    /// the caller asks for a browser.
     Browser,
+    #[default]
     Http,
     /// HTTP first. Escalate to the browser when the body looks like an empty shell.
     Auto,
@@ -356,7 +357,7 @@ fn default_method() -> String {
 }
 
 fn default_semaphore() -> usize {
-    5
+    64
 }
 
 fn default_scroll_count() -> u32 {
@@ -397,7 +398,9 @@ impl UrlMatcher {
             Self::One(pattern) => glob_url(pattern, url),
             Self::Many(patterns) => match mode {
                 MatchMode::Or => patterns.iter().any(|pattern| glob_url(pattern, url)),
-                MatchMode::And => !patterns.is_empty() && patterns.iter().all(|pattern| glob_url(pattern, url)),
+                MatchMode::And => {
+                    !patterns.is_empty() && patterns.iter().all(|pattern| glob_url(pattern, url))
+                }
             },
         }
     }
@@ -510,7 +513,9 @@ where
                     .ok_or_else(|| serde::de::Error::custom("js_code entries must be strings"))
             })
             .collect(),
-        _ => Err(serde::de::Error::custom("js_code must be a string or a list")),
+        _ => Err(serde::de::Error::custom(
+            "js_code must be a string or a list",
+        )),
     }
 }
 
@@ -529,8 +534,12 @@ where
                     value: pair[1].as_str().unwrap_or("").to_string(),
                     ..Cookie::default()
                 }),
-                serde_json::Value::Object(_) => serde_json::from_value(item).map_err(serde::de::Error::custom),
-                _ => Err(serde::de::Error::custom("cookie must be an object or a pair")),
+                serde_json::Value::Object(_) => {
+                    serde_json::from_value(item).map_err(serde::de::Error::custom)
+                }
+                _ => Err(serde::de::Error::custom(
+                    "cookie must be an object or a pair",
+                )),
             })
             .collect(),
         serde_json::Value::Object(map) => Ok(map
@@ -541,7 +550,9 @@ where
                 ..Cookie::default()
             })
             .collect()),
-        _ => Err(serde::de::Error::custom("cookies must be a list or an object")),
+        _ => Err(serde::de::Error::custom(
+            "cookies must be a list or an object",
+        )),
     }
 }
 
@@ -661,7 +672,7 @@ impl Default for CrawlerRunConfig {
             cache_mode: CacheMode::Enabled,
             check_cache_freshness: false,
             check_robots_txt: false,
-            fetch_mode: FetchMode::Browser,
+            fetch_mode: FetchMode::Http,
             markdown_source: MarkdownSource::Cleaned,
             content_filter: ContentFilterKind::None,
             word_count_threshold: default_word_count(),
@@ -838,7 +849,11 @@ impl FetchRequest {
                 .clone()
                 .unwrap_or_else(|| browser.user_agent.clone()),
             headers,
-            proxy: cfg.proxies.first().cloned().or_else(|| browser.proxy.clone()),
+            proxy: cfg
+                .proxies
+                .first()
+                .cloned()
+                .or_else(|| browser.proxy.clone()),
             prefetch: cfg.prefetch,
             http2_prior_knowledge: cfg.http2_prior_knowledge,
             screenshot: cfg.screenshot,
@@ -869,6 +884,73 @@ impl FetchRequest {
             browser: browser.clone(),
             hooks: None,
         }
+    }
+
+    /// Keep same-host `Set-Cookie` values on the next hop of a redirect.
+    pub fn carry_same_host_cookies(
+        &mut self,
+        from: &str,
+        next: &str,
+        set_cookies: &[(String, String)],
+    ) {
+        if set_cookies.is_empty() || !same_request_host(from, next) {
+            return;
+        }
+        if self.cookies.is_empty() {
+            if let Some((_, value)) = self
+                .headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("cookie"))
+            {
+                for part in value.split(';') {
+                    let Some((name, cookie)) = part.trim().split_once('=') else {
+                        continue;
+                    };
+                    let name = name.trim();
+                    if name.is_empty() {
+                        continue;
+                    }
+                    self.cookies.push(Cookie {
+                        name: name.to_string(),
+                        value: cookie.trim().to_string(),
+                        ..Cookie::default()
+                    });
+                }
+            }
+        }
+        for (name, value) in set_cookies {
+            if name.is_empty() {
+                continue;
+            }
+            if let Some(existing) = self.cookies.iter_mut().find(|cookie| cookie.name == *name) {
+                existing.value = value.clone();
+            } else {
+                self.cookies.push(Cookie {
+                    name: name.clone(),
+                    value: value.clone(),
+                    ..Cookie::default()
+                });
+            }
+        }
+        self.headers
+            .retain(|(name, _)| !name.eq_ignore_ascii_case("cookie"));
+        if self.cookies.is_empty() {
+            return;
+        }
+        let cookie = self
+            .cookies
+            .iter()
+            .map(|cookie| format!("{}={}", cookie.name, cookie.value))
+            .collect::<Vec<_>>()
+            .join("; ");
+        self.headers.push(("Cookie".into(), cookie));
+    }
+}
+
+fn same_request_host(left: &str, right: &str) -> bool {
+    match (url::Url::parse(left), url::Url::parse(right)) {
+        (Ok(a), Ok(b)) => a.host_str() == b.host_str(),
+        _ => false,
     }
 }
 

@@ -4,12 +4,14 @@
 //! The HTTP data plane and the browser pool implement [`Fetcher`] and stay outside this crate.
 
 mod config;
+mod cpu;
 mod error;
 mod model;
 mod pipeline;
 mod traits;
 
 pub use config::*;
+pub use cpu::run as run_cpu;
 pub use error::CrawlError;
 pub use model::*;
 pub use pipeline::header_fingerprint;
@@ -40,7 +42,7 @@ mod tests {
                 screenshot: None,
                 pdf: None,
                 js_result: None,
-            ..FetchedPage::default()
+                ..FetchedPage::default()
             })
         }
     }
@@ -139,11 +141,16 @@ mod tests {
         assert_eq!(loc, "https://example.com/next");
         assert!(block_reason(403, b"").is_some());
         assert!(block_reason(200, b"hello").is_some());
-        assert!(looks_like_shell(b"<script></script><script></script><script></script>"));
+        assert!(looks_like_shell(
+            b"<script></script><script></script><script></script>"
+        ));
     }
 
     fn article(extra: &str) -> String {
-        format!("<html><body><p>{extra} {}</p></body></html>", "word ".repeat(2_500))
+        format!(
+            "<html><body><p>{extra} {}</p></body></html>",
+            "word ".repeat(2_500)
+        )
     }
 
     #[test]
@@ -151,7 +158,8 @@ mod tests {
         let long = article("the page mentions captcha and Just a moment");
         assert!(long.len() > 10_000);
         assert!(block_reason(200, long.as_bytes()).is_none());
-        let short = b"<html><body><p>Hello there.</p><div class=\"g-recaptcha\"></div></body></html>";
+        let short =
+            b"<html><body><p>Hello there.</p><div class=\"g-recaptcha\"></div></body></html>";
         assert!(block_reason(200, short).is_none());
         let forbidden = article("the article itself");
         assert!(block_reason(403, forbidden.as_bytes()).is_none());
@@ -162,7 +170,10 @@ mod tests {
 
     #[test]
     fn empty_and_challenge_pages_fail() {
-        assert_eq!(block_reason(429, article("still limited").as_bytes()), Some("HTTP 429 Too Many Requests"));
+        assert_eq!(
+            block_reason(429, article("still limited").as_bytes()),
+            Some("HTTP 429 Too Many Requests")
+        );
         assert_eq!(block_reason(200, b""), Some("Near-empty content"));
         assert_eq!(block_reason(403, b""), Some("Near-empty content"));
         let challenge = b"<html><body><p>Pardon Our Interruption</p></body></html>";
@@ -170,15 +181,67 @@ mod tests {
             block_reason(200, challenge),
             Some("Akamai challenge (Pardon Our Interruption)")
         );
-        let form = b"<form id=\"challenge-form\"><input name=\"__cf_chl_f_tk=\" value=\"1\"></form>";
+        let form =
+            b"<form id=\"challenge-form\"><input name=\"__cf_chl_f_tk=\" value=\"1\"></form>";
         assert!(block_reason(200, form).unwrap().contains("Cloudflare"));
         let blocked = b"<html><head><title>Attention Required! | Cloudflare</title></head><body><h1>Sorry, you have been blocked</h1><p>You are unable to access this website from a datacenter address.</p><span class=\"cf-error-code\">1010</span></body></html>";
         assert!(block_reason(403, blocked).unwrap().contains("Cloudflare"));
+        let quoted = article(
+            "the essay quotes Sorry, you have been blocked and cf-error-code 1010 in passing",
+        );
+        assert!(block_reason(200, quoted.as_bytes()).is_none());
+        let thin = b"<html><body><h1>Just a moment...</h1><p>Enable JavaScript and cookies to continue.</p></body></html>";
+        assert!(block_reason(200, thin).unwrap().contains("Just a moment"));
+    }
+
+    #[test]
+    fn html_stub_redirects_once() {
+        let stub = b"<!doctype html><meta charset=utf-8><title>Redirect</title><script>const target = \"https://blog.ffgan.com/\";</script><noscript><meta content=\"0; url=https://blog.ffgan.com/\" http-equiv=refresh></noscript><p><a href=https://blog.ffgan.com/>Click here</a> to be redirected.</p>";
+        let next = html_redirect_location(200, stub, "https://blog.ffgan.com/blog/").unwrap();
+        assert_eq!(next, "https://blog.ffgan.com/");
+        let click = b"<p><a href=https://blog.ffgan.com/>Click here</a> to be redirected.</p>";
+        assert_eq!(
+            html_redirect_location(200, click, "https://blog.ffgan.com/page/1/").as_deref(),
+            Some("https://blog.ffgan.com/")
+        );
+        let long = article("<a href=\"https://example.com/other\">Click here</a>");
+        assert!(html_redirect_location(200, long.as_bytes(), "https://example.com/post").is_none());
+        let offsite = b"<p><a href=\"https://evil.example/\">Click here</a></p>";
+        assert!(html_redirect_location(200, offsite, "https://blog.ffgan.com/blog/").is_none());
+    }
+
+    #[test]
+    fn same_host_cookies_follow_redirects() {
+        let mut req = FetchRequest::default();
+        req.headers.push(("Cookie".into(), "theme=light".into()));
+        req.carry_same_host_cookies(
+            "https://example.com/start",
+            "https://other.example/land",
+            &[("session".into(), "abc".into())],
+        );
+        assert!(req.headers.iter().any(|(name, value)| {
+            name.eq_ignore_ascii_case("cookie") && value == "theme=light"
+        }));
+        req.carry_same_host_cookies(
+            "https://example.com/start",
+            "https://example.com/land",
+            &[("session".into(), "abc".into())],
+        );
+        let cookie = req
+            .headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("cookie"))
+            .map(|(_, value)| value.as_str());
+        assert_eq!(cookie, Some("theme=light; session=abc"));
     }
 
     #[tokio::test]
     async fn single_page_pipeline_writes_cache() {
-        let p = pipeline(200, "<html><head></head><body><p>Hi</p></body></html>", vec![]);
+        let p = pipeline(
+            200,
+            "<html><head></head><body><p>Hi</p></body></html>",
+            vec![],
+        );
         let mut cfg = CrawlerRunConfig::default();
         cfg.fetch_mode = FetchMode::Http;
         let result = p.arun("https://example.com/", &cfg).await;
@@ -227,7 +290,7 @@ mod tests {
                 screenshot: None,
                 pdf: None,
                 js_result: None,
-            ..FetchedPage::default()
+                ..FetchedPage::default()
             })
         }
     }
@@ -235,7 +298,11 @@ mod tests {
     #[tokio::test]
     async fn http_challenge_is_rendered_once() {
         let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let mut p = pipeline(200, "<html><body>Pardon Our Interruption</body></html>", vec![]);
+        let mut p = pipeline(
+            200,
+            "<html><body>Pardon Our Interruption</body></html>",
+            vec![],
+        );
         p.browser = std::sync::Arc::new(CountingFetch {
             status: 200,
             body: article("rendered article").into_bytes(),
@@ -310,5 +377,245 @@ mod tests {
         assert_eq!(a, b);
         let c = header_fingerprint(b"<html><head><title>Z</title></head>");
         assert_ne!(a, c);
+    }
+
+    struct MapFetch {
+        pages: Vec<(String, u16, Vec<(String, String)>, String)>,
+        seen: std::sync::Arc<Mutex<Vec<String>>>,
+        hits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        fail_first: bool,
+        first_status: Option<u16>,
+    }
+
+    #[async_trait]
+    impl Fetcher for MapFetch {
+        async fn fetch(&self, req: FetchRequest) -> Result<FetchedPage, CrawlError> {
+            let n = self.hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.seen.lock().unwrap().push(req.url.clone());
+            if self.fail_first && n == 0 {
+                return Err(CrawlError::fetch("connection reset"));
+            }
+            if n == 0 {
+                if let Some(status) = self.first_status {
+                    return Ok(FetchedPage {
+                        url: req.url.clone(),
+                        final_url: req.url,
+                        status,
+                        body: b"busy".to_vec(),
+                        ..FetchedPage::default()
+                    });
+                }
+            }
+            let Some((_, status, headers, body)) =
+                self.pages.iter().find(|(url, ..)| url == &req.url)
+            else {
+                return Ok(FetchedPage {
+                    url: req.url.clone(),
+                    final_url: req.url,
+                    status: 404,
+                    body: b"missing".to_vec(),
+                    ..FetchedPage::default()
+                });
+            };
+            let cookie = req
+                .headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("cookie"))
+                .map(|(_, value)| value.clone())
+                .unwrap_or_default();
+            self.seen.lock().unwrap().push(cookie);
+            Ok(FetchedPage {
+                url: req.url.clone(),
+                final_url: req.url,
+                status: *status,
+                headers: headers.clone(),
+                body: body.as_bytes().to_vec(),
+                ..FetchedPage::default()
+            })
+        }
+    }
+
+    fn map_pipeline(fetch: MapFetch) -> Pipeline {
+        let mut pipeline = pipeline(200, "unused", vec![]);
+        pipeline.http = std::sync::Arc::new(fetch);
+        pipeline
+    }
+
+    #[tokio::test]
+    async fn html_redirect_stub_lands_on_the_page() {
+        let stub = "<!doctype html><title>Redirect</title><noscript><meta content=\"0; url=https://blog.ffgan.com/\" http-equiv=refresh></noscript><p><a href=https://blog.ffgan.com/>Click here</a> to be redirected.</p>";
+        let seen = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fetch = MapFetch {
+            pages: vec![
+                (
+                    "https://blog.ffgan.com/blog/".into(),
+                    200,
+                    vec![],
+                    stub.into(),
+                ),
+                (
+                    "https://blog.ffgan.com/".into(),
+                    200,
+                    vec![],
+                    "<html><body><p>Homepage article body that is the real page.</p></body></html>"
+                        .into(),
+                ),
+            ],
+            seen: seen.clone(),
+            hits: hits.clone(),
+            fail_first: false,
+            first_status: None,
+        };
+        let p = map_pipeline(fetch);
+        let mut cfg = CrawlerRunConfig::default();
+        cfg.fetch_mode = FetchMode::Http;
+        cfg.cache_mode = CacheMode::Disabled;
+        let result = p.arun("https://blog.ffgan.com/blog/", &cfg).await;
+        assert!(result.success, "{}", result.error_message);
+        assert_eq!(result.final_url, "https://blog.ffgan.com/");
+        assert!(result.html.contains("Homepage article"));
+        assert!(!result.html.contains("Click here"));
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn redirect_carries_same_host_cookie() {
+        let seen = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let fetch = MapFetch {
+            pages: vec![
+                (
+                    "https://example.com/start".into(),
+                    302,
+                    vec![
+                        ("Location".into(), "https://example.com/land".into()),
+                        ("Set-Cookie".into(), "session=abc; Path=/".into()),
+                    ],
+                    String::new(),
+                ),
+                (
+                    "https://example.com/land".into(),
+                    200,
+                    vec![],
+                    "<html><body><p>landed with the session</p></body></html>".into(),
+                ),
+            ],
+            seen: seen.clone(),
+            hits: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            fail_first: false,
+            first_status: None,
+        };
+        let p = map_pipeline(fetch);
+        let mut cfg = CrawlerRunConfig::default();
+        cfg.fetch_mode = FetchMode::Http;
+        cfg.cache_mode = CacheMode::Disabled;
+        let result = p.arun("https://example.com/start", &cfg).await;
+        assert!(result.success, "{}", result.error_message);
+        assert!(result.html.contains("landed with the session"));
+        let seen = seen.lock().unwrap();
+        assert!(seen.iter().any(|item| item == "session=abc"), "{seen:?}");
+    }
+
+    #[tokio::test]
+    async fn transport_error_retries_once() {
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fetch = MapFetch {
+            pages: vec![(
+                "https://example.com/flaky".into(),
+                200,
+                vec![],
+                "<html><body><p>recovered after reset</p></body></html>".into(),
+            )],
+            seen: std::sync::Arc::new(Mutex::new(Vec::new())),
+            hits: hits.clone(),
+            fail_first: true,
+            first_status: None,
+        };
+        let p = map_pipeline(fetch);
+        let mut cfg = CrawlerRunConfig::default();
+        cfg.fetch_mode = FetchMode::Http;
+        cfg.cache_mode = CacheMode::Disabled;
+        cfg.max_retries = 0;
+        let result = p.arun("https://example.com/flaky", &cfg).await;
+        assert!(result.success, "{}", result.error_message);
+        assert!(result.html.contains("recovered after reset"));
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn near_empty_is_not_retried() {
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fetch = MapFetch {
+            pages: vec![(
+                "https://example.com/thin".into(),
+                200,
+                vec![],
+                "hello".into(),
+            )],
+            seen: std::sync::Arc::new(Mutex::new(Vec::new())),
+            hits: hits.clone(),
+            fail_first: false,
+            first_status: None,
+        };
+        let mut p = map_pipeline(fetch);
+        p.browser = std::sync::Arc::new(FakeFetch {
+            status: 200,
+            body: b"hello".to_vec(),
+            headers: Vec::new(),
+        });
+        let mut cfg = CrawlerRunConfig::default();
+        cfg.fetch_mode = FetchMode::Http;
+        cfg.cache_mode = CacheMode::Disabled;
+        let result = p.arun("https://example.com/thin", &cfg).await;
+        assert!(!result.success);
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn status_503_retries_once() {
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fetch = MapFetch {
+            pages: vec![(
+                "https://example.com/busy".into(),
+                200,
+                vec![],
+                "<html><body><p>back after the brief outage</p></body></html>".into(),
+            )],
+            seen: std::sync::Arc::new(Mutex::new(Vec::new())),
+            hits: hits.clone(),
+            fail_first: false,
+            first_status: Some(503),
+        };
+        let p = map_pipeline(fetch);
+        let mut cfg = CrawlerRunConfig::default();
+        cfg.fetch_mode = FetchMode::Http;
+        cfg.cache_mode = CacheMode::Disabled;
+        cfg.max_retries = 0;
+        let result = p.arun("https://example.com/busy", &cfg).await;
+        assert!(result.success, "{}", result.error_message);
+        assert!(result.html.contains("back after the brief outage"));
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn browser_recovery_rejects_another_challenge() {
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut p = pipeline(
+            200,
+            "<html><body>Pardon Our Interruption ORIGINAL</body></html>",
+            vec![],
+        );
+        p.browser = std::sync::Arc::new(CountingFetch {
+            status: 200,
+            body: b"<html><body>Pardon Our Interruption</body></html>".to_vec(),
+            hits: hits.clone(),
+        });
+        let mut cfg = CrawlerRunConfig::default();
+        cfg.fetch_mode = FetchMode::Http;
+        cfg.cache_mode = CacheMode::Disabled;
+        let result = p.arun("https://example.com/challenge", &cfg).await;
+        assert!(!result.success);
+        assert!(result.html.contains("ORIGINAL"));
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

@@ -179,7 +179,7 @@ fn walk<'a>(
     let mut links = LinkSet::default();
     let mut media = MediaSet::default();
     let mut tables = Vec::new();
-    let mut skip_depth = 0usize;
+    let mut skip: Vec<String> = Vec::new();
     let mut current_link: Option<String> = None;
     let mut link_text = String::new();
     let mut link_title = String::new();
@@ -202,15 +202,15 @@ fn walk<'a>(
                 self_closing,
             } => {
                 let lname = name.to_ascii_lowercase();
-                if skip_depth > 0 {
+                if !skip.is_empty() {
                     if !*self_closing && !is_void(&lname) {
-                        skip_depth += 1;
+                        skip.push(lname);
                     }
                     continue;
                 }
                 if dropped_tag(&lname, cfg) || is_chrome(&lname, attrs) {
                     if !*self_closing && !is_void(&lname) {
-                        skip_depth = 1;
+                        skip.push(lname);
                     }
                     continue;
                 }
@@ -287,8 +287,13 @@ fn walk<'a>(
             }
             Tok::End { name } => {
                 let lname = name.to_ascii_lowercase();
-                if skip_depth > 0 {
-                    skip_depth = skip_depth.saturating_sub(1);
+                if !skip.is_empty() {
+                    // Unclosed children inside a skipped region must not keep
+                    // the rest of the page hidden. `</nav>` closes the nav
+                    // and every tag still open inside it.
+                    if let Some(pos) = skip.iter().rposition(|open| open == &lname) {
+                        skip.truncate(pos);
+                    }
                     continue;
                 }
                 if lname == "a" {
@@ -368,7 +373,7 @@ fn walk<'a>(
                 filtered.push(Tok::End { name });
             }
             Tok::Text(text) => {
-                if skip_depth > 0 {
+                if !skip.is_empty() {
                     continue;
                 }
                 let decoded = decode_entities(text);
@@ -1355,5 +1360,33 @@ mod tests {
         assert!(!md.contains("跳转到内容"), "{md}");
         assert!(md.contains("下一页"), "{md}");
         assert!(md.contains("# 水"), "{md}");
+    }
+
+    #[test]
+    fn omitted_list_end_inside_nav_does_not_hide_the_article() {
+        // Real nav bars omit `</li>`. Depth counting then never closes the
+        // nav, and the article after it disappears from the markdown.
+        let html = b"<html><head><title>ffgan's blog</title></head><body>\
+<header class=header><nav class=nav><ul>\
+<li><a href=/about>About</a>\
+<li><a href=/archive>Archive</a>\
+</ul></nav></header>\
+<main><article><h2>Penang</h2><p>The company trip went to Penang and Langkawi and wrote down the streets and food.</p></article></main>\
+</body></html>";
+        let page = FetchedPage {
+            url: "https://blog.ffgan.com/".into(),
+            final_url: "https://blog.ffgan.com/".into(),
+            status: 200,
+            headers: vec![],
+            body: html.to_vec(),
+            ..FetchedPage::default()
+        };
+        let mut cfg = CrawlerRunConfig::default();
+        cfg.word_count_threshold = 0;
+        let processed = HtmlProcessor.process(&page, &cfg);
+        let md = &processed.markdown.raw;
+        assert!(md.contains("Penang"), "{md}");
+        assert!(md.contains("Langkawi"), "{md}");
+        assert!(!md.contains("About"), "{md}");
     }
 }

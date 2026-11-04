@@ -3,7 +3,7 @@ use crawl4rs_core::{CrawlError, FetchRequest, Fetcher, RobotsPolicy};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 use url::Url;
 
 #[derive(Debug, Clone)]
@@ -62,11 +62,8 @@ pub fn parse_robots(body: &str) -> RobotsTxt {
 
 impl RobotsTxt {
     pub fn allowed(&self, user_agent: &str, path: &str) -> bool {
-        let ua = user_agent.to_ascii_lowercase();
         let group = self
-            .groups
-            .iter()
-            .find(|(agent, _)| ua.contains(agent) && agent != "*")
+            .specific_group(user_agent)
             .or_else(|| self.groups.iter().find(|(agent, _)| agent == "*"));
         let Some((_, rules)) = group else {
             return true;
@@ -90,20 +87,51 @@ impl RobotsTxt {
     }
 
     pub fn delay_secs(&self, user_agent: &str) -> f64 {
-        let ua = user_agent.to_ascii_lowercase();
+        if let Some((agent, _)) = self.specific_group(user_agent) {
+            if let Some((_, secs)) = self.delays.iter().find(|(name, _)| name == agent) {
+                return *secs;
+            }
+        }
         self.delays
             .iter()
-            .find(|(agent, _)| agent != "*" && ua.contains(agent))
-            .or_else(|| self.delays.iter().find(|(agent, _)| agent == "*"))
+            .find(|(agent, _)| agent == "*")
             .map(|(_, secs)| *secs)
             .unwrap_or(0.0)
     }
+
+    /// Longest matching product token. A Chrome UA lists Safari only as a
+    /// compatibility token, so that group does not win over Chrome.
+    fn specific_group(&self, user_agent: &str) -> Option<&(String, Vec<Rule>)> {
+        let ua = user_agent.to_ascii_lowercase();
+        let chrome = ua.contains("chrome/");
+        let mut best: Option<usize> = None;
+        for (idx, (agent, _)) in self.groups.iter().enumerate() {
+            if agent.is_empty() || agent == "*" || !ua.contains(agent.as_str()) {
+                continue;
+            }
+            if chrome && (agent == "safari" || agent.starts_with("safari/") || agent.starts_with("safari ")) {
+                continue;
+            }
+            let replace = best
+                .map(|prev| agent.len() > self.groups[prev].0.len())
+                .unwrap_or(true);
+            if replace {
+                best = Some(idx);
+            }
+        }
+        best.map(|idx| &self.groups[idx])
+    }
+}
+
+enum Slot {
+    Pending(Arc<Notify>),
+    Ready(RobotsTxt),
 }
 
 pub struct RobotsCache {
     fetcher: Arc<dyn Fetcher>,
     ua: String,
-    cache: Mutex<HashMap<String, RobotsTxt>>,
+    cache: Mutex<HashMap<String, Slot>>,
     last: Mutex<HashMap<String, std::time::Instant>>,
 }
 
@@ -116,6 +144,67 @@ impl RobotsCache {
             last: Mutex::new(HashMap::new()),
         }
     }
+
+    /// The map lock only covers the lookup. The robots.txt fetch runs outside
+    /// it, and other origins share one in-flight fetch per origin.
+    async fn load(&self, origin: &str) -> Result<RobotsTxt, CrawlError> {
+        loop {
+            let pending = {
+                let cache = self.cache.lock().await;
+                match cache.get(origin) {
+                    Some(Slot::Ready(robots)) => return Ok(robots.clone()),
+                    Some(Slot::Pending(notify)) => Some(Arc::clone(notify)),
+                    None => None,
+                }
+            };
+            if let Some(notify) = pending {
+                let waiter = notify.notified();
+                let ready = {
+                    let cache = self.cache.lock().await;
+                    match cache.get(origin) {
+                        Some(Slot::Ready(robots)) => Some(robots.clone()),
+                        _ => None,
+                    }
+                };
+                if let Some(robots) = ready {
+                    return Ok(robots);
+                }
+                waiter.await;
+                continue;
+            }
+            let notify = Arc::new(Notify::new());
+            {
+                let mut cache = self.cache.lock().await;
+                if cache.contains_key(origin) {
+                    continue;
+                }
+                cache.insert(origin.to_string(), Slot::Pending(Arc::clone(&notify)));
+            }
+            let fetched = self
+                .fetcher
+                .fetch(FetchRequest {
+                    url: format!("{origin}/robots.txt"),
+                    timeout: Duration::from_secs(10),
+                    user_agent: self.ua.clone(),
+                    ..FetchRequest::default()
+                })
+                .await;
+            let mut cache = self.cache.lock().await;
+            match fetched {
+                Ok(page) => {
+                    let robots = parse_robots(&String::from_utf8_lossy(&page.body));
+                    cache.insert(origin.to_string(), Slot::Ready(robots.clone()));
+                    notify.notify_waiters();
+                    return Ok(robots);
+                }
+                Err(err) => {
+                    cache.remove(origin);
+                    notify.notify_waiters();
+                    return Err(err);
+                }
+            }
+        }
+    }
 }
 
 #[async_trait]
@@ -123,23 +212,8 @@ impl RobotsPolicy for RobotsCache {
     async fn allowed(&self, url: &str, user_agent: &str) -> Result<bool, CrawlError> {
         let parsed = Url::parse(url).map_err(|err| CrawlError::InvalidUrl(err.to_string()))?;
         let origin = format!("{}://{}", parsed.scheme(), parsed.host_str().unwrap_or(""));
-        let mut cache = self.cache.lock().await;
-        if !cache.contains_key(&origin) {
-            let robots_url = format!("{origin}/robots.txt");
-            let page = self
-                .fetcher
-                .fetch(FetchRequest {
-                    url: robots_url,
-                    timeout: Duration::from_secs(10),
-                    user_agent: self.ua.clone(),
-                    ..FetchRequest::default()
-                })
-                .await?;
-            let text = String::from_utf8_lossy(&page.body);
-            cache.insert(origin.clone(), parse_robots(&text));
-        }
-        let path = parsed.path();
-        Ok(cache.get(&origin).map(|r| r.allowed(user_agent, path)).unwrap_or(true))
+        let robots = self.load(&origin).await?;
+        Ok(robots.allowed(user_agent, parsed.path()))
     }
 
     async fn pace(&self, url: &str, user_agent: &str) -> Duration {
@@ -149,7 +223,10 @@ impl RobotsPolicy for RobotsCache {
         let origin = format!("{}://{}", parsed.scheme(), parsed.host_str().unwrap_or(""));
         let delay = {
             let cache = self.cache.lock().await;
-            cache.get(&origin).map(|robots| robots.delay_secs(user_agent)).unwrap_or(0.0)
+            match cache.get(&origin) {
+                Some(Slot::Ready(robots)) => robots.delay_secs(user_agent),
+                _ => 0.0,
+            }
         };
         if delay <= 0.0 {
             return Duration::ZERO;
@@ -183,5 +260,25 @@ mod tests {
         assert!(!txt.allowed("Crawl4rs", "/private/a"));
         assert!(txt.allowed("Crawl4rs", "/private/public/x"));
         assert!(txt.allowed("Crawl4rs", "/open"));
+    }
+
+    #[test]
+    fn chrome_is_not_treated_as_safari() {
+        let txt = parse_robots(
+            "User-agent: Safari\nDisallow: /\n\nUser-agent: Chrome\nAllow: /\nDisallow: /private\n\nUser-agent: *\nDisallow: /secret\n",
+        );
+        let chrome = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36";
+        assert!(txt.allowed(chrome, "/"));
+        assert!(txt.allowed(chrome, "/secret"));
+        assert!(!txt.allowed(chrome, "/private"));
+        let safari = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15";
+        assert!(!txt.allowed(safari, "/"));
+    }
+
+    #[test]
+    fn longest_user_agent_token_wins() {
+        let txt = parse_robots("User-agent: bot\nDisallow: /\n\nUser-agent: googlebot\nAllow: /\n");
+        assert!(txt.allowed("Mozilla/5.0 (compatible; Googlebot/2.1)", "/"));
+        assert!(!txt.allowed("somebot/1.0", "/"));
     }
 }

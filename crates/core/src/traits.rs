@@ -2,8 +2,8 @@ use crate::config::{BrowserConfig, CrawlerRunConfig, FetchRequest, PageHooks};
 use crate::error::CrawlError;
 use crate::model::{CachedPage, CrawlResult, FetchedPage, ProcessedPage};
 use async_trait::async_trait;
-use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
 #[async_trait]
@@ -74,9 +74,7 @@ pub struct DisabledLlm;
 #[async_trait]
 impl LlmClient for DisabledLlm {
     async fn complete(&self, _prompt: &str) -> Result<String, CrawlError> {
-        Err(CrawlError::Other(
-            "no llm client configured".to_string(),
-        ))
+        Err(CrawlError::Other("no llm client configured".to_string()))
     }
 }
 

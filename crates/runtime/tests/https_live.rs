@@ -140,7 +140,7 @@ async fn rust_lang_www_redirects_to_apex() {
     let pages = crawl(&crawler, "https://www.rust-lang.org/", http_cfg(None)).await;
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(pages.len(), 1);
-    assert_https(&pages[0], "Install");
+    assert_https(&pages[0], "Why Rust?");
     assert!(
         pages[0].final_url.starts_with("https://rust-lang.org/"),
         "final url {}",

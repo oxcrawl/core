@@ -31,8 +31,20 @@ impl Extractor for StrategyExtractor {
     ) -> Result<Option<Value>, CrawlError> {
         match &cfg.extraction {
             ExtractionMode::None => Ok(None),
-            ExtractionMode::Css(schema) => Ok(Some(extract_css(html, schema))),
-            ExtractionMode::XPath(schema) => Ok(Some(extract_xpath(html, schema))),
+            ExtractionMode::Css(schema) => {
+                let html = html.to_string();
+                let schema = schema.clone();
+                Ok(Some(
+                    crawl4rs_core::run_cpu(move || extract_css(&html, &schema)).await,
+                ))
+            }
+            ExtractionMode::XPath(schema) => {
+                let html = html.to_string();
+                let schema = schema.clone();
+                Ok(Some(
+                    crawl4rs_core::run_cpu(move || extract_xpath(&html, &schema)).await,
+                ))
+            }
             ExtractionMode::Llm {
                 instruction,
                 chunk_words,
@@ -61,7 +73,11 @@ impl Extractor for StrategyExtractor {
             }
             ExtractionMode::Regex { patterns, custom, input } => {
                 let source = regex_source(page, html, *input);
-                Ok(Some(extract_regex(&source, patterns, custom)))
+                let patterns = patterns.clone();
+                let custom = custom.clone();
+                Ok(Some(
+                    crawl4rs_core::run_cpu(move || extract_regex(&source, &patterns, &custom)).await,
+                ))
             }
         }
     }

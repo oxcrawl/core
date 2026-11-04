@@ -93,14 +93,17 @@ async fn health() -> Json<Value> {
     Json(json!({"status": "ok"}))
 }
 
-async fn crawl(State(state): State<Arc<AppState>>, Json(body): Json<CrawlBody>) -> impl IntoResponse {
+async fn crawl(State(state): State<Arc<AppState>>, Json(body): Json<CrawlBody>) -> Response {
+    if body.config.stream {
+        return crawl_stream(State(state), Json(body)).await.into_response();
+    }
     let urls = urls_of(&body);
     let results = if urls.len() == 1 {
         state.crawler.arun(&urls[0], body.config).await
     } else {
         state.crawler.arun_many(&urls, body.config).await
     };
-    Json(json!({"success": true, "results": results}))
+    Json(json!({"success": true, "results": results})).into_response()
 }
 
 async fn html(State(state): State<Arc<AppState>>, Json(mut body): Json<CrawlBody>) -> impl IntoResponse {
@@ -216,7 +219,7 @@ async fn read_job(State(state): State<Arc<AppState>>, Path(id): Path<String>) ->
 }
 
 async fn crawl_stream(State(state): State<Arc<AppState>>, Json(body): Json<CrawlBody>) -> impl IntoResponse {
-    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, rx) = tokio::sync::mpsc::channel(32);
     let crawler = state.crawler.clone();
     let urls = urls_of(&body);
     tokio::spawn(async move {
@@ -225,11 +228,10 @@ async fn crawl_stream(State(state): State<Arc<AppState>>, Json(body): Json<Crawl
             crawler.crawl_stream(&url, body.config, tx).await;
             return;
         }
-        for url in urls {
-            for result in crawler.arun(&url, body.config.clone()).await {
-                if tx.send(result).is_err() {
-                    return;
-                }
+        let mut pages = crawler.arun_many_stream(&urls, body.config);
+        while let Some(result) = pages.recv().await {
+            if tx.send(result).await.is_err() {
+                return;
             }
         }
     });

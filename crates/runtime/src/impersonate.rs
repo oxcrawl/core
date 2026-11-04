@@ -81,6 +81,7 @@ pub async fn fetch(req: &FetchRequest) -> Result<FetchedPage, CrawlError> {
             network_requests: Vec::new(),
             console_messages: Vec::new(),
             set_cookies: Vec::new(),
+            truncated: false,
         });
     }
     Err(CrawlError::fetch("too many redirects"))
