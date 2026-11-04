@@ -293,7 +293,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn http2_two_streams_share_one_connection() {
+    async fn http2_parallel_requests_open_two_connections() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let accepts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -341,7 +341,7 @@ mod tests {
         ];
         bodies.sort();
         assert_eq!(bodies, vec!["one".to_string(), "two".to_string()]);
-        assert_eq!(accepts.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(accepts.load(std::sync::atomic::Ordering::SeqCst), 2);
         drop(engine);
     }
 
@@ -395,7 +395,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn https_parallel_streams_share_one_handshake() {
+    async fn https_parallel_requests_open_two_handshakes() {
         let (client, server) = local_tls(vec![b"h2".to_vec()]);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -451,7 +451,7 @@ mod tests {
         ];
         bodies.sort();
         assert_eq!(bodies, vec!["one".to_string(), "two".to_string()]);
-        assert_eq!(accepts.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(accepts.load(std::sync::atomic::Ordering::SeqCst), 2);
         drop(engine);
     }
 

@@ -36,7 +36,6 @@ const OP_SEND_ZC: u8 = 9;
 const SEND_BUFS: usize = 32;
 const SEND_LEN: usize = 16 * 1024;
 const IDLE_TTL: std::time::Duration = std::time::Duration::from_secs(15);
-const IDLE_PER_HOST: usize = 4;
 
 fn host_cap() -> u32 {
     static CAP: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
@@ -55,9 +54,13 @@ fn streams_per_conn() -> usize {
         std::env::var("CRAWL4RS_STREAMS")
             .ok()
             .and_then(|value| value.parse().ok())
-            .unwrap_or(8)
+            .unwrap_or(1)
             .clamp(1, 8)
     })
+}
+
+fn idle_keep() -> usize {
+    host_cap() as usize
 }
 
 fn pack(slot: u32, generation: u16, op: u8) -> u64 {
@@ -1364,9 +1367,11 @@ fn after_tcp(shard: &mut Shard, slot: u32) {
     pump_conn(shard, slot);
 }
 
-/// Parallel requests share a handshake, but not one congestion window.
-/// Two streams ride the connection that is already opening. The rest dial
-/// another socket, so four large pages are not stuck behind a single download.
+/// Each in-flight request keeps its own congestion window. A connection that
+/// already carries `streams_per_conn` requests is left alone so the next
+/// request dials, or reuses another warm socket. The default is one stream:
+/// five concurrent page fetches open five sockets instead of queueing on
+/// one window. Set `CRAWL4RS_STREAMS` above 1 to multiplex.
 fn conn_load(conn: &Conn) -> usize {
     usize::from(conn.reply.is_some()) + conn.h2_live.len() + conn.h2_queue.len()
 }
@@ -1924,7 +1929,7 @@ fn evict_idle(shard: &mut Shard) {
         let Some(mut pooled) = shard.pool.remove(&host) else {
             continue;
         };
-        while pooled.len() > IDLE_PER_HOST {
+        while pooled.len() > idle_keep() {
             let item = pooled.remove(0);
             unsafe { libc::close(item.fd) };
         }
