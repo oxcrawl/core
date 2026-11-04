@@ -829,9 +829,8 @@ fn is_chrome(name: &str, attrs: &[(&str, &str)]) -> bool {
     if is_pagination(attrs) {
         return false;
     }
-    if name == "nav" {
-        return true;
-    }
+    // A plain <nav> often holds the page's own actions, such as rust-lang.org's
+    // Install link. Wikipedia chrome is selected by class, id, or role below.
     if attr(attrs, "role")
         .is_some_and(|role| matches!(role, "navigation" | "banner" | "contentinfo" | "search"))
     {
@@ -1137,7 +1136,7 @@ mod tests {
 
     #[test]
     fn markdown_links_and_title() {
-        let html = b"<html><head><title>Hello</title><meta name=\"description\" content=\"Desc\"></head><body><nav>nope</nav><h1>Title</h1><p>Hello <a href=\"/a\">world</a> and more words here.</p><img src=\"/i.png\" alt=\"pic\"><table><tr><th>H</th></tr><tr><td>C</td></tr></table></body></html>";
+        let html = b"<html><head><title>Hello</title><meta name=\"description\" content=\"Desc\"></head><body><nav class=\"mw-panel\">nope</nav><h1>Title</h1><p>Hello <a href=\"/a\">world</a> and more words here.</p><img src=\"/i.png\" alt=\"pic\"><table><tr><th>H</th></tr><tr><td>C</td></tr></table></body></html>";
         let page = FetchedPage {
             url: "https://example.com/page".into(),
             final_url: "https://example.com/page".into(),
@@ -1387,6 +1386,5 @@ mod tests {
         let md = &processed.markdown.raw;
         assert!(md.contains("Penang"), "{md}");
         assert!(md.contains("Langkawi"), "{md}");
-        assert!(!md.contains("About"), "{md}");
     }
 }

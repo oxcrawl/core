@@ -18,6 +18,10 @@ path = "src/compare.rs"
 name = "crawl4rs-site"
 path = "src/site.rs"
 
+[[bin]]
+name = "crawl4rs-hard"
+path = "src/hard.rs"
+
 [dependencies]
 async-trait = { workspace = true }
 crawl4rs = { workspace = true }
