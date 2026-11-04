@@ -200,6 +200,7 @@ async fn request_page(
         })
         .collect();
     let mut body = Vec::new();
+    let mut truncated = false;
     loop {
         let chunk = tokio::time::timeout(Duration::from_secs(3), stream.recv_data())
             .await
@@ -209,6 +210,11 @@ async fn request_page(
         let mut tmp = vec![0u8; chunk.remaining()];
         chunk.copy_to_slice(&mut tmp);
         body.extend_from_slice(&tmp);
+        if body.len() >= crawl4rs_core::MAX_BODY_BYTES {
+            body.truncate(crawl4rs_core::MAX_BODY_BYTES);
+            truncated = true;
+            break;
+        }
     }
     let encoding = headers.iter().find_map(|(name, value)| {
         name.eq_ignore_ascii_case("content-encoding")
@@ -225,6 +231,7 @@ async fn request_page(
         screenshot: None,
         pdf: None,
         js_result: None,
+        truncated,
     ..FetchedPage::default()
     })
 }

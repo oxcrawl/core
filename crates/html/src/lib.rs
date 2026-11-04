@@ -8,6 +8,6 @@ mod filter;
 mod process;
 mod token;
 
-pub use coding::{decode_full, BrotliDecoder, DecodeError, ZstdDecoder};
+pub use coding::{BrotliDecoder, DecodeError, ZstdDecoder, decode_full};
 pub use process::HtmlProcessor;
-pub use token::{tokenize, Tok};
+pub use token::{Tok, tokenize};

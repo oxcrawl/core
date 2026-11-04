@@ -1,3 +1,4 @@
+use crawl4rs_core::MAX_BODY_BYTES;
 use crawl4rs_html::{BrotliDecoder, ZstdDecoder};
 use crawl4rs_simd::{harvest_urls, parse_response_head, HttpVersion};
 use flate2::write::{DeflateDecoder, GzDecoder};
@@ -35,6 +36,7 @@ pub struct Http1 {
     emitted: usize,
     pub decoded: Vec<u8>,
     pub done: bool,
+    pub truncated: bool,
     pub early_links: Vec<String>,
     carry: Vec<u8>,
     prefetch: bool,
@@ -58,6 +60,7 @@ impl Http1 {
             emitted: 0,
             decoded: Vec::new(),
             done: false,
+            truncated: false,
             early_links: Vec::new(),
             carry: Vec::new(),
             prefetch,
@@ -90,7 +93,7 @@ impl Http1 {
     /// HTTP/1.0 stays open only when the peer sent `Connection: keep-alive`.
     /// A body that runs until EOF has already consumed the connection.
     pub fn reusable(&self) -> bool {
-        if !self.parsed || matches!(self.mode, BodyMode::UntilEof) {
+        if self.truncated || !self.parsed || matches!(self.mode, BodyMode::UntilEof) {
             return false;
         }
         connection_reusable(self.version, &self.headers)
@@ -103,6 +106,18 @@ impl Http1 {
         if matches!(self.mode, BodyMode::UntilEof) || !self.parsed {
             self.finish_coding();
             self.done = self.parsed;
+        }
+    }
+
+    /// `Content-Length` or chunked framing ended before the body was finished.
+    pub fn incomplete(&self) -> bool {
+        if !self.parsed || self.done {
+            return false;
+        }
+        match self.mode {
+            BodyMode::Length(n) => self.got < n,
+            BodyMode::Chunked => !self.chunk_done,
+            BodyMode::UntilEof | BodyMode::Unknown => false,
         }
     }
 
@@ -218,6 +233,9 @@ impl Http1 {
     }
 
     fn emit(&mut self, plain: &[u8]) {
+        if self.truncated {
+            return;
+        }
         match &mut self.coding {
             Coding::Identity => self.decoded.extend_from_slice(plain),
             Coding::Gzip(dec) => {
@@ -254,6 +272,15 @@ impl Http1 {
             let slice = &self.decoded[start..];
             self.early_links.extend(harvest_urls(slice, &mut self.carry));
         }
+        self.clip();
+    }
+
+    fn clip(&mut self) {
+        if self.decoded.len() > MAX_BODY_BYTES {
+            self.decoded.truncate(MAX_BODY_BYTES);
+            self.truncated = true;
+            self.done = true;
+        }
     }
 
     fn finish_coding(&mut self) {
@@ -288,6 +315,7 @@ impl Http1 {
         if self.prefetch {
             self.early_links.extend(harvest_urls(&self.decoded, &mut self.carry));
         }
+        self.clip();
     }
 }
 
@@ -356,6 +384,24 @@ mod tests {
         let mut http = Http1::new(false);
         http.push(raw);
         http
+    }
+
+    #[test]
+    fn short_content_length_stays_incomplete() {
+        let mut http = Http1::new(false);
+        http.push(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc");
+        assert!(!http.done);
+        assert!(http.incomplete());
+        http.eof();
+        assert!(http.incomplete());
+        assert!(!http.done);
+    }
+
+    #[test]
+    fn full_content_length_is_complete() {
+        let http = push(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        assert!(http.done);
+        assert!(!http.incomplete());
     }
 
     #[test]

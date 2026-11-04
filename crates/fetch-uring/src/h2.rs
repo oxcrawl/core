@@ -2,6 +2,7 @@
 //! The io_uring shard pushes socket bytes in and pulls frames out. No futures.
 //! Several streams share the connection HPACK encoder and decoder.
 
+use crawl4rs_core::MAX_BODY_BYTES;
 use crawl4rs_html::decode_full;
 use hpack::{Decoder, Encoder};
 use std::collections::HashMap;
@@ -26,6 +27,7 @@ struct StreamState {
     body_decoded: bool,
     stream_taken: usize,
     error: Option<String>,
+    truncated: bool,
 }
 
 impl StreamState {
@@ -40,6 +42,7 @@ impl StreamState {
             body_decoded: false,
             stream_taken: 0,
             error: None,
+            truncated: false,
         }
     }
 }
@@ -50,6 +53,7 @@ pub struct FinishedStream {
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
     pub error: Option<String>,
+    pub truncated: bool,
 }
 
 pub struct H2Machine {
@@ -60,6 +64,7 @@ pub struct H2Machine {
     pub headers: Vec<(String, String)>,
     pub headers_done: bool,
     pub stream_done: bool,
+    pub truncated: bool,
     pub goaway: bool,
     conn_error: Option<String>,
     decoder: Decoder<'static>,
@@ -81,6 +86,7 @@ impl H2Machine {
             headers: Vec::new(),
             headers_done: false,
             stream_done: false,
+            truncated: false,
             goaway: false,
             conn_error: None,
             decoder: Decoder::new(),
@@ -192,6 +198,7 @@ impl H2Machine {
                 headers: stream.headers,
                 body: stream.body,
                 error: stream.error,
+                truncated: stream.truncated,
             });
         }
         self.sync_focus();
@@ -237,7 +244,17 @@ impl H2Machine {
                         continue;
                     };
                     if let Some(state) = self.streams.get_mut(&stream) {
-                        state.body.extend_from_slice(data);
+                        if state.body.len() < MAX_BODY_BYTES {
+                            let room = MAX_BODY_BYTES - state.body.len();
+                            if data.len() > room {
+                                state.body.extend_from_slice(&data[..room]);
+                                state.truncated = true;
+                            } else {
+                                state.body.extend_from_slice(data);
+                            }
+                        } else {
+                            state.truncated = true;
+                        }
                         if flags & END_STREAM != 0 {
                             state.stream_done = true;
                         }
@@ -334,6 +351,7 @@ impl H2Machine {
             self.headers_done = state.headers_done;
             self.stream_done = state.stream_done;
             self.headers.clone_from(&state.headers);
+            self.truncated = state.truncated;
             if state.stream_done {
                 self.body.clone_from(&state.body);
             }

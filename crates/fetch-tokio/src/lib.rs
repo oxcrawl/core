@@ -122,12 +122,22 @@ impl TokioFetcher {
             .await
             .map_err(|err| CrawlError::fetch(err.to_string()))?
             .to_bytes();
-        let body = decode_full(encoding.as_deref(), &body).unwrap_or_else(|_| body.to_vec());
-        Ok(page_from(url, status, headers, body))
+        let mut body = decode_full(encoding.as_deref(), &body).unwrap_or_else(|_| body.to_vec());
+        let truncated = body.len() > crawl4rs_core::MAX_BODY_BYTES;
+        if truncated {
+            body.truncate(crawl4rs_core::MAX_BODY_BYTES);
+        }
+        Ok(page_from(url, status, headers, body, truncated))
     }
 }
 
-fn page_from(url: &str, status: u16, headers: Vec<(String, String)>, body: Vec<u8>) -> FetchedPage {
+fn page_from(
+    url: &str,
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+    truncated: bool,
+) -> FetchedPage {
     let set_cookies = headers
         .iter()
         .filter(|(name, _)| name.eq_ignore_ascii_case("set-cookie"))
@@ -144,6 +154,7 @@ fn page_from(url: &str, status: u16, headers: Vec<(String, String)>, body: Vec<u
         headers,
         body,
         set_cookies,
+        truncated,
         ..FetchedPage::default()
     }
 }
@@ -257,13 +268,16 @@ where
     }
     let mut buf = Vec::new();
     let mut tmp = [0u8; 8192];
+    let mut truncated = false;
     loop {
         let n = stream.read(&mut tmp).await.map_err(CrawlError::Io)?;
         if n == 0 {
             break;
         }
         buf.extend_from_slice(&tmp[..n]);
-        if buf.len() > 8 * 1024 * 1024 {
+        if buf.len() > crawl4rs_core::MAX_BODY_BYTES {
+            buf.truncate(crawl4rs_core::MAX_BODY_BYTES);
+            truncated = true;
             break;
         }
     }
@@ -283,7 +297,7 @@ where
             Some((name.trim().to_string(), value.trim().to_string()))
         })
         .collect();
-    Ok(page_from(target.as_str(), status, headers, body))
+    Ok(page_from(target.as_str(), status, headers, body, truncated))
 }
 
 /// Share the client across tasks.

@@ -3,7 +3,7 @@ use crawl4rs_core::{BrowserConfig, CrawlError, FetchRequest, FetchedPage, Fetche
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 use xxhash_rust::xxh3::xxh3_64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,13 +36,16 @@ struct Inner {
     slots: HashMap<u64, Slot>,
     next_id: u64,
     sessions: HashMap<String, u64>,
+    launching: usize,
 }
 
 pub struct BrowserPool {
     factory: Arc<dyn BrowserFactory>,
     inner: Mutex<Inner>,
+    returned: Notify,
     cold_ttl: Duration,
     hot_ttl: Duration,
+    max_sessions: usize,
 }
 
 impl BrowserPool {
@@ -53,9 +56,16 @@ impl BrowserPool {
                 slots: HashMap::new(),
                 next_id: 1,
                 sessions: HashMap::new(),
+                launching: 0,
             }),
+            returned: Notify::new(),
             cold_ttl: Duration::from_secs(30),
             hot_ttl: Duration::from_secs(180),
+            max_sessions: std::env::var("CRAWL4RS_BROWSERS")
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(4)
+                .max(1),
         })
     }
 
@@ -75,39 +85,55 @@ impl BrowserPool {
 
     pub async fn run(&self, req: &FetchRequest) -> Result<FetchedPage, CrawlError> {
         let sig = Self::signature(&req.browser);
-        let (id, mut session, hits, tier, session_id) = {
+        let (id, mut session, hits, tier, session_id) = loop {
             let mut inner = self.inner.lock().await;
-            let existing = req.session_id.as_ref().and_then(|session_id| {
-                inner
-                    .sessions
-                    .get(session_id)
-                    .copied()
-                    .filter(|id| inner.slots.contains_key(id))
-            });
-            let reusable = inner
-                .slots
-                .iter()
-                .find(|(_, slot)| slot.sig == sig && slot.session_id.is_none())
-                .map(|(id, _)| *id);
-            let id = if let Some(id) = existing.or(reusable) {
-                id
-            } else {
-                self.launch_locked(&mut inner, &sig, req).await?
-            };
-            let mut slot = inner.slots.remove(&id).expect("slot");
-            slot.hits += 1;
-            slot.last = Instant::now();
-            if slot.tier != Tier::Permanent && slot.hits >= 3 {
-                slot.tier = Tier::Hot;
+            self.evict_locked(&mut inner, Instant::now());
+            if let Some(ready) = checkout(&mut inner, req, sig) {
+                break ready;
             }
-            if let Some(session_id) = &req.session_id {
-                slot.session_id = Some(session_id.clone());
-                inner.sessions.insert(session_id.clone(), id);
+            if inner.slots.len() + inner.launching < self.max_sessions {
+                inner.launching += 1;
+                drop(inner);
+                let launched = self.factory.launch(&req.browser).await;
+                let mut inner = self.inner.lock().await;
+                inner.launching = inner.launching.saturating_sub(1);
+                let session = match launched {
+                    Ok(session) => session,
+                    Err(err) => {
+                        self.returned.notify_waiters();
+                        return Err(err);
+                    }
+                };
+                let id = inner.next_id;
+                inner.next_id += 1;
+                let tier = if inner.slots.is_empty() {
+                    Tier::Permanent
+                } else {
+                    Tier::Cold
+                };
+                inner.slots.insert(
+                    id,
+                    Slot {
+                        sig,
+                        hits: 0,
+                        tier,
+                        last: Instant::now(),
+                        session_id: None,
+                        session,
+                    },
+                );
+                if let Some(ready) = checkout(&mut inner, req, sig) {
+                    break ready;
+                }
+                self.returned.notify_waiters();
+                continue;
             }
-            let hits = slot.hits;
-            let tier = slot.tier;
-            let session_id = slot.session_id.clone();
-            (id, slot.session, hits, tier, session_id)
+            let waiter = self.returned.notified();
+            if let Some(ready) = checkout(&mut inner, req, sig) {
+                break ready;
+            }
+            drop(inner);
+            waiter.await;
         };
         let page = session.go(req).await;
         let mut inner = self.inner.lock().await;
@@ -122,31 +148,11 @@ impl BrowserPool {
                 session,
             },
         );
+        self.returned.notify_waiters();
         page
     }
 
-    async fn launch_locked(&self, inner: &mut Inner, sig: &u64, req: &FetchRequest) -> Result<u64, CrawlError> {
-        let session = self.factory.launch(&req.browser).await?;
-        let id = inner.next_id;
-        inner.next_id += 1;
-        let tier = if inner.slots.is_empty() { Tier::Permanent } else { Tier::Cold };
-        let sig = *sig;
-        inner.slots.insert(
-            id,
-            Slot {
-                sig,
-                hits: 0,
-                tier,
-                last: Instant::now(),
-                session_id: None,
-                session,
-            },
-        );
-        Ok(id)
-    }
-
-    pub async fn evict(&self, now: Instant) {
-        let mut inner = self.inner.lock().await;
+    fn evict_locked(&self, inner: &mut Inner, now: Instant) {
         let stale: Vec<u64> = inner
             .slots
             .iter()
@@ -156,11 +162,7 @@ impl BrowserPool {
                     Tier::Hot => now.duration_since(slot.last) < self.hot_ttl,
                     Tier::Cold => now.duration_since(slot.last) < self.cold_ttl,
                 };
-                if keep {
-                    None
-                } else {
-                    Some(*id)
-                }
+                if keep { None } else { Some(*id) }
             })
             .collect();
         for id in stale {
@@ -172,6 +174,12 @@ impl BrowserPool {
         }
     }
 
+    pub async fn evict(&self, now: Instant) {
+        let mut inner = self.inner.lock().await;
+        self.evict_locked(&mut inner, now);
+        self.returned.notify_waiters();
+    }
+
     pub async fn tier_of_sig(&self, sig: u64) -> Option<Tier> {
         let inner = self.inner.lock().await;
         inner.slots.values().find(|s| s.sig == sig).map(|s| s.tier)
@@ -180,6 +188,37 @@ impl BrowserPool {
     pub async fn len(&self) -> usize {
         self.inner.lock().await.slots.len()
     }
+}
+
+fn checkout(
+    inner: &mut Inner,
+    req: &FetchRequest,
+    sig: u64,
+) -> Option<(u64, Box<dyn BrowserSession>, u32, Tier, Option<String>)> {
+    let existing = req.session_id.as_ref().and_then(|session_id| {
+        inner
+            .sessions
+            .get(session_id)
+            .copied()
+            .filter(|id| inner.slots.contains_key(id))
+    });
+    let reusable = inner
+        .slots
+        .iter()
+        .find(|(_, slot)| slot.sig == sig && slot.session_id.is_none())
+        .map(|(id, _)| *id);
+    let id = existing.or(reusable)?;
+    let mut slot = inner.slots.remove(&id)?;
+    slot.hits += 1;
+    slot.last = Instant::now();
+    if slot.tier != Tier::Permanent && slot.hits >= 3 {
+        slot.tier = Tier::Hot;
+    }
+    if let Some(session_id) = &req.session_id {
+        slot.session_id = Some(session_id.clone());
+        inner.sessions.insert(session_id.clone(), id);
+    }
+    Some((id, slot.session, slot.hits, slot.tier, slot.session_id))
 }
 
 pub struct BrowserFetcher {

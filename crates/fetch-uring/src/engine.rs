@@ -7,7 +7,7 @@
 use crate::h2::H2Machine;
 use base64::Engine;
 use crate::http1::{build_request, Http1};
-use crate::ktls::{offload_aes128_gcm, probe as ktls_probe, Aes128GcmMaterial, TLS_RX, TLS_TX};
+use crate::ktls::probe as ktls_probe;
 use async_trait::async_trait;
 use crawl4rs_core::{CrawlError, FetchRequest, FetchedPage, Fetcher};
 use crawl4rs_simd::xxh3;
@@ -33,9 +33,32 @@ const OP_CANCEL: u8 = 6;
 const OP_PROVIDE: u8 = 7;
 const OP_RECV_MULTI: u8 = 8;
 const OP_SEND_ZC: u8 = 9;
-const HOST_CAP: u32 = 8;
 const SEND_BUFS: usize = 32;
 const SEND_LEN: usize = 16 * 1024;
+const IDLE_TTL: std::time::Duration = std::time::Duration::from_secs(15);
+const IDLE_PER_HOST: usize = 4;
+
+fn host_cap() -> u32 {
+    static CAP: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("CRAWL4RS_HOST_CAP")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(32)
+            .max(1)
+    })
+}
+
+fn streams_per_conn() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("CRAWL4RS_STREAMS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(8)
+            .clamp(1, 8)
+    })
+}
 
 fn pack(slot: u32, generation: u16, op: u8) -> u64 {
     ((op as u64) << 48) | ((generation as u64) << 32) | (slot as u64)
@@ -56,6 +79,8 @@ struct Job {
     method: String,
     body: Vec<u8>,
     proxy: Option<crawl4rs_core::ProxyConfig>,
+    /// Resolved on the Tokio side so the shard thread never calls getaddrinfo.
+    proxy_addr: Option<SocketAddr>,
     prefetch: bool,
     h2c: bool,
     deadline: Instant,
@@ -80,6 +105,7 @@ struct Pooled {
     fd: RawFd,
     tls: Option<rustls::ClientConnection>,
     h2: Option<H2Machine>,
+    idle_since: Instant,
 }
 
 struct Conn {
@@ -241,7 +267,7 @@ pub fn default_tls_config() -> Arc<ClientConfig> {
         .with_no_client_auth();
     // Offer h2 first. A server that only speaks HTTP/1.1 selects that protocol,
     // or omits ALPN, and the connection stays on the keep-alive path.
-    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     config.resumption = rustls::client::Resumption::store(std::sync::Arc::new(
         rustls::client::ClientSessionMemoryCache::new(256),
     ));
@@ -302,9 +328,10 @@ impl Drop for UringEngine {
 
 #[async_trait]
 impl Fetcher for UringEngine {
-    async fn fetch(&self, req: FetchRequest) -> Result<FetchedPage, CrawlError> {
+    async fn fetch(&self, mut req: FetchRequest) -> Result<FetchedPage, CrawlError> {
         let mut current = req.url.clone();
         for _hop in 0..5 {
+            req.url = current.clone();
             let url = Url::parse(&current).map_err(|err| CrawlError::InvalidUrl(err.to_string()))?;
             if url.scheme() != "http" && url.scheme() != "https" {
                 return Err(CrawlError::InvalidUrl(current));
@@ -328,6 +355,8 @@ impl Fetcher for UringEngine {
                 self.roundtrip(&req, url, addrs).await?
             };
             if let Some(next) = crawl4rs_core::redirect_location(page.status, &page.headers, &current) {
+                let cookies = crawl4rs_core::response_set_cookies(&page.headers);
+                req.carry_same_host_cookies(&current, &next, &cookies);
                 current = next;
                 continue;
             }
@@ -360,6 +389,10 @@ impl UringEngine {
             deadline: Instant::now() + req.timeout,
             reply: tx,
             coalesce: true,
+            proxy_addr: match req.proxy.as_ref() {
+                Some(proxy) => Some(self.resolve_proxy(proxy).await?),
+                None => None,
+            },
         };
         let sender = self.shards[idx]
             .tx
@@ -379,6 +412,24 @@ impl UringEngine {
         rx.await
             .map_err(|_| CrawlError::fetch("uring reply dropped"))?
     }
+
+    async fn resolve_proxy(&self, proxy: &crawl4rs_core::ProxyConfig) -> Result<SocketAddr, CrawlError> {
+        let url = if proxy.server.contains("://") {
+            Url::parse(&proxy.server).map_err(|err| CrawlError::InvalidUrl(err.to_string()))?
+        } else {
+            Url::parse(&format!("http://{}", proxy.server))
+                .map_err(|err| CrawlError::InvalidUrl(err.to_string()))?
+        };
+        let host = url
+            .host_str()
+            .ok_or_else(|| CrawlError::fetch("proxy has no host"))?;
+        let port = url.port_or_known_default().unwrap_or(80);
+        let addrs = self.dns.resolve(host, port).await?;
+        addrs
+            .into_iter()
+            .next()
+            .ok_or_else(|| CrawlError::fetch("proxy dns returned no address"))
+    }
 }
 
 fn shard_main(id: usize, rx: Receiver<Job>, wake: RawFd, sqpoll: bool, tls: Arc<ClientConfig>) {
@@ -389,7 +440,10 @@ fn shard_main(id: usize, rx: Receiver<Job>, wake: RawFd, sqpoll: bool, tls: Arc<
         }
     }
     let ring = match open_ring(512, sqpoll) {
-        Ok(ring) => ring,
+        Ok(ring) => {
+            enable_napi(&ring);
+            ring
+        }
         Err(err) => {
             tracing::error!(%err, "io_uring setup failed");
             while let Ok(job) = rx.recv() {
@@ -427,7 +481,9 @@ fn shard_main(id: usize, rx: Receiver<Job>, wake: RawFd, sqpoll: bool, tls: Arc<
         shutdown_spins: 0,
     };
     shard.provided = setup_buffers(&mut shard);
+    advise_large(shard.buffers.as_mut_ptr(), shard.buffers.len());
     shard.zc_send = setup_send_buffers(&mut shard);
+    advise_large(shard.send_slab.as_mut_ptr(), shard.send_slab.len());
     arm_wake(&mut shard);
     arm_timeout(&mut shard);
     loop {
@@ -498,6 +554,27 @@ fn shard_main(id: usize, rx: Receiver<Job>, wake: RawFd, sqpoll: bool, tls: Arc<
         }
     }
     let _ = shard.id;
+}
+
+fn enable_napi(ring: &IoUring) {
+    // Linux 6.9+: the shard thread busy-polls the NIC napi context instead of
+    // waiting for an interrupt between completions. Failure leaves the ring
+    // on the normal interrupt path.
+    let mut napi = types::Napi::new()
+        .set_busy_poll_timeout(50)
+        .set_prefer_busy_poll(true)
+        .set_tracking(types::NapiTracking::Dynamic);
+    let _ = ring.submitter().register_napi(&mut napi);
+}
+
+fn advise_large(ptr: *mut u8, len: usize) {
+    if ptr.is_null() || len < 256 * 1024 {
+        return;
+    }
+    unsafe {
+        libc::madvise(ptr as *mut libc::c_void, len, libc::MADV_HUGEPAGE);
+        libc::madvise(ptr as *mut libc::c_void, len, libc::MADV_COLLAPSE);
+    }
 }
 
 fn open_ring(entries: u32, sqpoll: bool) -> io::Result<IoUring> {
@@ -616,7 +693,7 @@ fn pump_pending(shard: &mut Shard) {
     while let Some(job) = shard.pending.pop_front() {
         let host_key = pool_key(&job.url, job.h2c);
         let inflight = shard.host_inflight.get(&host_key).copied().unwrap_or(0);
-        if inflight >= HOST_CAP {
+        if inflight >= host_cap() {
             deferred.push_back(job);
             continue;
         }
@@ -796,8 +873,8 @@ fn start_job(shard: &mut Shard, job: Job) -> io::Result<()> {
         plain_send: false,
     };
     // Proxy dials the proxy address instead. Rebuild when a proxy is set.
-    if let Some(proxy) = &job.proxy {
-        if let Some(addr) = proxy_addr(proxy) {
+    if job.proxy.is_some() {
+        if let Some(addr) = job.proxy_addr {
             unsafe { libc::close(conn.fd) };
             if conn.alt_fd >= 0 {
                 unsafe { libc::close(conn.alt_fd) };
@@ -872,19 +949,6 @@ fn nudge_second_dial(shard: &mut Shard) {
     }
 }
 
-fn proxy_addr(proxy: &crawl4rs_core::ProxyConfig) -> Option<SocketAddr> {
-    let url = if proxy.server.contains("://") {
-        Url::parse(&proxy.server).ok()?
-    } else {
-        Url::parse(&format!("http://{}", proxy.server)).ok()?
-    };
-    let host = url.host_str()?;
-    let port = url.port_or_known_default().unwrap_or(80);
-    (host, port).to_socket_addrs().ok()?.next()
-}
-
-use std::net::ToSocketAddrs;
-
 fn enable_fastopen(fd: RawFd) -> bool {
     let on: libc::c_int = 1;
     unsafe {
@@ -937,6 +1001,7 @@ fn dial(addr: SocketAddr) -> io::Result<(RawFd, SockAddr)> {
     let sock = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
     sock.set_nonblocking(true)?;
     sock.set_tcp_nodelay(true)?;
+    tune_tcp(sock.as_raw_fd());
     // A large receive window lets the server put a small page in the first
     // flight. The default autotune window starts too small and the next
     // flight waits out a full RTT.
@@ -947,6 +1012,40 @@ fn dial(addr: SocketAddr) -> io::Result<(RawFd, SockAddr)> {
     quickack(fd);
     let fd = sock.into_raw_fd();
     Ok((fd, sa))
+}
+
+fn tune_tcp(fd: RawFd) {
+    let one: libc::c_int = 1;
+    let lowat: libc::c_int = 16 * 1024;
+    let len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    unsafe {
+        // Linux 4.2. connect() picks the ephemeral port, so a crawler opening
+        // many sockets does not serialize on the bind hash.
+        libc::setsockopt(
+            fd,
+            libc::IPPROTO_IP,
+            libc::IP_BIND_ADDRESS_NO_PORT,
+            &one as *const libc::c_int as *const libc::c_void,
+            len,
+        );
+        libc::setsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_NOTSENT_LOWAT,
+            &lowat as *const libc::c_int as *const libc::c_void,
+            len,
+        );
+        // BBR is available without extra privileges on current kernels. A
+        // missing module leaves the socket on the default congestion control.
+        let algo = b"bbr";
+        libc::setsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_CONGESTION,
+            algo.as_ptr() as *const libc::c_void,
+            algo.len() as libc::socklen_t,
+        );
+    }
 }
 
 fn quickack(fd: RawFd) {
@@ -1063,6 +1162,7 @@ fn handle_cqe(shard: &mut Shard, ud: u64, result: i32, flags: u32) {
     }
     if op == OP_TIMEOUT {
         shard.timeout_armed = false;
+        evict_idle(shard);
         return;
     }
     if op == OP_PROVIDE || slot == u32::MAX {
@@ -1267,8 +1367,6 @@ fn after_tcp(shard: &mut Shard, slot: u32) {
 /// Parallel requests share a handshake, but not one congestion window.
 /// Two streams ride the connection that is already opening. The rest dial
 /// another socket, so four large pages are not stuck behind a single download.
-const STREAMS_PER_CONN: usize = 2;
-
 fn conn_load(conn: &Conn) -> usize {
     usize::from(conn.reply.is_some()) + conn.h2_live.len() + conn.h2_queue.len()
 }
@@ -1279,7 +1377,7 @@ fn h2_slot(shard: &Shard, host_key: &str, h2c: bool) -> Option<u32> {
         if conn.host_key != host_key
             || conn.saw_eof
             || conn.phase == Phase::Done
-            || conn_load(conn) >= STREAMS_PER_CONN
+            || conn_load(conn) >= streams_per_conn()
         {
             return None;
         }
@@ -1650,7 +1748,13 @@ fn on_recv(shard: &mut Shard, slot: u32, n: usize, flags: u32) {
         }
         if conn.h2.is_none() {
             conn.http.eof();
-            if conn.http.parsed {
+            if conn.http.incomplete() {
+                fail(
+                    shard,
+                    slot,
+                    io::Error::new(io::ErrorKind::UnexpectedEof, "truncated body"),
+                );
+            } else if conn.http.parsed {
                 complete(shard, slot);
             } else {
                 fail(shard, slot, io::Error::new(io::ErrorKind::UnexpectedEof, "eof"));
@@ -1748,8 +1852,12 @@ fn on_recv(shard: &mut Shard, slot: u32, n: usize, flags: u32) {
     };
     let phase = shard.conns[slot as usize].as_ref().unwrap().phase;
     if phase == Phase::Tls && handshake_done {
-        maybe_ktls(shard, slot);
-        let conn = shard.conns[slot as usize].as_mut().unwrap();
+        if maybe_ktls(shard, slot) {
+            return;
+        }
+        let Some(conn) = shard.conns[slot as usize].as_mut() else {
+            return;
+        };
         conn.phase = Phase::Body;
         if conn.h2.is_none() && !conn.http.parsed {
             if let Err(err) = begin_request(conn) {
@@ -1768,21 +1876,70 @@ fn on_recv(shard: &mut Shard, slot: u32, n: usize, flags: u32) {
     }
 }
 
-fn maybe_ktls(shard: &mut Shard, slot: u32) {
+/// Returns true when the connection was failed and the caller must stop.
+fn maybe_ktls(shard: &mut Shard, slot: u32) -> bool {
     if std::env::var("CRAWL4RS_KTLS").ok().as_deref() != Some("1") || !ktls_probe() {
-        return;
+        return false;
     }
-    // rustls keeps the traffic keys. Until secret_extraction is wired for this
-    // build, a deliberate offload with the live socket is attempted only when the
-    // caller exported material through the environment-free probe path. The
-    // handshake itself stays in rustls, which uses aws-lc-rs SIMD AES.
-    let _ = (shard, slot, TLS_TX, TLS_RX, Aes128GcmMaterial {
-        key: [0; 16],
-        salt: [0; 4],
-        iv: [0; 8],
-        seq: 0,
-    });
-    let _ = offload_aes128_gcm;
+    let Some(conn) = shard.conns[slot as usize].as_mut() else {
+        return true;
+    };
+    if conn.ktls || conn.tls.is_none() {
+        return false;
+    }
+    if conn
+        .tls
+        .as_ref()
+        .is_some_and(|tls| tls.wants_write() || tls.is_handshaking())
+    {
+        return false;
+    }
+    let alpn_h2 = conn.tls.as_ref().and_then(|tls| tls.alpn_protocol()) == Some(b"h2");
+    let fd = conn.fd;
+    let Some(tls) = conn.tls.take() else {
+        return false;
+    };
+    match crate::ktls::take_offload(fd, tls) {
+        Ok(()) => {
+            let Some(conn) = shard.conns[slot as usize].as_mut() else {
+                return true;
+            };
+            conn.ktls = true;
+            if alpn_h2 && conn.h2.is_none() {
+                conn.h2 = Some(H2Machine::new());
+            }
+            false
+        }
+        Err(err) => {
+            fail(shard, slot, err);
+            true
+        }
+    }
+}
+
+fn evict_idle(shard: &mut Shard) {
+    let now = Instant::now();
+    let hosts: Vec<String> = shard.pool.keys().cloned().collect();
+    for host in hosts {
+        let Some(mut pooled) = shard.pool.remove(&host) else {
+            continue;
+        };
+        while pooled.len() > IDLE_PER_HOST {
+            let item = pooled.remove(0);
+            unsafe { libc::close(item.fd) };
+        }
+        let mut kept = Vec::new();
+        for item in pooled {
+            if now.duration_since(item.idle_since) > IDLE_TTL {
+                unsafe { libc::close(item.fd) };
+            } else {
+                kept.push(item);
+            }
+        }
+        if !kept.is_empty() {
+            shard.pool.insert(host, kept);
+        }
+    }
 }
 
 fn accept_plain(shard: &mut Shard, slot: u32, plain: &[u8]) {
@@ -1902,6 +2059,7 @@ fn take_h2_reply(shard: &mut Shard, slot: u32, stream: crate::h2::FinishedStream
             screenshot: None,
             pdf: None,
             js_result: None,
+            truncated: stream.truncated,
         ..FetchedPage::default()
         })
     };
@@ -1925,13 +2083,14 @@ fn finish_page(shard: &mut Shard, slot: u32, replaced: Option<Vec<u8>>) {
     let Some(conn) = shard.conns[slot as usize].as_mut() else {
         return;
     };
-    let (status, headers, mut body, early, protocol_reuse) = if let Some(h2) = conn.h2.as_ref() {
+    let (status, headers, mut body, early, protocol_reuse, truncated) = if let Some(h2) = conn.h2.as_ref() {
         (
             h2.status,
             h2.headers.clone(),
             h2.body.clone(),
             Vec::new(),
-            h2.can_reuse(),
+            h2.can_reuse() && !h2.truncated,
+            h2.truncated,
         )
     } else {
         (
@@ -1940,11 +2099,13 @@ fn finish_page(shard: &mut Shard, slot: u32, replaced: Option<Vec<u8>>) {
             conn.http.decoded.clone(),
             conn.http.early_links.clone(),
             conn.http.reusable(),
+            conn.http.truncated,
         )
     };
     if let Some(body2) = replaced {
         body = body2;
     }
+    let set_cookies = crawl4rs_core::response_set_cookies(&headers);
     let page = FetchedPage {
         url: conn.url.to_string(),
         final_url: conn.url.to_string(),
@@ -1955,7 +2116,9 @@ fn finish_page(shard: &mut Shard, slot: u32, replaced: Option<Vec<u8>>) {
         screenshot: None,
         pdf: None,
         js_result: None,
-    ..FetchedPage::default()
+        set_cookies,
+        truncated,
+        ..FetchedPage::default()
     };
     // Do not answer until the socket is back in the pool. A multishot recv is
     // still posted; the caller would dial again before this fd can be reused.
@@ -1982,7 +2145,12 @@ fn finish_page(shard: &mut Shard, slot: u32, replaced: Option<Vec<u8>>) {
         conn.fd = -1;
         let tls = conn.tls.take();
         let h2 = conn.h2.take();
-        shard.pool.entry(host_key).or_default().push(Pooled { fd, tls, h2 });
+        shard.pool.entry(host_key).or_default().push(Pooled {
+            fd,
+            tls,
+            h2,
+            idle_since: Instant::now(),
+        });
     }
     if conn.pool_on_idle {
         if let Some(reply) = reply {
@@ -2013,7 +2181,12 @@ fn park_if_pooled(shard: &mut Shard, slot: u32) {
     conn.fd = -1;
     let tls = conn.tls.take();
     let h2 = conn.h2.take();
-    shard.pool.entry(host_key).or_default().push(Pooled { fd, tls, h2 });
+    shard.pool.entry(host_key).or_default().push(Pooled {
+        fd,
+        tls,
+        h2,
+        idle_since: Instant::now(),
+    });
     flush_held(conn);
 }
 

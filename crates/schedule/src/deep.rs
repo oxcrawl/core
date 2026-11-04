@@ -4,14 +4,18 @@ use crawl4rs_core::CrawlResult;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::{HashSet, VecDeque};
-use std::fs;
-use tokio::sync::mpsc::UnboundedSender;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::PathBuf;
+use tokio::sync::mpsc::Sender;
 use tokio::task::JoinHandle;
 use url::Url;
 
 const CHECKPOINT_EVERY: usize = 16;
 /// Best-first stays inside a small window so a high score is not buried behind a wide fan-out.
 const SCORE_WINDOW: usize = 8;
+/// Hot frontier. Anything past this is appended to the spill file.
+const FRONTIER_RAM: usize = 4096;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Checkpoint {
@@ -52,13 +56,36 @@ impl Ord for Item {
     }
 }
 
+impl Item {
+    fn from_queued(item: Queued) -> Self {
+        Self {
+            score_bits: item.score.to_bits() ^ (1u64 << 63),
+            depth: item.depth,
+            url: item.url,
+        }
+    }
+
+    fn into_queued(self) -> Queued {
+        Queued {
+            url: self.url,
+            depth: self.depth,
+            score: f64::from_bits(self.score_bits ^ (1u64 << 63)),
+        }
+    }
+}
+
 pub async fn deep_crawl(
     pipeline: &Pipeline,
     start: &str,
     cfg: CrawlerRunConfig,
-    tx: Option<UnboundedSender<CrawlResult>>,
+    tx: Option<Sender<CrawlResult>>,
 ) -> Vec<CrawlResult> {
     let deep = cfg.deep.clone().unwrap_or_default();
+    if !deep.resume {
+        if let Some(path) = &deep.checkpoint_path {
+            let _ = OpenOptions::new().create(true).write(true).truncate(true).open(path);
+        }
+    }
     let matcher = if deep.keywords.is_empty() {
         None
     } else {
@@ -69,20 +96,32 @@ pub async fn deep_crawl(
     let mut bfs = VecDeque::new();
     let mut dfs = Vec::new();
     let mut best = std::collections::BinaryHeap::new();
-    if deep.resume {
+    let spill_path = deep
+        .checkpoint_path
+        .as_ref()
+        .map(|path| PathBuf::from(format!("{path}.spill")))
+        .unwrap_or_else(|| {
+            std::env::temp_dir().join(format!("crawl4rs-frontier-{}", std::process::id()))
+        });
+    let mut spill = if deep.resume {
         if let Some(path) = &deep.checkpoint_path {
-            if let Ok(text) = fs::read_to_string(path) {
-                if let Ok(saved) = serde_json::from_str::<Checkpoint>(&text) {
-                    visited.extend(saved.visited);
-                    for item in saved.queue {
-                        push_strategy(&deep.strategy, &mut bfs, &mut dfs, &mut best, item.url, item.depth, item.score);
-                    }
+            if let Some(saved) = load_checkpoint(path) {
+                visited.extend(saved.visited);
+                for item in saved.queue {
+                    push_hot(&deep.strategy, &mut bfs, &mut dfs, &mut best, item);
                 }
+                crate::spill::Spill::resume(spill_path, saved.spill_pos)
+            } else {
+                crate::spill::Spill::open(spill_path, deep.checkpoint_path.is_none())
             }
+        } else {
+            crate::spill::Spill::open(spill_path, true)
         }
-    }
-    if visited.is_empty() && bfs.is_empty() && dfs.is_empty() && best.is_empty() {
-        push_strategy(&deep.strategy, &mut bfs, &mut dfs, &mut best, strip_fragment(start), 0, 1.0);
+    } else {
+        crate::spill::Spill::open(spill_path, deep.checkpoint_path.is_none())
+    };
+    if visited.is_empty() && bfs.is_empty() && dfs.is_empty() && best.is_empty() && spill.pending() == 0 {
+        push_strategy(&deep.strategy, &mut bfs, &mut dfs, &mut best, &mut spill, strip_fragment(start), 0, 1.0);
         if deep.seed_sitemap {
             if let Ok(origin) = Url::parse(start) {
                 let origin = format!("{}://{}", origin.scheme(), origin.host_str().unwrap_or(""));
@@ -92,7 +131,7 @@ pub async fn deep_crawl(
                         if url == strip_fragment(start) {
                             continue;
                         }
-                        push_strategy(&deep.strategy, &mut bfs, &mut dfs, &mut best, url, 1, 0.5);
+                        push_strategy(&deep.strategy, &mut bfs, &mut dfs, &mut best, &mut spill, url, 1, 0.5);
                     }
                 }
             }
@@ -101,14 +140,17 @@ pub async fn deep_crawl(
     let mut inflight_meta: Vec<Queued> = Vec::new();
     let mut inflight: Vec<JoinHandle<CrawlResult>> = Vec::new();
     let mut since_checkpoint = 0usize;
+    let mut completed = 0usize;
+    let mut fresh_visits = Vec::new();
+    let keep_results = tx.is_none();
     loop {
-        if results.len() >= deep.max_pages {
+        if completed >= deep.max_pages {
             abort_handles(&mut inflight);
             inflight_meta.clear();
             break;
         }
         let cap = window_cap(&deep.strategy, pipeline.memory.limit());
-        while results.len() + inflight.len() < deep.max_pages && inflight.len() < cap {
+        while completed + inflight.len() < deep.max_pages && inflight.len() < cap {
             if matches!(deep.strategy, DeepStrategy::Bfs) {
                 if let (Some(front), Some(oldest)) = (bfs.front(), inflight_meta.first()) {
                     if front.depth != oldest.depth {
@@ -116,7 +158,7 @@ pub async fn deep_crawl(
                     }
                 }
             }
-            let Some(item) = pop_strategy(&deep.strategy, &mut bfs, &mut dfs, &mut best) else {
+            let Some(item) = pop_strategy(&deep.strategy, &mut bfs, &mut dfs, &mut best, &mut spill) else {
                 break;
             };
             if item.depth > deep.max_depth || !visited.insert(item.url.clone()) {
@@ -147,9 +189,6 @@ pub async fn deep_crawl(
         };
         result.depth = item.depth;
         result.score = item.score;
-        if let Some(tx) = &tx {
-            let _ = tx.send(result.clone());
-        }
         if item.depth < deep.max_depth {
             let mut links = follow_links(&result, &deep, &matcher);
             for href in &result.early_links {
@@ -174,20 +213,31 @@ pub async fn deep_crawl(
                     &mut bfs,
                     &mut dfs,
                     &mut best,
+                    &mut spill,
                     href,
                     item.depth + 1,
                     score,
                 );
             }
         }
-        results.push(result);
+        fresh_visits.push(item.url.clone());
+        completed += 1;
+        if let Some(tx) = &tx {
+            if tx.send(result).await.is_err() {
+                abort_handles(&mut inflight);
+                break;
+            }
+        } else if keep_results {
+            results.push(result);
+        }
         since_checkpoint += 1;
         if since_checkpoint >= CHECKPOINT_EVERY {
-            save_checkpoint(&deep, &visited, &inflight_meta, &bfs, &dfs, &best);
+            write_checkpoint(&deep, &fresh_visits, &inflight_meta, &bfs, &dfs, &best, &spill);
+            fresh_visits.clear();
             since_checkpoint = 0;
         }
     }
-    save_checkpoint(&deep, &visited, &inflight_meta, &bfs, &dfs, &best);
+    write_checkpoint(&deep, &fresh_visits, &inflight_meta, &bfs, &dfs, &best, &spill);
     results
 }
 
@@ -214,27 +264,91 @@ fn abort_handles(handles: &mut Vec<JoinHandle<CrawlResult>>) {
     }
 }
 
-fn push_strategy(strategy: &DeepStrategy, bfs: &mut VecDeque<Queued>, dfs: &mut Vec<Queued>, best: &mut std::collections::BinaryHeap<Item>, url: String, depth: u32, score: f64) {
+fn push_hot(strategy: &DeepStrategy, bfs: &mut VecDeque<Queued>, dfs: &mut Vec<Queued>, best: &mut std::collections::BinaryHeap<Item>, item: Queued) {
     match strategy {
-        DeepStrategy::Bfs => bfs.push_back(Queued { url, depth, score }),
-        DeepStrategy::Dfs => dfs.push(Queued { url, depth, score }),
-        DeepStrategy::BestFirst => best.push(Item {
-            score_bits: score.to_bits() ^ (1u64 << 63),
-            depth,
-            url,
-        }),
+        DeepStrategy::Bfs => bfs.push_back(item),
+        DeepStrategy::Dfs => dfs.push(item),
+        DeepStrategy::BestFirst => best.push(Item::from_queued(item)),
     }
 }
 
-fn pop_strategy(strategy: &DeepStrategy, bfs: &mut VecDeque<Queued>, dfs: &mut Vec<Queued>, best: &mut std::collections::BinaryHeap<Item>) -> Option<Queued> {
+fn push_strategy(
+    strategy: &DeepStrategy,
+    bfs: &mut VecDeque<Queued>,
+    dfs: &mut Vec<Queued>,
+    best: &mut std::collections::BinaryHeap<Item>,
+    spill: &mut crate::spill::Spill,
+    url: String,
+    depth: u32,
+    score: f64,
+) {
+    let item = Queued { url, depth, score };
     match strategy {
-        DeepStrategy::Bfs => bfs.pop_front(),
-        DeepStrategy::Dfs => dfs.pop(),
-        DeepStrategy::BestFirst => best.pop().map(|item| Queued {
-            url: item.url,
-            depth: item.depth,
-            score: f64::from_bits(item.score_bits ^ (1u64 << 63)),
-        }),
+        DeepStrategy::Bfs => {
+            if spill.pending() > 0 || bfs.len() >= FRONTIER_RAM {
+                spill.push_all(std::slice::from_ref(&item));
+            } else {
+                bfs.push_back(item);
+            }
+        }
+        DeepStrategy::Dfs => {
+            dfs.push(item);
+            if dfs.len() > FRONTIER_RAM {
+                let overflow = dfs.len() - FRONTIER_RAM;
+                let cold: Vec<Queued> = dfs.drain(..overflow).collect();
+                spill.push_all(&cold);
+            }
+        }
+        DeepStrategy::BestFirst => {
+            best.push(Item::from_queued(item));
+            if best.len() > FRONTIER_RAM {
+                let mut all = std::mem::take(best).into_vec();
+                all.sort();
+                let overflow = all.len() - FRONTIER_RAM;
+                let cold: Vec<Queued> = all.drain(..overflow).map(Item::into_queued).collect();
+                spill.push_all(&cold);
+                *best = std::collections::BinaryHeap::from(all);
+            }
+        }
+    }
+}
+
+fn pop_strategy(
+    strategy: &DeepStrategy,
+    bfs: &mut VecDeque<Queued>,
+    dfs: &mut Vec<Queued>,
+    best: &mut std::collections::BinaryHeap<Item>,
+    spill: &mut crate::spill::Spill,
+) -> Option<Queued> {
+    match strategy {
+        DeepStrategy::Bfs => {
+            if let Some(item) = bfs.pop_front() {
+                return Some(item);
+            }
+            bfs.extend(spill.refill(FRONTIER_RAM));
+            bfs.pop_front()
+        }
+        DeepStrategy::Dfs => {
+            if let Some(item) = dfs.pop() {
+                return Some(item);
+            }
+            dfs.extend(spill.refill::<Queued>(FRONTIER_RAM));
+            dfs.pop()
+        }
+        DeepStrategy::BestFirst => {
+            if let Some(item) = best.pop() {
+                return Some(item.into_queued());
+            }
+            let top = spill.take_best(
+                FRONTIER_RAM,
+                |item: &Queued| item.score,
+                |item| serde_json::to_string(item).unwrap_or_default(),
+            );
+            for item in top {
+                best.push(Item::from_queued(item));
+            }
+            best.pop().map(Item::into_queued)
+        }
     }
 }
 
@@ -346,23 +460,70 @@ pub(crate) fn is_cdn_cgi(url: &str) -> bool {
     path.eq_ignore_ascii_case("/cdn-cgi") || path.to_ascii_lowercase().starts_with("/cdn-cgi/")
 }
 
-fn save_checkpoint(
+struct Loaded {
+    visited: Vec<String>,
+    queue: Vec<Queued>,
+    spill_pos: u64,
+}
+
+fn load_checkpoint(path: &str) -> Option<Loaded> {
+    let text = fs::read_to_string(path).ok()?;
+    if let Ok(saved) = serde_json::from_str::<Checkpoint>(&text) {
+        return Some(Loaded {
+            visited: saved.visited,
+            queue: saved.queue,
+            spill_pos: 0,
+        });
+    }
+    let mut visited = Vec::new();
+    let mut queue = Vec::new();
+    let mut spill_pos = 0u64;
+    for line in text.lines() {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        match value.get("op").and_then(|op| op.as_str()) {
+            Some("visit") => {
+                if let Some(url) = value.get("url").and_then(|url| url.as_str()) {
+                    visited.push(url.to_string());
+                }
+            }
+            Some("queue") => {
+                if let Some(items) = value.get("items") {
+                    if let Ok(parsed) = serde_json::from_value::<Vec<Queued>>(items.clone()) {
+                        queue = parsed;
+                    }
+                }
+                spill_pos = value.get("spill_pos").and_then(|n| n.as_u64()).unwrap_or(0);
+            }
+            _ => {}
+        }
+    }
+    if visited.is_empty() && queue.is_empty() {
+        None
+    } else {
+        Some(Loaded {
+            visited,
+            queue,
+            spill_pos,
+        })
+    }
+}
+
+fn write_checkpoint(
     deep: &crawl4rs_core::DeepCrawlConfig,
-    visited: &HashSet<String>,
+    fresh: &[String],
     inflight: &[Queued],
     bfs: &VecDeque<Queued>,
     dfs: &Vec<Queued>,
     best: &std::collections::BinaryHeap<Item>,
+    spill: &crate::spill::Spill,
 ) {
     let Some(path) = &deep.checkpoint_path else {
         return;
     };
-    let mut inflight_urls = HashSet::new();
     let mut queue = Vec::with_capacity(inflight.len() + bfs.len() + dfs.len() + best.len());
-    for item in inflight {
-        inflight_urls.insert(item.url.clone());
-        queue.push(item.clone());
-    }
+    queue.extend(inflight.iter().cloned());
     queue.extend(bfs.iter().cloned());
     queue.extend(dfs.iter().cloned());
     for item in best.iter() {
@@ -372,17 +533,22 @@ fn save_checkpoint(
             score: f64::from_bits(item.score_bits ^ (1u64 << 63)),
         });
     }
-    let saved = Checkpoint {
-        visited: visited
-            .iter()
-            .filter(|url| !inflight_urls.contains(*url))
-            .cloned()
-            .collect(),
-        queue,
+    let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) else {
+        return;
     };
-    if let Ok(text) = serde_json::to_string(&saved) {
-        let _ = fs::write(path, text);
+    for url in fresh {
+        let _ = writeln!(file, "{}", serde_json::json!({"op": "visit", "url": url}));
     }
+    let _ = writeln!(
+        file,
+        "{}",
+        serde_json::json!({
+            "op": "queue",
+            "items": queue,
+            "spill_pos": spill.read_pos(),
+        })
+    );
+    let _ = file.flush();
 }
 
 #[cfg(test)]
