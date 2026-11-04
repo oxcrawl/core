@@ -119,15 +119,12 @@ async fn main() {
     let started = Instant::now();
     let deep_pages = crawler.arun(HOME, cfg(&ua, Some(deep))).await;
     let deep_ms = started.elapsed().as_secs_f64() * 1000.0;
+    // Count both the requested URL and where it landed. An HTML redirect stub
+    // is still a sitemap page we fetched; its final URL is the real document.
     let deep_urls: Vec<String> = deep_pages
         .iter()
-        .map(|page| {
-            if page.final_url.is_empty() {
-                page.url.clone()
-            } else {
-                page.final_url.clone()
-            }
-        })
+        .flat_map(|page| [page.url.clone(), page.final_url.clone()])
+        .filter(|url| !url.is_empty())
         .collect();
 
     eprintln!("time crawl4ai");
@@ -158,13 +155,12 @@ async fn main() {
         .map(|pages| {
             pages
                 .iter()
-                .map(|page| {
-                    page["final_url"]
-                        .as_str()
+                .flat_map(|page| {
+                    [page["url"].as_str(), page["final_url"].as_str()]
+                        .into_iter()
+                        .flatten()
                         .filter(|url| !url.is_empty())
-                        .or_else(|| page["url"].as_str())
-                        .unwrap_or("")
-                        .to_string()
+                        .map(|url| url.to_string())
                 })
                 .collect::<Vec<_>>()
         })
