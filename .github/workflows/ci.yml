@@ -1,7 +1,7 @@
 name: CI
 
+# Pull requests only. A direct push does not start CI; the check runs while the PR is open, which is what gates the merge.
 on:
-  push:
   pull_request:
 
 concurrency:
@@ -24,14 +24,25 @@ env:
 jobs:
   build:
     name: build
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, crawl4rs]
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 1
       - uses: dtolnay/rust-toolchain@1.99.1
       - name: Install native build dependencies
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential cmake ccache mold
+        run: |
+          set -euo pipefail
+          if command -v apt-get >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends build-essential cmake ccache mold
+          elif command -v dnf >/dev/null 2>&1; then
+            sudo dnf install -y gcc gcc-c++ make cmake ccache mold
+          fi
+          command -v gcc >/dev/null
+          command -v cmake >/dev/null
+          command -v ccache >/dev/null
+          command -v mold >/dev/null
       - name: Run sccache
         uses: mozilla-actions/sccache-action@v0.0.11
         with:
@@ -73,14 +84,25 @@ jobs:
 
   unit:
     name: unit tests
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, crawl4rs]
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 1
       - uses: dtolnay/rust-toolchain@1.99.1
       - name: Install native build dependencies
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential cmake ccache mold
+        run: |
+          set -euo pipefail
+          if command -v apt-get >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends build-essential cmake ccache mold
+          elif command -v dnf >/dev/null 2>&1; then
+            sudo dnf install -y gcc gcc-c++ make cmake ccache mold
+          fi
+          command -v gcc >/dev/null
+          command -v cmake >/dev/null
+          command -v ccache >/dev/null
+          command -v mold >/dev/null
       - name: Run sccache
         uses: mozilla-actions/sccache-action@v0.0.11
         with:
@@ -122,14 +144,25 @@ jobs:
 
   integration:
     name: integration tests
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, crawl4rs]
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 1
       - uses: dtolnay/rust-toolchain@1.99.1
       - name: Install native build dependencies
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential cmake ccache mold
+        run: |
+          set -euo pipefail
+          if command -v apt-get >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends build-essential cmake ccache mold
+          elif command -v dnf >/dev/null 2>&1; then
+            sudo dnf install -y gcc gcc-c++ make cmake ccache mold
+          fi
+          command -v gcc >/dev/null
+          command -v cmake >/dev/null
+          command -v ccache >/dev/null
+          command -v mold >/dev/null
       - name: Run sccache
         uses: mozilla-actions/sccache-action@v0.0.11
         with:
@@ -171,7 +204,7 @@ jobs:
 
   compare:
     name: compare with crawl4ai
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, crawl4rs]
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
@@ -179,7 +212,19 @@ jobs:
           fetch-depth: 1
       - uses: dtolnay/rust-toolchain@1.99.1
       - name: Install native build dependencies
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential cmake ccache mold python3 python3-venv
+        run: |
+          set -euo pipefail
+          if command -v apt-get >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends build-essential cmake ccache mold python3 python3-venv
+          elif command -v dnf >/dev/null 2>&1; then
+            sudo dnf install -y gcc gcc-c++ make cmake ccache mold python3
+          fi
+          command -v gcc >/dev/null
+          command -v cmake >/dev/null
+          command -v ccache >/dev/null
+          command -v mold >/dev/null
+          python3 -c 'import venv, ensurepip'
       - name: Run sccache
         uses: mozilla-actions/sccache-action@v0.0.11
         with:
