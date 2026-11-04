@@ -24,11 +24,12 @@ jobs:
   build:
     name: build
     runs-on: [self-hosted, crawl4rs]
-    env:
-      CARGO_HOME: ${{ runner.tool_cache }}/ci-cache/cargo
-      CARGO_TARGET_DIR: ${{ runner.tool_cache }}/ci-cache/cargo-target
-      RUSTUP_HOME: ${{ runner.tool_cache }}/ci-cache/rustup
     steps:
+      - name: Use the local CI cache
+        run: |
+          echo "CARGO_HOME=${RUNNER_TOOL_CACHE}/ci-cache/cargo" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_DIR=${RUNNER_TOOL_CACHE}/ci-cache/cargo-target" >> "$GITHUB_ENV"
+          echo "RUSTUP_HOME=${RUNNER_TOOL_CACHE}/ci-cache/rustup" >> "$GITHUB_ENV"
       - uses: actions/checkout@v7
         with:
           fetch-depth: 1
@@ -76,11 +77,12 @@ jobs:
   unit:
     name: unit tests
     runs-on: [self-hosted, crawl4rs]
-    env:
-      CARGO_HOME: ${{ runner.tool_cache }}/ci-cache/cargo
-      CARGO_TARGET_DIR: ${{ runner.tool_cache }}/ci-cache/cargo-target
-      RUSTUP_HOME: ${{ runner.tool_cache }}/ci-cache/rustup
     steps:
+      - name: Use the local CI cache
+        run: |
+          echo "CARGO_HOME=${RUNNER_TOOL_CACHE}/ci-cache/cargo" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_DIR=${RUNNER_TOOL_CACHE}/ci-cache/cargo-target" >> "$GITHUB_ENV"
+          echo "RUSTUP_HOME=${RUNNER_TOOL_CACHE}/ci-cache/rustup" >> "$GITHUB_ENV"
       - uses: actions/checkout@v7
         with:
           fetch-depth: 1
@@ -128,11 +130,12 @@ jobs:
   integration:
     name: integration tests
     runs-on: [self-hosted, crawl4rs]
-    env:
-      CARGO_HOME: ${{ runner.tool_cache }}/ci-cache/cargo
-      CARGO_TARGET_DIR: ${{ runner.tool_cache }}/ci-cache/cargo-target
-      RUSTUP_HOME: ${{ runner.tool_cache }}/ci-cache/rustup
     steps:
+      - name: Use the local CI cache
+        run: |
+          echo "CARGO_HOME=${RUNNER_TOOL_CACHE}/ci-cache/cargo" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_DIR=${RUNNER_TOOL_CACHE}/ci-cache/cargo-target" >> "$GITHUB_ENV"
+          echo "RUSTUP_HOME=${RUNNER_TOOL_CACHE}/ci-cache/rustup" >> "$GITHUB_ENV"
       - uses: actions/checkout@v7
         with:
           fetch-depth: 1
@@ -180,12 +183,13 @@ jobs:
   compare:
     name: compare with crawl4ai
     runs-on: [self-hosted, crawl4rs]
-    env:
-      CARGO_HOME: ${{ runner.tool_cache }}/ci-cache/cargo
-      CARGO_TARGET_DIR: ${{ runner.tool_cache }}/ci-cache/cargo-target
-      RUSTUP_HOME: ${{ runner.tool_cache }}/ci-cache/rustup
     timeout-minutes: 30
     steps:
+      - name: Use the local CI cache
+        run: |
+          echo "CARGO_HOME=${RUNNER_TOOL_CACHE}/ci-cache/cargo" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_DIR=${RUNNER_TOOL_CACHE}/ci-cache/cargo-target" >> "$GITHUB_ENV"
+          echo "RUSTUP_HOME=${RUNNER_TOOL_CACHE}/ci-cache/rustup" >> "$GITHUB_ENV"
       - uses: actions/checkout@v7
         with:
           fetch-depth: 1
