@@ -336,6 +336,9 @@ fn live_cfg(deep: Option<DeepCrawlConfig>) -> CrawlerRunConfig {
         check_robots_txt: true,
         fetch_mode: FetchMode::Http,
         page_timeout_ms: 20_000,
+        // Match scripts/crawl4ai_compare.py. The library default of 200 drops
+        // short text such as "Albert Einstein" from raw markdown.
+        word_count_threshold: 0,
         deep,
         ..CrawlerRunConfig::default()
     }
