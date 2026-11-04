@@ -10,10 +10,12 @@ concurrency:
 
 permissions:
   contents: read
-  actions: write
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_HOME: ${{ runner.tool_cache }}/ci-cache/cargo
+  CARGO_TARGET_DIR: ${{ runner.tool_cache }}/ci-cache/cargo-target
+  RUSTUP_HOME: ${{ runner.tool_cache }}/ci-cache/rustup
   # CI only. The manifest has no release or dev profile, so local builds stay
   # on Cargo's defaults. Higher codegen units and thinner debug info shorten
   # the compile without changing which scenarios run.
@@ -50,31 +52,18 @@ jobs:
       - name: Enable compiler caches
         run: |
           echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
-          echo "SCCACHE_DIR=${RUNNER_TOOL_CACHE}/sccache" >> "$GITHUB_ENV"
+          echo "SCCACHE_DIR=${RUNNER_TOOL_CACHE}/ci-cache/sccache" >> "$GITHUB_ENV"
           echo "SCCACHE_CACHE_SIZE=10G" >> "$GITHUB_ENV"
           echo "CC=ccache gcc" >> "$GITHUB_ENV"
           echo "CXX=ccache g++" >> "$GITHUB_ENV"
           echo "CMAKE_C_COMPILER_LAUNCHER=ccache" >> "$GITHUB_ENV"
           echo "CMAKE_CXX_COMPILER_LAUNCHER=ccache" >> "$GITHUB_ENV"
-          echo "CCACHE_DIR=${GITHUB_WORKSPACE}/.ccache" >> "$GITHUB_ENV"
+          echo "CCACHE_DIR=${RUNNER_TOOL_CACHE}/ci-cache/ccache" >> "$GITHUB_ENV"
           echo "CCACHE_MAXSIZE=500M" >> "$GITHUB_ENV"
           echo "CCACHE_COMPRESS=true" >> "$GITHUB_ENV"
           echo "RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
-      - name: Cache ccache
-        uses: actions/cache@v6
-        with:
-          path: ${{ github.workspace }}/.ccache
-          key: ccache-${{ runner.os }}-rust-1.99.1-${{ github.job }}-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ccache-${{ runner.os }}-rust-1.99.1-${{ github.job }}-
-            ccache-${{ runner.os }}-rust-1.99.1-
       - name: Reset ccache stats
         run: ccache --zero-stats
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: ci
-          cache-on-failure: true
-          cache-all-crates: true
       - name: Build the workspace
         run: cargo build --workspace --locked --all-targets
       - name: Show compiler cache stats
@@ -111,31 +100,18 @@ jobs:
       - name: Enable compiler caches
         run: |
           echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
-          echo "SCCACHE_DIR=${RUNNER_TOOL_CACHE}/sccache" >> "$GITHUB_ENV"
+          echo "SCCACHE_DIR=${RUNNER_TOOL_CACHE}/ci-cache/sccache" >> "$GITHUB_ENV"
           echo "SCCACHE_CACHE_SIZE=10G" >> "$GITHUB_ENV"
           echo "CC=ccache gcc" >> "$GITHUB_ENV"
           echo "CXX=ccache g++" >> "$GITHUB_ENV"
           echo "CMAKE_C_COMPILER_LAUNCHER=ccache" >> "$GITHUB_ENV"
           echo "CMAKE_CXX_COMPILER_LAUNCHER=ccache" >> "$GITHUB_ENV"
-          echo "CCACHE_DIR=${GITHUB_WORKSPACE}/.ccache" >> "$GITHUB_ENV"
+          echo "CCACHE_DIR=${RUNNER_TOOL_CACHE}/ci-cache/ccache" >> "$GITHUB_ENV"
           echo "CCACHE_MAXSIZE=500M" >> "$GITHUB_ENV"
           echo "CCACHE_COMPRESS=true" >> "$GITHUB_ENV"
           echo "RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
-      - name: Cache ccache
-        uses: actions/cache@v6
-        with:
-          path: ${{ github.workspace }}/.ccache
-          key: ccache-${{ runner.os }}-rust-1.99.1-${{ github.job }}-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ccache-${{ runner.os }}-rust-1.99.1-${{ github.job }}-
-            ccache-${{ runner.os }}-rust-1.99.1-
       - name: Reset ccache stats
         run: ccache --zero-stats
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: ci
-          cache-on-failure: true
-          cache-all-crates: true
       - name: Run unit tests
         run: cargo test --workspace --locked --lib --bins
       - name: Show compiler cache stats
@@ -172,31 +148,18 @@ jobs:
       - name: Enable compiler caches
         run: |
           echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
-          echo "SCCACHE_DIR=${RUNNER_TOOL_CACHE}/sccache" >> "$GITHUB_ENV"
+          echo "SCCACHE_DIR=${RUNNER_TOOL_CACHE}/ci-cache/sccache" >> "$GITHUB_ENV"
           echo "SCCACHE_CACHE_SIZE=10G" >> "$GITHUB_ENV"
           echo "CC=ccache gcc" >> "$GITHUB_ENV"
           echo "CXX=ccache g++" >> "$GITHUB_ENV"
           echo "CMAKE_C_COMPILER_LAUNCHER=ccache" >> "$GITHUB_ENV"
           echo "CMAKE_CXX_COMPILER_LAUNCHER=ccache" >> "$GITHUB_ENV"
-          echo "CCACHE_DIR=${GITHUB_WORKSPACE}/.ccache" >> "$GITHUB_ENV"
+          echo "CCACHE_DIR=${RUNNER_TOOL_CACHE}/ci-cache/ccache" >> "$GITHUB_ENV"
           echo "CCACHE_MAXSIZE=500M" >> "$GITHUB_ENV"
           echo "CCACHE_COMPRESS=true" >> "$GITHUB_ENV"
           echo "RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
-      - name: Cache ccache
-        uses: actions/cache@v6
-        with:
-          path: ${{ github.workspace }}/.ccache
-          key: ccache-${{ runner.os }}-rust-1.99.1-${{ github.job }}-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ccache-${{ runner.os }}-rust-1.99.1-${{ github.job }}-
-            ccache-${{ runner.os }}-rust-1.99.1-
       - name: Reset ccache stats
         run: ccache --zero-stats
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: ci
-          cache-on-failure: true
-          cache-all-crates: true
       - name: Run integration tests
         run: cargo test --workspace --locked --test '*'
       - name: Show compiler cache stats
@@ -240,51 +203,25 @@ jobs:
       - name: Enable compiler caches
         run: |
           echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
-          echo "SCCACHE_DIR=${RUNNER_TOOL_CACHE}/sccache" >> "$GITHUB_ENV"
+          echo "SCCACHE_DIR=${RUNNER_TOOL_CACHE}/ci-cache/sccache" >> "$GITHUB_ENV"
           echo "SCCACHE_CACHE_SIZE=10G" >> "$GITHUB_ENV"
           echo "CC=ccache gcc" >> "$GITHUB_ENV"
           echo "CXX=ccache g++" >> "$GITHUB_ENV"
           echo "CMAKE_C_COMPILER_LAUNCHER=ccache" >> "$GITHUB_ENV"
           echo "CMAKE_CXX_COMPILER_LAUNCHER=ccache" >> "$GITHUB_ENV"
-          echo "CCACHE_DIR=${GITHUB_WORKSPACE}/.ccache" >> "$GITHUB_ENV"
+          echo "CCACHE_DIR=${RUNNER_TOOL_CACHE}/ci-cache/ccache" >> "$GITHUB_ENV"
           echo "CCACHE_MAXSIZE=500M" >> "$GITHUB_ENV"
           echo "CCACHE_COMPRESS=true" >> "$GITHUB_ENV"
           echo "RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
-      - name: Cache ccache
-        uses: actions/cache@v6
-        with:
-          path: ${{ github.workspace }}/.ccache
-          key: ccache-${{ runner.os }}-rust-1.99.1-${{ github.job }}-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ccache-${{ runner.os }}-rust-1.99.1-${{ github.job }}-
-            ccache-${{ runner.os }}-rust-1.99.1-
       - name: Reset ccache stats
         run: ccache --zero-stats
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: ci
-          cache-on-failure: true
-          cache-all-crates: true
-      - name: Note the Python version for the crawl4ai cache
-        id: c4ai-python
-        run: echo "version=$("$CRAWL4AI_PYTHON_BIN" -c 'import sys; print(f"{sys.version_info[0]}.{sys.version_info[1]}")')" >> "$GITHUB_OUTPUT"
-      - name: Cache crawl4ai pip wheels
-        uses: actions/cache@v4
-        with:
-          path: |
-            ${{ github.workspace }}/.cache/pip
-            ${{ github.workspace }}/.cache/c4ai-venv
-          key: crawl4ai-${{ runner.os }}-py${{ steps.c4ai-python.outputs.version }}-${{ hashFiles('scripts/requirements-compare.txt') }}
-          restore-keys: |
-            crawl4ai-${{ runner.os }}-py${{ steps.c4ai-python.outputs.version }}-
-            crawl4ai-${{ runner.os }}-
       - name: Install crawl4ai and build release compare binaries
         run: |
           set -euo pipefail
           install_log="$RUNNER_TEMP/c4ai-install.log"
           build_log="$RUNNER_TEMP/compare-build.log"
           (
-            venv="${GITHUB_WORKSPACE}/.cache/c4ai-venv"
+            venv="${RUNNER_TOOL_CACHE}/ci-cache/c4ai-venv"
             py="$(readlink -f "$CRAWL4AI_PYTHON_BIN")"
             if [ -f "$venv/pyvenv.cfg" ]; then
               home="$(awk -F' = ' '/^home / {print $2}' "$venv/pyvenv.cfg")"
@@ -294,7 +231,7 @@ jobs:
               esac
             fi
             "$py" -m venv "$venv"
-            "$venv/bin/pip" install --cache-dir "${GITHUB_WORKSPACE}/.cache/pip" -r scripts/requirements-compare.txt
+            "$venv/bin/pip" install --cache-dir "${RUNNER_TOOL_CACHE}/ci-cache/pip" -r scripts/requirements-compare.txt
           ) >"$install_log" 2>&1 &
           install_pid=$!
           cargo build -p crawl4rs-bench --release --locked --bin crawl4rs-compare --bin crawl4rs-site >"$build_log" 2>&1 &
@@ -311,11 +248,11 @@ jobs:
           test "$build_status" -eq 0
       - name: Compare crawl4rs with crawl4ai
         env:
-          CRAWL4AI_PYTHON: ${{ github.workspace }}/.cache/c4ai-venv/bin/python
+          CRAWL4AI_PYTHON: ${{ runner.tool_cache }}/ci-cache/c4ai-venv/bin/python
           CRAWL4AI_NO_CLOUD_NOTICE: "1"
         run: |
           set -o pipefail
-          ./target/release/crawl4rs-compare | tee "$RUNNER_TEMP/compare.txt"
+          "$CARGO_TARGET_DIR/release/crawl4rs-compare" | tee "$RUNNER_TEMP/compare.txt"
           {
             echo '```'
             cat "$RUNNER_TEMP/compare.txt"
@@ -323,11 +260,11 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Compare full site blog.ffgan.com
         env:
-          CRAWL4AI_PYTHON: ${{ github.workspace }}/.cache/c4ai-venv/bin/python
+          CRAWL4AI_PYTHON: ${{ runner.tool_cache }}/ci-cache/c4ai-venv/bin/python
           CRAWL4AI_NO_CLOUD_NOTICE: "1"
         run: |
           set -o pipefail
-          ./target/release/crawl4rs-site | tee "$RUNNER_TEMP/site.txt"
+          "$CARGO_TARGET_DIR/release/crawl4rs-site" | tee "$RUNNER_TEMP/site.txt"
           {
             echo '```'
             cat "$RUNNER_TEMP/site.txt"
