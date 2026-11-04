@@ -520,12 +520,13 @@ pub fn markdown_from(toks: &[Tok<'_>], word_threshold: usize, base: &str) -> Str
     let mut ol = false;
     let mut ol_index = 0i32;
     let mut in_pre = false;
+    let mut in_code = false;
     let mut heading = 0i32;
     let mut link: Option<String> = None;
     let mut link_text = String::new();
     let mut link_title = String::new();
     let mut skip_title = false;
-    for tok in toks {
+    for (index, tok) in toks.iter().enumerate() {
         match tok {
             Tok::Start { name, attrs, .. } => {
                 let lname = name.to_ascii_lowercase();
@@ -574,7 +575,12 @@ pub fn markdown_from(toks: &[Tok<'_>], word_threshold: usize, base: &str) -> Str
                         out.push_str("\n\n```\n");
                         in_pre = true;
                     }
-                    "code" if !in_pre => out.push('`'),
+                    "code" if !in_pre => {
+                        // Commands in <code> are short on purpose. The word-count
+                        // gate below is for nav crumbs, so it must not apply here.
+                        in_code = true;
+                        out.push('`');
+                    }
                     "a" => {
                         link = attr(attrs, "href").map(|s| s.to_string());
                         link_title = attr(attrs, "title").unwrap_or("").trim().to_string();
@@ -608,7 +614,10 @@ pub fn markdown_from(toks: &[Tok<'_>], word_threshold: usize, base: &str) -> Str
                         out.push_str("\n```\n");
                         in_pre = false;
                     }
-                    "code" if !in_pre => out.push('`'),
+                    "code" if !in_pre => {
+                        in_code = false;
+                        out.push('`');
+                    }
                     "a" => {
                         let visible = link_text.trim().replace('\n', " ");
                         let title = std::mem::take(&mut link_title);
@@ -647,7 +656,9 @@ pub fn markdown_from(toks: &[Tok<'_>], word_threshold: usize, base: &str) -> Str
                 if heading == 0
                     && word_threshold > 0
                     && !in_pre
+                    && !in_code
                     && link.is_none()
+                    && !adjacent_to_inline_code(toks, index)
                     && word_count(text) < word_threshold
                     && text.trim().len() < 40
                 {
@@ -662,6 +673,25 @@ pub fn markdown_from(toks: &[Tok<'_>], word_threshold: usize, base: &str) -> Str
         }
     }
     collapse_blank(&out)
+}
+
+/// Short words glued to an inline command, such as 「为」 or 「首先需要安装Go,」,
+/// belong with that command. Nav crumbs are not next to a `<code>` tag.
+fn adjacent_to_inline_code(toks: &[Tok<'_>], index: usize) -> bool {
+    neighbor_is_code(toks, index, -1) || neighbor_is_code(toks, index, 1)
+}
+
+fn neighbor_is_code(toks: &[Tok<'_>], index: usize, step: isize) -> bool {
+    let mut cursor = index as isize + step;
+    while cursor >= 0 && (cursor as usize) < toks.len() {
+        match &toks[cursor as usize] {
+            Tok::Text(text) if text.trim().is_empty() => {}
+            Tok::Start { name, .. } | Tok::End { name } if name.eq_ignore_ascii_case("code") => return true,
+            _ => return false,
+        }
+        cursor += step;
+    }
+    false
 }
 
 fn markdown_link(text: &str, href: &str, title: &str) -> String {
@@ -771,5 +801,37 @@ mod tests {
         );
         assert!(processed.links.internal.iter().any(|link| link.text == "回到顶部 (Alt + G)"));
         assert!(processed.links.internal.iter().all(|link| !link.href.contains("cdn-cgi")));
+    }
+
+    #[test]
+    fn keeps_inline_commands_when_word_threshold_drops_short_text() {
+        let html = r#"<html><body>
+            <span>Menu</span>
+            <p>然后就可以直接执行<code>go mod tidy</code>。装依赖没有什么问题，大部分情况下都是网络问题，记得全程科学上网。最后就尝试一下<code>go build</code>。</p>
+            <p>首先需要安装Go,<code>dnf install go -y</code>。</p>
+            <p>里面目前列出了<code>linux/ppc64le linux/amd64</code>为<code>SUPPORTED_OSARCH</code>。</p>
+            <pre><code>make test</code></pre>
+        </body></html>"#;
+        let page = FetchedPage {
+            url: "https://example.com/post".into(),
+            final_url: "https://example.com/post".into(),
+            status: 200,
+            headers: vec![],
+            body: html.as_bytes().to_vec(),
+            early_links: vec![],
+            screenshot: None,
+            pdf: None,
+            js_result: None,
+            ..FetchedPage::default()
+        };
+        let processed = HtmlProcessor.process(&page, &CrawlerRunConfig::default());
+        let md = &processed.markdown.raw;
+        assert!(md.contains("然后就可以直接执行`go mod tidy`"), "{md}");
+        assert!(md.contains("尝试一下`go build`"), "{md}");
+        assert!(md.contains("首先需要安装Go,`dnf install go -y`"), "{md}");
+        assert!(md.contains("`linux/ppc64le linux/amd64`为`SUPPORTED_OSARCH`"), "{md}");
+        assert!(md.contains("make test"), "{md}");
+        assert!(!md.contains("`make test`"), "{md}");
+        assert!(!md.contains("Menu"), "{md}");
     }
 }
