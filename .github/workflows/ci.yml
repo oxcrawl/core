@@ -50,7 +50,8 @@ jobs:
       - name: Enable compiler caches
         run: |
           echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
-          echo "SCCACHE_GHA_ENABLED=true" >> "$GITHUB_ENV"
+          echo "SCCACHE_DIR=${RUNNER_TOOL_CACHE}/sccache" >> "$GITHUB_ENV"
+          echo "SCCACHE_CACHE_SIZE=10G" >> "$GITHUB_ENV"
           echo "CC=ccache gcc" >> "$GITHUB_ENV"
           echo "CXX=ccache g++" >> "$GITHUB_ENV"
           echo "CMAKE_C_COMPILER_LAUNCHER=ccache" >> "$GITHUB_ENV"
@@ -110,7 +111,8 @@ jobs:
       - name: Enable compiler caches
         run: |
           echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
-          echo "SCCACHE_GHA_ENABLED=true" >> "$GITHUB_ENV"
+          echo "SCCACHE_DIR=${RUNNER_TOOL_CACHE}/sccache" >> "$GITHUB_ENV"
+          echo "SCCACHE_CACHE_SIZE=10G" >> "$GITHUB_ENV"
           echo "CC=ccache gcc" >> "$GITHUB_ENV"
           echo "CXX=ccache g++" >> "$GITHUB_ENV"
           echo "CMAKE_C_COMPILER_LAUNCHER=ccache" >> "$GITHUB_ENV"
@@ -170,7 +172,8 @@ jobs:
       - name: Enable compiler caches
         run: |
           echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
-          echo "SCCACHE_GHA_ENABLED=true" >> "$GITHUB_ENV"
+          echo "SCCACHE_DIR=${RUNNER_TOOL_CACHE}/sccache" >> "$GITHUB_ENV"
+          echo "SCCACHE_CACHE_SIZE=10G" >> "$GITHUB_ENV"
           echo "CC=ccache gcc" >> "$GITHUB_ENV"
           echo "CXX=ccache g++" >> "$GITHUB_ENV"
           echo "CMAKE_C_COMPILER_LAUNCHER=ccache" >> "$GITHUB_ENV"
@@ -218,13 +221,18 @@ jobs:
             sudo apt-get update
             sudo apt-get install -y --no-install-recommends build-essential cmake ccache mold python3 python3-venv
           elif command -v dnf >/dev/null 2>&1; then
-            sudo dnf install -y gcc gcc-c++ make cmake ccache mold python3
+            sudo dnf install -y gcc gcc-c++ make cmake ccache mold python3.14 python3.14-devel
           fi
           command -v gcc >/dev/null
           command -v cmake >/dev/null
           command -v ccache >/dev/null
           command -v mold >/dev/null
-          python3 -c 'import venv, ensurepip'
+          py=python3
+          if command -v python3.14 >/dev/null 2>&1; then
+            py=python3.14
+          fi
+          "$py" -c 'import sys, venv, ensurepip; raise SystemExit(0 if sys.version_info < (3, 15) else 1)'
+          echo "CRAWL4AI_PYTHON_BIN=$(command -v "$py")" >> "$GITHUB_ENV"
       - name: Run sccache
         uses: mozilla-actions/sccache-action@v0.0.11
         with:
@@ -232,7 +240,8 @@ jobs:
       - name: Enable compiler caches
         run: |
           echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
-          echo "SCCACHE_GHA_ENABLED=true" >> "$GITHUB_ENV"
+          echo "SCCACHE_DIR=${RUNNER_TOOL_CACHE}/sccache" >> "$GITHUB_ENV"
+          echo "SCCACHE_CACHE_SIZE=10G" >> "$GITHUB_ENV"
           echo "CC=ccache gcc" >> "$GITHUB_ENV"
           echo "CXX=ccache g++" >> "$GITHUB_ENV"
           echo "CMAKE_C_COMPILER_LAUNCHER=ccache" >> "$GITHUB_ENV"
@@ -258,7 +267,7 @@ jobs:
           cache-all-crates: true
       - name: Note the Python version for the crawl4ai cache
         id: c4ai-python
-        run: echo "version=$(python3 -c 'import sys; print(f"{sys.version_info[0]}.{sys.version_info[1]}")')" >> "$GITHUB_OUTPUT"
+        run: echo "version=$("$CRAWL4AI_PYTHON_BIN" -c 'import sys; print(f"{sys.version_info[0]}.{sys.version_info[1]}")')" >> "$GITHUB_OUTPUT"
       - name: Cache crawl4ai pip wheels
         uses: actions/cache@v4
         with:
@@ -276,7 +285,7 @@ jobs:
           build_log="$RUNNER_TEMP/compare-build.log"
           (
             venv="${GITHUB_WORKSPACE}/.cache/c4ai-venv"
-            py="$(readlink -f "$(command -v python3)")"
+            py="$(readlink -f "$CRAWL4AI_PYTHON_BIN")"
             if [ -f "$venv/pyvenv.cfg" ]; then
               home="$(awk -F' = ' '/^home / {print $2}' "$venv/pyvenv.cfg")"
               case "$py" in
@@ -284,7 +293,7 @@ jobs:
                 *) rm -rf "$venv" ;;
               esac
             fi
-            python3 -m venv "$venv"
+            "$py" -m venv "$venv"
             "$venv/bin/pip" install --cache-dir "${GITHUB_WORKSPACE}/.cache/pip" -r scripts/requirements-compare.txt
           ) >"$install_log" 2>&1 &
           install_pid=$!
