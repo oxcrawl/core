@@ -1,7 +1,7 @@
 name: CI
 
+# Pull requests only. A direct push does not start CI; the check runs while the PR is open, which is what gates the merge.
 on:
-  push:
   pull_request:
 
 concurrency:
@@ -10,7 +10,6 @@ concurrency:
 
 permissions:
   contents: read
-  actions: write
 
 env:
   CARGO_TERM_COLOR: always
@@ -24,14 +23,36 @@ env:
 jobs:
   build:
     name: build
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, crawl4rs]
     steps:
+      - name: Use the local CI cache
+        run: |
+          echo "CARGO_HOME=${HOME}/.cargo" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_DIR=${RUNNER_TOOL_CACHE}/ci-cache/cargo-target" >> "$GITHUB_ENV"
       - uses: actions/checkout@v7
         with:
           fetch-depth: 1
-      - uses: dtolnay/rust-toolchain@1.99.1
+      - name: Use the installed Rust 1.99.1
+        run: |
+          set -euo pipefail
+          rustc --version
+          cargo --version
+          rustc --version | grep -q '1.99.1'
       - name: Install native build dependencies
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential cmake ccache mold
+        run: |
+          set -euo pipefail
+          if ! command -v gcc >/dev/null || ! command -v cmake >/dev/null || ! command -v ccache >/dev/null || ! command -v mold >/dev/null; then
+            if command -v apt-get >/dev/null 2>&1; then
+              sudo apt-get update
+              sudo apt-get install -y --no-install-recommends build-essential cmake ccache mold
+            elif command -v dnf >/dev/null 2>&1; then
+              sudo dnf install -y gcc gcc-c++ make cmake ccache mold
+            fi
+          fi
+          command -v gcc >/dev/null
+          command -v cmake >/dev/null
+          command -v ccache >/dev/null
+          command -v mold >/dev/null
       - name: Run sccache
         uses: mozilla-actions/sccache-action@v0.0.11
         with:
@@ -39,30 +60,24 @@ jobs:
       - name: Enable compiler caches
         run: |
           echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
-          echo "SCCACHE_GHA_ENABLED=true" >> "$GITHUB_ENV"
+          echo "SCCACHE_DIR=${RUNNER_TOOL_CACHE}/ci-cache/sccache" >> "$GITHUB_ENV"
+          echo "SCCACHE_CACHE_SIZE=10G" >> "$GITHUB_ENV"
           echo "CC=ccache gcc" >> "$GITHUB_ENV"
           echo "CXX=ccache g++" >> "$GITHUB_ENV"
           echo "CMAKE_C_COMPILER_LAUNCHER=ccache" >> "$GITHUB_ENV"
           echo "CMAKE_CXX_COMPILER_LAUNCHER=ccache" >> "$GITHUB_ENV"
-          echo "CCACHE_DIR=${GITHUB_WORKSPACE}/.ccache" >> "$GITHUB_ENV"
+          echo "CCACHE_DIR=${RUNNER_TOOL_CACHE}/ci-cache/ccache" >> "$GITHUB_ENV"
           echo "CCACHE_MAXSIZE=500M" >> "$GITHUB_ENV"
           echo "CCACHE_COMPRESS=true" >> "$GITHUB_ENV"
           echo "RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
-      - name: Cache ccache
-        uses: actions/cache@v6
-        with:
-          path: ${{ github.workspace }}/.ccache
-          key: ccache-${{ runner.os }}-rust-1.99.1-${{ github.job }}-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ccache-${{ runner.os }}-rust-1.99.1-${{ github.job }}-
-            ccache-${{ runner.os }}-rust-1.99.1-
+          if cargo fetch --locked --offline; then
+            echo "crate cache hit"
+          else
+            cargo fetch --locked
+          fi
+          echo "CARGO_NET_OFFLINE=true" >> "$GITHUB_ENV"
       - name: Reset ccache stats
         run: ccache --zero-stats
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: ci
-          cache-on-failure: true
-          cache-all-crates: true
       - name: Build the workspace
         run: cargo build --workspace --locked --all-targets
       - name: Show compiler cache stats
@@ -73,14 +88,36 @@ jobs:
 
   unit:
     name: unit tests
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, crawl4rs]
     steps:
+      - name: Use the local CI cache
+        run: |
+          echo "CARGO_HOME=${HOME}/.cargo" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_DIR=${RUNNER_TOOL_CACHE}/ci-cache/cargo-target" >> "$GITHUB_ENV"
       - uses: actions/checkout@v7
         with:
           fetch-depth: 1
-      - uses: dtolnay/rust-toolchain@1.99.1
+      - name: Use the installed Rust 1.99.1
+        run: |
+          set -euo pipefail
+          rustc --version
+          cargo --version
+          rustc --version | grep -q '1.99.1'
       - name: Install native build dependencies
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential cmake ccache mold
+        run: |
+          set -euo pipefail
+          if ! command -v gcc >/dev/null || ! command -v cmake >/dev/null || ! command -v ccache >/dev/null || ! command -v mold >/dev/null; then
+            if command -v apt-get >/dev/null 2>&1; then
+              sudo apt-get update
+              sudo apt-get install -y --no-install-recommends build-essential cmake ccache mold
+            elif command -v dnf >/dev/null 2>&1; then
+              sudo dnf install -y gcc gcc-c++ make cmake ccache mold
+            fi
+          fi
+          command -v gcc >/dev/null
+          command -v cmake >/dev/null
+          command -v ccache >/dev/null
+          command -v mold >/dev/null
       - name: Run sccache
         uses: mozilla-actions/sccache-action@v0.0.11
         with:
@@ -88,30 +125,24 @@ jobs:
       - name: Enable compiler caches
         run: |
           echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
-          echo "SCCACHE_GHA_ENABLED=true" >> "$GITHUB_ENV"
+          echo "SCCACHE_DIR=${RUNNER_TOOL_CACHE}/ci-cache/sccache" >> "$GITHUB_ENV"
+          echo "SCCACHE_CACHE_SIZE=10G" >> "$GITHUB_ENV"
           echo "CC=ccache gcc" >> "$GITHUB_ENV"
           echo "CXX=ccache g++" >> "$GITHUB_ENV"
           echo "CMAKE_C_COMPILER_LAUNCHER=ccache" >> "$GITHUB_ENV"
           echo "CMAKE_CXX_COMPILER_LAUNCHER=ccache" >> "$GITHUB_ENV"
-          echo "CCACHE_DIR=${GITHUB_WORKSPACE}/.ccache" >> "$GITHUB_ENV"
+          echo "CCACHE_DIR=${RUNNER_TOOL_CACHE}/ci-cache/ccache" >> "$GITHUB_ENV"
           echo "CCACHE_MAXSIZE=500M" >> "$GITHUB_ENV"
           echo "CCACHE_COMPRESS=true" >> "$GITHUB_ENV"
           echo "RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
-      - name: Cache ccache
-        uses: actions/cache@v6
-        with:
-          path: ${{ github.workspace }}/.ccache
-          key: ccache-${{ runner.os }}-rust-1.99.1-${{ github.job }}-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ccache-${{ runner.os }}-rust-1.99.1-${{ github.job }}-
-            ccache-${{ runner.os }}-rust-1.99.1-
+          if cargo fetch --locked --offline; then
+            echo "crate cache hit"
+          else
+            cargo fetch --locked
+          fi
+          echo "CARGO_NET_OFFLINE=true" >> "$GITHUB_ENV"
       - name: Reset ccache stats
         run: ccache --zero-stats
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: ci
-          cache-on-failure: true
-          cache-all-crates: true
       - name: Run unit tests
         run: cargo test --workspace --locked --lib --bins
       - name: Show compiler cache stats
@@ -122,14 +153,36 @@ jobs:
 
   integration:
     name: integration tests
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, crawl4rs]
     steps:
+      - name: Use the local CI cache
+        run: |
+          echo "CARGO_HOME=${HOME}/.cargo" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_DIR=${RUNNER_TOOL_CACHE}/ci-cache/cargo-target" >> "$GITHUB_ENV"
       - uses: actions/checkout@v7
         with:
           fetch-depth: 1
-      - uses: dtolnay/rust-toolchain@1.99.1
+      - name: Use the installed Rust 1.99.1
+        run: |
+          set -euo pipefail
+          rustc --version
+          cargo --version
+          rustc --version | grep -q '1.99.1'
       - name: Install native build dependencies
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential cmake ccache mold
+        run: |
+          set -euo pipefail
+          if ! command -v gcc >/dev/null || ! command -v cmake >/dev/null || ! command -v ccache >/dev/null || ! command -v mold >/dev/null; then
+            if command -v apt-get >/dev/null 2>&1; then
+              sudo apt-get update
+              sudo apt-get install -y --no-install-recommends build-essential cmake ccache mold
+            elif command -v dnf >/dev/null 2>&1; then
+              sudo dnf install -y gcc gcc-c++ make cmake ccache mold
+            fi
+          fi
+          command -v gcc >/dev/null
+          command -v cmake >/dev/null
+          command -v ccache >/dev/null
+          command -v mold >/dev/null
       - name: Run sccache
         uses: mozilla-actions/sccache-action@v0.0.11
         with:
@@ -137,30 +190,24 @@ jobs:
       - name: Enable compiler caches
         run: |
           echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
-          echo "SCCACHE_GHA_ENABLED=true" >> "$GITHUB_ENV"
+          echo "SCCACHE_DIR=${RUNNER_TOOL_CACHE}/ci-cache/sccache" >> "$GITHUB_ENV"
+          echo "SCCACHE_CACHE_SIZE=10G" >> "$GITHUB_ENV"
           echo "CC=ccache gcc" >> "$GITHUB_ENV"
           echo "CXX=ccache g++" >> "$GITHUB_ENV"
           echo "CMAKE_C_COMPILER_LAUNCHER=ccache" >> "$GITHUB_ENV"
           echo "CMAKE_CXX_COMPILER_LAUNCHER=ccache" >> "$GITHUB_ENV"
-          echo "CCACHE_DIR=${GITHUB_WORKSPACE}/.ccache" >> "$GITHUB_ENV"
+          echo "CCACHE_DIR=${RUNNER_TOOL_CACHE}/ci-cache/ccache" >> "$GITHUB_ENV"
           echo "CCACHE_MAXSIZE=500M" >> "$GITHUB_ENV"
           echo "CCACHE_COMPRESS=true" >> "$GITHUB_ENV"
           echo "RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
-      - name: Cache ccache
-        uses: actions/cache@v6
-        with:
-          path: ${{ github.workspace }}/.ccache
-          key: ccache-${{ runner.os }}-rust-1.99.1-${{ github.job }}-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ccache-${{ runner.os }}-rust-1.99.1-${{ github.job }}-
-            ccache-${{ runner.os }}-rust-1.99.1-
+          if cargo fetch --locked --offline; then
+            echo "crate cache hit"
+          else
+            cargo fetch --locked
+          fi
+          echo "CARGO_NET_OFFLINE=true" >> "$GITHUB_ENV"
       - name: Reset ccache stats
         run: ccache --zero-stats
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: ci
-          cache-on-failure: true
-          cache-all-crates: true
       - name: Run integration tests
         run: cargo test --workspace --locked --test '*'
       - name: Show compiler cache stats
@@ -171,15 +218,43 @@ jobs:
 
   compare:
     name: compare with crawl4ai
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, crawl4rs]
     timeout-minutes: 30
     steps:
+      - name: Use the local CI cache
+        run: |
+          echo "CARGO_HOME=${HOME}/.cargo" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_DIR=${RUNNER_TOOL_CACHE}/ci-cache/cargo-target" >> "$GITHUB_ENV"
       - uses: actions/checkout@v7
         with:
           fetch-depth: 1
-      - uses: dtolnay/rust-toolchain@1.99.1
+      - name: Use the installed Rust 1.99.1
+        run: |
+          set -euo pipefail
+          rustc --version
+          cargo --version
+          rustc --version | grep -q '1.99.1'
       - name: Install native build dependencies
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential cmake ccache mold python3 python3-venv
+        run: |
+          set -euo pipefail
+          if ! command -v gcc >/dev/null || ! command -v cmake >/dev/null || ! command -v ccache >/dev/null || ! command -v mold >/dev/null || ! command -v python3.14 >/dev/null; then
+            if command -v apt-get >/dev/null 2>&1; then
+              sudo apt-get update
+              sudo apt-get install -y --no-install-recommends build-essential cmake ccache mold python3 python3-venv
+            elif command -v dnf >/dev/null 2>&1; then
+              sudo dnf install -y gcc gcc-c++ make cmake ccache mold python3.14 python3.14-devel
+            fi
+          fi
+          command -v gcc >/dev/null
+          command -v cmake >/dev/null
+          command -v ccache >/dev/null
+          command -v mold >/dev/null
+          py=python3
+          if command -v python3.14 >/dev/null 2>&1; then
+            py=python3.14
+          fi
+          "$py" -c 'import sys, venv, ensurepip; raise SystemExit(0 if sys.version_info < (3, 15) else 1)'
+          echo "CRAWL4AI_PYTHON_BIN=$(command -v "$py")" >> "$GITHUB_ENV"
       - name: Run sccache
         uses: mozilla-actions/sccache-action@v0.0.11
         with:
@@ -187,51 +262,32 @@ jobs:
       - name: Enable compiler caches
         run: |
           echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
-          echo "SCCACHE_GHA_ENABLED=true" >> "$GITHUB_ENV"
+          echo "SCCACHE_DIR=${RUNNER_TOOL_CACHE}/ci-cache/sccache" >> "$GITHUB_ENV"
+          echo "SCCACHE_CACHE_SIZE=10G" >> "$GITHUB_ENV"
           echo "CC=ccache gcc" >> "$GITHUB_ENV"
           echo "CXX=ccache g++" >> "$GITHUB_ENV"
           echo "CMAKE_C_COMPILER_LAUNCHER=ccache" >> "$GITHUB_ENV"
           echo "CMAKE_CXX_COMPILER_LAUNCHER=ccache" >> "$GITHUB_ENV"
-          echo "CCACHE_DIR=${GITHUB_WORKSPACE}/.ccache" >> "$GITHUB_ENV"
+          echo "CCACHE_DIR=${RUNNER_TOOL_CACHE}/ci-cache/ccache" >> "$GITHUB_ENV"
           echo "CCACHE_MAXSIZE=500M" >> "$GITHUB_ENV"
           echo "CCACHE_COMPRESS=true" >> "$GITHUB_ENV"
           echo "RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
-      - name: Cache ccache
-        uses: actions/cache@v6
-        with:
-          path: ${{ github.workspace }}/.ccache
-          key: ccache-${{ runner.os }}-rust-1.99.1-${{ github.job }}-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ccache-${{ runner.os }}-rust-1.99.1-${{ github.job }}-
-            ccache-${{ runner.os }}-rust-1.99.1-
+          if cargo fetch --locked --offline; then
+            echo "crate cache hit"
+          else
+            cargo fetch --locked
+          fi
+          echo "CARGO_NET_OFFLINE=true" >> "$GITHUB_ENV"
       - name: Reset ccache stats
         run: ccache --zero-stats
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: ci
-          cache-on-failure: true
-          cache-all-crates: true
-      - name: Note the Python version for the crawl4ai cache
-        id: c4ai-python
-        run: echo "version=$(python3 -c 'import sys; print(f"{sys.version_info[0]}.{sys.version_info[1]}")')" >> "$GITHUB_OUTPUT"
-      - name: Cache crawl4ai pip wheels
-        uses: actions/cache@v4
-        with:
-          path: |
-            ${{ github.workspace }}/.cache/pip
-            ${{ github.workspace }}/.cache/c4ai-venv
-          key: crawl4ai-${{ runner.os }}-py${{ steps.c4ai-python.outputs.version }}-${{ hashFiles('scripts/requirements-compare.txt') }}
-          restore-keys: |
-            crawl4ai-${{ runner.os }}-py${{ steps.c4ai-python.outputs.version }}-
-            crawl4ai-${{ runner.os }}-
       - name: Install crawl4ai and build release compare binaries
         run: |
           set -euo pipefail
           install_log="$RUNNER_TEMP/c4ai-install.log"
           build_log="$RUNNER_TEMP/compare-build.log"
           (
-            venv="${GITHUB_WORKSPACE}/.cache/c4ai-venv"
-            py="$(readlink -f "$(command -v python3)")"
+            venv="${RUNNER_TOOL_CACHE}/ci-cache/c4ai-venv"
+            py="$(readlink -f "$CRAWL4AI_PYTHON_BIN")"
             if [ -f "$venv/pyvenv.cfg" ]; then
               home="$(awk -F' = ' '/^home / {print $2}' "$venv/pyvenv.cfg")"
               case "$py" in
@@ -239,8 +295,8 @@ jobs:
                 *) rm -rf "$venv" ;;
               esac
             fi
-            python3 -m venv "$venv"
-            "$venv/bin/pip" install --cache-dir "${GITHUB_WORKSPACE}/.cache/pip" -r scripts/requirements-compare.txt
+            "$py" -m venv "$venv"
+            "$venv/bin/pip" install --cache-dir "${RUNNER_TOOL_CACHE}/ci-cache/pip" -r scripts/requirements-compare.txt
           ) >"$install_log" 2>&1 &
           install_pid=$!
           cargo build -p crawl4rs-bench --release --locked --bin crawl4rs-compare --bin crawl4rs-site >"$build_log" 2>&1 &
@@ -257,11 +313,11 @@ jobs:
           test "$build_status" -eq 0
       - name: Compare crawl4rs with crawl4ai
         env:
-          CRAWL4AI_PYTHON: ${{ github.workspace }}/.cache/c4ai-venv/bin/python
+          CRAWL4AI_PYTHON: ${{ runner.tool_cache }}/ci-cache/c4ai-venv/bin/python
           CRAWL4AI_NO_CLOUD_NOTICE: "1"
         run: |
           set -o pipefail
-          ./target/release/crawl4rs-compare | tee "$RUNNER_TEMP/compare.txt"
+          "$CARGO_TARGET_DIR/release/crawl4rs-compare" | tee "$RUNNER_TEMP/compare.txt"
           {
             echo '```'
             cat "$RUNNER_TEMP/compare.txt"
@@ -269,11 +325,11 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Compare full site blog.ffgan.com
         env:
-          CRAWL4AI_PYTHON: ${{ github.workspace }}/.cache/c4ai-venv/bin/python
+          CRAWL4AI_PYTHON: ${{ runner.tool_cache }}/ci-cache/c4ai-venv/bin/python
           CRAWL4AI_NO_CLOUD_NOTICE: "1"
         run: |
           set -o pipefail
-          ./target/release/crawl4rs-site | tee "$RUNNER_TEMP/site.txt"
+          "$CARGO_TARGET_DIR/release/crawl4rs-site" | tee "$RUNNER_TEMP/site.txt"
           {
             echo '```'
             cat "$RUNNER_TEMP/site.txt"
