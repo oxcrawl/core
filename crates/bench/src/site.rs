@@ -30,6 +30,7 @@ struct PageStat {
     markdown_chars: usize,
     title: String,
     final_url: String,
+    markdown: String,
 }
 
 #[tokio::main]
@@ -242,6 +243,28 @@ async fn main() {
             );
         }
     }
+    if let Ok(dir) = std::env::var("CRAWL4RS_SITE_OUT") {
+        if let Err(err) = write_dump(
+            &dir,
+            &ua,
+            version,
+            &urls,
+            &sequential,
+            &ai_seq,
+            &batch_ms,
+            &ai_batch_ms,
+            batch_ok,
+            ai_batch_ok,
+            deep_ms,
+            ai_deep_ms,
+            &deep_urls,
+            &ai_deep_urls,
+        ) {
+            eprintln!("site dump failed: {err}");
+            std::process::exit(1);
+        }
+        eprintln!("saved crawl results to {dir}");
+    }
     if failed {
         println!();
         println!("result: fail");
@@ -276,6 +299,7 @@ fn stat_from(url: &str, page: Option<&crawl4rs::CrawlResult>, wall_ms: f64) -> P
             markdown_chars: 0,
             title: String::new(),
             final_url: String::new(),
+            markdown: String::new(),
         };
     };
     let md = page.markdown.raw.as_str();
@@ -290,6 +314,7 @@ fn stat_from(url: &str, page: Option<&crawl4rs::CrawlResult>, wall_ms: f64) -> P
         markdown_chars: md.chars().count(),
         title: page.metadata.get("title").cloned().unwrap_or_default(),
         final_url: page.final_url.clone(),
+        markdown: md.to_string(),
     }
 }
 
@@ -313,6 +338,7 @@ fn merge_seq(urls: &[String], runs: &[Vec<PageStat>]) -> Vec<PageStat> {
                 markdown_chars: 0,
                 title: String::new(),
                 final_url: String::new(),
+                markdown: String::new(),
             });
             page.samples_ms = samples;
             page.wall_ms = median(&page.samples_ms);
@@ -349,6 +375,7 @@ fn ai_sequential(ai: &Value) -> Vec<PageStat> {
                 markdown_chars: page["markdown_chars"].as_u64().unwrap_or(0) as usize,
                 title: page["title"].as_str().unwrap_or("").to_string(),
                 final_url: page["final_url"].as_str().unwrap_or("").to_string(),
+                markdown: page["markdown"].as_str().unwrap_or("").to_string(),
             }
         })
         .collect()
@@ -434,6 +461,117 @@ fn speedup(ai_ms: f64, rs_ms: f64) -> String {
         format!("{:.2}x", ai_ms / rs_ms)
     } else {
         "n/a".into()
+    }
+}
+
+fn write_dump(
+    dir: &str,
+    ua: &str,
+    version: &str,
+    urls: &[String],
+    sequential: &[PageStat],
+    ai_seq: &[PageStat],
+    batch_ms: &[f64],
+    ai_batch_ms: &[f64],
+    batch_ok: usize,
+    ai_batch_ok: usize,
+    deep_ms: f64,
+    ai_deep_ms: f64,
+    deep_urls: &[String],
+    ai_deep_urls: &[String],
+) -> std::io::Result<()> {
+    let root = PathBuf::from(dir);
+    let rs_dir = root.join("crawl4rs");
+    let ai_dir = root.join("crawl4ai");
+    std::fs::create_dir_all(&rs_dir)?;
+    std::fs::create_dir_all(&ai_dir)?;
+    let mut pages = Vec::new();
+    for (index, url) in urls.iter().enumerate() {
+        let rs = sequential.get(index);
+        let ai = ai_seq.get(index);
+        let slug = slug_for(url);
+        if let Some(page) = rs {
+            std::fs::write(rs_dir.join(format!("{slug}.md")), &page.markdown)?;
+        }
+        if let Some(page) = ai {
+            std::fs::write(ai_dir.join(format!("{slug}.md")), &page.markdown)?;
+        }
+        pages.push(json!({
+            "url": url,
+            "slug": slug,
+            "rs": page_json(rs),
+            "ai": page_json(ai),
+        }));
+    }
+    let summary = json!({
+        "site": HOME,
+        "sitemap": SITEMAP,
+        "user_agent": ua,
+        "crawl4rs_version": env!("CARGO_PKG_VERSION"),
+        "crawl4ai_version": version,
+        "protocol": "HTTP",
+        "cache": "bypass",
+        "robots": true,
+        "concurrency": 5,
+        "sitemap_urls": urls,
+        "batch_ms": batch_ms,
+        "ai_batch_ms": ai_batch_ms,
+        "batch_ok": batch_ok,
+        "ai_batch_ok": ai_batch_ok,
+        "deep_ms": deep_ms,
+        "ai_deep_ms": ai_deep_ms,
+        "deep_pages": deep_urls.len(),
+        "ai_deep_pages": ai_deep_urls.len(),
+        "deep_urls": deep_urls,
+        "ai_deep_urls": ai_deep_urls,
+        "deep_sitemap_cover": coverage(urls, deep_urls),
+        "ai_deep_sitemap_cover": coverage(urls, ai_deep_urls),
+        "pages": pages,
+    });
+    std::fs::write(root.join("summary.json"), serde_json::to_vec_pretty(&summary).unwrap_or_default())?;
+    Ok(())
+}
+
+fn page_json(page: Option<&PageStat>) -> Value {
+    let Some(page) = page else {
+        return Value::Null;
+    };
+    json!({
+        "ok": page.ok,
+        "status": page.status,
+        "error": page.error,
+        "median_ms": page.wall_ms,
+        "samples_ms": page.samples_ms,
+        "warm_ms": page.samples_ms.last().copied().unwrap_or(page.wall_ms),
+        "cjk": page.cjk,
+        "markdown_chars": page.markdown_chars,
+        "title": page.title,
+        "final_url": page.final_url,
+        "excerpt": excerpt(&page.markdown),
+    })
+}
+
+fn excerpt(text: &str) -> String {
+    let trimmed = text.trim();
+    let mut out = String::new();
+    for (index, ch) in trimmed.chars().enumerate() {
+        if index >= 420 {
+            out.push_str("...");
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn slug_for(url: &str) -> String {
+    let path = url::Url::parse(url)
+        .map(|parsed| parsed.path().trim_matches('/').to_string())
+        .unwrap_or_default();
+    if path.is_empty() {
+        "index".into()
+    } else {
+        path.replace('/', "__")
     }
 }
 
