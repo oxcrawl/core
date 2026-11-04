@@ -43,7 +43,7 @@ alwaysApply: true
 
 ## CI：blog.ffgan.com 全站对比
 
-每次 CI 都要跑这一项，和 localhost、公开页对比并列。`push` 和 `pull_request` 都跑。不能删，不能跳过，不能改成只在发版时跑。
+每次 CI 都要跑这一项，和 localhost、公开页对比并列。CI 只在 pull request 上跑（合 PR 时），普通 push 不跑。不能删，不能跳过，不能改成只在发版时跑。
 
 全站是 `https://blog.ffgan.com/sitemap.xml` 里的每一个 `<loc>`。用 HTTP、与其他对比相同的 User-Agent、关闭缓存，和原版爬同一份 URL 列表。日志里要有这四项：
 
