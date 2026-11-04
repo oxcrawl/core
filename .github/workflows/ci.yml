@@ -13,9 +13,6 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  CARGO_HOME: ${{ runner.tool_cache }}/ci-cache/cargo
-  CARGO_TARGET_DIR: ${{ runner.tool_cache }}/ci-cache/cargo-target
-  RUSTUP_HOME: ${{ runner.tool_cache }}/ci-cache/rustup
   # CI only. The manifest has no release or dev profile, so local builds stay
   # on Cargo's defaults. Higher codegen units and thinner debug info shorten
   # the compile without changing which scenarios run.
@@ -27,6 +24,10 @@ jobs:
   build:
     name: build
     runs-on: [self-hosted, crawl4rs]
+    env:
+      CARGO_HOME: ${{ runner.tool_cache }}/ci-cache/cargo
+      CARGO_TARGET_DIR: ${{ runner.tool_cache }}/ci-cache/cargo-target
+      RUSTUP_HOME: ${{ runner.tool_cache }}/ci-cache/rustup
     steps:
       - uses: actions/checkout@v7
         with:
@@ -75,6 +76,10 @@ jobs:
   unit:
     name: unit tests
     runs-on: [self-hosted, crawl4rs]
+    env:
+      CARGO_HOME: ${{ runner.tool_cache }}/ci-cache/cargo
+      CARGO_TARGET_DIR: ${{ runner.tool_cache }}/ci-cache/cargo-target
+      RUSTUP_HOME: ${{ runner.tool_cache }}/ci-cache/rustup
     steps:
       - uses: actions/checkout@v7
         with:
@@ -123,6 +128,10 @@ jobs:
   integration:
     name: integration tests
     runs-on: [self-hosted, crawl4rs]
+    env:
+      CARGO_HOME: ${{ runner.tool_cache }}/ci-cache/cargo
+      CARGO_TARGET_DIR: ${{ runner.tool_cache }}/ci-cache/cargo-target
+      RUSTUP_HOME: ${{ runner.tool_cache }}/ci-cache/rustup
     steps:
       - uses: actions/checkout@v7
         with:
@@ -171,6 +180,10 @@ jobs:
   compare:
     name: compare with crawl4ai
     runs-on: [self-hosted, crawl4rs]
+    env:
+      CARGO_HOME: ${{ runner.tool_cache }}/ci-cache/cargo
+      CARGO_TARGET_DIR: ${{ runner.tool_cache }}/ci-cache/cargo-target
+      RUSTUP_HOME: ${{ runner.tool_cache }}/ci-cache/rustup
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
