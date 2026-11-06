@@ -99,6 +99,19 @@ pub fn object_key(bytes: &[u8]) -> String {
     format!("{:016x}", xxh3_64(bytes))
 }
 
+/// `{tenant hash}.{content hash}`. Readers must match the tenant hash before the object is returned.
+pub fn artifact_key(tenant: &str, bytes: &[u8]) -> String {
+    format!("{:016x}.{:016x}", xxh3_64(tenant.as_bytes()), xxh3_64(bytes))
+}
+
+pub fn artifact_owned(tenant: &str, key: &str) -> bool {
+    let prefix = format!("{:016x}.", xxh3_64(tenant.as_bytes()));
+    let Some(rest) = key.strip_prefix(&prefix) else {
+        return false;
+    };
+    rest.len() == 16 && rest.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 /// `public` for anonymous pages, `priv:{tenant}` when the request carries identity.
 pub fn cache_scope_for(tenant: &str, cfg: &CrawlerRunConfig) -> String {
     if private_context(cfg) {
@@ -117,14 +130,7 @@ pub fn cache_key(scope: &str, url: &str) -> String {
 }
 
 pub fn private_context(cfg: &CrawlerRunConfig) -> bool {
-    if !cfg.cookies.is_empty() || cfg.session_id.is_some() || !cfg.js_code.is_empty() {
-        return true;
-    }
-    cfg.headers.iter().any(|(name, _)| {
-        name.eq_ignore_ascii_case("authorization")
-            || name.eq_ignore_ascii_case("cookie")
-            || name.eq_ignore_ascii_case("proxy-authorization")
-    })
+    !cfg.headers.is_empty() || !cfg.cookies.is_empty() || cfg.session_id.is_some() || !cfg.js_code.is_empty()
 }
 
 pub fn wants_browser(cfg: &CrawlerRunConfig) -> bool {
@@ -390,6 +396,9 @@ mod tests {
     fn scopes_do_not_share_a_key() {
         let mut cfg = CrawlerRunConfig::default();
         assert_eq!(cache_scope_for("acme", &cfg), "public");
+        cfg.headers.push(("X-Api-Key".into(), "secret".into()));
+        assert_eq!(cache_scope_for("acme", &cfg), "priv:acme");
+        cfg.headers.clear();
         cfg.cookies.push(crate::config::Cookie {
             name: "sid".into(),
             value: "1".into(),
@@ -398,6 +407,10 @@ mod tests {
         assert_eq!(cache_scope_for("acme", &cfg), "priv:acme");
         assert_ne!(cache_key("public", "https://e.com"), cache_key("priv:acme", "https://e.com"));
         assert_eq!(cache_key("", "https://e.com"), "https://e.com");
+        let key = artifact_key("acme", b"<html>");
+        assert!(artifact_owned("acme", &key));
+        assert!(!artifact_owned("other", &key));
+        assert!(!artifact_owned("acme", "abcd"));
     }
 
     #[test]

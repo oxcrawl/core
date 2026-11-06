@@ -136,6 +136,16 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn http_mode_does_not_launch_the_browser_for_a_short_page() {
+        let pipeline = pipeline(200, "hi", vec![]);
+        let mut cfg = CrawlerRunConfig::default();
+        cfg.fetch_mode = FetchMode::Http;
+        cfg.cache_mode = CacheMode::Bypass;
+        let result = pipeline.arun("https://example.com/short", &cfg).await;
+        assert_eq!(result.markdown.raw, "hi");
+    }
+
     #[test]
     fn redirect_and_block_helpers() {
         let headers = vec![("Location".into(), "/next".into())];
@@ -329,6 +339,13 @@ mod tests {
         let mut cfg = CrawlerRunConfig::default();
         cfg.fetch_mode = FetchMode::Http;
         cfg.cache_mode = CacheMode::Disabled;
+        let result = p.arun("https://example.com/blocked", &cfg).await;
+        assert!(!result.success);
+        assert!(result.html.contains("Pardon Our Interruption"));
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        hits.store(0, std::sync::atomic::Ordering::SeqCst);
+        cfg.fetch_mode = FetchMode::Auto;
         let result = p.arun("https://example.com/blocked", &cfg).await;
         assert!(result.success, "{}", result.error_message);
         assert!(result.html.contains("rendered article"));
@@ -629,7 +646,7 @@ mod tests {
             hits: hits.clone(),
         });
         let mut cfg = CrawlerRunConfig::default();
-        cfg.fetch_mode = FetchMode::Http;
+        cfg.fetch_mode = FetchMode::Auto;
         cfg.cache_mode = CacheMode::Disabled;
         let result = p.arun("https://example.com/challenge", &cfg).await;
         assert!(!result.success);
