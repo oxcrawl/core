@@ -1,0 +1,42 @@
+[package]
+name = "crawl4rs-control"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = ["postgres", "s3", "nats"]
+postgres = ["dep:tokio-postgres"]
+s3 = ["dep:object_store"]
+nats = ["dep:async-nats"]
+
+[dependencies]
+async-nats = { version = "0.42", optional = true }
+async-trait = { workspace = true }
+bytes = { workspace = true }
+crawl4rs-core = { workspace = true }
+futures-util = { workspace = true }
+hmac = "0.12"
+http-body-util = { workspace = true }
+hyper = { workspace = true }
+hyper-rustls = { workspace = true }
+hyper-util = { workspace = true }
+http = { workspace = true }
+object_store = { version = "0.12", default-features = false, features = ["aws"], optional = true }
+rusqlite = { workspace = true }
+rustls = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = "0.10"
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-postgres = { version = "0.7", optional = true, features = ["with-serde_json-1"] }
+tracing = { workspace = true }
+url = { workspace = true }
+uuid = { workspace = true }
+xxhash-rust = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
