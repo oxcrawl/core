@@ -1,10 +1,8 @@
-//! Four layers share one `/v1`.
-//!
-//! Admission and the host owner pick inline or durable. Workers run the
-//! existing pipeline. State keys live in SQLite on one machine and in TiKV
-//! across machines. HTML, screenshots, and PDF live in the object store:
-//! a local directory, or S3 when `CRAWL4RS_S3_BUCKET` is set.
-//! Interactive page fetches do not enter the frontier.
+//! Admit replicas write the frontier. Fetch replicas claim partitions and run
+//! the pipeline. State keys live in SQLite on one machine and in TiKV across
+//! machines. HTML, screenshots, and PDF live in the object store: a local
+//! directory, or S3 when `CRAWL4RS_S3_BUCKET` is set. Without TiKV the frontier
+//! stays in this process.
 
 mod blob;
 mod error;
@@ -19,7 +17,7 @@ mod webhook;
 
 pub use blob::{BlobStore, DirBlob};
 pub use error::ControlError;
-pub use frontier::{Frontier, FrontierItem, MemoryFrontier};
+pub use frontier::{Frontier, FrontierItem, MemoryFrontier, partition_of};
 pub use job::{
     CrawlEvent, CrawlHeader, CrawlProgress, ItemFinish, JobStore, SqliteJobs, StoredPage,
 };
