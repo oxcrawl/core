@@ -475,4 +475,60 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
+
+    #[tokio::test]
+    async fn sharded_frontier_finishes_when_every_seed_is_acked() {
+        let frontier = Arc::new(crawl4rs_control::MemoryFrontier::cluster());
+        let dir = tempfile::tempdir().unwrap().keep();
+        let jobs = crawl4rs_control::SqliteJobs::open(dir.join("jobs.sqlite")).unwrap();
+        let blobs = crawl4rs_control::DirBlob::open(dir.join("objects")).unwrap();
+        let pipeline = Pipeline {
+            http: Arc::new(EchoFetch),
+            browser: Arc::new(EchoFetch),
+            cache: Arc::new(NullCache),
+            robots: Arc::new(AllowAllRobots),
+            process: Arc::new(crawl4rs_html::HtmlProcessor),
+            extract: Arc::new(crawl4rs_extract::StrategyExtractor::new(Arc::new(DisabledLlm))),
+            limiter: Arc::new(NoLimit),
+            memory: Arc::new(NoMemoryGate),
+            browser_config: BrowserConfig::default(),
+            default_user_agent: default_user_agent(),
+            hooks: Arc::new(NoHooks),
+            proxy_cursor: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        };
+        let service = Arc::new(super::CrawlService::new(
+            Arc::new(Crawler::from_pipeline(pipeline)),
+            Arc::new(jobs),
+            Arc::new(blobs),
+            frontier,
+            super::WorkerRole::All,
+            HostDirector::single(),
+            None,
+        ));
+        let created = service
+            .admit(
+                "acme",
+                vec!["https://example.com/a".into(), "https://example.com/b".into()],
+                CrawlerRunConfig::default(),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let crawl_id = match created {
+            super::service::AdmitOutcome::Created { crawl_id } => crawl_id,
+            super::service::AdmitOutcome::Existing { crawl_id } => crawl_id,
+        };
+        for _ in 0..5 {
+            if !service.drain_once(0).await {
+                break;
+            }
+        }
+        let header = service.header(&crawl_id).await.unwrap().unwrap();
+        assert_eq!(header.status, "done");
+        let progress = service.progress(&crawl_id).await.unwrap().unwrap();
+        assert_eq!(progress.remaining, 0);
+        assert_eq!(progress.enqueued, 2);
+        assert_eq!(service.pages(&crawl_id, 0, 10).await.unwrap().len(), 2);
+    }
 }
