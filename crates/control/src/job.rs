@@ -101,6 +101,8 @@ pub trait JobStore: Send + Sync {
     async fn item_finished(&self, crawl_id: &str, item_id: &str) -> Result<bool, ControlError>;
     /// Decrements outstanding work once per item. Marks the crawl done at zero.
     async fn finish_item(&self, crawl_id: &str, item_id: &str) -> Result<ItemFinish, ControlError>;
+    async fn tenant_crawl_ids(&self, tenant: &str) -> Result<Vec<String>, ControlError>;
+    async fn delete_crawl(&self, id: &str) -> Result<(), ControlError>;
 }
 
 pub struct SqliteJobs {
@@ -385,6 +387,41 @@ impl JobStore for SqliteJobs {
         spawn(move || {
             let conn = lock(&conn)?;
             finish_tx(&conn, &crawl_id, &item_id)
+        })
+        .await
+    }
+
+    async fn tenant_crawl_ids(&self, tenant: &str) -> Result<Vec<String>, ControlError> {
+        let conn = Arc::clone(&self.conn);
+        let tenant = tenant.to_string();
+        spawn(move || {
+            let conn = lock(&conn)?;
+            let mut stmt = conn
+                .prepare("SELECT id FROM crawls WHERE tenant = ?1")
+                .map_err(|err| ControlError::msg(err.to_string()))?;
+            let rows = stmt
+                .query_map(params![tenant], |row| row.get::<_, String>(0))
+                .map_err(|err| ControlError::msg(err.to_string()))?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(|err| ControlError::msg(err.to_string()))
+        })
+        .await
+    }
+
+    async fn delete_crawl(&self, id: &str) -> Result<(), ControlError> {
+        let conn = Arc::clone(&self.conn);
+        let id = id.to_string();
+        spawn(move || {
+            let conn = lock(&conn)?;
+            for sql in [
+                "DELETE FROM pages WHERE crawl_id = ?1",
+                "DELETE FROM events WHERE crawl_id = ?1",
+                "DELETE FROM seen WHERE crawl_id = ?1",
+                "DELETE FROM finished WHERE crawl_id = ?1",
+                "DELETE FROM crawls WHERE id = ?1",
+            ] {
+                conn.execute(sql, params![id]).map_err(|err| ControlError::msg(err.to_string()))?;
+            }
+            Ok(())
         })
         .await
     }
