@@ -36,6 +36,11 @@ pub async fn fetch(req: &FetchRequest) -> Result<FetchedPage, CrawlError> {
     let client = client()?;
     let mut current = req.url.clone();
     for _ in 0..5 {
+        if req.public_only {
+            crawl4rs_core::screen_public_url(&current)
+                .await
+                .map_err(CrawlError::fetch)?;
+        }
         let response = client
             .get(&current)
             .timeout(req.timeout)

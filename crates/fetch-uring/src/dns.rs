@@ -13,10 +13,20 @@ const A: u16 = 1;
 const AAAA: u16 = 28;
 
 pub async fn lookup(host: &str, port: u16) -> Option<Vec<SocketAddr>> {
+    lookup_with(host, port, true).await
+}
+
+/// `public_resolvers` races 8.8.8.8, 1.1.1.1, and 223.5.5.5. Public fetches leave it
+/// off and drop any answer that is not a public address.
+pub async fn lookup_with(host: &str, port: u16, public_resolvers: bool) -> Option<Vec<SocketAddr>> {
     if let Ok(ip) = host.parse::<IpAddr>() {
-        return Some(vec![SocketAddr::new(ip, port)]);
+        let addr = SocketAddr::new(ip, port);
+        if !public_resolvers && !crawl4rs_core::socket_is_public(addr) {
+            return None;
+        }
+        return Some(vec![addr]);
     }
-    let servers = nameservers();
+    let servers = nameservers(public_resolvers);
     if servers.is_empty() {
         return None;
     }
@@ -84,6 +94,9 @@ pub async fn lookup(host: &str, port: u16) -> Option<Vec<SocketAddr>> {
             }
         }
     }
+    if !public_resolvers {
+        addrs.retain(|addr| crawl4rs_core::socket_is_public(*addr));
+    }
     if addrs.is_empty() {
         None
     } else {
@@ -91,10 +104,26 @@ pub async fn lookup(host: &str, port: u16) -> Option<Vec<SocketAddr>> {
     }
 }
 
-/// System resolver, then public resolvers. The first answer wins.
-/// The local stub on this host often takes hundreds of milliseconds for a
-/// name `dig` would cache; 8.8.8.8 and 1.1.1.1 answer in a few milliseconds.
-fn nameservers() -> Vec<SocketAddr> {
+/// System resolver, then public resolvers when `public_resolvers` is set.
+/// The first answer wins. The local stub on this host often takes hundreds of
+/// milliseconds for a name `dig` would cache; 8.8.8.8 and 1.1.1.1 answer in a
+/// few milliseconds. Public crawls do not use those answers.
+fn nameservers(public_resolvers: bool) -> Vec<SocketAddr> {
+    let mut out = system_nameservers();
+    if public_resolvers {
+        for ip in ["8.8.8.8", "1.1.1.1", "223.5.5.5"] {
+            if let Ok(ip) = ip.parse::<IpAddr>() {
+                let addr = SocketAddr::new(ip, 53);
+                if !out.contains(&addr) {
+                    out.push(addr);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn system_nameservers() -> Vec<SocketAddr> {
     static NS: OnceLock<Vec<SocketAddr>> = OnceLock::new();
     NS.get_or_init(|| {
         let mut out = Vec::new();
@@ -108,14 +137,6 @@ fn nameservers() -> Vec<SocketAddr> {
                     if !out.contains(&addr) {
                         out.push(addr);
                     }
-                }
-            }
-        }
-        for ip in ["8.8.8.8", "1.1.1.1", "223.5.5.5"] {
-            if let Ok(ip) = ip.parse::<IpAddr>() {
-                let addr = SocketAddr::new(ip, 53);
-                if !out.contains(&addr) {
-                    out.push(addr);
                 }
             }
         }

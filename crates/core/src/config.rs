@@ -792,6 +792,8 @@ pub struct FetchRequest {
     pub cookies: Vec<Cookie>,
     pub browser: BrowserConfig,
     pub hooks: Option<SharedHooks>,
+    /// Refuse private, loopback, and link-local addresses at dial time.
+    pub public_only: bool,
 }
 
 impl Default for FetchRequest {
@@ -831,6 +833,7 @@ impl Default for FetchRequest {
             cookies: Vec::new(),
             browser: BrowserConfig::default(),
             hooks: None,
+            public_only: false,
         }
     }
 }
@@ -891,6 +894,7 @@ impl FetchRequest {
             cookies,
             browser: browser.clone(),
             hooks: None,
+            public_only: cfg.public_only,
         }
     }
 
