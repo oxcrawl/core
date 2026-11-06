@@ -253,6 +253,29 @@ impl DnsCache {
             .insert(key, (Instant::now(), addrs.clone()));
         Ok(addrs)
     }
+
+    /// System resolver only. Drops private, loopback, and link-local answers and
+    /// does not reuse the cache filled by public resolvers.
+    pub async fn resolve_public(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>, CrawlError> {
+        if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+            let addr = SocketAddr::new(ip, port);
+            if !crawl4rs_core::socket_is_public(addr) {
+                return Err(CrawlError::fetch(format!("blocked address {ip}")));
+            }
+            return Ok(vec![addr]);
+        }
+        let mut addrs = crate::dns::lookup_with(host, port, false).await.unwrap_or_default();
+        if addrs.is_empty() {
+            let looked = tokio::net::lookup_host((host, port))
+                .await
+                .map_err(|err| CrawlError::fetch(err.to_string()))?;
+            addrs = looked.filter(|addr| crawl4rs_core::socket_is_public(*addr)).collect();
+        }
+        if addrs.is_empty() {
+            return Err(CrawlError::fetch(format!("dns returned no public addresses for {host}")));
+        }
+        Ok(addrs)
+    }
 }
 
 impl Default for DnsCache {
@@ -343,7 +366,11 @@ impl Fetcher for UringEngine {
                 .host_str()
                 .ok_or_else(|| CrawlError::InvalidUrl(current.clone()))?;
             let port = url.port_or_known_default().unwrap_or(80);
-            let addrs = race_addrs(&self.dns.resolve(host, port).await?);
+            let addrs = if req.public_only {
+                self.dns.resolve_public(host, port).await?
+            } else {
+                race_addrs(&self.dns.resolve(host, port).await?)
+            };
             let page = if url.scheme() == "https" {
                 if let Some(page) = self.h3.try_fetch(&req, &url, &addrs).await {
                     page
@@ -358,6 +385,11 @@ impl Fetcher for UringEngine {
                 self.roundtrip(&req, url, addrs).await?
             };
             if let Some(next) = crawl4rs_core::redirect_location(page.status, &page.headers, &current) {
+                if req.public_only {
+                    crawl4rs_core::screen_public_url(&next)
+                        .await
+                        .map_err(CrawlError::fetch)?;
+                }
                 let cookies = crawl4rs_core::response_set_cookies(&page.headers);
                 req.carry_same_host_cookies(&current, &next, &cookies);
                 current = next;
