@@ -18,6 +18,11 @@ impl Pipeline {
     /// Single page. Deep crawl and adaptive crawl sit above this.
     pub async fn arun(&self, url: &str, cfg: &CrawlerRunConfig) -> CrawlResult {
         let started = Instant::now();
+        if cfg.public_only {
+            if let Err(reason) = crate::public::screen_public_url(url).await {
+                return CrawlResult::failure(url, reason);
+            }
+        }
         if cfg.c4a_script.is_some() {
             return CrawlResult::failure(url, "c4a_script is not supported; pass js_code");
         }
@@ -53,8 +58,12 @@ impl Pipeline {
         };
         let ua = cfg.user_agent_or(&self.default_user_agent);
 
+        let cache_key = crate::public::cache_key(&cfg.cache_scope, url);
         if cfg.cache_mode.reads() {
-            if let Some(hit) = self.cache.lookup(url).await {
+            if let Some(mut hit) = self.cache.lookup(&cache_key).await {
+                if !cfg.cache_scope.is_empty() {
+                    hit.result.url = url.to_string();
+                }
                 if cfg.screenshot && hit.result.screenshot.is_none() {
                     debug!(url, "cache miss because screenshot was requested");
                 } else if cfg.pdf && hit.result.pdf.is_none() {
@@ -483,7 +492,13 @@ impl Pipeline {
         }
         let _ = header_value(&result.response_headers, "content-type");
         if cfg.cache_mode.writes() && result.success {
-            self.cache.store(&result).await;
+            if cfg.cache_scope.is_empty() {
+                self.cache.store(&result).await;
+            } else {
+                let mut keyed = result.clone();
+                keyed.url = crate::public::cache_key(&cfg.cache_scope, &result.url);
+                self.cache.store(&keyed).await;
+            }
         }
         result
     }

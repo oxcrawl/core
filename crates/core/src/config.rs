@@ -664,6 +664,12 @@ pub struct CrawlerRunConfig {
     pub c4a_script: Option<String>,
     #[serde(default)]
     pub configs: Vec<CrawlerRunConfig>,
+    /// Empty keeps the historical URL-only cache key. Public callers set `public` or `priv:{tenant}`.
+    #[serde(default)]
+    pub cache_scope: String,
+    /// Reject `file://`, `raw://`, and non-public addresses before any fetch.
+    #[serde(default)]
+    pub public_only: bool,
 }
 
 impl Default for CrawlerRunConfig {
@@ -733,6 +739,8 @@ impl Default for CrawlerRunConfig {
             match_mode: MatchMode::Or,
             c4a_script: None,
             configs: Vec::new(),
+            cache_scope: String::new(),
+            public_only: false,
         }
     }
 }
