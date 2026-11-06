@@ -1,10 +1,13 @@
 use clap::{Parser, Subcommand};
 use crawl4rs::{llm_from_env, Crawler, CrawlerRunConfig, DeepCrawlConfig, FetchMode, Options};
+use crawl4rs_control::Plane;
 use crawl4rs_fetch_browser::find_browser;
-use crawl4rs_server::{serve, AppState};
+use crawl4rs_server::{
+    director_from_env, serve, serve_mcp_http, serve_stdio, worker_role_from_env, AppState,
+    CrawlService,
+};
 use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::sync::RwLock;
 
 #[derive(Parser)]
 #[command(name = "crawl4rs", about = "High-performance Crawl4AI-style crawler")]
@@ -42,11 +45,17 @@ enum Cmd {
         #[arg(long, default_value = "127.0.0.1:8080")]
         bind: String,
     },
+    /// Serve MCP tools. Stdio by default; `--http` binds Streamable HTTP.
+    Mcp {
+        #[arg(long)]
+        http: Option<String>,
+    },
 }
 
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
     let cli = Cli::parse();
@@ -108,13 +117,61 @@ async fn main() {
                 eprintln!("set CRAWL4AI_API_TOKEN before binding outside localhost");
                 std::process::exit(1);
             }
+            let data = std::env::var("CRAWL4RS_DATA")
+                .map(PathBuf::from)
+                .unwrap_or_else(|_| PathBuf::from(".crawl4rs"));
+            let plane = Plane::open(&data).await.expect("control plane");
+            let frontier = Arc::clone(&plane.frontier);
+            let service = Arc::new(CrawlService::new(
+                Arc::new(crawler),
+                plane.jobs,
+                plane.blobs,
+                Arc::clone(&frontier),
+                worker_role_from_env(),
+                director_from_env(),
+                std::env::var("CRAWL4RS_WEBHOOK_SECRET").ok(),
+            ));
+            if frontier.is_distributed() {
+                let shard = std::env::var("CRAWL4RS_SHARD")
+                    .ok()
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or(0);
+                let worker = Arc::clone(&service);
+                tokio::spawn(async move { worker.drain_frontier(shard).await });
+            }
             let state = AppState {
-                crawler: Arc::new(crawler),
+                service,
                 llm: llm_from_env(),
-                jobs: Arc::new(RwLock::new(std::collections::HashMap::new())),
                 token,
             };
             serve(&bind, state).await.expect("server");
+        }
+        Cmd::Mcp { http } => {
+            let data = std::env::var("CRAWL4RS_DATA")
+                .map(PathBuf::from)
+                .unwrap_or_else(|_| PathBuf::from(".crawl4rs"));
+            let plane = Plane::open(&data).await.expect("control plane");
+            let service = Arc::new(CrawlService::new(
+                Arc::new(crawler),
+                plane.jobs,
+                plane.blobs,
+                plane.frontier,
+                worker_role_from_env(),
+                director_from_env(),
+                std::env::var("CRAWL4RS_WEBHOOK_SECRET").ok(),
+            ));
+            if let Some(bind) = http {
+                let token = std::env::var("CRAWL4AI_API_TOKEN")
+                    .ok()
+                    .filter(|value| !value.is_empty());
+                if token.is_none() && !is_loopback(&bind) {
+                    eprintln!("set CRAWL4AI_API_TOKEN before binding outside localhost");
+                    std::process::exit(1);
+                }
+                serve_mcp_http(&bind, service, token).await.expect("mcp");
+            } else {
+                serve_stdio(service).await.expect("mcp");
+            }
         }
     }
 }

@@ -8,6 +8,7 @@ mod cpu;
 mod error;
 mod model;
 mod pipeline;
+mod public;
 mod traits;
 
 pub use config::*;
@@ -15,6 +16,7 @@ pub use cpu::run as run_cpu;
 pub use error::CrawlError;
 pub use model::*;
 pub use pipeline::header_fingerprint;
+pub use public::*;
 pub use traits::*;
 
 #[cfg(test)]
@@ -249,6 +251,22 @@ mod tests {
         assert!(result.markdown.raw.contains("Hi"));
         let again = p.arun("https://example.com/", &cfg).await;
         assert_eq!(again.cache_status, CacheStatus::Hit);
+    }
+
+    #[tokio::test]
+    async fn cache_scopes_do_not_share_pages() {
+        let p = pipeline(200, "<html><body><p>Hi</p></body></html>", vec![]);
+        let mut cfg = CrawlerRunConfig::default();
+        cfg.fetch_mode = FetchMode::Http;
+        cfg.cache_scope = "priv:a".into();
+        let first = p.arun("https://example.com/scoped", &cfg).await;
+        assert_eq!(first.cache_status, CacheStatus::Miss);
+        let again = p.arun("https://example.com/scoped", &cfg).await;
+        assert_eq!(again.cache_status, CacheStatus::Hit);
+        assert_eq!(again.url, "https://example.com/scoped");
+        cfg.cache_scope = "priv:b".into();
+        let other = p.arun("https://example.com/scoped", &cfg).await;
+        assert_eq!(other.cache_status, CacheStatus::Miss);
     }
 
     #[tokio::test]
