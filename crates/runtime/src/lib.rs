@@ -10,10 +10,10 @@ use crawl4rs_fetch_tokio::TokioFetcher;
 use crawl4rs_fetch_uring::UringEngine;
 use crawl4rs_html::HtmlProcessor;
 use crawl4rs_observe::AdaptiveMemory;
-use crawl4rs_schedule::{adaptive_crawl, deep_crawl, RobotsCache, TokenLimiter};
+use crawl4rs_schedule::{RobotsCache, TokenLimiter, adaptive_crawl, deep_crawl};
 
 mod llm;
-pub use llm::{llm_from_env, LlmSettings, OpenAiLlm};
+pub use llm::{LlmSettings, OpenAiLlm, llm_from_env};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -60,6 +60,27 @@ impl Crawler {
         Self { pipeline }
     }
 
+    /// Admit replicas do not open sockets or browsers. Calling `arun` fails the page.
+    pub fn idle() -> Self {
+        let fetch: Arc<dyn Fetcher> = Arc::new(IdleFetch);
+        Self {
+            pipeline: Pipeline {
+                http: fetch.clone(),
+                browser: fetch,
+                cache: Arc::new(NullCache),
+                robots: Arc::new(AllowAllRobots),
+                process: Arc::new(IdleProcess),
+                extract: Arc::new(StrategyExtractor::new(Arc::new(DisabledLlm))),
+                limiter: Arc::new(NoLimit),
+                memory: Arc::new(NoMemoryGate),
+                browser_config: BrowserConfig::default(),
+                default_user_agent: default_user_agent(),
+                hooks: Arc::new(NoHooks),
+                proxy_cursor: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            },
+        }
+    }
+
     pub fn bootstrap(opts: Options) -> std::io::Result<Self> {
         let tokio_http = Arc::new(TokioFetcher::new());
         let uring = UringEngine::spawn(opts.shards, opts.sqpoll)
@@ -80,7 +101,10 @@ impl Crawler {
             robots: Arc::new(robots),
             process: Arc::new(HtmlProcessor),
             extract: Arc::new(StrategyExtractor::new(llm_from_env())),
-            limiter: Arc::new(TokenLimiter::new(opts.per_host_rps, opts.per_host_rps.max(1.0))),
+            limiter: Arc::new(TokenLimiter::new(
+                opts.per_host_rps,
+                opts.per_host_rps.max(1.0),
+            )),
             memory: AdaptiveMemory::new(1, opts.max_in_flight),
             browser_config: opts.browser.clone(),
             default_user_agent: opts.browser.user_agent,
@@ -161,6 +185,26 @@ impl Crawler {
     }
 }
 
+struct IdleFetch;
+
+#[async_trait]
+impl Fetcher for IdleFetch {
+    async fn fetch(&self, req: FetchRequest) -> Result<FetchedPage, CrawlError> {
+        Err(CrawlError::fetch(format!(
+            "admit replica does not fetch {}",
+            req.url
+        )))
+    }
+}
+
+struct IdleProcess;
+
+impl PageProcessor for IdleProcess {
+    fn process(&self, _page: &FetchedPage, _cfg: &CrawlerRunConfig) -> ProcessedPage {
+        ProcessedPage::default()
+    }
+}
+
 struct HybridHttp {
     uring: Option<Arc<UringEngine>>,
     tokio: Arc<TokioFetcher>,
@@ -231,23 +275,34 @@ mod adopt_tests {
 
     #[test]
     fn clean_primary_is_kept() {
-        let primary = page("<html><body><p>real article text that is long enough to keep as content.</p></body></html>");
-        let fallback = page("<html><body><p>other article text that is also long enough to keep.</p></body></html>");
+        let primary = page(
+            "<html><body><p>real article text that is long enough to keep as content.</p></body></html>",
+        );
+        let fallback = page(
+            "<html><body><p>other article text that is also long enough to keep.</p></body></html>",
+        );
         let kept = adopt_fetch(Ok(primary.clone()), Ok(fallback)).unwrap();
         assert_eq!(kept.body, primary.body);
     }
 
     #[test]
     fn transport_error_adopts_a_clean_impersonated_page() {
-        let fallback = page("<html><body><p>real article text that is long enough to keep as content.</p></body></html>");
-        let kept = adopt_fetch(Err(CrawlError::fetch("connection reset")), Ok(fallback.clone())).unwrap();
+        let fallback = page(
+            "<html><body><p>real article text that is long enough to keep as content.</p></body></html>",
+        );
+        let kept = adopt_fetch(
+            Err(CrawlError::fetch("connection reset")),
+            Ok(fallback.clone()),
+        )
+        .unwrap();
         assert_eq!(kept.body, fallback.body);
     }
 
     #[test]
     fn transport_error_stays_when_impersonation_is_still_blocked() {
         let fallback = page("<html><body><p>Just a moment...</p></body></html>");
-        let err = adopt_fetch(Err(CrawlError::fetch("connection reset")), Ok(fallback)).unwrap_err();
+        let err =
+            adopt_fetch(Err(CrawlError::fetch("connection reset")), Ok(fallback)).unwrap_err();
         assert!(err.to_string().contains("connection reset"));
     }
 }

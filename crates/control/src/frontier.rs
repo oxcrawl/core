@@ -1,9 +1,20 @@
+//! Shared frontier. Production replicas claim logical partitions; a fixed
+//! process id is not part of the queue.
+
 use crate::error::ControlError;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
+use xxhash_rust::xxh3::xxh3_64;
+
+/// Logical partitions. Replica count stays below this so a new pod can take a share.
+pub const PARTITIONS: u32 = 256;
+/// How long a partition claim or replica heartbeat stays valid.
+pub const CLAIM_MS: u64 = 15_000;
+const TOKEN_MILLI: i64 = 1_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FrontierItem {
@@ -12,17 +23,158 @@ pub struct FrontierItem {
     pub tenant: String,
     pub url: String,
     pub host: String,
+    /// Partition index in `0..PARTITIONS`. Any replica that currently holds the claim may pull it.
     pub shard: u32,
     pub attempt: u32,
     #[serde(default)]
     pub depth: u32,
+    /// `http` or `browser`. Empty means http.
+    #[serde(default)]
+    pub lane: String,
+}
+
+pub fn item_lane(item: &FrontierItem) -> &str {
+    if item.lane == "browser" {
+        "browser"
+    } else {
+        "http"
+    }
+}
+
+pub fn partition_of(host: &str) -> u32 {
+    let name = if host.is_empty() {
+        "_".to_string()
+    } else {
+        crawl4rs_core::registrable_host(host)
+    };
+    (xxh3_64(name.as_bytes()) % u64::from(PARTITIONS)) as u32
+}
+
+pub fn unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldClaim {
+    pub partition: u32,
+    pub replica: String,
+    pub at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaimPlan {
+    pub keep: Vec<u32>,
+    pub take: Vec<u32>,
+    pub release: Vec<u32>,
+}
+
+/// `others` is the number of live replicas in this lane besides the caller.
+pub fn plan_claims(owned: &[u32], free: &[u32], others: usize) -> ClaimPlan {
+    let live = others.saturating_add(1).max(1);
+    let target = (PARTITIONS as usize).div_ceil(live);
+    let mut owned: Vec<u32> = owned
+        .iter()
+        .copied()
+        .filter(|part| *part < PARTITIONS)
+        .collect();
+    owned.sort_unstable();
+    owned.dedup();
+    let mut free: Vec<u32> = free
+        .iter()
+        .copied()
+        .filter(|part| *part < PARTITIONS)
+        .collect();
+    free.sort_unstable();
+    free.dedup();
+    if owned.len() > target {
+        let release = owned.split_off(target);
+        ClaimPlan {
+            keep: owned,
+            take: Vec::new(),
+            release,
+        }
+    } else {
+        let take = free.into_iter().take(target - owned.len()).collect();
+        ClaimPlan {
+            keep: owned,
+            take,
+            release: Vec::new(),
+        }
+    }
+}
+
+/// Split live claims into what this replica should hold. Expired claims are free.
+/// A live owner hides an older claim for the same partition.
+pub fn classify_claims(now: u64, replica: &str, claims: &[HeldClaim], others: usize) -> ClaimPlan {
+    let mut live_self = HashSet::new();
+    let mut live_other = HashSet::new();
+    for claim in claims {
+        if claim.partition >= PARTITIONS || claim.replica.is_empty() {
+            continue;
+        }
+        if now.saturating_sub(claim.at_ms) >= CLAIM_MS {
+            continue;
+        }
+        if claim.replica == replica {
+            live_self.insert(claim.partition);
+        } else {
+            live_other.insert(claim.partition);
+        }
+    }
+    let mut owned = Vec::new();
+    let mut free = Vec::new();
+    for part in 0..PARTITIONS {
+        if live_self.contains(&part) {
+            owned.push(part);
+        } else if !live_other.contains(&part) {
+            free.push(part);
+        }
+    }
+    plan_claims(&owned, &free, others)
+}
+
+/// One token from a shared host budget. `None` leaves the previous row unchanged.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RateRow {
+    pub tokens_milli: i64,
+    pub updated_ms: u64,
+}
+
+pub fn take_token(row: Option<RateRow>, now_ms: u64, rps_milli: i64) -> Option<RateRow> {
+    let rps_milli = rps_milli.max(1);
+    let burst = rps_milli.max(TOKEN_MILLI);
+    let mut row = row.unwrap_or(RateRow {
+        tokens_milli: burst,
+        updated_ms: now_ms,
+    });
+    let elapsed = now_ms.saturating_sub(row.updated_ms);
+    let refill = (elapsed as i128) * i128::from(rps_milli) / 1_000;
+    row.tokens_milli = (i128::from(row.tokens_milli) + refill).clamp(0, i128::from(burst)) as i64;
+    row.updated_ms = now_ms;
+    if row.tokens_milli >= TOKEN_MILLI {
+        row.tokens_milli -= TOKEN_MILLI;
+        Some(row)
+    } else {
+        None
+    }
 }
 
 #[async_trait]
 pub trait Frontier: Send + Sync {
     async fn enqueue(&self, item: FrontierItem) -> Result<(), ControlError>;
-    async fn pull(&self, shard: u32, limit: usize) -> Result<Vec<FrontierItem>, ControlError>;
+    /// Lease up to `limit` items from `partitions` in `lane`.
+    async fn pull(
+        &self,
+        partitions: &[u32],
+        lane: &str,
+        limit: usize,
+    ) -> Result<Vec<FrontierItem>, ControlError>;
     async fn ack(&self, id: &str) -> Result<(), ControlError>;
+    /// Heartbeat this replica and take or release partitions in `lane`.
+    async fn claim(&self, replica: &str, lane: &str) -> Result<Vec<u32>, ControlError>;
     async fn enqueue_many(&self, items: Vec<FrontierItem>) -> Result<(), ControlError> {
         for item in items {
             self.enqueue(item).await?;
@@ -34,10 +186,23 @@ pub trait Frontier: Send + Sync {
     }
 }
 
-/// Single-process frontier. Interactive calls never enqueue.
+struct MemoryClaim {
+    lane: String,
+    partition: u32,
+    replica: String,
+    at_ms: u64,
+}
+
+struct MemoryMeta {
+    presence: HashMap<(String, String), u64>,
+    claims: Vec<MemoryClaim>,
+}
+
+/// Single-process frontier. Interactive calls never enqueue unless the caller opts into [`Self::cluster`].
 pub struct MemoryFrontier {
     queued: Mutex<HashMap<u32, VecDeque<FrontierItem>>>,
     inflight: Mutex<HashMap<String, FrontierItem>>,
+    meta: Mutex<MemoryMeta>,
     distributed: bool,
 }
 
@@ -46,6 +211,10 @@ impl MemoryFrontier {
         Self {
             queued: Mutex::new(HashMap::new()),
             inflight: Mutex::new(HashMap::new()),
+            meta: Mutex::new(MemoryMeta {
+                presence: HashMap::new(),
+                claims: Vec::new(),
+            }),
             distributed: false,
         }
     }
@@ -55,6 +224,10 @@ impl MemoryFrontier {
         Self {
             queued: Mutex::new(HashMap::new()),
             inflight: Mutex::new(HashMap::new()),
+            meta: Mutex::new(MemoryMeta {
+                presence: HashMap::new(),
+                claims: Vec::new(),
+            }),
             distributed: true,
         }
     }
@@ -72,6 +245,9 @@ impl Frontier for MemoryFrontier {
         if item.id.is_empty() {
             item.id = Uuid::new_v4().to_string();
         }
+        if item.lane.is_empty() {
+            item.lane = "http".to_string();
+        }
         let mut queued = self
             .queued
             .lock()
@@ -80,7 +256,13 @@ impl Frontier for MemoryFrontier {
         Ok(())
     }
 
-    async fn pull(&self, shard: u32, limit: usize) -> Result<Vec<FrontierItem>, ControlError> {
+    async fn pull(
+        &self,
+        partitions: &[u32],
+        lane: &str,
+        limit: usize,
+    ) -> Result<Vec<FrontierItem>, ControlError> {
+        let wanted: HashSet<u32> = partitions.iter().copied().collect();
         let mut queued = self
             .queued
             .lock()
@@ -89,16 +271,30 @@ impl Frontier for MemoryFrontier {
             .inflight
             .lock()
             .map_err(|_| ControlError::msg("frontier lock poisoned"))?;
-        let Some(queue) = queued.get_mut(&shard) else {
-            return Ok(Vec::new());
-        };
+        let limit = limit.max(1);
         let mut batch = Vec::new();
-        while batch.len() < limit.max(1) {
-            let Some(item) = queue.pop_front() else {
+        let shards: Vec<u32> = queued
+            .keys()
+            .copied()
+            .filter(|shard| wanted.contains(shard))
+            .collect();
+        for shard in shards {
+            if batch.len() >= limit {
                 break;
+            }
+            let Some(queue) = queued.get_mut(&shard) else {
+                continue;
             };
-            inflight.insert(item.id.clone(), item.clone());
-            batch.push(item);
+            let mut kept = VecDeque::new();
+            while let Some(item) = queue.pop_front() {
+                if batch.len() < limit && item_lane(&item) == lane {
+                    inflight.insert(item.id.clone(), item.clone());
+                    batch.push(item);
+                } else {
+                    kept.push_back(item);
+                }
+            }
+            *queue = kept;
         }
         Ok(batch)
     }
@@ -112,6 +308,64 @@ impl Frontier for MemoryFrontier {
         Ok(())
     }
 
+    async fn claim(&self, replica: &str, lane: &str) -> Result<Vec<u32>, ControlError> {
+        let mut meta = self
+            .meta
+            .lock()
+            .map_err(|_| ControlError::msg("frontier lock poisoned"))?;
+        let now = unix_ms();
+        meta.presence
+            .insert((lane.to_string(), replica.to_string()), now);
+        meta.presence
+            .retain(|_, at| now.saturating_sub(*at) < CLAIM_MS);
+        let others = meta
+            .presence
+            .keys()
+            .filter(|(present_lane, id)| present_lane == lane && id != replica)
+            .count();
+        let held: Vec<HeldClaim> = meta
+            .claims
+            .iter()
+            .filter(|claim| claim.lane == lane)
+            .map(|claim| HeldClaim {
+                partition: claim.partition,
+                replica: claim.replica.clone(),
+                at_ms: claim.at_ms,
+            })
+            .collect();
+        let plan = classify_claims(now, replica, &held, others);
+        let released: HashSet<u32> = plan.release.iter().copied().collect();
+        meta.claims.retain(|claim| {
+            if claim.lane != lane {
+                return true;
+            }
+            if claim.replica == replica && released.contains(&claim.partition) {
+                return false;
+            }
+            if claim.replica != replica && now.saturating_sub(claim.at_ms) >= CLAIM_MS {
+                return false;
+            }
+            true
+        });
+        for partition in plan.keep.iter().chain(plan.take.iter()) {
+            if let Some(claim) = meta.claims.iter_mut().find(|claim| {
+                claim.lane == lane && claim.partition == *partition && claim.replica == replica
+            }) {
+                claim.at_ms = now;
+            } else {
+                meta.claims.push(MemoryClaim {
+                    lane: lane.to_string(),
+                    partition: *partition,
+                    replica: replica.to_string(),
+                    at_ms: now,
+                });
+            }
+        }
+        let mut held = plan.keep;
+        held.extend(plan.take);
+        Ok(held)
+    }
+
     fn is_distributed(&self) -> bool {
         self.distributed
     }
@@ -121,26 +375,82 @@ impl Frontier for MemoryFrontier {
 mod tests {
     use super::*;
 
+    fn item(id: &str, shard: u32, lane: &str) -> FrontierItem {
+        FrontierItem {
+            id: id.into(),
+            crawl_id: "c".into(),
+            tenant: "t".into(),
+            url: "https://example.com".into(),
+            host: "example.com".into(),
+            shard,
+            attempt: 0,
+            depth: 0,
+            lane: lane.into(),
+        }
+    }
+
     #[tokio::test]
-    async fn pull_is_per_shard_and_ack_drops_the_lease() {
+    async fn pull_is_per_partition_and_ack_drops_the_lease() {
         let frontier = MemoryFrontier::new();
+        frontier.enqueue(item("a", 1, "http")).await.unwrap();
+        assert!(frontier.pull(&[0], "http", 10).await.unwrap().is_empty());
+        let pulled = frontier.pull(&[1], "http", 10).await.unwrap();
+        assert_eq!(pulled.len(), 1);
+        assert!(frontier.pull(&[1], "http", 10).await.unwrap().is_empty());
+        frontier.ack(&pulled[0].id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn http_pull_leaves_browser_items() {
+        let frontier = MemoryFrontier::cluster();
         frontier
-            .enqueue(FrontierItem {
-                id: "a".into(),
-                crawl_id: "c".into(),
-                tenant: "t".into(),
-                url: "https://example.com".into(),
-                host: "example.com".into(),
-                shard: 1,
-                attempt: 0,
-                depth: 0,
-            })
+            .enqueue(item("b", partition_of("example.com"), "browser"))
             .await
             .unwrap();
-        assert!(frontier.pull(0, 10).await.unwrap().is_empty());
-        let pulled = frontier.pull(1, 10).await.unwrap();
-        assert_eq!(pulled.len(), 1);
-        assert!(frontier.pull(1, 10).await.unwrap().is_empty());
-        frontier.ack(&pulled[0].id).await.unwrap();
+        let parts = frontier.claim("http-1", "http").await.unwrap();
+        assert!(frontier.pull(&parts, "http", 10).await.unwrap().is_empty());
+        let parts = frontier.claim("browser-1", "browser").await.unwrap();
+        assert_eq!(frontier.pull(&parts, "browser", 10).await.unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_live_owner_hides_an_expired_claim() {
+        let claims = vec![
+            HeldClaim {
+                partition: 1,
+                replica: "old".into(),
+                at_ms: 0,
+            },
+            HeldClaim {
+                partition: 1,
+                replica: "new".into(),
+                at_ms: 50_000,
+            },
+        ];
+        let plan = classify_claims(50_000, "old", &claims, 1);
+        assert!(!plan.keep.contains(&1));
+        assert!(!plan.take.contains(&1));
+    }
+
+    #[test]
+    fn a_second_replica_takes_half_once_the_first_releases() {
+        let all: Vec<u32> = (0..PARTITIONS).collect();
+        let first = plan_claims(&[], &all, 0);
+        assert_eq!(first.take.len(), PARTITIONS as usize);
+        assert!(first.release.is_empty());
+        let shrink = plan_claims(&first.take, &[], 1);
+        assert_eq!(shrink.keep.len(), (PARTITIONS as usize) / 2);
+        assert_eq!(shrink.release.len(), (PARTITIONS as usize) / 2);
+        let second = plan_claims(&[], &shrink.release, 1);
+        assert_eq!(second.take.len(), (PARTITIONS as usize) / 2);
+    }
+
+    #[test]
+    fn one_shared_budget_rejects_the_second_token() {
+        let first = take_token(None, 1_000, 1_000).unwrap();
+        assert_eq!(first.tokens_milli, 0);
+        assert!(take_token(Some(first.clone()), 1_000, 1_000).is_none());
+        let later = take_token(Some(first), 2_000, 1_000).unwrap();
+        assert_eq!(later.tokens_milli, 0);
     }
 }

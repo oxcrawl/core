@@ -1,19 +1,20 @@
-//! Crawl worker: runs pages, admits jobs, and drains the frontier.
-//!
-//! The public HTTP and MCP entry is the crawl4rs-gateway repository. A finished page is
-//! reported through [`PageObserver`]; quotas stay on that gateway.
+//! Crawl worker. `CRAWL4RS_ROLE=admit` only writes the frontier. `CRAWL4RS_ROLE=fetch`
+//! claims partitions and runs pages. The public HTTP entry is crawl4rs-gateway.
+//! A finished page is reported through [`PageObserver`]; quotas stay on that gateway.
 
 mod internal;
 mod service;
 
-pub use internal::{TenantUsage, WorkerState, router as worker_router, serve};
+pub use internal::{TenantUsage, WorkerState, router as worker_router, serve, serve_health};
 pub use service::{
-    CrawlService, PageObserver, WorkerRole, director_from_env, worker_role_from_env,
+    CrawlService, PageObserver, ProcessRole, WorkerRole, process_role_from_env,
+    replica_id_from_env, worker_role_from_env,
 };
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::service::FetchOutcome;
     use async_trait::async_trait;
     use crawl4rs::Crawler;
     use crawl4rs_core::*;
@@ -81,7 +82,6 @@ mod tests {
             Arc::new(blobs),
             frontier,
             WorkerRole::All,
-            HostDirector::single(),
             None,
         );
         service.set_observer(hits.clone());
@@ -104,7 +104,8 @@ mod tests {
             | crate::service::AdmitOutcome::Existing { crawl_id } => crawl_id,
         };
         for _ in 0..5 {
-            if !service.drain_once(0).await {
+            let parts = service.frontier.claim("test", "http").await.unwrap();
+            if !service.drain_once(&parts, "http").await {
                 break;
             }
         }
@@ -115,5 +116,42 @@ mod tests {
         assert_eq!(progress.enqueued, 2);
         assert_eq!(service.pages(&crawl_id, 0, 10).await.unwrap().len(), 2);
         assert_eq!(hits.0.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn one_page_waits_until_a_fetch_replica_drains_it() {
+        let frontier = Arc::new(crawl4rs_control::MemoryFrontier::cluster());
+        let dir = tempfile::tempdir().unwrap().keep();
+        let jobs = crawl4rs_control::SqliteJobs::open(dir.join("jobs.sqlite")).unwrap();
+        let blobs = crawl4rs_control::DirBlob::open(dir.join("objects")).unwrap();
+        let service = Arc::new(CrawlService::new(
+            Arc::new(Crawler::from_pipeline(pipeline())),
+            Arc::new(jobs),
+            Arc::new(blobs),
+            frontier,
+            WorkerRole::Http,
+            None,
+        ));
+        let waiting = {
+            let service = Arc::clone(&service);
+            tokio::spawn(async move {
+                service
+                    .fetch_page("acme", CrawlerRunConfig::default(), "https://example.com/a")
+                    .await
+            })
+        };
+        for _ in 0..40 {
+            if waiting.is_finished() {
+                break;
+            }
+            let parts = service.frontier.claim("fetch-1", "http").await.unwrap();
+            service.drain_once(&parts, "http").await;
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let outcome = waiting.await.unwrap().unwrap();
+        match outcome {
+            FetchOutcome::Page(document) => assert!(document.card.success),
+            FetchOutcome::Remote { peer } => panic!("page was redirected to {peer}"),
+        }
     }
 }
