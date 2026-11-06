@@ -1,0 +1,314 @@
+//! Worker HTTP. The public entry is the separate crawl4rs-gateway repository.
+
+use crate::service::{AdmitOutcome, CrawlService, FetchOutcome};
+use async_trait::async_trait;
+use axum::body::Body;
+use axum::extract::{Path, Query, State};
+use axum::http::{Request, StatusCode};
+use axum::middleware::{Next, from_fn_with_state};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post};
+use axum::{Json, Router};
+use crawl4rs_core::{CrawlResult, CrawlerRunConfig, LlmClient};
+use crawl4rs_wire::{
+    AdmitOutcome as WireAdmit, AdmitRequest, CrawlView, EventPoll, LegacyJob, LegacyJobCreated,
+    LegacyJobRequest, LlmRequest, LlmResponse, PageList, PageRequest, PageResponse, RunRequest,
+};
+use futures_util::stream::unfold;
+use serde::Deserialize;
+use std::sync::Arc;
+
+#[async_trait]
+pub trait TenantUsage: Send + Sync {
+    async fn forget(&self, tenant: &str) -> Result<(), String>;
+}
+
+#[derive(Clone)]
+pub struct WorkerState {
+    pub service: Arc<CrawlService>,
+    pub llm: Arc<dyn LlmClient>,
+    pub token: Option<String>,
+    pub usage: Option<Arc<dyn TenantUsage>>,
+}
+
+pub fn router(state: WorkerState) -> Router {
+    let state = Arc::new(state);
+    Router::new()
+        .route("/internal/pages", post(pages))
+        .route("/internal/crawls", post(admit))
+        .route("/internal/crawls/{id}", get(status))
+        .route("/internal/crawls/{id}/pages", get(list_pages))
+        .route("/internal/crawls/{id}/events", get(events))
+        .route("/internal/crawls/{id}/cancel", post(cancel))
+        .route("/internal/artifacts/{key}", get(artifact))
+        .route("/internal/tenant", delete(purge_tenant))
+        .route("/internal/legacy/run", post(legacy_run))
+        .route("/internal/legacy/stream", post(legacy_stream))
+        .route("/internal/legacy/jobs", post(legacy_submit))
+        .route("/internal/legacy/jobs/{id}", get(legacy_job))
+        .route("/internal/llm", post(llm))
+        .layer(from_fn_with_state(Arc::clone(&state), authorize))
+        .with_state(state)
+}
+
+pub async fn serve(addr: &str, state: WorkerState) -> std::io::Result<()> {
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    axum::serve(listener, router(state)).await
+}
+
+async fn authorize(
+    State(state): State<Arc<WorkerState>>,
+    request: Request<Body>,
+    next: Next,
+) -> Result<Response, StatusCode> {
+    let Some(token) = &state.token else {
+        return Ok(next.run(request).await);
+    };
+    let header = request
+        .headers()
+        .get("x-internal-token")
+        .and_then(|value| value.to_str().ok());
+    if header == Some(token) {
+        Ok(next.run(request).await)
+    } else {
+        Err(StatusCode::UNAUTHORIZED)
+    }
+}
+
+async fn pages(State(state): State<Arc<WorkerState>>, Json(body): Json<PageRequest>) -> Response {
+    match state
+        .service
+        .fetch_page(&body.tenant, body.config, &body.url)
+        .await
+    {
+        Ok(FetchOutcome::Page(document)) => Json(PageResponse::Page { document }).into_response(),
+        Ok(FetchOutcome::Remote { peer }) => Json(PageResponse::Remote { peer }).into_response(),
+        Err(err) => (StatusCode::BAD_REQUEST, err).into_response(),
+    }
+}
+
+async fn admit(State(state): State<Arc<WorkerState>>, Json(body): Json<AdmitRequest>) -> Response {
+    match state
+        .service
+        .admit(
+            &body.tenant,
+            body.urls,
+            body.config,
+            body.idempotency_key,
+            body.webhook_url,
+        )
+        .await
+    {
+        Ok(AdmitOutcome::Created { crawl_id }) => {
+            Json(WireAdmit::Created { crawl_id }).into_response()
+        }
+        Ok(AdmitOutcome::Existing { crawl_id }) => {
+            Json(WireAdmit::Existing { crawl_id }).into_response()
+        }
+        Err(err) => (StatusCode::BAD_REQUEST, err).into_response(),
+    }
+}
+
+async fn status(State(state): State<Arc<WorkerState>>, Path(id): Path<String>) -> Response {
+    match state.service.header(&id).await {
+        Ok(Some(header)) => {
+            let progress = state.service.progress(&id).await.ok().flatten();
+            Json(CrawlView {
+                header,
+                remaining: progress.as_ref().map(|item| item.remaining).unwrap_or(0),
+                enqueued: progress.as_ref().map(|item| item.enqueued).unwrap_or(0),
+                page_limit: progress.as_ref().map(|item| item.page_limit).unwrap_or(0),
+            })
+            .into_response()
+        }
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct PageQuery {
+    #[serde(default)]
+    after: i64,
+    #[serde(default = "default_limit")]
+    limit: i64,
+}
+
+fn default_limit() -> i64 {
+    50
+}
+
+async fn list_pages(
+    State(state): State<Arc<WorkerState>>,
+    Path(id): Path<String>,
+    Query(query): Query<PageQuery>,
+) -> Response {
+    match state.service.pages(&id, query.after, query.limit).await {
+        Ok(pages) => Json(PageList { pages }).into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct AfterQuery {
+    #[serde(default)]
+    after: i64,
+}
+
+async fn events(
+    State(state): State<Arc<WorkerState>>,
+    Path(id): Path<String>,
+    Query(query): Query<AfterQuery>,
+) -> Response {
+    let Ok(mut events) = state.service.events_after(&id, query.after).await else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "events").into_response();
+    };
+    if events.is_empty() {
+        let running = state
+            .service
+            .header(&id)
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|header| header.status == "running");
+        if running {
+            state.service.wait(&id).await;
+            events = state
+                .service
+                .events_after(&id, query.after)
+                .await
+                .unwrap_or_default();
+        }
+    }
+    let terminal = events.is_empty()
+        && state
+            .service
+            .header(&id)
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|header| header.status != "running");
+    Json(EventPoll { events, terminal }).into_response()
+}
+
+async fn cancel(State(state): State<Arc<WorkerState>>, Path(id): Path<String>) -> Response {
+    match state.service.cancel(&id).await {
+        Ok(true) => {
+            Json(serde_json::json!({"crawl_id": id, "status": "cancelled"})).into_response()
+        }
+        Ok(false) => StatusCode::NOT_FOUND.into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err).into_response(),
+    }
+}
+
+async fn artifact(State(state): State<Arc<WorkerState>>, Path(key): Path<String>) -> Response {
+    match state.service.artifact(&key).await {
+        Ok(Some(bytes)) => (StatusCode::OK, bytes).into_response(),
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(err) => (StatusCode::BAD_REQUEST, err).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct TenantBody {
+    tenant: String,
+}
+
+async fn purge_tenant(State(state): State<Arc<WorkerState>>, Json(body): Json<TenantBody>) -> Response {
+    if body.tenant.is_empty() {
+        return (StatusCode::BAD_REQUEST, "tenant").into_response();
+    }
+    if let Err(err) = state.service.purge_tenant(&body.tenant).await {
+        return (StatusCode::INTERNAL_SERVER_ERROR, err).into_response();
+    }
+    if let Some(usage) = &state.usage {
+        if let Err(err) = usage.forget(&body.tenant).await {
+            return (StatusCode::INTERNAL_SERVER_ERROR, err).into_response();
+        }
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn legacy_run(
+    State(state): State<Arc<WorkerState>>,
+    Json(body): Json<RunRequest>,
+) -> Response {
+    Json(run_results(&state.service, body.urls, body.config).await).into_response()
+}
+
+async fn legacy_stream(
+    State(state): State<Arc<WorkerState>>,
+    Json(body): Json<RunRequest>,
+) -> Response {
+    let (tx, rx) = tokio::sync::mpsc::channel(32);
+    let crawler = Arc::clone(&state.service.crawler);
+    tokio::spawn(async move {
+        if body.config.deep.is_some() || body.config.adaptive.is_some() {
+            let url = body.urls.first().cloned().unwrap_or_default();
+            crawler.crawl_stream(&url, body.config, tx).await;
+            return;
+        }
+        let mut pages = crawler.arun_many_stream(&body.urls, body.config);
+        while let Some(result) = pages.recv().await {
+            if tx.send(result).await.is_err() {
+                return;
+            }
+        }
+    });
+    let stream = unfold(rx, |mut rx| async move {
+        let result = rx.recv().await?;
+        let line = serde_json::to_string(&result).unwrap_or_else(|_| "{}".into());
+        Some((
+            Ok::<String, std::convert::Infallible>(format!("{line}\n")),
+            rx,
+        ))
+    });
+    (
+        StatusCode::OK,
+        [(axum::http::header::CONTENT_TYPE, "application/x-ndjson")],
+        Body::from_stream(stream),
+    )
+        .into_response()
+}
+
+async fn legacy_submit(
+    State(state): State<Arc<WorkerState>>,
+    Json(body): Json<LegacyJobRequest>,
+) -> Response {
+    match state.service.legacy_submit(body.urls, body.config).await {
+        Ok(job_id) => Json(LegacyJobCreated { job_id }).into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err).into_response(),
+    }
+}
+
+async fn legacy_job(State(state): State<Arc<WorkerState>>, Path(id): Path<String>) -> Response {
+    match state.service.legacy_job(&id).await {
+        Ok(Some((status, results))) => Json(LegacyJob { status, results }).into_response(),
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err).into_response(),
+    }
+}
+
+async fn llm(State(state): State<Arc<WorkerState>>, Json(body): Json<LlmRequest>) -> Response {
+    let page = state.service.crawler.arun(&body.url, body.config).await;
+    let prompt = page
+        .first()
+        .map(|result| format!("{}\n{}", body.path, result.markdown.raw))
+        .unwrap_or_default();
+    match state.llm.complete(&prompt).await {
+        Ok(result) => Json(LlmResponse { result, page }).into_response(),
+        Err(err) => (StatusCode::BAD_GATEWAY, err.to_string()).into_response(),
+    }
+}
+
+async fn run_results(
+    service: &CrawlService,
+    urls: Vec<String>,
+    config: CrawlerRunConfig,
+) -> Vec<CrawlResult> {
+    if urls.len() == 1 {
+        service.crawler.arun(&urls[0], config).await
+    } else {
+        service.crawler.arun_many(&urls, config).await
+    }
+}
