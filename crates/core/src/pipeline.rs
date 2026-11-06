@@ -351,6 +351,11 @@ impl Pipeline {
             let next = crate::model::redirect_location(page.status, &page.headers, &current)
                 .or_else(|| html_redirect_location(page.status, &page.body, &current));
             if let Some(next) = next {
+                if cfg.public_only {
+                    if let Err(reason) = crate::public::screen_public_url(&next).await {
+                        return Err(CrawlError::fetch(reason));
+                    }
+                }
                 let cookies = response_set_cookies(&page.headers);
                 req.carry_same_host_cookies(&current, &next, &cookies);
                 current = next;
@@ -369,11 +374,11 @@ impl Pipeline {
         cfg: &CrawlerRunConfig,
         page: FetchedPage,
     ) -> Result<FetchedPage, CrawlError> {
-        let http_mode = matches!(cfg.fetch_mode, FetchMode::Http | FetchMode::Auto);
-        let shell = matches!(cfg.fetch_mode, FetchMode::Auto) && looks_like_shell(&page.body);
+        let recover = matches!(cfg.fetch_mode, FetchMode::Auto);
+        let shell = looks_like_shell(&page.body);
         let empty_or_challenge =
             page.status != 429 && block_reason(page.status, &page.body).is_some();
-        if http_mode && page.pdf.is_none() && (shell || empty_or_challenge) {
+        if recover && page.pdf.is_none() && (shell || empty_or_challenge) {
             let mut rendered = FetchRequest::from_run(url, cfg, &self.browser_config);
             rendered.url = page.final_url.clone();
             if let Ok(next) = self.browser.fetch(rendered).await {

@@ -54,10 +54,11 @@ impl BlobStore for DirBlob {
     async fn delete(&self, key: &str) -> Result<(), ControlError> {
         let path = self.path(key)?;
         tokio::task::spawn_blocking(move || {
-            if path.exists() {
-                std::fs::remove_file(path)?;
+            match std::fs::remove_file(path) {
+                Ok(()) => Ok(()),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(err) => Err(ControlError::from(err)),
             }
-            Ok(())
         })
         .await
         .map_err(|err| ControlError::msg(err.to_string()))?
