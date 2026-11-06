@@ -28,6 +28,21 @@ pub struct StoredPage {
     pub body: serde_json::Value,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CrawlProgress {
+    pub remaining: i64,
+    pub enqueued: i64,
+    pub page_limit: i64,
+}
+
+/// Result of closing one frontier item. `done` is true once, when remaining hits zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ItemFinish {
+    pub applied: bool,
+    pub remaining: i64,
+    pub done: bool,
+}
+
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS crawls (
     id TEXT PRIMARY KEY,
@@ -36,7 +51,10 @@ CREATE TABLE IF NOT EXISTS crawls (
     idempotency_key TEXT,
     webhook_url TEXT,
     payload_json TEXT NOT NULL,
-    created_at INTEGER NOT NULL
+    created_at INTEGER NOT NULL,
+    remaining INTEGER NOT NULL DEFAULT 0,
+    enqueued INTEGER NOT NULL DEFAULT 0,
+    page_limit INTEGER NOT NULL DEFAULT 0
 );
 CREATE UNIQUE INDEX IF NOT EXISTS crawls_idem
     ON crawls(tenant, idempotency_key)
@@ -53,6 +71,16 @@ CREATE TABLE IF NOT EXISTS events (
     body_json TEXT NOT NULL,
     PRIMARY KEY (crawl_id, seq)
 );
+CREATE TABLE IF NOT EXISTS seen (
+    crawl_id TEXT NOT NULL,
+    url TEXT NOT NULL,
+    PRIMARY KEY (crawl_id, url)
+);
+CREATE TABLE IF NOT EXISTS finished (
+    crawl_id TEXT NOT NULL,
+    item_id TEXT NOT NULL,
+    PRIMARY KEY (crawl_id, item_id)
+);
 ";
 
 #[async_trait]
@@ -66,6 +94,13 @@ pub trait JobStore: Send + Sync {
     async fn list_pages(&self, crawl_id: &str, after: i64, limit: i64) -> Result<Vec<StoredPage>, ControlError>;
     async fn append_event(&self, crawl_id: &str, kind: &str, body: &serde_json::Value) -> Result<CrawlEvent, ControlError>;
     async fn events_after(&self, crawl_id: &str, after: i64) -> Result<Vec<CrawlEvent>, ControlError>;
+    async fn set_page_limit(&self, id: &str, page_limit: i64) -> Result<(), ControlError>;
+    async fn progress(&self, id: &str) -> Result<Option<CrawlProgress>, ControlError>;
+    /// Keeps unseen URLs that still fit in the page budget and counts them as outstanding.
+    async fn reserve(&self, crawl_id: &str, urls: &[String]) -> Result<Vec<String>, ControlError>;
+    async fn item_finished(&self, crawl_id: &str, item_id: &str) -> Result<bool, ControlError>;
+    /// Decrements outstanding work once per item. Marks the crawl done at zero.
+    async fn finish_item(&self, crawl_id: &str, item_id: &str) -> Result<ItemFinish, ControlError>;
 }
 
 pub struct SqliteJobs {
@@ -81,6 +116,7 @@ impl SqliteJobs {
         }
         let conn = Connection::open(path).map_err(std::io::Error::other)?;
         conn.execute_batch(SCHEMA).map_err(std::io::Error::other)?;
+        migrate(&conn).map_err(std::io::Error::other)?;
         conn.pragma_update(None, "journal_mode", "WAL")
             .map_err(std::io::Error::other)?;
         Ok(Self {
@@ -272,6 +308,86 @@ impl JobStore for SqliteJobs {
         })
         .await
     }
+
+    async fn set_page_limit(&self, id: &str, page_limit: i64) -> Result<(), ControlError> {
+        let conn = Arc::clone(&self.conn);
+        let id = id.to_string();
+        spawn(move || {
+            let conn = lock(&conn)?;
+            conn.execute(
+                "UPDATE crawls SET page_limit = ?2 WHERE id = ?1",
+                params![id, page_limit.max(0)],
+            )
+            .map_err(|err| ControlError::msg(err.to_string()))?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn progress(&self, id: &str) -> Result<Option<CrawlProgress>, ControlError> {
+        let conn = Arc::clone(&self.conn);
+        let id = id.to_string();
+        spawn(move || {
+            let conn = lock(&conn)?;
+            let mut stmt = conn
+                .prepare("SELECT remaining, enqueued, page_limit FROM crawls WHERE id = ?1")
+                .map_err(|err| ControlError::msg(err.to_string()))?;
+            let mut rows = stmt
+                .query_map(params![id], |row| {
+                    Ok(CrawlProgress {
+                        remaining: row.get(0)?,
+                        enqueued: row.get(1)?,
+                        page_limit: row.get(2)?,
+                    })
+                })
+                .map_err(|err| ControlError::msg(err.to_string()))?;
+            match rows.next() {
+                Some(row) => row.map(Some).map_err(|err| ControlError::msg(err.to_string())),
+                None => Ok(None),
+            }
+        })
+        .await
+    }
+
+    async fn reserve(&self, crawl_id: &str, urls: &[String]) -> Result<Vec<String>, ControlError> {
+        let conn = Arc::clone(&self.conn);
+        let crawl_id = crawl_id.to_string();
+        let urls = urls.to_vec();
+        spawn(move || {
+            let conn = lock(&conn)?;
+            reserve_tx(&conn, &crawl_id, &urls)
+        })
+        .await
+    }
+
+    async fn item_finished(&self, crawl_id: &str, item_id: &str) -> Result<bool, ControlError> {
+        let conn = Arc::clone(&self.conn);
+        let crawl_id = crawl_id.to_string();
+        let item_id = item_id.to_string();
+        spawn(move || {
+            let conn = lock(&conn)?;
+            let found: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM finished WHERE crawl_id = ?1 AND item_id = ?2",
+                    params![crawl_id, item_id],
+                    |row| row.get(0),
+                )
+                .map_err(|err| ControlError::msg(err.to_string()))?;
+            Ok(found > 0)
+        })
+        .await
+    }
+
+    async fn finish_item(&self, crawl_id: &str, item_id: &str) -> Result<ItemFinish, ControlError> {
+        let conn = Arc::clone(&self.conn);
+        let crawl_id = crawl_id.to_string();
+        let item_id = item_id.to_string();
+        spawn(move || {
+            let conn = lock(&conn)?;
+            finish_tx(&conn, &crawl_id, &item_id)
+        })
+        .await
+    }
 }
 
 fn append_seq(conn: &Mutex<Connection>, table: &str, crawl_id: &str, body: &str) -> Result<i64, ControlError> {
@@ -307,6 +423,110 @@ async fn spawn<T: Send + 'static>(
     tokio::task::spawn_blocking(work)
         .await
         .map_err(|err| ControlError::msg(err.to_string()))?
+}
+
+fn migrate(conn: &Connection) -> rusqlite::Result<()> {
+    for (name, ddl) in [
+        ("remaining", "ALTER TABLE crawls ADD COLUMN remaining INTEGER NOT NULL DEFAULT 0"),
+        ("enqueued", "ALTER TABLE crawls ADD COLUMN enqueued INTEGER NOT NULL DEFAULT 0"),
+        ("page_limit", "ALTER TABLE crawls ADD COLUMN page_limit INTEGER NOT NULL DEFAULT 0"),
+    ] {
+        if !column_exists(conn, name)? {
+            conn.execute(ddl, [])?;
+        }
+    }
+    Ok(())
+}
+
+fn column_exists(conn: &Connection, column: &str) -> rusqlite::Result<bool> {
+    let mut stmt = conn.prepare("PRAGMA table_info(crawls)")?;
+    let names = stmt.query_map([], |row| row.get::<_, String>(1))?;
+    for name in names {
+        if name? == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn reserve_tx(conn: &Connection, crawl_id: &str, urls: &[String]) -> Result<Vec<String>, ControlError> {
+    let tx = conn.unchecked_transaction().map_err(|err| ControlError::msg(err.to_string()))?;
+    let row = tx
+        .query_row(
+            "SELECT status, enqueued, page_limit FROM crawls WHERE id = ?1",
+            params![crawl_id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?)),
+        )
+        .map_err(|err| ControlError::msg(err.to_string()))?;
+    if row.0 != "running" {
+        tx.commit().map_err(|err| ControlError::msg(err.to_string()))?;
+        return Ok(Vec::new());
+    }
+    let room = row.2.saturating_sub(row.1).max(0) as usize;
+    let mut accepted = Vec::new();
+    for url in urls {
+        if accepted.len() >= room {
+            break;
+        }
+        let inserted = tx
+            .execute(
+                "INSERT OR IGNORE INTO seen (crawl_id, url) VALUES (?1, ?2)",
+                params![crawl_id, url],
+            )
+            .map_err(|err| ControlError::msg(err.to_string()))?;
+        if inserted == 1 {
+            accepted.push(url.clone());
+        }
+    }
+    let added = accepted.len() as i64;
+    if added > 0 {
+        tx.execute(
+            "UPDATE crawls SET enqueued = enqueued + ?2, remaining = remaining + ?2 WHERE id = ?1",
+            params![crawl_id, added],
+        )
+        .map_err(|err| ControlError::msg(err.to_string()))?;
+    }
+    tx.commit().map_err(|err| ControlError::msg(err.to_string()))?;
+    Ok(accepted)
+}
+
+fn finish_tx(conn: &Connection, crawl_id: &str, item_id: &str) -> Result<ItemFinish, ControlError> {
+    let tx = conn.unchecked_transaction().map_err(|err| ControlError::msg(err.to_string()))?;
+    let inserted = tx
+        .execute(
+            "INSERT OR IGNORE INTO finished (crawl_id, item_id) VALUES (?1, ?2)",
+            params![crawl_id, item_id],
+        )
+        .map_err(|err| ControlError::msg(err.to_string()))?;
+    if inserted == 0 {
+        let remaining = tx
+            .query_row("SELECT remaining FROM crawls WHERE id = ?1", params![crawl_id], |row| row.get(0))
+            .unwrap_or(0);
+        tx.commit().map_err(|err| ControlError::msg(err.to_string()))?;
+        return Ok(ItemFinish { applied: false, remaining, done: false });
+    }
+    tx.execute(
+        "UPDATE crawls SET remaining = remaining - 1 WHERE id = ?1 AND remaining > 0",
+        params![crawl_id],
+    )
+    .map_err(|err| ControlError::msg(err.to_string()))?;
+    let (remaining, status): (i64, String) = tx
+        .query_row(
+            "SELECT remaining, status FROM crawls WHERE id = ?1",
+            params![crawl_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(|err| ControlError::msg(err.to_string()))?;
+    let done = remaining == 0 && status == "running";
+    if done {
+        tx.execute(
+            "UPDATE crawls SET status = 'done' WHERE id = ?1 AND status = 'running'",
+            params![crawl_id],
+        )
+        .map_err(|err| ControlError::msg(err.to_string()))?;
+    }
+    tx.commit().map_err(|err| ControlError::msg(err.to_string()))?;
+    Ok(ItemFinish { applied: true, remaining, done })
 }
 
 fn now_secs() -> i64 {
@@ -349,5 +569,50 @@ mod tests {
         assert_eq!(loaded.status, "done");
         assert_eq!(jobs.list_pages("c1", 0, 10).await.unwrap().len(), 1);
         assert_eq!(jobs.events_after("c1", 0).await.unwrap()[0].kind, "page");
+    }
+
+    #[tokio::test]
+    async fn reserve_stops_at_the_budget_and_finish_is_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let jobs = SqliteJobs::open(dir.path().join("jobs.sqlite")).unwrap();
+        jobs.insert(&CrawlHeader {
+            id: "c1".into(),
+            tenant: "acme".into(),
+            status: "running".into(),
+            idempotency_key: None,
+            webhook_url: None,
+            payload_json: "{}".into(),
+        })
+        .await
+        .unwrap();
+        jobs.set_page_limit("c1", 2).await.unwrap();
+        let accepted = jobs
+            .reserve(
+                "c1",
+                &[
+                    "https://example.com/a".into(),
+                    "https://example.com/a".into(),
+                    "https://example.com/b".into(),
+                    "https://example.com/c".into(),
+                ],
+            )
+            .await
+            .unwrap();
+        assert_eq!(accepted, vec!["https://example.com/a".to_string(), "https://example.com/b".to_string()]);
+        let again = jobs.reserve("c1", &["https://example.com/b".into()]).await.unwrap();
+        assert!(again.is_empty());
+        let progress = jobs.progress("c1").await.unwrap().unwrap();
+        assert_eq!(progress.remaining, 2);
+        assert_eq!(progress.enqueued, 2);
+        let first = jobs.finish_item("c1", "item-a").await.unwrap();
+        assert!(first.applied);
+        assert!(!first.done);
+        let repeat = jobs.finish_item("c1", "item-a").await.unwrap();
+        assert!(!repeat.applied);
+        let last = jobs.finish_item("c1", "item-b").await.unwrap();
+        assert!(last.done);
+        assert_eq!(last.remaining, 0);
+        assert_eq!(jobs.get("c1").await.unwrap().unwrap().status, "done");
+        assert!(jobs.reserve("c1", &["https://example.com/d".into()]).await.unwrap().is_empty());
     }
 }

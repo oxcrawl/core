@@ -168,6 +168,33 @@ pub fn host_of_url(url: &str) -> Option<String> {
     Url::parse(url).ok().and_then(|url| url.host_str().map(registrable_host))
 }
 
+pub fn host_name(url: &str) -> Option<String> {
+    Url::parse(url)
+        .ok()
+        .and_then(|url| url.host_str().map(|host| host.trim_end_matches('.').to_ascii_lowercase()))
+}
+
+/// HTTP(S) URL with the fragment removed, so the same page is one frontier key.
+pub fn canonical_http_url(raw: &str) -> Option<String> {
+    let mut url = Url::parse(raw.trim()).ok()?;
+    if url.scheme() != "http" && url.scheme() != "https" {
+        return None;
+    }
+    let Some(host) = url.host_str().map(str::to_string) else {
+        return None;
+    };
+    if blocked_name(&host) {
+        return None;
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        if ip_is_blocked(ip) {
+            return None;
+        }
+    }
+    url.set_fragment(None);
+    Some(url.to_string())
+}
+
 /// Scheme and literal-address checks, then DNS. Any private answer rejects the URL.
 pub async fn screen_public_url(url: &str) -> Result<(), String> {
     let parsed = parse_public_http(url)?;
@@ -400,6 +427,12 @@ mod tests {
         assert!(!ip_is_blocked("8.8.8.8".parse().unwrap()));
         assert!(blocked_name("metadata.google.internal"));
         assert!(blocked_name("foo.local"));
+        assert_eq!(
+            canonical_http_url("https://example.com/a#frag").as_deref(),
+            Some("https://example.com/a")
+        );
+        assert!(canonical_http_url("http://127.0.0.1/x").is_none());
+        assert!(canonical_http_url("file:///tmp/x").is_none());
     }
 
     #[tokio::test]

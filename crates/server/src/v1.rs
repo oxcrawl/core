@@ -95,6 +95,9 @@ pub struct CrawlStatusBody {
     pub crawl_id: String,
     pub status: String,
     pub tenant: String,
+    pub remaining: i64,
+    pub enqueued: i64,
+    pub page_limit: i64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -197,12 +200,18 @@ pub async fn create_crawl(
 )]
 pub async fn read_crawl(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
     match state.service.header(&id).await {
-        Ok(Some(header)) => Json(CrawlStatusBody {
-            crawl_id: header.id,
-            status: header.status,
-            tenant: header.tenant,
-        })
-        .into_response(),
+        Ok(Some(header)) => {
+            let progress = state.service.progress(&id).await.ok().flatten();
+            Json(CrawlStatusBody {
+                crawl_id: header.id,
+                status: header.status,
+                tenant: header.tenant,
+                remaining: progress.as_ref().map(|item| item.remaining).unwrap_or(0),
+                enqueued: progress.as_ref().map(|item| item.enqueued).unwrap_or(0),
+                page_limit: progress.as_ref().map(|item| item.page_limit).unwrap_or(0),
+            })
+            .into_response()
+        }
         Ok(None) => StatusCode::NOT_FOUND.into_response(),
         Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err).into_response(),
     }
