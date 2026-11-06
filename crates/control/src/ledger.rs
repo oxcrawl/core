@@ -1,9 +1,8 @@
 //! Daily usage counters. Crawl rows, pages, and the frontier do not read this.
 
 use crate::error::ControlError;
-use crate::job::today;
 use async_trait::async_trait;
-use rusqlite::{params, Connection};
+use rusqlite::{Connection, params};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -65,7 +64,9 @@ impl UsageLedger for SqliteLedger {
         let tenant = tenant.to_string();
         let day = today();
         tokio::task::spawn_blocking(move || {
-            let conn = conn.lock().map_err(|_| ControlError::msg("usage ledger lock poisoned"))?;
+            let conn = conn
+                .lock()
+                .map_err(|_| ControlError::msg("usage ledger lock poisoned"))?;
             conn.execute(
                 "INSERT INTO usage (tenant, day, pages, browser_pages, artifact_bytes, llm_calls)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -87,7 +88,9 @@ impl UsageLedger for SqliteLedger {
         let conn = Arc::clone(&self.conn);
         let tenant = tenant.to_string();
         tokio::task::spawn_blocking(move || {
-            let conn = conn.lock().map_err(|_| ControlError::msg("usage ledger lock poisoned"))?;
+            let conn = conn
+                .lock()
+                .map_err(|_| ControlError::msg("usage ledger lock poisoned"))?;
             conn.execute("DELETE FROM usage WHERE tenant = ?1", params![tenant])
                 .map_err(|err| ControlError::msg(err.to_string()))?;
             Ok(())
@@ -95,6 +98,25 @@ impl UsageLedger for SqliteLedger {
         .await
         .map_err(|err| ControlError::msg(err.to_string()))?
     }
+}
+
+pub fn today() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    let days = (secs / 86_400) as i64;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02}")
 }
 
 #[cfg(test)]
@@ -110,13 +132,17 @@ mod tests {
         ledger.add("other", 1, 0, 0, 0).await.unwrap();
         let conn = ledger.conn.lock().unwrap();
         let pages: i64 = conn
-            .query_row("SELECT pages FROM usage WHERE tenant = 'acme'", [], |row| row.get(0))
+            .query_row("SELECT pages FROM usage WHERE tenant = 'acme'", [], |row| {
+                row.get(0)
+            })
             .unwrap();
         drop(conn);
         assert_eq!(pages, 3);
         ledger.delete_tenant("acme").await.unwrap();
         let conn = ledger.conn.lock().unwrap();
-        let left: i64 = conn.query_row("SELECT COUNT(*) FROM usage", [], |row| row.get(0)).unwrap();
+        let left: i64 = conn
+            .query_row("SELECT COUNT(*) FROM usage", [], |row| row.get(0))
+            .unwrap();
         assert_eq!(left, 1);
     }
 }

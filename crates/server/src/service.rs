@@ -2,22 +2,20 @@
 //!
 //! One page runs on the host owner and returns in the caller. A site crawl is
 //! admitted, then filled in by this process or by the frontier worker.
+//! Quotas are enforced by the gateway. This service only reports a finished page.
 
-use crate::meter::{Metrics, MAX_CRAWL_PAGES};
 use crawl4rs::Crawler;
 use crawl4rs_control::{
     BlobStore, CrawlEvent, CrawlHeader, CrawlProgress, Frontier, FrontierItem, JobStore, StoredPage,
 };
 use crawl4rs_core::{
-    artifact_key, artifact_owned, cache_scope_for, canonical_http_url, host_name, host_of_url,
-    screen_public_url, wants_browser, ArtifactRef, CrawlResult, CrawlerRunConfig, ExtractionMode,
-    HostDirector, LinkSet, PageDocument,
+    artifact_key, artifact_owned, cache_scope_for, canonical_http_url, host_name, host_of_url, screen_public_url,
+    wants_browser, ArtifactRef, CrawlResult, CrawlerRunConfig, HostDirector, LinkSet, PageDocument,
 };
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Notify;
@@ -30,6 +28,17 @@ pub enum WorkerRole {
     Browser,
 }
 
+/// Notice that a page finished. Implementations must not change the crawl result.
+pub trait PageObserver: Send + Sync {
+    fn on_page(&self, tenant: &str, browser: bool, llm: bool, artifact_bytes: u64);
+}
+
+struct NopObserver;
+
+impl PageObserver for NopObserver {
+    fn on_page(&self, _tenant: &str, _browser: bool, _llm: bool, _artifact_bytes: u64) {}
+}
+
 #[derive(Clone)]
 pub struct CrawlService {
     pub crawler: Arc<Crawler>,
@@ -39,44 +48,8 @@ pub struct CrawlService {
     pub role: WorkerRole,
     pub director: HostDirector,
     pub webhook_secret: Option<String>,
-    pub metrics: Arc<Metrics>,
-    quota: Arc<dyn Quota>,
     observer: Arc<dyn PageObserver>,
-    closed: Arc<AtomicBool>,
-    inflight: Arc<AtomicUsize>,
     wakes: Arc<Mutex<HashMap<String, Arc<Notify>>>>,
-}
-
-/// Door check for a crawl or a single page. The returned guard is dropped when that work ends.
-pub trait Quota: Send + Sync {
-    fn reserve(&self, tenant: &str, pages: u64) -> Result<Box<dyn Send + Sync>, String>;
-}
-
-/// Finished-page notice. Implementations must not change the crawl result.
-pub trait PageObserver: Send + Sync {
-    fn on_page(&self, tenant: &str, browser: bool, llm: bool, artifact_bytes: u64);
-}
-
-struct AllowAll;
-
-impl Quota for AllowAll {
-    fn reserve(&self, _tenant: &str, _pages: u64) -> Result<Box<dyn Send + Sync>, String> {
-        Ok(Box::new(()))
-    }
-}
-
-struct NopObserver;
-
-impl PageObserver for NopObserver {
-    fn on_page(&self, _tenant: &str, _browser: bool, _llm: bool, _artifact_bytes: u64) {}
-}
-
-struct WorkGuard(Arc<AtomicUsize>);
-
-impl Drop for WorkGuard {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
-    }
 }
 
 #[derive(Debug)]
@@ -109,38 +82,13 @@ impl CrawlService {
             role,
             director,
             webhook_secret,
-            metrics: Arc::new(Metrics::default()),
-            quota: Arc::new(AllowAll),
             observer: Arc::new(NopObserver),
-            closed: Arc::new(AtomicBool::new(false)),
-            inflight: Arc::new(AtomicUsize::new(0)),
             wakes: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
-    pub fn charge(&mut self, quota: Arc<dyn Quota>, observer: Arc<dyn PageObserver>) {
-        self.quota = quota;
+    pub fn set_observer(&mut self, observer: Arc<dyn PageObserver>) {
         self.observer = observer;
-    }
-
-    pub fn begin_shutdown(&self) {
-        self.closed.store(true, Ordering::Release);
-    }
-
-    pub async fn drain_inflight(&self, limit: Duration) {
-        let started = std::time::Instant::now();
-        while self.inflight.load(Ordering::Acquire) > 0 && started.elapsed() < limit {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    }
-
-    pub fn metrics_text(&self) -> String {
-        self.metrics.render(self.inflight.load(Ordering::Acquire))
-    }
-
-    fn track(&self) -> WorkGuard {
-        self.inflight.fetch_add(1, Ordering::AcqRel);
-        WorkGuard(Arc::clone(&self.inflight))
     }
 
     fn observe_page(&self, tenant: &str, browser: bool, llm: bool, artifacts: &[ArtifactRef]) {
@@ -149,21 +97,16 @@ impl CrawlService {
     }
 
     pub async fn fetch_page(&self, tenant: &str, mut cfg: CrawlerRunConfig, url: &str) -> Result<FetchOutcome, String> {
-        if self.closed.load(Ordering::Acquire) {
-            return Err("unavailable: shutting down".into());
-        }
         prepare_public(&mut cfg, tenant);
         self.role.allows(&cfg)?;
         screen_public_url(url).await?;
-        let _charge = self.quota.reserve(tenant, 1)?;
-        let _guard = self.track();
         if !self.director.is_local(url) {
             if let Some(peer) = self.director.peer(self.director.owner(url)) {
                 return Ok(FetchOutcome::Remote { peer: peer.to_string() });
             }
         }
         let browser = wants_browser(&cfg);
-        let llm = matches!(cfg.extraction, ExtractionMode::Llm { .. });
+        let llm = matches!(cfg.extraction, crawl4rs_core::ExtractionMode::Llm { .. });
         let result = self
             .crawler
             .arun(url, cfg)
@@ -184,25 +127,28 @@ impl CrawlService {
         idempotency_key: Option<String>,
         webhook_url: Option<String>,
     ) -> Result<AdmitOutcome, String> {
-        if self.closed.load(Ordering::Acquire) {
-            return Err("unavailable: shutting down".into());
-        }
         prepare_public(&mut cfg, tenant);
         self.role.allows(&cfg)?;
         if urls.is_empty() {
             return Err("crawl needs a url".into());
         }
-        let pages = crawl_page_cap(&urls, &cfg)?;
+        crawl_page_cap(&urls, &cfg)?;
         for url in &urls {
             screen_public_url(url).await?;
+        }
+        if let Some(key) = &idempotency_key {
+            if let Some(id) = self
+                .jobs
+                .find_idempotency(tenant, key)
+                .await
+                .map_err(|err| err.to_string())?
+            {
+                return Ok(AdmitOutcome::Existing { crawl_id: id });
+            }
         }
         if let Some(url) = &webhook_url {
             screen_public_url(url).await?;
         }
-        if let Some(id) = self.find_idempotency(tenant, idempotency_key.as_deref()).await? {
-            return Ok(AdmitOutcome::Existing { crawl_id: id });
-        }
-        let hold = self.quota.reserve(tenant, pages)?;
         let id = Uuid::new_v4().to_string();
         let distributed = self.frontier.is_distributed();
         let (spec, page_limit) = if distributed {
@@ -246,18 +192,14 @@ impl CrawlService {
                 return Err(err.to_string());
             }
             self.emit(&id, "started", json!({"pages": accepted.len(), "page_limit": page_limit})).await;
-            drop(hold);
         } else {
-            let guard = self.track();
             let service = self.clone();
             let crawl_id = id.clone();
+            let tenant = tenant.to_string();
             tokio::spawn(async move {
-                service.run_local(crawl_id, urls, cfg).await;
-                drop(guard);
-                drop(hold);
+                service.run_local(crawl_id, tenant, urls, cfg).await;
             });
         }
-        self.metrics.crawls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(AdmitOutcome::Created { crawl_id: id })
     }
 
@@ -267,13 +209,6 @@ impl CrawlService {
 
     pub async fn events_after(&self, id: &str, after: i64) -> Result<Vec<CrawlEvent>, String> {
         self.jobs.events_after(id, after).await.map_err(|err| err.to_string())
-    }
-
-    pub async fn find_idempotency(&self, tenant: &str, key: Option<&str>) -> Result<Option<String>, String> {
-        let Some(key) = key else {
-            return Ok(None);
-        };
-        self.jobs.find_idempotency(tenant, key).await.map_err(|err| err.to_string())
     }
 
     pub async fn header(&self, id: &str) -> Result<Option<CrawlHeader>, String> {
@@ -346,9 +281,6 @@ impl CrawlService {
     /// Pulls the frontier for this shard. Used when NATS owns the queue.
     pub async fn drain_frontier(self: Arc<Self>, shard: u32) {
         loop {
-            if self.closed.load(Ordering::Acquire) {
-                break;
-            }
             let pulled = self.drain_once(shard).await;
             if !pulled {
                 tokio::time::sleep(Duration::from_millis(200)).await;
@@ -380,22 +312,15 @@ impl CrawlService {
         true
     }
 
-    async fn run_local(&self, crawl_id: String, urls: Vec<String>, cfg: CrawlerRunConfig) {
-        let tenant = self
-            .header(&crawl_id)
-            .await
-            .ok()
-            .flatten()
-            .map(|header| header.tenant)
-            .unwrap_or_else(|| "default".into());
+    async fn run_local(&self, crawl_id: String, tenant: String, urls: Vec<String>, cfg: CrawlerRunConfig) {
         self.emit(&crawl_id, "started", json!({"pages": urls.len()})).await;
+        let browser = wants_browser(&cfg);
+        let llm = matches!(cfg.extraction, crawl4rs_core::ExtractionMode::Llm { .. });
         for url in urls {
             if self.is_cancelled(&crawl_id).await {
                 self.emit(&crawl_id, "cancelled", json!({})).await;
                 return;
             }
-            let browser = wants_browser(&cfg);
-            let llm = matches!(cfg.extraction, ExtractionMode::Llm { .. });
             let results = self.crawler.arun(&url, cfg.clone()).await;
             for result in results {
                 let artifacts = self.store_artifacts(&tenant, &result).await;
@@ -414,7 +339,6 @@ impl CrawlService {
     }
 
     async fn run_frontier_item(&self, item: &FrontierItem) {
-        let _guard = self.track();
         if self.jobs.item_finished(&item.crawl_id, &item.id).await.unwrap_or(false) {
             return;
         }
@@ -445,7 +369,7 @@ impl CrawlService {
             return;
         }
         let browser = wants_browser(&cfg);
-        let llm = matches!(cfg.extraction, ExtractionMode::Llm { .. });
+        let llm = matches!(cfg.extraction, crawl4rs_core::ExtractionMode::Llm { .. });
         let results = self.crawler.arun(&item.url, cfg).await;
         let result = results
             .into_iter()
@@ -527,22 +451,9 @@ impl CrawlService {
         let Some(url) = url else { return };
         let secret = self.webhook_secret.clone();
         let body = serde_json::to_vec(event).unwrap_or_default();
-        let metrics = Arc::clone(&self.metrics);
         tokio::spawn(async move {
-            let mut delay = Duration::from_millis(200);
-            for attempt in 0..4 {
-                match crawl4rs_control::deliver(&url, secret.as_deref(), &body).await {
-                    Ok(()) => return,
-                    Err(err) => {
-                        tracing::debug!(%err, attempt, "webhook");
-                        if attempt == 3 {
-                            metrics.webhook_fail.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            return;
-                        }
-                        tokio::time::sleep(delay).await;
-                        delay = (delay * 3).min(Duration::from_secs(10));
-                    }
-                }
+            if let Err(err) = crawl4rs_control::deliver(&url, secret.as_deref(), &body).await {
+                tracing::debug!(%err, "webhook");
             }
         });
     }
@@ -558,6 +469,7 @@ impl CrawlService {
     pub async fn purge_tenant(&self, tenant: &str) -> Result<(), String> {
         let ids = self.jobs.tenant_crawl_ids(tenant).await.map_err(|err| err.to_string())?;
         for id in ids {
+            let _ = self.jobs.set_status(&id, "cancelled").await;
             let mut after = 0i64;
             loop {
                 let pages = self.jobs.list_pages(&id, after, 100).await.map_err(|err| err.to_string())?;
@@ -730,6 +642,7 @@ mod tests {
 }
 
 fn crawl_page_cap(urls: &[String], cfg: &CrawlerRunConfig) -> Result<u64, String> {
+    const MAX_CRAWL_PAGES: usize = 100;
     if urls.len() > MAX_CRAWL_PAGES {
         return Err(format!("at most {MAX_CRAWL_PAGES} urls"));
     }

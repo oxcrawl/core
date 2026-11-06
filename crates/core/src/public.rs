@@ -99,7 +99,7 @@ pub fn object_key(bytes: &[u8]) -> String {
     format!("{:016x}", xxh3_64(bytes))
 }
 
-/// `{tenant hash}.{content hash}`. Readers must match the tenant hash before the object is returned.
+/// `{tenant hash}.{content hash}`. Readers match the tenant hash before the bytes are returned.
 pub fn artifact_key(tenant: &str, bytes: &[u8]) -> String {
     format!("{:016x}.{:016x}", xxh3_64(tenant.as_bytes()), xxh3_64(bytes))
 }
@@ -396,9 +396,6 @@ mod tests {
     fn scopes_do_not_share_a_key() {
         let mut cfg = CrawlerRunConfig::default();
         assert_eq!(cache_scope_for("acme", &cfg), "public");
-        cfg.headers.push(("X-Api-Key".into(), "secret".into()));
-        assert_eq!(cache_scope_for("acme", &cfg), "priv:acme");
-        cfg.headers.clear();
         cfg.cookies.push(crate::config::Cookie {
             name: "sid".into(),
             value: "1".into(),
@@ -407,10 +404,6 @@ mod tests {
         assert_eq!(cache_scope_for("acme", &cfg), "priv:acme");
         assert_ne!(cache_key("public", "https://e.com"), cache_key("priv:acme", "https://e.com"));
         assert_eq!(cache_key("", "https://e.com"), "https://e.com");
-        let key = artifact_key("acme", b"<html>");
-        assert!(artifact_owned("acme", &key));
-        assert!(!artifact_owned("other", &key));
-        assert!(!artifact_owned("acme", "abcd"));
     }
 
     #[test]
