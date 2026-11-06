@@ -1,15 +1,17 @@
 //! Public resource API. The Crawl4AI-compatible routes stay on the same router.
 
+use crate::meter::{http_status, MAX_PAGE_LIST};
 use crate::service::{AdmitOutcome, FetchOutcome};
-use crate::AppState;
+use crate::{AppState, Caller};
 use axum::body::Body;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Extension, Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use bytes::Bytes;
 use crawl4rs_core::{
-    ArtifactRef, CrawlerRunConfig, DeepCrawlConfig, ExtractionMode, FetchMode, PageCard, PageDocument,
+    artifact_owned, ArtifactRef, CrawlerRunConfig, DeepCrawlConfig, ExtractionMode, FetchMode, PageCard,
+    PageDocument,
 };
 use futures_util::stream::unfold;
 use http_body_util::Full;
@@ -31,7 +33,8 @@ use utoipa::{OpenApi, ToSchema};
         list_pages,
         crawl_events,
         cancel_crawl,
-        read_artifact
+        read_artifact,
+        delete_tenant
     ),
     components(schemas(
         PageBody,
@@ -122,6 +125,7 @@ pub fn routes() -> axum::Router<Arc<AppState>> {
         .route("/v1/crawls/{id}/events", axum::routing::get(crawl_events))
         .route("/v1/crawls/{id}/cancel", axum::routing::post(cancel_crawl))
         .route("/v1/artifacts/{key}", axum::routing::get(read_artifact))
+        .route("/v1/tenant", axum::routing::delete(delete_tenant))
 }
 
 #[utoipa::path(get, path = "/v1/openapi.json", responses((status = 200, description = "OpenAPI document")))]
@@ -138,14 +142,15 @@ async fn openapi() -> Json<utoipa::openapi::OpenApi> {
 pub async fn create_page(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    caller: Option<Extension<Caller>>,
     Json(body): Json<PageBody>,
 ) -> Response {
-    let tenant = tenant_of(&headers);
+    let tenant = bound_tenant(&headers, caller);
     let cfg = page_config(&body);
     match state.service.fetch_page(&tenant, cfg, &body.url).await {
         Ok(FetchOutcome::Page(document)) => Json(document).into_response(),
-        Ok(FetchOutcome::Remote { peer }) => proxy(&peer, "/v1/pages", &headers, &body).await,
-        Err(err) => (StatusCode::BAD_REQUEST, err).into_response(),
+        Ok(FetchOutcome::Remote { peer }) => proxy(&peer, "/v1/pages", &headers, &tenant, &body).await,
+        Err(err) => fail(err),
     }
 }
 
@@ -158,9 +163,10 @@ pub async fn create_page(
 pub async fn create_crawl(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    caller: Option<Extension<Caller>>,
     Json(body): Json<CrawlBody>,
 ) -> Response {
-    let tenant = tenant_of(&headers);
+    let tenant = bound_tenant(&headers, caller);
     let idem = headers
         .get("idempotency-key")
         .and_then(|value| value.to_str().ok())
@@ -188,7 +194,7 @@ pub async fn create_crawl(
             }),
         )
             .into_response(),
-        Err(err) => (StatusCode::BAD_REQUEST, err).into_response(),
+        Err(err) => fail(err),
     }
 }
 
@@ -198,9 +204,15 @@ pub async fn create_crawl(
     params(("id" = String, Path, description = "Crawl id")),
     responses((status = 200, description = "Crawl status", body = CrawlStatusBody))
 )]
-pub async fn read_crawl(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+pub async fn read_crawl(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    caller: Option<Extension<Caller>>,
+    Path(id): Path<String>,
+) -> Response {
+    let tenant = bound_tenant(&headers, caller);
     match state.service.header(&id).await {
-        Ok(Some(header)) => {
+        Ok(Some(header)) if header.tenant == tenant => {
             let progress = state.service.progress(&id).await.ok().flatten();
             Json(CrawlStatusBody {
                 crawl_id: header.id,
@@ -212,7 +224,7 @@ pub async fn read_crawl(State(state): State<Arc<AppState>>, Path(id): Path<Strin
             })
             .into_response()
         }
-        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Ok(_) => StatusCode::NOT_FOUND.into_response(),
         Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err).into_response(),
     }
 }
@@ -225,10 +237,17 @@ pub async fn read_crawl(State(state): State<Arc<AppState>>, Path(id): Path<Strin
 )]
 pub async fn list_pages(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    caller: Option<Extension<Caller>>,
     Path(id): Path<String>,
     Query(query): Query<PageQuery>,
 ) -> Response {
-    match state.service.pages(&id, query.after, query.limit).await {
+    let tenant = bound_tenant(&headers, caller);
+    if require_tenant(&state, &id, &tenant).await.is_err() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let limit = query.limit.clamp(1, MAX_PAGE_LIST);
+    match state.service.pages(&id, query.after, limit).await {
         Ok(pages) => Json(json!({"pages": pages})).into_response(),
         Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err).into_response(),
     }
@@ -243,8 +262,13 @@ pub async fn list_pages(
 pub async fn crawl_events(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    caller: Option<Extension<Caller>>,
     Path(id): Path<String>,
 ) -> Response {
+    let tenant = bound_tenant(&headers, caller);
+    if require_tenant(&state, &id, &tenant).await.is_err() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     let after = headers
         .get("last-event-id")
         .and_then(|value| value.to_str().ok())
@@ -299,7 +323,16 @@ pub async fn crawl_events(
     params(("id" = String, Path, description = "Crawl id")),
     responses((status = 200, description = "Cancel requested"))
 )]
-pub async fn cancel_crawl(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+pub async fn cancel_crawl(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    caller: Option<Extension<Caller>>,
+    Path(id): Path<String>,
+) -> Response {
+    let tenant = bound_tenant(&headers, caller);
+    if require_tenant(&state, &id, &tenant).await.is_err() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     match state.service.cancel(&id).await {
         Ok(true) => Json(json!({"crawl_id": id, "status": "cancelled"})).into_response(),
         Ok(false) => StatusCode::NOT_FOUND.into_response(),
@@ -313,7 +346,16 @@ pub async fn cancel_crawl(State(state): State<Arc<AppState>>, Path(id): Path<Str
     params(("key" = String, Path, description = "Content hash")),
     responses((status = 200, description = "Artifact bytes"))
 )]
-pub async fn read_artifact(State(state): State<Arc<AppState>>, Path(key): Path<String>) -> Response {
+pub async fn read_artifact(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    caller: Option<Extension<Caller>>,
+    Path(key): Path<String>,
+) -> Response {
+    let tenant = bound_tenant(&headers, caller);
+    if !artifact_owned(&tenant, &key) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     match state.service.artifact(&key).await {
         Ok(Some(bytes)) => (StatusCode::OK, bytes).into_response(),
         Ok(None) => StatusCode::NOT_FOUND.into_response(),
@@ -372,6 +414,45 @@ fn fetch_mode(value: Option<&str>) -> FetchMode {
     }
 }
 
+#[utoipa::path(
+    delete,
+    path = "/v1/tenant",
+    responses((status = 204, description = "Tenant crawls, pages, and artifacts deleted"))
+)]
+pub async fn delete_tenant(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    caller: Option<Extension<Caller>>,
+) -> Response {
+    let tenant = bound_tenant(&headers, caller);
+    match state.service.purge_tenant(&tenant).await {
+        Ok(()) => match state.billing.forget(&tenant).await {
+            Ok(()) => StatusCode::NO_CONTENT.into_response(),
+            Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err).into_response(),
+        },
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err).into_response(),
+    }
+}
+
+fn fail(err: String) -> Response {
+    let code = StatusCode::from_u16(http_status(&err)).unwrap_or(StatusCode::BAD_REQUEST);
+    (code, err).into_response()
+}
+
+fn bound_tenant(headers: &HeaderMap, caller: Option<Extension<Caller>>) -> String {
+    if let Some(Extension(caller)) = caller {
+        return caller.tenant;
+    }
+    tenant_of(headers)
+}
+
+async fn require_tenant(state: &AppState, id: &str, tenant: &str) -> Result<(), ()> {
+    match state.service.header(id).await {
+        Ok(Some(header)) if header.tenant == tenant => Ok(()),
+        _ => Err(()),
+    }
+}
+
 fn tenant_of(headers: &HeaderMap) -> String {
     headers
         .get("x-tenant")
@@ -381,7 +462,7 @@ fn tenant_of(headers: &HeaderMap) -> String {
         .to_string()
 }
 
-async fn proxy(peer: &str, path: &str, headers: &HeaderMap, body: &PageBody) -> Response {
+async fn proxy(peer: &str, path: &str, headers: &HeaderMap, tenant: &str, body: &PageBody) -> Response {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let payload = serde_json::to_vec(body).unwrap_or_default();
     let connector = hyper_rustls::HttpsConnectorBuilder::new()
@@ -391,9 +472,11 @@ async fn proxy(peer: &str, path: &str, headers: &HeaderMap, body: &PageBody) -> 
         .build();
     let client: Client<_, Full<Bytes>> = Client::builder(TokioExecutor::new()).build(connector);
     let uri = format!("{}{path}", peer.trim_end_matches('/'));
-    let mut builder = Request::builder().method("POST").uri(uri);
-    if let Some(tenant) = headers.get("x-tenant") {
-        builder = builder.header("x-tenant", tenant);
+    let mut builder = Request::builder().method("POST").uri(uri).header("x-tenant", tenant);
+    for name in ["authorization", "x-api-token"] {
+        if let Some(value) = headers.get(name) {
+            builder = builder.header(name, value);
+        }
     }
     let request = match builder
         .header("content-type", "application/json")
