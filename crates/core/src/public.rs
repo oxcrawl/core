@@ -1,0 +1,412 @@
+//! Agent and public-API projections of a [`CrawlResult`](crate::CrawlResult).
+//!
+//! The compat HTTP API still returns the full result. Public callers get a
+//! card, a document, and artifact handles. Cache keys split public pages from
+//! pages that carry cookies, sessions, or scripts.
+
+use crate::config::{CrawlerRunConfig, FetchMode};
+use crate::model::{CacheStatus, CrawlResult, Link};
+use serde::{Deserialize, Serialize};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
+use url::Url;
+use xxhash_rust::xxh3::xxh3_64;
+
+pub const CARD_MARKDOWN_CHARS: usize = 8_000;
+pub const CARD_LINKS: usize = 20;
+
+const MULTI_SUFFIXES: &[&str] = &[
+    "co.uk", "org.uk", "ac.uk", "gov.uk", "com.au", "net.au", "org.au", "co.jp", "com.cn",
+    "com.br", "co.kr", "com.mx", "co.nz", "com.tr", "com.tw", "com.hk", "com.sg",
+];
+
+/// Short page the agent reads. HTML and binaries stay behind handles.
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct PageCard {
+    pub url: String,
+    pub final_url: String,
+    pub title: String,
+    pub markdown: String,
+    pub links: Vec<Link>,
+    pub success: bool,
+    pub status_code: Option<u16>,
+    pub block_reason: Option<String>,
+    pub fetch_us: u128,
+    pub process_us: u128,
+    pub cache_status: CacheStatus,
+}
+
+/// Full markdown plus handles for bodies stored outside the JSON response.
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct PageDocument {
+    pub card: PageCard,
+    pub markdown: String,
+    #[schema(value_type = Object)]
+    pub extracted: Option<serde_json::Value>,
+    pub artifacts: Vec<ArtifactRef>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, utoipa::ToSchema)]
+pub struct ArtifactRef {
+    pub kind: String,
+    pub key: String,
+    pub bytes: u64,
+}
+
+impl PageCard {
+    pub fn from_result(result: &CrawlResult) -> Self {
+        let markdown = truncate_chars(&result.markdown.raw, CARD_MARKDOWN_CHARS);
+        Self {
+            url: result.url.clone(),
+            final_url: if result.final_url.is_empty() {
+                result.url.clone()
+            } else {
+                result.final_url.clone()
+            },
+            title: result
+                .metadata
+                .get("title")
+                .cloned()
+                .filter(|title| !title.is_empty())
+                .unwrap_or_else(|| title_from_markdown(&result.markdown.raw)),
+            markdown,
+            links: top_links(result),
+            success: result.success,
+            status_code: result.status_code,
+            block_reason: if result.success || result.error_message.is_empty() {
+                None
+            } else {
+                Some(result.error_message.clone())
+            },
+            fetch_us: result.fetch_us,
+            process_us: result.process_us,
+            cache_status: result.cache_status,
+        }
+    }
+}
+
+impl PageDocument {
+    pub fn from_result(result: &CrawlResult, artifacts: Vec<ArtifactRef>) -> Self {
+        Self {
+            card: PageCard::from_result(result),
+            markdown: result.markdown.raw.clone(),
+            extracted: result.extracted.clone(),
+            artifacts,
+        }
+    }
+}
+
+pub fn object_key(bytes: &[u8]) -> String {
+    format!("{:016x}", xxh3_64(bytes))
+}
+
+/// `public` for anonymous pages, `priv:{tenant}` when the request carries identity.
+pub fn cache_scope_for(tenant: &str, cfg: &CrawlerRunConfig) -> String {
+    if private_context(cfg) {
+        format!("priv:{tenant}")
+    } else {
+        "public".to_string()
+    }
+}
+
+pub fn cache_key(scope: &str, url: &str) -> String {
+    if scope.is_empty() {
+        url.to_string()
+    } else {
+        format!("{scope}\n{url}")
+    }
+}
+
+pub fn private_context(cfg: &CrawlerRunConfig) -> bool {
+    if !cfg.cookies.is_empty() || cfg.session_id.is_some() || !cfg.js_code.is_empty() {
+        return true;
+    }
+    cfg.headers.iter().any(|(name, _)| {
+        name.eq_ignore_ascii_case("authorization")
+            || name.eq_ignore_ascii_case("cookie")
+            || name.eq_ignore_ascii_case("proxy-authorization")
+    })
+}
+
+pub fn wants_browser(cfg: &CrawlerRunConfig) -> bool {
+    matches!(cfg.fetch_mode, FetchMode::Browser)
+        || !cfg.js_code.is_empty()
+        || cfg.screenshot
+        || cfg.pdf
+        || cfg.capture_mhtml
+}
+
+/// Registrable host used to pin politeness and connection pools.
+pub fn registrable_host(host: &str) -> String {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if host.parse::<IpAddr>().is_ok() {
+        return host;
+    }
+    let labels: Vec<&str> = host.split('.').filter(|label| !label.is_empty()).collect();
+    if labels.len() <= 2 {
+        return host;
+    }
+    let tail = format!("{}.{}", labels[labels.len() - 2], labels[labels.len() - 1]);
+    if MULTI_SUFFIXES.contains(&tail.as_str()) && labels.len() >= 3 {
+        return format!(
+            "{}.{}.{}",
+            labels[labels.len() - 3],
+            labels[labels.len() - 2],
+            labels[labels.len() - 1]
+        );
+    }
+    tail
+}
+
+pub fn host_shard(host: &str, shards: u32) -> u32 {
+    if shards <= 1 {
+        return 0;
+    }
+    (xxh3_64(registrable_host(host).as_bytes()) % u64::from(shards)) as u32
+}
+
+pub fn host_of_url(url: &str) -> Option<String> {
+    Url::parse(url).ok().and_then(|url| url.host_str().map(registrable_host))
+}
+
+/// Scheme and literal-address checks, then DNS. Any private answer rejects the URL.
+pub async fn screen_public_url(url: &str) -> Result<(), String> {
+    let parsed = parse_public_http(url)?;
+    let host = parsed.host_str().ok_or_else(|| "missing host".to_string())?;
+    if blocked_name(host) {
+        return Err(format!("blocked host {host}"));
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        if ip_is_blocked(ip) {
+            return Err(format!("blocked address {ip}"));
+        }
+        return Ok(());
+    }
+    let host_name = host.to_string();
+    let port = parsed.port_or_known_default().unwrap_or(80);
+    let looked = tokio::task::spawn_blocking(move || (host_name.as_str(), port).to_socket_addrs())
+        .await
+        .map_err(|_| "dns failed".to_string())?;
+    let addrs = looked.map_err(|err| format!("dns failed: {err}"))?;
+    let mut any = false;
+    for addr in addrs {
+        any = true;
+        if ip_is_blocked(addr.ip()) {
+            return Err(format!("blocked address {}", addr.ip()));
+        }
+    }
+    if !any {
+        return Err("dns returned no addresses".to_string());
+    }
+    Ok(())
+}
+
+fn parse_public_http(url: &str) -> Result<Url, String> {
+    let lower = url.trim();
+    if lower.starts_with("file:") || lower.starts_with("raw:") {
+        return Err("file and raw urls are not allowed".to_string());
+    }
+    let parsed = Url::parse(lower).map_err(|err| format!("invalid url: {err}"))?;
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return Err(format!("scheme {} is not allowed", parsed.scheme()));
+    }
+    if parsed.host_str().is_none() {
+        return Err("missing host".to_string());
+    }
+    Ok(parsed)
+}
+
+pub fn ip_is_blocked(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => ipv4_is_blocked(v4),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return ipv4_is_blocked(v4);
+            }
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || is_unique_local(v6)
+                || is_v6_link_local(v6)
+        }
+    }
+}
+
+fn ipv4_is_blocked(v4: Ipv4Addr) -> bool {
+    let [a, b, _, _] = v4.octets();
+    v4.is_private()
+        || v4.is_loopback()
+        || v4.is_link_local()
+        || v4.is_broadcast()
+        || v4.is_unspecified()
+        || v4.is_documentation()
+        || a == 0
+        || (a == 100 && (b & 0b1100_0000) == 64)
+}
+
+fn is_unique_local(v6: Ipv6Addr) -> bool {
+    (v6.segments()[0] & 0xfe00) == 0xfc00
+}
+
+fn is_v6_link_local(v6: Ipv6Addr) -> bool {
+    (v6.segments()[0] & 0xffc0) == 0xfe80
+}
+
+fn blocked_name(host: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    host == "localhost"
+        || host == "metadata.google.internal"
+        || host == "metadata.google.com"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max_chars).collect();
+    out.push_str("…");
+    out
+}
+
+fn title_from_markdown(markdown: &str) -> String {
+    for line in markdown.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix('#') {
+            let title = rest.trim_start_matches('#').trim();
+            if !title.is_empty() {
+                return title.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+fn top_links(result: &CrawlResult) -> Vec<Link> {
+    let mut links = Vec::new();
+    for link in result.links.internal.iter().chain(result.links.external.iter()) {
+        if link.href.is_empty() {
+            continue;
+        }
+        links.push(link.clone());
+        if links.len() == CARD_LINKS {
+            break;
+        }
+    }
+    links
+}
+
+/// Peer that owns a registrable host. Empty peers means this process owns every host.
+#[derive(Debug, Clone)]
+pub struct HostDirector {
+    pub shards: u32,
+    pub self_shard: u32,
+    pub peers: Vec<String>,
+}
+
+impl HostDirector {
+    pub fn single() -> Self {
+        Self {
+            shards: 1,
+            self_shard: 0,
+            peers: Vec::new(),
+        }
+    }
+
+    pub fn owner(&self, url: &str) -> u32 {
+        let Some(host) = host_of_url(url) else {
+            return 0;
+        };
+        host_shard(&host, self.shards.max(1))
+    }
+
+    pub fn is_local(&self, url: &str) -> bool {
+        self.peers.is_empty() || self.owner(url) == self.self_shard
+    }
+
+    pub fn peer(&self, shard: u32) -> Option<&str> {
+        self.peers.get(shard as usize).map(String::as_str).filter(|peer| !peer.is_empty())
+    }
+}
+
+pub fn socket_is_public(addr: SocketAddr) -> bool {
+    !ip_is_blocked(addr.ip())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::LinkSet;
+
+    #[test]
+    fn card_truncates_and_keeps_title() {
+        let mut result = CrawlResult::failure("https://example.com/a", "Blocked by anti-bot protection: Cloudflare");
+        result.success = false;
+        result.metadata.insert("title".into(), "Hello".into());
+        result.markdown.raw = "word ".repeat(10_000);
+        result.links = LinkSet {
+            internal: vec![Link {
+                href: "https://example.com/b".into(),
+                text: "next".into(),
+                ..Link::default()
+            }],
+            ..LinkSet::default()
+        };
+        let card = PageCard::from_result(&result);
+        assert_eq!(card.title, "Hello");
+        assert!(card.markdown.chars().count() <= CARD_MARKDOWN_CHARS + 1);
+        assert_eq!(card.links.len(), 1);
+        assert!(card.block_reason.unwrap().contains("Cloudflare"));
+    }
+
+    #[test]
+    fn scopes_do_not_share_a_key() {
+        let mut cfg = CrawlerRunConfig::default();
+        assert_eq!(cache_scope_for("acme", &cfg), "public");
+        cfg.cookies.push(crate::config::Cookie {
+            name: "sid".into(),
+            value: "1".into(),
+            ..crate::config::Cookie::default()
+        });
+        assert_eq!(cache_scope_for("acme", &cfg), "priv:acme");
+        assert_ne!(cache_key("public", "https://e.com"), cache_key("priv:acme", "https://e.com"));
+        assert_eq!(cache_key("", "https://e.com"), "https://e.com");
+    }
+
+    #[test]
+    fn registrable_hosts_and_shards_are_stable() {
+        assert_eq!(registrable_host("www.example.com"), "example.com");
+        assert_eq!(registrable_host("a.b.example.co.uk"), "example.co.uk");
+        assert_eq!(registrable_host("127.0.0.1"), "127.0.0.1");
+        assert_eq!(host_shard("www.example.com", 8), host_shard("cdn.example.com", 8));
+        assert_ne!(host_shard("example.com", 8), host_shard("other.test", 8));
+    }
+
+    #[test]
+    fn public_urls_reject_local_schemes_and_addresses() {
+        assert!(parse_public_http("file:///etc/passwd").is_err());
+        assert!(parse_public_http("raw://<html>").is_err());
+        assert!(parse_public_http("ftp://example.com").is_err());
+        assert!(ip_is_blocked("127.0.0.1".parse().unwrap()));
+        assert!(ip_is_blocked("10.1.2.3".parse().unwrap()));
+        assert!(ip_is_blocked("169.254.169.254".parse().unwrap()));
+        assert!(ip_is_blocked("192.168.1.1".parse().unwrap()));
+        assert!(ip_is_blocked("172.16.0.1".parse().unwrap()));
+        assert!(ip_is_blocked("100.64.0.1".parse().unwrap()));
+        assert!(ip_is_blocked("::1".parse().unwrap()));
+        assert!(ip_is_blocked("fd00::1".parse().unwrap()));
+        assert!(ip_is_blocked("::ffff:127.0.0.1".parse().unwrap()));
+        assert!(!ip_is_blocked("1.1.1.1".parse().unwrap()));
+        assert!(!ip_is_blocked("8.8.8.8".parse().unwrap()));
+        assert!(blocked_name("metadata.google.internal"));
+        assert!(blocked_name("foo.local"));
+    }
+
+    #[tokio::test]
+    async fn literal_metadata_address_never_fetches() {
+        let err = screen_public_url("http://169.254.169.254/latest/meta-data").await.unwrap_err();
+        assert!(err.contains("blocked"));
+        let err = screen_public_url("file:///tmp/x").await.unwrap_err();
+        assert!(err.contains("file"));
+    }
+}
