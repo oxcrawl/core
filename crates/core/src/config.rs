@@ -146,6 +146,7 @@ pub enum DeepStrategy {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct DeepCrawlConfig {
     pub strategy: DeepStrategy,
     pub max_depth: u32,

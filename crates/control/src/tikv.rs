@@ -1,11 +1,13 @@
 //! Cluster state in TiKV. HTML, screenshots, and PDF stay in the object store.
 //!
-//! `c4/c` crawl row, `c4/i` idempotency, `c4/p` pages, `c4/e` events,
-//! `c4/s` seen URLs, `c4/d` finished items, `c4/f` queued URLs, `c4/w` leases.
+//! `c4/c` crawl row, `c4/i` idempotency, `c4/t` tenant index, `c4/p` pages,
+//! `c4/e` events, `c4/s` seen URLs, `c4/d` finished items, `c4/f` queued URLs,
+//! `c4/w` leases. `c4/u` is the usage ledger. Crawl execution does not read it.
 
 use crate::error::ControlError;
 use crate::frontier::{Frontier, FrontierItem};
 use crate::job::{CrawlEvent, CrawlHeader, CrawlProgress, ItemFinish, JobStore, StoredPage};
+use crate::ledger::{today, UsageLedger};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -106,6 +108,12 @@ impl JobStore for TikvStore {
                 }
                 txn_put(&mut txn, &idem_key(&header.tenant, key), header.id.as_bytes()).await?;
             }
+            txn_put(
+                &mut txn,
+                &tenant_index_key(&header.tenant, &header.id),
+                header.id.as_bytes(),
+            )
+            .await?;
             put_row(
                 &mut txn,
                 &CrawlRow {
@@ -341,6 +349,45 @@ impl JobStore for TikvStore {
             Ok(ItemFinish { applied: true, remaining, done })
         })
     }
+
+    async fn tenant_crawl_ids(&self, tenant: &str) -> Result<Vec<String>, ControlError> {
+        let prefix = format!("c4/t/{:016x}/", xxh3_64(tenant.as_bytes()));
+        state_txn!(self, txn, {
+            let pairs = scan_prefix(&mut txn, &prefix, 1024).await?;
+            let mut ids = Vec::new();
+            for pair in pairs {
+                if let Ok(id) = String::from_utf8(pair.value().to_vec()) {
+                    ids.push(id);
+                }
+            }
+            Ok(ids)
+        })
+    }
+
+    async fn delete_crawl(&self, id: &str) -> Result<(), ControlError> {
+        let id = id.to_string();
+        state_txn!(self, txn, {
+            if let Some(row) = get_row(&mut txn, &id).await? {
+                if let Some(key) = &row.idempotency_key {
+                    txn.delete(idem_key(&row.tenant, key))
+                        .await
+                        .map_err(|err| ControlError::msg(err.to_string()))?;
+                }
+                txn.delete(tenant_index_key(&row.tenant, &id))
+                    .await
+                    .map_err(|err| ControlError::msg(err.to_string()))?;
+                delete_prefix(&mut txn, &format!("c4/p/{id}/")).await?;
+                delete_prefix(&mut txn, &format!("c4/e/{id}/")).await?;
+                delete_prefix(&mut txn, &format!("c4/s/{id}/")).await?;
+                delete_prefix(&mut txn, &format!("c4/d/{id}/")).await?;
+                delete_frontier(&mut txn, &id).await?;
+                txn.delete(format!("c4/c/{id}"))
+                    .await
+                    .map_err(|err| ControlError::msg(err.to_string()))?;
+            }
+            Ok(())
+        })
+    }
 }
 
 #[async_trait]
@@ -419,6 +466,42 @@ impl Frontier for TikvStore {
     }
 }
 
+#[async_trait]
+impl UsageLedger for TikvStore {
+    async fn add(
+        &self,
+        tenant: &str,
+        pages: i64,
+        browser_pages: i64,
+        artifact_bytes: i64,
+        llm_calls: i64,
+    ) -> Result<(), ControlError> {
+        let tenant = tenant.to_string();
+        state_txn!(self, txn, {
+            let key = usage_key(&tenant, &today());
+            let mut row = match txn_get(&mut txn, &key).await? {
+                Some(bytes) => serde_json::from_slice::<UsageRow>(&bytes).unwrap_or_default(),
+                None => UsageRow::default(),
+            };
+            row.pages += pages;
+            row.browser_pages += browser_pages;
+            row.artifact_bytes += artifact_bytes;
+            row.llm_calls += llm_calls;
+            let bytes = serde_json::to_vec(&row).map_err(|err| ControlError::msg(err.to_string()))?;
+            txn_put(&mut txn, &key, &bytes).await?;
+            Ok(())
+        })
+    }
+
+    async fn delete_tenant(&self, tenant: &str) -> Result<(), ControlError> {
+        let prefix = format!("c4/u/{:016x}/", xxh3_64(tenant.as_bytes()));
+        state_txn!(self, txn, {
+            delete_prefix(&mut txn, &prefix).await?;
+            Ok(())
+        })
+    }
+}
+
 fn header_of(row: CrawlRow) -> CrawlHeader {
     CrawlHeader {
         id: row.id,
@@ -459,6 +542,28 @@ async fn scan_prefix(txn: &mut Transaction, prefix: &str, limit: u32) -> Result<
     Ok(pairs.collect())
 }
 
+fn usage_key(tenant: &str, day: &str) -> String {
+    format!("c4/u/{:016x}/{day}", xxh3_64(tenant.as_bytes()))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct UsageRow {
+    pages: i64,
+    browser_pages: i64,
+    artifact_bytes: i64,
+    llm_calls: i64,
+}
+
+async fn delete_prefix(txn: &mut Transaction, prefix: &str) -> Result<(), ControlError> {
+    let pairs = scan_prefix(txn, prefix, 1024).await?;
+    for pair in pairs {
+        txn.delete(key_text(pair.key()))
+            .await
+            .map_err(|err| ControlError::msg(err.to_string()))?;
+    }
+    Ok(())
+}
+
 fn prefix_end(prefix: &str) -> String {
     let mut bytes = prefix.as_bytes().to_vec();
     while let Some(last) = bytes.pop() {
@@ -481,6 +586,51 @@ fn seq_of(key: &Key) -> i64 {
 
 fn idem_key(tenant: &str, key: &str) -> String {
     format!("c4/i/{:016x}", xxh3_64(format!("{tenant}\n{key}").as_bytes()))
+}
+
+fn tenant_index_key(tenant: &str, id: &str) -> String {
+    format!("c4/t/{:016x}/{id}", xxh3_64(tenant.as_bytes()))
+}
+
+async fn delete_frontier(txn: &mut Transaction, crawl_id: &str) -> Result<(), ControlError> {
+    for prefix in ["c4/f/", "c4/w/"] {
+        let end = prefix_end(prefix);
+        let mut start = prefix.to_string();
+        loop {
+            let pairs = txn
+                .scan(Key::from(start.clone())..Key::from(end.clone()), 128)
+                .await
+                .map_err(|err| ControlError::msg(err.to_string()))?
+                .collect::<Vec<_>>();
+            if pairs.is_empty() {
+                break;
+            }
+            let mut last = String::new();
+            for pair in &pairs {
+                last = key_text(pair.key());
+                if frontier_belongs(pair.value(), crawl_id) {
+                    txn.delete(last.clone())
+                        .await
+                        .map_err(|err| ControlError::msg(err.to_string()))?;
+                }
+            }
+            if pairs.len() < 128 {
+                break;
+            }
+            let mut next = last.into_bytes();
+            next.push(0);
+            start = String::from_utf8(next).unwrap_or_else(|_| format!("{prefix}~"));
+        }
+    }
+    Ok(())
+}
+
+fn frontier_belongs(value: &[u8], crawl_id: &str) -> bool {
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(value) else {
+        return false;
+    };
+    value.get("crawl_id").and_then(|item| item.as_str()) == Some(crawl_id)
+        || value.get("item").and_then(|item| item.get("crawl_id")).and_then(|item| item.as_str()) == Some(crawl_id)
 }
 
 fn page_key(crawl_id: &str, seq: i64) -> String {

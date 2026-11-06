@@ -2,14 +2,15 @@
 //!
 //! One page runs on the host owner and returns in the caller. A site crawl is
 //! admitted, then filled in by this process or by the frontier worker.
+//! Quotas are enforced by the gateway. This service only reports a finished page.
 
 use crawl4rs::Crawler;
 use crawl4rs_control::{
     BlobStore, CrawlEvent, CrawlHeader, CrawlProgress, Frontier, FrontierItem, JobStore, StoredPage,
 };
 use crawl4rs_core::{
-    cache_scope_for, canonical_http_url, host_name, host_of_url, object_key, screen_public_url, wants_browser,
-    ArtifactRef, CrawlResult, CrawlerRunConfig, HostDirector, LinkSet, PageDocument,
+    artifact_key, artifact_owned, cache_scope_for, canonical_http_url, host_name, host_of_url, screen_public_url,
+    wants_browser, ArtifactRef, CrawlResult, CrawlerRunConfig, HostDirector, LinkSet, PageDocument,
 };
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -27,6 +28,17 @@ pub enum WorkerRole {
     Browser,
 }
 
+/// Notice that a page finished. Implementations must not change the crawl result.
+pub trait PageObserver: Send + Sync {
+    fn on_page(&self, tenant: &str, browser: bool, llm: bool, artifact_bytes: u64);
+}
+
+struct NopObserver;
+
+impl PageObserver for NopObserver {
+    fn on_page(&self, _tenant: &str, _browser: bool, _llm: bool, _artifact_bytes: u64) {}
+}
+
 #[derive(Clone)]
 pub struct CrawlService {
     pub crawler: Arc<Crawler>,
@@ -36,6 +48,7 @@ pub struct CrawlService {
     pub role: WorkerRole,
     pub director: HostDirector,
     pub webhook_secret: Option<String>,
+    observer: Arc<dyn PageObserver>,
     wakes: Arc<Mutex<HashMap<String, Arc<Notify>>>>,
 }
 
@@ -69,8 +82,18 @@ impl CrawlService {
             role,
             director,
             webhook_secret,
+            observer: Arc::new(NopObserver),
             wakes: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    pub fn set_observer(&mut self, observer: Arc<dyn PageObserver>) {
+        self.observer = observer;
+    }
+
+    fn observe_page(&self, tenant: &str, browser: bool, llm: bool, artifacts: &[ArtifactRef]) {
+        let bytes = artifacts.iter().map(|artifact| artifact.bytes).sum();
+        self.observer.on_page(tenant, browser, llm, bytes);
     }
 
     pub async fn fetch_page(&self, tenant: &str, mut cfg: CrawlerRunConfig, url: &str) -> Result<FetchOutcome, String> {
@@ -82,6 +105,8 @@ impl CrawlService {
                 return Ok(FetchOutcome::Remote { peer: peer.to_string() });
             }
         }
+        let browser = wants_browser(&cfg);
+        let llm = matches!(cfg.extraction, crawl4rs_core::ExtractionMode::Llm { .. });
         let result = self
             .crawler
             .arun(url, cfg)
@@ -89,7 +114,8 @@ impl CrawlService {
             .into_iter()
             .next()
             .unwrap_or_else(|| crawl4rs_core::CrawlResult::failure(url, "no page"));
-        let artifacts = self.store_artifacts(&result).await;
+        let artifacts = self.store_artifacts(tenant, &result).await;
+        self.observe_page(tenant, browser, llm, &artifacts);
         Ok(FetchOutcome::Page(PageDocument::from_result(&result, artifacts)))
     }
 
@@ -106,6 +132,7 @@ impl CrawlService {
         if urls.is_empty() {
             return Err("crawl needs a url".into());
         }
+        crawl_page_cap(&urls, &cfg)?;
         for url in &urls {
             screen_public_url(url).await?;
         }
@@ -168,8 +195,9 @@ impl CrawlService {
         } else {
             let service = self.clone();
             let crawl_id = id.clone();
+            let tenant = tenant.to_string();
             tokio::spawn(async move {
-                service.run_local(crawl_id, urls, cfg).await;
+                service.run_local(crawl_id, tenant, urls, cfg).await;
             });
         }
         Ok(AdmitOutcome::Created { crawl_id: id })
@@ -284,8 +312,10 @@ impl CrawlService {
         true
     }
 
-    async fn run_local(&self, crawl_id: String, urls: Vec<String>, cfg: CrawlerRunConfig) {
+    async fn run_local(&self, crawl_id: String, tenant: String, urls: Vec<String>, cfg: CrawlerRunConfig) {
         self.emit(&crawl_id, "started", json!({"pages": urls.len()})).await;
+        let browser = wants_browser(&cfg);
+        let llm = matches!(cfg.extraction, crawl4rs_core::ExtractionMode::Llm { .. });
         for url in urls {
             if self.is_cancelled(&crawl_id).await {
                 self.emit(&crawl_id, "cancelled", json!({})).await;
@@ -293,7 +323,8 @@ impl CrawlService {
             }
             let results = self.crawler.arun(&url, cfg.clone()).await;
             for result in results {
-                let artifacts = self.store_artifacts(&result).await;
+                let artifacts = self.store_artifacts(&tenant, &result).await;
+                self.observe_page(&tenant, browser, llm, &artifacts);
                 let document = PageDocument::from_result(&result, artifacts);
                 let body = serde_json::to_value(&document).unwrap_or(Value::Null);
                 if let Err(err) = self.jobs.append_page(&crawl_id, &body).await {
@@ -317,13 +348,13 @@ impl CrawlService {
         }
         let Some(spec) = self.load_spec(&item.crawl_id).await else {
             let result = CrawlResult::failure(&item.url, "crawl spec missing");
-            self.record_page(&item.crawl_id, &result).await;
+            self.record_page(&item.crawl_id, &item.tenant, false, false, &result).await;
             self.complete_item(&item.crawl_id, &item.id).await;
             return;
         };
         if let Err(err) = screen_public_url(&item.url).await {
             let result = CrawlResult::failure(&item.url, err);
-            self.record_page(&item.crawl_id, &result).await;
+            self.record_page(&item.crawl_id, &item.tenant, false, false, &result).await;
             self.complete_item(&item.crawl_id, &item.id).await;
             return;
         }
@@ -333,10 +364,12 @@ impl CrawlService {
         cfg.adaptive = None;
         if let Err(err) = self.role.allows(&cfg) {
             let result = CrawlResult::failure(&item.url, err);
-            self.record_page(&item.crawl_id, &result).await;
+            self.record_page(&item.crawl_id, &item.tenant, false, false, &result).await;
             self.complete_item(&item.crawl_id, &item.id).await;
             return;
         }
+        let browser = wants_browser(&cfg);
+        let llm = matches!(cfg.extraction, crawl4rs_core::ExtractionMode::Llm { .. });
         let results = self.crawler.arun(&item.url, cfg).await;
         let result = results
             .into_iter()
@@ -349,7 +382,7 @@ impl CrawlService {
                 return;
             }
         }
-        self.record_page(&item.crawl_id, &result).await;
+        self.record_page(&item.crawl_id, &item.tenant, browser, llm, &result).await;
         let page_url = if result.final_url.is_empty() { item.url.as_str() } else { result.final_url.as_str() };
         let children = child_urls(page_url, &result.links, &spec, item.depth);
         if let Ok(accepted) = self.jobs.reserve(&item.crawl_id, &children).await {
@@ -384,8 +417,9 @@ impl CrawlService {
         serde_json::from_str(&header.payload_json).ok()
     }
 
-    async fn record_page(&self, crawl_id: &str, result: &CrawlResult) {
-        let artifacts = self.store_artifacts(result).await;
+    async fn record_page(&self, crawl_id: &str, tenant: &str, browser: bool, llm: bool, result: &CrawlResult) {
+        let artifacts = self.store_artifacts(tenant, result).await;
+        self.observe_page(tenant, browser, llm, &artifacts);
         let document = PageDocument::from_result(result, artifacts);
         let body = serde_json::to_value(&document).unwrap_or(Value::Null);
         if let Err(err) = self.jobs.append_page(crawl_id, &body).await {
@@ -432,25 +466,53 @@ impl CrawlService {
             .is_some_and(|header| header.status == "cancelled")
     }
 
-    async fn store_artifacts(&self, result: &crawl4rs_core::CrawlResult) -> Vec<ArtifactRef> {
+    pub async fn purge_tenant(&self, tenant: &str) -> Result<(), String> {
+        let ids = self.jobs.tenant_crawl_ids(tenant).await.map_err(|err| err.to_string())?;
+        for id in ids {
+            let _ = self.jobs.set_status(&id, "cancelled").await;
+            let mut after = 0i64;
+            loop {
+                let pages = self.jobs.list_pages(&id, after, 100).await.map_err(|err| err.to_string())?;
+                if pages.is_empty() {
+                    break;
+                }
+                for page in &pages {
+                    if let Some(artifacts) = page.body.get("artifacts").and_then(|value| value.as_array()) {
+                        for artifact in artifacts {
+                            if let Some(key) = artifact.get("key").and_then(|value| value.as_str()) {
+                                if artifact_owned(tenant, key) {
+                                    let _ = self.blobs.delete(key).await;
+                                }
+                            }
+                        }
+                    }
+                    after = page.seq;
+                }
+            }
+            self.jobs.delete_crawl(&id).await.map_err(|err| err.to_string())?;
+        }
+        Ok(())
+    }
+
+    async fn store_artifacts(&self, tenant: &str, result: &crawl4rs_core::CrawlResult) -> Vec<ArtifactRef> {
         let mut refs = Vec::new();
         if !result.html.is_empty() {
-            self.put_artifact(&mut refs, "html", result.html.as_bytes()).await;
+            self.put_artifact(&mut refs, tenant, "html", result.html.as_bytes()).await;
         }
         if let Some(bytes) = &result.screenshot {
-            self.put_artifact(&mut refs, "screenshot", bytes).await;
+            self.put_artifact(&mut refs, tenant, "screenshot", bytes).await;
         }
         if let Some(bytes) = &result.pdf {
-            self.put_artifact(&mut refs, "pdf", bytes).await;
+            self.put_artifact(&mut refs, tenant, "pdf", bytes).await;
         }
         if let Some(mhtml) = &result.mhtml {
-            self.put_artifact(&mut refs, "mhtml", mhtml.as_bytes()).await;
+            self.put_artifact(&mut refs, tenant, "mhtml", mhtml.as_bytes()).await;
         }
         refs
     }
 
-    async fn put_artifact(&self, refs: &mut Vec<ArtifactRef>, kind: &str, bytes: &[u8]) {
-        let key = object_key(bytes);
+    async fn put_artifact(&self, refs: &mut Vec<ArtifactRef>, tenant: &str, kind: &str, bytes: &[u8]) {
+        let key = artifact_key(tenant, bytes);
         if self.blobs.put(&key, bytes).await.is_ok() {
             refs.push(ArtifactRef {
                 kind: kind.to_string(),
@@ -577,6 +639,20 @@ mod tests {
         assert_eq!(children, vec!["https://www.example.com/next".to_string()]);
         assert!(child_urls("https://example.com/a", &links, &spec, 1).is_empty());
     }
+}
+
+fn crawl_page_cap(urls: &[String], cfg: &CrawlerRunConfig) -> Result<u64, String> {
+    const MAX_CRAWL_PAGES: usize = 100;
+    if urls.len() > MAX_CRAWL_PAGES {
+        return Err(format!("at most {MAX_CRAWL_PAGES} urls"));
+    }
+    if let Some(deep) = &cfg.deep {
+        if deep.max_pages == 0 || deep.max_pages > MAX_CRAWL_PAGES {
+            return Err(format!("max_pages must be 1..={MAX_CRAWL_PAGES}"));
+        }
+        return Ok(deep.max_pages as u64);
+    }
+    Ok(urls.len().max(1) as u64)
 }
 
 pub fn prepare_public(cfg: &mut CrawlerRunConfig, tenant: &str) {
