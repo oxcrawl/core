@@ -6,6 +6,7 @@ use std::path::PathBuf;
 pub trait BlobStore: Send + Sync {
     async fn put(&self, key: &str, bytes: &[u8]) -> Result<(), ControlError>;
     async fn get(&self, key: &str) -> Result<Option<Vec<u8>>, ControlError>;
+    async fn delete(&self, key: &str) -> Result<(), ControlError>;
 }
 
 pub struct DirBlob {
@@ -45,6 +46,19 @@ impl BlobStore for DirBlob {
                 return Ok(None);
             }
             std::fs::read(path).map(Some).map_err(ControlError::from)
+        })
+        .await
+        .map_err(|err| ControlError::msg(err.to_string()))?
+    }
+
+    async fn delete(&self, key: &str) -> Result<(), ControlError> {
+        let path = self.path(key)?;
+        tokio::task::spawn_blocking(move || {
+            match std::fs::remove_file(path) {
+                Ok(()) => Ok(()),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(err) => Err(ControlError::from(err)),
+            }
         })
         .await
         .map_err(|err| ControlError::msg(err.to_string()))?

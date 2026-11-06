@@ -1,0 +1,88 @@
+# Three PD nodes and three TiKV nodes. No host ports are published.
+# API workers on this network use:
+#   CRAWL4RS_TIKV_PD=pd0:2379,pd1:2379,pd2:2379
+# HTML, screenshots, and PDF stay in S3 via CRAWL4RS_S3_BUCKET.
+
+name: crawl4rs-tikv
+
+services:
+  pd0:
+    image: pingcap/pd:v8.5.0
+    command:
+      - --name=pd0
+      - --client-urls=http://0.0.0.0:2379
+      - --peer-urls=http://0.0.0.0:2380
+      - --advertise-client-urls=http://pd0:2379
+      - --advertise-peer-urls=http://pd0:2380
+      - --initial-cluster=pd0=http://pd0:2380,pd1=http://pd1:2380,pd2=http://pd2:2380
+      - --data-dir=/data
+    volumes: [pd0:/data]
+    networks: [data]
+  pd1:
+    image: pingcap/pd:v8.5.0
+    command:
+      - --name=pd1
+      - --client-urls=http://0.0.0.0:2379
+      - --peer-urls=http://0.0.0.0:2380
+      - --advertise-client-urls=http://pd1:2379
+      - --advertise-peer-urls=http://pd1:2380
+      - --initial-cluster=pd0=http://pd0:2380,pd1=http://pd1:2380,pd2=http://pd2:2380
+      - --data-dir=/data
+    volumes: [pd1:/data]
+    networks: [data]
+  pd2:
+    image: pingcap/pd:v8.5.0
+    command:
+      - --name=pd2
+      - --client-urls=http://0.0.0.0:2379
+      - --peer-urls=http://0.0.0.0:2380
+      - --advertise-client-urls=http://pd2:2379
+      - --advertise-peer-urls=http://pd2:2380
+      - --initial-cluster=pd0=http://pd0:2380,pd1=http://pd1:2380,pd2=http://pd2:2380
+      - --data-dir=/data
+    volumes: [pd2:/data]
+    networks: [data]
+  tikv0:
+    image: pingcap/tikv:v8.5.0
+    command:
+      - --addr=0.0.0.0:20160
+      - --advertise-addr=tikv0:20160
+      - --status-addr=0.0.0.0:20180
+      - --pd=pd0:2379,pd1:2379,pd2:2379
+      - --data-dir=/data
+    volumes: [tikv0:/data]
+    depends_on: [pd0, pd1, pd2]
+    networks: [data]
+  tikv1:
+    image: pingcap/tikv:v8.5.0
+    command:
+      - --addr=0.0.0.0:20160
+      - --advertise-addr=tikv1:20160
+      - --status-addr=0.0.0.0:20180
+      - --pd=pd0:2379,pd1:2379,pd2:2379
+      - --data-dir=/data
+    volumes: [tikv1:/data]
+    depends_on: [pd0, pd1, pd2]
+    networks: [data]
+  tikv2:
+    image: pingcap/tikv:v8.5.0
+    command:
+      - --addr=0.0.0.0:20160
+      - --advertise-addr=tikv2:20160
+      - --status-addr=0.0.0.0:20180
+      - --pd=pd0:2379,pd1:2379,pd2:2379
+      - --data-dir=/data
+    volumes: [tikv2:/data]
+    depends_on: [pd0, pd1, pd2]
+    networks: [data]
+
+networks:
+  data:
+
+volumes:
+  pd0:
+  pd1:
+  pd2:
+  tikv0:
+  tikv1:
+  tikv2:

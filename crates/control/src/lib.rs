@@ -10,6 +10,7 @@ mod blob;
 mod error;
 mod frontier;
 mod job;
+mod ledger;
 #[cfg(feature = "s3")]
 mod s3;
 #[cfg(feature = "tikv")]
@@ -20,6 +21,7 @@ pub use blob::{BlobStore, DirBlob};
 pub use error::ControlError;
 pub use frontier::{Frontier, FrontierItem, MemoryFrontier};
 pub use job::{CrawlEvent, CrawlHeader, CrawlProgress, ItemFinish, JobStore, SqliteJobs, StoredPage};
+pub use ledger::{SqliteLedger, UsageLedger};
 #[cfg(feature = "s3")]
 pub use s3::S3Blob;
 #[cfg(feature = "tikv")]
@@ -33,6 +35,7 @@ pub struct Plane {
     pub jobs: Arc<dyn JobStore>,
     pub blobs: Arc<dyn BlobStore>,
     pub frontier: Arc<dyn Frontier>,
+    pub ledger: Arc<dyn UsageLedger>,
 }
 
 impl Plane {
@@ -47,14 +50,16 @@ impl Plane {
                     .map_err(|err| std::io::Error::other(err.to_string()))?;
                 let store = Arc::new(store);
                 let jobs: Arc<dyn JobStore> = store.clone();
-                let frontier: Arc<dyn Frontier> = store;
-                return Ok(Self { jobs, blobs, frontier });
+                let frontier: Arc<dyn Frontier> = store.clone();
+                let ledger: Arc<dyn UsageLedger> = store;
+                return Ok(Self { jobs, blobs, frontier, ledger });
             }
         }
         Ok(Self {
             jobs: Arc::new(SqliteJobs::open(data_dir.join("jobs.sqlite"))?),
             blobs,
             frontier: Arc::new(MemoryFrontier::new()),
+            ledger: Arc::new(SqliteLedger::open(data_dir.join("billing.sqlite"))?),
         })
     }
 }

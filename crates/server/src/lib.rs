@@ -16,20 +16,38 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::Arc;
 
+mod billing;
 mod mcp;
+mod meter;
 mod service;
 mod v1;
 
+
 pub use mcp::{serve_mcp_http, serve_stdio};
 
+pub use billing::Billing;
 pub use service::{director_from_env, worker_role_from_env, CrawlService, WorkerRole};
 pub use v1::ApiDoc;
+
+#[derive(Clone)]
+pub struct ApiKey {
+    pub secret: String,
+    pub tenant: String,
+}
+
+#[derive(Clone)]
+pub struct Caller {
+    pub tenant: String,
+}
 
 #[derive(Clone)]
 pub struct AppState {
     pub service: Arc<CrawlService>,
     pub llm: Arc<dyn LlmClient>,
     pub token: Option<String>,
+    pub keys: Vec<ApiKey>,
+    pub public: bool,
+    pub billing: Arc<Billing>,
 }
 
 impl AppState {
@@ -48,54 +66,115 @@ pub struct CrawlBody {
 
 pub fn router(state: AppState) -> Router {
     let state = Arc::new(state);
-    let mcp = mcp::http_service(Arc::clone(&state.service));
-    Router::new()
+    let mut app = Router::new()
         .route("/health", get(health))
-        .route("/crawl", post(crawl))
-        .route("/crawl_stream", post(crawl_stream))
-        .route("/html", post(html))
-        .route("/md", post(markdown))
-        .route("/screenshot", post(screenshot))
-        .route("/pdf", post(pdf))
-        .route("/execute_js", post(execute_js))
-        .route("/llm/{path}", post(llm))
-        .route("/crawl/job", post(create_job))
-        .route("/crawl/job/{id}", get(read_job))
-        .merge(v1::routes())
-        .nest_service("/mcp", mcp)
+        .route("/metrics", get(metrics));
+    if !state.public {
+        let mcp = mcp::http_service(Arc::clone(&state.service));
+        app = app
+            .route("/crawl", post(crawl))
+            .route("/crawl_stream", post(crawl_stream))
+            .route("/html", post(html))
+            .route("/md", post(markdown))
+            .route("/screenshot", post(screenshot))
+            .route("/pdf", post(pdf))
+            .route("/execute_js", post(execute_js))
+            .route("/llm/{path}", post(llm))
+            .route("/crawl/job", post(create_job))
+            .route("/crawl/job/{id}", get(read_job))
+            .nest_service("/mcp", mcp);
+    }
+    app.merge(v1::routes())
         .layer(from_fn_with_state(state.clone(), authorize))
         .with_state(state)
 }
 
-async fn authorize(State(state): State<Arc<AppState>>, request: Request<Body>, next: Next) -> Result<Response, StatusCode> {
+async fn authorize(State(state): State<Arc<AppState>>, mut request: Request<Body>, next: Next) -> Result<Response, StatusCode> {
     let path = request.uri().path();
     if path == "/health" || path == "/v1/openapi.json" {
         return Ok(next.run(request).await);
     }
+    let presented = presented_secret(&request);
+    if !state.keys.is_empty() {
+        let Some(secret) = presented else {
+            return Err(StatusCode::UNAUTHORIZED);
+        };
+        let Some(key) = state.keys.iter().find(|key| key_eq(&key.secret, &secret)) else {
+            return Err(StatusCode::UNAUTHORIZED);
+        };
+        request.extensions_mut().insert(Caller {
+            tenant: key.tenant.clone(),
+        });
+        state.service.metrics.requests.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return Ok(next.run(request).await);
+    }
     let Some(token) = &state.token else {
+        state.service.metrics.requests.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return Ok(next.run(request).await);
     };
-    let header = request
-        .headers()
-        .get("x-api-token")
-        .and_then(|value| value.to_str().ok())
-        .map(|value| value.to_string());
-    let bearer = request
-        .headers()
-        .get("authorization")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
-        .map(|value| value.to_string());
-    if header.as_deref() == Some(token) || bearer.as_deref() == Some(token) {
+    if presented.as_deref().is_some_and(|value| key_eq(value, token)) {
+        state.service.metrics.requests.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(next.run(request).await)
     } else {
         Err(StatusCode::UNAUTHORIZED)
     }
 }
 
+fn presented_secret(request: &Request<Body>) -> Option<String> {
+    let header = request
+        .headers()
+        .get("x-api-token")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    if header.is_some() {
+        return header;
+    }
+    request
+        .headers()
+        .get("authorization")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .map(str::to_string)
+}
+
+fn key_eq(left: &str, right: &str) -> bool {
+    let left = left.as_bytes();
+    let right = right.as_bytes();
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (a, b) in left.iter().zip(right) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
 pub async fn serve(addr: &str, state: AppState) -> std::io::Result<()> {
+    let service = Arc::clone(&state.service);
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, router(state)).await
+    axum::serve(listener, router(state))
+        .with_graceful_shutdown(async move {
+            shutdown_signal().await;
+            service.begin_shutdown();
+            service.drain_inflight(std::time::Duration::from_secs(30)).await;
+        })
+        .await
+}
+
+async fn shutdown_signal() {
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("sigterm");
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = terminate.recv() => {}
+    }
+}
+
+async fn metrics(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    (
+        [(axum::http::header::CONTENT_TYPE, "text/plain; version=0.0.4")],
+        format!("{}{}", state.service.metrics_text(), state.billing.metrics_text()),
+    )
 }
 
 async fn health() -> Json<Value> {
@@ -306,6 +385,9 @@ mod tests {
             service: test_service(Crawler::from_pipeline(pipeline), super::WorkerRole::All),
             llm: Arc::new(FnLlm(|prompt: String| Ok(format!("{{\"echo\":{}}}", prompt.len())))),
             token: None,
+            keys: Vec::new(),
+            public: false,
+            billing: super::Billing::disabled(),
         }
     }
 
@@ -463,6 +545,9 @@ mod tests {
             service: test_service(Crawler::from_pipeline(pipeline), super::WorkerRole::Http),
             llm: Arc::new(FnLlm(|prompt: String| Ok(prompt))),
             token: None,
+            keys: Vec::new(),
+            public: false,
+            billing: super::Billing::disabled(),
         };
         let response = router(state)
             .oneshot(
@@ -530,5 +615,99 @@ mod tests {
         assert_eq!(progress.remaining, 0);
         assert_eq!(progress.enqueued, 2);
         assert_eq!(service.pages(&crawl_id, 0, 10).await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn public_router_hides_compat_routes_and_isolates_tenants() {
+        let mut state = state();
+        state.public = true;
+        state.keys = vec![
+            super::ApiKey { secret: "key-a".into(), tenant: "a".into() },
+            super::ApiKey { secret: "key-b".into(), tenant: "b".into() },
+        ];
+        let app = router(state);
+        let hidden = app
+            .clone()
+            .oneshot(
+                Request::post("/crawl")
+                    .header("authorization", "Bearer key-a")
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(hidden.status(), StatusCode::NOT_FOUND);
+        let created = app
+            .clone()
+            .oneshot(
+                Request::post("/v1/crawls")
+                    .header("authorization", "Bearer key-a")
+                    .header("content-type", "application/json")
+                    .header("x-tenant", "b")
+                    .body(Body::from(r#"{"url":"https://example.com/isolated"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created.status(), StatusCode::ACCEPTED);
+        let bytes = axum::body::to_bytes(created.into_body(), 100_000).await.unwrap();
+        let created: Value = serde_json::from_slice(&bytes).unwrap();
+        let id = created["crawl_id"].as_str().unwrap();
+        let denied = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/v1/crawls/{id}"))
+                    .header("authorization", "Bearer key-b")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::NOT_FOUND);
+        let allowed = app
+            .oneshot(
+                Request::get(format!("/v1/crawls/{id}"))
+                    .header("authorization", "Bearer key-a")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(allowed.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(allowed.into_body(), 100_000).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["tenant"], "a");
+    }
+
+    #[tokio::test]
+    async fn quota_rejects_another_page_without_writing_a_crawl() {
+        let mut state = state();
+        let billing = super::Billing::limited(4, 4, 1);
+        billing.attach(Arc::get_mut(&mut state.service).expect("service is not shared"));
+        state.billing = billing;
+        let app = router(state);
+        let body = r#"{"url":"https://example.com","fetch_mode":"http","cache_mode":"bypass"}"#;
+        let first = app
+            .clone()
+            .oneshot(
+                Request::post("/v1/pages")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(first.status(), StatusCode::OK);
+        let second = app
+            .oneshot(
+                Request::post("/v1/pages")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
     }
 }
