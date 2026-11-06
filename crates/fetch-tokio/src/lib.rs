@@ -49,6 +49,11 @@ impl Fetcher for TokioFetcher {
     async fn fetch(&self, mut req: FetchRequest) -> Result<FetchedPage, CrawlError> {
         let mut current = req.url.clone();
         for _ in 0..5 {
+            if req.public_only {
+                crawl4rs_core::screen_public_url(&current)
+                    .await
+                    .map_err(CrawlError::fetch)?;
+            }
             let page = tokio::time::timeout(req.timeout, self.once(&req, &current))
                 .await
                 .map_err(|_| CrawlError::fetch("timeout"))??;

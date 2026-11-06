@@ -2,14 +2,16 @@
 //!
 //! `c4/c` crawl row, `c4/i` idempotency, `c4/p` pages, `c4/e` events,
 //! `c4/s` seen URLs, `c4/d` finished items, `c4/f` queued URLs, `c4/w` leases.
+//! `c4/u` is the billing ledger and is not read by crawl execution.
 
 use crate::error::ControlError;
 use crate::frontier::{Frontier, FrontierItem};
 use crate::job::{CrawlEvent, CrawlHeader, CrawlProgress, ItemFinish, JobStore, StoredPage};
+use crate::ledger::UsageLedger;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use std::time::{SystemTime, UNIX_EPOCH};
-use tikv_client::{Key, Transaction, TransactionClient};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tikv_client::{Config, Key, Transaction, TransactionClient};
 use xxhash_rust::xxh3::xxh3_64;
 
 const LEASE_MS: u64 = 180_000;
@@ -88,10 +90,28 @@ impl TikvStore {
         if endpoints.is_empty() {
             return Err(ControlError::msg("CRAWL4RS_TIKV_PD is empty"));
         }
-        let client = TransactionClient::new(endpoints)
+        let mut config = Config::default().with_timeout(Duration::from_secs(10));
+        config.grpc_max_decoding_message_size = 32 * 1024 * 1024;
+        if let Some((ca, cert, key)) = tikv_tls()? {
+            config = config.with_security(ca, cert, key);
+        }
+        let client = TransactionClient::new_with_config(endpoints, config)
             .await
             .map_err(|err| ControlError::msg(err.to_string()))?;
         Ok(Self { client })
+    }
+}
+
+fn tikv_tls() -> Result<Option<(String, String, String)>, ControlError> {
+    let ca = std::env::var("CRAWL4RS_TIKV_CA").ok().filter(|value| !value.is_empty());
+    let cert = std::env::var("CRAWL4RS_TIKV_CERT").ok().filter(|value| !value.is_empty());
+    let key = std::env::var("CRAWL4RS_TIKV_KEY").ok().filter(|value| !value.is_empty());
+    match (ca, cert, key) {
+        (None, None, None) => Ok(None),
+        (Some(ca), Some(cert), Some(key)) => Ok(Some((ca, cert, key))),
+        _ => Err(ControlError::msg(
+            "CRAWL4RS_TIKV_CA, CRAWL4RS_TIKV_CERT, and CRAWL4RS_TIKV_KEY must be set together",
+        )),
     }
 }
 
@@ -106,6 +126,12 @@ impl JobStore for TikvStore {
                 }
                 txn_put(&mut txn, &idem_key(&header.tenant, key), header.id.as_bytes()).await?;
             }
+            txn_put(
+                &mut txn,
+                &tenant_index_key(&header.tenant, &header.id),
+                header.id.as_bytes(),
+            )
+            .await?;
             put_row(
                 &mut txn,
                 &CrawlRow {
@@ -341,6 +367,91 @@ impl JobStore for TikvStore {
             Ok(ItemFinish { applied: true, remaining, done })
         })
     }
+
+    async fn tenant_crawl_ids(&self, tenant: &str) -> Result<Vec<String>, ControlError> {
+        let prefix = format!("c4/t/{:016x}/", xxh3_64(tenant.as_bytes()));
+        state_txn!(self, txn, {
+            let pairs = scan_prefix(&mut txn, &prefix, 1024).await?;
+            let mut ids = Vec::new();
+            for pair in pairs {
+                if let Ok(id) = String::from_utf8(pair.value().to_vec()) {
+                    ids.push(id);
+                }
+            }
+            Ok(ids)
+        })
+    }
+
+    async fn delete_crawl(&self, id: &str) -> Result<(), ControlError> {
+        let id = id.to_string();
+        state_txn!(self, txn, {
+            if let Some(row) = get_row(&mut txn, &id).await? {
+                if let Some(key) = &row.idempotency_key {
+                    txn.delete(idem_key(&row.tenant, key))
+                        .await
+                        .map_err(|err| ControlError::msg(err.to_string()))?;
+                }
+                txn.delete(tenant_index_key(&row.tenant, &id))
+                    .await
+                    .map_err(|err| ControlError::msg(err.to_string()))?;
+                delete_prefix(&mut txn, &format!("c4/p/{id}/")).await?;
+                delete_prefix(&mut txn, &format!("c4/e/{id}/")).await?;
+                delete_prefix(&mut txn, &format!("c4/s/{id}/")).await?;
+                delete_prefix(&mut txn, &format!("c4/d/{id}/")).await?;
+                let queued = scan_prefix(&mut txn, &format!("c4/q/{id}/"), 512).await?;
+                for pair in queued {
+                    let target = String::from_utf8_lossy(pair.value()).into_owned();
+                    if !target.is_empty() {
+                        txn.delete(target).await.map_err(|err| ControlError::msg(err.to_string()))?;
+                    }
+                    txn.delete(key_text(pair.key()))
+                        .await
+                        .map_err(|err| ControlError::msg(err.to_string()))?;
+                }
+                txn.delete(format!("c4/c/{id}"))
+                    .await
+                    .map_err(|err| ControlError::msg(err.to_string()))?;
+            }
+            Ok(())
+        })
+    }
+
+}
+
+#[async_trait]
+impl UsageLedger for TikvStore {
+    async fn add(
+        &self,
+        tenant: &str,
+        pages: i64,
+        browser_pages: i64,
+        artifact_bytes: i64,
+        llm_calls: i64,
+    ) -> Result<(), ControlError> {
+        let tenant = tenant.to_string();
+        state_txn!(self, txn, {
+            let key = usage_key(&tenant, &crate::job::today());
+            let mut row = match txn_get(&mut txn, &key).await? {
+                Some(bytes) => serde_json::from_slice::<UsageRow>(&bytes).unwrap_or_default(),
+                None => UsageRow::default(),
+            };
+            row.pages += pages;
+            row.browser_pages += browser_pages;
+            row.artifact_bytes += artifact_bytes;
+            row.llm_calls += llm_calls;
+            let bytes = serde_json::to_vec(&row).map_err(|err| ControlError::msg(err.to_string()))?;
+            txn_put(&mut txn, &key, &bytes).await?;
+            Ok(())
+        })
+    }
+
+    async fn delete_tenant(&self, tenant: &str) -> Result<(), ControlError> {
+        let prefix = format!("c4/u/{:016x}/", xxh3_64(tenant.as_bytes()));
+        state_txn!(self, txn, {
+            delete_prefix(&mut txn, &prefix).await?;
+            Ok(())
+        })
+    }
 }
 
 #[async_trait]
@@ -351,7 +462,9 @@ impl Frontier for TikvStore {
         }
         state_txn!(self, txn, {
             let bytes = serde_json::to_vec(&item).map_err(|err| ControlError::msg(err.to_string()))?;
-            txn_put(&mut txn, &queue_key(&item), &bytes).await?;
+            let queued = queue_key(&item);
+            txn_put(&mut txn, &queued, &bytes).await?;
+            txn_put(&mut txn, &queue_index(&item.crawl_id, &item.id), queued.as_bytes()).await?;
             Ok(())
         })
     }
@@ -389,8 +502,15 @@ impl Frontier for TikvStore {
                         .map_err(|err| ControlError::msg(err.to_string()))?;
                     let lease = Lease { item: item.clone(), at_ms: now };
                     let bytes = serde_json::to_vec(&lease).map_err(|err| ControlError::msg(err.to_string()))?;
-                    txn_put(&mut txn, &lease_key(shard, &item.id), &bytes).await?;
-                    txn_put(&mut txn, &ack_key(&item.id), shard.to_string().as_bytes()).await?;
+                    let leased = lease_key(shard, &item.id);
+                    txn_put(&mut txn, &leased, &bytes).await?;
+                    txn_put(
+                        &mut txn,
+                        &ack_key(&item.id),
+                        format!("{shard}\n{}", item.crawl_id).as_bytes(),
+                    )
+                    .await?;
+                    txn_put(&mut txn, &queue_index(&item.crawl_id, &item.id), leased.as_bytes()).await?;
                     batch.push(item);
                 }
             }
@@ -402,13 +522,21 @@ impl Frontier for TikvStore {
         let id = id.to_string();
         state_txn!(self, txn, {
             if let Some(bytes) = txn_get(&mut txn, &ack_key(&id)).await? {
-                let shard: u32 = String::from_utf8_lossy(&bytes).parse().unwrap_or(0);
+                let text = String::from_utf8_lossy(&bytes);
+                let mut parts = text.splitn(2, '\n');
+                let shard: u32 = parts.next().unwrap_or("0").parse().unwrap_or(0);
+                let crawl_id = parts.next().unwrap_or("");
                 txn.delete(lease_key(shard, &id))
                     .await
                     .map_err(|err| ControlError::msg(err.to_string()))?;
                 txn.delete(ack_key(&id))
                     .await
                     .map_err(|err| ControlError::msg(err.to_string()))?;
+                if !crawl_id.is_empty() {
+                    txn.delete(queue_index(crawl_id, &id))
+                        .await
+                        .map_err(|err| ControlError::msg(err.to_string()))?;
+                }
             }
             Ok(())
         })
@@ -510,6 +638,36 @@ fn lease_key(shard: u32, id: &str) -> String {
 
 fn ack_key(id: &str) -> String {
     format!("c4/a/{id}")
+}
+
+fn tenant_index_key(tenant: &str, id: &str) -> String {
+    format!("c4/t/{:016x}/{id}", xxh3_64(tenant.as_bytes()))
+}
+
+fn usage_key(tenant: &str, day: &str) -> String {
+    format!("c4/u/{:016x}/{day}", xxh3_64(tenant.as_bytes()))
+}
+
+fn queue_index(crawl_id: &str, item_id: &str) -> String {
+    format!("c4/q/{crawl_id}/{item_id}")
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct UsageRow {
+    pages: i64,
+    browser_pages: i64,
+    artifact_bytes: i64,
+    llm_calls: i64,
+}
+
+async fn delete_prefix(txn: &mut Transaction, prefix: &str) -> Result<(), ControlError> {
+    let pairs = scan_prefix(txn, prefix, 1024).await?;
+    for pair in pairs {
+        txn.delete(key_text(pair.key()))
+            .await
+            .map_err(|err| ControlError::msg(err.to_string()))?;
+    }
+    Ok(())
 }
 
 fn conflicted(err: &tikv_client::Error) -> bool {

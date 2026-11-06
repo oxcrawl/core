@@ -55,4 +55,13 @@ impl BlobStore for S3Blob {
             Err(err) => Err(ControlError::msg(err.to_string())),
         }
     }
+
+    async fn delete(&self, key: &str) -> Result<(), ControlError> {
+        let path = Path::from(key);
+        match self.store.delete(&path).await {
+            Ok(()) => Ok(()),
+            Err(object_store::Error::NotFound { .. }) => Ok(()),
+            Err(err) => Err(ControlError::msg(err.to_string())),
+        }
+    }
 }
