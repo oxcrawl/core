@@ -14,23 +14,28 @@ use crawl4rs::Crawler;
 use crawl4rs_core::{CrawlError, CrawlerRunConfig, ExtractionMode, LlmClient};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::HashMap;
 use std::sync::Arc;
-use tokio::sync::{Mutex, RwLock};
-use uuid::Uuid;
+
+mod mcp;
+mod service;
+mod v1;
+
+pub use mcp::{serve_mcp_http, serve_stdio};
+
+pub use service::{director_from_env, worker_role_from_env, CrawlService, WorkerRole};
+pub use v1::ApiDoc;
 
 #[derive(Clone)]
 pub struct AppState {
-    pub crawler: Arc<Crawler>,
+    pub service: Arc<CrawlService>,
     pub llm: Arc<dyn LlmClient>,
-    pub jobs: Arc<RwLock<HashMap<String, Job>>>,
     pub token: Option<String>,
 }
 
-#[derive(Clone)]
-pub struct Job {
-    pub status: String,
-    pub results: Vec<Value>,
+impl AppState {
+    pub fn crawler(&self) -> &Crawler {
+        &self.service.crawler
+    }
 }
 
 #[derive(Deserialize)]
@@ -43,6 +48,7 @@ pub struct CrawlBody {
 
 pub fn router(state: AppState) -> Router {
     let state = Arc::new(state);
+    let mcp = mcp::http_service(Arc::clone(&state.service));
     Router::new()
         .route("/health", get(health))
         .route("/crawl", post(crawl))
@@ -55,12 +61,15 @@ pub fn router(state: AppState) -> Router {
         .route("/llm/{path}", post(llm))
         .route("/crawl/job", post(create_job))
         .route("/crawl/job/{id}", get(read_job))
+        .merge(v1::routes())
+        .nest_service("/mcp", mcp)
         .layer(from_fn_with_state(state.clone(), authorize))
         .with_state(state)
 }
 
 async fn authorize(State(state): State<Arc<AppState>>, request: Request<Body>, next: Next) -> Result<Response, StatusCode> {
-    if request.uri().path() == "/health" {
+    let path = request.uri().path();
+    if path == "/health" || path == "/v1/openapi.json" {
         return Ok(next.run(request).await);
     }
     let Some(token) = &state.token else {
@@ -99,22 +108,22 @@ async fn crawl(State(state): State<Arc<AppState>>, Json(body): Json<CrawlBody>) 
     }
     let urls = urls_of(&body);
     let results = if urls.len() == 1 {
-        state.crawler.arun(&urls[0], body.config).await
+        state.service.crawler.arun(&urls[0], body.config).await
     } else {
-        state.crawler.arun_many(&urls, body.config).await
+        state.service.crawler.arun_many(&urls, body.config).await
     };
     Json(json!({"success": true, "results": results})).into_response()
 }
 
 async fn html(State(state): State<Arc<AppState>>, Json(mut body): Json<CrawlBody>) -> impl IntoResponse {
     body.config.extraction = ExtractionMode::None;
-    let results = state.crawler.arun(urls_of(&body).first().map(String::as_str).unwrap_or(""), body.config).await;
+    let results = state.service.crawler.arun(urls_of(&body).first().map(String::as_str).unwrap_or(""), body.config).await;
     let html = results.first().map(|r| r.html.clone()).unwrap_or_default();
     Json(json!({"html": html}))
 }
 
 async fn markdown(State(state): State<Arc<AppState>>, Json(body): Json<CrawlBody>) -> impl IntoResponse {
-    let results = state.crawler.arun(urls_of(&body).first().map(String::as_str).unwrap_or(""), body.config).await;
+    let results = state.service.crawler.arun(urls_of(&body).first().map(String::as_str).unwrap_or(""), body.config).await;
     let markdown = results.first().map(|r| r.markdown.clone());
     let Some(markdown) = markdown else {
         return Json(json!({"markdown": ""}));
@@ -130,7 +139,7 @@ async fn markdown(State(state): State<Arc<AppState>>, Json(body): Json<CrawlBody
 
 async fn execute_js(State(state): State<Arc<AppState>>, Json(mut body): Json<CrawlBody>) -> impl IntoResponse {
     body.config.fetch_mode = crawl4rs_core::FetchMode::Browser;
-    let results = state.crawler.arun(urls_of(&body).first().map(String::as_str).unwrap_or(""), body.config).await;
+    let results = state.service.crawler.arun(urls_of(&body).first().map(String::as_str).unwrap_or(""), body.config).await;
     let page = results.first();
     Json(json!({
         "success": page.map(|r| r.success).unwrap_or(false),
@@ -141,14 +150,14 @@ async fn execute_js(State(state): State<Arc<AppState>>, Json(mut body): Json<Cra
 
 async fn screenshot(State(state): State<Arc<AppState>>, Json(mut body): Json<CrawlBody>) -> impl IntoResponse {
     body.config.screenshot = true;
-    let results = state.crawler.arun(urls_of(&body).first().map(String::as_str).unwrap_or(""), body.config).await;
+    let results = state.service.crawler.arun(urls_of(&body).first().map(String::as_str).unwrap_or(""), body.config).await;
     let bytes = results.first().and_then(|r| r.screenshot.clone()).unwrap_or_default();
     (StatusCode::OK, bytes)
 }
 
 async fn pdf(State(state): State<Arc<AppState>>, Json(mut body): Json<CrawlBody>) -> impl IntoResponse {
     body.config.pdf = true;
-    let results = state.crawler.arun(urls_of(&body).first().map(String::as_str).unwrap_or(""), body.config).await;
+    let results = state.service.crawler.arun(urls_of(&body).first().map(String::as_str).unwrap_or(""), body.config).await;
     let bytes = results.first().and_then(|r| r.pdf.clone()).unwrap_or_default();
     (StatusCode::OK, bytes)
 }
@@ -174,7 +183,7 @@ async fn llm(
     // Swap the pipeline extractor by calling the llm directly when the crawler
     // still has the disabled client. The endpoint returns the model output.
     let url = urls_of(&body).first().cloned().unwrap_or_default();
-    let page = state.crawler.arun(&url, body.config.clone()).await;
+    let page = state.service.crawler.arun(&url, body.config.clone()).await;
     let prompt = page
         .first()
         .map(|r| format!("{path}\n{}", r.markdown.raw))
@@ -186,41 +195,23 @@ async fn llm(
 }
 
 async fn create_job(State(state): State<Arc<AppState>>, Json(body): Json<CrawlBody>) -> impl IntoResponse {
-    let id = Uuid::new_v4().to_string();
-    {
-        let mut jobs = state.jobs.write().await;
-        jobs.insert(id.clone(), Job { status: "running".into(), results: Vec::new() });
+    match state.service.legacy_submit(urls_of(&body), body.config).await {
+        Ok(id) => Json(json!({"job_id": id})).into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err).into_response(),
     }
-    let state2 = state.clone();
-    let id2 = id.clone();
-    tokio::spawn(async move {
-        let urls = urls_of(&body);
-        let results = if urls.len() <= 1 {
-            state2.crawler.arun(urls.first().map(String::as_str).unwrap_or(""), body.config).await
-        } else {
-            state2.crawler.arun_many(&urls, body.config).await
-        };
-        let values = serde_json::to_value(&results).unwrap_or(Value::Null);
-        let mut jobs = state2.jobs.write().await;
-        if let Some(job) = jobs.get_mut(&id2) {
-            job.status = "done".into();
-            job.results = vec![values];
-        }
-    });
-    Json(json!({"job_id": id}))
 }
 
 async fn read_job(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> impl IntoResponse {
-    let jobs = state.jobs.read().await;
-    match jobs.get(&id) {
-        Some(job) => Json(json!({"status": job.status, "results": job.results})).into_response(),
-        None => (StatusCode::NOT_FOUND, "missing job").into_response(),
+    match state.service.legacy_job(&id).await {
+        Ok(Some((status, results))) => Json(json!({"status": status, "results": results})).into_response(),
+        Ok(None) => (StatusCode::NOT_FOUND, "missing job").into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err).into_response(),
     }
 }
 
 async fn crawl_stream(State(state): State<Arc<AppState>>, Json(body): Json<CrawlBody>) -> impl IntoResponse {
     let (tx, rx) = tokio::sync::mpsc::channel(32);
-    let crawler = state.crawler.clone();
+    let crawler = Arc::clone(&state.service.crawler);
     let urls = urls_of(&body);
     tokio::spawn(async move {
         if body.config.deep.is_some() || body.config.adaptive.is_some() {
@@ -254,12 +245,6 @@ fn urls_of(body: &CrawlBody) -> Vec<String> {
         }
     }
     body.url.clone().into_iter().collect()
-}
-
-/// Keep a mutex import used by callers that share job maps outside axum.
-#[allow(dead_code)]
-fn _mutex() -> Mutex<()> {
-    Mutex::new(())
 }
 
 pub struct FnLlm<F>(pub F);
@@ -318,11 +303,25 @@ mod tests {
             proxy_cursor: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
         AppState {
-            crawler: Arc::new(Crawler::from_pipeline(pipeline)),
+            service: test_service(Crawler::from_pipeline(pipeline), super::WorkerRole::All),
             llm: Arc::new(FnLlm(|prompt: String| Ok(format!("{{\"echo\":{}}}", prompt.len())))),
-            jobs: Arc::new(RwLock::new(HashMap::new())),
             token: None,
         }
+    }
+
+    fn test_service(crawler: Crawler, role: super::WorkerRole) -> Arc<super::CrawlService> {
+        let dir = tempfile::tempdir().unwrap().keep();
+        let jobs = crawl4rs_control::SqliteJobs::open(dir.join("jobs.sqlite")).unwrap();
+        let blobs = crawl4rs_control::DirBlob::open(dir.join("objects")).unwrap();
+        Arc::new(super::CrawlService::new(
+            Arc::new(crawler),
+            Arc::new(jobs),
+            Arc::new(blobs),
+            Arc::new(crawl4rs_control::MemoryFrontier::new()),
+            role,
+            crawl4rs_core::HostDirector::single(),
+            None,
+        ))
     }
 
     #[tokio::test]
@@ -352,5 +351,128 @@ mod tests {
         let bytes = axum::body::to_bytes(response.into_body(), 1_000_000).await.unwrap();
         let value: Value = serde_json::from_slice(&bytes).unwrap();
         assert!(value["markdown"].as_str().unwrap().contains("Hi"));
+    }
+
+    #[tokio::test]
+    async fn v1_page_is_a_card_and_rejects_file_urls() {
+        let app = router(state());
+        let denied = app
+            .clone()
+            .oneshot(
+                Request::post("/v1/pages")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"url":"file:///etc/passwd"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::BAD_REQUEST);
+        let response = app
+            .oneshot(
+                Request::post("/v1/pages")
+                    .header("content-type", "application/json")
+                    .header("x-tenant", "acme")
+                    .body(Body::from(r#"{"url":"https://example.com/hello"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 1_000_000).await.unwrap();
+        let value: Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(value["card"]["markdown"].as_str().unwrap().contains("Hi"));
+        assert!(value["card"]["title"].as_str().unwrap().contains("T"));
+        assert!(value.get("html").is_none());
+        assert!(!value["artifacts"].as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn v1_crawl_admits_and_streams_a_page() {
+        let app = router(state());
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post("/v1/crawls")
+                    .header("content-type", "application/json")
+                    .header("idempotency-key", "once")
+                    .body(Body::from(r#"{"urls":["https://example.com/a","https://example.com/b"]}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let bytes = axum::body::to_bytes(response.into_body(), 100_000).await.unwrap();
+        let created: Value = serde_json::from_slice(&bytes).unwrap();
+        let id = created["crawl_id"].as_str().unwrap();
+        let again = app
+            .clone()
+            .oneshot(
+                Request::post("/v1/crawls")
+                    .header("content-type", "application/json")
+                    .header("idempotency-key", "once")
+                    .body(Body::from(r#"{"urls":["https://example.com/a"]}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(again.status(), StatusCode::OK);
+        let mut saw_page = false;
+        for _ in 0..50 {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::get(format!("/v1/crawls/{id}/pages"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let bytes = axum::body::to_bytes(response.into_body(), 1_000_000).await.unwrap();
+            let value: Value = serde_json::from_slice(&bytes).unwrap();
+            if value["pages"].as_array().unwrap().len() == 2 {
+                saw_page = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(saw_page);
+        let spec = app
+            .oneshot(Request::get("/v1/openapi.json").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(spec.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn http_worker_rejects_the_browser_lane() {
+        let pipeline = Pipeline {
+            http: Arc::new(EchoFetch),
+            browser: Arc::new(EchoFetch),
+            cache: Arc::new(NullCache),
+            robots: Arc::new(AllowAllRobots),
+            process: Arc::new(crawl4rs_html::HtmlProcessor),
+            extract: Arc::new(crawl4rs_extract::StrategyExtractor::new(Arc::new(DisabledLlm))),
+            limiter: Arc::new(NoLimit),
+            memory: Arc::new(NoMemoryGate),
+            browser_config: BrowserConfig::default(),
+            default_user_agent: default_user_agent(),
+            hooks: Arc::new(NoHooks),
+            proxy_cursor: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        };
+        let state = AppState {
+            service: test_service(Crawler::from_pipeline(pipeline), super::WorkerRole::Http),
+            llm: Arc::new(FnLlm(|prompt: String| Ok(prompt))),
+            token: None,
+        };
+        let response = router(state)
+            .oneshot(
+                Request::post("/v1/pages")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"url":"https://example.com","fetch_mode":"browser"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
 }
