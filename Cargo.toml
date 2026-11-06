@@ -14,6 +14,8 @@ members = [
     "crates/runtime",
     "crates/server",
     "crates/control",
+    "crates/billing",
+    "crates/wire",
     "crates/cli",
     "crates/bench",
 ]
@@ -39,6 +41,8 @@ crawl4rs-observe = { path = "crates/observe" }
 crawl4rs = { path = "crates/runtime" }
 crawl4rs-server = { path = "crates/server" }
 crawl4rs-control = { path = "crates/control" }
+crawl4rs-billing = { path = "crates/billing" }
+crawl4rs-wire = { path = "crates/wire" }
 
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "net", "process", "signal"] }
 async-trait = "0.1"
