@@ -5,12 +5,14 @@
 
 use crawl4rs::Crawler;
 use crawl4rs_control::{
-    BlobStore, CrawlEvent, CrawlHeader, Frontier, FrontierItem, JobStore, StoredPage,
+    BlobStore, CrawlEvent, CrawlHeader, CrawlProgress, Frontier, FrontierItem, JobStore, StoredPage,
 };
 use crawl4rs_core::{
-    cache_scope_for, host_of_url, object_key, screen_public_url, wants_browser, ArtifactRef,
-    CrawlerRunConfig, HostDirector, PageDocument,
+    cache_scope_for, canonical_http_url, host_name, host_of_url, object_key, screen_public_url, wants_browser,
+    ArtifactRef, CrawlResult, CrawlerRunConfig, HostDirector, LinkSet, PageDocument,
 };
+use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -121,6 +123,18 @@ impl CrawlService {
             screen_public_url(url).await?;
         }
         let id = Uuid::new_v4().to_string();
+        let distributed = self.frontier.is_distributed();
+        let (spec, page_limit) = if distributed {
+            let (spec, deep_limit) = spec_from(&mut cfg);
+            let page_limit = if deep_limit > 0 { deep_limit } else { urls.len() as i64 };
+            (Some(spec), page_limit)
+        } else {
+            (None, 0)
+        };
+        let payload_json = match &spec {
+            Some(spec) => serde_json::to_string(spec).map_err(|err| err.to_string())?,
+            None => "null".into(),
+        };
         self.jobs
             .insert(&CrawlHeader {
                 id: id.clone(),
@@ -128,27 +142,29 @@ impl CrawlService {
                 status: "running".into(),
                 idempotency_key,
                 webhook_url: webhook_url.clone(),
-                payload_json: "null".into(),
+                payload_json,
             })
             .await
             .map_err(|err| err.to_string())?;
-        if self.frontier.is_distributed() {
-            for url in urls {
-                let host = host_of_url(&url).unwrap_or_default();
-                let shard = self.director.owner(&url);
-                self.frontier
-                    .enqueue(FrontierItem {
-                        id: Uuid::new_v4().to_string(),
-                        crawl_id: id.clone(),
-                        tenant: tenant.to_string(),
-                        url,
-                        host,
-                        shard,
-                        attempt: 0,
-                    })
-                    .await
-                    .map_err(|err| err.to_string())?;
+        if distributed {
+            let _ = spec.expect("distributed admit stores a spec");
+            self.jobs
+                .set_page_limit(&id, page_limit)
+                .await
+                .map_err(|err| err.to_string())?;
+            let accepted = self.jobs.reserve(&id, &urls).await.map_err(|err| err.to_string())?;
+            if accepted.is_empty() {
+                let _ = self.jobs.set_status(&id, "done").await;
+                self.emit(&id, "done", json!({"pages": 0})).await;
+                return Ok(AdmitOutcome::Created { crawl_id: id });
             }
+            let items = self.seed_items(&id, tenant, &accepted, 0);
+            if let Err(err) = self.frontier.enqueue_many(items).await {
+                let _ = self.jobs.set_status(&id, "failed").await;
+                self.emit(&id, "failed", json!({"error": err.to_string()})).await;
+                return Err(err.to_string());
+            }
+            self.emit(&id, "started", json!({"pages": accepted.len(), "page_limit": page_limit})).await;
         } else {
             let service = self.clone();
             let crawl_id = id.clone();
@@ -169,6 +185,10 @@ impl CrawlService {
 
     pub async fn header(&self, id: &str) -> Result<Option<CrawlHeader>, String> {
         self.jobs.get(id).await.map_err(|err| err.to_string())
+    }
+
+    pub async fn progress(&self, id: &str) -> Result<Option<CrawlProgress>, String> {
+        self.jobs.progress(id).await.map_err(|err| err.to_string())
     }
 
     pub async fn cancel(&self, id: &str) -> Result<bool, String> {
@@ -233,23 +253,35 @@ impl CrawlService {
     /// Pulls the frontier for this shard. Used when NATS owns the queue.
     pub async fn drain_frontier(self: Arc<Self>, shard: u32) {
         loop {
-            let batch = match self.frontier.pull(shard, 8).await {
-                Ok(batch) => batch,
-                Err(err) => {
-                    tracing::debug!(%err, "frontier pull");
-                    tokio::time::sleep(Duration::from_millis(500)).await;
-                    continue;
-                }
-            };
-            if batch.is_empty() {
+            let pulled = self.drain_once(shard).await;
+            if !pulled {
                 tokio::time::sleep(Duration::from_millis(200)).await;
-                continue;
-            }
-            for item in batch {
-                self.run_frontier_item(&item).await;
-                let _ = self.frontier.ack(&item.id).await;
             }
         }
+    }
+
+    /// Fetches one batch for `shard`. Returns false when the shard queue is empty.
+    pub async fn drain_once(self: &Arc<Self>, shard: u32) -> bool {
+        let batch = match self.frontier.pull(shard, 8).await {
+            Ok(batch) => batch,
+            Err(err) => {
+                tracing::debug!(%err, "frontier pull");
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                return false;
+            }
+        };
+        if batch.is_empty() {
+            return false;
+        }
+        let service = Arc::clone(self);
+        futures_util::stream::iter(batch).for_each_concurrent(8, move |item| {
+            let service = Arc::clone(&service);
+            async move {
+                service.run_frontier_item(&item).await;
+                let _ = service.frontier.ack(&item.id).await;
+            }
+        }).await;
+        true
     }
 
     async fn run_local(&self, crawl_id: String, urls: Vec<String>, cfg: CrawlerRunConfig) {
@@ -276,18 +308,97 @@ impl CrawlService {
     }
 
     async fn run_frontier_item(&self, item: &FrontierItem) {
-        if self.is_cancelled(&item.crawl_id).await {
+        if self.jobs.item_finished(&item.crawl_id, &item.id).await.unwrap_or(false) {
             return;
         }
-        let mut cfg = CrawlerRunConfig::default();
+        if self.is_cancelled(&item.crawl_id).await {
+            self.complete_item(&item.crawl_id, &item.id).await;
+            return;
+        }
+        let Some(spec) = self.load_spec(&item.crawl_id).await else {
+            let result = CrawlResult::failure(&item.url, "crawl spec missing");
+            self.record_page(&item.crawl_id, &result).await;
+            self.complete_item(&item.crawl_id, &item.id).await;
+            return;
+        };
+        if let Err(err) = screen_public_url(&item.url).await {
+            let result = CrawlResult::failure(&item.url, err);
+            self.record_page(&item.crawl_id, &result).await;
+            self.complete_item(&item.crawl_id, &item.id).await;
+            return;
+        }
+        let mut cfg = spec.config.clone();
         prepare_public(&mut cfg, &item.tenant);
+        cfg.deep = None;
+        cfg.adaptive = None;
+        if let Err(err) = self.role.allows(&cfg) {
+            let result = CrawlResult::failure(&item.url, err);
+            self.record_page(&item.crawl_id, &result).await;
+            self.complete_item(&item.crawl_id, &item.id).await;
+            return;
+        }
         let results = self.crawler.arun(&item.url, cfg).await;
-        for result in results {
-            let artifacts = self.store_artifacts(&result).await;
-            let document = PageDocument::from_result(&result, artifacts);
-            let body = serde_json::to_value(&document).unwrap_or(Value::Null);
-            let _ = self.jobs.append_page(&item.crawl_id, &body).await;
-            self.emit(&item.crawl_id, "page", body).await;
+        let result = results
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| CrawlResult::failure(&item.url, "no page"));
+        if retryable(&result, item.attempt) {
+            let mut again = item.clone();
+            again.attempt += 1;
+            if self.frontier.enqueue(again).await.is_ok() {
+                return;
+            }
+        }
+        self.record_page(&item.crawl_id, &result).await;
+        let page_url = if result.final_url.is_empty() { item.url.as_str() } else { result.final_url.as_str() };
+        let children = child_urls(page_url, &result.links, &spec, item.depth);
+        if let Ok(accepted) = self.jobs.reserve(&item.crawl_id, &children).await {
+            let items = self.seed_items(&item.crawl_id, &item.tenant, &accepted, item.depth + 1);
+            if let Err(err) = self.frontier.enqueue_many(items.clone()).await {
+                tracing::debug!(%err, "enqueue children");
+                for child in items {
+                    self.complete_item(&item.crawl_id, &child.id).await;
+                }
+            }
+        }
+        self.complete_item(&item.crawl_id, &item.id).await;
+    }
+
+    fn seed_items(&self, crawl_id: &str, tenant: &str, urls: &[String], depth: u32) -> Vec<FrontierItem> {
+        urls.iter()
+            .map(|url| FrontierItem {
+                id: Uuid::new_v4().to_string(),
+                crawl_id: crawl_id.to_string(),
+                tenant: tenant.to_string(),
+                host: host_of_url(url).unwrap_or_default(),
+                shard: self.director.owner(url),
+                url: url.clone(),
+                attempt: 0,
+                depth,
+            })
+            .collect()
+    }
+
+    async fn load_spec(&self, crawl_id: &str) -> Option<CrawlSpec> {
+        let header = self.header(crawl_id).await.ok().flatten()?;
+        serde_json::from_str(&header.payload_json).ok()
+    }
+
+    async fn record_page(&self, crawl_id: &str, result: &CrawlResult) {
+        let artifacts = self.store_artifacts(result).await;
+        let document = PageDocument::from_result(result, artifacts);
+        let body = serde_json::to_value(&document).unwrap_or(Value::Null);
+        if let Err(err) = self.jobs.append_page(crawl_id, &body).await {
+            tracing::debug!(%err, "append page");
+        }
+        self.emit(crawl_id, "page", body).await;
+    }
+
+    async fn complete_item(&self, crawl_id: &str, item_id: &str) {
+        match self.jobs.finish_item(crawl_id, item_id).await {
+            Ok(finish) if finish.done => self.emit(crawl_id, "done", json!({"remaining": 0})).await,
+            Ok(_) => {}
+            Err(err) => tracing::debug!(%err, "finish item"),
         }
     }
 
@@ -360,6 +471,111 @@ impl CrawlService {
         map.entry(id.to_string())
             .or_insert_with(|| Arc::new(Notify::new()))
             .clone()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CrawlSpec {
+    config: CrawlerRunConfig,
+    max_depth: u32,
+    include_external: bool,
+    allow_domains: Vec<String>,
+    block_domains: Vec<String>,
+}
+
+fn spec_from(cfg: &mut CrawlerRunConfig) -> (CrawlSpec, i64) {
+    let deep = cfg.deep.take();
+    cfg.adaptive = None;
+    let limit = deep.as_ref().map(|deep| deep.max_pages as i64).unwrap_or(0);
+    let spec = CrawlSpec {
+        max_depth: deep.as_ref().map(|deep| deep.max_depth).unwrap_or(0),
+        include_external: deep.as_ref().map(|deep| deep.include_external).unwrap_or(false),
+        allow_domains: deep.as_ref().map(|deep| deep.allow_domains.clone()).unwrap_or_default(),
+        block_domains: deep.map(|deep| deep.block_domains).unwrap_or_default(),
+        config: cfg.clone(),
+    };
+    (spec, limit)
+}
+
+fn child_urls(page_url: &str, links: &LinkSet, spec: &CrawlSpec, depth: u32) -> Vec<String> {
+    if depth >= spec.max_depth {
+        return Vec::new();
+    }
+    let page_host = host_of_url(page_url);
+    let mut out = Vec::new();
+    let mut consider = links.internal.iter().map(|link| link.href.as_str()).collect::<Vec<_>>();
+    if spec.include_external {
+        consider.extend(links.external.iter().map(|link| link.href.as_str()));
+    }
+    for href in consider {
+        let Some(url) = canonical_http_url(href) else {
+            continue;
+        };
+        let Some(host) = host_name(&url) else {
+            continue;
+        };
+        if !spec.include_external && page_host != host_of_url(&url) {
+            continue;
+        }
+        if !spec.allow_domains.is_empty() && !domain_matches(&host, &spec.allow_domains) {
+            continue;
+        }
+        if domain_matches(&host, &spec.block_domains) {
+            continue;
+        }
+        if !out.iter().any(|seen: &String| seen == &url) {
+            out.push(url);
+        }
+    }
+    out
+}
+
+fn domain_matches(host: &str, domains: &[String]) -> bool {
+    domains.iter().any(|domain| {
+        let domain = domain.trim().trim_start_matches('.').to_ascii_lowercase();
+        host == domain || host.ends_with(&format!(".{domain}"))
+    })
+}
+
+fn retryable(result: &CrawlResult, attempt: u32) -> bool {
+    if attempt >= 2 || result.success {
+        return false;
+    }
+    let message = result.error_message.to_ascii_lowercase();
+    if message.contains("robots") || message.contains("blocked") {
+        return false;
+    }
+    matches!(result.status_code, None | Some(408) | Some(429) | Some(500) | Some(502) | Some(503) | Some(504))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crawl4rs_core::Link;
+
+    #[test]
+    fn children_stay_on_the_site_and_inside_the_depth() {
+        let mut cfg = CrawlerRunConfig::default();
+        cfg.deep = Some(crawl4rs_core::DeepCrawlConfig {
+            max_depth: 1,
+            max_pages: 10,
+            block_domains: vec!["ads.example.com".into()],
+            ..crawl4rs_core::DeepCrawlConfig::default()
+        });
+        let (spec, limit) = spec_from(&mut cfg);
+        assert_eq!(limit, 10);
+        assert!(cfg.deep.is_none());
+        let links = LinkSet {
+            internal: vec![
+                Link { href: "https://www.example.com/next#x".into(), ..Link::default() },
+                Link { href: "https://ads.example.com/ad".into(), ..Link::default() },
+                Link { href: "file:///etc/passwd".into(), ..Link::default() },
+            ],
+            external: vec![Link { href: "https://other.test/out".into(), ..Link::default() }],
+        };
+        let children = child_urls("https://example.com/a", &links, &spec, 0);
+        assert_eq!(children, vec!["https://www.example.com/next".to_string()]);
+        assert!(child_urls("https://example.com/a", &links, &spec, 1).is_empty());
     }
 }
 

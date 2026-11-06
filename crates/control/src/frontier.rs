@@ -14,6 +14,8 @@ pub struct FrontierItem {
     pub host: String,
     pub shard: u32,
     pub attempt: u32,
+    #[serde(default)]
+    pub depth: u32,
 }
 
 #[async_trait]
@@ -21,6 +23,12 @@ pub trait Frontier: Send + Sync {
     async fn enqueue(&self, item: FrontierItem) -> Result<(), ControlError>;
     async fn pull(&self, shard: u32, limit: usize) -> Result<Vec<FrontierItem>, ControlError>;
     async fn ack(&self, id: &str) -> Result<(), ControlError>;
+    async fn enqueue_many(&self, items: Vec<FrontierItem>) -> Result<(), ControlError> {
+        for item in items {
+            self.enqueue(item).await?;
+        }
+        Ok(())
+    }
     fn is_distributed(&self) -> bool {
         false
     }
@@ -30,6 +38,7 @@ pub trait Frontier: Send + Sync {
 pub struct MemoryFrontier {
     queued: Mutex<HashMap<u32, VecDeque<FrontierItem>>>,
     inflight: Mutex<HashMap<String, FrontierItem>>,
+    distributed: bool,
 }
 
 impl MemoryFrontier {
@@ -37,6 +46,16 @@ impl MemoryFrontier {
         Self {
             queued: Mutex::new(HashMap::new()),
             inflight: Mutex::new(HashMap::new()),
+            distributed: false,
+        }
+    }
+
+    /// Same queue as [`Self::new`], but admit treats it as a cluster frontier.
+    pub fn cluster() -> Self {
+        Self {
+            queued: Mutex::new(HashMap::new()),
+            inflight: Mutex::new(HashMap::new()),
+            distributed: true,
         }
     }
 }
@@ -92,6 +111,10 @@ impl Frontier for MemoryFrontier {
         inflight.remove(id);
         Ok(())
     }
+
+    fn is_distributed(&self) -> bool {
+        self.distributed
+    }
 }
 
 #[cfg(test)]
@@ -110,6 +133,7 @@ mod tests {
                 host: "example.com".into(),
                 shard: 1,
                 attempt: 0,
+                depth: 0,
             })
             .await
             .unwrap();
