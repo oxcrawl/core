@@ -24,7 +24,8 @@ pub fn sign(secret: &str, body: &[u8]) -> String {
 }
 
 /// POST the event body. The signature is in `x-crawl-signature`. Delivery does not block the fetch.
-pub async fn deliver(url: &str, secret: Option<&str>, body: &[u8]) -> Result<(), ControlError> {
+/// Returns the HTTP status on a 2xx response.
+pub async fn deliver(url: &str, secret: Option<&str>, body: &[u8]) -> Result<u16, ControlError> {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     crawl4rs_core::screen_public_url(url)
         .await
@@ -55,13 +56,11 @@ pub async fn deliver(url: &str, secret: Option<&str>, body: &[u8]) -> Result<(),
         .request(request)
         .await
         .map_err(|err| ControlError::msg(err.to_string()))?;
-    if response.status().is_success() {
-        Ok(())
+    let status = response.status();
+    if status.is_success() {
+        Ok(status.as_u16())
     } else {
-        Err(ControlError::msg(format!(
-            "webhook status {}",
-            response.status()
-        )))
+        Err(ControlError::msg(format!("webhook status {status}")))
     }
 }
 

@@ -11,7 +11,9 @@ use crate::frontier::{
     Frontier, FrontierItem, HeldClaim, PARTITIONS, RateRow, classify_claims, item_lane, take_token,
     unix_ms,
 };
-use crate::job::{CrawlEvent, CrawlHeader, CrawlProgress, ItemFinish, JobStore, StoredPage};
+use crate::job::{
+    CrawlEvent, CrawlHeader, CrawlProgress, CrawlSummary, ItemFinish, JobStore, StoredPage,
+};
 use crate::ledger::{UsageLedger, today};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -77,6 +79,10 @@ struct CrawlRow {
     page_limit: i64,
     page_seq: i64,
     event_seq: i64,
+    #[serde(default)]
+    created_at: i64,
+    #[serde(default)]
+    webhook_result: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -154,6 +160,8 @@ impl JobStore for TikvStore {
                     page_limit: 0,
                     page_seq: 0,
                     event_seq: 0,
+                    created_at: now_secs(),
+                    webhook_result: None,
                 },
             )
             .await?;
@@ -461,6 +469,52 @@ impl JobStore for TikvStore {
             Ok(())
         })
     }
+
+    async fn list_for_tenant(
+        &self,
+        tenant: &str,
+        limit: i64,
+    ) -> Result<Vec<CrawlSummary>, ControlError> {
+        let tenant = tenant.to_string();
+        let limit = usize::try_from(limit.clamp(1, 50)).unwrap_or(50);
+        state_txn!(self, txn, {
+            let prefix = format!("c4/t/{:016x}/", xxh3_64(tenant.as_bytes()));
+            let pairs = scan_prefix(&mut txn, &prefix, 256).await?;
+            let mut rows = Vec::new();
+            for pair in pairs {
+                let Ok(id) = String::from_utf8(pair.value().to_vec()) else {
+                    continue;
+                };
+                let Some(row) = get_row(&mut txn, &id).await? else {
+                    continue;
+                };
+                if row.tenant == tenant {
+                    rows.push(summary_of(row));
+                }
+            }
+            rows.sort_by(|left, right| {
+                right
+                    .created_at
+                    .cmp(&left.created_at)
+                    .then(right.id.cmp(&left.id))
+            });
+            rows.truncate(limit);
+            Ok(rows)
+        })
+    }
+
+    async fn set_webhook_result(&self, id: &str, result: &str) -> Result<(), ControlError> {
+        let id = id.to_string();
+        let result = result.to_string();
+        state_txn!(self, txn, {
+            let Some(mut row) = get_row(&mut txn, &id).await? else {
+                return Err(ControlError::msg("crawl not found"));
+            };
+            row.webhook_result = Some(result.clone());
+            put_row(&mut txn, &row).await?;
+            Ok(())
+        })
+    }
 }
 
 #[async_trait]
@@ -763,7 +817,29 @@ fn header_of(row: CrawlRow) -> CrawlHeader {
         idempotency_key: row.idempotency_key,
         webhook_url: row.webhook_url,
         payload_json: row.payload_json,
+        created_at: row.created_at,
+        webhook_result: row.webhook_result,
     }
+}
+
+fn summary_of(row: CrawlRow) -> CrawlSummary {
+    CrawlSummary {
+        id: row.id,
+        status: row.status,
+        created_at: row.created_at,
+        remaining: row.remaining,
+        enqueued: row.enqueued,
+        page_limit: row.page_limit,
+        webhook_url: row.webhook_url,
+        webhook_result: row.webhook_result,
+    }
+}
+
+fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 async fn get_row(txn: &mut Transaction, id: &str) -> Result<Option<CrawlRow>, ControlError> {

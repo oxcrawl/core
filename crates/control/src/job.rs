@@ -13,6 +13,25 @@ pub struct CrawlHeader {
     pub idempotency_key: Option<String>,
     pub webhook_url: Option<String>,
     pub payload_json: String,
+    /// Unix seconds. The store writes this on insert; callers may leave it at 0.
+    #[serde(default)]
+    pub created_at: i64,
+    /// Last webhook delivery: an HTTP status, or the error text. Empty until a delivery finishes.
+    #[serde(default)]
+    pub webhook_result: Option<String>,
+}
+
+/// One row for a tenant's recent crawls. Ordered newest first by the store.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CrawlSummary {
+    pub id: String,
+    pub status: String,
+    pub created_at: i64,
+    pub remaining: i64,
+    pub enqueued: i64,
+    pub page_limit: i64,
+    pub webhook_url: Option<String>,
+    pub webhook_result: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -127,6 +146,13 @@ pub trait JobStore: Send + Sync {
     async fn release_item(&self, crawl_id: &str, item_id: &str) -> Result<(), ControlError>;
     async fn tenant_crawl_ids(&self, tenant: &str) -> Result<Vec<String>, ControlError>;
     async fn delete_crawl(&self, id: &str) -> Result<(), ControlError>;
+    /// Newest first. `limit` is clamped to 1–50.
+    async fn list_for_tenant(
+        &self,
+        tenant: &str,
+        limit: i64,
+    ) -> Result<Vec<CrawlSummary>, ControlError>;
+    async fn set_webhook_result(&self, id: &str, result: &str) -> Result<(), ControlError>;
 }
 
 pub struct SqliteJobs {
@@ -183,7 +209,7 @@ impl JobStore for SqliteJobs {
         spawn(move || {
             let conn = lock(&conn)?;
             let mut stmt = conn
-                .prepare("SELECT id, tenant, status, idempotency_key, webhook_url, payload_json FROM crawls WHERE id = ?1")
+                .prepare("SELECT id, tenant, status, idempotency_key, webhook_url, payload_json, created_at, webhook_result FROM crawls WHERE id = ?1")
                 .map_err(|err| ControlError::msg(err.to_string()))?;
             let mut rows = stmt
                 .query_map(params![id], read_header)
@@ -491,6 +517,53 @@ impl JobStore for SqliteJobs {
         })
         .await
     }
+
+    async fn list_for_tenant(
+        &self,
+        tenant: &str,
+        limit: i64,
+    ) -> Result<Vec<CrawlSummary>, ControlError> {
+        let conn = Arc::clone(&self.conn);
+        let tenant = tenant.to_string();
+        let limit = limit.clamp(1, 50);
+        spawn(move || {
+            let conn = lock(&conn)?;
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, status, created_at, remaining, enqueued, page_limit, webhook_url, webhook_result
+                     FROM crawls WHERE tenant = ?1
+                     ORDER BY created_at DESC, id DESC
+                     LIMIT ?2",
+                )
+                .map_err(|err| ControlError::msg(err.to_string()))?;
+            let rows = stmt
+                .query_map(params![tenant, limit], read_summary)
+                .map_err(|err| ControlError::msg(err.to_string()))?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|err| ControlError::msg(err.to_string()))
+        })
+        .await
+    }
+
+    async fn set_webhook_result(&self, id: &str, result: &str) -> Result<(), ControlError> {
+        let conn = Arc::clone(&self.conn);
+        let id = id.to_string();
+        let result = result.to_string();
+        spawn(move || {
+            let conn = lock(&conn)?;
+            let changed = conn
+                .execute(
+                    "UPDATE crawls SET webhook_result = ?1 WHERE id = ?2",
+                    params![result, id],
+                )
+                .map_err(|err| ControlError::msg(err.to_string()))?;
+            if changed == 0 {
+                return Err(ControlError::msg("crawl not found"));
+            }
+            Ok(())
+        })
+        .await
+    }
 }
 
 fn append_seq(
@@ -518,6 +591,21 @@ fn read_header(row: &rusqlite::Row<'_>) -> rusqlite::Result<CrawlHeader> {
         idempotency_key: row.get(3)?,
         webhook_url: row.get(4)?,
         payload_json: row.get(5)?,
+        created_at: row.get(6)?,
+        webhook_result: row.get(7)?,
+    })
+}
+
+fn read_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<CrawlSummary> {
+    Ok(CrawlSummary {
+        id: row.get(0)?,
+        status: row.get(1)?,
+        created_at: row.get(2)?,
+        remaining: row.get(3)?,
+        enqueued: row.get(4)?,
+        page_limit: row.get(5)?,
+        webhook_url: row.get(6)?,
+        webhook_result: row.get(7)?,
     })
 }
 
@@ -548,6 +636,7 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             "page_limit",
             "ALTER TABLE crawls ADD COLUMN page_limit INTEGER NOT NULL DEFAULT 0",
         ),
+        ("webhook_result", "ALTER TABLE crawls ADD COLUMN webhook_result TEXT"),
     ] {
         if !column_exists(conn, name)? {
             conn.execute(ddl, [])?;
@@ -699,6 +788,8 @@ mod tests {
             idempotency_key: Some("key-1".into()),
             webhook_url: None,
             payload_json: "null".into(),
+            created_at: 0,
+            webhook_result: None,
         };
         jobs.insert(&header).await.unwrap();
         assert_eq!(
@@ -740,6 +831,8 @@ mod tests {
             idempotency_key: None,
             webhook_url: None,
             payload_json: "{}".into(),
+            created_at: 0,
+            webhook_result: None,
         })
         .await
         .unwrap();
@@ -799,6 +892,8 @@ mod tests {
             idempotency_key: None,
             webhook_url: None,
             payload_json: "{}".into(),
+            created_at: 0,
+            webhook_result: None,
         })
         .await
         .unwrap();
@@ -814,5 +909,42 @@ mod tests {
         let done = jobs.finish_item("c1", "browser-item").await.unwrap();
         assert!(done.done);
         assert_eq!(done.remaining, 0);
+    }
+
+    #[tokio::test]
+    async fn list_is_newest_first_for_one_tenant_and_keeps_webhook_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let jobs = SqliteJobs::open(dir.path().join("jobs.sqlite")).unwrap();
+        for (id, tenant) in [("older", "acme"), ("newer", "acme"), ("other", "beta")] {
+            jobs.insert(&CrawlHeader {
+                id: id.into(),
+                tenant: tenant.into(),
+                status: "running".into(),
+                idempotency_key: None,
+                webhook_url: Some("https://example.com/hook".into()),
+                payload_json: "null".into(),
+                created_at: 0,
+                webhook_result: None,
+            })
+            .await
+            .unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        }
+        jobs.set_webhook_result("newer", "webhook status 500")
+            .await
+            .unwrap();
+        let listed = jobs.list_for_tenant("acme", 50).await.unwrap();
+        assert_eq!(
+            listed.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+            vec!["newer", "older"]
+        );
+        assert_eq!(listed[0].webhook_result.as_deref(), Some("webhook status 500"));
+        assert_eq!(
+            listed[0].webhook_url.as_deref(),
+            Some("https://example.com/hook")
+        );
+        assert_eq!(jobs.get("newer").await.unwrap().unwrap().status, "running");
+        assert!(jobs.list_for_tenant("beta", 1).await.unwrap().len() == 1);
+        assert!(jobs.list_for_tenant("missing", 50).await.unwrap().is_empty());
     }
 }
