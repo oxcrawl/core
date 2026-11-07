@@ -1,0 +1,6 @@
+.git
+.github
+target
+.crawl4rs
+**/*.sqlite
+**/*.sqlite-journal
