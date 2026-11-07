@@ -85,6 +85,7 @@ impl Crawler {
                 hooks: Arc::new(NoHooks),
                 proxy_cursor: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 local_browser: false,
+                host_pace: HostPace::new(),
             },
             browser_pool: None,
         }
@@ -125,6 +126,7 @@ impl Crawler {
             hooks: Arc::new(NoHooks),
             proxy_cursor: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             local_browser: opts.local_browser,
+            host_pace: HostPace::new(),
         };
         Ok(Self {
             pipeline,

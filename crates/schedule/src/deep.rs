@@ -630,8 +630,8 @@ mod tests {
     use async_trait::async_trait;
     use crawl4rs_core::{
         AllowAllRobots, BrowserConfig, CacheMode, CrawlError, CrawlerRunConfig, FetchMode,
-        FetchRequest, FetchedPage, Fetcher, Link, LinkSet, MarkdownBody, MediaSet, NoLimit,
-        NoMemoryGate, NullCache, PageProcessor, Pipeline, ProcessedPage,
+        FetchRequest, FetchedPage, Fetcher, HostPace, Link, LinkSet, MarkdownBody, MediaSet,
+        NoLimit, NoMemoryGate, NullCache, PageProcessor, Pipeline, ProcessedPage,
     };
     use std::collections::BTreeMap;
     use std::sync::Arc;
@@ -716,6 +716,7 @@ mod tests {
             hooks: Arc::new(crawl4rs_core::NoHooks),
             proxy_cursor: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             local_browser: true,
+            host_pace: HostPace::new(),
         };
         let mut cfg = CrawlerRunConfig::default();
         cfg.fetch_mode = FetchMode::Http;
@@ -796,6 +797,7 @@ mod tests {
             hooks: Arc::new(crawl4rs_core::NoHooks),
             proxy_cursor: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             local_browser: true,
+            host_pace: HostPace::new(),
         };
         let mut cfg = CrawlerRunConfig::default();
         cfg.fetch_mode = FetchMode::Http;
@@ -908,6 +910,7 @@ mod tests {
             hooks: Arc::new(crawl4rs_core::NoHooks),
             proxy_cursor: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             local_browser: true,
+            host_pace: HostPace::new(),
         };
         let mut cfg = CrawlerRunConfig::default();
         cfg.fetch_mode = FetchMode::Http;

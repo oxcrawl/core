@@ -269,6 +269,32 @@ pub fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&
         .map(|(_, v)| v.as_str())
 }
 
+/// `Accept` value used by Crawl4AI's HTTP crawler.
+pub const DOCUMENT_ACCEPT: &str = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8";
+
+/// `Accept-Language` value used by Crawl4AI's HTTP crawler.
+pub const DOCUMENT_ACCEPT_LANGUAGE: &str = "en-US,en;q=0.5";
+
+/// Document headers the caller did not already set.
+///
+/// Names stay lowercase so HTTP/2 and HTTP/3 can send them as-is. HTTP/1
+/// capitalizes them on the wire.
+pub fn document_request_headers(
+    existing: &[(String, String)],
+) -> Vec<(&'static str, &'static str)> {
+    let mut out = Vec::with_capacity(3);
+    if header_value(existing, "accept").is_none() {
+        out.push(("accept", DOCUMENT_ACCEPT));
+    }
+    if header_value(existing, "accept-language").is_none() {
+        out.push(("accept-language", DOCUMENT_ACCEPT_LANGUAGE));
+    }
+    if header_value(existing, "upgrade-insecure-requests").is_none() {
+        out.push(("upgrade-insecure-requests", "1"));
+    }
+    out
+}
+
 pub fn redirect_location(status: u16, headers: &[(String, String)], base: &str) -> Option<String> {
     if !matches!(status, 301 | 302 | 303 | 307 | 308) {
         return None;
@@ -488,7 +514,8 @@ fn trim_ascii_start(body: &[u8]) -> &[u8] {
 
 /// Why this response cannot be used. A real article is not blocked just because
 /// it mentions captcha, and a 403 that still carries the page is kept.
-/// 429 and empty or challenge-only bodies are the failures.
+/// 429, challenge pages, short block pages, and body-less shells are failures
+/// so the caller can impersonate or render them. A long article stays usable.
 pub fn block_reason(status: u16, body: &[u8]) -> Option<&'static str> {
     if status == 429 {
         return Some("HTTP 429 Too Many Requests");
@@ -496,10 +523,57 @@ pub fn block_reason(status: u16, body: &[u8]) -> Option<&'static str> {
     if let Some(reason) = challenge_reason(body) {
         return Some(reason);
     }
+    if let Some(reason) = short_page_reason(body) {
+        return Some(reason);
+    }
+    if structural_shell(body) {
+        return Some("Structural: no body tag");
+    }
     if looks_like_data(body) || usable_content(body) {
         return None;
     }
     Some("Near-empty content")
+}
+
+const SHORT_PAGE_BYTES: usize = 10_000;
+const STRUCTURAL_MAX_BYTES: usize = 50_000;
+
+/// Crawl4AI tier-2 phrases. They show up in real articles, so they only count
+/// on a short page that is not itself a substantial article.
+fn short_page_reason(body: &[u8]) -> Option<&'static str> {
+    if body.len() >= SHORT_PAGE_BYTES || substantial_article(body) {
+        return None;
+    }
+    const PATTERNS: &[(&[u8], &str)] = &[
+        (b"Access Denied", "Access Denied on short page"),
+        (b"Checking your browser", "Cloudflare browser check"),
+        (b"g-recaptcha", "reCAPTCHA on block page"),
+        (b"h-captcha", "hCaptcha on block page"),
+        (
+            b"Access to This Page Has Been Blocked",
+            "PerimeterX block page",
+        ),
+        (b"blocked by security", "Blocked by security"),
+        (b"Request unsuccessful", "Request unsuccessful (Imperva)"),
+    ];
+    for (needle, reason) in PATTERNS {
+        if find_ci(body, needle).is_some() {
+            return Some(reason);
+        }
+    }
+    None
+}
+
+/// A page under 50KB with no `<body>` that would otherwise look usable.
+/// Empty documents stay "Near-empty content" so they are not retried as blocks.
+fn structural_shell(body: &[u8]) -> bool {
+    if body.len() > STRUCTURAL_MAX_BYTES || looks_like_data(body) || substantial_article(body) {
+        return false;
+    }
+    if find_ci(body, b"<body").is_some() {
+        return false;
+    }
+    usable_content(body)
 }
 
 /// Visible text long enough to keep, or a content tag that actually has text.

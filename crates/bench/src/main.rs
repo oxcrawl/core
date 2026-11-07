@@ -190,8 +190,8 @@ fn serve_graph(listener: TcpListener, port: u16, pages: usize, delay: std::time:
 async fn time_deep(port: u16, window: usize, pages: usize) -> std::time::Duration {
     use async_trait::async_trait;
     use crawl4rs_core::{
-        CacheMode, CrawlerRunConfig, DeepCrawlConfig, DeepStrategy, FetchMode, FetchedPage, Link,
-        LinkSet, MemoryGate, PageProcessor, Pipeline, ProcessedPage,
+        CacheMode, CrawlerRunConfig, DeepCrawlConfig, DeepStrategy, FetchMode, FetchedPage,
+        HostPace, Link, LinkSet, MemoryGate, PageProcessor, Pipeline, ProcessedPage,
     };
     use crawl4rs_schedule::deep_crawl;
     use std::sync::Arc;
@@ -259,6 +259,7 @@ async fn time_deep(port: u16, window: usize, pages: usize) -> std::time::Duratio
         hooks: Arc::new(crawl4rs_core::NoHooks),
         proxy_cursor: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         local_browser: true,
+        host_pace: HostPace::new(),
     };
     let cfg = CrawlerRunConfig {
         cache_mode: CacheMode::Disabled,

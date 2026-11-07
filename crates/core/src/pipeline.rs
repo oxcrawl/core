@@ -4,7 +4,7 @@ use crate::model::{
     CacheStatus, CrawlResult, FetchedPage, block_reason, header_value, html_redirect_location,
     looks_like_shell, meta_charset, response_set_cookies,
 };
-use crate::traits::Pipeline;
+use crate::traits::{HostDelay, HostPace, Pipeline};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -292,11 +292,13 @@ impl Pipeline {
         } else {
             self.proxy_cursor.fetch_add(1, Ordering::Relaxed)
         };
+        let host = host_of(url);
         let mut attempt = 0usize;
         loop {
             if attempt >= cap {
                 break;
             }
+            self.host_pace.wait(&host).await;
             let proxy = if proxies.is_empty() {
                 None
             } else {
@@ -304,20 +306,27 @@ impl Pipeline {
             };
             match self.fetch_once(url, cfg, proxy).await {
                 Ok(page) => {
+                    let limited = matches!(page.status, 429 | 503);
+                    if limited {
+                        self.host_pace.press(&host, &page.headers);
+                    }
                     let blocked = block_reason(page.status, &page.body);
                     let configured = attempt + 1 < attempts
                         && blocked.is_some_and(|reason| reason != "Near-empty content");
-                    let status_retry = bonus_status && matches!(page.status, 429 | 503);
+                    let status_retry = bonus_status && limited;
                     if (configured || status_retry) && attempt + 1 < cap {
                         if status_retry {
                             bonus_status = false;
                         }
-                        if matches!(page.status, 429 | 503) {
+                        if !limited {
                             tokio::time::sleep(RETRY_BACKOFF).await;
                         }
                         last_err = CrawlError::fetch(format!("blocked status {}", page.status));
                         attempt += 1;
                         continue;
+                    }
+                    if !limited {
+                        self.host_pace.ease(&host);
                     }
                     return Ok(page);
                 }
@@ -385,6 +394,8 @@ impl Pipeline {
         if recover && page.pdf.is_none() && (shell || empty_or_challenge) {
             let mut rendered = FetchRequest::from_run(url, cfg, &self.browser_config);
             rendered.url = page.final_url.clone();
+            rendered.remove_overlay_elements = true;
+            rendered.recovery_scroll = !rendered.scan_full_page;
             if let Ok(next) = self.browser.fetch(rendered).await {
                 let usable = next.pdf.as_ref().is_some_and(|bytes| !bytes.is_empty())
                     || block_reason(next.status, &next.body).is_none();
@@ -566,6 +577,176 @@ impl Drop for MemoryPermit {
     }
 }
 
+fn host_of(url: &str) -> String {
+    Url::parse(url)
+        .ok()
+        .and_then(|parsed| parsed.host_str().map(|host| host.to_string()))
+        .unwrap_or_default()
+}
+
+const MAX_STATUS_BACKOFF: Duration = Duration::from_secs(8);
+const BASE_STATUS_BACKOFF: Duration = Duration::from_millis(200);
+
+impl HostPace {
+    pub(crate) async fn wait(&self, host: &str) {
+        let until = {
+            let guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+            guard.get(host).map(|pace| pace.until)
+        };
+        if let Some(until) = until {
+            let now = Instant::now();
+            if until > now {
+                tokio::time::sleep(until - now).await;
+            }
+        }
+    }
+
+    pub(crate) fn press(&self, host: &str, headers: &[(String, String)]) {
+        if host.is_empty() {
+            return;
+        }
+        let mut guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        let previous = guard.get(host).map(|pace| pace.delay).unwrap_or_default();
+        let delay = status_delay(previous, headers);
+        guard.insert(
+            host.to_string(),
+            HostDelay {
+                delay,
+                until: Instant::now() + delay,
+            },
+        );
+    }
+
+    pub(crate) fn ease(&self, host: &str) {
+        if host.is_empty() {
+            return;
+        }
+        let mut guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        let Some(pace) = guard.get_mut(host) else {
+            return;
+        };
+        let delay = eased(pace.delay);
+        if delay.is_zero() {
+            guard.remove(host);
+        } else {
+            pace.delay = delay;
+            pace.until = Instant::now();
+        }
+    }
+}
+
+fn status_delay(previous: Duration, headers: &[(String, String)]) -> Duration {
+    if let Some(given) = retry_after_delay(headers, std::time::SystemTime::now()) {
+        return given;
+    }
+    let base = if previous.is_zero() {
+        BASE_STATUS_BACKOFF
+    } else {
+        previous.saturating_mul(2)
+    };
+    jitter(base).clamp(Duration::from_millis(50), MAX_STATUS_BACKOFF)
+}
+
+fn eased(previous: Duration) -> Duration {
+    let next = previous.mul_f64(0.75);
+    if next < Duration::from_millis(50) {
+        Duration::ZERO
+    } else {
+        next
+    }
+}
+
+fn jitter(base: Duration) -> Duration {
+    let nanos = base.as_nanos();
+    if nanos == 0 {
+        return Duration::ZERO;
+    }
+    let span = nanos / 4;
+    let tick = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.subsec_nanos() as u128)
+        .unwrap_or(0);
+    let delta = if span == 0 { 0 } else { tick % (span * 2) };
+    let low = nanos.saturating_sub(span);
+    Duration::from_nanos(u64::try_from(low + delta).unwrap_or(u64::MAX)).min(MAX_STATUS_BACKOFF)
+}
+
+fn retry_after_delay(headers: &[(String, String)], now: std::time::SystemTime) -> Option<Duration> {
+    let value = header_value(headers, "retry-after")?.trim();
+    if value.is_empty() {
+        return None;
+    }
+    if let Ok(seconds) = value.parse::<u64>() {
+        return Some(Duration::from_secs(seconds).min(MAX_STATUS_BACKOFF));
+    }
+    let when = http_date(value)?;
+    Some(
+        when.duration_since(now)
+            .unwrap_or(Duration::ZERO)
+            .min(MAX_STATUS_BACKOFF),
+    )
+}
+
+/// IMF-fixdate, the form `Retry-After` uses for an absolute time.
+fn http_date(value: &str) -> Option<std::time::SystemTime> {
+    let rest = value.split_once(',')?.1.trim();
+    let mut parts = rest.split_whitespace();
+    let day: u32 = parts.next()?.parse().ok()?;
+    let month = month_index(parts.next()?)?;
+    let year: i32 = parts.next()?.parse().ok()?;
+    let time = parts.next()?;
+    let zone = parts.next()?;
+    if !zone.eq_ignore_ascii_case("GMT") && !zone.eq_ignore_ascii_case("UTC") {
+        return None;
+    }
+    let mut clock = time.split(':');
+    let hour: u32 = clock.next()?.parse().ok()?;
+    let minute: u32 = clock.next()?.parse().ok()?;
+    let second: u32 = clock.next()?.parse().ok()?;
+    if hour > 23 || minute > 59 || second > 60 || day == 0 || day > 31 {
+        return None;
+    }
+    let days = days_from_civil(year, month, day)?;
+    let secs = days * 86_400 + i64::from(hour) * 3_600 + i64::from(minute) * 60 + i64::from(second);
+    if secs < 0 {
+        return None;
+    }
+    Some(std::time::UNIX_EPOCH + Duration::from_secs(secs as u64))
+}
+
+fn month_index(name: &str) -> Option<u32> {
+    Some(match name.to_ascii_lowercase().as_str() {
+        "jan" => 1,
+        "feb" => 2,
+        "mar" => 3,
+        "apr" => 4,
+        "may" => 5,
+        "jun" => 6,
+        "jul" => 7,
+        "aug" => 8,
+        "sep" => 9,
+        "oct" => 10,
+        "nov" => 11,
+        "dec" => 12,
+        _ => return None,
+    })
+}
+
+/// Howard Hinnant's `days_from_civil`, days since 1970-01-01.
+fn days_from_civil(year: i32, month: u32, day: u32) -> Option<i64> {
+    if !(1..=12).contains(&month) {
+        return None;
+    }
+    let y = year as i64 - i64::from(month <= 2);
+    let m = month as i64;
+    let d = day as i64;
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(era * 146_097 + doe - 719_468)
+}
+
 fn file_path(rest: &str) -> String {
     let rest = rest.strip_prefix("localhost").unwrap_or(rest);
     if rest.starts_with('/') {
@@ -612,13 +793,26 @@ fn decode_body(page: &FetchedPage) -> String {
 
 pub fn decode_bytes(body: &[u8], charset: Option<&str>) -> String {
     if let Some(label) = charset {
-        if !label.eq_ignore_ascii_case("utf-8") && !label.eq_ignore_ascii_case("utf8") {
-            if let Some(enc) = encoding_rs::Encoding::for_label(label.as_bytes()) {
-                let (text, _, _) = enc.decode(body);
-                return text.into_owned();
+        if let Some(enc) = encoding_rs::Encoding::for_label(label.as_bytes()) {
+            if enc == encoding_rs::UTF_8 {
+                return utf8_text(body);
             }
+            let (text, _, _) = enc.decode(body);
+            return text.into_owned();
         }
     }
+    if let Ok(text) = std::str::from_utf8(body) {
+        return text.to_string();
+    }
+    // No charset and the bytes are not UTF-8. chardetng is the Firefox
+    // detector, the same job Crawl4AI gives to chardet.
+    let mut detector = chardetng::EncodingDetector::new();
+    detector.feed(body, true);
+    let (text, _, _) = detector.guess(None, true).decode(body);
+    text.into_owned()
+}
+
+fn utf8_text(body: &[u8]) -> String {
     match std::str::from_utf8(body) {
         Ok(text) => text.to_string(),
         Err(_) => String::from_utf8_lossy(body).into_owned(),
@@ -659,4 +853,70 @@ fn find_head_end(html: &[u8]) -> usize {
 
 fn xxhash_fallback(data: &[u8]) -> u64 {
     xxhash_rust::xxh3::xxh3_64(data)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::UNIX_EPOCH;
+
+    #[test]
+    fn retry_after_seconds_and_http_date_are_capped() {
+        let seconds = vec![("Retry-After".into(), "2".into())];
+        assert_eq!(
+            retry_after_delay(&seconds, UNIX_EPOCH),
+            Some(Duration::from_secs(2))
+        );
+        let huge = vec![("Retry-After".into(), "120".into())];
+        assert_eq!(
+            retry_after_delay(&huge, UNIX_EPOCH),
+            Some(Duration::from_secs(8))
+        );
+        let date = vec![("Retry-After".into(), "Sun, 06 Nov 1994 08:49:37 GMT".into())];
+        let stamp = http_date("Sun, 06 Nov 1994 08:49:37 GMT").unwrap();
+        assert_eq!(
+            stamp.duration_since(UNIX_EPOCH).unwrap(),
+            Duration::from_secs(784_111_777)
+        );
+        assert_eq!(retry_after_delay(&date, stamp), Some(Duration::ZERO));
+        let earlier = stamp - Duration::from_secs(3);
+        assert_eq!(
+            retry_after_delay(&date, earlier),
+            Some(Duration::from_secs(3))
+        );
+    }
+
+    #[test]
+    fn backoff_grows_then_eases_without_a_base_delay() {
+        let first = status_delay(Duration::ZERO, &[]);
+        assert!(first >= Duration::from_millis(150), "{first:?}");
+        assert!(first <= Duration::from_millis(250), "{first:?}");
+        let grown = status_delay(Duration::from_secs(5), &[]);
+        assert!(grown <= Duration::from_secs(8), "{grown:?}");
+        assert!(grown >= Duration::from_secs(5), "{grown:?}");
+        assert!(eased(Duration::from_millis(200)) < Duration::from_millis(200));
+        assert_eq!(eased(Duration::from_millis(40)), Duration::ZERO);
+        let given = vec![("Retry-After".into(), "0".into())];
+        assert_eq!(status_delay(Duration::from_secs(4), &given), Duration::ZERO);
+    }
+
+    #[test]
+    fn unlabeled_legacy_bytes_are_decoded() {
+        let (bytes, _, _) = encoding_rs::GBK.encode("你好世界");
+        assert!(std::str::from_utf8(&bytes).is_err());
+        assert_eq!(decode_bytes(&bytes, None), "你好世界");
+        assert_eq!(decode_bytes("你好世界".as_bytes(), None), "你好世界");
+        let labeled = decode_bytes(&bytes, Some("gbk"));
+        assert_eq!(labeled, "你好世界");
+    }
+
+    #[test]
+    fn missing_document_headers_are_filled() {
+        let added = crate::document_request_headers(&[]);
+        assert_eq!(added.len(), 3);
+        let custom =
+            crate::document_request_headers(&[("Accept".into(), "application/json".into())]);
+        assert!(custom.iter().all(|(name, _)| *name != "accept"));
+        assert!(custom.iter().any(|(name, _)| *name == "accept-language"));
+    }
 }

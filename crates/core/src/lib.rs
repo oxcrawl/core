@@ -134,6 +134,7 @@ mod tests {
             hooks: std::sync::Arc::new(NoHooks),
             proxy_cursor: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             local_browser: true,
+            host_pace: HostPace::new(),
         }
     }
 
@@ -171,9 +172,27 @@ mod tests {
         let long = article("the page mentions captcha and Just a moment");
         assert!(long.len() > 10_000);
         assert!(block_reason(200, long.as_bytes()).is_none());
-        let short =
-            b"<html><body><p>Hello there.</p><div class=\"g-recaptcha\"></div></body></html>";
+        let short = b"<html><body><p>Hello there, this note is ordinary.</p></body></html>";
         assert!(block_reason(200, short).is_none());
+        let captcha =
+            b"<html><body><p>Hello there.</p><div class=\"g-recaptcha\"></div></body></html>";
+        assert_eq!(block_reason(200, captcha), Some("reCAPTCHA on block page"));
+        let essay = article("the widget class is g-recaptcha and the title is Access Denied");
+        assert!(block_reason(200, essay.as_bytes()).is_none());
+        let denied =
+            b"<html><body><h1>Access Denied</h1><p>You cannot view this.</p></body></html>";
+        assert_eq!(
+            block_reason(403, denied),
+            Some("Access Denied on short page")
+        );
+        let kept = format!(
+            "<html><body><p>{} Access Denied</p></body></html>",
+            "word ".repeat(200)
+        );
+        assert!(kept.len() < 10_000);
+        assert!(block_reason(200, kept.as_bytes()).is_none());
+        let fragment = b"<p>This fragment has no body tag but enough visible text to look like a paragraph.</p>";
+        assert_eq!(block_reason(200, fragment), Some("Structural: no body tag"));
         let forbidden = article("the article itself");
         assert!(block_reason(403, forbidden.as_bytes()).is_none());
         assert!(block_reason(403, b"{\"ok\":false}").is_none());

@@ -95,6 +95,27 @@ pub struct Pipeline {
     /// When set, `FetchMode::Auto` renders a challenge or shell in this process.
     /// HTTP workers leave this unset and return `CrawlResult::needs_browser` instead.
     pub local_browser: bool,
+    /// Shared 429/503 wait for every request to the same host.
+    pub host_pace: Arc<HostPace>,
+}
+
+/// Per-host pause after HTTP 429 or 503. Normal requests do not wait.
+pub struct HostPace {
+    pub(crate) inner: std::sync::Mutex<std::collections::HashMap<String, HostDelay>>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct HostDelay {
+    pub delay: Duration,
+    pub until: std::time::Instant,
+}
+
+impl HostPace {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: std::sync::Mutex::new(std::collections::HashMap::new()),
+        })
+    }
 }
 
 pub struct AllowAllRobots;

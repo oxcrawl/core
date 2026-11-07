@@ -352,6 +352,21 @@ fn connection_reusable(version: HttpVersion, headers: &[(String, String)]) -> bo
     }
 }
 
+fn push_document_headers(req: &mut String, extra: &[(String, String)]) {
+    for (name, value) in crawl4rs_core::document_request_headers(extra) {
+        let wire = match name {
+            "accept" => "Accept",
+            "accept-language" => "Accept-Language",
+            "upgrade-insecure-requests" => "Upgrade-Insecure-Requests",
+            other => other,
+        };
+        req.push_str(wire);
+        req.push_str(": ");
+        req.push_str(value);
+        req.push_str("\r\n");
+    }
+}
+
 fn find_crlf(buf: &[u8]) -> Option<usize> {
     buf.windows(2).position(|w| w == b"\r\n")
 }
@@ -378,8 +393,9 @@ pub fn build_request(
     };
     let method = if method.is_empty() { "GET" } else { method };
     let mut req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: {ua}\r\nAccept: */*\r\nAccept-Encoding: gzip, deflate, br, zstd\r\nConnection: keep-alive\r\n"
+        "{method} {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: {ua}\r\nAccept-Encoding: gzip, deflate, br, zstd\r\nConnection: keep-alive\r\n"
     );
+    push_document_headers(&mut req, extra);
     if !body.is_empty() {
         req.push_str(&format!("Content-Length: {}\r\n", body.len()));
     }
@@ -442,6 +458,29 @@ mod tests {
         let http = push(b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nok");
         assert_eq!(http.version, HttpVersion::Http10);
         assert!(!http.reusable());
+    }
+
+    #[test]
+    fn request_asks_for_html_unless_the_caller_set_accept() {
+        let url = url::Url::parse("https://example.com/a").unwrap();
+        let raw = build_request(&url, "ua", &[], "GET", b"");
+        let text = String::from_utf8(raw).unwrap();
+        assert!(text.contains(
+            "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\n"
+        ));
+        assert!(text.contains("Accept-Language: en-US,en;q=0.5\r\n"));
+        assert!(text.contains("Upgrade-Insecure-Requests: 1\r\n"));
+        let custom = build_request(
+            &url,
+            "ua",
+            &[("Accept".into(), "application/json".into())],
+            "GET",
+            b"",
+        );
+        let text = String::from_utf8(custom).unwrap();
+        assert!(text.contains("Accept: application/json\r\n"));
+        assert!(!text.contains("text/html,application/xhtml+xml"));
+        assert!(text.contains("Accept-Language: en-US,en;q=0.5\r\n"));
     }
 
     #[test]

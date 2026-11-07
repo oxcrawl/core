@@ -104,8 +104,10 @@ impl TokioFetcher {
         let method = http::Method::from_bytes(req.method.as_bytes()).unwrap_or(http::Method::GET);
         let mut builder = Request::builder().method(method).uri(url);
         builder = builder.header("user-agent", &req.user_agent);
-        builder = builder.header("accept", "*/*");
         builder = builder.header("accept-encoding", "gzip, deflate, br, zstd");
+        for (name, value) in crawl4rs_core::document_request_headers(&req.headers) {
+            builder = builder.header(name, value);
+        }
         for (k, v) in &req.headers {
             builder = builder.header(k, v);
         }
@@ -272,11 +274,23 @@ where
         path
     };
     let mut head = format!(
-        "{} {path} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {}\r\nAccept: */*\r\nConnection: close\r\n",
+        "{} {path} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {}\r\nConnection: close\r\n",
         req.method,
         target.host_str().unwrap_or(""),
         req.user_agent
     );
+    for (name, value) in crawl4rs_core::document_request_headers(&req.headers) {
+        let wire = match name {
+            "accept" => "Accept",
+            "accept-language" => "Accept-Language",
+            "upgrade-insecure-requests" => "Upgrade-Insecure-Requests",
+            other => other,
+        };
+        head.push_str(wire);
+        head.push_str(": ");
+        head.push_str(value);
+        head.push_str("\r\n");
+    }
     if !req.body.is_empty() {
         head.push_str(&format!("Content-Length: {}\r\n", req.body.len()));
     }

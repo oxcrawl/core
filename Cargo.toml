@@ -59,6 +59,7 @@ flate2 = { version = "1", features = ["zlib-rs"] }
 brotli = "9"
 ruzstd = "0.9"
 encoding_rs = "0.8"
+chardetng = "0.1"
 scraper = "0.29"
 io-uring = "0.7"
 libc = "0.2"
