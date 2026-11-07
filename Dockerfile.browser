@@ -8,6 +8,9 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates chromium \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /src/target/release/crawl4rs-worker /usr/local/bin/crawl4rs-worker
+ENV CRAWL4RS_ROLE=fetch
 ENV CRAWL4RS_WORKER_ROLE=browser
+ENV CRAWL4RS_CHROME_NO_SANDBOX=1
+ENV CRAWL4RS_BROWSERS=1
 EXPOSE 8080
 ENTRYPOINT ["crawl4rs-worker", "serve", "--bind", "0.0.0.0:8080"]

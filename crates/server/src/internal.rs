@@ -52,16 +52,31 @@ pub fn router(state: WorkerState) -> Router {
         .with_state(state)
 }
 
-pub async fn serve(addr: &str, state: WorkerState) -> std::io::Result<()> {
+pub async fn serve(
+    addr: &str,
+    state: WorkerState,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) -> std::io::Result<()> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, router(state)).await
+    axum::serve(listener, router(state))
+        .with_graceful_shutdown(async move {
+            let _ = shutdown.changed().await;
+        })
+        .await
 }
 
 /// Fetch replicas only answer liveness. Crawl routes stay on admit replicas.
-pub async fn serve_health(addr: &str) -> std::io::Result<()> {
+pub async fn serve_health(
+    addr: &str,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) -> std::io::Result<()> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let app = Router::new().route("/health", get(health));
-    axum::serve(listener, app).await
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            let _ = shutdown.changed().await;
+        })
+        .await
 }
 
 async fn health() -> Json<serde_json::Value> {

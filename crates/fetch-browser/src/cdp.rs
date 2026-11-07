@@ -4,9 +4,11 @@
 use crate::pool::{BrowserFactory, BrowserSession};
 use async_trait::async_trait;
 use base64::Engine;
-use crawl4rs_core::{BrowserConfig, BrowserKind, CrawlError, FetchRequest, FetchedPage, VirtualScrollConfig};
+use crawl4rs_core::{
+    BrowserConfig, BrowserKind, CrawlError, FetchRequest, FetchedPage, VirtualScrollConfig,
+};
 use futures_util::{SinkExt, StreamExt};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -16,7 +18,7 @@ use tokio::net::TcpStream;
 use tokio::process::{Child, Command};
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 
 pub fn find_browser() -> Option<PathBuf> {
     let names = [
@@ -47,16 +49,19 @@ impl BrowserFactory for CdpFactory {
                 "only browser_type=chromium is available; firefox and webkit are not bundled",
             ));
         }
-        let binary = find_browser().ok_or_else(|| {
-            CrawlError::fetch("chromium not found on PATH; use fetch_mode=http")
-        })?;
+        let binary = find_browser()
+            .ok_or_else(|| CrawlError::fetch("chromium not found on PATH; use fetch_mode=http"))?;
         let port = free_port().await?;
         let profile = cfg
             .user_data_dir
             .as_ref()
             .map(PathBuf::from)
             .unwrap_or_else(|| std::env::temp_dir().join(format!("crawl4rs-chrome-{port}")));
-        let _ = std::fs::create_dir_all(&profile);
+        let profile_dir = profile.clone();
+        tokio::task::spawn_blocking(move || std::fs::create_dir_all(profile_dir))
+            .await
+            .map_err(|err| CrawlError::fetch(format!("chrome profile: {err}")))?
+            .map_err(|err| CrawlError::fetch(format!("chrome profile: {err}")))?;
         let mut cmd = Command::new(&binary);
         cmd.arg(format!("--remote-debugging-port={port}"))
             .arg("--remote-allow-origins=*")
@@ -76,6 +81,10 @@ impl BrowserFactory for CdpFactory {
             .stderr(Stdio::piped());
         if cfg.headless {
             cmd.arg("--headless=new");
+        }
+        if std::env::var("CRAWL4RS_CHROME_NO_SANDBOX").ok().as_deref() == Some("1") {
+            cmd.arg("--no-sandbox");
+            cmd.arg("--disable-setuid-sandbox");
         }
         if cfg.ignore_https_errors {
             cmd.arg("--ignore-certificate-errors");
@@ -214,7 +223,9 @@ impl BrowserSession for CdpSession {
             for (name, value) in &req.headers {
                 map.insert(name.clone(), json!(value));
             }
-            let _ = self.call("Network.setExtraHTTPHeaders", json!({"headers": map})).await;
+            let _ = self
+                .call("Network.setExtraHTTPHeaders", json!({"headers": map}))
+                .await;
         }
         if req.text_mode {
             let _ = self
@@ -366,7 +377,10 @@ impl CdpSession {
         {
             self.loaded = true;
         }
-        if method == "Network.requestWillBeSent" || method == "Network.responseReceived" || method == "Network.loadingFailed" {
+        if method == "Network.requestWillBeSent"
+            || method == "Network.responseReceived"
+            || method == "Network.loadingFailed"
+        {
             self.network.push(value.clone());
         }
         if method == "Runtime.consoleAPICalled" {
@@ -388,10 +402,7 @@ impl CdpSession {
                     self.headers = map
                         .iter()
                         .map(|(k, v)| {
-                            (
-                                k.to_ascii_lowercase(),
-                                v.as_str().unwrap_or("").to_string(),
-                            )
+                            (k.to_ascii_lowercase(), v.as_str().unwrap_or("").to_string())
                         })
                         .collect();
                 }
@@ -435,17 +446,26 @@ impl CdpSession {
 
     async fn apply_identity(&mut self, req: &FetchRequest) {
         if let Some(locale) = &req.locale {
-            let _ = self.call("Emulation.setLocaleOverride", json!({"locale": locale})).await;
+            let _ = self
+                .call("Emulation.setLocaleOverride", json!({"locale": locale}))
+                .await;
         }
         if let Some(zone) = &req.timezone_id {
-            let _ = self.call("Emulation.setTimezoneOverride", json!({"timezoneId": zone})).await;
+            let _ = self
+                .call("Emulation.setTimezoneOverride", json!({"timezoneId": zone}))
+                .await;
         }
         if let Some(geo) = &req.geolocation {
-            let _ = self.call("Emulation.setGeolocationOverride", json!({
-                "latitude": geo.latitude,
-                "longitude": geo.longitude,
-                "accuracy": geo.accuracy,
-            })).await;
+            let _ = self
+                .call(
+                    "Emulation.setGeolocationOverride",
+                    json!({
+                        "latitude": geo.latitude,
+                        "longitude": geo.longitude,
+                        "accuracy": geo.accuracy,
+                    }),
+                )
+                .await;
         }
     }
 
@@ -463,7 +483,9 @@ impl CdpSession {
             for (name, value) in action.headers {
                 map.insert(name, json!(value));
             }
-            let _ = self.call("Network.setExtraHTTPHeaders", json!({"headers": map})).await;
+            let _ = self
+                .call("Network.setExtraHTTPHeaders", json!({"headers": map}))
+                .await;
         }
         self.run_js(&action.js).await;
     }
@@ -708,10 +730,13 @@ async fn devtools_get(port: u16, path: &str) -> Result<String, CrawlError> {
 /// Chrome answers `/json/version` with `Content-Length` and then leaves the
 /// socket open. Reading until EOF never returns.
 async fn read_devtools(port: u16, path: &str) -> Result<String, CrawlError> {
-    let mut stream = timeout(Duration::from_secs(2), TcpStream::connect(format!("127.0.0.1:{port}")))
-        .await
-        .map_err(|_| CrawlError::fetch("devtools http timeout"))?
-        .map_err(|err| CrawlError::fetch(format!("devtools http: {err}")))?;
+    let mut stream = timeout(
+        Duration::from_secs(2),
+        TcpStream::connect(format!("127.0.0.1:{port}")),
+    )
+    .await
+    .map_err(|_| CrawlError::fetch("devtools http timeout"))?
+    .map_err(|err| CrawlError::fetch(format!("devtools http: {err}")))?;
     let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
     stream
         .write_all(req.as_bytes())
@@ -736,7 +761,10 @@ async fn read_devtools(port: u16, path: &str) -> Result<String, CrawlError> {
         }
     };
     let head = String::from_utf8_lossy(&buf[..split]);
-    let status_ok = head.lines().next().is_some_and(|line| line.contains(" 200 "));
+    let status_ok = head
+        .lines()
+        .next()
+        .is_some_and(|line| line.contains(" 200 "));
     if !status_ok {
         return Err(CrawlError::fetch(format!("devtools http: {head}")));
     }
@@ -793,7 +821,11 @@ mod tests {
             .expect("first navigation");
         let html = String::from_utf8_lossy(&first.body);
         assert!(html.contains("Example Domain"), "{html}");
-        assert!(!first.final_url.starts_with("about:"), "{}", first.final_url);
+        assert!(
+            !first.final_url.starts_with("about:"),
+            "{}",
+            first.final_url
+        );
         assert_eq!(first.status, 200);
         let second = pool
             .run(&request("https://example.com/"))

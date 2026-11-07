@@ -1259,7 +1259,9 @@ mod tests {
             js_result: None,
             ..FetchedPage::default()
         };
-        let processed = HtmlProcessor.process(&page, &CrawlerRunConfig::default());
+        let mut cfg = CrawlerRunConfig::default();
+        cfg.word_count_threshold = 200;
+        let processed = HtmlProcessor.process(&page, &cfg);
         let md = &processed.markdown.raw;
         assert!(md.contains("然后就可以直接执行`go mod tidy`"), "{md}");
         assert!(md.contains("尝试一下`go build`"), "{md}");

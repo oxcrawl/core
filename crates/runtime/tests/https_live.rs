@@ -26,6 +26,7 @@ fn crawler(label: &str) -> (Crawler, std::path::PathBuf) {
         per_host_rps: 4.0,
         max_in_flight: 4,
         browser: Default::default(),
+        local_browser: true,
     })
     .expect("bootstrap");
     (crawler, dir)

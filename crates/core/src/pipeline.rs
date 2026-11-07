@@ -117,8 +117,12 @@ impl Pipeline {
         let permit = MemoryPermit(Arc::clone(&self.memory));
         let fetched = self.fetch_with_retries(url, cfg).await;
         let fetched = match fetched {
-            Ok(page) => self.recover_unusable(url, cfg, page).await,
-            Err(err) => Err(err),
+            Ok(page) if self.local_browser => self.recover_unusable(url, cfg, page).await,
+            Ok(page) if escalate_without_local_browser(cfg, &page) => {
+                drop(permit);
+                return browser_handoff(url, page, started);
+            }
+            other => other,
         };
         drop(permit);
 
@@ -491,6 +495,7 @@ impl Pipeline {
             console_messages: page.console_messages,
             session_id: cfg.session_id.clone(),
             set_cookies: page.set_cookies,
+            needs_browser: false,
         };
         if !result.success && result.error_message.is_empty() && page.status >= 400 {
             result.error_message = format!("http status {}", page.status);
@@ -512,6 +517,30 @@ impl Pipeline {
 enum Revalidate {
     Fresh(CrawlResult),
     Stale(FetchedPage),
+}
+
+/// HTTP workers have no Chromium. A challenge or script shell is queued for the
+/// browser deployment instead of rendered here. Rate limits stay on HTTP.
+fn escalate_without_local_browser(cfg: &CrawlerRunConfig, page: &FetchedPage) -> bool {
+    if !matches!(cfg.fetch_mode, FetchMode::Auto) || page.status == 429 {
+        return false;
+    }
+    if page.pdf.as_ref().is_some_and(|bytes| !bytes.is_empty()) {
+        return false;
+    }
+    looks_like_shell(&page.body) || block_reason(page.status, &page.body).is_some()
+}
+
+fn browser_handoff(url: &str, page: FetchedPage, started: Instant) -> CrawlResult {
+    let reason = block_reason(page.status, &page.body).unwrap_or("JavaScript shell");
+    let mut result = CrawlResult::failure(url, format!("Blocked by anti-bot protection: {reason}"));
+    result.needs_browser = true;
+    result.status_code = Some(page.status);
+    result.final_url = page.final_url;
+    result.html = String::from_utf8_lossy(&page.body).into_owned();
+    result.response_headers = page.headers;
+    result.fetch_us = started.elapsed().as_micros();
+    result
 }
 
 fn inline_page(url: &str) -> Option<FetchedPage> {

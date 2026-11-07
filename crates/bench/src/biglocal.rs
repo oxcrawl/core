@@ -236,6 +236,7 @@ async fn compare() {
         per_host_rps: 10_000.0,
         max_in_flight: CONCURRENCY,
         browser: Default::default(),
+        local_browser: true,
     })
     .expect("bootstrap");
     let cfg = run_cfg(&ua);

@@ -4,10 +4,10 @@
 //! from the homepage. `scripts/crawl4ai_site.py` times crawl4ai on the same list.
 
 use crawl4rs::{
-    default_user_agent, CacheMode, Crawler, CrawlerRunConfig, DeepCrawlConfig, DeepStrategy,
-    FetchMode, Options,
+    CacheMode, Crawler, CrawlerRunConfig, DeepCrawlConfig, DeepStrategy, FetchMode, Options,
+    default_user_agent,
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -47,6 +47,7 @@ async fn main() {
         per_host_rps: 10_000.0,
         max_in_flight: 5,
         browser,
+        local_browser: true,
     })
     .expect("bootstrap");
 
@@ -88,7 +89,11 @@ async fn main() {
         for url in &urls {
             let started = Instant::now();
             let result = crawler.arun(url, cfg(&ua, None)).await;
-            pages.push(stat_from(url, result.first(), started.elapsed().as_secs_f64() * 1000.0));
+            pages.push(stat_from(
+                url,
+                result.first(),
+                started.elapsed().as_secs_f64() * 1000.0,
+            ));
         }
         runs.push(pages);
     }
@@ -142,12 +147,20 @@ async fn main() {
         std::process::exit(1);
     }
 
-    let version = ai.get("version").and_then(|value| value.as_str()).unwrap_or("unknown");
+    let version = ai
+        .get("version")
+        .and_then(|value| value.as_str())
+        .unwrap_or("unknown");
     let ai_seq = ai_sequential(&ai);
     let ai_batch_ms = numbers(&ai, "batch_ms");
     let ai_batch_ok = ai["batch_pages"]
         .as_array()
-        .map(|pages| pages.iter().filter(|page| page["ok"].as_bool().unwrap_or(false)).count())
+        .map(|pages| {
+            pages
+                .iter()
+                .filter(|page| page["ok"].as_bool().unwrap_or(false))
+                .count()
+        })
         .unwrap_or(0);
     let ai_deep_ms = ai["deep_ms"].as_f64().unwrap_or(0.0);
     let ai_deep_urls = ai["deep_pages"]
@@ -168,10 +181,16 @@ async fn main() {
 
     let rs_ok = sequential.iter().filter(|page| page.ok).count();
     let rs_warm = warm_samples(&sequential);
-    let ai_warm = ai_seq.iter().map(|page| page.samples_ms.last().copied().unwrap_or(page.wall_ms)).collect::<Vec<_>>();
+    let ai_warm = ai_seq
+        .iter()
+        .map(|page| page.samples_ms.last().copied().unwrap_or(page.wall_ms))
+        .collect::<Vec<_>>();
     let rs_cjk: usize = sequential.iter().map(|page| page.cjk).sum();
     let ai_cjk: usize = ai_seq.iter().map(|page| page.cjk).sum();
-    let rs_titles = sequential.iter().filter(|page| !page.title.is_empty()).count();
+    let rs_titles = sequential
+        .iter()
+        .filter(|page| !page.title.is_empty())
+        .count();
     let ai_titles = ai_seq.iter().filter(|page| !page.title.is_empty()).count();
     let rs_cover = coverage(&urls, &deep_urls);
     let ai_cover = coverage(&urls, &ai_deep_urls);
@@ -191,7 +210,10 @@ async fn main() {
         urls.len(),
         ms(median(&ai_batch_ms)),
         ai_batch_ok,
-        ai["batch_pages"].as_array().map(|pages| pages.len()).unwrap_or(0),
+        ai["batch_pages"]
+            .as_array()
+            .map(|pages| pages.len())
+            .unwrap_or(0),
         speedup(median(&ai_batch_ms), median(&batch_ms))
     );
     println!(
@@ -229,7 +251,11 @@ async fn main() {
     let mut failed = rs_ok != urls.len() || batch_ok != urls.len();
     if ai_seq.len() != urls.len() {
         failed = true;
-        eprintln!("crawl4ai sequential returned {} of {}", ai_seq.len(), urls.len());
+        eprintln!(
+            "crawl4ai sequential returned {} of {}",
+            ai_seq.len(),
+            urls.len()
+        );
     }
     for page in &sequential {
         if !page.ok {
@@ -323,19 +349,23 @@ fn merge_seq(urls: &[String], runs: &[Vec<PageStat>]) -> Vec<PageStat> {
                 .filter_map(|run| run.get(index))
                 .map(|page| page.wall_ms)
                 .collect::<Vec<_>>();
-            let mut page = runs.last().and_then(|run| run.get(index)).cloned().unwrap_or(PageStat {
-                url: url.to_string(),
-                ok: false,
-                status: None,
-                error: "missing".into(),
-                wall_ms: 0.0,
-                samples_ms: Vec::new(),
-                cjk: 0,
-                markdown_chars: 0,
-                title: String::new(),
-                final_url: String::new(),
-                markdown: String::new(),
-            });
+            let mut page = runs
+                .last()
+                .and_then(|run| run.get(index))
+                .cloned()
+                .unwrap_or(PageStat {
+                    url: url.to_string(),
+                    ok: false,
+                    status: None,
+                    error: "missing".into(),
+                    wall_ms: 0.0,
+                    samples_ms: Vec::new(),
+                    cjk: 0,
+                    markdown_chars: 0,
+                    title: String::new(),
+                    final_url: String::new(),
+                    markdown: String::new(),
+                });
             page.samples_ms = samples;
             page.wall_ms = median(&page.samples_ms);
             page
@@ -386,7 +416,10 @@ fn numbers(ai: &Value, name: &str) -> Vec<f64> {
 
 fn coverage(sitemap: &[String], crawled: &[String]) -> usize {
     let got: HashSet<String> = crawled.iter().map(|url| url_key(url)).collect();
-    sitemap.iter().filter(|url| got.contains(&url_key(url))).count()
+    sitemap
+        .iter()
+        .filter(|url| got.contains(&url_key(url)))
+        .count()
 }
 
 fn url_key(url: &str) -> String {
@@ -396,13 +429,19 @@ fn url_key(url: &str) -> String {
     parsed.set_fragment(None);
     parsed.set_query(None);
     let path = parsed.path().trim_end_matches('/').to_string();
-    let path = if path.is_empty() { "/".to_string() } else { path };
+    let path = if path.is_empty() {
+        "/".to_string()
+    } else {
+        path
+    };
     parsed.set_path(&path);
     parsed.to_string()
 }
 
 fn cjk_count(text: &str) -> usize {
-    text.chars().filter(|ch| ('\u{4e00}'..='\u{9fff}').contains(ch)).count()
+    text.chars()
+        .filter(|ch| ('\u{4e00}'..='\u{9fff}').contains(ch))
+        .count()
 }
 
 fn sitemap_locs(xml: &str) -> Vec<String> {
@@ -524,7 +563,10 @@ fn write_dump(
         "ai_deep_sitemap_cover": coverage(urls, ai_deep_urls),
         "pages": pages,
     });
-    std::fs::write(root.join("summary.json"), serde_json::to_vec_pretty(&summary).unwrap_or_default())?;
+    std::fs::write(
+        root.join("summary.json"),
+        serde_json::to_vec_pretty(&summary).unwrap_or_default(),
+    )?;
     Ok(())
 }
 
@@ -597,12 +639,15 @@ async fn crawl4ai(ua: &str, urls: &[String]) -> std::io::Result<Value> {
         .await
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "crawl4ai timed out"))??;
     let text = String::from_utf8_lossy(&output.stdout);
-    let line = text.lines().find(|line| line.starts_with("CRAWL4AI_JSON ")).ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("no CRAWL4AI_JSON line (status {})", output.status),
-        )
-    })?;
+    let line = text
+        .lines()
+        .find(|line| line.starts_with("CRAWL4AI_JSON "))
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("no CRAWL4AI_JSON line (status {})", output.status),
+            )
+        })?;
     serde_json::from_str(line.trim_start_matches("CRAWL4AI_JSON "))
         .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err.to_string()))
 }
