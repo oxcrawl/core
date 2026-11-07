@@ -10,7 +10,8 @@ use sha2::Sha256;
 type HmacSha256 = Hmac<Sha256>;
 
 pub fn sign(secret: &str, body: &[u8]) -> String {
-    let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).expect("hmac accepts any key length");
+    let mut mac =
+        HmacSha256::new_from_slice(secret.as_bytes()).expect("hmac accepts any key length");
     mac.update(body);
     let bytes = mac.finalize().into_bytes();
     let mut out = String::from("sha256=");
@@ -25,7 +26,9 @@ pub fn sign(secret: &str, body: &[u8]) -> String {
 /// POST the event body. The signature is in `x-crawl-signature`. Delivery does not block the fetch.
 pub async fn deliver(url: &str, secret: Option<&str>, body: &[u8]) -> Result<(), ControlError> {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    crawl4rs_core::screen_public_url(url).await.map_err(ControlError::msg)?;
+    crawl4rs_core::screen_public_url(url)
+        .await
+        .map_err(ControlError::msg)?;
     let connector = hyper_rustls::HttpsConnectorBuilder::new()
         .with_webpki_roots()
         .https_or_http()
@@ -43,7 +46,9 @@ pub async fn deliver(url: &str, secret: Option<&str>, body: &[u8]) -> Result<(),
             "x-crawl-signature",
             sign(secret, body)
                 .parse()
-                .map_err(|err: hyper::header::InvalidHeaderValue| ControlError::msg(err.to_string()))?,
+                .map_err(|err: hyper::header::InvalidHeaderValue| {
+                    ControlError::msg(err.to_string())
+                })?,
         );
     }
     let response = client
@@ -53,7 +58,10 @@ pub async fn deliver(url: &str, secret: Option<&str>, body: &[u8]) -> Result<(),
     if response.status().is_success() {
         Ok(())
     } else {
-        Err(ControlError::msg(format!("webhook status {}", response.status())))
+        Err(ControlError::msg(format!(
+            "webhook status {}",
+            response.status()
+        )))
     }
 }
 

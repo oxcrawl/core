@@ -7,7 +7,7 @@ use http_body_util::{BodyExt, Full};
 use hyper_rustls::HttpsConnectorBuilder;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::time::Duration;
 
 #[derive(Debug, Clone)]
@@ -40,10 +40,11 @@ impl LlmSettings {
             Some((kind, model)) => (kind.to_string(), model.to_string()),
             None => ("openai".to_string(), provider.clone()),
         };
-        let base_url = std::env::var("CRAWL4RS_LLM_BASE_URL").unwrap_or_else(|_| match kind.as_str() {
-            "ollama" => "http://127.0.0.1:11434/v1".into(),
-            _ => "https://api.openai.com/v1".into(),
-        });
+        let base_url =
+            std::env::var("CRAWL4RS_LLM_BASE_URL").unwrap_or_else(|_| match kind.as_str() {
+                "ollama" => "http://127.0.0.1:11434/v1".into(),
+                _ => "https://api.openai.com/v1".into(),
+            });
         let token = std::env::var("CRAWL4RS_LLM_API_TOKEN")
             .or_else(|_| std::env::var("OPENAI_API_KEY"))
             .unwrap_or_default();
@@ -119,7 +120,10 @@ impl OpenAiLlm {
             .uri(url)
             .header("content-type", "application/json");
         if !self.settings.api_token.is_empty() {
-            builder = builder.header("authorization", format!("Bearer {}", self.settings.api_token));
+            builder = builder.header(
+                "authorization",
+                format!("Bearer {}", self.settings.api_token),
+            );
         }
         let request = builder
             .body(Full::new(Bytes::from(body)))
@@ -142,7 +146,8 @@ impl OpenAiLlm {
                 String::from_utf8_lossy(&bytes)
             )));
         }
-        let value: Value = serde_json::from_slice(&bytes).map_err(|err| CrawlError::Other(err.to_string()))?;
+        let value: Value =
+            serde_json::from_slice(&bytes).map_err(|err| CrawlError::Other(err.to_string()))?;
         value["choices"][0]["message"]["content"]
             .as_str()
             .map(|text| text.to_string())
