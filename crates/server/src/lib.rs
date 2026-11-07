@@ -140,13 +140,14 @@ mod tests {
                     .await
             })
         };
-        for _ in 0..40 {
-            if waiting.is_finished() {
-                break;
-            }
+        // Admit resolves DNS before the page is queued. Keep draining until that
+        // finishes; a short loop gives up while the caller is still in DNS.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(50);
+        while !waiting.is_finished() && tokio::time::Instant::now() < deadline {
             let parts = service.frontier.claim("fetch-1", "http").await.unwrap();
-            service.drain_once(&parts, "http").await;
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            if !service.drain_once(&parts, "http").await {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
         }
         let outcome = waiting.await.unwrap().unwrap();
         match outcome {
