@@ -5,14 +5,14 @@
 //! thread never awaits a future.
 
 use crate::h2::H2Machine;
-use base64::Engine;
-use crate::http1::{build_request, Http1};
+use crate::http1::{Http1, build_request};
 use crate::ktls::probe as ktls_probe;
 use async_trait::async_trait;
+use base64::Engine;
 use crawl4rs_core::{CrawlError, FetchRequest, FetchedPage, Fetcher};
 use crawl4rs_simd::xxh3;
 use crossbeam_channel::{Receiver, Sender};
-use io_uring::{cqueue, opcode, squeue, types, IoUring};
+use io_uring::{IoUring, cqueue, opcode, squeue, types};
 use rustls::ClientConfig;
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -245,7 +245,9 @@ impl DnsCache {
                 .collect()
         };
         if addrs.is_empty() {
-            return Err(CrawlError::fetch(format!("dns returned no addresses for {host}")));
+            return Err(CrawlError::fetch(format!(
+                "dns returned no addresses for {host}"
+            )));
         }
         self.inner
             .lock()
@@ -256,7 +258,11 @@ impl DnsCache {
 
     /// System resolver only. Drops private, loopback, and link-local answers and
     /// does not reuse the cache filled by public resolvers.
-    pub async fn resolve_public(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>, CrawlError> {
+    pub async fn resolve_public(
+        &self,
+        host: &str,
+        port: u16,
+    ) -> Result<Vec<SocketAddr>, CrawlError> {
         if let Ok(ip) = host.parse::<std::net::IpAddr>() {
             let addr = SocketAddr::new(ip, port);
             if !crawl4rs_core::socket_is_public(addr) {
@@ -264,15 +270,21 @@ impl DnsCache {
             }
             return Ok(vec![addr]);
         }
-        let mut addrs = crate::dns::lookup_with(host, port, false).await.unwrap_or_default();
+        let mut addrs = crate::dns::lookup_with(host, port, false)
+            .await
+            .unwrap_or_default();
         if addrs.is_empty() {
             let looked = tokio::net::lookup_host((host, port))
                 .await
                 .map_err(|err| CrawlError::fetch(err.to_string()))?;
-            addrs = looked.filter(|addr| crawl4rs_core::socket_is_public(*addr)).collect();
+            addrs = looked
+                .filter(|addr| crawl4rs_core::socket_is_public(*addr))
+                .collect();
         }
         if addrs.is_empty() {
-            return Err(CrawlError::fetch(format!("dns returned no public addresses for {host}")));
+            return Err(CrawlError::fetch(format!(
+                "dns returned no public addresses for {host}"
+            )));
         }
         Ok(addrs)
     }
@@ -293,7 +305,7 @@ pub fn default_tls_config() -> Arc<ClientConfig> {
         .with_no_client_auth();
     // Offer h2 first. A server that only speaks HTTP/1.1 selects that protocol,
     // or omits ALPN, and the connection stays on the keep-alive path.
-        config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     config.resumption = rustls::client::Resumption::store(std::sync::Arc::new(
         rustls::client::ClientSessionMemoryCache::new(256),
     ));
@@ -358,7 +370,8 @@ impl Fetcher for UringEngine {
         let mut current = req.url.clone();
         for _hop in 0..5 {
             req.url = current.clone();
-            let url = Url::parse(&current).map_err(|err| CrawlError::InvalidUrl(err.to_string()))?;
+            let url =
+                Url::parse(&current).map_err(|err| CrawlError::InvalidUrl(err.to_string()))?;
             if url.scheme() != "http" && url.scheme() != "https" {
                 return Err(CrawlError::InvalidUrl(current));
             }
@@ -384,7 +397,9 @@ impl Fetcher for UringEngine {
             } else {
                 self.roundtrip(&req, url, addrs).await?
             };
-            if let Some(next) = crawl4rs_core::redirect_location(page.status, &page.headers, &current) {
+            if let Some(next) =
+                crawl4rs_core::redirect_location(page.status, &page.headers, &current)
+            {
                 if req.public_only {
                     crawl4rs_core::screen_public_url(&next)
                         .await
@@ -448,7 +463,10 @@ impl UringEngine {
             .map_err(|_| CrawlError::fetch("uring reply dropped"))?
     }
 
-    async fn resolve_proxy(&self, proxy: &crawl4rs_core::ProxyConfig) -> Result<SocketAddr, CrawlError> {
+    async fn resolve_proxy(
+        &self,
+        proxy: &crawl4rs_core::ProxyConfig,
+    ) -> Result<SocketAddr, CrawlError> {
         let url = if proxy.server.contains("://") {
             Url::parse(&proxy.server).map_err(|err| CrawlError::InvalidUrl(err.to_string()))?
         } else {
@@ -468,7 +486,7 @@ impl UringEngine {
 }
 
 fn shard_main(id: usize, rx: Receiver<Job>, wake: RawFd, sqpoll: bool, tls: Arc<ClientConfig>) {
-        if let Some(ids) = core_affinity::get_core_ids() {
+    if let Some(ids) = core_affinity::get_core_ids() {
         if !ids.is_empty() {
             let core = ids[id % ids.len()];
             let _ = core_affinity::set_for_current(core);
@@ -522,7 +540,10 @@ fn shard_main(id: usize, rx: Receiver<Job>, wake: RawFd, sqpoll: bool, tls: Arc<
     arm_wake(&mut shard);
     arm_timeout(&mut shard);
     loop {
-        if shard.shutting_down && shard.conns.iter().all(|c| c.is_none()) && shard.pending.is_empty() {
+        if shard.shutting_down
+            && shard.conns.iter().all(|c| c.is_none())
+            && shard.pending.is_empty()
+        {
             if shard.zc_pending.is_empty() || shard.shutdown_spins > 20 {
                 break;
             }
@@ -636,15 +657,10 @@ fn open_ring(entries: u32, sqpoll: bool) -> io::Result<IoUring> {
 }
 
 fn setup_buffers(shard: &mut Shard) -> bool {
-    let op = opcode::ProvideBuffers::new(
-        shard.buffers.as_mut_ptr(),
-        shard.buf_len as i32,
-        32,
-        1,
-        0,
-    )
-    .build()
-    .user_data(pack(u32::MAX, 0, OP_PROVIDE));
+    let op =
+        opcode::ProvideBuffers::new(shard.buffers.as_mut_ptr(), shard.buf_len as i32, 32, 1, 0)
+            .build()
+            .user_data(pack(u32::MAX, 0, OP_PROVIDE));
     if push_sq(&mut shard.ring, &op).is_err() {
         return false;
     }
@@ -667,7 +683,9 @@ fn setup_send_buffers(shard: &mut Shard) -> bool {
     let mut iov = Vec::with_capacity(SEND_BUFS);
     for i in 0..SEND_BUFS {
         iov.push(libc::iovec {
-            iov_base: unsafe { shard.send_slab.as_mut_ptr().add(i * SEND_LEN) as *mut libc::c_void },
+            iov_base: unsafe {
+                shard.send_slab.as_mut_ptr().add(i * SEND_LEN) as *mut libc::c_void
+            },
             iov_len: SEND_LEN,
         });
     }
@@ -954,7 +972,10 @@ fn nudge_second_dial(shard: &mut Shard) {
         })
         .collect();
     for slot in due {
-        let Some(addr) = shard.conns[slot as usize].as_mut().and_then(|conn| conn.second.take()) else {
+        let Some(addr) = shard.conns[slot as usize]
+            .as_mut()
+            .and_then(|conn| conn.second.take())
+        else {
             continue;
         };
         if shard.conns[slot as usize]
@@ -970,7 +991,10 @@ fn nudge_second_dial(shard: &mut Shard) {
         let dial_key = shard.conns[slot as usize]
             .as_ref()
             .map(|conn| conn.dial_key.clone());
-        if dial_key.as_ref().is_some_and(|key| shard.seen_tcp.contains(key)) {
+        if dial_key
+            .as_ref()
+            .is_some_and(|key| shard.seen_tcp.contains(key))
+        {
             let _ = enable_fastopen(fd);
         }
         if let Some(conn) = shard.conns[slot as usize].as_mut() {
@@ -1032,7 +1056,11 @@ fn retry_without_tfo(shard: &mut Shard, slot: u32) -> bool {
 }
 
 fn dial(addr: SocketAddr) -> io::Result<(RawFd, SockAddr)> {
-    let domain = if addr.is_ipv4() { Domain::IPV4 } else { Domain::IPV6 };
+    let domain = if addr.is_ipv4() {
+        Domain::IPV4
+    } else {
+        Domain::IPV6
+    };
     let sock = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
     sock.set_nonblocking(true)?;
     sock.set_tcp_nodelay(true)?;
@@ -1274,7 +1302,10 @@ fn handle_cqe(shard: &mut Shard, ud: u64, result: i32, flags: u32) {
             if let Some(conn) = shard.conns[slot as usize].as_mut() {
                 conn.plain_send = false;
             }
-            if shard.conns[slot as usize].as_ref().is_some_and(|c| c.send_on) {
+            if shard.conns[slot as usize]
+                .as_ref()
+                .is_some_and(|c| c.send_on)
+            {
                 return;
             }
         }
@@ -1433,7 +1464,11 @@ fn h2_slot(shard: &Shard, host_key: &str, h2c: bool) -> Option<u32> {
 }
 
 fn attach_h2(shard: &mut Shard, slot: u32, job: Job) {
-    let host_key = shard.conns[slot as usize].as_ref().unwrap().host_key.clone();
+    let host_key = shard.conns[slot as usize]
+        .as_ref()
+        .unwrap()
+        .host_key
+        .clone();
     let open_now = {
         let conn = shard.conns[slot as usize].as_mut().unwrap();
         conn.credited = conn.credited.saturating_add(1);
@@ -1447,7 +1482,11 @@ fn attach_h2(shard: &mut Shard, slot: u32, job: Job) {
         let conn = shard.conns[slot as usize].as_mut().unwrap();
         open_h2_stream(conn, job.url, job.ua, job.headers, Some(job.reply))
     } else {
-        shard.conns[slot as usize].as_mut().unwrap().h2_queue.push(job);
+        shard.conns[slot as usize]
+            .as_mut()
+            .unwrap()
+            .h2_queue
+            .push(job);
         Ok(())
     };
     if let Err(err) = opened {
@@ -1455,7 +1494,12 @@ fn attach_h2(shard: &mut Shard, slot: u32, job: Job) {
         return;
     }
     flush_h2_queue(shard, slot);
-    if shard.conns.get(slot as usize).and_then(|conn| conn.as_ref()).is_some() {
+    if shard
+        .conns
+        .get(slot as usize)
+        .and_then(|conn| conn.as_ref())
+        .is_some()
+    {
         pump_conn(shard, slot);
     }
 }
@@ -1526,11 +1570,15 @@ fn spill_queued(shard: &mut Shard, slot: u32) {
 
 fn flush_h2_queue(shard: &mut Shard, slot: u32) {
     loop {
-        let ready = shard.conns.get(slot as usize).and_then(|conn| conn.as_ref()).is_some_and(|conn| {
-            conn.phase == Phase::Body
-                && conn.h2.as_ref().is_some_and(|h2| h2.can_open())
-                && !conn.h2_queue.is_empty()
-        });
+        let ready = shard
+            .conns
+            .get(slot as usize)
+            .and_then(|conn| conn.as_ref())
+            .is_some_and(|conn| {
+                conn.phase == Phase::Body
+                    && conn.h2.as_ref().is_some_and(|h2| h2.can_open())
+                    && !conn.h2_queue.is_empty()
+            });
         if !ready {
             return;
         }
@@ -1552,7 +1600,10 @@ fn flush_h2_queue(shard: &mut Shard, slot: u32) {
 
 fn begin_request(conn: &mut Conn) -> Result<(), String> {
     let alpn_h2 = conn.tls.as_ref().and_then(|t| t.alpn_protocol()) == Some(b"h2");
-    let has_body = !conn.body.is_empty() || !(conn.method.eq_ignore_ascii_case("GET") || conn.method.eq_ignore_ascii_case("HEAD") || conn.method.is_empty());
+    let has_body = !conn.body.is_empty()
+        || !(conn.method.eq_ignore_ascii_case("GET")
+            || conn.method.eq_ignore_ascii_case("HEAD")
+            || conn.method.is_empty());
     if !has_body && (conn.h2.is_some() || conn.h2c || alpn_h2) {
         let reply = conn.reply.take();
         let url = conn.url.clone();
@@ -1617,7 +1668,10 @@ fn pump_conn(shard: &mut Shard, slot: u32) {
             conn.finish_after_flush
                 && !conn.send_on
                 && conn.out_off >= conn.out_buf.len()
-                && !conn.tls.as_ref().is_some_and(|t| !conn.ktls && t.wants_write())
+                && !conn
+                    .tls
+                    .as_ref()
+                    .is_some_and(|t| !conn.ktls && t.wants_write())
         };
         if flush {
             complete(shard, slot);
@@ -1628,7 +1682,10 @@ fn pump_conn(shard: &mut Shard, slot: u32) {
             return;
         }
         let need_read = match &conn.phase {
-            Phase::Tls => conn.tls.as_ref().is_some_and(|t| t.wants_read() || t.is_handshaking()),
+            Phase::Tls => conn
+                .tls
+                .as_ref()
+                .is_some_and(|t| t.wants_read() || t.is_handshaking()),
             Phase::Proxy | Phase::Body => {
                 if let Some(h2) = &conn.h2 {
                     h2.fatal().is_none()
@@ -1658,15 +1715,13 @@ fn arm_send_buf(shard: &mut Shard, slot: u32) {
     let remaining = conn.out_buf.len() - off;
     let generation = conn.generation;
     let plain = conn.plain_send;
-    let use_zc = shard.zc_send && !plain && remaining <= shard.send_len && !shard.send_free.is_empty();
+    let use_zc =
+        shard.zc_send && !plain && remaining <= shard.send_len && !shard.send_free.is_empty();
     if use_zc {
         let id = shard.send_free.pop().unwrap();
         let start = id as usize * shard.send_len;
-        let copied = shard.conns[slot as usize]
-            .as_ref()
-            .unwrap()
-            .out_buf[off..off + remaining]
-            .to_vec();
+        let copied =
+            shard.conns[slot as usize].as_ref().unwrap().out_buf[off..off + remaining].to_vec();
         shard.send_slab[start..start + remaining].copy_from_slice(&copied);
         let ptr = unsafe { shard.send_slab.as_ptr().add(start) };
         let ud = pack(slot, generation, OP_SEND_ZC);
@@ -1715,17 +1770,18 @@ fn arm_recv(shard: &mut Shard, slot: u32) {
     // Multishot stays armed across TLS records. Single-shot left a gap after
     // every record, and books.toscrape.com then withheld the rest of the body
     // until the next ACK round-trip.
-    let use_multi = shard.provided
-        && shard.conns[slot as usize]
-            .as_ref()
-            .is_some_and(|c| !c.ktls);
+    let use_multi = shard.provided && shard.conns[slot as usize].as_ref().is_some_and(|c| !c.ktls);
     let Some(conn) = shard.conns[slot as usize].as_mut() else {
         return;
     };
     if conn.recv_on {
         return;
     }
-    let ud = pack(slot, conn.generation, if use_multi { OP_RECV_MULTI } else { OP_RECV });
+    let ud = pack(
+        slot,
+        conn.generation,
+        if use_multi { OP_RECV_MULTI } else { OP_RECV },
+    );
     conn.last_ud = ud;
     conn.recv_on = true;
     conn.inflight += 1;
@@ -1777,7 +1833,10 @@ fn on_recv(shard: &mut Shard, slot: u32, n: usize, flags: u32) {
         };
         conn.saw_eof = true;
         conn.recv_on = false;
-        let h2_idle = conn.h2.as_ref().is_some_and(|h| !h.busy() && h.fatal().is_none())
+        let h2_idle = conn
+            .h2
+            .as_ref()
+            .is_some_and(|h| !h.busy() && h.fatal().is_none())
             && conn.h2_live.is_empty();
         if h2_idle {
             finish_page(shard, slot, None);
@@ -1794,7 +1853,11 @@ fn on_recv(shard: &mut Shard, slot: u32, n: usize, flags: u32) {
             } else if conn.http.parsed {
                 complete(shard, slot);
             } else {
-                fail(shard, slot, io::Error::new(io::ErrorKind::UnexpectedEof, "eof"));
+                fail(
+                    shard,
+                    slot,
+                    io::Error::new(io::ErrorKind::UnexpectedEof, "eof"),
+                );
             }
             return;
         }
@@ -1842,7 +1905,10 @@ fn on_recv(shard: &mut Shard, slot: u32, n: usize, flags: u32) {
             conn.recv_on = false;
         }
     }
-    if shard.conns[slot as usize].as_ref().is_some_and(|c| c.phase == Phase::Proxy) {
+    if shard.conns[slot as usize]
+        .as_ref()
+        .is_some_and(|c| c.phase == Phase::Proxy)
+    {
         let ready = {
             let conn = shard.conns[slot as usize].as_mut().unwrap();
             conn.proxy_buf.extend_from_slice(&bytes);
@@ -1850,7 +1916,11 @@ fn on_recv(shard: &mut Shard, slot: u32, n: usize, flags: u32) {
         };
         if let Some(parsed) = ready {
             if parsed.status != 200 {
-                fail(shard, slot, io::Error::other(format!("proxy status {}", parsed.status)));
+                fail(
+                    shard,
+                    slot,
+                    io::Error::other(format!("proxy status {}", parsed.status)),
+                );
                 return;
             }
             let conn = shard.conns[slot as usize].as_mut().unwrap();
@@ -1907,7 +1977,11 @@ fn on_recv(shard: &mut Shard, slot: u32, n: usize, flags: u32) {
     if !plain.is_empty() && shard.conns[slot as usize].as_ref().unwrap().phase == Phase::Body {
         accept_plain(shard, slot, &plain);
     }
-    if shard.conns.get(slot as usize).and_then(|c| c.as_ref()).is_some_and(|c| c.phase != Phase::Done)
+    if shard
+        .conns
+        .get(slot as usize)
+        .and_then(|c| c.as_ref())
+        .is_some_and(|c| c.phase != Phase::Done)
     {
         pump_conn(shard, slot);
     }
@@ -1980,7 +2054,9 @@ fn evict_idle(shard: &mut Shard) {
 }
 
 fn accept_plain(shard: &mut Shard, slot: u32, plain: &[u8]) {
-    let is_h2 = shard.conns[slot as usize].as_ref().is_some_and(|conn| conn.h2.is_some());
+    let is_h2 = shard.conns[slot as usize]
+        .as_ref()
+        .is_some_and(|conn| conn.h2.is_some());
     if is_h2 {
         settle_h2(shard, slot, plain);
         return;
@@ -1993,7 +2069,10 @@ fn accept_plain(shard: &mut Shard, slot: u32, plain: &[u8]) {
             conn.send_on
                 || conn.out_off < conn.out_buf.len()
                 || !conn.pending_app.is_empty()
-                || conn.tls.as_ref().is_some_and(|tls| !conn.ktls && tls.wants_write())
+                || conn
+                    .tls
+                    .as_ref()
+                    .is_some_and(|tls| !conn.ktls && tls.wants_write())
         });
         if pending {
             if let Some(conn) = shard.conns[slot as usize].as_mut() {
@@ -2034,11 +2113,18 @@ fn settle_h2(shard: &mut Shard, slot: u32, plain: &[u8]) {
         return;
     }
     flush_h2_queue(shard, slot);
-    let idle = shard.conns.get(slot as usize).and_then(|conn| conn.as_ref()).is_some_and(|conn| {
-        conn.h2_live.is_empty()
-            && conn.h2_queue.is_empty()
-            && conn.h2.as_ref().is_some_and(|h2| !h2.busy() && h2.can_reuse())
-    });
+    let idle = shard
+        .conns
+        .get(slot as usize)
+        .and_then(|conn| conn.as_ref())
+        .is_some_and(|conn| {
+            conn.h2_live.is_empty()
+                && conn.h2_queue.is_empty()
+                && conn
+                    .h2
+                    .as_ref()
+                    .is_some_and(|h2| !h2.busy() && h2.can_reuse())
+        });
     if !idle {
         for reply in held {
             let _ = reply.reply.send(reply.result);
@@ -2052,7 +2138,10 @@ fn settle_h2(shard: &mut Shard, slot: u32, plain: &[u8]) {
         conn.send_on
             || conn.out_off < conn.out_buf.len()
             || !conn.pending_app.is_empty()
-            || conn.tls.as_ref().is_some_and(|tls| !conn.ktls && tls.wants_write())
+            || conn
+                .tls
+                .as_ref()
+                .is_some_and(|tls| !conn.ktls && tls.wants_write())
     });
     if pending {
         if let Some(conn) = shard.conns[slot as usize].as_mut() {
@@ -2064,7 +2153,11 @@ fn settle_h2(shard: &mut Shard, slot: u32, plain: &[u8]) {
     }
 }
 
-fn take_h2_reply(shard: &mut Shard, slot: u32, stream: crate::h2::FinishedStream) -> Option<HeldReply> {
+fn take_h2_reply(
+    shard: &mut Shard,
+    slot: u32,
+    stream: crate::h2::FinishedStream,
+) -> Option<HeldReply> {
     let Some((live, host)) = ({
         let Some(conn) = shard.conns[slot as usize].as_mut() else {
             return None;
@@ -2097,7 +2190,7 @@ fn take_h2_reply(shard: &mut Shard, slot: u32, stream: crate::h2::FinishedStream
             pdf: None,
             js_result: None,
             truncated: stream.truncated,
-        ..FetchedPage::default()
+            ..FetchedPage::default()
         })
     };
     Some(HeldReply {
@@ -2120,25 +2213,26 @@ fn finish_page(shard: &mut Shard, slot: u32, replaced: Option<Vec<u8>>) {
     let Some(conn) = shard.conns[slot as usize].as_mut() else {
         return;
     };
-    let (status, headers, mut body, early, protocol_reuse, truncated) = if let Some(h2) = conn.h2.as_ref() {
-        (
-            h2.status,
-            h2.headers.clone(),
-            h2.body.clone(),
-            Vec::new(),
-            h2.can_reuse() && !h2.truncated,
-            h2.truncated,
-        )
-    } else {
-        (
-            conn.http.status,
-            conn.http.headers.clone(),
-            conn.http.decoded.clone(),
-            conn.http.early_links.clone(),
-            conn.http.reusable(),
-            conn.http.truncated,
-        )
-    };
+    let (status, headers, mut body, early, protocol_reuse, truncated) =
+        if let Some(h2) = conn.h2.as_ref() {
+            (
+                h2.status,
+                h2.headers.clone(),
+                h2.body.clone(),
+                Vec::new(),
+                h2.can_reuse() && !h2.truncated,
+                h2.truncated,
+            )
+        } else {
+            (
+                conn.http.status,
+                conn.http.headers.clone(),
+                conn.http.decoded.clone(),
+                conn.http.early_links.clone(),
+                conn.http.reusable(),
+                conn.http.truncated,
+            )
+        };
     if let Some(body2) = replaced {
         body = body2;
     }
@@ -2292,7 +2386,11 @@ fn reap_timeouts(shard: &mut Shard) {
         })
         .collect();
     for slot in expired {
-        fail(shard, slot, io::Error::new(io::ErrorKind::TimedOut, "page timeout"));
+        fail(
+            shard,
+            slot,
+            io::Error::new(io::ErrorKind::TimedOut, "page timeout"),
+        );
     }
 }
 
@@ -2331,4 +2429,3 @@ fn buffer_id(flags: u32) -> Option<u16> {
         None
     }
 }
-

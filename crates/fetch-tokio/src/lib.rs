@@ -1,10 +1,12 @@
 //! Tokio + hyper fallback. Same [`Fetcher`] contract as the io_uring engine,
 //! used off Linux and when a ring submission fails.
 
-use base64::Engine;
 use async_trait::async_trait;
+use base64::Engine;
 use bytes::Bytes;
-use crawl4rs_core::{header_value, redirect_location, CrawlError, FetchRequest, FetchedPage, Fetcher};
+use crawl4rs_core::{
+    CrawlError, FetchRequest, FetchedPage, Fetcher, header_value, redirect_location,
+};
 use crawl4rs_html::decode_full;
 use http_body_util::{BodyExt, Full};
 use hyper::Request;
@@ -66,7 +68,8 @@ impl Fetcher for TokioFetcher {
                             ..crawl4rs_core::Cookie::default()
                         });
                     }
-                    req.headers.retain(|(name, _)| !name.eq_ignore_ascii_case("cookie"));
+                    req.headers
+                        .retain(|(name, _)| !name.eq_ignore_ascii_case("cookie"));
                     if !req.cookies.is_empty() {
                         let cookie = req
                             .cookies
@@ -166,7 +169,10 @@ fn page_from(
 
 async fn proxy_once(req: &FetchRequest, url: &str) -> Result<FetchedPage, CrawlError> {
     let target = url::Url::parse(url).map_err(|err| CrawlError::InvalidUrl(err.to_string()))?;
-    let proxy = req.proxy.as_ref().ok_or_else(|| CrawlError::fetch("missing proxy"))?;
+    let proxy = req
+        .proxy
+        .as_ref()
+        .ok_or_else(|| CrawlError::fetch("missing proxy"))?;
     let (host, port) = proxy_addr(&proxy.server)?;
     let mut stream = tokio::net::TcpStream::connect((host.as_str(), port))
         .await
@@ -175,9 +181,13 @@ async fn proxy_once(req: &FetchRequest, url: &str) -> Result<FetchedPage, CrawlE
     if target.scheme() == "https" {
         let host = target.host_str().unwrap_or("");
         let port = target.port_or_known_default().unwrap_or(443);
-        let connect = format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n{auth}\r\n");
+        let connect =
+            format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n{auth}\r\n");
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        stream.write_all(connect.as_bytes()).await.map_err(CrawlError::Io)?;
+        stream
+            .write_all(connect.as_bytes())
+            .await
+            .map_err(CrawlError::Io)?;
         let mut buf = Vec::new();
         let mut tmp = [0u8; 1024];
         loop {
@@ -216,10 +226,15 @@ fn proxy_tls() -> rustls::ClientConfig {
 }
 
 fn proxy_addr(server: &str) -> Result<(String, u16), CrawlError> {
-    let trimmed = server.trim().trim_start_matches("http://").trim_start_matches("https://");
+    let trimmed = server
+        .trim()
+        .trim_start_matches("http://")
+        .trim_start_matches("https://");
     let trimmed = trimmed.split('/').next().unwrap_or(trimmed);
     let (host, port) = trimmed.rsplit_once(':').unwrap_or((trimmed, "80"));
-    let port = port.parse().map_err(|_| CrawlError::fetch("bad proxy port"))?;
+    let port = port
+        .parse()
+        .map_err(|_| CrawlError::fetch("bad proxy port"))?;
     Ok((host.to_string(), port))
 }
 
@@ -233,7 +248,12 @@ fn proxy_authorization(proxy: &crawl4rs_core::ProxyConfig) -> String {
     }
 }
 
-async fn exchange<S>(mut stream: S, req: &FetchRequest, target: &url::Url, absolute: bool) -> Result<FetchedPage, CrawlError>
+async fn exchange<S>(
+    mut stream: S,
+    req: &FetchRequest,
+    target: &url::Url,
+    absolute: bool,
+) -> Result<FetchedPage, CrawlError>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -267,7 +287,10 @@ where
         head.push_str("\r\n");
     }
     head.push_str("\r\n");
-    stream.write_all(head.as_bytes()).await.map_err(CrawlError::Io)?;
+    stream
+        .write_all(head.as_bytes())
+        .await
+        .map_err(CrawlError::Io)?;
     if !req.body.is_empty() {
         stream.write_all(&req.body).await.map_err(CrawlError::Io)?;
     }
@@ -288,7 +311,11 @@ where
     }
     let split = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap_or(0);
     let header_bytes = if split == 0 { &buf[..] } else { &buf[..split] };
-    let body = if split == 0 { Vec::new() } else { buf[split + 4..].to_vec() };
+    let body = if split == 0 {
+        Vec::new()
+    } else {
+        buf[split + 4..].to_vec()
+    };
     let header_text = String::from_utf8_lossy(header_bytes);
     let mut lines = header_text.lines();
     let status = lines

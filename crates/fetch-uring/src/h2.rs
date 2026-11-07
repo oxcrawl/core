@@ -127,7 +127,10 @@ impl H2Machine {
     }
 
     fn inflight(&self) -> usize {
-        self.streams.values().filter(|stream| !stream.stream_done).count()
+        self.streams
+            .values()
+            .filter(|stream| !stream.stream_done)
+            .count()
     }
 
     /// The connection can be parked: preface sent, no incomplete stream, no error.
@@ -136,15 +139,21 @@ impl H2Machine {
             && self.conn_error.is_none()
             && !self.goaway
             && self.next_stream < 0x7fff_ffff
-            && self.streams.values().all(|stream| {
-                stream.stream_done && stream.error.is_none() && stream.status != 0
-            })
+            && self
+                .streams
+                .values()
+                .all(|stream| stream.stream_done && stream.error.is_none() && stream.status != 0)
     }
 
     /// Bytes for the next request. The first call on a connection includes the
     /// preface, SETTINGS, and a connection-level WINDOW_UPDATE. Later calls
     /// only send HEADERS on the next odd stream id.
-    pub fn request_bytes(&mut self, url: &url::Url, ua: &str, extra: &[(String, String)]) -> Vec<u8> {
+    pub fn request_bytes(
+        &mut self,
+        url: &url::Url,
+        ua: &str,
+        extra: &[(String, String)],
+    ) -> Vec<u8> {
         if self.goaway || self.conn_error.is_some() {
             self.conn_error = Some("http2 connection is going away".into());
             return Vec::new();
@@ -394,7 +403,10 @@ impl H2Machine {
             if hop_by_hop(name) {
                 continue;
             }
-            owned.push((name.as_bytes().to_ascii_lowercase(), value.as_bytes().to_vec()));
+            owned.push((
+                name.as_bytes().to_ascii_lowercase(),
+                value.as_bytes().to_vec(),
+            ));
         }
         self.encoder
             .encode(owned.iter().map(|(k, v)| (k.as_slice(), v.as_slice())))
@@ -484,7 +496,8 @@ impl H2Machine {
         let Some(state) = self.streams.get_mut(&stream) else {
             return;
         };
-        if state.body_decoded || !state.stream_done || !state.headers_done || state.error.is_some() {
+        if state.body_decoded || !state.stream_done || !state.headers_done || state.error.is_some()
+        {
             return;
         }
         state.body_decoded = true;
@@ -559,8 +572,8 @@ fn data_block(flags: u8, payload: &[u8]) -> Option<&[u8]> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use flate2::write::GzEncoder;
     use flate2::Compression;
+    use flate2::write::GzEncoder;
     use std::io::Write;
 
     fn frames_of(bytes: &[u8]) -> Vec<(u8, u32)> {
@@ -582,7 +595,13 @@ mod tests {
         out
     }
 
-    fn respond(machine: &mut H2Machine, status: &str, headers: &[(&[u8], &[u8])], body: &[u8], end_on_headers: bool) {
+    fn respond(
+        machine: &mut H2Machine,
+        status: &str,
+        headers: &[(&[u8], &[u8])],
+        body: &[u8],
+        end_on_headers: bool,
+    ) {
         let mut encoder = Encoder::new();
         let mut pairs: Vec<(&[u8], &[u8])> = vec![(b":status", status.as_bytes())];
         pairs.extend_from_slice(headers);
@@ -772,12 +791,20 @@ mod tests {
         let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
         enc.write_all(b"gzip-body").unwrap();
         let gz = enc.finish().unwrap();
-        respond(&mut machine, "200", &[(b"content-encoding", b"gzip")], &gz, false);
+        respond(
+            &mut machine,
+            "200",
+            &[(b"content-encoding", b"gzip")],
+            &gz,
+            false,
+        );
         assert_eq!(machine.status, 200);
         assert_eq!(machine.body, b"gzip-body");
-        assert!(machine
-            .headers
-            .iter()
-            .any(|(k, v)| k == "content-encoding" && v == "gzip"));
+        assert!(
+            machine
+                .headers
+                .iter()
+                .any(|(k, v)| k == "content-encoding" && v == "gzip")
+        );
     }
 }

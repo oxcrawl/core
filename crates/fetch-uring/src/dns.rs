@@ -50,7 +50,11 @@ pub async fn lookup_with(host: &str, port: u16, public_resolvers: bool) -> Optio
     let mut buf = [0u8; 1500];
     while started.elapsed() < Duration::from_millis(400) {
         let left = Duration::from_millis(400).saturating_sub(started.elapsed());
-        let wait = if saw_v4 { left.min(Duration::from_millis(10)) } else { left };
+        let wait = if saw_v4 {
+            left.min(Duration::from_millis(10))
+        } else {
+            left
+        };
         if wait.is_zero() {
             break;
         }
@@ -97,11 +101,7 @@ pub async fn lookup_with(host: &str, port: u16, public_resolvers: bool) -> Optio
     if !public_resolvers {
         addrs.retain(|addr| crawl4rs_core::socket_is_public(*addr));
     }
-    if addrs.is_empty() {
-        None
-    } else {
-        Some(addrs)
-    }
+    if addrs.is_empty() { None } else { Some(addrs) }
 }
 
 /// System resolver, then public resolvers when `public_resolvers` is set.
@@ -263,7 +263,10 @@ mod tests {
         pkt.extend_from_slice(&1u16.to_be_bytes());
         pkt.extend_from_slice(&60u32.to_be_bytes());
         pkt.extend_from_slice(&16u16.to_be_bytes());
-        pkt.extend_from_slice(&[0x26, 0x06, 0x28, 0x00, 0x02, 0x20, 0x00, 0x01, 0x02, 0x48, 0x18, 0x93, 0x25, 0xc8, 0x19, 0x46]);
+        pkt.extend_from_slice(&[
+            0x26, 0x06, 0x28, 0x00, 0x02, 0x20, 0x00, 0x01, 0x02, 0x48, 0x18, 0x93, 0x25, 0xc8,
+            0x19, 0x46,
+        ]);
         let ips = parse_answers(&pkt, &[0x1234]).unwrap();
         assert_eq!(ips[0], IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)));
         assert!(ips[1].is_ipv6());

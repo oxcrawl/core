@@ -10,7 +10,7 @@ mod spill;
 mod window;
 
 pub use adaptive::adaptive_crawl;
-pub use deep::{deep_crawl, Checkpoint};
+pub use deep::{Checkpoint, deep_crawl};
 pub use limit::TokenLimiter;
-pub use robots::{parse_robots, RobotsCache, RobotsTxt};
+pub use robots::{RobotsCache, RobotsTxt, parse_robots};
 pub use seed::seed_sitemaps;

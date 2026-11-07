@@ -232,7 +232,7 @@ async fn request_page(
         pdf: None,
         js_result: None,
         truncated,
-    ..FetchedPage::default()
+        ..FetchedPage::default()
     })
 }
 

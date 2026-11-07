@@ -23,21 +23,24 @@ pub fn parse_robots(body: &str) -> RobotsTxt {
     let mut delays = Vec::new();
     let mut agents: Vec<String> = Vec::new();
     let mut rules = Vec::new();
-    let flush = |agents: &mut Vec<String>, rules: &mut Vec<Rule>, groups: &mut Vec<(String, Vec<Rule>)>| {
-        if agents.is_empty() {
-            return;
-        }
-        for agent in agents.drain(..) {
-            groups.push((agent, rules.clone()));
-        }
-        rules.clear();
-    };
+    let flush =
+        |agents: &mut Vec<String>, rules: &mut Vec<Rule>, groups: &mut Vec<(String, Vec<Rule>)>| {
+            if agents.is_empty() {
+                return;
+            }
+            for agent in agents.drain(..) {
+                groups.push((agent, rules.clone()));
+            }
+            rules.clear();
+        };
     for line in body.lines() {
         let line = line.split('#').next().unwrap_or("").trim();
         if line.is_empty() {
             continue;
         }
-        let Some((key, value)) = line.split_once(':') else { continue };
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
         let key = key.trim();
         let value = value.trim();
         if key.eq_ignore_ascii_case("user-agent") {
@@ -46,9 +49,15 @@ pub fn parse_robots(body: &str) -> RobotsTxt {
             }
             agents.push(value.to_ascii_lowercase());
         } else if key.eq_ignore_ascii_case("allow") {
-            rules.push(Rule { allow: true, path: value.to_string() });
+            rules.push(Rule {
+                allow: true,
+                path: value.to_string(),
+            });
         } else if key.eq_ignore_ascii_case("disallow") {
-            rules.push(Rule { allow: false, path: value.to_string() });
+            rules.push(Rule {
+                allow: false,
+                path: value.to_string(),
+            });
         } else if key.eq_ignore_ascii_case("crawl-delay") {
             if let Ok(secs) = value.parse::<f64>() {
                 let agent = agents.last().cloned().unwrap_or_else(|| "*".into());
@@ -76,7 +85,10 @@ impl RobotsTxt {
             if path.starts_with(&rule.path) {
                 let replace = match winner {
                     None => true,
-                    Some(prev) => rule.path.len() > prev.path.len() || (rule.path.len() == prev.path.len() && rule.allow && !prev.allow),
+                    Some(prev) => {
+                        rule.path.len() > prev.path.len()
+                            || (rule.path.len() == prev.path.len() && rule.allow && !prev.allow)
+                    }
                 };
                 if replace {
                     winner = Some(rule);
@@ -109,7 +121,11 @@ impl RobotsTxt {
             if agent.is_empty() || agent == "*" || !ua.contains(agent.as_str()) {
                 continue;
             }
-            if chrome && (agent == "safari" || agent.starts_with("safari/") || agent.starts_with("safari ")) {
+            if chrome
+                && (agent == "safari"
+                    || agent.starts_with("safari/")
+                    || agent.starts_with("safari "))
+            {
                 continue;
             }
             let replace = best
@@ -254,9 +270,7 @@ mod tests {
 
     #[test]
     fn longest_rule_wins() {
-        let txt = parse_robots(
-            "User-agent: *\nDisallow: /private\nAllow: /private/public\n",
-        );
+        let txt = parse_robots("User-agent: *\nDisallow: /private\nAllow: /private/public\n");
         assert!(!txt.allowed("Crawl4rs", "/private/a"));
         assert!(txt.allowed("Crawl4rs", "/private/public/x"));
         assert!(txt.allowed("Crawl4rs", "/open"));

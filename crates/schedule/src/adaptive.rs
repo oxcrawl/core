@@ -1,5 +1,5 @@
-use crawl4rs_core::{CrawlerRunConfig, Pipeline};
 use crawl4rs_core::CrawlResult;
+use crawl4rs_core::{CrawlerRunConfig, Pipeline};
 use crawl4rs_simd::dot_f32;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use tokio::task::JoinHandle;
@@ -12,7 +12,11 @@ struct Started {
     url: String,
 }
 
-pub async fn adaptive_crawl(pipeline: &Pipeline, start: &str, cfg: CrawlerRunConfig) -> Vec<CrawlResult> {
+pub async fn adaptive_crawl(
+    pipeline: &Pipeline,
+    start: &str,
+    cfg: CrawlerRunConfig,
+) -> Vec<CrawlResult> {
     let adaptive = cfg.adaptive.clone().unwrap_or_default();
     let query_terms = terms(&adaptive.query);
     let mut seen_terms: HashSet<String> = HashSet::new();
@@ -36,9 +40,13 @@ pub async fn adaptive_crawl(pipeline: &Pipeline, start: &str, cfg: CrawlerRunCon
             break;
         }
         let cap = pipeline.memory.limit().max(1).min(SCORE_WINDOW);
-        while results.len() + inflight.len() + finished.len() < adaptive.max_pages && inflight.len() < cap {
+        while results.len() + inflight.len() + finished.len() < adaptive.max_pages
+            && inflight.len() < cap
+        {
             frontier.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-            let Some((url, _)) = frontier.pop() else { break };
+            let Some((url, _)) = frontier.pop() else {
+                break;
+            };
             if !visited.insert(url.clone()) {
                 continue;
             }

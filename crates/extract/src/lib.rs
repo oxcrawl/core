@@ -6,9 +6,9 @@ use crawl4rs_core::{
     CrawlError, CrawlerRunConfig, CssSchema, ExtractionMode, Extractor, LlmClient, ProcessedPage,
     XPathSchema,
 };
-use crawl4rs_html::{tokenize, Tok};
+use crawl4rs_html::{Tok, tokenize};
 use scraper::{Html, Selector};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::sync::Arc;
 
 pub struct StrategyExtractor {
@@ -58,7 +58,13 @@ impl Extractor for StrategyExtractor {
                 } else {
                     &page.markdown.fit
                 };
-                let chunks = chunk_source(source, *chunk_words, *overlap_words, chunking, chunk_pattern);
+                let chunks = chunk_source(
+                    source,
+                    *chunk_words,
+                    *overlap_words,
+                    chunking,
+                    chunk_pattern,
+                );
                 let mut rows = Vec::new();
                 for chunk in chunks {
                     let mut prompt = format!("{instruction}\n\n{chunk}");
@@ -71,12 +77,17 @@ impl Extractor for StrategyExtractor {
                 }
                 Ok(Some(Value::Array(rows)))
             }
-            ExtractionMode::Regex { patterns, custom, input } => {
+            ExtractionMode::Regex {
+                patterns,
+                custom,
+                input,
+            } => {
                 let source = regex_source(page, html, *input);
                 let patterns = patterns.clone();
                 let custom = custom.clone();
                 Ok(Some(
-                    crawl4rs_core::run_cpu(move || extract_regex(&source, &patterns, &custom)).await,
+                    crawl4rs_core::run_cpu(move || extract_regex(&source, &patterns, &custom))
+                        .await,
                 ))
             }
         }
@@ -85,7 +96,11 @@ impl Extractor for StrategyExtractor {
 
 pub fn extract_css(html: &str, schema: &CssSchema) -> Value {
     let doc = Html::parse_document(html);
-    let selector = if schema.base_selector.is_empty() { "html" } else { schema.base_selector.as_str() };
+    let selector = if schema.base_selector.is_empty() {
+        "html"
+    } else {
+        schema.base_selector.as_str()
+    };
     let Ok(base) = Selector::parse(selector) else {
         return json!({"error": "bad base selector", "name": schema.name});
     };
@@ -98,7 +113,10 @@ pub fn extract_css(html: &str, schema: &CssSchema) -> Value {
     json!({"name": schema.name, "items": rows})
 }
 
-fn read_css_fields(node: scraper::ElementRef<'_>, fields: &[crawl4rs_core::CssField]) -> serde_json::Map<String, Value> {
+fn read_css_fields(
+    node: scraper::ElementRef<'_>,
+    fields: &[crawl4rs_core::CssField],
+) -> serde_json::Map<String, Value> {
     let mut row = serde_json::Map::new();
     for field in fields {
         row.insert(field.name.clone(), css_value(node, field));
@@ -117,7 +135,12 @@ fn css_value(node: scraper::ElementRef<'_>, field: &crawl4rs_core::CssField) -> 
         }
     };
     match field.kind {
-        FieldType::List => Value::Array(selected.iter().map(|el| Value::String(field_text(*el, field.attr.as_deref()))).collect()),
+        FieldType::List => Value::Array(
+            selected
+                .iter()
+                .map(|el| Value::String(field_text(*el, field.attr.as_deref())))
+                .collect(),
+        ),
         FieldType::Nested => selected
             .first()
             .map(|el| Value::Object(read_css_fields(*el, &field.fields)))
@@ -130,12 +153,18 @@ fn css_value(node: scraper::ElementRef<'_>, field: &crawl4rs_core::CssField) -> 
         ),
         FieldType::Html => Value::String(selected.first().map(|el| el.html()).unwrap_or_default()),
         FieldType::Regex => {
-            let text = selected.first().map(|el| field_text(*el, field.attr.as_deref())).unwrap_or_default();
+            let text = selected
+                .first()
+                .map(|el| field_text(*el, field.attr.as_deref()))
+                .unwrap_or_default();
             Value::String(apply_pattern(&text, field.pattern.as_deref()))
         }
-        FieldType::Attribute | FieldType::Text => {
-            Value::String(selected.first().map(|el| field_text(*el, field.attr.as_deref())).unwrap_or_default())
-        }
+        FieldType::Attribute | FieldType::Text => Value::String(
+            selected
+                .first()
+                .map(|el| field_text(*el, field.attr.as_deref()))
+                .unwrap_or_default(),
+        ),
     }
 }
 
@@ -154,7 +183,9 @@ fn apply_pattern(text: &str, pattern: Option<&str>) -> String {
     let Ok(re) = regex::Regex::new(pattern) else {
         return String::new();
     };
-    re.find(text).map(|m| m.as_str().to_string()).unwrap_or_default()
+    re.find(text)
+        .map(|m| m.as_str().to_string())
+        .unwrap_or_default()
 }
 
 pub fn extract_xpath(html: &str, schema: &XPathSchema) -> Value {
@@ -210,14 +241,23 @@ fn xpath_value(dom: &Dom, node: &Node, field: &crawl4rs_core::XPathField) -> Val
                 Value::Object(row)
             })
             .unwrap_or(Value::Null),
-        FieldType::List | FieldType::Text | FieldType::Attribute | FieldType::Html | FieldType::Regex => {
+        FieldType::List
+        | FieldType::Text
+        | FieldType::Attribute
+        | FieldType::Html
+        | FieldType::Regex => {
             let values: Vec<Value> = nodes
                 .iter()
                 .map(|child| {
                     let text = if field.kind == FieldType::Html {
                         node_html(child)
                     } else if let Some(attr) = field.attr.as_ref().or(attr_from_expr.as_ref()) {
-                        child.attrs.iter().find(|(k, _)| k == attr).map(|(_, v)| v.clone()).unwrap_or_default()
+                        child
+                            .attrs
+                            .iter()
+                            .find(|(k, _)| k == attr)
+                            .map(|(_, v)| v.clone())
+                            .unwrap_or_default()
                     } else {
                         let mut text = String::new();
                         collect_text(child, &mut text);
@@ -233,7 +273,10 @@ fn xpath_value(dom: &Dom, node: &Node, field: &crawl4rs_core::XPathField) -> Val
             if matches!(field.kind, FieldType::List) || values.len() != 1 {
                 Value::Array(values)
             } else {
-                values.into_iter().next().unwrap_or(Value::String(String::new()))
+                values
+                    .into_iter()
+                    .next()
+                    .unwrap_or(Value::String(String::new()))
             }
         }
     }
@@ -263,10 +306,17 @@ impl Dom {
         let mut stack: Vec<Node> = Vec::new();
         for tok in toks {
             match tok {
-                Tok::Start { name, attrs, self_closing } => {
+                Tok::Start {
+                    name,
+                    attrs,
+                    self_closing,
+                } => {
                     let node = Node {
                         tag: name.to_ascii_lowercase(),
-                        attrs: attrs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+                        attrs: attrs
+                            .iter()
+                            .map(|(k, v)| (k.to_string(), v.to_string()))
+                            .collect(),
                         children: Vec::new(),
                         text: String::new(),
                     };
@@ -386,7 +436,13 @@ fn split_steps(path: &str) -> Vec<String> {
     steps
 }
 
-fn collect_descendants<'a>(node: &'a Node, tag: &str, key: Option<&str>, val: Option<&str>, out: &mut Vec<&'a Node>) {
+fn collect_descendants<'a>(
+    node: &'a Node,
+    tag: &str,
+    key: Option<&str>,
+    val: Option<&str>,
+    out: &mut Vec<&'a Node>,
+) {
     if node.tag == tag && pred_ok(node, key, val) {
         out.push(node);
     }
@@ -402,7 +458,9 @@ fn parse_step(path: &str) -> Result<(String, Option<String>, Option<String>), St
         let tag = path[..start].to_string();
         let rest = &path[start + 2..];
         let rest = rest.trim_end_matches(']');
-        let (k, v) = rest.split_once('=').ok_or_else(|| format!("unsupported xpath {path}"))?;
+        let (k, v) = rest
+            .split_once('=')
+            .ok_or_else(|| format!("unsupported xpath {path}"))?;
         let v = v.trim().trim_matches('\'').trim_matches('"').to_string();
         Ok((tag, Some(k.to_string()), Some(v)))
     } else if path.is_empty() {
@@ -435,7 +493,10 @@ fn push_child(stack: &mut Vec<Node>, roots: &mut Vec<Node>, node: Node) {
 }
 
 fn is_void(tag: &str) -> bool {
-    matches!(tag, "br" | "img" | "meta" | "input" | "hr" | "link" | "source")
+    matches!(
+        tag,
+        "br" | "img" | "meta" | "input" | "hr" | "link" | "source"
+    )
 }
 
 fn chunk_source(
@@ -454,19 +515,34 @@ fn chunk_source(
             let Ok(re) = regex::Regex::new(pattern) else {
                 return vec![text.to_string()];
             };
-            let parts: Vec<String> = re.split(text).map(|part| part.trim().to_string()).filter(|part| !part.is_empty()).collect();
-            if parts.is_empty() { vec![text.to_string()] } else { parts }
+            let parts: Vec<String> = re
+                .split(text)
+                .map(|part| part.trim().to_string())
+                .filter(|part| !part.is_empty())
+                .collect();
+            if parts.is_empty() {
+                vec![text.to_string()]
+            } else {
+                parts
+            }
         }
         crawl4rs_core::ChunkKind::Words => chunk_words_overlap(text, size, overlap),
     }
 }
 
 fn chunk_sentences(text: &str, size: usize) -> Vec<String> {
-    let sentences: Vec<&str> = text.split_inclusive(['.', '!', '?']).map(str::trim).filter(|s| !s.is_empty()).collect();
+    let sentences: Vec<&str> = text
+        .split_inclusive(['.', '!', '?'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
     if sentences.is_empty() {
         return vec![text.to_string()];
     }
-    sentences.chunks(size).map(|chunk| chunk.join(" ")).collect()
+    sentences
+        .chunks(size)
+        .map(|chunk| chunk.join(" "))
+        .collect()
 }
 
 pub fn chunk_words_overlap(text: &str, size: usize, overlap: usize) -> Vec<String> {
@@ -498,11 +574,16 @@ fn check_schema(value: Value, schema: Option<&Value>) -> Value {
         return value;
     };
     let missing = |obj: &serde_json::Map<String, Value>| {
-        required.iter().filter_map(|key| key.as_str()).any(|key| !obj.contains_key(key))
+        required
+            .iter()
+            .filter_map(|key| key.as_str())
+            .any(|key| !obj.contains_key(key))
     };
     let bad = match &value {
         Value::Object(map) => missing(map),
-        Value::Array(items) => items.iter().any(|item| item.as_object().is_some_and(missing)),
+        Value::Array(items) => items
+            .iter()
+            .any(|item| item.as_object().is_some_and(missing)),
         _ => false,
     };
     if !bad {
@@ -515,16 +596,28 @@ fn regex_source(page: &ProcessedPage, html: &str, input: crawl4rs_core::RegexInp
     match input {
         crawl4rs_core::RegexInput::Html => html.to_string(),
         crawl4rs_core::RegexInput::FitHtml => {
-            if page.fit_html.is_empty() { page.cleaned_html.clone() } else { page.fit_html.clone() }
+            if page.fit_html.is_empty() {
+                page.cleaned_html.clone()
+            } else {
+                page.fit_html.clone()
+            }
         }
         crawl4rs_core::RegexInput::Text => page.plain_text.clone(),
         crawl4rs_core::RegexInput::Markdown => {
-            if page.markdown.fit.is_empty() { page.markdown.raw.clone() } else { page.markdown.fit.clone() }
+            if page.markdown.fit.is_empty() {
+                page.markdown.raw.clone()
+            } else {
+                page.markdown.fit.clone()
+            }
         }
     }
 }
 
-fn extract_regex(text: &str, patterns: &[String], custom: &std::collections::BTreeMap<String, String>) -> Value {
+fn extract_regex(
+    text: &str,
+    patterns: &[String],
+    custom: &std::collections::BTreeMap<String, String>,
+) -> Value {
     let mut found = serde_json::Map::new();
     for name in patterns {
         if let Some(pattern) = builtin_pattern(name) {
@@ -541,7 +634,9 @@ fn find_all(text: &str, pattern: &str) -> Vec<Value> {
     let Ok(re) = regex::Regex::new(pattern) else {
         return Vec::new();
     };
-    re.find_iter(text).map(|m| Value::String(m.as_str().to_string())).collect()
+    re.find_iter(text)
+        .map(|m| Value::String(m.as_str().to_string()))
+        .collect()
 }
 
 fn builtin_pattern(name: &str) -> Option<&'static str> {
@@ -553,7 +648,9 @@ fn builtin_pattern(name: &str) -> Option<&'static str> {
         "ipv4" => r"\b(?:[0-9]{1,3}\.){3}[0-9]{1,3}\b",
         "date_iso" => r"\b[0-9]{4}-[0-9]{2}-[0-9]{2}\b",
         "currency" => r"[$€£]\s?[0-9]{1,3}(?:,[0-9]{3})*(?:\.[0-9]{2})?",
-        "uuid" => r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b",
+        "uuid" => {
+            r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
+        }
         "hashtag" => r"#[A-Za-z0-9_]+",
         _ => return None,
     })
@@ -565,10 +662,7 @@ pub fn chunk_words_str(text: &str, size: usize) -> Vec<String> {
     if words.is_empty() {
         return vec![String::new()];
     }
-    words
-        .chunks(size)
-        .map(|chunk| chunk.join(" "))
-        .collect()
+    words.chunks(size).map(|chunk| chunk.join(" ")).collect()
 }
 
 pub fn parse_llm_json(text: &str) -> Value {

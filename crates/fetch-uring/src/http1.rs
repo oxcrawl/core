@@ -1,6 +1,6 @@
 use crawl4rs_core::MAX_BODY_BYTES;
 use crawl4rs_html::{BrotliDecoder, ZstdDecoder};
-use crawl4rs_simd::{harvest_urls, parse_response_head, HttpVersion};
+use crawl4rs_simd::{HttpVersion, harvest_urls, parse_response_head};
 use flate2::write::{DeflateDecoder, GzDecoder};
 use std::io::Write;
 
@@ -137,7 +137,10 @@ impl Http1 {
         } else {
             Coding::Identity
         };
-        let te = self.header("transfer-encoding").unwrap_or("").to_ascii_lowercase();
+        let te = self
+            .header("transfer-encoding")
+            .unwrap_or("")
+            .to_ascii_lowercase();
         if te.contains("chunked") {
             self.mode = BodyMode::Chunked;
             return;
@@ -267,10 +270,14 @@ impl Http1 {
                 self.decoded.extend_from_slice(&produced);
             }
         }
-        let start = self.decoded.len().saturating_sub(plain.len().saturating_add(64));
+        let start = self
+            .decoded
+            .len()
+            .saturating_sub(plain.len().saturating_add(64));
         if self.prefetch {
             let slice = &self.decoded[start..];
-            self.early_links.extend(harvest_urls(slice, &mut self.carry));
+            self.early_links
+                .extend(harvest_urls(slice, &mut self.carry));
         }
         self.clip();
     }
@@ -293,7 +300,8 @@ impl Http1 {
                 }
             }
             Coding::Deflate(dec) => {
-                if let Ok(finished) = std::mem::replace(dec, DeflateDecoder::new(Vec::new())).finish()
+                if let Ok(finished) =
+                    std::mem::replace(dec, DeflateDecoder::new(Vec::new())).finish()
                 {
                     if finished.len() > self.emitted {
                         self.decoded.extend_from_slice(&finished[self.emitted..]);
@@ -313,7 +321,8 @@ impl Http1 {
             Coding::Identity => {}
         }
         if self.prefetch {
-            self.early_links.extend(harvest_urls(&self.decoded, &mut self.carry));
+            self.early_links
+                .extend(harvest_urls(&self.decoded, &mut self.carry));
         }
         self.clip();
     }
@@ -322,7 +331,11 @@ impl Http1 {
 fn connection_reusable(version: HttpVersion, headers: &[(String, String)]) -> bool {
     let mut keep = false;
     let mut close = false;
-    if let Some(value) = headers.iter().find(|(name, _)| name == "connection").map(|(_, value)| value) {
+    if let Some(value) = headers
+        .iter()
+        .find(|(name, _)| name == "connection")
+        .map(|(_, value)| value)
+    {
         for part in value.split(',') {
             let part = part.trim();
             if part.eq_ignore_ascii_case("close") {
@@ -343,7 +356,13 @@ fn find_crlf(buf: &[u8]) -> Option<usize> {
     buf.windows(2).position(|w| w == b"\r\n")
 }
 
-pub fn build_request(url: &url::Url, ua: &str, extra: &[(String, String)], method: &str, body: &[u8]) -> Vec<u8> {
+pub fn build_request(
+    url: &url::Url,
+    ua: &str,
+    extra: &[(String, String)],
+    method: &str,
+    body: &[u8],
+) -> Vec<u8> {
     let mut path = url.path().to_string();
     if path.is_empty() {
         path = "/".into();
@@ -427,7 +446,8 @@ mod tests {
 
     #[test]
     fn http10_keep_alive_is_reusable() {
-        let http = push(b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok");
+        let http =
+            push(b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok");
         assert!(http.reusable());
         assert_eq!(http.decoded, b"ok");
     }

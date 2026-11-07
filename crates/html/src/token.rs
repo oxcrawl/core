@@ -222,7 +222,8 @@ mod tests {
 
     #[test]
     fn script_and_style_bodies_are_not_markup() {
-        let toks = tokenize("<p>a</p><script>if (a < b) { }</script><style>a < b {}</style><p>槟城</p>");
+        let toks =
+            tokenize("<p>a</p><script>if (a < b) { }</script><style>a < b {}</style><p>槟城</p>");
         let texts: Vec<&str> = toks
             .iter()
             .filter_map(|tok| match tok {
