@@ -3,8 +3,8 @@
 
 use crawl4rs::Crawler;
 use crawl4rs_control::{
-    BlobStore, CrawlEvent, CrawlHeader, CrawlProgress, Frontier, FrontierItem, JobStore,
-    StoredPage, partition_of,
+    BlobStore, CrawlEvent, CrawlHeader, CrawlProgress, CrawlSummary, Frontier, FrontierItem,
+    JobStore, StoredPage, partition_of,
 };
 use crawl4rs_core::{
     ArtifactRef, CrawlResult, CrawlerRunConfig, FetchMode, LinkSet, PageDocument, artifact_key,
@@ -194,6 +194,8 @@ impl CrawlService {
                 idempotency_key,
                 webhook_url: webhook_url.clone(),
                 payload_json,
+                created_at: 0,
+                webhook_result: None,
             })
             .await
             .map_err(|err| err.to_string())?;
@@ -255,6 +257,13 @@ impl CrawlService {
         self.jobs.get(id).await.map_err(|err| err.to_string())
     }
 
+    pub async fn list(&self, tenant: &str, limit: i64) -> Result<Vec<CrawlSummary>, String> {
+        self.jobs
+            .list_for_tenant(tenant, limit)
+            .await
+            .map_err(|err| err.to_string())
+    }
+
     pub async fn progress(&self, id: &str) -> Result<Option<CrawlProgress>, String> {
         self.jobs.progress(id).await.map_err(|err| err.to_string())
     }
@@ -296,6 +305,8 @@ impl CrawlService {
                 idempotency_key: None,
                 webhook_url: None,
                 payload_json: "null".into(),
+                created_at: 0,
+                webhook_result: None,
             })
             .await
             .map_err(|err| err.to_string())?;
@@ -613,19 +624,31 @@ impl CrawlService {
         match self.jobs.append_event(crawl_id, kind, &body).await {
             Ok(event) => {
                 self.kick(crawl_id);
-                self.spawn_webhook(webhook, &event);
+                self.spawn_webhook(crawl_id, webhook, &event);
             }
             Err(err) => tracing::debug!(%err, "append event"),
         }
     }
 
-    fn spawn_webhook(&self, url: Option<String>, event: &CrawlEvent) {
+    fn spawn_webhook(&self, crawl_id: &str, url: Option<String>, event: &CrawlEvent) {
         let Some(url) = url else { return };
         let secret = self.webhook_secret.clone();
+        let jobs = Arc::clone(&self.jobs);
+        let id = crawl_id.to_string();
         let body = serde_json::to_vec(event).unwrap_or_default();
         tokio::spawn(async move {
-            if let Err(err) = crawl4rs_control::deliver(&url, secret.as_deref(), &body).await {
-                tracing::debug!(%err, "webhook");
+            let result = match tokio::time::timeout(
+                Duration::from_secs(5),
+                crawl4rs_control::deliver(&url, secret.as_deref(), &body),
+            )
+            .await
+            {
+                Ok(Ok(status)) => status.to_string(),
+                Ok(Err(err)) => err.to_string(),
+                Err(_) => "webhook timed out".to_string(),
+            };
+            if let Err(err) = jobs.set_webhook_result(&id, &result).await {
+                tracing::debug!(%err, "webhook result");
             }
         });
     }

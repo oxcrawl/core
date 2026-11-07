@@ -10,12 +10,13 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use crawl4rs_core::{CrawlResult, CrawlerRunConfig, LlmClient};
+use crawl4rs_control::CrawlSummary;
 use crawl4rs_wire::{
     AdmitOutcome as WireAdmit, AdmitRequest, CrawlView, EventPoll, LegacyJob, LegacyJobCreated,
     LegacyJobRequest, LlmRequest, LlmResponse, PageList, PageRequest, PageResponse, RunRequest,
 };
 use futures_util::stream::unfold;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 #[async_trait]
@@ -36,7 +37,7 @@ pub fn router(state: WorkerState) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/internal/pages", post(pages))
-        .route("/internal/crawls", post(admit))
+        .route("/internal/crawls", get(list_crawls).post(admit))
         .route("/internal/crawls/{id}", get(status))
         .route("/internal/crawls/{id}/pages", get(list_pages))
         .route("/internal/crawls/{id}/events", get(events))
@@ -136,6 +137,36 @@ async fn admit(State(state): State<Arc<WorkerState>>, Json(body): Json<AdmitRequ
             Json(WireAdmit::Existing { crawl_id }).into_response()
         }
         Err(err) => (StatusCode::BAD_REQUEST, err).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct ListQuery {
+    tenant: String,
+    #[serde(default = "default_crawl_limit")]
+    limit: i64,
+}
+
+fn default_crawl_limit() -> i64 {
+    50
+}
+
+#[derive(Serialize)]
+struct CrawlList {
+    crawls: Vec<CrawlSummary>,
+}
+
+/// Tenant list for the gateway. The public site never calls this route.
+async fn list_crawls(
+    State(state): State<Arc<WorkerState>>,
+    Query(query): Query<ListQuery>,
+) -> Response {
+    if query.tenant.trim().is_empty() {
+        return (StatusCode::BAD_REQUEST, "tenant is required").into_response();
+    }
+    match state.service.list(&query.tenant, query.limit).await {
+        Ok(crawls) => Json(CrawlList { crawls }).into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err).into_response(),
     }
 }
 

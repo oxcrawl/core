@@ -271,4 +271,64 @@ mod tests {
         let progress = browser.progress(&crawl_id).await.unwrap().unwrap();
         assert_eq!(progress.remaining, 0);
     }
+
+    #[tokio::test]
+    async fn failed_webhook_is_recorded_and_the_crawl_still_finishes() {
+        let dir = tempfile::tempdir().unwrap();
+        let jobs = crawl4rs_control::SqliteJobs::open(dir.path().join("jobs.sqlite")).unwrap();
+        let blobs = crawl4rs_control::DirBlob::open(dir.path().join("objects")).unwrap();
+        let service = Arc::new(CrawlService::new(
+            Arc::new(Crawler::from_pipeline(pipeline())),
+            Arc::new(jobs),
+            Arc::new(blobs),
+            Arc::new(crawl4rs_control::MemoryFrontier::new()),
+            WorkerRole::All,
+            None,
+        ));
+        let created = service
+            .admit(
+                "acme",
+                vec!["https://example.com/a".into()],
+                CrawlerRunConfig::default(),
+                None,
+                Some("http://1.1.1.1:9/hook".into()),
+            )
+            .await
+            .unwrap();
+        let crawl_id = match created {
+            crate::service::AdmitOutcome::Created { crawl_id }
+            | crate::service::AdmitOutcome::Existing { crawl_id } => crawl_id,
+        };
+        let mut status = String::new();
+        for _ in 0..50 {
+            status = service.header(&crawl_id).await.unwrap().unwrap().status;
+            if status == "done" || status == "failed" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(status, "done");
+        let mut result = None;
+        for _ in 0..70 {
+            result = service
+                .header(&crawl_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .webhook_result;
+            if result.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        let result = result.expect("webhook result");
+        assert!(
+            result.starts_with("webhook") || result.contains("timed"),
+            "{result}"
+        );
+        assert_eq!(
+            service.header(&crawl_id).await.unwrap().unwrap().status,
+            "done"
+        );
+    }
 }

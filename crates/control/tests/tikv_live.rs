@@ -81,6 +81,8 @@ async fn claim_splits_and_one_host_budget_is_shared() {
             idempotency_key: None,
             webhook_url: None,
             payload_json: "null".into(),
+            created_at: 0,
+            webhook_result: None,
         })
         .await
         .expect("insert crawl");
