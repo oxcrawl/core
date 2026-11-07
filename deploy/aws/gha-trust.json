@@ -1,0 +1,24 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Principal": {
+        "Federated": "arn:aws:iam::723743794130:oidc-provider/token.actions.githubusercontent.com"
+      },
+      "Action": "sts:AssumeRoleWithWebIdentity",
+      "Condition": {
+        "StringEquals": {
+          "token.actions.githubusercontent.com:aud": "sts.amazonaws.com"
+        },
+        "StringLike": {
+          "token.actions.githubusercontent.com:sub": [
+            "repo:crawl4rs@353348459/crawl4rs@1443219014:ref:refs/tags/*",
+            "repo:crawl4rs@353348459/crawl4rs-gateway@1448309675:ref:refs/tags/*",
+            "repo:crawl4rs@353348459/crawl4rs-web@1449078466:ref:refs/tags/*"
+          ]
+        }
+      }
+    }
+  ]
+}
