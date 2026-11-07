@@ -1,5 +1,5 @@
 ---
-description: crawl4rs 的 AI 编码必读。Git Flow 管理分支；并行任务各用一个 worktree。合入 main 前 CI 全绿，且速度、延迟、内容、成功率全部超过 Crawl4AI。每次 CI 都要爬 blog.ffgan.com 全站并和原版对比。提交前清掉 rustc 警告。
+description: 日常开发直接在 develop 上做，不为普通改动另开功能分支。提交前清掉 rustc 警告。合入 main 前 CI 全绿，且速度、延迟、内容、成功率全部超过 Crawl4AI。每次 CI 都要爬 blog.ffgan.com 全站并和原版对比。
 alwaysApply: true
 ---
 
@@ -7,35 +7,19 @@ alwaysApply: true
 
 本仓库是 Crawl4AI（unclecode/crawl4ai）的 Rust 实现。下文的「原版」指 Crawl4AI，不是本仓库的上一笔提交。
 
-## 分支：Git Flow
+## 分支
 
-- `main`：发布分支。日常开发不在这里提交。
-- `develop`：集成分支。功能从这里拉出，再合回这里。
-- `feature/<name>`：从 `develop` 拉出，用 PR 合回 `develop`。
-- `release/<version>`：从 `develop` 拉出。达标后合入 `main`，再回合 `develop`。
-- `hotfix/<name>`：从 `main` 拉出。修复后同时合入 `main` 和 `develop`。
-
-只有 `release/*` 和 `hotfix/*` 合入 `main`。功能分支合回 `develop`。不要在 `main` 上开发。
-
-如果还没有 `develop`，先从 `main` 建出 `develop`，再拉 `feature/<name>`。不要另起一条集成分支。
-
-## 并行任务
-
-动手改文件之前先看 `git status`。工作区里如果已经有这次任务没写过的未提交改动，不要在这些文件上接着改，也不要 `reset`、`stash` 或覆盖。那份工作区属于另一个任务。
-
-并行的任务用单独的 git worktree，和自己的分支。分支从正确的 Git Flow 基线拉：功能从 `develop`，热修从 `main`。两个同时进行的任务不要共用同一个检出目录。
-
-已经在 `main` 上的代码，CI 挂了，用 `hotfix/<name>` 修。不要直接在 `main` 上提交，也不要把修复合在别人没提交的功能改动上面。
+日常开发直接在 `develop` 上做：改代码、提交都在这条分支。不要为普通改动另开 `feature/*`，也不要在 `main` 上开发。`main` 只接收已经达标的发布。
 
 ## 提交前
 
 每次提交之前，先清掉 rustc 警告。`cargo build --workspace --locked --all-targets` 和这次要跑的 `cargo test` 都不能再打出 warning。死代码、未使用字段、不必要的 `mut` 都要改掉。不要用 `#[allow(...)]` 把警告藏起来。警告还在就不提交。
 
-## 合入 main 的门槛
+## 合入 main
 
-下面三条都要满足，才能把 `release/*` 或 `hotfix/*` 合入 `main`：
+合入 `main` 前要同时满足：
 
-1. **CI 全部成功。** 仓库里配置的每一项检查都要绿。失败的先修好再合。不跳过，不把失败记成已知问题后合入。
+1. **CI 全部成功。** 失败的先修好再合。不跳过，不把失败记成已知问题后合入。
 2. **四项全部超过原版。** 同一批 URL、同一套运行配置下，和 Crawl4AI 比：速度更快、延迟更低、内容更完整、成功率更高。一项落后就不合。
 3. **失败先修再合。** 爬取失败、对比失败、测试失败，都先修到通过。
 
@@ -45,28 +29,8 @@ alwaysApply: true
 
 每次 CI 都要跑这一项，和 localhost、公开页对比并列。CI 只在 pull request 上跑（合 PR 时），普通 push 不跑。不能删，不能跳过，不能改成只在发版时跑。
 
-全站是 `https://blog.ffgan.com/sitemap.xml` 里的每一个 `<loc>`。用 HTTP、与其他对比相同的 User-Agent、关闭缓存，和原版爬同一份 URL 列表。日志里要有这四项：
-
-- **速度：** 并发抓完整站的耗时。
-- **延迟：** 单页耗时，至少写出中位、平均和 p95。
-- **内容：** 抓到的 Markdown 是否更完整。
-- **成功率：** sitemap 里的页面有没有真正抓到。
+全站是 `https://blog.ffgan.com/sitemap.xml` 里的每一个 `<loc>`。用 HTTP、与其他对比相同的 User-Agent、关闭缓存，和原版爬同一份 URL 列表。日志里要有这四项：速度（并发抓完整站的耗时）、延迟（单页中位、平均、p95）、内容（Markdown 是否更完整）、成功率（sitemap 里的页面有没有真正抓到）。
 
 从首页出发的深爬也要跑，并写明站点地图覆盖了多少页。对比程序没跑完，或 crawl4rs 没抓到 sitemap 里的页面，这一项 CI 失败。
 
 合入 `main` 时，这次全站对比的四项也要超过原版。CI 变绿只说明对比跑完了；四项里有一项落后，仍然不能合。
-
-## 例子
-
-```text
-# 不合要求
-git checkout main && git merge feature/faster-fetch
-# CI 有一项失败，或延迟仍高于 Crawl4AI，仍合入 main
-# 两个任务同时改同一个检出目录，或把 CI 修复合在别人没提交的改动上
-
-# 符合要求
-git checkout develop && git checkout -b feature/faster-fetch
-# PR 合回 develop
-# 发布：release/x.y 上 CI 全绿，四项都超过 Crawl4AI，失败已修完，再 PR 合入 main
-# main 上的 CI 挂了：git worktree add -b hotfix/<name> ../crawl4rs-hotfix main
-```
