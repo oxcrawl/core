@@ -7,7 +7,7 @@ use crawl4rs_control::{
     StoredPage, partition_of,
 };
 use crawl4rs_core::{
-    ArtifactRef, CrawlResult, CrawlerRunConfig, LinkSet, PageDocument, artifact_key,
+    ArtifactRef, CrawlResult, CrawlerRunConfig, FetchMode, LinkSet, PageDocument, artifact_key,
     artifact_owned, cache_scope_for, canonical_http_url, host_name, host_of_url, screen_public_url,
     wants_browser,
 };
@@ -123,7 +123,7 @@ impl CrawlService {
             let document = self.wait_page(&crawl_id, timeout).await?;
             return Ok(FetchOutcome::Page(document));
         }
-        self.role.allows(&cfg)?;
+        self.role.allows(&cfg, lane_of(&cfg))?;
         let browser = wants_browser(&cfg);
         let llm = matches!(cfg.extraction, crawl4rs_core::ExtractionMode::Llm { .. });
         let result = self
@@ -326,10 +326,21 @@ impl CrawlService {
     }
 
     /// Claims partitions for this replica and fetches whatever they hold.
-    pub async fn drain_frontier(self: Arc<Self>, replica: String) {
+    /// A shutdown signal stops new claims. The batch already in flight finishes first.
+    pub async fn drain_frontier(
+        self: Arc<Self>,
+        replica: String,
+        mut shutdown: tokio::sync::watch::Receiver<bool>,
+    ) {
         loop {
+            if *shutdown.borrow() {
+                break;
+            }
             let mut pulled = false;
             for lane in self.role.lanes() {
+                if *shutdown.borrow() {
+                    break;
+                }
                 let partitions = match self.frontier.claim(&replica, lane).await {
                     Ok(partitions) => partitions,
                     Err(err) => {
@@ -344,8 +355,14 @@ impl CrawlService {
                     pulled = true;
                 }
             }
+            if *shutdown.borrow() {
+                break;
+            }
             if !pulled {
-                tokio::time::sleep(Duration::from_millis(200)).await;
+                tokio::select! {
+                    _ = shutdown.changed() => {}
+                    _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+                }
             }
         }
     }
@@ -444,7 +461,10 @@ impl CrawlService {
         prepare_public(&mut cfg, &item.tenant);
         cfg.deep = None;
         cfg.adaptive = None;
-        if let Err(err) = self.role.allows(&cfg) {
+        if item.lane == "browser" {
+            cfg.fetch_mode = FetchMode::Browser;
+        }
+        if let Err(err) = self.role.allows(&cfg, &item.lane) {
             let result = CrawlResult::failure(&item.url, err);
             self.record_page(&item.crawl_id, &item.tenant, false, false, &result)
                 .await;
@@ -458,6 +478,22 @@ impl CrawlService {
             .into_iter()
             .next()
             .unwrap_or_else(|| CrawlResult::failure(&item.url, "no page"));
+        if result.needs_browser && item.lane != "browser" {
+            let mut next = item.clone();
+            next.id = Uuid::new_v4().to_string();
+            next.lane = "browser".to_string();
+            match self.frontier.enqueue(next).await {
+                Ok(()) => {
+                    if let Err(err) = self.jobs.release_item(&item.crawl_id, &item.id).await {
+                        tracing::debug!(%err, "release escalated item");
+                    }
+                    return;
+                }
+                Err(err) => {
+                    tracing::debug!(%err, "enqueue browser lane");
+                }
+            }
+        }
         if retryable(&result, item.attempt) {
             let mut again = item.clone();
             again.attempt += 1;
@@ -775,16 +811,22 @@ fn domain_matches(host: &str, domains: &[String]) -> bool {
 }
 
 fn retryable(result: &CrawlResult, attempt: u32) -> bool {
-    if attempt >= 2 || result.success {
+    if attempt >= 2 || result.success || result.needs_browser {
         return false;
     }
     let message = result.error_message.to_ascii_lowercase();
-    if message.contains("robots") || message.contains("blocked") {
+    if message.contains("robots") {
+        return false;
+    }
+    if matches!(result.status_code, Some(429) | Some(503)) {
+        return true;
+    }
+    if message.contains("blocked") {
         return false;
     }
     matches!(
         result.status_code,
-        None | Some(408) | Some(429) | Some(500) | Some(502) | Some(503) | Some(504)
+        None | Some(408) | Some(500) | Some(502) | Some(504)
     )
 }
 
@@ -792,6 +834,30 @@ fn retryable(result: &CrawlResult, attempt: u32) -> bool {
 mod tests {
     use super::*;
     use crawl4rs_core::Link;
+
+    #[test]
+    fn rate_limits_retry_and_challenges_stay_put() {
+        let mut result = CrawlResult::failure(
+            "https://example.com",
+            "Blocked by anti-bot protection: HTTP 429 Too Many Requests",
+        );
+        result.status_code = Some(429);
+        assert!(retryable(&result, 0));
+        assert!(!retryable(&result, 2));
+        result.status_code = Some(503);
+        result.error_message = "Blocked by anti-bot protection: HTTP 503".into();
+        assert!(retryable(&result, 1));
+        result.status_code = Some(403);
+        result.error_message = "Blocked by anti-bot protection: Cloudflare firewall block".into();
+        assert!(!retryable(&result, 0));
+        result.error_message = "Access denied by robots.txt".into();
+        assert!(!retryable(&result, 0));
+        result.needs_browser = true;
+        result.status_code = Some(503);
+        assert!(!retryable(&result, 0));
+        let transport = CrawlResult::failure("https://example.com", "timed out");
+        assert!(retryable(&transport, 0));
+    }
 
     #[test]
     fn children_stay_on_the_site_and_inside_the_depth() {
@@ -891,8 +957,8 @@ impl WorkerRole {
         }
     }
 
-    pub fn allows(self, cfg: &CrawlerRunConfig) -> Result<(), String> {
-        let browser = wants_browser(cfg);
+    pub fn allows(self, cfg: &CrawlerRunConfig, lane: &str) -> Result<(), String> {
+        let browser = wants_browser(cfg) || lane == "browser";
         match self {
             WorkerRole::All => Ok(()),
             WorkerRole::Http if browser => Err("this worker does not run the browser lane".into()),

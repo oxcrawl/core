@@ -66,6 +66,7 @@ mod tests {
             default_user_agent: default_user_agent(),
             hooks: Arc::new(NoHooks),
             proxy_cursor: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            local_browser: true,
         }
     }
 
@@ -154,5 +155,119 @@ mod tests {
             FetchOutcome::Page(document) => assert!(document.card.success),
             FetchOutcome::Remote { peer } => panic!("page was redirected to {peer}"),
         }
+    }
+
+    struct FixedFetch {
+        body: &'static [u8],
+    }
+
+    #[async_trait]
+    impl Fetcher for FixedFetch {
+        async fn fetch(&self, req: FetchRequest) -> Result<FetchedPage, CrawlError> {
+            Ok(FetchedPage {
+                url: req.url.clone(),
+                final_url: req.url,
+                status: 200,
+                headers: vec![],
+                body: self.body.to_vec(),
+                ..FetchedPage::default()
+            })
+        }
+    }
+
+    fn pipeline_with(
+        http: Arc<dyn Fetcher>,
+        browser: Arc<dyn Fetcher>,
+        local_browser: bool,
+    ) -> Pipeline {
+        let mut pipeline = pipeline();
+        pipeline.http = http;
+        pipeline.browser = browser;
+        pipeline.local_browser = local_browser;
+        pipeline
+    }
+
+    #[tokio::test]
+    async fn http_worker_hands_a_challenge_to_the_browser_lane() {
+        let frontier = Arc::new(crawl4rs_control::MemoryFrontier::cluster());
+        let dir = tempfile::tempdir().unwrap();
+        let jobs =
+            Arc::new(crawl4rs_control::SqliteJobs::open(dir.path().join("jobs.sqlite")).unwrap());
+        let blobs = Arc::new(crawl4rs_control::DirBlob::open(dir.path().join("objects")).unwrap());
+        let challenge = Arc::new(FixedFetch {
+            body: b"<html><body>Pardon Our Interruption</body></html>",
+        });
+        let article = Arc::new(FixedFetch {
+            body: b"<html><body><p>rendered article text that is long enough to keep as a real page.</p></body></html>",
+        });
+        let http = Arc::new(CrawlService::new(
+            Arc::new(Crawler::from_pipeline(pipeline_with(
+                challenge,
+                article.clone(),
+                false,
+            ))),
+            jobs.clone(),
+            blobs.clone(),
+            frontier.clone(),
+            WorkerRole::Http,
+            None,
+        ));
+        let created = http
+            .admit(
+                "acme",
+                vec!["https://example.com/blocked".into()],
+                CrawlerRunConfig::default(),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let crawl_id = match created {
+            crate::service::AdmitOutcome::Created { crawl_id }
+            | crate::service::AdmitOutcome::Existing { crawl_id } => crawl_id,
+        };
+        for _ in 0..5 {
+            let parts = http.frontier.claim("http-1", "http").await.unwrap();
+            if !http.drain_once(&parts, "http").await {
+                break;
+            }
+        }
+        assert!(http.pages(&crawl_id, 0, 10).await.unwrap().is_empty());
+        let progress = http.progress(&crawl_id).await.unwrap().unwrap();
+        assert_eq!(progress.remaining, 1);
+        assert_eq!(
+            http.header(&crawl_id).await.unwrap().unwrap().status,
+            "running"
+        );
+
+        let browser = Arc::new(CrawlService::new(
+            Arc::new(Crawler::from_pipeline(pipeline_with(
+                Arc::new(FixedFetch {
+                    body: b"http lane should not render this",
+                }),
+                article,
+                true,
+            ))),
+            jobs,
+            blobs,
+            frontier,
+            WorkerRole::Browser,
+            None,
+        ));
+        let parts = browser
+            .frontier
+            .claim("browser-1", "browser")
+            .await
+            .unwrap();
+        assert!(browser.drain_once(&parts, "browser").await);
+        assert_eq!(
+            browser.header(&crawl_id).await.unwrap().unwrap().status,
+            "done"
+        );
+        let pages = browser.pages(&crawl_id, 0, 10).await.unwrap();
+        assert_eq!(pages.len(), 1);
+        assert!(pages[0].body.to_string().contains("rendered article"));
+        let progress = browser.progress(&crawl_id).await.unwrap().unwrap();
+        assert_eq!(progress.remaining, 0);
     }
 }

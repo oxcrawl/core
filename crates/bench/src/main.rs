@@ -5,8 +5,8 @@ use crawl4rs_core::Fetcher;
 use crawl4rs_fetch_tokio::TokioFetcher;
 use crawl4rs_fetch_uring::UringEngine;
 use crawl4rs_simd::{find_header_end, find_header_end_scalar, isa, xxh3};
-use flate2::write::GzEncoder;
 use flate2::Compression;
+use flate2::write::GzEncoder;
 use std::io::Write;
 use std::net::TcpListener;
 use std::time::Instant;
@@ -16,7 +16,10 @@ fn main() {
     bench_headers();
     bench_hash();
     bench_gzip();
-    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
     runtime.block_on(async {
         bench_fetch().await;
         bench_window().await;
@@ -36,7 +39,10 @@ fn bench_headers() {
     let wide = time_it(40, || {
         assert!(find_header_end(&buf).is_some());
     });
-    println!("header_scan scalar={scalar:?} simd={wide:?} bytes={}", buf.len());
+    println!(
+        "header_scan scalar={scalar:?} simd={wide:?} bytes={}",
+        buf.len()
+    );
 }
 
 fn bench_hash() {
@@ -66,7 +72,9 @@ async fn bench_fetch() {
     let port = listener.local_addr().unwrap().port();
     std::thread::spawn(move || {
         for _ in 0..400 {
-            let Ok((mut sock, _)) = listener.accept() else { break };
+            let Ok((mut sock, _)) = listener.accept() else {
+                break;
+            };
             let mut buf = [0u8; 4096];
             use std::io::Read;
             let _ = sock.read(&mut buf);
@@ -97,7 +105,11 @@ async fn bench_fetch() {
     }
 }
 
-async fn time_fetch(n: usize, url: &str, fetcher: &impl crawl4rs_core::Fetcher) -> std::time::Duration {
+async fn time_fetch(
+    n: usize,
+    url: &str,
+    fetcher: &impl crawl4rs_core::Fetcher,
+) -> std::time::Duration {
     let started = Instant::now();
     for i in 0..n {
         let req = crawl4rs_core::FetchRequest {
@@ -106,7 +118,10 @@ async fn time_fetch(n: usize, url: &str, fetcher: &impl crawl4rs_core::Fetcher) 
             user_agent: "bench".into(),
             ..crawl4rs_core::FetchRequest::default()
         };
-        fetcher.fetch(req).await.unwrap_or_else(|err| panic!("fetch {i}: {err}"));
+        fetcher
+            .fetch(req)
+            .await
+            .unwrap_or_else(|err| panic!("fetch {i}: {err}"));
     }
     started.elapsed()
 }
@@ -138,8 +153,11 @@ async fn bench_window() {
 fn serve_graph(listener: TcpListener, port: u16, pages: usize, delay: std::time::Duration) {
     use std::io::{Read, Write};
     loop {
-        let Ok((mut sock, _)) = listener.accept() else { break };
-        sock.set_read_timeout(Some(std::time::Duration::from_secs(2))).ok();
+        let Ok((mut sock, _)) = listener.accept() else {
+            break;
+        };
+        sock.set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .ok();
         std::thread::spawn(move || {
             let mut buf = [0u8; 4096];
             loop {
@@ -215,8 +233,14 @@ async fn time_deep(port: u16, window: usize, pages: usize) -> std::time::Duratio
     struct NoBrowser;
     #[async_trait]
     impl Fetcher for NoBrowser {
-        async fn fetch(&self, req: crawl4rs_core::FetchRequest) -> Result<FetchedPage, crawl4rs_core::CrawlError> {
-            Err(crawl4rs_core::CrawlError::fetch(format!("browser unused for {}", req.url)))
+        async fn fetch(
+            &self,
+            req: crawl4rs_core::FetchRequest,
+        ) -> Result<FetchedPage, crawl4rs_core::CrawlError> {
+            Err(crawl4rs_core::CrawlError::fetch(format!(
+                "browser unused for {}",
+                req.url
+            )))
         }
     }
 
@@ -234,6 +258,7 @@ async fn time_deep(port: u16, window: usize, pages: usize) -> std::time::Duratio
         default_user_agent: "bench".into(),
         hooks: Arc::new(crawl4rs_core::NoHooks),
         proxy_cursor: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        local_browser: true,
     };
     let cfg = CrawlerRunConfig {
         cache_mode: CacheMode::Disabled,
@@ -250,7 +275,12 @@ async fn time_deep(port: u16, window: usize, pages: usize) -> std::time::Duratio
     let started = Instant::now();
     let results = deep_crawl(&pipeline, &format!("http://127.0.0.1:{port}/"), cfg, None).await;
     let elapsed = started.elapsed();
-    assert_eq!(results.len(), pages + 1, "window {window} fetched {}", results.len());
+    assert_eq!(
+        results.len(),
+        pages + 1,
+        "window {window} fetched {}",
+        results.len()
+    );
     elapsed
 }
 
@@ -276,7 +306,9 @@ async fn bench_h2_mux() {
     let count = accepts.clone();
     tokio::spawn(async move {
         loop {
-            let Ok((sock, _)) = listener.accept().await else { break };
+            let Ok((sock, _)) = listener.accept().await else {
+                break;
+            };
             count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             tokio::spawn(async move {
                 let io = hyper_util::rt::TokioIo::new(sock);
@@ -284,13 +316,16 @@ async fn bench_h2_mux() {
                     tokio::time::sleep(std::time::Duration::from_millis(40)).await;
                     let response = hyper::Response::builder()
                         .status(200)
-                        .body(http_body_util::Full::new(hyper::body::Bytes::from_static(b"h2")))
+                        .body(http_body_util::Full::new(hyper::body::Bytes::from_static(
+                            b"h2",
+                        )))
                         .unwrap();
                     Ok::<_, std::convert::Infallible>(response)
                 });
-                let _ = hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
-                    .serve_connection(io, svc)
-                    .await;
+                let _ =
+                    hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
+                        .serve_connection(io, svc)
+                        .await;
             });
         }
     });
@@ -298,10 +333,7 @@ async fn bench_h2_mux() {
     let shared = UringEngine::spawn(1, false).expect("uring");
     let mux_accepts_before = accepts.load(std::sync::atomic::Ordering::SeqCst);
     let mux_started = Instant::now();
-    let (left, right) = tokio::join!(
-        h2_fetch(&shared, port, "/a"),
-        h2_fetch(&shared, port, "/b"),
-    );
+    let (left, right) = tokio::join!(h2_fetch(&shared, port, "/a"), h2_fetch(&shared, port, "/b"),);
     let mux = mux_started.elapsed();
     assert_eq!(left, b"h2");
     assert_eq!(right, b"h2");

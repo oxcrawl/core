@@ -30,6 +30,8 @@ pub struct Options {
     pub per_host_rps: f64,
     pub max_in_flight: usize,
     pub browser: BrowserConfig,
+    /// HTTP workers leave this false so a challenge is queued, not rendered here.
+    pub local_browser: bool,
 }
 
 impl Default for Options {
@@ -47,17 +49,22 @@ impl Default for Options {
                 .unwrap_or(10.0),
             max_in_flight: 64,
             browser: BrowserConfig::default(),
+            local_browser: true,
         }
     }
 }
 
 pub struct Crawler {
     pipeline: Pipeline,
+    browser_pool: Option<Arc<BrowserPool>>,
 }
 
 impl Crawler {
     pub fn from_pipeline(pipeline: Pipeline) -> Self {
-        Self { pipeline }
+        Self {
+            pipeline,
+            browser_pool: None,
+        }
     }
 
     /// Admit replicas do not open sockets or browsers. Calling `arun` fails the page.
@@ -77,7 +84,9 @@ impl Crawler {
                 default_user_agent: default_user_agent(),
                 hooks: Arc::new(NoHooks),
                 proxy_cursor: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                local_browser: false,
             },
+            browser_pool: None,
         }
     }
 
@@ -90,8 +99,13 @@ impl Crawler {
             uring,
             tokio: tokio_http.clone(),
         });
-        let pool = BrowserPool::new(Arc::new(CdpFactory));
-        let browser: Arc<dyn Fetcher> = Arc::new(BrowserFetcher::new(pool));
+        let (browser, browser_pool): (Arc<dyn Fetcher>, Option<Arc<BrowserPool>>) =
+            if opts.local_browser {
+                let pool = BrowserPool::new(Arc::new(CdpFactory));
+                (Arc::new(BrowserFetcher::new(Arc::clone(&pool))), Some(pool))
+            } else {
+                (Arc::new(IdleFetch), None)
+            };
         let cache = SqliteCache::open(&opts.cache_dir)?;
         let robots = RobotsCache::new(http.clone(), opts.browser.user_agent.clone());
         let pipeline = Pipeline {
@@ -110,8 +124,20 @@ impl Crawler {
             default_user_agent: opts.browser.user_agent,
             hooks: Arc::new(NoHooks),
             proxy_cursor: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            local_browser: opts.local_browser,
         };
-        Ok(Self { pipeline })
+        Ok(Self {
+            pipeline,
+            browser_pool,
+        })
+    }
+
+    /// Launch the resident Chromium before the browser worker takes work.
+    pub async fn warm_browser(&self) -> Result<(), CrawlError> {
+        let Some(pool) = &self.browser_pool else {
+            return Err(CrawlError::fetch("browser pool is not configured"));
+        };
+        pool.warm(&self.pipeline.browser_config).await
     }
 
     pub fn pipeline(&self) -> &Pipeline {

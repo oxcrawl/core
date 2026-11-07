@@ -92,6 +92,9 @@ pub struct Pipeline {
     pub default_user_agent: String,
     pub hooks: Arc<dyn PageHooks>,
     pub proxy_cursor: Arc<AtomicUsize>,
+    /// When set, `FetchMode::Auto` renders a challenge or shell in this process.
+    /// HTTP workers leave this unset and return `CrawlResult::needs_browser` instead.
+    pub local_browser: bool,
 }
 
 pub struct AllowAllRobots;

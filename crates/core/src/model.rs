@@ -133,6 +133,10 @@ pub struct CrawlResult {
     pub session_id: Option<String>,
     #[serde(default)]
     pub set_cookies: Vec<(String, String)>,
+    /// The HTTP worker should enqueue this URL on the browser lane and return.
+    /// The browser worker renders it. This is not a finished page.
+    #[serde(default)]
+    pub needs_browser: bool,
 }
 
 impl CrawlResult {
@@ -170,6 +174,7 @@ impl CrawlResult {
             console_messages: Vec::new(),
             session_id: None,
             set_cookies: Vec::new(),
+            needs_browser: false,
         }
     }
 }

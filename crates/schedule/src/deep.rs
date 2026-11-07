@@ -1,6 +1,6 @@
 use aho_corasick::AhoCorasick;
-use crawl4rs_core::{CrawlerRunConfig, DeepStrategy, Link, Pipeline};
 use crawl4rs_core::CrawlResult;
+use crawl4rs_core::{CrawlerRunConfig, DeepStrategy, Link, Pipeline};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::{HashSet, VecDeque};
@@ -83,7 +83,11 @@ pub async fn deep_crawl(
     let deep = cfg.deep.clone().unwrap_or_default();
     if !deep.resume {
         if let Some(path) = &deep.checkpoint_path {
-            let _ = OpenOptions::new().create(true).write(true).truncate(true).open(path);
+            let _ = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(path);
         }
     }
     let matcher = if deep.keywords.is_empty() {
@@ -120,18 +124,47 @@ pub async fn deep_crawl(
     } else {
         crate::spill::Spill::open(spill_path, deep.checkpoint_path.is_none())
     };
-    if visited.is_empty() && bfs.is_empty() && dfs.is_empty() && best.is_empty() && spill.pending() == 0 {
-        push_strategy(&deep.strategy, &mut bfs, &mut dfs, &mut best, &mut spill, strip_fragment(start), 0, 1.0);
+    if visited.is_empty()
+        && bfs.is_empty()
+        && dfs.is_empty()
+        && best.is_empty()
+        && spill.pending() == 0
+    {
+        push_strategy(
+            &deep.strategy,
+            &mut bfs,
+            &mut dfs,
+            &mut best,
+            &mut spill,
+            strip_fragment(start),
+            0,
+            1.0,
+        );
         if deep.seed_sitemap {
             if let Ok(origin) = Url::parse(start) {
                 let origin = format!("{}://{}", origin.scheme(), origin.host_str().unwrap_or(""));
-                if let Ok(urls) = crate::seed_sitemaps(pipeline.http.as_ref(), &origin, &pipeline.default_user_agent).await {
+                if let Ok(urls) = crate::seed_sitemaps(
+                    pipeline.http.as_ref(),
+                    &origin,
+                    &pipeline.default_user_agent,
+                )
+                .await
+                {
                     for url in urls {
                         let url = strip_fragment(&url);
                         if url == strip_fragment(start) {
                             continue;
                         }
-                        push_strategy(&deep.strategy, &mut bfs, &mut dfs, &mut best, &mut spill, url, 1, 0.5);
+                        push_strategy(
+                            &deep.strategy,
+                            &mut bfs,
+                            &mut dfs,
+                            &mut best,
+                            &mut spill,
+                            url,
+                            1,
+                            0.5,
+                        );
                     }
                 }
             }
@@ -158,7 +191,9 @@ pub async fn deep_crawl(
                     }
                 }
             }
-            let Some(item) = pop_strategy(&deep.strategy, &mut bfs, &mut dfs, &mut best, &mut spill) else {
+            let Some(item) =
+                pop_strategy(&deep.strategy, &mut bfs, &mut dfs, &mut best, &mut spill)
+            else {
                 break;
             };
             if item.depth > deep.max_depth || !visited.insert(item.url.clone()) {
@@ -232,12 +267,28 @@ pub async fn deep_crawl(
         }
         since_checkpoint += 1;
         if since_checkpoint >= CHECKPOINT_EVERY {
-            write_checkpoint(&deep, &fresh_visits, &inflight_meta, &bfs, &dfs, &best, &spill);
+            write_checkpoint(
+                &deep,
+                &fresh_visits,
+                &inflight_meta,
+                &bfs,
+                &dfs,
+                &best,
+                &spill,
+            );
             fresh_visits.clear();
             since_checkpoint = 0;
         }
     }
-    write_checkpoint(&deep, &fresh_visits, &inflight_meta, &bfs, &dfs, &best, &spill);
+    write_checkpoint(
+        &deep,
+        &fresh_visits,
+        &inflight_meta,
+        &bfs,
+        &dfs,
+        &best,
+        &spill,
+    );
     results
 }
 
@@ -266,7 +317,13 @@ fn abort_handles(handles: &mut Vec<JoinHandle<CrawlResult>>) {
     }
 }
 
-fn push_hot(strategy: &DeepStrategy, bfs: &mut VecDeque<Queued>, dfs: &mut Vec<Queued>, best: &mut std::collections::BinaryHeap<Item>, item: Queued) {
+fn push_hot(
+    strategy: &DeepStrategy,
+    bfs: &mut VecDeque<Queued>,
+    dfs: &mut Vec<Queued>,
+    best: &mut std::collections::BinaryHeap<Item>,
+    item: Queued,
+) {
     match strategy {
         DeepStrategy::Bfs => bfs.push_back(item),
         DeepStrategy::Dfs => dfs.push(item),
@@ -354,7 +411,11 @@ fn pop_strategy(
     }
 }
 
-fn follow_links(result: &CrawlResult, deep: &crawl4rs_core::DeepCrawlConfig, _matcher: &Option<AhoCorasick>) -> Vec<Link> {
+fn follow_links(
+    result: &CrawlResult,
+    deep: &crawl4rs_core::DeepCrawlConfig,
+    _matcher: &Option<AhoCorasick>,
+) -> Vec<Link> {
     let mut links = result.links.internal.clone();
     if deep.include_external {
         links.extend(result.links.external.clone());
@@ -377,7 +438,12 @@ fn allowed(link: &Link, deep: &crawl4rs_core::DeepCrawlConfig) -> bool {
     if deep.block_domains.iter().any(|d| host.ends_with(d)) {
         return false;
     }
-    if !deep.url_patterns.is_empty() && !deep.url_patterns.iter().any(|pat| glob_match(pat, url.path())) {
+    if !deep.url_patterns.is_empty()
+        && !deep
+            .url_patterns
+            .iter()
+            .any(|pat| glob_match(pat, url.path()))
+    {
         return false;
     }
     true
@@ -428,7 +494,12 @@ fn score_link(link: &Link, matcher: &Option<AhoCorasick>) -> f64 {
 fn intrinsic_score(link: &Link) -> f64 {
     let mut score: f64 = 0.2;
     let text = link.text.trim();
-    if !text.is_empty() && !matches!(text.to_ascii_lowercase().as_str(), "click here" | "here" | "read more") {
+    if !text.is_empty()
+        && !matches!(
+            text.to_ascii_lowercase().as_str(),
+            "click here" | "here" | "read more"
+        )
+    {
         score += 0.3;
     }
     if let Ok(url) = Url::parse(&link.href) {
@@ -580,7 +651,7 @@ mod tests {
                 screenshot: None,
                 pdf: None,
                 js_result: None,
-            ..FetchedPage::default()
+                ..FetchedPage::default()
             })
         }
     }
@@ -600,7 +671,11 @@ mod tests {
             ProcessedPage {
                 cleaned_html: String::new(),
                 fit_html: String::new(),
-                markdown: MarkdownBody { raw: String::new(), fit: String::new(), ..MarkdownBody::default() },
+                markdown: MarkdownBody {
+                    raw: String::new(),
+                    fit: String::new(),
+                    ..MarkdownBody::default()
+                },
                 links,
                 media: MediaSet::default(),
                 metadata: BTreeMap::new(),
@@ -640,6 +715,7 @@ mod tests {
             default_user_agent: "test".into(),
             hooks: Arc::new(crawl4rs_core::NoHooks),
             proxy_cursor: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            local_browser: true,
         };
         let mut cfg = CrawlerRunConfig::default();
         cfg.fetch_mode = FetchMode::Http;
@@ -689,7 +765,11 @@ mod tests {
             ProcessedPage {
                 cleaned_html: String::new(),
                 fit_html: String::new(),
-                markdown: MarkdownBody { raw: String::new(), fit: String::new(), ..MarkdownBody::default() },
+                markdown: MarkdownBody {
+                    raw: String::new(),
+                    fit: String::new(),
+                    ..MarkdownBody::default()
+                },
                 links,
                 media: MediaSet::default(),
                 metadata: BTreeMap::new(),
@@ -715,6 +795,7 @@ mod tests {
             default_user_agent: "test".into(),
             hooks: Arc::new(crawl4rs_core::NoHooks),
             proxy_cursor: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            local_browser: true,
         };
         let mut cfg = CrawlerRunConfig::default();
         cfg.fetch_mode = FetchMode::Http;
@@ -757,7 +838,11 @@ mod tests {
             ProcessedPage {
                 cleaned_html: String::new(),
                 fit_html: String::new(),
-                markdown: MarkdownBody { raw: String::new(), fit: String::new(), ..MarkdownBody::default() },
+                markdown: MarkdownBody {
+                    raw: String::new(),
+                    fit: String::new(),
+                    ..MarkdownBody::default()
+                },
                 links,
                 media: MediaSet::default(),
                 metadata: BTreeMap::new(),
@@ -775,12 +860,17 @@ mod tests {
     #[async_trait]
     impl Fetcher for OverlapFetch {
         async fn fetch(&self, req: FetchRequest) -> Result<FetchedPage, CrawlError> {
-            let now = self.current.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-            self.peak.fetch_max(now, std::sync::atomic::Ordering::SeqCst);
+            let now = self
+                .current
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            self.peak
+                .fetch_max(now, std::sync::atomic::Ordering::SeqCst);
             if !req.url.contains("/start") {
                 tokio::time::sleep(std::time::Duration::from_millis(60)).await;
             }
-            self.current.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            self.current
+                .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
             Ok(FetchedPage {
                 url: req.url.clone(),
                 final_url: req.url,
@@ -791,7 +881,7 @@ mod tests {
                 screenshot: None,
                 pdf: None,
                 js_result: None,
-            ..FetchedPage::default()
+                ..FetchedPage::default()
             })
         }
     }
@@ -817,6 +907,7 @@ mod tests {
             default_user_agent: "test".into(),
             hooks: Arc::new(crawl4rs_core::NoHooks),
             proxy_cursor: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            local_browser: true,
         };
         let mut cfg = CrawlerRunConfig::default();
         cfg.fetch_mode = FetchMode::Http;

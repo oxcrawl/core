@@ -83,12 +83,48 @@ impl BrowserPool {
         xxh3_64(key.as_bytes())
     }
 
+    /// Start the resident browser before the first page arrives.
+    pub async fn warm(&self, cfg: &BrowserConfig) -> Result<(), CrawlError> {
+        let sig = Self::signature(cfg);
+        {
+            let inner = self.inner.lock().await;
+            if inner.slots.values().any(|slot| slot.sig == sig) {
+                return Ok(());
+            }
+        }
+        let session = self.factory.launch(cfg).await?;
+        let mut inner = self.inner.lock().await;
+        if inner.slots.values().any(|slot| slot.sig == sig) {
+            return Ok(());
+        }
+        let id = inner.next_id;
+        inner.next_id += 1;
+        let tier = if inner.slots.is_empty() {
+            Tier::Permanent
+        } else {
+            Tier::Cold
+        };
+        inner.slots.insert(
+            id,
+            Slot {
+                sig,
+                hits: 0,
+                tier,
+                last: Instant::now(),
+                session_id: None,
+                session,
+            },
+        );
+        self.returned.notify_waiters();
+        Ok(())
+    }
+
     pub async fn run(&self, req: &FetchRequest) -> Result<FetchedPage, CrawlError> {
         let sig = Self::signature(&req.browser);
         let (id, mut session, hits, tier, session_id) = loop {
             let mut inner = self.inner.lock().await;
             self.evict_locked(&mut inner, Instant::now());
-            if let Some(ready) = checkout(&mut inner, req, sig) {
+            if let Some(ready) = checkout(&mut inner, req, sig, false) {
                 break ready;
             }
             if inner.slots.len() + inner.launching < self.max_sessions {
@@ -122,14 +158,15 @@ impl BrowserPool {
                         session,
                     },
                 );
-                if let Some(ready) = checkout(&mut inner, req, sig) {
+                if let Some(ready) = checkout(&mut inner, req, sig, false) {
                     break ready;
                 }
                 self.returned.notify_waiters();
                 continue;
             }
+            let resident = self.max_sessions == 1;
             let waiter = self.returned.notified();
-            if let Some(ready) = checkout(&mut inner, req, sig) {
+            if let Some(ready) = checkout(&mut inner, req, sig, resident) {
                 break ready;
             }
             drop(inner);
@@ -194,6 +231,7 @@ fn checkout(
     inner: &mut Inner,
     req: &FetchRequest,
     sig: u64,
+    allow_resident: bool,
 ) -> Option<(u64, Box<dyn BrowserSession>, u32, Tier, Option<String>)> {
     let existing = req.session_id.as_ref().and_then(|session_id| {
         inner
@@ -207,7 +245,16 @@ fn checkout(
         .iter()
         .find(|(_, slot)| slot.sig == sig && slot.session_id.is_none())
         .map(|(id, _)| *id);
-    let id = existing.or(reusable)?;
+    let resident = if allow_resident && req.session_id.is_none() {
+        inner
+            .slots
+            .iter()
+            .find(|(_, slot)| slot.tier == Tier::Permanent && slot.session_id.is_none())
+            .map(|(id, _)| *id)
+    } else {
+        None
+    };
+    let id = existing.or(reusable).or(resident)?;
     let mut slot = inner.slots.remove(&id)?;
     slot.hits += 1;
     slot.last = Instant::now();
@@ -261,7 +308,7 @@ mod tests {
                 screenshot: None,
                 pdf: None,
                 js_result: Some("ok".into()),
-            ..FetchedPage::default()
+                ..FetchedPage::default()
             })
         }
     }
@@ -271,7 +318,10 @@ mod tests {
     }
     #[async_trait]
     impl BrowserFactory for FakeFactory {
-        async fn launch(&self, _cfg: &BrowserConfig) -> Result<Box<dyn BrowserSession>, CrawlError> {
+        async fn launch(
+            &self,
+            _cfg: &BrowserConfig,
+        ) -> Result<Box<dyn BrowserSession>, CrawlError> {
             self.launches.fetch_add(1, Ordering::SeqCst);
             Ok(Box::new(FakeSession))
         }
@@ -288,7 +338,9 @@ mod tests {
 
     #[tokio::test]
     async fn promotes_to_hot_and_reuses() {
-        let factory = Arc::new(FakeFactory { launches: AtomicUsize::new(0) });
+        let factory = Arc::new(FakeFactory {
+            launches: AtomicUsize::new(0),
+        });
         let pool = BrowserPool::new(factory.clone());
         let sig = BrowserPool::signature(&BrowserConfig::default());
         for _ in 0..3 {
@@ -297,6 +349,20 @@ mod tests {
         }
         assert_eq!(factory.launches.load(Ordering::SeqCst), 1);
         assert_eq!(pool.tier_of_sig(sig).await, Some(Tier::Permanent));
+        assert_eq!(pool.len().await, 1);
+    }
+
+    #[tokio::test]
+    async fn warm_reuses_the_permanent_slot() {
+        let factory = Arc::new(FakeFactory {
+            launches: AtomicUsize::new(0),
+        });
+        let pool = BrowserPool::new(factory.clone());
+        pool.warm(&BrowserConfig::default()).await.unwrap();
+        assert_eq!(factory.launches.load(Ordering::SeqCst), 1);
+        let page = pool.run(&req()).await.unwrap();
+        assert!(page.body.starts_with(b"<html>"));
+        assert_eq!(factory.launches.load(Ordering::SeqCst), 1);
         assert_eq!(pool.len().await, 1);
     }
 }

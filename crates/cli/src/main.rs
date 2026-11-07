@@ -68,12 +68,6 @@ async fn main() {
         .unwrap_or_else(|_| PathBuf::from(".crawl4rs"));
     let plane = Plane::open(&data).await.expect("control plane");
     let distributed = plane.frontier.is_distributed();
-    let crawler = if role == ProcessRole::Admit && distributed {
-        Crawler::idle()
-    } else {
-        Crawler::bootstrap(Options::default()).expect("bootstrap")
-    };
-    let frontier = Arc::clone(&plane.frontier);
     let worker_role = if role == ProcessRole::Fetch
         && std::env::var("CRAWL4RS_WORKER_ROLE")
             .ok()
@@ -84,6 +78,20 @@ async fn main() {
     } else {
         worker_role_from_env()
     };
+    let crawler = if role == ProcessRole::Admit && distributed {
+        Crawler::idle()
+    } else {
+        let mut opts = Options::default();
+        opts.local_browser = worker_role != WorkerRole::Http;
+        Crawler::bootstrap(opts).expect("bootstrap")
+    };
+    if worker_role == WorkerRole::Browser && role != ProcessRole::Admit {
+        if let Err(err) = crawler.warm_browser().await {
+            eprintln!("browser warmup failed: {err}");
+            std::process::exit(1);
+        }
+    }
+    let frontier = Arc::clone(&plane.frontier);
     let mut service = CrawlService::new(
         Arc::new(crawler),
         plane.jobs,
@@ -95,22 +103,58 @@ async fn main() {
     let usage = UsageReporter::new(plane.ledger);
     service.set_observer(Arc::new(LedgerObserver(usage.clone())));
     let service = Arc::new(service);
-    if role != ProcessRole::Admit && distributed {
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    tokio::spawn(watch_shutdown(shutdown_tx));
+    let drain = if role != ProcessRole::Admit && distributed {
         let replica = replica_id_from_env();
         let worker = Arc::clone(&service);
-        tokio::spawn(async move { worker.drain_frontier(replica).await });
-    }
-    if role == ProcessRole::Fetch {
-        serve_health(&bind).await.expect("fetch health");
-        return;
-    }
-    let state = WorkerState {
-        service,
-        llm: llm_from_env(),
-        token,
-        usage: Some(Arc::new(ForgetUsage(usage))),
+        let shutdown = shutdown_rx.clone();
+        Some(tokio::spawn(async move {
+            worker.drain_frontier(replica, shutdown).await;
+        }))
+    } else {
+        None
     };
-    serve(&bind, state).await.expect("worker");
+    let served = if role == ProcessRole::Fetch {
+        let _service = service;
+        let _token = token;
+        let _usage = usage;
+        serve_health(&bind, shutdown_rx).await
+    } else {
+        let state = WorkerState {
+            service,
+            llm: llm_from_env(),
+            token,
+            usage: Some(Arc::new(ForgetUsage(usage))),
+        };
+        serve(&bind, state, shutdown_rx).await
+    };
+    if let Some(drain) = drain {
+        let _ = drain.await;
+    }
+    served.expect(if role == ProcessRole::Fetch {
+        "fetch health"
+    } else {
+        "worker"
+    });
+}
+
+async fn watch_shutdown(tx: tokio::sync::watch::Sender<bool>) {
+    let term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate());
+    let ctrl_c = tokio::signal::ctrl_c();
+    tokio::pin!(ctrl_c);
+    match term {
+        Ok(mut term) => {
+            tokio::select! {
+                _ = term.recv() => {}
+                _ = &mut ctrl_c => {}
+            }
+        }
+        Err(_) => {
+            let _ = ctrl_c.await;
+        }
+    }
+    let _ = tx.send(true);
 }
 
 fn is_loopback(bind: &str) -> bool {

@@ -123,6 +123,8 @@ pub trait JobStore: Send + Sync {
     async fn item_finished(&self, crawl_id: &str, item_id: &str) -> Result<bool, ControlError>;
     /// Decrements outstanding work once per item. Marks the crawl done at zero.
     async fn finish_item(&self, crawl_id: &str, item_id: &str) -> Result<ItemFinish, ControlError>;
+    /// Marks the item finished without changing `remaining`. The browser lane owns the slot.
+    async fn release_item(&self, crawl_id: &str, item_id: &str) -> Result<(), ControlError>;
     async fn tenant_crawl_ids(&self, tenant: &str) -> Result<Vec<String>, ControlError>;
     async fn delete_crawl(&self, id: &str) -> Result<(), ControlError>;
 }
@@ -433,6 +435,22 @@ impl JobStore for SqliteJobs {
         spawn(move || {
             let conn = lock(&conn)?;
             finish_tx(&conn, &crawl_id, &item_id)
+        })
+        .await
+    }
+
+    async fn release_item(&self, crawl_id: &str, item_id: &str) -> Result<(), ControlError> {
+        let conn = Arc::clone(&self.conn);
+        let crawl_id = crawl_id.to_string();
+        let item_id = item_id.to_string();
+        spawn(move || {
+            let conn = lock(&conn)?;
+            conn.execute(
+                "INSERT OR IGNORE INTO finished (crawl_id, item_id) VALUES (?1, ?2)",
+                params![crawl_id, item_id],
+            )
+            .map_err(|err| ControlError::msg(err.to_string()))?;
+            Ok(())
         })
         .await
     }
@@ -768,5 +786,33 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn release_keeps_the_remaining_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let jobs = SqliteJobs::open(dir.path().join("jobs.sqlite")).unwrap();
+        jobs.insert(&CrawlHeader {
+            id: "c1".into(),
+            tenant: "acme".into(),
+            status: "running".into(),
+            idempotency_key: None,
+            webhook_url: None,
+            payload_json: "{}".into(),
+        })
+        .await
+        .unwrap();
+        jobs.set_page_limit("c1", 1).await.unwrap();
+        jobs.reserve("c1", &["https://example.com/a".into()])
+            .await
+            .unwrap();
+        jobs.release_item("c1", "http-item").await.unwrap();
+        assert!(jobs.item_finished("c1", "http-item").await.unwrap());
+        let progress = jobs.progress("c1").await.unwrap().unwrap();
+        assert_eq!(progress.remaining, 1);
+        assert_eq!(jobs.get("c1").await.unwrap().unwrap().status, "running");
+        let done = jobs.finish_item("c1", "browser-item").await.unwrap();
+        assert!(done.done);
+        assert_eq!(done.remaining, 0);
     }
 }

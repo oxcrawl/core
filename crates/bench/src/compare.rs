@@ -11,7 +11,7 @@ use crawl4rs::{
     PageProcessor,
 };
 use crawl4rs_html::HtmlProcessor;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -129,6 +129,7 @@ async fn main() {
         per_host_rps: 10_000.0,
         max_in_flight: 8,
         browser: Default::default(),
+        local_browser: true,
     })
     .expect("bootstrap");
 

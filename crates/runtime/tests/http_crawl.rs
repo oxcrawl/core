@@ -47,6 +47,7 @@ async fn crawls_a_local_page_over_http() {
         per_host_rps: 100.0,
         max_in_flight: 4,
         browser: Default::default(),
+        local_browser: true,
     })
     .expect("bootstrap");
     let cfg = CrawlerRunConfig {

@@ -109,12 +109,12 @@ impl CacheMode {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum FetchMode {
-    /// Render with Chromium. Large crawls stay on [`FetchMode::Http`] unless
-    /// the caller asks for a browser.
+    /// Render with Chromium.
     Browser,
-    #[default]
+    /// HTTP only. The result stays on this response.
     Http,
-    /// HTTP first. Escalate to the browser when the body looks like an empty shell.
+    /// HTTP first. A challenge or JavaScript shell is handed to the browser.
+    #[default]
     Auto,
 }
 
@@ -338,7 +338,7 @@ fn default_chunk_words() -> usize {
 }
 
 fn default_word_count() -> usize {
-    200
+    0
 }
 
 fn default_image_words() -> usize {
@@ -679,7 +679,7 @@ impl Default for CrawlerRunConfig {
             cache_mode: CacheMode::Enabled,
             check_cache_freshness: false,
             check_robots_txt: false,
-            fetch_mode: FetchMode::Http,
+            fetch_mode: FetchMode::Auto,
             markdown_source: MarkdownSource::Cleaned,
             content_filter: ContentFilterKind::None,
             word_count_threshold: default_word_count(),

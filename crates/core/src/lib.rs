@@ -133,6 +133,7 @@ mod tests {
             default_user_agent: default_user_agent(),
             hooks: std::sync::Arc::new(NoHooks),
             proxy_cursor: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            local_browser: true,
         }
     }
 
@@ -350,6 +351,14 @@ mod tests {
         assert!(result.success, "{}", result.error_message);
         assert!(result.html.contains("rendered article"));
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        hits.store(0, std::sync::atomic::Ordering::SeqCst);
+        p.local_browser = false;
+        let result = p.arun("https://example.com/blocked", &cfg).await;
+        assert!(result.needs_browser);
+        assert!(!result.success);
+        assert!(result.html.contains("Pardon Our Interruption"));
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
@@ -385,7 +394,8 @@ mod tests {
             }
             other => panic!("expected css, {other:?}"),
         }
-        assert_eq!(CrawlerRunConfig::default().word_count_threshold, 200);
+        assert_eq!(CrawlerRunConfig::default().word_count_threshold, 0);
+        assert_eq!(CrawlerRunConfig::default().fetch_mode, FetchMode::Auto);
         let (cited, refs) = cite_markdown("[Ada](https://example.com/a)");
         assert!(cited.contains("Ada[1]"));
         assert!(refs.contains("https://example.com/a"));

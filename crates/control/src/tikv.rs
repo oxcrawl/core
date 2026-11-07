@@ -413,6 +413,16 @@ impl JobStore for TikvStore {
         })
     }
 
+    async fn release_item(&self, crawl_id: &str, item_id: &str) -> Result<(), ControlError> {
+        let key = done_key(crawl_id, item_id);
+        state_txn!(self, txn, {
+            if txn_get(&mut txn, &key).await?.is_none() {
+                txn_put(&mut txn, &key, b"1").await?;
+            }
+            Ok(())
+        })
+    }
+
     async fn tenant_crawl_ids(&self, tenant: &str) -> Result<Vec<String>, ControlError> {
         let prefix = format!("c4/t/{:016x}/", xxh3_64(tenant.as_bytes()));
         state_txn!(self, txn, {

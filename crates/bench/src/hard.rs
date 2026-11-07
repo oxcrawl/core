@@ -3,8 +3,8 @@
 //! Same HTTP settings as the site comparison: one User-Agent, cache bypass,
 //! robots on. Prints crawl4rs and crawl4ai side by side.
 
-use crawl4rs::{default_user_agent, CacheMode, Crawler, CrawlerRunConfig, FetchMode, Options};
-use serde_json::{json, Value};
+use crawl4rs::{CacheMode, Crawler, CrawlerRunConfig, FetchMode, Options, default_user_agent};
+use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
@@ -14,7 +14,10 @@ const CASES: &[(&str, &str)] = &[
     ("redirect stub", "https://blog.ffgan.com/blog/"),
     ("redirect page", "https://blog.ffgan.com/page/1/"),
     ("short page", "https://example.com/"),
-    ("cookie redirect", "https://httpbin.org/cookies/set/session/abc"),
+    (
+        "cookie redirect",
+        "https://httpbin.org/cookies/set/session/abc",
+    ),
     ("cloudflare home", "https://www.cloudflare.com/"),
 ];
 
@@ -32,6 +35,7 @@ async fn main() {
         per_host_rps: 10_000.0,
         max_in_flight: 4,
         browser,
+        local_browser: true,
     })
     .expect("bootstrap");
     let cfg = CrawlerRunConfig {
@@ -55,7 +59,13 @@ async fn main() {
         if page.success {
             rs_ok += 1;
         }
-        let head: String = page.markdown.raw.chars().filter(|ch| !ch.is_control()).take(120).collect();
+        let head: String = page
+            .markdown
+            .raw
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .take(120)
+            .collect();
         println!(
             "  {name}  ok={} status={:?} final={} chars={} err={} head={head}",
             page.success,
@@ -71,7 +81,10 @@ async fn main() {
     match crawl4ai(&ua, &urls).await {
         Ok(report) => {
             let pages = report["pages"].as_array().cloned().unwrap_or_default();
-            let ai_ok = pages.iter().filter(|page| page["ok"].as_bool().unwrap_or(false)).count();
+            let ai_ok = pages
+                .iter()
+                .filter(|page| page["ok"].as_bool().unwrap_or(false))
+                .count();
             println!("crawl4ai");
             for (case, page) in CASES.iter().zip(pages.iter()) {
                 println!(
@@ -82,7 +95,10 @@ async fn main() {
                     page["final_url"].as_str().unwrap_or(""),
                     page["markdown_chars"].as_u64().unwrap_or(0),
                     page["error"].as_str().unwrap_or(""),
-                    page["markdown_head"].as_str().unwrap_or("").replace('\n', " "),
+                    page["markdown_head"]
+                        .as_str()
+                        .unwrap_or("")
+                        .replace('\n', " "),
                 );
             }
             println!("crawl4ai success {ai_ok}/{}", pages.len());
@@ -122,5 +138,6 @@ async fn crawl4ai(ua: &str, urls: &[String]) -> std::io::Result<Value> {
             )
         })?;
     let json = line.trim_start_matches("CRAWL4AI_JSON ");
-    serde_json::from_str(json).map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
+    serde_json::from_str(json)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
 }
