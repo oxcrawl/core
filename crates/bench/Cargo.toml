@@ -22,6 +22,10 @@ path = "src/site.rs"
 name = "crawl4rs-hard"
 path = "src/hard.rs"
 
+[[bin]]
+name = "crawl4rs-biglocal"
+path = "src/biglocal.rs"
+
 [dependencies]
 async-trait = { workspace = true }
 crawl4rs = { workspace = true }

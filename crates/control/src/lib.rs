@@ -17,7 +17,7 @@ mod webhook;
 
 pub use blob::{BlobStore, DirBlob};
 pub use error::ControlError;
-pub use frontier::{Frontier, FrontierItem, MemoryFrontier, partition_of};
+pub use frontier::{Frontier, FrontierItem, MemoryFrontier, PARTITIONS, partition_of};
 pub use job::{
     CrawlEvent, CrawlHeader, CrawlProgress, ItemFinish, JobStore, SqliteJobs, StoredPage,
 };
