@@ -5,7 +5,7 @@
 
 mod arch;
 
-pub use arch::{dot_f32, isa, Isa};
+pub use arch::{Isa, dot_f32, isa};
 
 /// Stable content hash for cache keys and head fingerprints.
 pub fn xxh3(data: &[u8]) -> u64 {
@@ -57,8 +57,12 @@ pub fn parse_response_head(buf: &[u8]) -> Option<ParsedHeaders> {
             continue;
         }
         let colon = memchr::memchr(b':', line)?;
-        let name = String::from_utf8_lossy(&line[..colon]).trim().to_ascii_lowercase();
-        let value = String::from_utf8_lossy(&line[colon + 1..]).trim().to_string();
+        let name = String::from_utf8_lossy(&line[..colon])
+            .trim()
+            .to_ascii_lowercase();
+        let value = String::from_utf8_lossy(&line[colon + 1..])
+            .trim()
+            .to_string();
         headers.push((name, value));
     }
     Some(ParsedHeaders {
@@ -229,7 +233,10 @@ mod tests {
         let parsed = parse_response_head(buf).unwrap();
         assert_eq!(parsed.version, HttpVersion::Http10);
         assert_eq!(parsed.status, 204);
-        assert_eq!(parsed.headers[0], ("connection".into(), "keep-alive".into()));
+        assert_eq!(
+            parsed.headers[0],
+            ("connection".into(), "keep-alive".into())
+        );
     }
 
     #[test]
@@ -239,10 +246,9 @@ mod tests {
         buf[100] = b'\r';
         buf[101] = b'\n';
         if isa().avx2() {
-            assert_eq!(
-                find_header_end_scalar(&buf),
-                unsafe { arch::find_header_end_avx2(&buf) }
-            );
+            assert_eq!(find_header_end_scalar(&buf), unsafe {
+                arch::find_header_end_avx2(&buf)
+            });
         } else {
             assert_eq!(find_header_end(&buf), Some(3000));
         }

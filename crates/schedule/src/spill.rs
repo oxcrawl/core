@@ -3,8 +3,8 @@
 //! BFS and DFS read the file in insertion order. Best-first compacts it and
 //! keeps the highest scores when the hot heap runs dry.
 
-use serde::de::DeserializeOwned;
 use serde::Serialize;
+use serde::de::DeserializeOwned;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -53,7 +53,11 @@ impl Spill {
         if items.is_empty() {
             return;
         }
-        let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&self.path) else {
+        let Ok(mut file) = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+        else {
             return;
         };
         for item in items {
@@ -229,9 +233,16 @@ mod tests {
         let path = std::env::temp_dir().join(format!("crawl4rs-spill-fifo-{}", std::process::id()));
         let _ = fs::remove_file(&path);
         let mut spill = Spill::open(path.clone(), true);
-        spill.push_all(&[Row { n: 1, score: 0.1 }, Row { n: 2, score: 0.2 }, Row { n: 3, score: 0.3 }]);
+        spill.push_all(&[
+            Row { n: 1, score: 0.1 },
+            Row { n: 2, score: 0.2 },
+            Row { n: 3, score: 0.3 },
+        ]);
         let first: Vec<Row> = spill.refill(2);
-        assert_eq!(first.iter().map(|row| row.n).collect::<Vec<_>>(), vec![1, 2]);
+        assert_eq!(
+            first.iter().map(|row| row.n).collect::<Vec<_>>(),
+            vec![1, 2]
+        );
         let rest: Vec<Row> = spill.refill(8);
         assert_eq!(rest.iter().map(|row| row.n).collect::<Vec<_>>(), vec![3]);
         assert_eq!(spill.pending(), 0);

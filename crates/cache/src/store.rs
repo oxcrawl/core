@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use crawl4rs_core::{CacheStore, CachedPage, CrawlResult};
-use io_uring::{opcode, types, IoUring};
-use rusqlite::{params, Connection};
+use io_uring::{IoUring, opcode, types};
+use rusqlite::{Connection, params};
 use std::io::{self, Write};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
@@ -41,7 +41,9 @@ impl SqliteCache {
     }
 
     fn body_path(&self, url: &str) -> PathBuf {
-        self.dir.join("bodies").join(format!("{:016x}.bin", xxh3_64(url.as_bytes())))
+        self.dir
+            .join("bodies")
+            .join(format!("{:016x}.bin", xxh3_64(url.as_bytes())))
     }
 }
 
@@ -64,7 +66,13 @@ impl CacheStore for SqliteCache {
         let _ = tokio::task::spawn_blocking(move || store_sync(&conn, &path, &html, &meta)).await;
     }
 
-    async fn touch(&self, url: &str, etag: Option<String>, last_modified: Option<String>, fingerprint: u64) {
+    async fn touch(
+        &self,
+        url: &str,
+        etag: Option<String>,
+        last_modified: Option<String>,
+        fingerprint: u64,
+    ) {
         let conn = Arc::clone(&self.conn);
         let url = url.to_string();
         let _ = tokio::task::spawn_blocking(move || {

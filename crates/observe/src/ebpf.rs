@@ -41,8 +41,18 @@ impl EbpfProbe {
 pub fn try_load_probe() -> io::Result<EbpfProbe> {
     // mov64 r0, 0; exit
     let prog = [
-        Insn { code: 0xb7, regs: 0, off: 0, imm: 0 },
-        Insn { code: 0x95, regs: 0, off: 0, imm: 0 },
+        Insn {
+            code: 0xb7,
+            regs: 0,
+            off: 0,
+            imm: 0,
+        },
+        Insn {
+            code: 0x95,
+            regs: 0,
+            off: 0,
+            imm: 0,
+        },
     ];
     let license = b"Apache-2.0\0";
     let mut log = vec![0u8; 1024];
@@ -66,7 +76,10 @@ pub fn try_load_probe() -> io::Result<EbpfProbe> {
     };
     if rc < 0 {
         let err = io::Error::last_os_error();
-        let text = String::from_utf8_lossy(&log).trim_matches('\0').trim().to_string();
+        let text = String::from_utf8_lossy(&log)
+            .trim_matches('\0')
+            .trim()
+            .to_string();
         if text.is_empty() {
             return Err(err);
         }

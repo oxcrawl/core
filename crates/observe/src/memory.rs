@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use crawl4rs_core::MemoryGate;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::Notify;
 
 #[derive(Debug, Clone)]
@@ -74,7 +74,11 @@ fn cached_pressure() -> f64 {
 }
 
 fn parse_kb(text: &str) -> u64 {
-    text.split_whitespace().next().and_then(|n| n.parse().ok()).unwrap_or(0) * 1024
+    text.split_whitespace()
+        .next()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(0)
+        * 1024
 }
 
 pub struct AdaptiveMemory {

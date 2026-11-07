@@ -6,5 +6,5 @@
 mod cdp;
 mod pool;
 
-pub use cdp::{find_browser, CdpFactory};
+pub use cdp::{CdpFactory, find_browser};
 pub use pool::{BrowserFetcher, BrowserPool, Tier};

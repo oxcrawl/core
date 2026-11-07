@@ -10,7 +10,7 @@ mod h3;
 mod http1;
 mod ktls;
 
-pub use engine::{default_tls_config, DnsCache, UringEngine};
+pub use engine::{DnsCache, UringEngine, default_tls_config};
 pub use ktls::{probe as ktls_probe, splice_to_file};
 
 #[cfg(test)]
@@ -27,7 +27,9 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         thread::spawn(move || {
             for _ in 0..64 {
-                let Ok((mut sock, _)) = listener.accept() else { break };
+                let Ok((mut sock, _)) = listener.accept() else {
+                    break;
+                };
                 sock.set_read_timeout(Some(Duration::from_secs(2))).ok();
                 let mut buf = [0u8; 2048];
                 let _ = sock.read(&mut buf);
@@ -99,15 +101,21 @@ mod tests {
         assert_eq!(page.body, b"chunk-body");
     }
 
-    fn serve_version(status_line: &'static str, connection: Option<&'static str>) -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    fn serve_version(
+        status_line: &'static str,
+        connection: Option<&'static str>,
+    ) -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let accepts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let count = accepts.clone();
-        let keep = connection != Some("close") && (status_line.contains("HTTP/1.1") || connection == Some("keep-alive"));
+        let keep = connection != Some("close")
+            && (status_line.contains("HTTP/1.1") || connection == Some("keep-alive"));
         thread::spawn(move || {
             for _ in 0..8 {
-                let Ok((mut sock, _)) = listener.accept() else { break };
+                let Ok((mut sock, _)) = listener.accept() else {
+                    break;
+                };
                 count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 sock.set_read_timeout(Some(Duration::from_secs(2))).ok();
                 loop {
@@ -131,7 +139,13 @@ mod tests {
         (port, accepts)
     }
 
-    async fn two(url_prefix: &str) -> (UringEngine, crawl4rs_core::FetchedPage, crawl4rs_core::FetchedPage) {
+    async fn two(
+        url_prefix: &str,
+    ) -> (
+        UringEngine,
+        crawl4rs_core::FetchedPage,
+        crawl4rs_core::FetchedPage,
+    ) {
         let engine = UringEngine::spawn(1, false).unwrap();
         let first = engine.fetch(req(format!("{url_prefix}/a"))).await.unwrap();
         let second = engine.fetch(req(format!("{url_prefix}/b"))).await.unwrap();
@@ -183,18 +197,25 @@ mod tests {
         );
     }
 
-    fn local_tls(server_alpn: Vec<Vec<u8>>) -> (std::sync::Arc<rustls::ClientConfig>, std::sync::Arc<rustls::ServerConfig>) {
+    fn local_tls(
+        server_alpn: Vec<Vec<u8>>,
+    ) -> (
+        std::sync::Arc<rustls::ClientConfig>,
+        std::sync::Arc<rustls::ServerConfig>,
+    ) {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let key = rcgen::KeyPair::generate().unwrap();
         let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
-        params.subject_alt_names.push(rcgen::SanType::IpAddress(std::net::IpAddr::V4(
-            std::net::Ipv4Addr::LOCALHOST,
-        )));
+        params
+            .subject_alt_names
+            .push(rcgen::SanType::IpAddress(std::net::IpAddr::V4(
+                std::net::Ipv4Addr::LOCALHOST,
+            )));
         let cert = params.self_signed(&key).unwrap();
         let cert_der = cert.der().clone();
-        let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
-            key.serialize_der(),
-        ));
+        let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
+            rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der()),
+        );
         let mut server = rustls::ServerConfig::builder()
             .with_no_client_auth()
             .with_single_cert(vec![cert_der.clone()], key_der)
@@ -232,7 +253,9 @@ mod tests {
         let path = req.uri().path().to_string();
         async move {
             let (body, encoding) = h2_body(&path);
-            let mut builder = hyper::Response::builder().status(200).header("x-test", "yes");
+            let mut builder = hyper::Response::builder()
+                .status(200)
+                .header("x-test", "yes");
             if let Some(encoding) = encoding {
                 builder = builder.header("content-encoding", encoding);
             }
@@ -251,13 +274,17 @@ mod tests {
         let count = accepts.clone();
         tokio::spawn(async move {
             loop {
-                let Ok((sock, _)) = listener.accept().await else { break };
+                let Ok((sock, _)) = listener.accept().await else {
+                    break;
+                };
                 count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 tokio::spawn(async move {
                     let io = hyper_util::rt::TokioIo::new(sock);
-                    let _ = hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
-                        .serve_connection(io, hyper::service::service_fn(h2_call))
-                        .await;
+                    let _ = hyper::server::conn::http2::Builder::new(
+                        hyper_util::rt::TokioExecutor::new(),
+                    )
+                    .serve_connection(io, hyper::service::service_fn(h2_call))
+                    .await;
                 });
             }
         });
@@ -301,27 +328,33 @@ mod tests {
         let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
         tokio::spawn(async move {
             loop {
-                let Ok((sock, _)) = listener.accept().await else { break };
+                let Ok((sock, _)) = listener.accept().await else {
+                    break;
+                };
                 count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let barrier = barrier.clone();
                 tokio::spawn(async move {
                     let io = hyper_util::rt::TokioIo::new(sock);
-                    let svc = hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
-                        let barrier = barrier.clone();
-                        let path = req.uri().path().to_string();
-                        async move {
-                            barrier.wait().await;
-                            let body = if path.ends_with("/b") { "two" } else { "one" };
-                            let response = hyper::Response::builder()
-                                .status(200)
-                                .body(http_body_util::Full::new(hyper::body::Bytes::from(body)))
-                                .unwrap();
-                            Ok::<_, std::convert::Infallible>(response)
-                        }
-                    });
-                    let _ = hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
-                        .serve_connection(io, svc)
-                        .await;
+                    let svc = hyper::service::service_fn(
+                        move |req: hyper::Request<hyper::body::Incoming>| {
+                            let barrier = barrier.clone();
+                            let path = req.uri().path().to_string();
+                            async move {
+                                barrier.wait().await;
+                                let body = if path.ends_with("/b") { "two" } else { "one" };
+                                let response = hyper::Response::builder()
+                                    .status(200)
+                                    .body(http_body_util::Full::new(hyper::body::Bytes::from(body)))
+                                    .unwrap();
+                                Ok::<_, std::convert::Infallible>(response)
+                            }
+                        },
+                    );
+                    let _ = hyper::server::conn::http2::Builder::new(
+                        hyper_util::rt::TokioExecutor::new(),
+                    )
+                    .serve_connection(io, svc)
+                    .await;
                 });
             }
         });
@@ -355,15 +388,21 @@ mod tests {
         let acceptor = tokio_rustls::TlsAcceptor::from(server);
         tokio::spawn(async move {
             loop {
-                let Ok((sock, _)) = listener.accept().await else { break };
+                let Ok((sock, _)) = listener.accept().await else {
+                    break;
+                };
                 count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let acceptor = acceptor.clone();
                 tokio::spawn(async move {
-                    let Ok(tls) = acceptor.accept(sock).await else { return };
+                    let Ok(tls) = acceptor.accept(sock).await else {
+                        return;
+                    };
                     let io = hyper_util::rt::TokioIo::new(tls);
-                    let _ = hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
-                        .serve_connection(io, hyper::service::service_fn(h2_call))
-                        .await;
+                    let _ = hyper::server::conn::http2::Builder::new(
+                        hyper_util::rt::TokioExecutor::new(),
+                    )
+                    .serve_connection(io, hyper::service::service_fn(h2_call))
+                    .await;
                 });
             }
         });
@@ -416,10 +455,13 @@ mod tests {
                         return;
                     };
                     let io = hyper_util::rt::TokioIo::new(tls);
-                    let _ = hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
-                        .serve_connection(
-                            io,
-                            hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                    let _ = hyper::server::conn::http2::Builder::new(
+                        hyper_util::rt::TokioExecutor::new(),
+                    )
+                    .serve_connection(
+                        io,
+                        hyper::service::service_fn(
+                            move |req: hyper::Request<hyper::body::Incoming>| {
                                 let barrier = barrier.clone();
                                 let path = req.uri().path().to_string();
                                 async move {
@@ -427,13 +469,16 @@ mod tests {
                                     let body = if path.ends_with("/b") { "two" } else { "one" };
                                     let response = hyper::Response::builder()
                                         .status(200)
-                                        .body(http_body_util::Full::new(hyper::body::Bytes::from(body)))
+                                        .body(http_body_util::Full::new(hyper::body::Bytes::from(
+                                            body,
+                                        )))
                                         .unwrap();
                                     Ok::<_, std::convert::Infallible>(response)
                                 }
-                            }),
-                        )
-                        .await;
+                            },
+                        ),
+                    )
+                    .await;
                 });
             }
         });
@@ -465,20 +510,28 @@ mod tests {
         let acceptor = tokio_rustls::TlsAcceptor::from(server);
         tokio::spawn(async move {
             loop {
-                let Ok((sock, _)) = listener.accept().await else { break };
+                let Ok((sock, _)) = listener.accept().await else {
+                    break;
+                };
                 count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let acceptor = acceptor.clone();
                 tokio::spawn(async move {
-                    let Ok(tls) = acceptor.accept(sock).await else { return };
+                    let Ok(tls) = acceptor.accept(sock).await else {
+                        return;
+                    };
                     let io = hyper_util::rt::TokioIo::new(tls);
-                    let svc = hyper::service::service_fn(|_req: hyper::Request<hyper::body::Incoming>| async move {
-                        let response = hyper::Response::builder()
-                            .status(200)
-                            .header("x-from", "http1")
-                            .body(http_body_util::Full::new(hyper::body::Bytes::from_static(b"plain-tls")))
-                            .unwrap();
-                        Ok::<_, std::convert::Infallible>(response)
-                    });
+                    let svc = hyper::service::service_fn(
+                        |_req: hyper::Request<hyper::body::Incoming>| async move {
+                            let response = hyper::Response::builder()
+                                .status(200)
+                                .header("x-from", "http1")
+                                .body(http_body_util::Full::new(hyper::body::Bytes::from_static(
+                                    b"plain-tls",
+                                )))
+                                .unwrap();
+                            Ok::<_, std::convert::Infallible>(response)
+                        },
+                    );
                     let _ = hyper::server::conn::http1::Builder::new()
                         .serve_connection(io, svc)
                         .await;
@@ -507,7 +560,9 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         thread::spawn(move || {
-            let Ok((mut sock, _)) = listener.accept() else { return };
+            let Ok((mut sock, _)) = listener.accept() else {
+                return;
+            };
             sock.set_read_timeout(Some(Duration::from_secs(2))).ok();
             let mut buf = [0u8; 2048];
             let _ = sock.read(&mut buf);
@@ -519,10 +574,7 @@ mod tests {
         request.http2_prior_knowledge = true;
         let err = engine.fetch(request).await.unwrap_err();
         let text = err.to_string();
-        assert!(
-            text.contains("goaway") || text.contains("http2"),
-            "{text}"
-        );
+        assert!(text.contains("goaway") || text.contains("http2"), "{text}");
         drop(engine);
     }
 
@@ -536,20 +588,28 @@ mod tests {
         let acceptor = tokio_rustls::TlsAcceptor::from(server);
         tokio::spawn(async move {
             loop {
-                let Ok((sock, _)) = https.accept().await else { break };
+                let Ok((sock, _)) = https.accept().await else {
+                    break;
+                };
                 https_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let acceptor = acceptor.clone();
                 tokio::spawn(async move {
-                    let Ok(tls) = acceptor.accept(sock).await else { return };
+                    let Ok(tls) = acceptor.accept(sock).await else {
+                        return;
+                    };
                     let io = hyper_util::rt::TokioIo::new(tls);
-                    let svc = hyper::service::service_fn(|_req: hyper::Request<hyper::body::Incoming>| async move {
-                        let response = hyper::Response::builder()
-                            .status(200)
-                            .header("x-from", "https")
-                            .body(http_body_util::Full::new(hyper::body::Bytes::from_static(b"secure")))
-                            .unwrap();
-                        Ok::<_, std::convert::Infallible>(response)
-                    });
+                    let svc = hyper::service::service_fn(
+                        |_req: hyper::Request<hyper::body::Incoming>| async move {
+                            let response = hyper::Response::builder()
+                                .status(200)
+                                .header("x-from", "https")
+                                .body(http_body_util::Full::new(hyper::body::Bytes::from_static(
+                                    b"secure",
+                                )))
+                                .unwrap();
+                            Ok::<_, std::convert::Infallible>(response)
+                        },
+                    );
                     let _ = hyper::server::conn::http1::Builder::new()
                         .serve_connection(io, svc)
                         .await;
@@ -562,7 +622,9 @@ mod tests {
         let http_count = http_accepts.clone();
         thread::spawn(move || {
             for _ in 0..4 {
-                let Ok((mut sock, _)) = http.accept() else { break };
+                let Ok((mut sock, _)) = http.accept() else {
+                    break;
+                };
                 http_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 sock.set_read_timeout(Some(Duration::from_secs(2))).ok();
                 let mut buf = [0u8; 2048];

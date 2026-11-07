@@ -201,14 +201,7 @@ fn splice_pipe(pipe_r: RawFd, pipe_w: RawFd, file: RawFd, bytes: &[u8]) -> io::R
         iov_base: bytes.as_ptr() as *mut libc::c_void,
         iov_len: bytes.len(),
     };
-    let n = unsafe {
-        libc::vmsplice(
-            pipe_w,
-            &mut iov,
-            1,
-            libc::SPLICE_F_MORE,
-        )
-    };
+    let n = unsafe { libc::vmsplice(pipe_w, &mut iov, 1, libc::SPLICE_F_MORE) };
     if n < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -228,7 +221,10 @@ fn splice_pipe(pipe_r: RawFd, pipe_w: RawFd, file: RawFd, bytes: &[u8]) -> io::R
             return Err(io::Error::last_os_error());
         }
         if rc == 0 {
-            return Err(io::Error::new(ErrorKind::UnexpectedEof, "splice returned 0"));
+            return Err(io::Error::new(
+                ErrorKind::UnexpectedEof,
+                "splice returned 0",
+            ));
         }
         moved += rc as usize;
     }

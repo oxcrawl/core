@@ -2,8 +2,14 @@ use crawl4rs_core::{CrawlError, FetchRequest, Fetcher};
 use memchr::memmem::find;
 use std::time::Duration;
 
-pub async fn seed_sitemaps(fetcher: &dyn Fetcher, origin: &str, user_agent: &str) -> Result<Vec<String>, CrawlError> {
-    let robots = fetch_text(fetcher, &format!("{origin}/robots.txt"), user_agent).await.unwrap_or_default();
+pub async fn seed_sitemaps(
+    fetcher: &dyn Fetcher,
+    origin: &str,
+    user_agent: &str,
+) -> Result<Vec<String>, CrawlError> {
+    let robots = fetch_text(fetcher, &format!("{origin}/robots.txt"), user_agent)
+        .await
+        .unwrap_or_default();
     let mut maps = Vec::new();
     for line in robots.lines() {
         let line = line.trim();
@@ -23,7 +29,9 @@ pub async fn seed_sitemaps(fetcher: &dyn Fetcher, origin: &str, user_agent: &str
         if !seen.insert(map.clone()) {
             continue;
         }
-        let body = fetch_text(fetcher, &map, user_agent).await.unwrap_or_default();
+        let body = fetch_text(fetcher, &map, user_agent)
+            .await
+            .unwrap_or_default();
         let locs = extract_locs(&body);
         if body.to_ascii_lowercase().contains("<sitemapindex") {
             pending.extend(locs);
@@ -36,7 +44,11 @@ pub async fn seed_sitemaps(fetcher: &dyn Fetcher, origin: &str, user_agent: &str
     Ok(urls)
 }
 
-async fn fetch_text(fetcher: &dyn Fetcher, url: &str, user_agent: &str) -> Result<String, CrawlError> {
+async fn fetch_text(
+    fetcher: &dyn Fetcher,
+    url: &str,
+    user_agent: &str,
+) -> Result<String, CrawlError> {
     let page = fetcher
         .fetch(FetchRequest {
             url: url.to_string(),

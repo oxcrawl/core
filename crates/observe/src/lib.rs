@@ -5,5 +5,5 @@
 mod ebpf;
 mod memory;
 
-pub use ebpf::{try_load_probe, EbpfProbe};
-pub use memory::{memory_pressure, AdaptiveMemory, MemorySnapshot};
+pub use ebpf::{EbpfProbe, try_load_probe};
+pub use memory::{AdaptiveMemory, MemorySnapshot, memory_pressure};

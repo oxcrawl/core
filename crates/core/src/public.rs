@@ -101,7 +101,11 @@ pub fn object_key(bytes: &[u8]) -> String {
 
 /// `{tenant hash}.{content hash}`. Readers match the tenant hash before the bytes are returned.
 pub fn artifact_key(tenant: &str, bytes: &[u8]) -> String {
-    format!("{:016x}.{:016x}", xxh3_64(tenant.as_bytes()), xxh3_64(bytes))
+    format!(
+        "{:016x}.{:016x}",
+        xxh3_64(tenant.as_bytes()),
+        xxh3_64(bytes)
+    )
 }
 
 pub fn artifact_owned(tenant: &str, key: &str) -> bool {
@@ -130,7 +134,10 @@ pub fn cache_key(scope: &str, url: &str) -> String {
 }
 
 pub fn private_context(cfg: &CrawlerRunConfig) -> bool {
-    !cfg.headers.is_empty() || !cfg.cookies.is_empty() || cfg.session_id.is_some() || !cfg.js_code.is_empty()
+    !cfg.headers.is_empty()
+        || !cfg.cookies.is_empty()
+        || cfg.session_id.is_some()
+        || !cfg.js_code.is_empty()
 }
 
 pub fn wants_browser(cfg: &CrawlerRunConfig) -> bool {
@@ -171,13 +178,16 @@ pub fn host_shard(host: &str, shards: u32) -> u32 {
 }
 
 pub fn host_of_url(url: &str) -> Option<String> {
-    Url::parse(url).ok().and_then(|url| url.host_str().map(registrable_host))
+    Url::parse(url)
+        .ok()
+        .and_then(|url| url.host_str().map(registrable_host))
 }
 
 pub fn host_name(url: &str) -> Option<String> {
-    Url::parse(url)
-        .ok()
-        .and_then(|url| url.host_str().map(|host| host.trim_end_matches('.').to_ascii_lowercase()))
+    Url::parse(url).ok().and_then(|url| {
+        url.host_str()
+            .map(|host| host.trim_end_matches('.').to_ascii_lowercase())
+    })
 }
 
 /// HTTP(S) URL with the fragment removed, so the same page is one frontier key.
@@ -204,7 +214,9 @@ pub fn canonical_http_url(raw: &str) -> Option<String> {
 /// Scheme and literal-address checks, then DNS. Any private answer rejects the URL.
 pub async fn screen_public_url(url: &str) -> Result<(), String> {
     let parsed = parse_public_http(url)?;
-    let host = parsed.host_str().ok_or_else(|| "missing host".to_string())?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "missing host".to_string())?;
     if blocked_name(host) {
         return Err(format!("blocked host {host}"));
     }
@@ -255,10 +267,7 @@ pub fn ip_is_blocked(ip: IpAddr) -> bool {
             if let Some(v4) = v6.to_ipv4_mapped() {
                 return ipv4_is_blocked(v4);
             }
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || is_unique_local(v6)
-                || is_v6_link_local(v6)
+            v6.is_loopback() || v6.is_unspecified() || is_unique_local(v6) || is_v6_link_local(v6)
         }
     }
 }
@@ -317,7 +326,12 @@ fn title_from_markdown(markdown: &str) -> String {
 
 fn top_links(result: &CrawlResult) -> Vec<Link> {
     let mut links = Vec::new();
-    for link in result.links.internal.iter().chain(result.links.external.iter()) {
+    for link in result
+        .links
+        .internal
+        .iter()
+        .chain(result.links.external.iter())
+    {
         if link.href.is_empty() {
             continue;
         }
@@ -358,7 +372,10 @@ impl HostDirector {
     }
 
     pub fn peer(&self, shard: u32) -> Option<&str> {
-        self.peers.get(shard as usize).map(String::as_str).filter(|peer| !peer.is_empty())
+        self.peers
+            .get(shard as usize)
+            .map(String::as_str)
+            .filter(|peer| !peer.is_empty())
     }
 }
 
@@ -373,7 +390,10 @@ mod tests {
 
     #[test]
     fn card_truncates_and_keeps_title() {
-        let mut result = CrawlResult::failure("https://example.com/a", "Blocked by anti-bot protection: Cloudflare");
+        let mut result = CrawlResult::failure(
+            "https://example.com/a",
+            "Blocked by anti-bot protection: Cloudflare",
+        );
         result.success = false;
         result.metadata.insert("title".into(), "Hello".into());
         result.markdown.raw = "word ".repeat(10_000);
@@ -402,7 +422,10 @@ mod tests {
             ..crate::config::Cookie::default()
         });
         assert_eq!(cache_scope_for("acme", &cfg), "priv:acme");
-        assert_ne!(cache_key("public", "https://e.com"), cache_key("priv:acme", "https://e.com"));
+        assert_ne!(
+            cache_key("public", "https://e.com"),
+            cache_key("priv:acme", "https://e.com")
+        );
         assert_eq!(cache_key("", "https://e.com"), "https://e.com");
     }
 
@@ -411,7 +434,10 @@ mod tests {
         assert_eq!(registrable_host("www.example.com"), "example.com");
         assert_eq!(registrable_host("a.b.example.co.uk"), "example.co.uk");
         assert_eq!(registrable_host("127.0.0.1"), "127.0.0.1");
-        assert_eq!(host_shard("www.example.com", 8), host_shard("cdn.example.com", 8));
+        assert_eq!(
+            host_shard("www.example.com", 8),
+            host_shard("cdn.example.com", 8)
+        );
         assert_ne!(host_shard("example.com", 8), host_shard("other.test", 8));
     }
 
@@ -443,7 +469,9 @@ mod tests {
 
     #[tokio::test]
     async fn literal_metadata_address_never_fetches() {
-        let err = screen_public_url("http://169.254.169.254/latest/meta-data").await.unwrap_err();
+        let err = screen_public_url("http://169.254.169.254/latest/meta-data")
+            .await
+            .unwrap_err();
         assert!(err.contains("blocked"));
         let err = screen_public_url("file:///tmp/x").await.unwrap_err();
         assert!(err.contains("file"));
