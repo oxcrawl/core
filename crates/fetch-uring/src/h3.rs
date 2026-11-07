@@ -168,8 +168,10 @@ async fn request_page(
         .method("GET")
         .uri(url.as_str())
         .header("user-agent", &req.user_agent)
-        .header("accept", "*/*")
         .header("accept-encoding", "gzip, deflate, br, zstd");
+    for (name, value) in crawl4rs_core::document_request_headers(&req.headers) {
+        builder = builder.header(name, value);
+    }
     for (name, value) in &req.headers {
         builder = builder.header(name, value);
     }

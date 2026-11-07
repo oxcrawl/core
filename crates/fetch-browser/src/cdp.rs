@@ -265,6 +265,8 @@ impl BrowserSession for CdpSession {
         }
         if req.scan_full_page {
             self.scroll_document(req.scroll_delay).await;
+        } else if req.recovery_scroll {
+            self.scroll_limited().await;
         }
         if let Some(scroll) = &req.virtual_scroll {
             self.virtual_scroll(scroll).await;
@@ -512,6 +514,17 @@ impl CdpSession {
             json!({"expression": expression, "returnByValue": value, "awaitPromise": true}),
         )
         .await
+    }
+
+    async fn scroll_limited(&mut self) {
+        let expr = r#"(async () => {
+            const step = window.innerHeight || 800;
+            for (let i = 1; i <= 2; i++) {
+                window.scrollTo(0, step * i);
+                await new Promise((resolve) => setTimeout(resolve, 50));
+            }
+        })()"#;
+        let _ = self.eval(expr, false).await;
     }
 
     async fn scroll_document(&mut self, delay: Duration) {

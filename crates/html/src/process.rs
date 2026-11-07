@@ -97,12 +97,17 @@ fn markdown_for_targets(
 }
 
 fn prepare_html(body: &[u8], cfg: &CrawlerRunConfig) -> String {
-    let text = String::from_utf8_lossy(body);
+    let borrowed = String::from_utf8_lossy(body);
+    let text = if noscript_unbalanced(borrowed.as_ref()) {
+        strip_noscript_tags(borrowed.as_ref())
+    } else {
+        borrowed.into_owned()
+    };
     match (
         cfg.css_selector.as_deref(),
         cfg.excluded_selector.as_deref(),
     ) {
-        (None, None) => text.into_owned(),
+        (None, None) => text,
         (Some(selector), excluded) => {
             let doc = scraper::Html::parse_document(text.as_ref());
             let html = region_from(&doc, selector, text.as_ref());
@@ -111,8 +116,92 @@ fn prepare_html(body: &[u8], cfg: &CrawlerRunConfig) -> String {
                 None => html,
             }
         }
-        (None, Some(excluded)) => strip_selector(text.as_ref(), excluded),
+        (None, Some(excluded)) => strip_selector(&text, excluded),
     }
+}
+
+/// Drop `<noscript>` tags and keep their contents when one opener is left
+/// unclosed. A scripting-enabled browser serializes a nested noscript by
+/// ending it at the first close tag. A parser that allows nesting then treats
+/// the rest of the document as the noscript body, and deleting the element
+/// deletes the page. Balanced documents are left untouched, matching
+/// Crawl4AI's `unwrap_orphaned_noscript`.
+fn noscript_unbalanced(html: &str) -> bool {
+    let bytes = html.as_bytes();
+    let mut opens = 0usize;
+    let mut closes = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if starts_ci(&bytes[i..], b"<!--") {
+            i = bytes[i..]
+                .windows(3)
+                .position(|w| w == b"-->")
+                .map(|end| i + end + 3)
+                .unwrap_or(bytes.len());
+            continue;
+        }
+        if starts_ci(&bytes[i..], b"<script") && tag_boundary(bytes, i + 7) {
+            i = skip_region(bytes, i, b"</script");
+            continue;
+        }
+        if starts_ci(&bytes[i..], b"<style") && tag_boundary(bytes, i + 6) {
+            i = skip_region(bytes, i, b"</style");
+            continue;
+        }
+        if starts_ci(&bytes[i..], b"<noscript") && tag_boundary(bytes, i + 9) {
+            opens += 1;
+            i += 9;
+            continue;
+        }
+        if starts_ci(&bytes[i..], b"</noscript") && tag_boundary(bytes, i + 10) {
+            closes += 1;
+            i += 10;
+            continue;
+        }
+        i += 1;
+    }
+    opens > closes
+}
+
+fn tag_boundary(bytes: &[u8], at: usize) -> bool {
+    !bytes.get(at).is_some_and(|b| b.is_ascii_alphanumeric())
+}
+
+fn starts_ci(hay: &[u8], needle: &[u8]) -> bool {
+    hay.len() >= needle.len() && hay[..needle.len()].eq_ignore_ascii_case(needle)
+}
+
+fn skip_region(bytes: &[u8], start: usize, close: &[u8]) -> usize {
+    let mut i = start + 1;
+    while i < bytes.len() {
+        if starts_ci(&bytes[i..], close) && tag_boundary(bytes, i + close.len()) {
+            let rest = &bytes[i + close.len()..];
+            let end = rest.iter().position(|b| *b == b'>').unwrap_or(rest.len());
+            return (i + close.len() + end + 1).min(bytes.len());
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+fn strip_noscript_tags(html: &str) -> String {
+    let bytes = html.as_bytes();
+    let mut out = String::with_capacity(html.len());
+    let mut i = 0usize;
+    while i < html.len() {
+        let is_open = starts_ci(&bytes[i..], b"<noscript") && tag_boundary(bytes, i + 9);
+        let is_close = starts_ci(&bytes[i..], b"</noscript") && tag_boundary(bytes, i + 10);
+        if is_open || is_close {
+            if let Some(end) = bytes[i..].iter().position(|b| *b == b'>') {
+                i += end + 1;
+                continue;
+            }
+        }
+        let ch = html[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 fn region_from(doc: &scraper::Html, selector: &str, fallback: &str) -> String {
@@ -122,7 +211,7 @@ fn region_from(doc: &scraper::Html, selector: &str, fallback: &str) -> String {
     doc.select(&sel)
         .next()
         .map(|el| el.inner_html())
-        .unwrap_or_default()
+        .unwrap_or_else(|| fallback.to_string())
 }
 
 fn strip_selector(html: &str, selector: &str) -> String {
@@ -1388,5 +1477,68 @@ mod tests {
         let md = &processed.markdown.raw;
         assert!(md.contains("Penang"), "{md}");
         assert!(md.contains("Langkawi"), "{md}");
+    }
+
+    #[test]
+    fn unclosed_noscript_keeps_the_rest_of_the_page() {
+        let html = "<html><body><noscript><p>隐藏正文</p><p>后面还有</p></body></html>";
+        let page = page_of(html);
+        let mut cfg = CrawlerRunConfig::default();
+        cfg.word_count_threshold = 0;
+        let processed = HtmlProcessor.process(&page, &cfg);
+        assert!(
+            processed.markdown.raw.contains("隐藏正文"),
+            "{}",
+            processed.markdown.raw
+        );
+        assert!(
+            processed.markdown.raw.contains("后面还有"),
+            "{}",
+            processed.markdown.raw
+        );
+        let balanced = "<html><body><noscript>only this</noscript><p>keep</p></body></html>";
+        let processed = HtmlProcessor.process(&page_of(balanced), &cfg);
+        assert!(
+            !processed.markdown.raw.contains("only this"),
+            "{}",
+            processed.markdown.raw
+        );
+        assert!(
+            processed.markdown.raw.contains("keep"),
+            "{}",
+            processed.markdown.raw
+        );
+    }
+
+    #[test]
+    fn css_selector_miss_keeps_the_document() {
+        let html = "<html><body><p>全文还在</p></body></html>";
+        let page = page_of(html);
+        let mut cfg = CrawlerRunConfig::default();
+        cfg.word_count_threshold = 0;
+        cfg.css_selector = Some("article".into());
+        let processed = HtmlProcessor.process(&page, &cfg);
+        assert!(
+            processed.markdown.raw.contains("全文还在"),
+            "{}",
+            processed.markdown.raw
+        );
+        cfg.css_selector = Some("p".into());
+        let processed = HtmlProcessor.process(&page, &cfg);
+        assert!(
+            processed.markdown.raw.contains("全文还在"),
+            "{}",
+            processed.markdown.raw
+        );
+    }
+
+    fn page_of(html: &str) -> FetchedPage {
+        FetchedPage {
+            url: "https://example.com/post".into(),
+            final_url: "https://example.com/post".into(),
+            status: 200,
+            body: html.as_bytes().to_vec(),
+            ..FetchedPage::default()
+        }
     }
 }

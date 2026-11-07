@@ -67,6 +67,7 @@ mod tests {
             hooks: Arc::new(NoHooks),
             proxy_cursor: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             local_browser: true,
+            host_pace: HostPace::new(),
         }
     }
 

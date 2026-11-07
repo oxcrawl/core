@@ -394,11 +394,13 @@ impl H2Machine {
         owned.push((b":authority".to_vec(), authority.into_bytes()));
         owned.push((b":path".to_vec(), path.into_bytes()));
         owned.push((b"user-agent".to_vec(), ua.as_bytes().to_vec()));
-        owned.push((b"accept".to_vec(), b"*/*".to_vec()));
         owned.push((
             b"accept-encoding".to_vec(),
             b"gzip, deflate, br, zstd".to_vec(),
         ));
+        for (name, value) in crawl4rs_core::document_request_headers(extra) {
+            owned.push((name.as_bytes().to_vec(), value.as_bytes().to_vec()));
+        }
         for (name, value) in extra {
             if hop_by_hop(name) {
                 continue;
