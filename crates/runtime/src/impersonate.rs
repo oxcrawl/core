@@ -8,7 +8,7 @@
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use crawl4rs_core::{redirect_location, CrawlError, FetchRequest, FetchedPage};
+use crawl4rs_core::{CrawlError, FetchRequest, FetchedPage, redirect_location};
 use crawl4rs_html::decode_full;
 use wreq::Client;
 use wreq_util::{Emulation, Platform, Profile};

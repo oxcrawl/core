@@ -2,15 +2,20 @@
 //!
 //! `c4/c` crawl row, `c4/i` idempotency, `c4/t` tenant index, `c4/p` pages,
 //! `c4/e` events, `c4/s` seen URLs, `c4/d` finished items, `c4/f` queued URLs,
-//! `c4/w` leases. `c4/u` is the usage ledger. Crawl execution does not read it.
+//! `c4/w` leases, `c4/claim` partition owners, `c4/live` replica heartbeats,
+//! `c4/rate` per-host tokens. `c4/u` is the usage ledger. Crawl execution does
+//! not read the ledger.
 
 use crate::error::ControlError;
-use crate::frontier::{Frontier, FrontierItem};
+use crate::frontier::{
+    Frontier, FrontierItem, HeldClaim, PARTITIONS, RateRow, classify_claims, item_lane, take_token,
+    unix_ms,
+};
 use crate::job::{CrawlEvent, CrawlHeader, CrawlProgress, ItemFinish, JobStore, StoredPage};
-use crate::ledger::{today, UsageLedger};
+use crate::ledger::{UsageLedger, today};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::collections::HashMap;
 use tikv_client::{Key, Transaction, TransactionClient};
 use xxhash_rust::xxh3::xxh3_64;
 
@@ -56,6 +61,7 @@ macro_rules! state_txn {
 
 pub struct TikvStore {
     client: TransactionClient,
+    rps_milli: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -93,8 +99,20 @@ impl TikvStore {
         let client = TransactionClient::new(endpoints)
             .await
             .map_err(|err| ControlError::msg(err.to_string()))?;
-        Ok(Self { client })
+        Ok(Self {
+            client,
+            rps_milli: rps_milli_from_env(),
+        })
     }
+}
+
+fn rps_milli_from_env() -> i64 {
+    let rps = std::env::var("CRAWL4RS_RPS")
+        .ok()
+        .and_then(|value| value.parse::<f64>().ok())
+        .unwrap_or(10.0)
+        .max(0.1);
+    (rps * 1_000.0) as i64
 }
 
 #[async_trait]
@@ -103,10 +121,18 @@ impl JobStore for TikvStore {
         let header = header.clone();
         state_txn!(self, txn, {
             if let Some(key) = &header.idempotency_key {
-                if txn_get(&mut txn, &idem_key(&header.tenant, key)).await?.is_some() {
+                if txn_get(&mut txn, &idem_key(&header.tenant, key))
+                    .await?
+                    .is_some()
+                {
                     return Err(ControlError::msg("idempotency key exists"));
                 }
-                txn_put(&mut txn, &idem_key(&header.tenant, key), header.id.as_bytes()).await?;
+                txn_put(
+                    &mut txn,
+                    &idem_key(&header.tenant, key),
+                    header.id.as_bytes(),
+                )
+                .await?;
             }
             txn_put(
                 &mut txn,
@@ -142,7 +168,11 @@ impl JobStore for TikvStore {
         })
     }
 
-    async fn find_idempotency(&self, tenant: &str, key: &str) -> Result<Option<String>, ControlError> {
+    async fn find_idempotency(
+        &self,
+        tenant: &str,
+        key: &str,
+    ) -> Result<Option<String>, ControlError> {
         let tenant = tenant.to_string();
         let key = key.to_string();
         state_txn!(self, txn, {
@@ -181,7 +211,11 @@ impl JobStore for TikvStore {
         })
     }
 
-    async fn append_page(&self, crawl_id: &str, body: &serde_json::Value) -> Result<i64, ControlError> {
+    async fn append_page(
+        &self,
+        crawl_id: &str,
+        body: &serde_json::Value,
+    ) -> Result<i64, ControlError> {
         let crawl_id = crawl_id.to_string();
         let body = body.to_string();
         state_txn!(self, txn, {
@@ -196,10 +230,20 @@ impl JobStore for TikvStore {
         })
     }
 
-    async fn list_pages(&self, crawl_id: &str, after: i64, limit: i64) -> Result<Vec<StoredPage>, ControlError> {
+    async fn list_pages(
+        &self,
+        crawl_id: &str,
+        after: i64,
+        limit: i64,
+    ) -> Result<Vec<StoredPage>, ControlError> {
         let crawl_id = crawl_id.to_string();
         state_txn!(self, txn, {
-            let pairs = scan_prefix(&mut txn, &format!("c4/p/{crawl_id}/"), (after + limit).max(1) as u32).await?;
+            let pairs = scan_prefix(
+                &mut txn,
+                &format!("c4/p/{crawl_id}/"),
+                (after + limit).max(1) as u32,
+            )
+            .await?;
             let mut pages = Vec::new();
             for pair in pairs {
                 let seq = seq_of(pair.key());
@@ -241,11 +285,19 @@ impl JobStore for TikvStore {
             txn_put(&mut txn, &event_key(&crawl_id, seq), json.as_bytes()).await?;
             put_row(&mut txn, &row).await?;
             let body = serde_json::from_str(&json).unwrap_or(serde_json::Value::Null);
-            Ok(CrawlEvent { seq, kind: kind.clone(), body })
+            Ok(CrawlEvent {
+                seq,
+                kind: kind.clone(),
+                body,
+            })
         })
     }
 
-    async fn events_after(&self, crawl_id: &str, after: i64) -> Result<Vec<CrawlEvent>, ControlError> {
+    async fn events_after(
+        &self,
+        crawl_id: &str,
+        after: i64,
+    ) -> Result<Vec<CrawlEvent>, ControlError> {
         let crawl_id = crawl_id.to_string();
         state_txn!(self, txn, {
             let pairs = scan_prefix(&mut txn, &format!("c4/e/{crawl_id}/"), 10_000).await?;
@@ -256,8 +308,13 @@ impl JobStore for TikvStore {
                     continue;
                 }
                 let json = String::from_utf8_lossy(pair.value());
-                let body: serde_json::Value = serde_json::from_str(&json).unwrap_or(serde_json::Value::Null);
-                let kind = body.get("kind").and_then(|value| value.as_str()).unwrap_or("event").to_string();
+                let body: serde_json::Value =
+                    serde_json::from_str(&json).unwrap_or(serde_json::Value::Null);
+                let kind = body
+                    .get("kind")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("event")
+                    .to_string();
                 events.push(CrawlEvent { seq, kind, body });
             }
             Ok(events)
@@ -320,9 +377,7 @@ impl JobStore for TikvStore {
 
     async fn item_finished(&self, crawl_id: &str, item_id: &str) -> Result<bool, ControlError> {
         let key = done_key(crawl_id, item_id);
-        state_txn!(self, txn, {
-            Ok(txn_get(&mut txn, &key).await?.is_some())
-        })
+        state_txn!(self, txn, { Ok(txn_get(&mut txn, &key).await?.is_some()) })
     }
 
     async fn finish_item(&self, crawl_id: &str, item_id: &str) -> Result<ItemFinish, ControlError> {
@@ -334,7 +389,11 @@ impl JobStore for TikvStore {
             };
             let key = done_key(&crawl_id, &item_id);
             if txn_get(&mut txn, &key).await?.is_some() {
-                return Ok(ItemFinish { applied: false, remaining: row.remaining, done: false });
+                return Ok(ItemFinish {
+                    applied: false,
+                    remaining: row.remaining,
+                    done: false,
+                });
             }
             txn_put(&mut txn, &key, b"1").await?;
             if row.remaining > 0 {
@@ -346,7 +405,11 @@ impl JobStore for TikvStore {
             }
             let remaining = row.remaining;
             put_row(&mut txn, &row).await?;
-            Ok(ItemFinish { applied: true, remaining, done })
+            Ok(ItemFinish {
+                applied: true,
+                remaining,
+                done,
+            })
         })
     }
 
@@ -396,52 +459,101 @@ impl Frontier for TikvStore {
         if item.id.is_empty() {
             item.id = uuid::Uuid::new_v4().to_string();
         }
+        if item.lane.is_empty() {
+            item.lane = "http".to_string();
+        }
         state_txn!(self, txn, {
-            let bytes = serde_json::to_vec(&item).map_err(|err| ControlError::msg(err.to_string()))?;
+            let bytes =
+                serde_json::to_vec(&item).map_err(|err| ControlError::msg(err.to_string()))?;
             txn_put(&mut txn, &queue_key(&item), &bytes).await?;
             Ok(())
         })
     }
 
-    async fn pull(&self, shard: u32, limit: usize) -> Result<Vec<FrontierItem>, ControlError> {
-        let limit = limit.max(1) as u32;
+    async fn pull(
+        &self,
+        partitions: &[u32],
+        lane: &str,
+        limit: usize,
+    ) -> Result<Vec<FrontierItem>, ControlError> {
+        let mut batch = Vec::new();
+        let limit = limit.max(1);
+        for partition in partitions {
+            if batch.len() >= limit {
+                break;
+            }
+            let more = self
+                .pull_partition(*partition, lane, limit - batch.len())
+                .await?;
+            batch.extend(more);
+        }
+        Ok(batch)
+    }
+
+    async fn claim(&self, replica: &str, lane: &str) -> Result<Vec<u32>, ControlError> {
+        let replica = replica.to_string();
+        let lane = lane.to_string();
         state_txn!(self, txn, {
-            let now = now_ms();
-            let mut batch = Vec::new();
-            let leases = scan_prefix(&mut txn, &format!("c4/w/{shard:010}/"), limit.saturating_mul(4).max(limit)).await?;
-            for pair in leases {
-                if batch.len() as u32 >= limit {
-                    break;
-                }
-                let Ok(mut lease) = serde_json::from_slice::<Lease>(pair.value()) else {
+            let now = unix_ms();
+            let live_pairs = scan_prefix(&mut txn, &format!("c4/live/{lane}/"), 1024).await?;
+            let mut others = 0usize;
+            for pair in live_pairs {
+                let Ok(at_ms) = serde_json::from_slice::<u64>(pair.value()) else {
                     continue;
                 };
-                if now.saturating_sub(lease.at_ms) < LEASE_MS {
+                if now.saturating_sub(at_ms) >= crate::frontier::CLAIM_MS {
                     continue;
                 }
-                lease.at_ms = now;
-                let bytes = serde_json::to_vec(&lease).map_err(|err| ControlError::msg(err.to_string()))?;
-                txn_put(&mut txn, &key_text(pair.key()), &bytes).await?;
-                batch.push(lease.item);
-            }
-            let room = limit.saturating_sub(batch.len() as u32);
-            if room > 0 {
-                let queued = scan_prefix(&mut txn, &format!("c4/f/{shard:010}/"), room).await?;
-                for pair in queued {
-                    let Ok(item) = serde_json::from_slice::<FrontierItem>(pair.value()) else {
-                        continue;
-                    };
-                    txn.delete(key_text(pair.key()))
-                        .await
-                        .map_err(|err| ControlError::msg(err.to_string()))?;
-                    let lease = Lease { item: item.clone(), at_ms: now };
-                    let bytes = serde_json::to_vec(&lease).map_err(|err| ControlError::msg(err.to_string()))?;
-                    txn_put(&mut txn, &lease_key(shard, &item.id), &bytes).await?;
-                    txn_put(&mut txn, &ack_key(&item.id), shard.to_string().as_bytes()).await?;
-                    batch.push(item);
+                let key = key_text(pair.key());
+                let Some(id) = key.rsplit('/').next() else {
+                    continue;
+                };
+                if id != replica {
+                    others += 1;
                 }
             }
-            Ok(batch)
+            txn_put(
+                &mut txn,
+                &live_key(&lane, &replica),
+                &serde_json::to_vec(&now).unwrap_or_default(),
+            )
+            .await?;
+            let claim_pairs =
+                scan_prefix(&mut txn, &format!("c4/claim/{lane}/"), PARTITIONS).await?;
+            let mut held = Vec::new();
+            for pair in claim_pairs {
+                let key = key_text(pair.key());
+                let Some(partition) = key.rsplit('/').next().and_then(|part| part.parse().ok())
+                else {
+                    continue;
+                };
+                let Ok(claim) = serde_json::from_slice::<PartitionClaim>(pair.value()) else {
+                    continue;
+                };
+                held.push(HeldClaim {
+                    partition,
+                    replica: claim.replica,
+                    at_ms: claim.at_ms,
+                });
+            }
+            let plan = classify_claims(now, &replica, &held, others);
+            for partition in &plan.release {
+                txn.delete(claim_key(&lane, *partition))
+                    .await
+                    .map_err(|err| ControlError::msg(err.to_string()))?;
+            }
+            let claim = PartitionClaim {
+                replica: replica.clone(),
+                at_ms: now,
+            };
+            let bytes =
+                serde_json::to_vec(&claim).map_err(|err| ControlError::msg(err.to_string()))?;
+            for partition in plan.keep.iter().chain(plan.take.iter()) {
+                txn_put(&mut txn, &claim_key(&lane, *partition), &bytes).await?;
+            }
+            let mut owned = plan.keep;
+            owned.extend(plan.take);
+            Ok(owned)
         })
     }
 
@@ -466,6 +578,136 @@ impl Frontier for TikvStore {
     }
 }
 
+impl TikvStore {
+    async fn pull_partition(
+        &self,
+        partition: u32,
+        lane: &str,
+        limit: usize,
+    ) -> Result<Vec<FrontierItem>, ControlError> {
+        let rps = self.rps_milli;
+        state_txn!(self, txn, {
+            let now = unix_ms();
+            let mut batch = Vec::new();
+            let mut budgets: HashMap<String, Option<RateRow>> = HashMap::new();
+            let mut dirty: HashMap<String, RateRow> = HashMap::new();
+            let leases = scan_prefix(
+                &mut txn,
+                &format!("c4/w/{partition:010}/"),
+                limit.saturating_mul(4).max(limit) as u32,
+            )
+            .await?;
+            for pair in leases {
+                if batch.len() >= limit {
+                    break;
+                }
+                let Ok(mut lease) = serde_json::from_slice::<Lease>(pair.value()) else {
+                    continue;
+                };
+                if now.saturating_sub(lease.at_ms) < LEASE_MS {
+                    continue;
+                }
+                if item_lane(&lease.item) != lane {
+                    continue;
+                }
+                if !host_allowed(
+                    &mut txn,
+                    &mut budgets,
+                    &mut dirty,
+                    &lease.item.host,
+                    now,
+                    rps,
+                )
+                .await?
+                {
+                    continue;
+                }
+                lease.at_ms = now;
+                let bytes =
+                    serde_json::to_vec(&lease).map_err(|err| ControlError::msg(err.to_string()))?;
+                txn_put(&mut txn, &key_text(pair.key()), &bytes).await?;
+                batch.push(lease.item);
+            }
+            if batch.len() < limit {
+                let queued = scan_prefix(
+                    &mut txn,
+                    &format!("c4/f/{partition:010}/{lane}/"),
+                    limit.saturating_mul(4).max(8) as u32,
+                )
+                .await?;
+                for pair in queued {
+                    if batch.len() >= limit {
+                        break;
+                    }
+                    let Ok(item) = serde_json::from_slice::<FrontierItem>(pair.value()) else {
+                        continue;
+                    };
+                    if item_lane(&item) != lane {
+                        continue;
+                    }
+                    if !host_allowed(&mut txn, &mut budgets, &mut dirty, &item.host, now, rps)
+                        .await?
+                    {
+                        continue;
+                    }
+                    txn.delete(key_text(pair.key()))
+                        .await
+                        .map_err(|err| ControlError::msg(err.to_string()))?;
+                    let lease = Lease {
+                        item: item.clone(),
+                        at_ms: now,
+                    };
+                    let bytes = serde_json::to_vec(&lease)
+                        .map_err(|err| ControlError::msg(err.to_string()))?;
+                    txn_put(&mut txn, &lease_key(partition, &item.id), &bytes).await?;
+                    txn_put(
+                        &mut txn,
+                        &ack_key(&item.id),
+                        partition.to_string().as_bytes(),
+                    )
+                    .await?;
+                    batch.push(item);
+                }
+            }
+            for (key, row) in dirty {
+                let bytes =
+                    serde_json::to_vec(&row).map_err(|err| ControlError::msg(err.to_string()))?;
+                txn_put(&mut txn, &key, &bytes).await?;
+            }
+            Ok(batch)
+        })
+    }
+}
+
+async fn host_allowed(
+    txn: &mut Transaction,
+    budgets: &mut HashMap<String, Option<RateRow>>,
+    dirty: &mut HashMap<String, RateRow>,
+    host: &str,
+    now: u64,
+    rps_milli: i64,
+) -> Result<bool, ControlError> {
+    let key = rate_key(host);
+    let current = if let Some(row) = budgets.get(&key) {
+        row.clone()
+    } else {
+        let loaded = match txn_get(txn, &key).await? {
+            Some(bytes) => serde_json::from_slice(&bytes).ok(),
+            None => None,
+        };
+        budgets.insert(key.clone(), loaded.clone());
+        loaded
+    };
+    match take_token(current, now, rps_milli) {
+        Some(next) => {
+            budgets.insert(key.clone(), Some(next.clone()));
+            dirty.insert(key, next);
+            Ok(true)
+        }
+        None => Ok(false),
+    }
+}
+
 #[async_trait]
 impl UsageLedger for TikvStore {
     async fn add(
@@ -487,7 +729,8 @@ impl UsageLedger for TikvStore {
             row.browser_pages += browser_pages;
             row.artifact_bytes += artifact_bytes;
             row.llm_calls += llm_calls;
-            let bytes = serde_json::to_vec(&row).map_err(|err| ControlError::msg(err.to_string()))?;
+            let bytes =
+                serde_json::to_vec(&row).map_err(|err| ControlError::msg(err.to_string()))?;
             txn_put(&mut txn, &key, &bytes).await?;
             Ok(())
         })
@@ -517,7 +760,9 @@ async fn get_row(txn: &mut Transaction, id: &str) -> Result<Option<CrawlRow>, Co
     let Some(bytes) = txn_get(txn, &format!("c4/c/{id}")).await? else {
         return Ok(None);
     };
-    serde_json::from_slice(&bytes).map(Some).map_err(|err| ControlError::msg(err.to_string()))
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|err| ControlError::msg(err.to_string()))
 }
 
 async fn put_row(txn: &mut Transaction, row: &CrawlRow) -> Result<(), ControlError> {
@@ -526,14 +771,22 @@ async fn put_row(txn: &mut Transaction, row: &CrawlRow) -> Result<(), ControlErr
 }
 
 async fn txn_get(txn: &mut Transaction, key: &str) -> Result<Option<Vec<u8>>, ControlError> {
-    txn.get(key.to_string()).await.map_err(|err| ControlError::msg(err.to_string()))
+    txn.get(key.to_string())
+        .await
+        .map_err(|err| ControlError::msg(err.to_string()))
 }
 
 async fn txn_put(txn: &mut Transaction, key: &str, value: &[u8]) -> Result<(), ControlError> {
-    txn.put(key.to_string(), value.to_vec()).await.map_err(|err| ControlError::msg(err.to_string()))
+    txn.put(key.to_string(), value.to_vec())
+        .await
+        .map_err(|err| ControlError::msg(err.to_string()))
 }
 
-async fn scan_prefix(txn: &mut Transaction, prefix: &str, limit: u32) -> Result<Vec<tikv_client::KvPair>, ControlError> {
+async fn scan_prefix(
+    txn: &mut Transaction,
+    prefix: &str,
+    limit: u32,
+) -> Result<Vec<tikv_client::KvPair>, ControlError> {
     let end = prefix_end(prefix);
     let pairs = txn
         .scan(Key::from(prefix.to_string())..Key::from(end), limit.max(1))
@@ -581,11 +834,18 @@ fn key_text(key: &Key) -> String {
 }
 
 fn seq_of(key: &Key) -> i64 {
-    key_text(key).rsplit('/').next().and_then(|seq| seq.parse().ok()).unwrap_or(0)
+    key_text(key)
+        .rsplit('/')
+        .next()
+        .and_then(|seq| seq.parse().ok())
+        .unwrap_or(0)
 }
 
 fn idem_key(tenant: &str, key: &str) -> String {
-    format!("c4/i/{:016x}", xxh3_64(format!("{tenant}\n{key}").as_bytes()))
+    format!(
+        "c4/i/{:016x}",
+        xxh3_64(format!("{tenant}\n{key}").as_bytes())
+    )
 }
 
 fn tenant_index_key(tenant: &str, id: &str) -> String {
@@ -630,7 +890,11 @@ fn frontier_belongs(value: &[u8], crawl_id: &str) -> bool {
         return false;
     };
     value.get("crawl_id").and_then(|item| item.as_str()) == Some(crawl_id)
-        || value.get("item").and_then(|item| item.get("crawl_id")).and_then(|item| item.as_str()) == Some(crawl_id)
+        || value
+            .get("item")
+            .and_then(|item| item.get("crawl_id"))
+            .and_then(|item| item.as_str())
+            == Some(crawl_id)
 }
 
 fn page_key(crawl_id: &str, seq: i64) -> String {
@@ -650,8 +914,40 @@ fn done_key(crawl_id: &str, item_id: &str) -> String {
 }
 
 fn queue_key(item: &FrontierItem) -> String {
-    let host = if item.host.is_empty() { "_".into() } else { item.host.replace('/', "_") };
-    format!("c4/f/{:010}/{host}/{:020}/{}", item.shard, 0_u64, item.id)
+    let host = if item.host.is_empty() {
+        "_".into()
+    } else {
+        item.host.replace('/', "_")
+    };
+    format!(
+        "c4/f/{:010}/{}/{host}/{}",
+        item.shard,
+        item_lane(item),
+        item.id
+    )
+}
+
+fn claim_key(lane: &str, partition: u32) -> String {
+    format!("c4/claim/{lane}/{partition:010}")
+}
+
+fn live_key(lane: &str, replica: &str) -> String {
+    format!("c4/live/{lane}/{replica}")
+}
+
+fn rate_key(host: &str) -> String {
+    let name = if host.is_empty() {
+        "_".to_string()
+    } else {
+        crawl4rs_core::registrable_host(host)
+    };
+    format!("c4/rate/{}", name.replace('/', "_"))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PartitionClaim {
+    replica: String,
+    at_ms: u64,
 }
 
 fn lease_key(shard: u32, id: &str) -> String {
@@ -665,13 +961,6 @@ fn ack_key(id: &str) -> String {
 fn conflicted(err: &tikv_client::Error) -> bool {
     let text = err.to_string().to_ascii_lowercase();
     text.contains("conflict") || text.contains("locked")
-}
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as u64)
-        .unwrap_or(0)
 }
 
 #[cfg(test)]

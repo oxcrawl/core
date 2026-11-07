@@ -1,11 +1,13 @@
-//! Crawl worker process. Callers use the gateway, which talks to this process.
+//! One image, two roles. `CRAWL4RS_ROLE=admit` writes the frontier.
+//! `CRAWL4RS_ROLE=fetch` claims partitions and runs pages. Callers use the gateway.
 
 use clap::{Parser, Subcommand};
 use crawl4rs::{Crawler, Options, llm_from_env};
 use crawl4rs_billing::UsageReporter;
 use crawl4rs_control::Plane;
 use crawl4rs_server::{
-    CrawlService, PageObserver, TenantUsage, WorkerState, director_from_env, serve, worker_role_from_env,
+    CrawlService, PageObserver, ProcessRole, TenantUsage, WorkerRole, WorkerState,
+    process_role_from_env, replica_id_from_env, serve, serve_health, worker_role_from_env,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -22,7 +24,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Serve the internal crawl API and drain the frontier.
+    /// Admit replicas serve the internal API. Fetch replicas only drain the frontier.
     Serve {
         #[arg(long, default_value = "127.0.0.1:8081")]
         bind: String,
@@ -60,31 +62,47 @@ async fn main() {
         eprintln!("set CRAWL4RS_INTERNAL_TOKEN before binding the worker outside localhost");
         std::process::exit(1);
     }
-    let crawler = Crawler::bootstrap(Options::default()).expect("bootstrap");
+    let role = process_role_from_env();
     let data = std::env::var("CRAWL4RS_DATA")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from(".crawl4rs"));
     let plane = Plane::open(&data).await.expect("control plane");
+    let distributed = plane.frontier.is_distributed();
+    let crawler = if role == ProcessRole::Admit && distributed {
+        Crawler::idle()
+    } else {
+        Crawler::bootstrap(Options::default()).expect("bootstrap")
+    };
     let frontier = Arc::clone(&plane.frontier);
+    let worker_role = if role == ProcessRole::Fetch
+        && std::env::var("CRAWL4RS_WORKER_ROLE")
+            .ok()
+            .filter(|value| !value.is_empty())
+            .is_none()
+    {
+        WorkerRole::Http
+    } else {
+        worker_role_from_env()
+    };
     let mut service = CrawlService::new(
         Arc::new(crawler),
         plane.jobs,
         plane.blobs,
         Arc::clone(&frontier),
-        worker_role_from_env(),
-        director_from_env(),
+        worker_role,
         std::env::var("CRAWL4RS_WEBHOOK_SECRET").ok(),
     );
     let usage = UsageReporter::new(plane.ledger);
     service.set_observer(Arc::new(LedgerObserver(usage.clone())));
     let service = Arc::new(service);
-    if frontier.is_distributed() {
-        let shard = std::env::var("CRAWL4RS_SHARD")
-            .ok()
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(0);
+    if role != ProcessRole::Admit && distributed {
+        let replica = replica_id_from_env();
         let worker = Arc::clone(&service);
-        tokio::spawn(async move { worker.drain_frontier(shard).await });
+        tokio::spawn(async move { worker.drain_frontier(replica).await });
+    }
+    if role == ProcessRole::Fetch {
+        serve_health(&bind).await.expect("fetch health");
+        return;
     }
     let state = WorkerState {
         service,

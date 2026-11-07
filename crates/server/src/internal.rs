@@ -34,6 +34,7 @@ pub struct WorkerState {
 pub fn router(state: WorkerState) -> Router {
     let state = Arc::new(state);
     Router::new()
+        .route("/health", get(health))
         .route("/internal/pages", post(pages))
         .route("/internal/crawls", post(admit))
         .route("/internal/crawls/{id}", get(status))
@@ -56,11 +57,25 @@ pub async fn serve(addr: &str, state: WorkerState) -> std::io::Result<()> {
     axum::serve(listener, router(state)).await
 }
 
+/// Fetch replicas only answer liveness. Crawl routes stay on admit replicas.
+pub async fn serve_health(addr: &str) -> std::io::Result<()> {
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    let app = Router::new().route("/health", get(health));
+    axum::serve(listener, app).await
+}
+
+async fn health() -> Json<serde_json::Value> {
+    Json(serde_json::json!({"status": "ok"}))
+}
+
 async fn authorize(
     State(state): State<Arc<WorkerState>>,
     request: Request<Body>,
     next: Next,
 ) -> Result<Response, StatusCode> {
+    if request.uri().path() == "/health" {
+        return Ok(next.run(request).await);
+    }
     let Some(token) = &state.token else {
         return Ok(next.run(request).await);
     };
@@ -214,7 +229,10 @@ struct TenantBody {
     tenant: String,
 }
 
-async fn purge_tenant(State(state): State<Arc<WorkerState>>, Json(body): Json<TenantBody>) -> Response {
+async fn purge_tenant(
+    State(state): State<Arc<WorkerState>>,
+    Json(body): Json<TenantBody>,
+) -> Response {
     if body.tenant.is_empty() {
         return (StatusCode::BAD_REQUEST, "tenant").into_response();
     }
