@@ -47,7 +47,11 @@ impl Default for Options {
                 .ok()
                 .and_then(|value| value.parse().ok())
                 .unwrap_or(10.0),
-            max_in_flight: 64,
+            max_in_flight: std::env::var("CRAWL4RS_MAX_IN_FLIGHT")
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .filter(|n| *n >= 1)
+                .unwrap_or(64),
             browser: BrowserConfig::default(),
             local_browser: true,
         }

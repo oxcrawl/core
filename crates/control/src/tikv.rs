@@ -19,10 +19,18 @@ use crate::ledger::{UsageLedger, today};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use futures_util::{StreamExt, stream};
 use tikv_client::{Key, Transaction, TransactionClient};
 use xxhash_rust::xxh3::xxh3_64;
 
 const LEASE_MS: u64 = 180_000;
+/// Partitions scanned concurrently by one `pull`.
+const PULL_FANOUT: usize = 16;
+/// Items written by one `enqueue_many` transaction.
+const ENQUEUE_CHUNK: usize = 64;
+/// `enqueue_many` transactions in flight at once.
+const ENQUEUE_PARALLEL: usize = 4;
 
 macro_rules! state_txn {
     ($self:expr, $txn:ident, $body:block) => {{
@@ -65,6 +73,8 @@ macro_rules! state_txn {
 pub struct TikvStore {
     client: TransactionClient,
     rps_milli: i64,
+    /// Rotates where `pull` starts so a busy low partition cannot starve the rest.
+    pull_cursor: AtomicUsize,
 }
 
 /// Crawl header fields. Counters and sequences live on separate keys so
@@ -137,6 +147,7 @@ impl TikvStore {
         Ok(Self {
             client,
             rps_milli: rps_milli_from_env(),
+            pull_cursor: AtomicUsize::new(0),
         })
     }
 }
@@ -592,22 +603,65 @@ impl Frontier for TikvStore {
         })
     }
 
+    async fn enqueue_many(&self, items: Vec<FrontierItem>) -> Result<(), ControlError> {
+        let mut lanes = std::collections::HashSet::new();
+        let items: Vec<FrontierItem> = items
+            .into_iter()
+            .map(|mut item| {
+                if item.id.is_empty() {
+                    item.id = uuid::Uuid::new_v4().to_string();
+                }
+                if item.lane.is_empty() {
+                    item.lane = "http".to_string();
+                }
+                lanes.insert(item.lane.clone());
+                item
+            })
+            .collect();
+        let chunks: Vec<Vec<FrontierItem>> =
+            items.chunks(ENQUEUE_CHUNK).map(<[_]>::to_vec).collect();
+        let mut writes = stream::iter(chunks)
+            .map(|chunk| async move { self.enqueue_chunk(&chunk).await })
+            .buffer_unordered(ENQUEUE_PARALLEL);
+        while let Some(done) = writes.next().await {
+            done?;
+        }
+        for lane in lanes {
+            self.signal_work(&lane).await?;
+        }
+        Ok(())
+    }
+
     async fn pull(
         &self,
         partitions: &[u32],
         lane: &str,
         limit: usize,
     ) -> Result<Vec<FrontierItem>, ControlError> {
-        let mut batch = Vec::new();
         let limit = limit.max(1);
-        for partition in partitions {
-            if batch.len() >= limit {
-                break;
+        if partitions.is_empty() {
+            return Ok(Vec::new());
+        }
+        let start = self.pull_cursor.fetch_add(1, Ordering::Relaxed) % partitions.len();
+        let order: Vec<u32> = partitions[start..]
+            .iter()
+            .chain(&partitions[..start])
+            .copied()
+            .collect();
+        let mut batch = Vec::new();
+        let mut next = 0;
+        while batch.len() < limit && next < order.len() {
+            let remaining = limit - batch.len();
+            let wave = &order[next..order.len().min(next + PULL_FANOUT.min(remaining))];
+            next += wave.len();
+            // Quotas sum to `remaining`, so the batch never exceeds `limit`.
+            let (each, extra) = (remaining / wave.len(), remaining % wave.len());
+            let pulls = wave.iter().enumerate().map(|(index, partition)| {
+                self.pull_partition(*partition, lane, each + usize::from(index < extra))
+            });
+            for more in futures_util::future::join_all(pulls).await {
+                batch.extend(more?);
             }
-            let more = self
-                .pull_partition(*partition, lane, limit - batch.len())
-                .await?;
-            batch.extend(more);
         }
         Ok(batch)
     }
@@ -750,6 +804,25 @@ impl Frontier for TikvStore {
 }
 
 impl TikvStore {
+    async fn enqueue_chunk(&self, items: &[FrontierItem]) -> Result<(), ControlError> {
+        state_txn!(self, txn, {
+            for item in items {
+                let bytes =
+                    serde_json::to_vec(item).map_err(|err| ControlError::msg(err.to_string()))?;
+                let key = queue_key(item);
+                txn_put(&mut txn, &key, &bytes).await?;
+                put_frontier_ref(
+                    &mut txn,
+                    &item.crawl_id,
+                    &item.id,
+                    &FrontierRef { key, ack: None },
+                )
+                .await?;
+            }
+            Ok(())
+        })
+    }
+
     async fn pull_partition(
         &self,
         partition: u32,
