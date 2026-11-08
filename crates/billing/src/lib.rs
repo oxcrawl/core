@@ -111,37 +111,100 @@ impl Drop for Permit {
     }
 }
 
-/// Writes one finished page to the ledger. The caller does not wait for it.
+/// Usage waiting for the next ledger write.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Totals {
+    pages: i64,
+    browser_pages: i64,
+    artifact_bytes: i64,
+    llm_calls: i64,
+}
+
+impl Totals {
+    fn merge(&mut self, other: Totals) {
+        self.pages += other.pages;
+        self.browser_pages += other.browser_pages;
+        self.artifact_bytes += other.artifact_bytes;
+        self.llm_calls += other.llm_calls;
+    }
+}
+
+/// Counts finished pages per tenant in memory and writes them to the ledger in batches.
+///
+/// One ledger row per tenant and day is shared by every replica, so a write per page makes
+/// that row the hottest key in the store. A batch is one write per tenant per interval.
+/// A failed write goes back into the batch and is tried again at the next flush.
 #[derive(Clone)]
 pub struct UsageReporter {
     ledger: Arc<dyn UsageLedger>,
+    pending: Arc<Mutex<HashMap<String, Totals>>>,
 }
 
 impl UsageReporter {
     pub fn new(ledger: Arc<dyn UsageLedger>) -> Self {
-        Self { ledger }
+        Self {
+            ledger,
+            pending: Arc::new(Mutex::new(HashMap::new())),
+        }
     }
 
+    /// Notes one finished page. Does not touch the ledger.
     pub fn record(&self, tenant: &str, browser: bool, llm: bool, artifact_bytes: u64) {
-        let ledger = Arc::clone(&self.ledger);
-        let tenant = tenant.to_string();
-        tokio::spawn(async move {
-            if let Err(err) = ledger
-                .add(
-                    &tenant,
-                    1,
-                    i64::from(browser),
-                    artifact_bytes as i64,
-                    i64::from(llm),
-                )
-                .await
-            {
-                tracing::debug!(%err, "usage ledger");
-            }
+        let Ok(mut pending) = self.pending.lock() else {
+            return;
+        };
+        pending.entry(tenant.to_string()).or_default().merge(Totals {
+            pages: 1,
+            browser_pages: i64::from(browser),
+            artifact_bytes: artifact_bytes as i64,
+            llm_calls: i64::from(llm),
         });
     }
 
+    /// Writes what has accumulated. Call it on shutdown too, or the last interval is lost.
+    pub async fn flush(&self) {
+        let batch = match self.pending.lock() {
+            Ok(mut pending) => std::mem::take(&mut *pending),
+            Err(_) => return,
+        };
+        for (tenant, totals) in batch {
+            let written = self
+                .ledger
+                .add(
+                    &tenant,
+                    totals.pages,
+                    totals.browser_pages,
+                    totals.artifact_bytes,
+                    totals.llm_calls,
+                )
+                .await;
+            if let Err(err) = written {
+                tracing::warn!(%err, %tenant, "usage ledger write failed; will retry");
+                if let Ok(mut pending) = self.pending.lock() {
+                    pending.entry(tenant).or_default().merge(totals);
+                }
+            }
+        }
+    }
+
+    /// Flushes every `every` until the returned task is aborted.
+    pub fn spawn_flusher(&self, every: Duration) -> tokio::task::JoinHandle<()> {
+        let reporter = self.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(every);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            tick.tick().await;
+            loop {
+                tick.tick().await;
+                reporter.flush().await;
+            }
+        })
+    }
+
     pub async fn forget(&self, tenant: &str) -> Result<(), String> {
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.remove(tenant);
+        }
         self.ledger
             .delete_tenant(tenant)
             .await
@@ -175,5 +238,100 @@ mod tests {
             Err(err) => assert!(err.starts_with("quota:")),
             Ok(_) => panic!("second page should be over the rate"),
         }
+    }
+
+    /// Records every `add` and fails the first `fail` of them.
+    struct TestLedger {
+        fail: std::sync::atomic::AtomicUsize,
+        writes: Mutex<Vec<(String, i64, i64, i64, i64)>>,
+    }
+
+    impl TestLedger {
+        fn failing(fail: usize) -> Arc<Self> {
+            Arc::new(Self {
+                fail: AtomicUsize::new(fail),
+                writes: Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl UsageLedger for TestLedger {
+        async fn add(
+            &self,
+            tenant: &str,
+            pages: i64,
+            browser_pages: i64,
+            artifact_bytes: i64,
+            llm_calls: i64,
+        ) -> Result<(), crawl4rs_control::ControlError> {
+            if self
+                .fail
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+                .is_ok()
+            {
+                return Err(crawl4rs_control::ControlError::msg("ledger down"));
+            }
+            self.writes.lock().unwrap().push((
+                tenant.to_string(),
+                pages,
+                browser_pages,
+                artifact_bytes,
+                llm_calls,
+            ));
+            Ok(())
+        }
+
+        async fn delete_tenant(&self, _tenant: &str) -> Result<(), crawl4rs_control::ControlError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn pages_of_one_tenant_become_one_ledger_write() {
+        let ledger = TestLedger::failing(0);
+        let usage = UsageReporter::new(ledger.clone());
+        for _ in 0..50 {
+            usage.record("acme", false, false, 10);
+        }
+        usage.record("acme", true, true, 100);
+        usage.record("other", false, false, 1);
+        usage.flush().await;
+        let mut writes = ledger.writes.lock().unwrap().clone();
+        writes.sort();
+        assert_eq!(
+            writes,
+            vec![
+                ("acme".to_string(), 51, 1, 600, 1),
+                ("other".to_string(), 1, 0, 1, 0),
+            ]
+        );
+        usage.flush().await;
+        assert_eq!(ledger.writes.lock().unwrap().len(), 2, "nothing is written twice");
+    }
+
+    #[tokio::test]
+    async fn a_failed_write_is_kept_and_added_to_the_next_batch() {
+        let ledger = TestLedger::failing(1);
+        let usage = UsageReporter::new(ledger.clone());
+        usage.record("acme", false, false, 5);
+        usage.flush().await;
+        assert!(ledger.writes.lock().unwrap().is_empty());
+        usage.record("acme", false, false, 5);
+        usage.flush().await;
+        assert_eq!(
+            ledger.writes.lock().unwrap().clone(),
+            vec![("acme".to_string(), 2, 0, 10, 0)]
+        );
+    }
+
+    #[tokio::test]
+    async fn forgetting_a_tenant_drops_what_it_had_not_written() {
+        let ledger = TestLedger::failing(0);
+        let usage = UsageReporter::new(ledger.clone());
+        usage.record("acme", false, false, 5);
+        usage.forget("acme").await.unwrap();
+        usage.flush().await;
+        assert!(ledger.writes.lock().unwrap().is_empty());
     }
 }

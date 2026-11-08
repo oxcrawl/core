@@ -1,6 +1,6 @@
 use crate::error::ControlError;
 use async_trait::async_trait;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -54,6 +54,14 @@ pub struct CrawlProgress {
     pub page_limit: i64,
 }
 
+/// Outcome of [`JobStore::append_page_once`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PageWrite {
+    pub seq: i64,
+    /// False when this item already had a page.
+    pub created: bool,
+}
+
 /// Result of closing one frontier item. `done` is true once, when remaining hits zero.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ItemFinish {
@@ -83,6 +91,12 @@ CREATE TABLE IF NOT EXISTS pages (
     seq INTEGER NOT NULL,
     body_json TEXT NOT NULL,
     PRIMARY KEY (crawl_id, seq)
+);
+CREATE TABLE IF NOT EXISTS page_items (
+    crawl_id TEXT NOT NULL,
+    item_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    PRIMARY KEY (crawl_id, item_id)
 );
 CREATE TABLE IF NOT EXISTS events (
     crawl_id TEXT NOT NULL,
@@ -118,6 +132,14 @@ pub trait JobStore: Send + Sync {
         crawl_id: &str,
         body: &serde_json::Value,
     ) -> Result<i64, ControlError>;
+    /// Writes the page for one frontier item at most once. A second call for the same item
+    /// (the lease expired and another replica ran it) returns the stored seq with `created` false.
+    async fn append_page_once(
+        &self,
+        crawl_id: &str,
+        item_id: &str,
+        body: &serde_json::Value,
+    ) -> Result<PageWrite, ControlError>;
     async fn list_pages(
         &self,
         crawl_id: &str,
@@ -153,6 +175,12 @@ pub trait JobStore: Send + Sync {
         limit: i64,
     ) -> Result<Vec<CrawlSummary>, ControlError>;
     async fn set_webhook_result(&self, id: &str, result: &str) -> Result<(), ControlError>;
+    /// Marks every `running` crawl failed and returns their ids. For a single process whose
+    /// frontier lives in memory: after a restart nothing is left to finish those crawls.
+    /// Shared stores keep the default, because another replica may still be working on them.
+    async fn interrupt_running(&self) -> Result<Vec<String>, ControlError> {
+        Ok(Vec::new())
+    }
 }
 
 pub struct SqliteJobs {
@@ -289,6 +317,59 @@ impl JobStore for SqliteJobs {
         let crawl_id = crawl_id.to_string();
         let body = body.to_string();
         spawn(move || append_seq(&conn, "pages", &crawl_id, &body)).await
+    }
+
+    async fn append_page_once(
+        &self,
+        crawl_id: &str,
+        item_id: &str,
+        body: &serde_json::Value,
+    ) -> Result<PageWrite, ControlError> {
+        let conn = Arc::clone(&self.conn);
+        let crawl_id = crawl_id.to_string();
+        let item_id = item_id.to_string();
+        let body = body.to_string();
+        spawn(move || {
+            let mut conn = lock(&conn)?;
+            let tx = conn
+                .transaction()
+                .map_err(|err| ControlError::msg(err.to_string()))?;
+            let existing: Option<i64> = tx
+                .query_row(
+                    "SELECT seq FROM page_items WHERE crawl_id = ?1 AND item_id = ?2",
+                    params![crawl_id, item_id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|err| ControlError::msg(err.to_string()))?;
+            if let Some(seq) = existing {
+                return Ok(PageWrite {
+                    seq,
+                    created: false,
+                });
+            }
+            let seq: i64 = tx
+                .query_row(
+                    "SELECT COALESCE(MAX(seq), 0) + 1 FROM pages WHERE crawl_id = ?1",
+                    params![crawl_id],
+                    |row| row.get(0),
+                )
+                .map_err(|err| ControlError::msg(err.to_string()))?;
+            tx.execute(
+                "INSERT INTO pages (crawl_id, seq, body_json) VALUES (?1, ?2, ?3)",
+                params![crawl_id, seq, body],
+            )
+            .map_err(|err| ControlError::msg(err.to_string()))?;
+            tx.execute(
+                "INSERT INTO page_items (crawl_id, item_id, seq) VALUES (?1, ?2, ?3)",
+                params![crawl_id, item_id, seq],
+            )
+            .map_err(|err| ControlError::msg(err.to_string()))?;
+            tx.commit()
+                .map_err(|err| ControlError::msg(err.to_string()))?;
+            Ok(PageWrite { seq, created: true })
+        })
+        .await
     }
 
     async fn list_pages(
@@ -505,6 +586,7 @@ impl JobStore for SqliteJobs {
             let conn = lock(&conn)?;
             for sql in [
                 "DELETE FROM pages WHERE crawl_id = ?1",
+                "DELETE FROM page_items WHERE crawl_id = ?1",
                 "DELETE FROM events WHERE crawl_id = ?1",
                 "DELETE FROM seen WHERE crawl_id = ?1",
                 "DELETE FROM finished WHERE crawl_id = ?1",
@@ -538,6 +620,22 @@ impl JobStore for SqliteJobs {
                 .map_err(|err| ControlError::msg(err.to_string()))?;
             let rows = stmt
                 .query_map(params![tenant, limit], read_summary)
+                .map_err(|err| ControlError::msg(err.to_string()))?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|err| ControlError::msg(err.to_string()))
+        })
+        .await
+    }
+
+    async fn interrupt_running(&self) -> Result<Vec<String>, ControlError> {
+        let conn = Arc::clone(&self.conn);
+        spawn(move || {
+            let conn = lock(&conn)?;
+            let mut stmt = conn
+                .prepare("UPDATE crawls SET status = 'failed' WHERE status = 'running' RETURNING id")
+                .map_err(|err| ControlError::msg(err.to_string()))?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))
                 .map_err(|err| ControlError::msg(err.to_string()))?;
             rows.collect::<Result<Vec<_>, _>>()
                 .map_err(|err| ControlError::msg(err.to_string()))
@@ -776,6 +874,52 @@ fn now_secs() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn running(id: &str) -> CrawlHeader {
+        CrawlHeader {
+            id: id.into(),
+            tenant: "acme".into(),
+            status: "running".into(),
+            idempotency_key: None,
+            webhook_url: None,
+            payload_json: "null".into(),
+            created_at: 0,
+            webhook_result: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_redelivered_item_writes_its_page_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let jobs = SqliteJobs::open(dir.path().join("jobs.sqlite")).unwrap();
+        jobs.insert(&running("c1")).await.unwrap();
+        let body = serde_json::json!({"url": "https://example.com/a"});
+        let first = jobs.append_page_once("c1", "item-a", &body).await.unwrap();
+        let again = jobs.append_page_once("c1", "item-a", &body).await.unwrap();
+        let other = jobs.append_page_once("c1", "item-b", &body).await.unwrap();
+        assert_eq!(first, PageWrite { seq: 1, created: true });
+        assert_eq!(again, PageWrite { seq: 1, created: false });
+        assert_eq!(other, PageWrite { seq: 2, created: true });
+        assert_eq!(jobs.list_pages("c1", 0, 10).await.unwrap().len(), 2);
+        jobs.delete_crawl("c1").await.unwrap();
+        jobs.insert(&running("c1")).await.unwrap();
+        let fresh = jobs.append_page_once("c1", "item-a", &body).await.unwrap();
+        assert!(fresh.created, "deleting a crawl forgets which items wrote a page");
+    }
+
+    #[tokio::test]
+    async fn restart_fails_only_the_running_crawls() {
+        let dir = tempfile::tempdir().unwrap();
+        let jobs = SqliteJobs::open(dir.path().join("jobs.sqlite")).unwrap();
+        jobs.insert(&running("live")).await.unwrap();
+        jobs.insert(&running("done")).await.unwrap();
+        jobs.set_status("done", "done").await.unwrap();
+        let interrupted = jobs.interrupt_running().await.unwrap();
+        assert_eq!(interrupted, vec!["live".to_string()]);
+        assert_eq!(jobs.get("live").await.unwrap().unwrap().status, "failed");
+        assert_eq!(jobs.get("done").await.unwrap().unwrap().status, "done");
+        assert!(jobs.interrupt_running().await.unwrap().is_empty());
+    }
 
     #[tokio::test]
     async fn idempotency_pages_and_events_round_trip() {

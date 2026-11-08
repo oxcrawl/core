@@ -19,11 +19,11 @@ pub use blob::{BlobStore, DirBlob};
 pub use error::ControlError;
 pub use frontier::{
     Frontier, FrontierItem, MemoryFrontier, PARTITIONS, LIVE_REFRESH_MS, CLAIM_REFRESH_MS,
-    claim_needs_refresh, live_needs_refresh, partition_of, partitions,
+    LEASE_RENEW_MS, MAX_REDELIVERIES, claim_needs_refresh, live_needs_refresh, partition_of, partitions,
 };
 pub use job::{
-    CrawlEvent, CrawlHeader, CrawlProgress, CrawlSummary, ItemFinish, JobStore, SqliteJobs,
-    StoredPage,
+    CrawlEvent, CrawlHeader, CrawlProgress, CrawlSummary, ItemFinish, JobStore, PageWrite,
+    SqliteJobs, StoredPage,
 };
 pub use ledger::{SqliteLedger, UsageLedger};
 #[cfg(feature = "s3")]

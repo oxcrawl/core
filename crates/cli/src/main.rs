@@ -101,8 +101,19 @@ async fn main() {
         std::env::var("CRAWL4RS_WEBHOOK_SECRET").ok(),
     );
     let usage = UsageReporter::new(plane.ledger);
+    let usage_flusher = usage.spawn_flusher(std::time::Duration::from_secs(5));
+    let usage_final = usage.clone();
     service.set_observer(Arc::new(LedgerObserver(usage.clone())));
+    service.set_max_age(crawl_max_age());
     let service = Arc::new(service);
+    if !distributed {
+        // The frontier is in memory, so a crawl the last process left running cannot resume.
+        match service.fail_interrupted().await {
+            Ok(0) => {}
+            Ok(count) => eprintln!("marked {count} interrupted crawl(s) failed"),
+            Err(err) => eprintln!("could not mark interrupted crawls: {err}"),
+        }
+    }
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     tokio::spawn(watch_shutdown(shutdown_tx));
     let drain = if role != ProcessRole::Admit && distributed {
@@ -132,11 +143,23 @@ async fn main() {
     if let Some(drain) = drain {
         let _ = drain.await;
     }
+    usage_flusher.abort();
+    usage_final.flush().await;
     served.expect(if role == ProcessRole::Fetch {
         "fetch health"
     } else {
         "worker"
     });
+}
+
+/// `CRAWL4RS_CRAWL_MAX_AGE_SECS`: a crawl still running after this long is failed. Defaults to
+/// a day; 0 turns the limit off.
+fn crawl_max_age() -> std::time::Duration {
+    let secs = std::env::var("CRAWL4RS_CRAWL_MAX_AGE_SECS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(86_400);
+    std::time::Duration::from_secs(secs)
 }
 
 async fn watch_shutdown(tx: tokio::sync::watch::Sender<bool>) {

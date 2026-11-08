@@ -3,8 +3,9 @@
 
 use crawl4rs::Crawler;
 use crawl4rs_control::{
-    BlobStore, CLAIM_REFRESH_MS, CrawlEvent, CrawlHeader, CrawlProgress, CrawlSummary, Frontier,
-    FrontierItem, JobStore, LIVE_REFRESH_MS, StoredPage, partition_of,
+    BlobStore, CLAIM_REFRESH_MS, ControlError, CrawlEvent, CrawlHeader, CrawlProgress,
+    CrawlSummary, Frontier, FrontierItem, JobStore, LEASE_RENEW_MS, LIVE_REFRESH_MS,
+    MAX_REDELIVERIES, StoredPage, partition_of,
 };
 use crawl4rs_core::{
     ArtifactRef, ChangeTracking, CrawlResult, CrawlerRunConfig, FetchMode, LinkSet, PageDocument,
@@ -16,6 +17,7 @@ use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
@@ -61,6 +63,46 @@ pub struct CrawlService {
     wakes: Arc<Mutex<HashMap<String, Arc<Notify>>>>,
     /// Same-process admit→fetch wake. Cross-replica uses TiKV `c4/wake/{lane}`.
     frontier_notify: Arc<Notify>,
+    /// A crawl still `running` this long after it was created is failed. Zero turns it off.
+    max_age: Duration,
+}
+
+/// Attempts for a store write the crawl cannot do without.
+const STORE_ATTEMPTS: u32 = 5;
+/// How often a running page checks its crawl for cancellation and renews its lease.
+const WATCH_EVERY: Duration = Duration::from_secs(15);
+
+/// True when a crawl created at `created_at` (unix seconds) is older than `max_age`.
+/// A zero limit, or a crawl with no creation time, never expires.
+fn crawl_expired(created_at: i64, now: i64, max_age: Duration) -> bool {
+    if max_age.is_zero() || created_at <= 0 {
+        return false;
+    }
+    now.saturating_sub(created_at) as u64 > max_age.as_secs()
+}
+
+/// Retries a store write with doubling delays. The writes it wraps decide whether a page is
+/// recorded and whether the crawl can finish, so one transient failure must not drop them.
+async fn with_retry<T, Fut>(what: &str, mut op: impl FnMut() -> Fut) -> Result<T, String>
+where
+    Fut: Future<Output = Result<T, ControlError>>,
+{
+    let mut delay = Duration::from_millis(50);
+    let mut last = String::new();
+    for attempt in 1..=STORE_ATTEMPTS {
+        match op().await {
+            Ok(value) => return Ok(value),
+            Err(err) => {
+                tracing::warn!(%err, what, attempt, "store write failed");
+                last = err.to_string();
+            }
+        }
+        if attempt < STORE_ATTEMPTS {
+            tokio::time::sleep(delay).await;
+            delay *= 2;
+        }
+    }
+    Err(format!("{what}: {last}"))
 }
 
 struct LaneDrain {
@@ -101,7 +143,12 @@ impl CrawlService {
             observer: Arc::new(NopObserver),
             wakes: Arc::new(Mutex::new(HashMap::new())),
             frontier_notify: Arc::new(Notify::new()),
+            max_age: Duration::ZERO,
         }
+    }
+
+    pub fn set_max_age(&mut self, max_age: Duration) {
+        self.max_age = max_age;
     }
 
     fn kick_frontier(&self) {
@@ -457,8 +504,13 @@ impl CrawlService {
             .for_each_concurrent(8, move |item| {
                 let service = Arc::clone(&service);
                 async move {
-                    service.run_frontier_item(&item).await;
-                    let _ = service.frontier.ack(&item.id).await;
+                    match service.run_guarded(&item).await {
+                        Ok(()) => {
+                            let _ = service.frontier.ack(&item.id).await;
+                        }
+                        // Not acked: the lease runs out and the item is pulled again.
+                        Err(err) => tracing::warn!(%err, item = %item.id, "item left for redelivery"),
+                    }
                 }
             })
             .await;
@@ -492,7 +544,11 @@ impl CrawlService {
                 let artifacts = self.store_artifacts(&tenant, &result).await;
                 self.observe_page(&tenant, browser, llm, &artifacts);
                 let document = PageDocument::from_result(&result, artifacts);
-                self.persist_page(&crawl_id, &tenant, document).await;
+                if let Err(err) = self.persist_page(&crawl_id, &tenant, None, document).await {
+                    let _ = self.jobs.set_status(&crawl_id, "failed").await;
+                    self.emit(&crawl_id, "failed", json!({"error": err})).await;
+                    return;
+                }
             }
         }
         let status = if self.is_cancelled(&crawl_id).await {
@@ -504,32 +560,74 @@ impl CrawlService {
         self.emit(&crawl_id, status, json!({})).await;
     }
 
-    async fn run_frontier_item(&self, item: &FrontierItem) {
-        if self
-            .jobs
-            .item_finished(&item.crawl_id, &item.id)
+    /// Runs one item while renewing its lease and watching for cancellation. A page can take
+    /// longer than the lease, and a cancelled crawl should not keep fetching.
+    async fn run_guarded(&self, item: &FrontierItem) -> Result<(), String> {
+        self.run_watched(item, WATCH_EVERY, Duration::from_millis(LEASE_RENEW_MS))
             .await
-            .unwrap_or(false)
-        {
-            return;
+    }
+
+    /// [`Self::run_guarded`] with the check and renewal intervals as parameters.
+    pub(crate) async fn run_watched(
+        &self,
+        item: &FrontierItem,
+        watch_every: Duration,
+        renew_every: Duration,
+    ) -> Result<(), String> {
+        let run = self.run_frontier_item(item);
+        tokio::pin!(run);
+        let mut tick =
+            tokio::time::interval_at(tokio::time::Instant::now() + watch_every, watch_every);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut renewed = Instant::now();
+        loop {
+            tokio::select! {
+                outcome = &mut run => return outcome,
+                _ = tick.tick() => {
+                    if renewed.elapsed() >= renew_every {
+                        if let Err(err) = self.frontier.renew(item).await {
+                            tracing::debug!(%err, "renew lease");
+                        }
+                        renewed = Instant::now();
+                    }
+                    if self.crawl_halted(&item.crawl_id).await {
+                        return self.complete_item(&item.crawl_id, &item.id).await;
+                    }
+                }
+            }
         }
-        if self.is_cancelled(&item.crawl_id).await {
-            self.complete_item(&item.crawl_id, &item.id).await;
-            return;
-        }
-        let Some(spec) = self.load_spec(&item.crawl_id).await else {
-            let result = CrawlResult::failure(&item.url, "crawl spec missing");
-            self.record_page(&item.crawl_id, &item.tenant, false, false, &result)
+    }
+
+    /// `Ok` means the item is finished and may be acked. `Err` means a store write kept
+    /// failing; the item stays leased so another pull retries it.
+    async fn run_frontier_item(&self, item: &FrontierItem) -> Result<(), String> {
+        if item.redelivered > MAX_REDELIVERIES {
+            // Its lease expired too many times. Fail the page and drop the item whatever the
+            // store says, so one bad item cannot cycle forever.
+            let result = CrawlResult::failure(&item.url, "gave up after repeated redelivery");
+            let _ = self
+                .record_page(&item.crawl_id, &item.tenant, &item.id, false, false, &result)
                 .await;
-            self.complete_item(&item.crawl_id, &item.id).await;
-            return;
+            let _ = self.complete_item(&item.crawl_id, &item.id).await;
+            return Ok(());
+        }
+        if self.jobs.item_finished(&item.crawl_id, &item.id).await.unwrap_or(false) {
+            return Ok(());
+        }
+        let Some(header) = self.header(&item.crawl_id).await? else {
+            // The crawl was deleted. Nothing is left to finish.
+            return Ok(());
+        };
+        if self.halt_if_needed(&header).await {
+            return self.complete_item(&item.crawl_id, &item.id).await;
+        }
+        let Ok(spec) = serde_json::from_str::<CrawlSpec>(&header.payload_json) else {
+            return self
+                .fail_item(item, "crawl spec missing".to_string())
+                .await;
         };
         if let Err(err) = screen_public_url(&item.url).await {
-            let result = CrawlResult::failure(&item.url, err);
-            self.record_page(&item.crawl_id, &item.tenant, false, false, &result)
-                .await;
-            self.complete_item(&item.crawl_id, &item.id).await;
-            return;
+            return self.fail_item(item, err).await;
         }
         let mut cfg = spec.config.clone();
         prepare_public(&mut cfg, &item.tenant);
@@ -539,11 +637,7 @@ impl CrawlService {
             cfg.fetch_mode = FetchMode::Browser;
         }
         if let Err(err) = self.role.allows(&cfg, &item.lane) {
-            let result = CrawlResult::failure(&item.url, err);
-            self.record_page(&item.crawl_id, &item.tenant, false, false, &result)
-                .await;
-            self.complete_item(&item.crawl_id, &item.id).await;
-            return;
+            return self.fail_item(item, err).await;
         }
         let browser = wants_browser(&cfg);
         let llm = matches!(cfg.extraction, crawl4rs_core::ExtractionMode::Llm { .. });
@@ -556,6 +650,7 @@ impl CrawlService {
             let mut next = item.clone();
             next.id = Uuid::new_v4().to_string();
             next.lane = "browser".to_string();
+            next.redelivered = 0;
             match self.frontier.enqueue(next).await {
                 Ok(()) => {
                     let _ = self.frontier.signal_work("browser").await;
@@ -563,7 +658,7 @@ impl CrawlService {
                     if let Err(err) = self.jobs.release_item(&item.crawl_id, &item.id).await {
                         tracing::debug!(%err, "release escalated item");
                     }
-                    return;
+                    return Ok(());
                 }
                 Err(err) => {
                     tracing::debug!(%err, "enqueue browser lane");
@@ -573,6 +668,7 @@ impl CrawlService {
         if retryable(&result, item.attempt) {
             let mut again = item.clone();
             again.attempt += 1;
+            again.redelivered = 0;
             let lane = if again.lane == "browser" {
                 "browser"
             } else {
@@ -581,12 +677,12 @@ impl CrawlService {
             if self.frontier.enqueue(again).await.is_ok() {
                 let _ = self.frontier.signal_work(lane).await;
                 self.kick_frontier();
-                return;
+                return Ok(());
             }
         }
         let result = self.decorate(&item.tenant, &cfg, result).await;
-        self.record_page(&item.crawl_id, &item.tenant, browser, llm, &result)
-            .await;
+        self.record_page(&item.crawl_id, &item.tenant, &item.id, browser, llm, &result)
+            .await?;
         if item.depth == 0 {
             self.seed_sitemap(&item.crawl_id, &item.tenant, &item.url, &spec)
                 .await;
@@ -614,12 +710,21 @@ impl CrawlService {
                 Err(err) => {
                     tracing::debug!(%err, "enqueue children");
                     for child in items {
-                        self.complete_item(&item.crawl_id, &child.id).await;
+                        // A child that was queued anyway is skipped later: it is finished.
+                        let _ = self.complete_item(&item.crawl_id, &child.id).await;
                     }
                 }
             }
         }
-        self.complete_item(&item.crawl_id, &item.id).await;
+        self.complete_item(&item.crawl_id, &item.id).await
+    }
+
+    /// Records a failed page for an item that never reached the fetcher, then closes it.
+    async fn fail_item(&self, item: &FrontierItem, error: String) -> Result<(), String> {
+        let result = CrawlResult::failure(&item.url, error);
+        self.record_page(&item.crawl_id, &item.tenant, &item.id, false, false, &result)
+            .await?;
+        self.complete_item(&item.crawl_id, &item.id).await
     }
 
     fn seed_items(
@@ -643,6 +748,7 @@ impl CrawlService {
                     attempt: 0,
                     depth,
                     lane: lane.to_string(),
+                    redelivered: 0,
                 }
             })
             .collect()
@@ -666,36 +772,57 @@ impl CrawlService {
         }
     }
 
-    async fn load_spec(&self, crawl_id: &str) -> Option<CrawlSpec> {
-        let header = self.header(crawl_id).await.ok().flatten()?;
-        serde_json::from_str(&header.payload_json).ok()
-    }
-
+    /// Stores the page of one frontier item. Usage is counted once, even when the item runs twice.
     async fn record_page(
         &self,
         crawl_id: &str,
         tenant: &str,
+        item_id: &str,
         browser: bool,
         llm: bool,
         result: &CrawlResult,
-    ) {
+    ) -> Result<(), String> {
         let artifacts = self.store_artifacts(tenant, result).await;
-        self.observe_page(tenant, browser, llm, &artifacts);
+        let bytes: u64 = artifacts.iter().map(|artifact| artifact.bytes).sum();
         let document = PageDocument::from_result(result, artifacts);
-        self.persist_page(crawl_id, tenant, document).await;
+        if self
+            .persist_page(crawl_id, tenant, Some(item_id), document)
+            .await?
+        {
+            self.observer.on_page(tenant, browser, llm, bytes);
+        }
+        Ok(())
     }
 
     /// Offload large bodies to the object store, then write slim page meta + event.
-    async fn persist_page(&self, crawl_id: &str, tenant: &str, mut document: PageDocument) {
+    /// Returns whether this call wrote the page. With an `item_id` a second write for the same
+    /// item is a no-op, so a redelivered item adds neither a page nor an event.
+    async fn persist_page(
+        &self,
+        crawl_id: &str,
+        tenant: &str,
+        item_id: Option<&str>,
+        mut document: PageDocument,
+    ) -> Result<bool, String> {
         self.offload_page_bodies(tenant, &mut document).await;
         let body = serde_json::to_value(&document).unwrap_or(Value::Null);
-        let page_seq = match self.jobs.append_page(crawl_id, &body).await {
-            Ok(seq) => seq,
-            Err(err) => {
-                tracing::debug!(%err, "append page");
-                0
+        let (page_seq, created) = match item_id {
+            Some(item_id) => {
+                let write = with_retry("append page", || {
+                    self.jobs.append_page_once(crawl_id, item_id, &body)
+                })
+                .await?;
+                (write.seq, write.created)
+            }
+            None => {
+                let seq =
+                    with_retry("append page", || self.jobs.append_page(crawl_id, &body)).await?;
+                (seq, true)
             }
         };
+        if !created {
+            return Ok(false);
+        }
         // Events stay tiny: pages + hydrate carry the document.
         self.emit(
             crawl_id,
@@ -711,6 +838,7 @@ impl CrawlService {
             }),
         )
         .await;
+        Ok(true)
     }
 
     async fn offload_page_bodies(&self, tenant: &str, document: &mut PageDocument) {
@@ -802,12 +930,14 @@ impl CrawlService {
         }
     }
 
-    async fn complete_item(&self, crawl_id: &str, item_id: &str) {
-        match self.jobs.finish_item(crawl_id, item_id).await {
-            Ok(finish) if finish.done => self.emit(crawl_id, "done", json!({"remaining": 0})).await,
-            Ok(_) => {}
-            Err(err) => tracing::debug!(%err, "finish item"),
+    /// Closes one item. If this never lands, `remaining` never reaches zero and the crawl
+    /// stays `running`, so the write is retried and a persistent failure is reported.
+    async fn complete_item(&self, crawl_id: &str, item_id: &str) -> Result<(), String> {
+        let finish = with_retry("finish item", || self.jobs.finish_item(crawl_id, item_id)).await?;
+        if finish.done {
+            self.emit(crawl_id, "done", json!({"remaining": 0})).await;
         }
+        Ok(())
     }
 
     async fn emit(&self, crawl_id: &str, kind: &str, body: Value) {
@@ -823,6 +953,56 @@ impl CrawlService {
             .ok()
             .flatten()
             .is_some_and(|header| header.status == "cancelled")
+    }
+
+    /// True when work on the crawl should stop: it was cancelled or failed, was deleted, or
+    /// outlived [`Self::set_max_age`]. A header that cannot be read does not stop it.
+    async fn crawl_halted(&self, id: &str) -> bool {
+        match self.header(id).await {
+            Ok(Some(header)) => self.halt_if_needed(&header).await,
+            Ok(None) => true,
+            Err(_) => false,
+        }
+    }
+
+    async fn halt_if_needed(&self, header: &CrawlHeader) -> bool {
+        match header.status.as_str() {
+            "cancelled" | "failed" => true,
+            "running" if self.is_expired(header) => {
+                let _ = self.jobs.set_status(&header.id, "failed").await;
+                self.emit(
+                    &header.id,
+                    "failed",
+                    json!({"error": "crawl exceeded its maximum age"}),
+                )
+                .await;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn is_expired(&self, header: &CrawlHeader) -> bool {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_secs() as i64)
+            .unwrap_or(0);
+        crawl_expired(header.created_at, now, self.max_age)
+    }
+
+    /// Fails every crawl the previous process left `running`. Only for a process whose
+    /// frontier is in memory: nothing survives a restart to finish them.
+    pub async fn fail_interrupted(&self) -> Result<usize, String> {
+        let ids = self
+            .jobs
+            .interrupt_running()
+            .await
+            .map_err(|err| err.to_string())?;
+        for id in &ids {
+            self.emit(id, "failed", json!({"error": "interrupted by restart"}))
+                .await;
+        }
+        Ok(ids.len())
     }
 
     pub async fn purge_tenant(&self, tenant: &str) -> Result<(), String> {
@@ -1015,7 +1195,7 @@ impl CrawlService {
                 Err(err) => {
                     tracing::debug!(%err, "enqueue sitemap");
                     for child in items {
-                        self.complete_item(crawl_id, &child.id).await;
+                        let _ = self.complete_item(crawl_id, &child.id).await;
                     }
                 }
             }
@@ -1272,6 +1452,39 @@ fn retryable(result: &CrawlResult, attempt: u32) -> bool {
 mod tests {
     use super::*;
     use crawl4rs_core::Link;
+
+    #[test]
+    fn a_crawl_expires_only_past_its_max_age() {
+        let day = Duration::from_secs(86_400);
+        assert!(!crawl_expired(1_000, 1_000 + 86_400, day));
+        assert!(crawl_expired(1_000, 1_000 + 86_401, day));
+        assert!(!crawl_expired(1_000, i64::MAX, Duration::ZERO), "zero turns the limit off");
+        assert!(!crawl_expired(0, i64::MAX, day), "no creation time never expires");
+    }
+
+    #[tokio::test]
+    async fn store_writes_retry_then_report_the_last_error() {
+        let calls = std::sync::atomic::AtomicU32::new(0);
+        let value = with_retry("flaky", || async {
+            if calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 2 {
+                Err(ControlError::msg("conflict"))
+            } else {
+                Ok(7)
+            }
+        })
+        .await;
+        assert_eq!(value, Ok(7));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 3);
+
+        let calls = std::sync::atomic::AtomicU32::new(0);
+        let failed: Result<(), String> = with_retry("down", || async {
+            calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Err(ControlError::msg("unavailable"))
+        })
+        .await;
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), STORE_ATTEMPTS);
+        assert!(failed.unwrap_err().contains("unavailable"));
+    }
 
     #[test]
     fn rate_limits_retry_and_challenges_stay_put() {

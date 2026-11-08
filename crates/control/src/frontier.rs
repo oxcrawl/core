@@ -19,6 +19,12 @@ pub const CLAIM_MS: u64 = 15_000;
 pub const CLAIM_REFRESH_MS: u64 = 5_000;
 /// Shortest interval between live-key heartbeats.
 pub const LIVE_REFRESH_MS: u64 = 3_000;
+/// How long a pulled item stays leased before another replica may take it again.
+pub const LEASE_MS: u64 = 180_000;
+/// A running item rewrites its lease this often. A third of [`LEASE_MS`] survives two missed renewals.
+pub const LEASE_RENEW_MS: u64 = LEASE_MS / 3;
+/// An item whose lease expired more than this many times is failed instead of pulled again.
+pub const MAX_REDELIVERIES: u32 = 5;
 const TOKEN_MILLI: i64 = 1_000;
 
 /// Runtime partition count. All replicas must agree; changing it requires an empty frontier.
@@ -58,6 +64,9 @@ pub struct FrontierItem {
     /// `http` or `browser`. Empty means http.
     #[serde(default)]
     pub lane: String,
+    /// Times the lease expired and another pull took the item. Not the same as `attempt`.
+    #[serde(default)]
+    pub redelivered: u32,
 }
 
 pub fn item_lane(item: &FrontierItem) -> &str {
@@ -202,6 +211,11 @@ pub trait Frontier: Send + Sync {
         limit: usize,
     ) -> Result<Vec<FrontierItem>, ControlError>;
     async fn ack(&self, id: &str) -> Result<(), ControlError>;
+    /// Extends the lease of an item that is still running. Without this a page that runs past
+    /// [`LEASE_MS`] is pulled again by another replica. Stores that never expire leases keep the no-op.
+    async fn renew(&self, _item: &FrontierItem) -> Result<(), ControlError> {
+        Ok(())
+    }
     /// Refresh this replica's live key without rescanning claims.
     async fn heartbeat(&self, replica: &str, lane: &str) -> Result<(), ControlError>;
     /// Take or release partitions in `lane`. Does not rewrite the live key.
@@ -481,6 +495,7 @@ mod tests {
             attempt: 0,
             depth: 0,
             lane: lane.into(),
+            redelivered: 0,
         }
     }
 
