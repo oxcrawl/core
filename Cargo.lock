@@ -832,7 +832,10 @@ dependencies = [
  "async-trait",
  "chardetng",
  "encoding_rs",
+ "flate2",
  "memchr",
+ "regex",
+ "scraper",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -977,6 +980,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "axum 0.8.9",
+ "base64 0.23.1",
  "crawl4rs",
  "crawl4rs-control",
  "crawl4rs-core",

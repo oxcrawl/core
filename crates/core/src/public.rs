@@ -43,6 +43,34 @@ pub struct PageDocument {
     #[schema(value_type = Object)]
     pub extracted: Option<serde_json::Value>,
     pub artifacts: Vec<ArtifactRef>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub raw_html: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub html: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<Link>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attributes: Vec<crate::model::AttributeHit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Object)]
+    pub branding: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Object)]
+    pub product: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub highlights: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schema(value_type = Vec<Object>)]
+    pub javascript_returns: Vec<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Object)]
+    pub change: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, utoipa::ToSchema)]
@@ -86,11 +114,47 @@ impl PageCard {
 
 impl PageDocument {
     pub fn from_result(result: &CrawlResult, artifacts: Vec<ArtifactRef>) -> Self {
+        let links = if result.include_links {
+            result
+                .links
+                .internal
+                .iter()
+                .chain(result.links.external.iter())
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let images = if result.include_images {
+            crate::content::image_urls(&result.media)
+        } else {
+            Vec::new()
+        };
         Self {
             card: PageCard::from_result(result),
             markdown: result.markdown.raw.clone(),
             extracted: result.extracted.clone(),
             artifacts,
+            raw_html: if result.include_raw_html {
+                result.html.clone()
+            } else {
+                String::new()
+            },
+            html: if result.include_raw_html {
+                result.cleaned_html.clone()
+            } else {
+                String::new()
+            },
+            links,
+            images,
+            attributes: result.attributes.clone(),
+            branding: result.branding.clone(),
+            product: result.product.clone(),
+            summary: result.summary.clone(),
+            answer: result.answer.clone(),
+            highlights: result.highlights.clone(),
+            javascript_returns: result.javascript_returns.clone(),
+            change: result.change.clone(),
         }
     }
 }
@@ -138,11 +202,13 @@ pub fn private_context(cfg: &CrawlerRunConfig) -> bool {
         || !cfg.cookies.is_empty()
         || cfg.session_id.is_some()
         || !cfg.js_code.is_empty()
+        || !cfg.actions.is_empty()
 }
 
 pub fn wants_browser(cfg: &CrawlerRunConfig) -> bool {
     matches!(cfg.fetch_mode, FetchMode::Browser)
         || !cfg.js_code.is_empty()
+        || !cfg.actions.is_empty()
         || cfg.screenshot
         || cfg.pdf
         || cfg.capture_mhtml

@@ -19,6 +19,55 @@ impl StrategyExtractor {
     pub fn new(llm: Arc<dyn LlmClient>) -> Self {
         Self { llm }
     }
+
+    async fn augment(
+        &self,
+        page: &ProcessedPage,
+        cfg: &CrawlerRunConfig,
+        data: Option<Value>,
+    ) -> Result<Option<Value>, CrawlError> {
+        let source = if page.markdown.fit.is_empty() {
+            page.markdown.raw.as_str()
+        } else {
+            page.markdown.fit.as_str()
+        };
+        let mut summary = None;
+        let mut answer = None;
+        if cfg.summary {
+            match self
+                .llm
+                .complete(&format!("Summarize the page in three sentences.\n\n{source}"))
+                .await
+            {
+                Ok(text) => summary = Some(text),
+                Err(err) => summary = Some(err.to_string()),
+            }
+        }
+        if let Some(question) = &cfg.question {
+            match self
+                .llm
+                .complete(&format!("Question: {question}\n\nPage:\n{source}"))
+                .await
+            {
+                Ok(text) => answer = Some(text),
+                Err(err) => answer = Some(err.to_string()),
+            }
+        }
+        let highlights = if cfg.highlights {
+            crawl4rs_core::passages(source, cfg.question.as_deref().unwrap_or(""), 5)
+        } else {
+            Vec::new()
+        };
+        if summary.is_none() && answer.is_none() && highlights.is_empty() {
+            return Ok(data);
+        }
+        Ok(Some(json!({
+            "extracted": data,
+            "summary": summary,
+            "answer": answer,
+            "highlights": highlights,
+        })))
+    }
 }
 
 #[async_trait]
@@ -29,21 +78,17 @@ impl Extractor for StrategyExtractor {
         html: &str,
         cfg: &CrawlerRunConfig,
     ) -> Result<Option<Value>, CrawlError> {
-        match &cfg.extraction {
-            ExtractionMode::None => Ok(None),
+        let data = match &cfg.extraction {
+            ExtractionMode::None => None,
             ExtractionMode::Css(schema) => {
                 let html = html.to_string();
                 let schema = schema.clone();
-                Ok(Some(
-                    crawl4rs_core::run_cpu(move || extract_css(&html, &schema)).await,
-                ))
+                Some(crawl4rs_core::run_cpu(move || extract_css(&html, &schema)).await)
             }
             ExtractionMode::XPath(schema) => {
                 let html = html.to_string();
                 let schema = schema.clone();
-                Ok(Some(
-                    crawl4rs_core::run_cpu(move || extract_xpath(&html, &schema)).await,
-                ))
+                Some(crawl4rs_core::run_cpu(move || extract_xpath(&html, &schema)).await)
             }
             ExtractionMode::Llm {
                 instruction,
@@ -73,9 +118,12 @@ impl Extractor for StrategyExtractor {
                         prompt.push_str(&schema.to_string());
                     }
                     let text = self.llm.complete(&prompt).await?;
-                    rows.push(check_schema(parse_llm_json(&text), schema.as_ref()));
+                    rows.push(crawl4rs_core::apply_schema(
+                        parse_llm_json(&text),
+                        schema.as_ref(),
+                    ));
                 }
-                Ok(Some(Value::Array(rows)))
+                Some(Value::Array(rows))
             }
             ExtractionMode::Regex {
                 patterns,
@@ -85,12 +133,13 @@ impl Extractor for StrategyExtractor {
                 let source = regex_source(page, html, *input);
                 let patterns = patterns.clone();
                 let custom = custom.clone();
-                Ok(Some(
+                Some(
                     crawl4rs_core::run_cpu(move || extract_regex(&source, &patterns, &custom))
                         .await,
-                ))
+                )
             }
-        }
+        };
+        self.augment(page, cfg, data).await
     }
 }
 
@@ -563,33 +612,6 @@ pub fn chunk_words_overlap(text: &str, size: usize, overlap: usize) -> Vec<Strin
         start = end - overlap;
     }
     out
-}
-
-fn check_schema(value: Value, schema: Option<&Value>) -> Value {
-    let Some(schema) = schema else {
-        return value;
-    };
-    let required = schema.get("required").and_then(|v| v.as_array());
-    let Some(required) = required else {
-        return value;
-    };
-    let missing = |obj: &serde_json::Map<String, Value>| {
-        required
-            .iter()
-            .filter_map(|key| key.as_str())
-            .any(|key| !obj.contains_key(key))
-    };
-    let bad = match &value {
-        Value::Object(map) => missing(map),
-        Value::Array(items) => items
-            .iter()
-            .any(|item| item.as_object().is_some_and(missing)),
-        _ => false,
-    };
-    if !bad {
-        return value;
-    }
-    json!({"value": value, "schema_error": "missing required field"})
 }
 
 fn regex_source(page: &ProcessedPage, html: &str, input: crawl4rs_core::RegexInput) -> String {

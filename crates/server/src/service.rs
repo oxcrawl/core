@@ -7,9 +7,10 @@ use crawl4rs_control::{
     JobStore, StoredPage, partition_of,
 };
 use crawl4rs_core::{
-    ArtifactRef, CrawlResult, CrawlerRunConfig, FetchMode, LinkSet, PageDocument, artifact_key,
-    artifact_owned, cache_scope_for, canonical_http_url, host_name, host_of_url, screen_public_url,
-    wants_browser,
+    ArtifactRef, ChangeTracking, CrawlResult, CrawlerRunConfig, FetchMode, LinkSet, PageDocument,
+    SitemapMode, artifact_key, artifact_owned, cache_scope_for, canonical_http_url, change_key,
+    change_wants, host_name, host_of_url, json_diff, line_diff, origin_of, path_allowed,
+    screen_public_url, similar_key, wants_browser,
 };
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -128,11 +129,12 @@ impl CrawlService {
         let llm = matches!(cfg.extraction, crawl4rs_core::ExtractionMode::Llm { .. });
         let result = self
             .crawler
-            .arun(url, cfg)
+            .arun(url, cfg.clone())
             .await
             .into_iter()
             .next()
             .unwrap_or_else(|| crawl4rs_core::CrawlResult::failure(url, "no page"));
+        let result = self.decorate(tenant, &cfg, result).await;
         let artifacts = self.store_artifacts(tenant, &result).await;
         self.observe_page(tenant, browser, llm, &artifacts);
         Ok(FetchOutcome::Page(PageDocument::from_result(
@@ -413,6 +415,11 @@ impl CrawlService {
     ) {
         self.emit(&crawl_id, "started", json!({"pages": urls.len()}))
             .await;
+        let mut cfg = cfg;
+        if cfg.batch {
+            cfg.deep = None;
+            cfg.adaptive = None;
+        }
         let browser = wants_browser(&cfg);
         let llm = matches!(cfg.extraction, crawl4rs_core::ExtractionMode::Llm { .. });
         for url in urls {
@@ -422,6 +429,7 @@ impl CrawlService {
             }
             let results = self.crawler.arun(&url, cfg.clone()).await;
             for result in results {
+                let result = self.decorate(&tenant, &cfg, result).await;
                 let artifacts = self.store_artifacts(&tenant, &result).await;
                 self.observe_page(&tenant, browser, llm, &artifacts);
                 let document = PageDocument::from_result(&result, artifacts);
@@ -484,7 +492,7 @@ impl CrawlService {
         }
         let browser = wants_browser(&cfg);
         let llm = matches!(cfg.extraction, crawl4rs_core::ExtractionMode::Llm { .. });
-        let results = self.crawler.arun(&item.url, cfg).await;
+        let results = self.crawler.arun(&item.url, cfg.clone()).await;
         let result = results
             .into_iter()
             .next()
@@ -512,8 +520,16 @@ impl CrawlService {
                 return;
             }
         }
+        let result = self.decorate(&item.tenant, &cfg, result).await;
         self.record_page(&item.crawl_id, &item.tenant, browser, llm, &result)
             .await;
+        if item.depth == 0 {
+            self.seed_sitemap(&item.crawl_id, &item.tenant, &item.url, &spec)
+                .await;
+        }
+        if spec.delay_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(spec.delay_ms)).await;
+        }
         let page_url = if result.final_url.is_empty() {
             item.url.as_str()
         } else {
@@ -615,42 +631,10 @@ impl CrawlService {
     }
 
     async fn emit(&self, crawl_id: &str, kind: &str, body: Value) {
-        let webhook = self
-            .header(crawl_id)
-            .await
-            .ok()
-            .flatten()
-            .and_then(|header| header.webhook_url);
         match self.jobs.append_event(crawl_id, kind, &body).await {
-            Ok(event) => {
-                self.kick(crawl_id);
-                self.spawn_webhook(crawl_id, webhook, &event);
-            }
+            Ok(_event) => self.kick(crawl_id),
             Err(err) => tracing::debug!(%err, "append event"),
         }
-    }
-
-    fn spawn_webhook(&self, crawl_id: &str, url: Option<String>, event: &CrawlEvent) {
-        let Some(url) = url else { return };
-        let secret = self.webhook_secret.clone();
-        let jobs = Arc::clone(&self.jobs);
-        let id = crawl_id.to_string();
-        let body = serde_json::to_vec(event).unwrap_or_default();
-        tokio::spawn(async move {
-            let result = match tokio::time::timeout(
-                Duration::from_secs(5),
-                crawl4rs_control::deliver(&url, secret.as_deref(), &body),
-            )
-            .await
-            {
-                Ok(Ok(status)) => status.to_string(),
-                Ok(Err(err)) => err.to_string(),
-                Err(_) => "webhook timed out".to_string(),
-            };
-            if let Err(err) = jobs.set_webhook_result(&id, &result).await {
-                tracing::debug!(%err, "webhook result");
-            }
-        });
     }
 
     async fn is_cancelled(&self, id: &str) -> bool {
@@ -758,6 +742,190 @@ impl CrawlService {
             .or_insert_with(|| Arc::new(Notify::new()))
             .clone()
     }
+
+    async fn decorate(
+        &self,
+        tenant: &str,
+        cfg: &CrawlerRunConfig,
+        mut result: CrawlResult,
+    ) -> CrawlResult {
+        if let Some(change) = &cfg.change {
+            result.change = self.remember_change(tenant, &result, change).await;
+        }
+        result
+    }
+
+    async fn remember_change(
+        &self,
+        tenant: &str,
+        result: &CrawlResult,
+        change: &ChangeTracking,
+    ) -> Option<serde_json::Value> {
+        let tag = change.tag.clone().unwrap_or_default();
+        let key = change_key(tenant, &result.url, &tag);
+        let previous = self.blobs.get(&key).await.ok().flatten();
+        let current = json!({
+            "markdown": result.markdown.raw,
+            "extracted": result.extracted,
+        });
+        if let Ok(bytes) = serde_json::to_vec(&current) {
+            let _ = self.blobs.put(&key, &bytes).await;
+        }
+        let previous = previous
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .unwrap_or(serde_json::Value::Null);
+        let previous_markdown = previous
+            .get("markdown")
+            .and_then(|value| value.as_str())
+            .unwrap_or("");
+        let git = if change_wants(change, "git_diff") {
+            line_diff(previous_markdown, &result.markdown.raw)
+        } else {
+            String::new()
+        };
+        let json_changes = if change_wants(change, "json") {
+            json_diff(
+                previous.get("extracted").unwrap_or(&serde_json::Value::Null),
+                result.extracted.as_ref().unwrap_or(&serde_json::Value::Null),
+            )
+        } else {
+            serde_json::Value::Null
+        };
+        Some(json!({
+            "tag": change.tag,
+            "changed": !previous.is_null() && previous_markdown != result.markdown.raw,
+            "git_diff": git,
+            "json": json_changes,
+        }))
+    }
+
+    async fn seed_sitemap(&self, crawl_id: &str, tenant: &str, page_url: &str, spec: &CrawlSpec) {
+        if spec.batch || matches!(spec.sitemap, SitemapMode::Skip) {
+            return;
+        }
+        let Some(origin) = origin_of(page_url) else {
+            return;
+        };
+        let fetcher = Arc::clone(&self.crawler.pipeline().http);
+        let urls = crawl4rs::seed_sitemaps(
+            fetcher.as_ref(),
+            &origin,
+            &self.crawler.pipeline().default_user_agent,
+        )
+        .await
+        .unwrap_or_default();
+        let urls: Vec<String> = urls
+            .into_iter()
+            .filter_map(|url| canonical_http_url(&url))
+            .filter(|url| {
+                path_allowed(
+                    url,
+                    &spec.include_paths,
+                    &spec.exclude_paths,
+                    spec.regex_on_full_url,
+                )
+            })
+            .take(100)
+            .collect();
+        if let Ok(accepted) = self.jobs.reserve(crawl_id, &urls).await {
+            let lane = lane_of(&spec.config);
+            let items = self.seed_items(crawl_id, tenant, &accepted, lane, 0);
+            if let Err(err) = self.frontier.enqueue_many(items.clone()).await {
+                tracing::debug!(%err, "enqueue sitemap");
+                for child in items {
+                    self.complete_item(crawl_id, &child.id).await;
+                }
+            }
+        }
+    }
+
+    pub async fn map_links(
+        &self,
+        tenant: &str,
+        url: &str,
+        search: Option<&str>,
+        limit: usize,
+        sitemap: SitemapMode,
+        include_subdomains: bool,
+    ) -> Result<Vec<String>, String> {
+        screen_public_url(url).await?;
+        let limit = limit.clamp(1, 5_000);
+        let mut links = Vec::new();
+        if sitemap != SitemapMode::Skip {
+            if let Some(origin) = origin_of(url) {
+                let fetcher = Arc::clone(&self.crawler.pipeline().http);
+                if let Ok(found) = crawl4rs::seed_sitemaps(
+                    fetcher.as_ref(),
+                    &origin,
+                    &self.crawler.pipeline().default_user_agent,
+                )
+                .await
+                {
+                    links.extend(found);
+                }
+            }
+        }
+        if sitemap != SitemapMode::Only {
+            let mut cfg = CrawlerRunConfig::default();
+            prepare_public(&mut cfg, tenant);
+            cfg.cache_mode = crawl4rs_core::CacheMode::ReadOnly;
+            cfg.include_links = true;
+            if let Some(page) = self.crawler.arun(url, cfg).await.into_iter().next() {
+                links.extend(
+                    page.links
+                        .internal
+                        .into_iter()
+                        .chain(page.links.external)
+                        .map(|link| link.href),
+                );
+            }
+        }
+        let root = host_of_url(url);
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        let needle = search.unwrap_or("").to_ascii_lowercase();
+        for link in links {
+            let Some(link) = canonical_http_url(&link) else {
+                continue;
+            };
+            let host = host_name(&link);
+            let page_host = host_name(url);
+            if include_subdomains {
+                if host_of_url(&link) != root {
+                    continue;
+                }
+            } else if host != page_host {
+                continue;
+            }
+            if !needle.is_empty() && !link.to_ascii_lowercase().contains(&needle) {
+                continue;
+            }
+            let key = similar_key(&link, true);
+            if seen.insert(key) {
+                out.push(link);
+            }
+            if out.len() == limit {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn parse_document(
+        &self,
+        content_type: &str,
+        name: &str,
+        bytes: &[u8],
+    ) -> Result<String, String> {
+        if bytes.len() > 10 * 1024 * 1024 {
+            return Err("file is larger than 10MB".into());
+        }
+        crawl4rs_core::document_markdown(bytes, content_type, name)
+    }
+
+    pub fn preview(&self, prompt: &str) -> serde_json::Value {
+        crawl4rs_core::preview_crawl(prompt)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -767,14 +935,28 @@ struct CrawlSpec {
     include_external: bool,
     allow_domains: Vec<String>,
     block_domains: Vec<String>,
+    include_paths: Vec<String>,
+    exclude_paths: Vec<String>,
+    regex_on_full_url: bool,
+    allow_subdomains: bool,
+    sitemap: SitemapMode,
+    deduplicate_similar: bool,
+    ignore_query: bool,
+    delay_ms: u64,
+    batch: bool,
 }
 
 fn spec_from(cfg: &mut CrawlerRunConfig) -> (CrawlSpec, i64) {
     let deep = cfg.deep.take();
+    let batch = cfg.batch;
     cfg.adaptive = None;
     let limit = deep.as_ref().map(|deep| deep.max_pages as i64).unwrap_or(0);
     let spec = CrawlSpec {
-        max_depth: deep.as_ref().map(|deep| deep.max_depth).unwrap_or(0),
+        max_depth: if batch {
+            0
+        } else {
+            deep.as_ref().map(|deep| deep.max_depth).unwrap_or(0)
+        },
         include_external: deep
             .as_ref()
             .map(|deep| deep.include_external)
@@ -783,18 +965,50 @@ fn spec_from(cfg: &mut CrawlerRunConfig) -> (CrawlSpec, i64) {
             .as_ref()
             .map(|deep| deep.allow_domains.clone())
             .unwrap_or_default(),
-        block_domains: deep.map(|deep| deep.block_domains).unwrap_or_default(),
+        block_domains: deep
+            .as_ref()
+            .map(|deep| deep.block_domains.clone())
+            .unwrap_or_default(),
+        include_paths: deep
+            .as_ref()
+            .map(|deep| deep.include_paths.clone())
+            .unwrap_or_default(),
+        exclude_paths: deep
+            .as_ref()
+            .map(|deep| deep.exclude_paths.clone())
+            .unwrap_or_default(),
+        regex_on_full_url: deep
+            .as_ref()
+            .map(|deep| deep.regex_on_full_url)
+            .unwrap_or(false),
+        allow_subdomains: deep
+            .as_ref()
+            .map(|deep| deep.allow_subdomains)
+            .unwrap_or(true),
+        sitemap: deep
+            .as_ref()
+            .map(|deep| deep.sitemap)
+            .unwrap_or(SitemapMode::Include),
+        deduplicate_similar: deep
+            .as_ref()
+            .map(|deep| deep.deduplicate_similar)
+            .unwrap_or(true),
+        ignore_query: deep.as_ref().map(|deep| deep.ignore_query).unwrap_or(false),
+        delay_ms: deep.as_ref().map(|deep| deep.delay_ms).unwrap_or(0),
+        batch,
         config: cfg.clone(),
     };
     (spec, limit)
 }
 
 fn child_urls(page_url: &str, links: &LinkSet, spec: &CrawlSpec, depth: u32) -> Vec<String> {
-    if depth >= spec.max_depth {
+    if spec.batch || matches!(spec.sitemap, SitemapMode::Only) || depth >= spec.max_depth {
         return Vec::new();
     }
-    let page_host = host_of_url(page_url);
+    let page_host = host_name(page_url);
+    let page_root = host_of_url(page_url);
     let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     let mut consider = links
         .internal
         .iter()
@@ -810,7 +1024,12 @@ fn child_urls(page_url: &str, links: &LinkSet, spec: &CrawlSpec, depth: u32) -> 
         let Some(host) = host_name(&url) else {
             continue;
         };
-        if !spec.include_external && page_host != host_of_url(&url) {
+        let same_site = if spec.allow_subdomains {
+            page_root == host_of_url(&url)
+        } else {
+            page_host.as_deref() == Some(host.as_str())
+        };
+        if !spec.include_external && !same_site {
             continue;
         }
         if !spec.allow_domains.is_empty() && !domain_matches(&host, &spec.allow_domains) {
@@ -819,7 +1038,20 @@ fn child_urls(page_url: &str, links: &LinkSet, spec: &CrawlSpec, depth: u32) -> 
         if domain_matches(&host, &spec.block_domains) {
             continue;
         }
-        if !out.iter().any(|seen: &String| seen == &url) {
+        if !path_allowed(
+            &url,
+            &spec.include_paths,
+            &spec.exclude_paths,
+            spec.regex_on_full_url,
+        ) {
+            continue;
+        }
+        let key = if spec.deduplicate_similar {
+            similar_key(&url, spec.ignore_query)
+        } else {
+            url.clone()
+        };
+        if seen.insert(key) {
             out.push(url);
         }
     }

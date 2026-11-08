@@ -89,7 +89,7 @@ impl CacheStore for SqliteCache {
 fn lookup_sync(conn: &Mutex<Connection>, url: &str) -> Option<CachedPage> {
     let conn = conn.lock().ok()?;
     let mut stmt = conn
-        .prepare("SELECT etag, last_modified, head_fingerprint, body_path, result_json FROM pages WHERE url = ?1")
+        .prepare("SELECT etag, last_modified, head_fingerprint, body_path, result_json, fetched_at FROM pages WHERE url = ?1")
         .ok()?;
     let mut rows = stmt
         .query_map(params![url], |row| {
@@ -99,10 +99,11 @@ fn lookup_sync(conn: &Mutex<Connection>, url: &str) -> Option<CachedPage> {
                 row.get::<_, i64>(2)?,
                 row.get::<_, String>(3)?,
                 row.get::<_, String>(4)?,
+                row.get::<_, i64>(5)?,
             ))
         })
         .ok()?;
-    let (etag, last_modified, fingerprint, body_path, json) = rows.next()?.ok()?;
+    let (etag, last_modified, fingerprint, body_path, json, fetched_at) = rows.next()?.ok()?;
     let mut result: CrawlResult = serde_json::from_str(&json).ok()?;
     if result.html.is_empty() {
         if let Ok(bytes) = std::fs::read(&body_path) {
@@ -114,6 +115,7 @@ fn lookup_sync(conn: &Mutex<Connection>, url: &str) -> Option<CachedPage> {
         etag,
         last_modified,
         head_fingerprint: fingerprint as u64,
+        fetched_at,
     })
 }
 

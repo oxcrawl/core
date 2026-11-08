@@ -9,6 +9,9 @@ publish.workspace = true
 [dependencies]
 async-trait = { workspace = true }
 encoding_rs = { workspace = true }
+flate2 = { workspace = true }
+regex = "1"
+scraper = { workspace = true }
 chardetng = { workspace = true }
 memchr = { workspace = true }
 serde = { workspace = true }

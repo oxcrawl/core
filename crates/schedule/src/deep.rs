@@ -140,7 +140,7 @@ pub async fn deep_crawl(
             0,
             1.0,
         );
-        if deep.seed_sitemap {
+        if deep.seed_sitemap && !matches!(deep.sitemap, crawl4rs_core::SitemapMode::Skip) {
             if let Ok(origin) = Url::parse(start) {
                 let origin = format!("{}://{}", origin.scheme(), origin.host_str().unwrap_or(""));
                 if let Ok(urls) = crate::seed_sitemaps(
@@ -446,7 +446,15 @@ fn allowed(link: &Link, deep: &crawl4rs_core::DeepCrawlConfig) -> bool {
     {
         return false;
     }
-    true
+    if matches!(deep.sitemap, crawl4rs_core::SitemapMode::Only) {
+        return false;
+    }
+    crawl4rs_core::path_allowed(
+        &link.href,
+        &deep.include_paths,
+        &deep.exclude_paths,
+        deep.regex_on_full_url,
+    )
 }
 
 fn glob_match(pattern: &str, path: &str) -> bool {

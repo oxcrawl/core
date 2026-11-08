@@ -137,6 +137,28 @@ pub struct CrawlResult {
     /// The browser worker renders it. This is not a finished page.
     #[serde(default)]
     pub needs_browser: bool,
+    #[serde(default)]
+    pub attributes: Vec<AttributeHit>,
+    #[serde(default)]
+    pub branding: Option<serde_json::Value>,
+    #[serde(default)]
+    pub product: Option<serde_json::Value>,
+    #[serde(default)]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub answer: Option<String>,
+    #[serde(default)]
+    pub highlights: Vec<String>,
+    #[serde(default)]
+    pub javascript_returns: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub change: Option<serde_json::Value>,
+    #[serde(default)]
+    pub include_raw_html: bool,
+    #[serde(default)]
+    pub include_links: bool,
+    #[serde(default)]
+    pub include_images: bool,
 }
 
 impl CrawlResult {
@@ -175,8 +197,26 @@ impl CrawlResult {
             session_id: None,
             set_cookies: Vec::new(),
             needs_browser: false,
+            attributes: Vec::new(),
+            branding: None,
+            product: None,
+            summary: None,
+            answer: None,
+            highlights: Vec::new(),
+            javascript_returns: Vec::new(),
+            change: None,
+            include_raw_html: false,
+            include_links: false,
+            include_images: false,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, utoipa::ToSchema)]
+pub struct AttributeHit {
+    pub selector: String,
+    pub attribute: String,
+    pub values: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default, utoipa::ToSchema)]
@@ -207,6 +247,7 @@ pub struct FetchedPage {
     pub set_cookies: Vec<(String, String)>,
     /// Body was cut at [`MAX_BODY_BYTES`]. The connection is not reused.
     pub truncated: bool,
+    pub action_returns: Vec<serde_json::Value>,
 }
 
 pub const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
@@ -228,6 +269,7 @@ impl Default for FetchedPage {
             console_messages: Vec::new(),
             set_cookies: Vec::new(),
             truncated: false,
+            action_returns: Vec::new(),
         }
     }
 }
@@ -260,6 +302,8 @@ pub struct CachedPage {
     pub etag: Option<String>,
     pub last_modified: Option<String>,
     pub head_fingerprint: u64,
+    /// Unix seconds. Zero means the store did not record a time.
+    pub fetched_at: i64,
 }
 
 pub fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {

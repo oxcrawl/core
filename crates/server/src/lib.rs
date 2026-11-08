@@ -273,7 +273,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_webhook_is_recorded_and_the_crawl_still_finishes() {
+    async fn crawl_keeps_webhook_url_and_finishes_without_worker_delivery() {
         let dir = tempfile::tempdir().unwrap();
         let jobs = crawl4rs_control::SqliteJobs::open(dir.path().join("jobs.sqlite")).unwrap();
         let blobs = crawl4rs_control::DirBlob::open(dir.path().join("objects")).unwrap();
@@ -308,24 +308,14 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
         assert_eq!(status, "done");
-        let mut result = None;
-        for _ in 0..70 {
-            result = service
-                .header(&crawl_id)
-                .await
-                .unwrap()
-                .unwrap()
-                .webhook_result;
-            if result.is_some() {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        }
-        let result = result.expect("webhook result");
-        assert!(
-            result.starts_with("webhook") || result.contains("timed"),
-            "{result}"
+        let header = service.header(&crawl_id).await.unwrap().unwrap();
+        assert_eq!(
+            header.webhook_url.as_deref(),
+            Some("http://1.1.1.1:9/hook")
         );
+        assert!(header.webhook_result.is_none());
+        let events = service.events_after(&crawl_id, 0).await.unwrap();
+        assert!(events.iter().any(|event| event.kind == "done"));
         assert_eq!(
             service.header(&crawl_id).await.unwrap().unwrap().status,
             "done"

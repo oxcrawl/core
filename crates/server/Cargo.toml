@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 async-trait = { workspace = true }
 axum = { workspace = true }
+base64 = { workspace = true }
 crawl4rs = { workspace = true }
 crawl4rs-control = { workspace = true }
 crawl4rs-core = { workspace = true }
