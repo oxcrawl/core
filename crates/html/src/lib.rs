@@ -1,10 +1,13 @@
 //! HTML cleaning, link and media extraction, and Markdown.
 //!
-//! The conversion rules are original. They follow Crawl4AI's documented outputs
-//! (raw, cleaned, fit) without translating the vendored html2text sources.
+//! Markdown structure comes from `htmd` (html5ever). Link targets, formulas,
+//! and code fences stay crawl-specific. This is not the terminal `html2text`
+//! renderer, and it does not translate Crawl4AI's vendored Python sources.
 
 mod coding;
 mod filter;
+mod github;
+mod markdown;
 mod process;
 mod token;
 
