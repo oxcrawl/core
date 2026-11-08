@@ -242,10 +242,15 @@ impl CrawlService {
     }
 
     pub async fn pages(&self, id: &str, after: i64, limit: i64) -> Result<Vec<StoredPage>, String> {
-        self.jobs
+        let mut pages = self
+            .jobs
             .list_pages(id, after, limit)
             .await
-            .map_err(|err| err.to_string())
+            .map_err(|err| err.to_string())?;
+        for page in &mut pages {
+            self.hydrate_page_body(&mut page.body).await;
+        }
+        Ok(pages)
     }
 
     pub async fn events_after(&self, id: &str, after: i64) -> Result<Vec<CrawlEvent>, String> {
@@ -433,11 +438,7 @@ impl CrawlService {
                 let artifacts = self.store_artifacts(&tenant, &result).await;
                 self.observe_page(&tenant, browser, llm, &artifacts);
                 let document = PageDocument::from_result(&result, artifacts);
-                let body = serde_json::to_value(&document).unwrap_or(Value::Null);
-                if let Err(err) = self.jobs.append_page(&crawl_id, &body).await {
-                    tracing::debug!(%err, "append page");
-                }
-                self.emit(&crawl_id, "page", body).await;
+                self.persist_page(&crawl_id, &tenant, document).await;
             }
         }
         let status = if self.is_cancelled(&crawl_id).await {
@@ -615,11 +616,106 @@ impl CrawlService {
         let artifacts = self.store_artifacts(tenant, result).await;
         self.observe_page(tenant, browser, llm, &artifacts);
         let document = PageDocument::from_result(result, artifacts);
+        self.persist_page(crawl_id, tenant, document).await;
+    }
+
+    /// Offload large bodies to the object store, then write slim page meta + event.
+    async fn persist_page(&self, crawl_id: &str, tenant: &str, mut document: PageDocument) {
+        self.offload_page_bodies(tenant, &mut document).await;
         let body = serde_json::to_value(&document).unwrap_or(Value::Null);
         if let Err(err) = self.jobs.append_page(crawl_id, &body).await {
             tracing::debug!(%err, "append page");
         }
         self.emit(crawl_id, "page", body).await;
+    }
+
+    async fn offload_page_bodies(&self, tenant: &str, document: &mut PageDocument) {
+        if !document.markdown.is_empty() {
+            let bytes = document.markdown.as_bytes();
+            self.put_artifact(&mut document.artifacts, tenant, "markdown", bytes)
+                .await;
+            document.markdown.clear();
+        }
+        if !document.html.is_empty() {
+            let bytes = document.html.as_bytes();
+            self.put_artifact(&mut document.artifacts, tenant, "cleaned", bytes)
+                .await;
+            document.html.clear();
+        }
+        if !document.raw_html.is_empty() {
+            if !document
+                .artifacts
+                .iter()
+                .any(|artifact| artifact.kind == "html")
+            {
+                let bytes = document.raw_html.as_bytes();
+                self.put_artifact(&mut document.artifacts, tenant, "html", bytes)
+                    .await;
+            }
+            document.raw_html.clear();
+        }
+    }
+
+    async fn hydrate_page_body(&self, body: &mut Value) {
+        let Some(map) = body.as_object_mut() else {
+            return;
+        };
+        let artifacts = map
+            .get("artifacts")
+            .and_then(|value| value.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let load = |kind: &str| -> Option<String> {
+            artifacts.iter().find_map(|artifact| {
+                let artifact_kind = artifact.get("kind")?.as_str()?;
+                if artifact_kind != kind {
+                    return None;
+                }
+                artifact.get("key")?.as_str().map(str::to_string)
+            })
+        };
+        if map
+            .get("markdown")
+            .and_then(|value| value.as_str())
+            .unwrap_or("")
+            .is_empty()
+        {
+            if let Some(key) = load("markdown") {
+                if let Ok(Some(bytes)) = self.blobs.get(&key).await {
+                    if let Ok(text) = String::from_utf8(bytes) {
+                        map.insert("markdown".into(), Value::String(text));
+                    }
+                }
+            }
+        }
+        if map
+            .get("html")
+            .and_then(|value| value.as_str())
+            .unwrap_or("")
+            .is_empty()
+        {
+            if let Some(key) = load("cleaned") {
+                if let Ok(Some(bytes)) = self.blobs.get(&key).await {
+                    if let Ok(text) = String::from_utf8(bytes) {
+                        map.insert("html".into(), Value::String(text));
+                    }
+                }
+            }
+        }
+        if map
+            .get("raw_html")
+            .and_then(|value| value.as_str())
+            .unwrap_or("")
+            .is_empty()
+        {
+            if let Some(key) = load("html") {
+                if let Ok(Some(bytes)) = self.blobs.get(&key).await {
+                    if let Ok(text) = String::from_utf8(bytes) {
+                        map.insert("raw_html".into(), Value::String(text));
+                    }
+                }
+            }
+        }
     }
 
     async fn complete_item(&self, crawl_id: &str, item_id: &str) {

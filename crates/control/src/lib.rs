@@ -1,8 +1,8 @@
 //! Admit replicas write the frontier. Fetch replicas claim partitions and run
 //! the pipeline. State keys live in SQLite on one machine and in TiKV across
-//! machines. HTML, screenshots, and PDF live in the object store: a local
-//! directory, or S3 when `CRAWL4RS_S3_BUCKET` is set. Without TiKV the frontier
-//! stays in this process.
+//! machines. HTML, screenshots, PDF, and large page bodies live in the object
+//! store: a local directory, or S3 when `CRAWL4RS_S3_BUCKET` is set. Without
+//! TiKV the frontier stays in this process.
 
 mod blob;
 mod error;
