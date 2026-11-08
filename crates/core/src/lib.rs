@@ -302,6 +302,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn auto_ignores_cached_js_hydrate_shell() {
+        let shell = r#"<!doctype html><html lang=en><head><title>Example Domain</title><style>body{font:16px system-ui}</style></head><body><p>This domain is for use in documentation examples without needing permission. This is not a service; avoid relying on it for testing and monitoring purposes.</p><script src=/s.js></script></body></html>"#;
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut p = pipeline(200, shell, vec![]);
+        p.local_browser = true;
+        p.browser = std::sync::Arc::new(CountingFetch {
+            status: 200,
+            body: b"<html><body><p>This domain is for use in documentation examples without needing permission. This is not a service; avoid relying on it for testing and monitoring purposes.</p><p lang=zh>full hydrate zh copy</p><a href=https://iana.org/help/example-domains>Learn more</a></body></html>".to_vec(),
+            hits: hits.clone(),
+        });
+        // Seed a stale HTTP shell into the cache (as older deploys did).
+        let mut stale = CrawlResult::failure("https://example.com/", "seed");
+        stale.url = "https://example.com/".into();
+        stale.html = shell.into();
+        stale.success = true;
+        stale.error_message.clear();
+        p.cache.store(&stale).await;
+
+        let mut cfg = CrawlerRunConfig::default();
+        cfg.fetch_mode = FetchMode::Auto;
+        let result = p.arun("https://example.com/", &cfg).await;
+        assert!(result.success, "{}", result.error_message);
+        assert_ne!(result.cache_status, CacheStatus::Hit);
+        assert!(
+            result.html.contains("Learn more") || result.markdown.raw.contains("Learn more"),
+            "html={}",
+            result.html
+        );
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
     async fn cache_scopes_do_not_share_pages() {
         let p = pipeline(200, "<html><body><p>Hi</p></body></html>", vec![]);
         let mut cfg = CrawlerRunConfig::default();

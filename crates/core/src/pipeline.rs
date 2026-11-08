@@ -93,6 +93,11 @@ impl Pipeline {
                                     .await;
                             }
                         }
+                    } else if matches!(cfg.fetch_mode, FetchMode::Auto)
+                        && looks_like_shell(hit.result.html.as_bytes())
+                    {
+                        // Stale HTTP shells must not short-circuit Auto hydrate.
+                        debug!(url, "cache hit ignored; Auto JS hydrate shell");
                     } else {
                         let mut result = hit.result;
                         result.cache_status = CacheStatus::Hit;
