@@ -182,7 +182,7 @@
     },
     {
       "name": "admit",
-      "image": "123456789012.dkr.ecr.ap-northeast-1.amazonaws.com/crawl4rs@sha256:429fa597e58e0ab6b43a2ca41cb9ba91ea6849f2269cd4b5fc4006ecb62ddd34",
+      "image": "123456789012.dkr.ecr.ap-northeast-1.amazonaws.com/crawl4rs@sha256:6ae39e2a5bb5ad891553fbb9c95d763fcd2a065d7210feb89b1ff130f6eafbc2",
       "cpu": 0,
       "memoryReservation": 192,
       "portMappings": [],
@@ -266,7 +266,7 @@
     },
     {
       "name": "fetch-0",
-      "image": "123456789012.dkr.ecr.ap-northeast-1.amazonaws.com/crawl4rs@sha256:429fa597e58e0ab6b43a2ca41cb9ba91ea6849f2269cd4b5fc4006ecb62ddd34",
+      "image": "123456789012.dkr.ecr.ap-northeast-1.amazonaws.com/crawl4rs@sha256:6ae39e2a5bb5ad891553fbb9c95d763fcd2a065d7210feb89b1ff130f6eafbc2",
       "cpu": 0,
       "memoryReservation": 192,
       "portMappings": [],
@@ -383,7 +383,7 @@
     },
     {
       "name": "fetch-1",
-      "image": "123456789012.dkr.ecr.ap-northeast-1.amazonaws.com/crawl4rs@sha256:429fa597e58e0ab6b43a2ca41cb9ba91ea6849f2269cd4b5fc4006ecb62ddd34",
+      "image": "123456789012.dkr.ecr.ap-northeast-1.amazonaws.com/crawl4rs@sha256:6ae39e2a5bb5ad891553fbb9c95d763fcd2a065d7210feb89b1ff130f6eafbc2",
       "cpu": 0,
       "memoryReservation": 192,
       "portMappings": [],
@@ -500,7 +500,7 @@
     },
     {
       "name": "gateway",
-      "image": "123456789012.dkr.ecr.ap-northeast-1.amazonaws.com/crawl4rs-gateway@sha256:6463a130b74e2d9dd8ce58dfb40dcbfe2374ab75b06be2e518cf05112d762732",
+      "image": "123456789012.dkr.ecr.ap-northeast-1.amazonaws.com/crawl4rs-gateway@sha256:00b97554b6e2dd8c62aea4ec579e7cd5be028d48b58bebd64696b4d74a9c18a4",
       "cpu": 0,
       "memoryReservation": 64,
       "portMappings": [],
@@ -567,7 +567,7 @@
     },
     {
       "name": "web",
-      "image": "123456789012.dkr.ecr.ap-northeast-1.amazonaws.com/crawl4rs-web@sha256:20454954203871c4db99a349570e9b584e0d6876d38872c45732f5ae3ffd43ee",
+      "image": "123456789012.dkr.ecr.ap-northeast-1.amazonaws.com/crawl4rs-web@sha256:772f844906f7818bc2a0b6d638f7674e24e66f1cc4e3b7b27124cffc37b49781",
       "cpu": 0,
       "memoryReservation": 64,
       "portMappings": [],
