@@ -14,7 +14,14 @@ use xxhash_rust::xxh3::xxh3_64;
 pub const PARTITIONS: u32 = 256;
 /// How long a partition claim or replica heartbeat stays valid.
 pub const CLAIM_MS: u64 = 15_000;
+/// Rewrite a kept claim only after this much of [`CLAIM_MS`] has elapsed.
+pub const CLAIM_REFRESH_MS: u64 = 5_000;
 const TOKEN_MILLI: i64 = 1_000;
+
+/// True when a kept partition claim should be rewritten to refresh its lease.
+pub fn claim_needs_refresh(now: u64, at_ms: u64) -> bool {
+    now.saturating_sub(at_ms) >= CLAIM_REFRESH_MS
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FrontierItem {
@@ -335,6 +342,11 @@ impl Frontier for MemoryFrontier {
             .collect();
         let plan = classify_claims(now, replica, &held, others);
         let released: HashSet<u32> = plan.release.iter().copied().collect();
+        let ages: HashMap<u32, u64> = held
+            .iter()
+            .filter(|claim| claim.replica == replica)
+            .map(|claim| (claim.partition, claim.at_ms))
+            .collect();
         meta.claims.retain(|claim| {
             if claim.lane != lane {
                 return true;
@@ -347,7 +359,25 @@ impl Frontier for MemoryFrontier {
             }
             true
         });
-        for partition in plan.keep.iter().chain(plan.take.iter()) {
+        for partition in &plan.take {
+            if let Some(claim) = meta.claims.iter_mut().find(|claim| {
+                claim.lane == lane && claim.partition == *partition && claim.replica == replica
+            }) {
+                claim.at_ms = now;
+            } else {
+                meta.claims.push(MemoryClaim {
+                    lane: lane.to_string(),
+                    partition: *partition,
+                    replica: replica.to_string(),
+                    at_ms: now,
+                });
+            }
+        }
+        for partition in &plan.keep {
+            let at_ms = ages.get(partition).copied().unwrap_or(0);
+            if !claim_needs_refresh(now, at_ms) {
+                continue;
+            }
             if let Some(claim) = meta.claims.iter_mut().find(|claim| {
                 claim.lane == lane && claim.partition == *partition && claim.replica == replica
             }) {
@@ -452,5 +482,12 @@ mod tests {
         assert!(take_token(Some(first.clone()), 1_000, 1_000).is_none());
         let later = take_token(Some(first), 2_000, 1_000).unwrap();
         assert_eq!(later.tokens_milli, 0);
+    }
+
+    #[test]
+    fn kept_claims_refresh_only_after_the_window() {
+        assert!(!claim_needs_refresh(4_999, 0));
+        assert!(claim_needs_refresh(5_000, 0));
+        assert!(claim_needs_refresh(20_000, 14_000));
     }
 }
