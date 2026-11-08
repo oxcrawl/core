@@ -145,6 +145,9 @@ impl BrowserFactory for CdpFactory {
             last_js: None,
             network: Vec::new(),
             console: Vec::new(),
+            action_returns: Vec::new(),
+            action_shot: None,
+            action_pdf: None,
         }))
     }
 }
@@ -162,6 +165,9 @@ struct CdpSession {
     last_js: Option<String>,
     network: Vec<Value>,
     console: Vec<Value>,
+    action_returns: Vec<Value>,
+    action_shot: Option<Vec<u8>>,
+    action_pdf: Option<Vec<u8>>,
 }
 
 const FLATTEN_SHADOW: &str = r#"(() => {
@@ -215,6 +221,9 @@ impl BrowserSession for CdpSession {
         self.final_url.clear();
         self.headers.clear();
         self.events.clear();
+        self.action_returns.clear();
+        self.action_shot = None;
+        self.action_pdf = None;
         self.call("Page.enable", json!({})).await?;
         self.call("Runtime.enable", json!({})).await?;
         self.call("Network.enable", json!({})).await?;
@@ -281,6 +290,9 @@ impl BrowserSession for CdpSession {
             let _ = self.eval(REMOVE_OVERLAYS, false).await;
         }
         self.run_js(&req.js_code).await;
+        if let Err(err) = self.run_actions(req).await {
+            return Err(err);
+        }
         let mut js_result = self.last_js.clone();
         self.run_hook(req, "retrieve").await;
         let eval = self
@@ -297,7 +309,7 @@ impl BrowserSession for CdpSession {
             html = hooks.0.before_return_html(&req.url, &html).await;
         }
         let _ = &mut js_result;
-        let screenshot = if req.screenshot {
+        let mut screenshot = if req.screenshot {
             let shot = self
                 .call("Page.captureScreenshot", json!({"format": "png"}))
                 .await?;
@@ -305,12 +317,18 @@ impl BrowserSession for CdpSession {
         } else {
             None
         };
-        let pdf = if req.pdf {
+        if let Some(bytes) = self.action_shot.take() {
+            screenshot = Some(bytes);
+        }
+        let mut pdf = if req.pdf {
             let doc = self.call("Page.printToPDF", json!({})).await?;
             decode_data(&doc)
         } else {
             None
         };
+        if let Some(bytes) = self.action_pdf.take() {
+            pdf = Some(bytes);
+        }
         let mhtml = if req.capture_mhtml {
             self.call("Page.captureSnapshot", json!({"format": "mhtml"}))
                 .await
@@ -343,6 +361,7 @@ impl BrowserSession for CdpSession {
             mhtml,
             network_requests: std::mem::take(&mut self.network),
             console_messages: std::mem::take(&mut self.console),
+            action_returns: std::mem::take(&mut self.action_returns),
             ..FetchedPage::default()
         })
     }
@@ -447,6 +466,25 @@ impl CdpSession {
     }
 
     async fn apply_identity(&mut self, req: &FetchRequest) {
+        if req.mobile {
+            let _ = self
+                .call(
+                    "Emulation.setDeviceMetricsOverride",
+                    json!({
+                        "width": 390,
+                        "height": 844,
+                        "deviceScaleFactor": 2,
+                        "mobile": true,
+                    }),
+                )
+                .await;
+            let _ = self
+                .call(
+                    "Emulation.setUserAgentOverride",
+                    json!({"userAgent": req.user_agent, "platform": "iPhone"}),
+                )
+                .await;
+        }
         if let Some(locale) = &req.locale {
             let _ = self
                 .call("Emulation.setLocaleOverride", json!({"locale": locale}))
@@ -498,6 +536,114 @@ impl CdpSession {
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
         Ok(())
+    }
+
+    async fn run_actions(&mut self, req: &FetchRequest) -> Result<(), CrawlError> {
+        for action in &req.actions {
+            match action {
+                crawl4rs_core::PageAction::Wait { milliseconds, selector } => {
+                    if let Some(ms) = milliseconds {
+                        tokio::time::sleep(Duration::from_millis(*ms)).await;
+                    } else if let Some(selector) = selector {
+                        self.wait_for_condition(selector, Duration::from_secs(30)).await?;
+                    }
+                }
+                crawl4rs_core::PageAction::Click { selector, all } => {
+                    let sel = serde_json::to_string(selector).unwrap_or_else(|_| "\"\"".into());
+                    let script = format!(
+                        "(() => {{ const nodes = [...document.querySelectorAll({sel})]; if (!nodes.length) return {{ok:false, error:'missing'}}; const list = {all} ? nodes : nodes.slice(0, 1); list.forEach((el) => el.click()); return {{ok:true, count:list.length}}; }})()"
+                    );
+                    self.record_eval(&script).await;
+                }
+                crawl4rs_core::PageAction::Write { text } => {
+                    let text = serde_json::to_string(text).unwrap_or_else(|_| "\"\"".into());
+                    let script = format!(
+                        "(() => {{ const el = document.activeElement; if (!el) return {{ok:false}}; el.focus(); if ('value' in el) el.value = {text}; el.dispatchEvent(new InputEvent('input', {{bubbles:true}})); return {{ok:true}}; }})()"
+                    );
+                    self.record_eval(&script).await;
+                }
+                crawl4rs_core::PageAction::Press { key } => {
+                    let key = serde_json::to_string(key).unwrap_or_else(|_| "\"\"".into());
+                    let script = format!(
+                        "(() => {{ const el = document.activeElement || document.body; const init = {{key: {key}, bubbles:true}}; el.dispatchEvent(new KeyboardEvent('keydown', init)); el.dispatchEvent(new KeyboardEvent('keyup', init)); return {{ok:true}}; }})()"
+                    );
+                    self.record_eval(&script).await;
+                }
+                crawl4rs_core::PageAction::Scroll { direction, selector } => {
+                    let down = direction.as_deref().unwrap_or("down") != "up";
+                    let dy = if down { 600 } else { -600 };
+                    let script = if let Some(selector) = selector {
+                        let sel = serde_json::to_string(selector).unwrap_or_else(|_| "\"\"".into());
+                        format!(
+                            "(() => {{ const el = document.querySelector({sel}); if (!el) return {{ok:false}}; el.scrollBy(0, {dy}); return {{ok:true}}; }})()"
+                        )
+                    } else {
+                        format!("(() => {{ window.scrollBy(0, {dy}); return {{ok:true}}; }})()")
+                    };
+                    self.record_eval(&script).await;
+                }
+                crawl4rs_core::PageAction::Screenshot { .. } => {
+                    if let Ok(shot) = self.call("Page.captureScreenshot", json!({"format": "png"})).await {
+                        if let Some(bytes) = decode_data(&shot) {
+                            self.action_returns.push(json!({"type": "screenshot", "bytes": bytes.len()}));
+                            self.action_shot = Some(bytes);
+                        }
+                    }
+                }
+                crawl4rs_core::PageAction::Scrape => {
+                    if let Ok(eval) = self
+                        .call(
+                            "Runtime.evaluate",
+                            json!({"expression": "document.documentElement ? document.documentElement.outerHTML : ''", "returnByValue": true}),
+                        )
+                        .await
+                    {
+                        let html = eval["result"]["result"]["value"].as_str().unwrap_or("").to_string();
+                        let chars = html.chars().count();
+                        let clipped: String = html.chars().take(100_000).collect();
+                        self.action_returns.push(json!({"type": "scrape", "html": clipped, "chars": chars}));
+                    }
+                }
+                crawl4rs_core::PageAction::ExecuteJavascript { script } => {
+                    self.record_eval(script).await;
+                }
+                crawl4rs_core::PageAction::Pdf { format, landscape } => {
+                    let paper = format.as_deref().unwrap_or("Letter");
+                    if let Ok(doc) = self
+                        .call(
+                            "Page.printToPDF",
+                            json!({"paperFormat": paper, "landscape": landscape}),
+                        )
+                        .await
+                    {
+                        if let Some(bytes) = decode_data(&doc) {
+                            self.action_returns.push(json!({"type": "pdf", "bytes": bytes.len()}));
+                            self.action_pdf = Some(bytes);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn record_eval(&mut self, script: &str) {
+        match self.eval(script, true).await {
+            Ok(value) => {
+                let returned = value
+                    .get("result")
+                    .and_then(|result| result.get("result"))
+                    .and_then(|result| result.get("value"))
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                self.action_returns.push(returned.clone());
+                self.last_js = Some(returned.to_string());
+            }
+            Err(err) => {
+                self.action_returns
+                    .push(json!({"ok": false, "error": err.to_string()}));
+            }
+        }
     }
 
     async fn run_js(&mut self, scripts: &[String]) {

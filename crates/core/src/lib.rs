@@ -4,6 +4,7 @@
 //! The HTTP data plane and the browser pool implement [`Fetcher`] and stay outside this crate.
 
 mod config;
+mod content;
 mod cpu;
 mod error;
 mod model;
@@ -12,6 +13,11 @@ mod public;
 mod traits;
 
 pub use config::*;
+pub use content::{
+    apply_schema, cache_is_fresh, change_key, change_wants, check_actions, document_markdown,
+    json_diff, line_diff, origin_of, passages, path_allowed, pdf_text, preview_crawl, similar_key,
+    sniff_document,
+};
 pub use cpu::run as run_cpu;
 pub use error::CrawlError;
 pub use model::*;
@@ -94,6 +100,7 @@ mod tests {
                 last_modified: r.last_modified.clone(),
                 head_fingerprint: r.head_fingerprint,
                 result: r.clone(),
+                fetched_at: 0,
             })
         }
         async fn store(&self, page: &CrawlResult) {

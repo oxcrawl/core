@@ -13,7 +13,8 @@ use crawl4rs_core::{CrawlResult, CrawlerRunConfig, LlmClient};
 use crawl4rs_control::CrawlSummary;
 use crawl4rs_wire::{
     AdmitOutcome as WireAdmit, AdmitRequest, CrawlView, EventPoll, LegacyJob, LegacyJobCreated,
-    LegacyJobRequest, LlmRequest, LlmResponse, PageList, PageRequest, PageResponse, RunRequest,
+    LegacyJobRequest, LlmRequest, LlmResponse, MapRequest, MapResponse, PageList, PageRequest,
+    PageResponse, ParseRequest, ParseResponse, PreviewRequest, RunRequest,
 };
 use futures_util::stream::unfold;
 use serde::{Deserialize, Serialize};
@@ -49,6 +50,9 @@ pub fn router(state: WorkerState) -> Router {
         .route("/internal/legacy/jobs", post(legacy_submit))
         .route("/internal/legacy/jobs/{id}", get(legacy_job))
         .route("/internal/llm", post(llm))
+        .route("/internal/map", post(map_links))
+        .route("/internal/parse", post(parse_document))
+        .route("/internal/preview", post(preview_crawl))
         .layer(from_fn_with_state(Arc::clone(&state), authorize))
         .with_state(state)
 }
@@ -363,6 +367,55 @@ async fn llm(State(state): State<Arc<WorkerState>>, Json(body): Json<LlmRequest>
         Ok(result) => Json(LlmResponse { result, page }).into_response(),
         Err(err) => (StatusCode::BAD_GATEWAY, err.to_string()).into_response(),
     }
+}
+
+async fn map_links(State(state): State<Arc<WorkerState>>, Json(body): Json<MapRequest>) -> Response {
+    let sitemap = match body.sitemap.as_str() {
+        "skip" => crawl4rs_core::SitemapMode::Skip,
+        "only" => crawl4rs_core::SitemapMode::Only,
+        _ => crawl4rs_core::SitemapMode::Include,
+    };
+    match state
+        .service
+        .map_links(
+            &body.tenant,
+            &body.url,
+            body.search.as_deref(),
+            body.limit,
+            sitemap,
+            body.include_subdomains,
+        )
+        .await
+    {
+        Ok(links) => Json(MapResponse { links }).into_response(),
+        Err(err) => (StatusCode::BAD_REQUEST, err).into_response(),
+    }
+}
+
+async fn parse_document(
+    State(state): State<Arc<WorkerState>>,
+    Json(body): Json<ParseRequest>,
+) -> Response {
+    use base64::Engine;
+    let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(body.bytes.as_bytes()) else {
+        return (StatusCode::BAD_REQUEST, "invalid base64").into_response();
+    };
+    match state
+        .service
+        .parse_document(&body.content_type, &body.name, &bytes)
+    {
+        Ok(markdown) => Json(ParseResponse { markdown }).into_response(),
+        Err(err) => (StatusCode::BAD_REQUEST, err).into_response(),
+    }
+}
+
+async fn preview_crawl(
+    State(state): State<Arc<WorkerState>>,
+    Json(body): Json<PreviewRequest>,
+) -> Response {
+    let mut preview = state.service.preview(&body.prompt);
+    preview["url"] = serde_json::json!(body.url);
+    Json(preview).into_response()
 }
 
 async fn run_results(

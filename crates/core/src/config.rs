@@ -4,6 +4,10 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+pub fn mobile_user_agent() -> &'static str {
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
+}
+
 pub fn default_user_agent() -> String {
     // Same string the Chrome 147 Linux profile sends, and the string both
     // comparison jobs pass to Crawl4AI.
@@ -145,6 +149,73 @@ pub enum DeepStrategy {
     BestFirst,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SitemapMode {
+    #[default]
+    Include,
+    Skip,
+    Only,
+}
+
+/// One browser step. At most 50 steps, and the waits add up to at most 60 seconds.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum PageAction {
+    Wait {
+        #[serde(default)]
+        milliseconds: Option<u64>,
+        #[serde(default)]
+        selector: Option<String>,
+    },
+    Click {
+        selector: String,
+        #[serde(default)]
+        all: bool,
+    },
+    Write {
+        text: String,
+    },
+    Press {
+        key: String,
+    },
+    Scroll {
+        #[serde(default)]
+        direction: Option<String>,
+        #[serde(default)]
+        selector: Option<String>,
+    },
+    Screenshot {
+        #[serde(default)]
+        full_page: bool,
+    },
+    Scrape,
+    ExecuteJavascript {
+        script: String,
+    },
+    Pdf {
+        #[serde(default)]
+        format: Option<String>,
+        #[serde(default)]
+        landscape: bool,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AttributeSelector {
+    pub selector: String,
+    pub attribute: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ChangeTracking {
+    /// `git_diff`, `json`, or both. Empty means both.
+    #[serde(default)]
+    pub modes: Vec<String>,
+    #[serde(default)]
+    pub tag: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DeepCrawlConfig {
@@ -161,6 +232,23 @@ pub struct DeepCrawlConfig {
     pub resume: bool,
     #[serde(default = "default_true")]
     pub seed_sitemap: bool,
+    #[serde(default)]
+    pub include_paths: Vec<String>,
+    #[serde(default)]
+    pub exclude_paths: Vec<String>,
+    #[serde(default)]
+    pub regex_on_full_url: bool,
+    /// Compare the registrable host. False keeps the crawl on the exact host.
+    #[serde(default = "default_true")]
+    pub allow_subdomains: bool,
+    #[serde(default)]
+    pub sitemap: SitemapMode,
+    #[serde(default = "default_true")]
+    pub deduplicate_similar: bool,
+    #[serde(default)]
+    pub ignore_query: bool,
+    #[serde(default)]
+    pub delay_ms: u64,
 }
 
 impl Default for DeepCrawlConfig {
@@ -178,6 +266,14 @@ impl Default for DeepCrawlConfig {
             checkpoint_path: None,
             resume: false,
             seed_sitemap: true,
+            include_paths: Vec::new(),
+            exclude_paths: Vec::new(),
+            regex_on_full_url: false,
+            allow_subdomains: true,
+            sitemap: SitemapMode::Include,
+            deduplicate_similar: true,
+            ignore_query: false,
+            delay_ms: 0,
         }
     }
 }
@@ -671,6 +767,51 @@ pub struct CrawlerRunConfig {
     /// Reject `file://`, `raw://`, and non-public addresses before any fetch.
     #[serde(default)]
     pub public_only: bool,
+    /// Ordered browser steps. They force the browser lane.
+    #[serde(default)]
+    pub actions: Vec<PageAction>,
+    /// Return a cached page only when it is younger than this. `Some(0)` always fetches.
+    #[serde(default)]
+    pub max_age_ms: Option<u64>,
+    #[serde(default)]
+    pub mobile: bool,
+    #[serde(default)]
+    pub attributes: Vec<AttributeSelector>,
+    #[serde(default)]
+    pub include_raw_html: bool,
+    #[serde(default)]
+    pub include_links: bool,
+    #[serde(default)]
+    pub include_images: bool,
+    #[serde(default)]
+    pub summary: bool,
+    #[serde(default)]
+    pub question: Option<String>,
+    #[serde(default)]
+    pub highlights: bool,
+    #[serde(default)]
+    pub branding: bool,
+    #[serde(default)]
+    pub product: bool,
+    #[serde(default)]
+    pub redact_pii: bool,
+    #[serde(default)]
+    pub check_prompt_injection: bool,
+    /// Skip the cache write and stored HTML, screenshot, and PDF bytes.
+    #[serde(default)]
+    pub zero_data_retention: bool,
+    /// Read the cache only. A miss fails the page and does not open a socket.
+    #[serde(default)]
+    pub lockdown: bool,
+    #[serde(default)]
+    pub change: Option<ChangeTracking>,
+    /// Fetch the given URLs and do not follow links.
+    #[serde(default)]
+    pub batch: bool,
+    /// `None` parses PDF and images when the body is one of those types.
+    /// `Some` is the allow-list. An empty list parses nothing.
+    #[serde(default)]
+    pub parsers: Option<Vec<String>>,
 }
 
 impl Default for CrawlerRunConfig {
@@ -742,6 +883,34 @@ impl Default for CrawlerRunConfig {
             configs: Vec::new(),
             cache_scope: String::new(),
             public_only: false,
+            actions: Vec::new(),
+            max_age_ms: None,
+            mobile: false,
+            attributes: Vec::new(),
+            include_raw_html: false,
+            include_links: false,
+            include_images: false,
+            summary: false,
+            question: None,
+            highlights: false,
+            branding: false,
+            product: false,
+            redact_pii: false,
+            check_prompt_injection: false,
+            zero_data_retention: false,
+            lockdown: false,
+            change: None,
+            batch: false,
+            parsers: None,
+        }
+    }
+}
+
+impl CrawlerRunConfig {
+    pub fn parses(&self, kind: &str) -> bool {
+        match &self.parsers {
+            None => kind == "pdf" || kind == "image",
+            Some(kinds) => kinds.iter().any(|item| item == kind),
         }
     }
 }
@@ -797,6 +966,8 @@ pub struct FetchRequest {
     pub hooks: Option<SharedHooks>,
     /// Refuse private, loopback, and link-local addresses at dial time.
     pub public_only: bool,
+    pub actions: Vec<PageAction>,
+    pub mobile: bool,
 }
 
 impl Default for FetchRequest {
@@ -838,6 +1009,8 @@ impl Default for FetchRequest {
             browser: BrowserConfig::default(),
             hooks: None,
             public_only: false,
+            actions: Vec::new(),
+            mobile: false,
         }
     }
 }
@@ -859,10 +1032,13 @@ impl FetchRequest {
         Self {
             url: url.to_string(),
             timeout: cfg.timeout(),
-            user_agent: cfg
-                .user_agent
-                .clone()
-                .unwrap_or_else(|| browser.user_agent.clone()),
+            user_agent: cfg.user_agent.clone().unwrap_or_else(|| {
+                if cfg.mobile {
+                    mobile_user_agent().to_string()
+                } else {
+                    browser.user_agent.clone()
+                }
+            }),
             headers,
             proxy: cfg
                 .proxies
@@ -900,6 +1076,8 @@ impl FetchRequest {
             browser: browser.clone(),
             hooks: None,
             public_only: cfg.public_only,
+            actions: cfg.actions.clone(),
+            mobile: cfg.mobile,
         }
     }
 

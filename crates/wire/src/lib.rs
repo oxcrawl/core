@@ -87,6 +87,53 @@ pub struct LegacyJob {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+pub struct MapRequest {
+    pub tenant: String,
+    pub url: String,
+    #[serde(default)]
+    pub search: Option<String>,
+    #[serde(default = "default_map_limit")]
+    pub limit: usize,
+    #[serde(default)]
+    pub sitemap: String,
+    #[serde(default = "default_true")]
+    pub include_subdomains: bool,
+}
+
+fn default_map_limit() -> usize {
+    100
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct MapResponse {
+    pub links: Vec<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ParseRequest {
+    pub content_type: String,
+    #[serde(default)]
+    pub name: String,
+    /// Base64 file body.
+    pub bytes: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ParseResponse {
+    pub markdown: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct PreviewRequest {
+    pub url: String,
+    pub prompt: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 pub struct LlmRequest {
     pub path: String,
     pub url: String,
@@ -310,6 +357,18 @@ impl WorkerClient {
             },
         )
         .await
+    }
+
+    pub async fn map_links(&self, request: &MapRequest) -> Result<MapResponse, String> {
+        self.post_json("/internal/map", request).await
+    }
+
+    pub async fn parse_document(&self, request: &ParseRequest) -> Result<ParseResponse, String> {
+        self.post_json("/internal/parse", request).await
+    }
+
+    pub async fn preview(&self, request: &PreviewRequest) -> Result<Value, String> {
+        self.post_json("/internal/preview", request).await
     }
 
     async fn post_json<T: DeserializeOwned>(

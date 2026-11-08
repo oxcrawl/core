@@ -26,6 +26,9 @@ impl Pipeline {
         if cfg.c4a_script.is_some() {
             return CrawlResult::failure(url, "c4a_script is not supported; pass js_code");
         }
+        if let Err(reason) = crate::content::check_actions(&cfg.actions, cfg.delay_before_return_html_ms) {
+            return CrawlResult::failure(url, reason);
+        }
         if let Some(rest) = url.strip_prefix("file://") {
             let path = file_path(rest);
             let body = tokio::task::spawn_blocking(move || std::fs::read(path))
@@ -59,34 +62,47 @@ impl Pipeline {
         let ua = cfg.user_agent_or(&self.default_user_agent);
 
         let cache_key = crate::public::cache_key(&cfg.cache_scope, url);
-        if cfg.cache_mode.reads() {
+        if cfg.lockdown || cfg.cache_mode.reads() {
             if let Some(mut hit) = self.cache.lookup(&cache_key).await {
-                if !cfg.cache_scope.is_empty() {
-                    hit.result.url = url.to_string();
-                }
-                if cfg.screenshot && hit.result.screenshot.is_none() {
-                    debug!(url, "cache miss because screenshot was requested");
-                } else if cfg.pdf && hit.result.pdf.is_none() {
-                    debug!(url, "cache miss because pdf was requested");
-                } else if cfg.check_cache_freshness {
-                    match self.revalidate(url, cfg, &hit).await {
-                        Revalidate::Fresh(mut result) => {
-                            result.cache_status = CacheStatus::HitValidated;
-                            result.fetch_us = started.elapsed().as_micros();
-                            return result;
-                        }
-                        Revalidate::Stale(page) => {
-                            return self
-                                .finish(url, cfg, page, started, CacheStatus::Miss)
-                                .await;
-                        }
+                let fresh = crate::content::cache_is_fresh(
+                    cfg.max_age_ms,
+                    hit.fetched_at,
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|elapsed| elapsed.as_secs() as i64)
+                        .unwrap_or(0),
+                );
+                if fresh {
+                    if !cfg.cache_scope.is_empty() {
+                        hit.result.url = url.to_string();
                     }
-                } else {
-                    let mut result = hit.result;
-                    result.cache_status = CacheStatus::Hit;
-                    result.fetch_us = started.elapsed().as_micros();
-                    return result;
+                    if cfg.screenshot && hit.result.screenshot.is_none() && !cfg.lockdown {
+                        debug!(url, "cache miss because screenshot was requested");
+                    } else if cfg.pdf && hit.result.pdf.is_none() && !cfg.lockdown {
+                        debug!(url, "cache miss because pdf was requested");
+                    } else if cfg.check_cache_freshness && !cfg.lockdown {
+                        match self.revalidate(url, cfg, &hit).await {
+                            Revalidate::Fresh(mut result) => {
+                                result.cache_status = CacheStatus::HitValidated;
+                                result.fetch_us = started.elapsed().as_micros();
+                                return result;
+                            }
+                            Revalidate::Stale(page) => {
+                                return self
+                                    .finish(url, cfg, page, started, CacheStatus::Miss)
+                                    .await;
+                            }
+                        }
+                    } else {
+                        let mut result = hit.result;
+                        result.cache_status = CacheStatus::Hit;
+                        result.fetch_us = started.elapsed().as_micros();
+                        return result;
+                    }
                 }
+            }
+            if cfg.lockdown {
+                return CrawlResult::failure(url, "lockdown cache miss");
             }
         } else if matches!(cfg.cache_mode, CacheMode::Bypass | CacheMode::Disabled) {
             // Fresh network read. Nothing is written unless the mode says so.
@@ -507,12 +523,58 @@ impl Pipeline {
             session_id: cfg.session_id.clone(),
             set_cookies: page.set_cookies,
             needs_browser: false,
+            attributes: Vec::new(),
+            branding: None,
+            product: None,
+            summary: None,
+            answer: None,
+            highlights: Vec::new(),
+            javascript_returns: page.action_returns,
+            change: None,
+            include_raw_html: false,
+            include_links: false,
+            include_images: false,
         };
+        if result.html.as_bytes().starts_with(b"%PDF") && cfg.parses("pdf") {
+            let text = crate::content::pdf_text(result.html.as_bytes());
+            result.markdown.raw = text.clone();
+            result.markdown.fit = text;
+            result.success = page.status < 400;
+            if result.success {
+                result.error_message.clear();
+            }
+        }
+        let content_type = result
+            .response_headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+            .map(|(_, value)| value.clone())
+            .unwrap_or_default();
+        if crate::content::sniff_document(result.html.as_bytes(), &content_type, &result.url) == "image"
+            && cfg.parses("image")
+        {
+            result.success = page.status < 400;
+            result.markdown.raw.clear();
+            result.markdown.fit.clear();
+            if result.success {
+                result.error_message.clear();
+            }
+        }
+        let source_html = result.html.clone();
+        crate::content::decorate_result(&mut result, cfg, &source_html);
+        crate::content::lift_llm(&mut result);
         if !result.success && result.error_message.is_empty() && page.status >= 400 {
             result.error_message = format!("http status {}", page.status);
         }
         let _ = header_value(&result.response_headers, "content-type");
-        if cfg.cache_mode.writes() && result.success {
+        if cfg.zero_data_retention {
+            result.html.clear();
+            result.cleaned_html.clear();
+            result.fit_html.clear();
+            result.screenshot = None;
+            result.pdf = None;
+            result.mhtml = None;
+        } else if cfg.cache_mode.writes() && result.success {
             if cfg.cache_scope.is_empty() {
                 self.cache.store(&result).await;
             } else {
