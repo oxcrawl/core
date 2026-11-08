@@ -182,7 +182,7 @@
     },
     {
       "name": "admit",
-      "image": "123456789012.dkr.ecr.ap-northeast-1.amazonaws.com/crawl4rs@sha256:6ae39e2a5bb5ad891553fbb9c95d763fcd2a065d7210feb89b1ff130f6eafbc2",
+      "image": "123456789012.dkr.ecr.ap-northeast-1.amazonaws.com/crawl4rs@sha256:da0da94492a895dc2fc87278ff68ab4c0c1da00a490c5c7315fb0d4828e85579",
       "cpu": 0,
       "memoryReservation": 192,
       "portMappings": [],
@@ -266,7 +266,7 @@
     },
     {
       "name": "fetch-0",
-      "image": "123456789012.dkr.ecr.ap-northeast-1.amazonaws.com/crawl4rs@sha256:6ae39e2a5bb5ad891553fbb9c95d763fcd2a065d7210feb89b1ff130f6eafbc2",
+      "image": "123456789012.dkr.ecr.ap-northeast-1.amazonaws.com/crawl4rs@sha256:da0da94492a895dc2fc87278ff68ab4c0c1da00a490c5c7315fb0d4828e85579",
       "cpu": 0,
       "memoryReservation": 192,
       "portMappings": [],
@@ -383,7 +383,7 @@
     },
     {
       "name": "fetch-1",
-      "image": "123456789012.dkr.ecr.ap-northeast-1.amazonaws.com/crawl4rs@sha256:6ae39e2a5bb5ad891553fbb9c95d763fcd2a065d7210feb89b1ff130f6eafbc2",
+      "image": "123456789012.dkr.ecr.ap-northeast-1.amazonaws.com/crawl4rs@sha256:da0da94492a895dc2fc87278ff68ab4c0c1da00a490c5c7315fb0d4828e85579",
       "cpu": 0,
       "memoryReservation": 192,
       "portMappings": [],
@@ -500,7 +500,7 @@
     },
     {
       "name": "browser",
-      "image": "123456789012.dkr.ecr.ap-northeast-1.amazonaws.com/crawl4rs-browser@sha256:8fac941495f2522e3aa37e8f01343c3268852c447e7b0e188c60103d165f3a0a",
+      "image": "123456789012.dkr.ecr.ap-northeast-1.amazonaws.com/crawl4rs-browser@sha256:483a22a420b6dc7f3721574dddc6b26a32644276013ed5915ad5966857957fc4",
       "cpu": 0,
       "memoryReservation": 512,
       "portMappings": [],
