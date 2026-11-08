@@ -158,6 +158,76 @@ mod tests {
         }
     }
 
+    /// Answers at once, except `/slow`, which takes `slow` to respond.
+    struct SlowOnePage {
+        slow: std::time::Duration,
+    }
+
+    #[async_trait]
+    impl Fetcher for SlowOnePage {
+        async fn fetch(&self, req: FetchRequest) -> Result<FetchedPage, CrawlError> {
+            if req.url.ends_with("/slow") {
+                tokio::time::sleep(self.slow).await;
+            }
+            Ok(FetchedPage {
+                url: req.url.clone(),
+                final_url: req.url,
+                status: 200,
+                headers: vec![],
+                body: b"<html><body><p>article text that is long enough to keep as a real page.</p></body></html>".to_vec(),
+                ..FetchedPage::default()
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_slow_page_does_not_hold_back_the_rest_of_the_lane() {
+        let dir = tempfile::tempdir().unwrap();
+        let jobs =
+            Arc::new(crawl4rs_control::SqliteJobs::open(dir.path().join("jobs.sqlite")).unwrap());
+        let blobs = Arc::new(crawl4rs_control::DirBlob::open(dir.path().join("objects")).unwrap());
+        let fetch = Arc::new(SlowOnePage {
+            slow: std::time::Duration::from_secs(8),
+        });
+        let service = Arc::new(CrawlService::new(
+            Arc::new(Crawler::from_pipeline(pipeline_with(
+                fetch.clone(),
+                fetch,
+                false,
+            ))),
+            jobs,
+            blobs,
+            Arc::new(crawl4rs_control::MemoryFrontier::cluster()),
+            WorkerRole::Http,
+            None,
+        ));
+        let mut urls = vec!["https://example.com/slow".to_string()];
+        urls.extend((0..40).map(|n| format!("https://example.com/fast/{n}")));
+        let crawl_id = match service
+            .admit("acme", urls, CrawlerRunConfig::default(), None, None)
+            .await
+            .unwrap()
+        {
+            crate::service::AdmitOutcome::Created { crawl_id }
+            | crate::service::AdmitOutcome::Existing { crawl_id } => crawl_id,
+        };
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let drain = tokio::spawn(Arc::clone(&service).drain_frontier("http-1".into(), shutdown));
+        // Five times the old batch of eight would run serially behind the slow page.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(4);
+        while service.pages(&crawl_id, 0, 100).await.unwrap().len() < 40 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "fast pages waited on the slow one"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let progress = service.progress(&crawl_id).await.unwrap().unwrap();
+        assert_eq!(progress.remaining, 1, "slow page is still in flight");
+        stop.send(true).unwrap();
+        drain.abort();
+    }
+
     struct FixedFetch {
         body: &'static [u8],
     }

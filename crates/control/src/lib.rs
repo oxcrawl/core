@@ -18,6 +18,7 @@ mod webhook;
 pub use blob::{BlobStore, DirBlob};
 pub use error::ControlError;
 pub use frontier::{
+    unix_ms,
     Frontier, FrontierItem, MemoryFrontier, PARTITIONS, LIVE_REFRESH_MS, CLAIM_REFRESH_MS,
     claim_needs_refresh, live_needs_refresh, partition_of, partitions,
 };
