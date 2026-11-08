@@ -5,7 +5,7 @@ use crawl4rs::Crawler;
 use crawl4rs_control::{
     BlobStore, CLAIM_REFRESH_MS, ControlError, CrawlEvent, CrawlHeader, CrawlProgress,
     CrawlSummary, Frontier, FrontierItem, JobStore, LEASE_RENEW_MS, LIVE_REFRESH_MS,
-    MAX_REDELIVERIES, StoredPage, partition_of,
+    MAX_REDELIVERIES, StoredPage, partition_of, unix_ms,
 };
 use crawl4rs_core::{
     ArtifactRef, ChangeTracking, CrawlResult, CrawlerRunConfig, FetchMode, LinkSet, PageDocument,
@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, Semaphore};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,11 +105,18 @@ where
     Err(format!("{what}: {last}"))
 }
 
-struct LaneDrain {
-    owned: Vec<u32>,
-    next_live_ms: u64,
-    next_claim_ms: u64,
-    wake_epoch: u64,
+/// Largest batch one pull asks for. A lane refills as soon as slots free, not per batch.
+const PULL_BATCH: usize = 64;
+/// How long shutdown waits for in-flight pages before leaving them to lease expiry.
+const DRAIN_GRACE: Duration = Duration::from_secs(30);
+
+/// Pages one lane runs at once. `CRAWL4RS_DRAIN_CONCURRENCY` overrides every lane.
+fn lane_concurrency(lane: &str) -> usize {
+    std::env::var("CRAWL4RS_DRAIN_CONCURRENCY")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .filter(|n| *n >= 1)
+        .unwrap_or(if lane == "browser" { 8 } else { 128 })
 }
 
 #[derive(Debug)]
@@ -405,85 +412,102 @@ impl CrawlService {
         Ok(Some((header.status, results)))
     }
 
-    /// Heartbeats, claims on a timer, and pulls owned partitions.
-    /// Idle waits on same-process notify / wake epoch / 2s safety net — not a 200ms claim loop.
+    /// One independent loop per lane, so a saturated browser lane never delays the HTTP lane.
     pub async fn drain_frontier(
         self: Arc<Self>,
         replica: String,
+        shutdown: tokio::sync::watch::Receiver<bool>,
+    ) {
+        let lanes = self.role.lanes().iter().map(|&lane| {
+            Arc::clone(&self).drain_lane(replica.clone(), lane, shutdown.clone())
+        });
+        futures_util::future::join_all(lanes).await;
+    }
+
+    /// Keeps up to [`lane_concurrency`] pages in flight. A finished page frees its slot
+    /// at once and the next pull refills it, so one slow page never holds back a batch.
+    /// Heartbeats and claims keep running while every slot is busy.
+    /// Idle waits on same-process notify / wake epoch / 2s safety net.
+    async fn drain_lane(
+        self: Arc<Self>,
+        replica: String,
+        lane: &'static str,
         mut shutdown: tokio::sync::watch::Receiver<bool>,
     ) {
-        let mut lanes: HashMap<String, LaneDrain> = HashMap::new();
-        for lane in self.role.lanes() {
-            lanes.insert(
-                lane.to_string(),
-                LaneDrain {
-                    owned: Vec::new(),
-                    next_live_ms: 0,
-                    next_claim_ms: 0,
-                    wake_epoch: 0,
-                },
-            );
-        }
-        loop {
-            if *shutdown.borrow() {
-                break;
-            }
-            let now_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(0);
-            let mut pulled = false;
-            for &lane in self.role.lanes() {
-                if *shutdown.borrow() {
-                    break;
-                }
-                let Some(state) = lanes.get_mut(lane) else {
-                    continue;
-                };
+        let capacity = lane_concurrency(lane);
+        let slots = Arc::new(Semaphore::new(capacity));
+        let freed = Arc::new(Notify::new());
+        let mut owned: Vec<u32> = Vec::new();
+        let (mut next_live_ms, mut next_claim_ms, mut next_epoch_ms, mut wake_epoch) =
+            (0u64, 0u64, 0u64, 0u64);
+        while !*shutdown.borrow() {
+            let now_ms = unix_ms();
+            if now_ms >= next_epoch_ms {
+                next_epoch_ms = now_ms.saturating_add(250);
                 if let Ok(epoch) = self.frontier.wake_epoch(lane).await {
-                    if epoch > state.wake_epoch {
-                        state.wake_epoch = epoch;
+                    if epoch > wake_epoch {
+                        wake_epoch = epoch;
                         // New work may sit on free partitions; rebalance soon.
-                        state.next_claim_ms = 0;
+                        next_claim_ms = 0;
                     }
                 }
-                if now_ms >= state.next_live_ms {
-                    if let Err(err) = self.frontier.heartbeat(&replica, lane).await {
-                        tracing::debug!(%err, "frontier heartbeat");
-                    }
-                    state.next_live_ms = now_ms.saturating_add(LIVE_REFRESH_MS);
+            }
+            if now_ms >= next_live_ms {
+                if let Err(err) = self.frontier.heartbeat(&replica, lane).await {
+                    tracing::debug!(%err, "frontier heartbeat");
                 }
-                if now_ms >= state.next_claim_ms || state.owned.is_empty() {
-                    match self.frontier.claim(&replica, lane).await {
-                        Ok(partitions) => {
-                            state.owned = partitions;
-                            state.next_claim_ms = now_ms.saturating_add(CLAIM_REFRESH_MS);
+                next_live_ms = now_ms.saturating_add(LIVE_REFRESH_MS);
+            }
+            if now_ms >= next_claim_ms || owned.is_empty() {
+                match self.frontier.claim(&replica, lane).await {
+                    Ok(partitions) => owned = partitions,
+                    Err(err) => tracing::debug!(%err, "frontier claim"),
+                }
+                next_claim_ms = now_ms.saturating_add(CLAIM_REFRESH_MS);
+            }
+            let free = slots.available_permits();
+            let mut backoff = false;
+            if free > 0 && !owned.is_empty() {
+                match self.frontier.pull(&owned, lane, free.min(PULL_BATCH)).await {
+                    Ok(batch) if !batch.is_empty() => {
+                        for item in batch {
+                            // Only this loop takes permits, so `pull` never returns more than are free.
+                            let Ok(permit) = Arc::clone(&slots).acquire_owned().await else {
+                                break;
+                            };
+                            let service = Arc::clone(&self);
+                            let freed = Arc::clone(&freed);
+                            tokio::spawn(async move {
+                                match service.run_guarded(&item).await {
+                                    Ok(()) => {
+                                        let _ = service.frontier.ack(&item.id).await;
+                                    }
+                                    // Not acked: the lease runs out and the item is pulled again.
+                                    Err(err) => tracing::warn!(%err, item = %item.id, "item left for redelivery"),
+                                }
+                                drop(permit);
+                                freed.notify_one();
+                            });
                         }
-                        Err(err) => {
-                            tracing::debug!(%err, "frontier claim");
-                            state.next_claim_ms = now_ms.saturating_add(CLAIM_REFRESH_MS);
-                        }
+                        continue;
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        tracing::debug!(%err, "frontier pull");
+                        backoff = true;
                     }
                 }
-                if state.owned.is_empty() {
-                    continue;
-                }
-                if self.drain_once(&state.owned, lane).await {
-                    pulled = true;
-                }
             }
-            if *shutdown.borrow() {
-                break;
-            }
-            if pulled {
-                continue;
-            }
+            let idle = Duration::from_millis(if backoff { 500 } else { 2_000 });
             tokio::select! {
                 _ = shutdown.changed() => {}
                 _ = self.frontier_notify.notified() => {}
-                _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                _ = freed.notified() => {}
+                _ = tokio::time::sleep(idle) => {}
             }
         }
+        // Wait for in-flight pages. Anything left is re-leased once its lease expires.
+        let _ = tokio::time::timeout(DRAIN_GRACE, slots.acquire_many(capacity as u32)).await;
     }
 
     /// Fetches one batch from the claimed partitions. Returns false when they are empty.
