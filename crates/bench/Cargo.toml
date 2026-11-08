@@ -26,8 +26,13 @@ path = "src/hard.rs"
 name = "crawl4rs-biglocal"
 path = "src/biglocal.rs"
 
+[[bin]]
+name = "crawl4rs-deepseek"
+path = "src/deepseek.rs"
+
 [dependencies]
 async-trait = { workspace = true }
+bytes = { workspace = true }
 crawl4rs = { workspace = true }
 crawl4rs-core = { workspace = true }
 crawl4rs-html = { workspace = true }
@@ -38,8 +43,10 @@ crawl4rs-simd = { workspace = true }
 flate2 = { workspace = true }
 http-body-util = { workspace = true }
 hyper = { workspace = true }
+hyper-rustls = { workspace = true }
 hyper-util = { workspace = true }
 memchr = { workspace = true }
+rustls = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
 url = { workspace = true }
