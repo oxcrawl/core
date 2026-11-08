@@ -165,6 +165,17 @@ mod tests {
         assert!(looks_like_shell(
             b"<script></script><script></script><script></script>"
         ));
+        // example.com-shaped: one external script, short English copy, large <style>
+        // so naive alphanumeric counts stay high.
+        let example = br#"<!doctype html><html lang=en><head><meta charset=utf-8><link rel=icon href=data:,><meta name=viewport content="width=device-width,initial-scale=1"><title>Example Domain</title><style>html{color-scheme:light dark;background:light-dark(#eee,#222)}body{font:16px/1.6 system-ui,sans-serif;max-width:26em;margin:auto;padding:25vh 2em 2em;text-align:center}</style></head><body><p>This domain is for use in documentation examples without needing permission. This is not a service; avoid relying on it for testing and monitoring purposes.</p><script src=/s.js></script></body></html>"#;
+        assert!(looks_like_shell(example));
+        let article_with_ga = format!(
+            "<html><head><script src=\"https://www.googletagmanager.com/gtag/js\"></script></head><body><article><p>{}</p></article></body></html>",
+            "word ".repeat(300)
+        );
+        assert!(!looks_like_shell(article_with_ga.as_bytes()));
+        let json_ld_only = br#"<html><body><script type="application/ld+json">{"@type":"Article"}</script><p>This domain is for use in documentation examples without needing permission.</p></body></html>"#;
+        assert!(!looks_like_shell(json_ld_only));
     }
 
     fn article(extra: &str) -> String {

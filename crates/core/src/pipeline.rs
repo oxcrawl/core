@@ -574,7 +574,13 @@ impl Pipeline {
             result.screenshot = None;
             result.pdf = None;
             result.mhtml = None;
-        } else if cfg.cache_mode.writes() && result.success {
+        } else if cfg.cache_mode.writes()
+            && result.success
+            && !(matches!(cfg.fetch_mode, FetchMode::Auto)
+                && looks_like_shell(result.html.as_bytes()))
+        {
+            // Auto shells / hydrate stubs are re-fetched in the browser lane;
+            // caching the thin HTTP body locks playground onto CACHE HIT misses.
             if cfg.cache_scope.is_empty() {
                 self.cache.store(&result).await;
             } else {

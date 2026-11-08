@@ -909,9 +909,14 @@ fn trim_ascii(body: &[u8]) -> &[u8] {
     &body[start..end]
 }
 
-/// Heuristic used by `FetchMode::Auto`: little text and several script tags.
+/// Heuristic used by `FetchMode::Auto`: SPA shells and thin client-hydrated pages.
 pub fn looks_like_shell(body: &[u8]) -> bool {
     let sample = &body[..body.len().min(64 * 1024)];
+    spa_shell(sample) || client_hydrate(sample)
+}
+
+/// Classic empty shell: several scripts and almost no alphanumeric payload.
+fn spa_shell(sample: &[u8]) -> bool {
     let mut scripts = 0usize;
     let mut start = 0usize;
     while let Some(pos) = memchr::memmem::find(&sample[start..], b"<script") {
@@ -923,6 +928,75 @@ pub fn looks_like_shell(body: &[u8]) -> bool {
     }
     let textish = sample.iter().filter(|b| b.is_ascii_alphanumeric()).count();
     scripts >= 3 && textish < 500
+}
+
+/// Thin HTML that relies on an external script to inject the real copy
+/// (e.g. example.com + `/s.js`). Keeps normal article pages with analytics off this path.
+fn client_hydrate(sample: &[u8]) -> bool {
+    if sample.len() >= 32 * 1024 {
+        return false;
+    }
+    has_external_script(sample) && visible_text_len(sample) < 400
+}
+
+fn has_external_script(sample: &[u8]) -> bool {
+    let lower = sample.to_ascii_lowercase();
+    let mut start = 0usize;
+    while let Some(rel) = memchr::memmem::find(&lower[start..], b"<script") {
+        let open = start + rel;
+        let Some(tag_end) = memchr::memmem::find(&lower[open..], b">") else {
+            break;
+        };
+        let tag = &lower[open..open + tag_end];
+        start = open + tag_end + 1;
+        if memchr::memmem::find(tag, b"application/ld+json").is_some()
+            || memchr::memmem::find(tag, b"application/json").is_some()
+        {
+            continue;
+        }
+        if memchr::memmem::find(tag, b"src=").is_some() || memchr::memmem::find(tag, b"src =").is_some()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Count characters outside tags, skipping `script` / `style` bodies.
+fn visible_text_len(sample: &[u8]) -> usize {
+    let lower = sample.to_ascii_lowercase();
+    let mut i = 0usize;
+    let mut n = 0usize;
+    while i < sample.len() {
+        if sample[i] == b'<' {
+            let close = memchr::memchr(b'>', &sample[i..])
+                .map(|o| i + o)
+                .unwrap_or(sample.len().saturating_sub(1));
+            let end = (close + 1).min(lower.len());
+            let tag = &lower[i..end];
+            let skip_script = tag.starts_with(b"<script");
+            let skip_style = tag.starts_with(b"<style");
+            i = end;
+            if skip_script || skip_style {
+                let end_tag: &[u8] = if skip_script {
+                    b"</script>"
+                } else {
+                    b"</style>"
+                };
+                if let Some(rel) = memchr::memmem::find(&lower[i..], end_tag) {
+                    i += rel + end_tag.len();
+                } else {
+                    break;
+                }
+            }
+            continue;
+        }
+        if !sample[i].is_ascii_whitespace() {
+            n += 1;
+        }
+        i += 1;
+    }
+    n
 }
 
 /// Turn inline markdown links into numbered citations plus a reference list.
