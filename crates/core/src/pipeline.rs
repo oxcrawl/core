@@ -94,9 +94,13 @@ impl Pipeline {
                             }
                         }
                     } else if matches!(cfg.fetch_mode, FetchMode::Auto)
-                        && looks_like_shell(hit.result.html.as_bytes())
+                        && (looks_like_shell(hit.result.html.as_bytes())
+                            || (hit.result.html.is_empty()
+                                && hit.result.markdown.raw.chars().count() < 400))
                     {
                         // Stale HTTP shells must not short-circuit Auto hydrate.
+                        // Empty html here means the body blob was missing; short
+                        // markdown alone is enough to refetch under Auto.
                         debug!(url, "cache hit ignored; Auto JS hydrate shell");
                     } else {
                         let mut result = hit.result;
