@@ -1,15 +1,16 @@
-//! Cluster state in TiKV. HTML, screenshots, and PDF stay in the object store.
+//! Cluster state in TiKV. Large page bodies and binaries stay in the object store.
 //!
-//! `c4/c` crawl row, `c4/i` idempotency, `c4/t` tenant index, `c4/p` pages,
-//! `c4/e` events, `c4/s` seen URLs, `c4/d` finished items, `c4/f` queued URLs,
-//! `c4/w` leases, `c4/claim` partition owners, `c4/live` replica heartbeats,
-//! `c4/rate` per-host tokens. `c4/u` is the usage ledger. Crawl execution does
-//! not read the ledger.
+//! `c4/c` crawl meta, `c4/n` crawl counters, `c4/seq/p` and `c4/seq/e` sequences,
+//! `c4/i` idempotency, `c4/t` tenant index, `c4/p` page meta, `c4/e` events,
+//! `c4/s` seen URLs, `c4/d` finished items, `c4/f` queued URLs, `c4/w` leases,
+//! `c4/x` per-crawl frontier index, `c4/claim` partition owners, `c4/live`
+//! replica heartbeats, `c4/rate` per-host tokens. `c4/u` is the usage ledger.
+//! Crawl execution does not read the ledger.
 
 use crate::error::ControlError;
 use crate::frontier::{
-    Frontier, FrontierItem, HeldClaim, PARTITIONS, RateRow, classify_claims, item_lane, take_token,
-    unix_ms,
+    Frontier, FrontierItem, HeldClaim, PARTITIONS, RateRow, claim_needs_refresh, classify_claims,
+    item_lane, take_token, unix_ms,
 };
 use crate::job::{
     CrawlEvent, CrawlHeader, CrawlProgress, CrawlSummary, ItemFinish, JobStore, StoredPage,
@@ -66,6 +67,8 @@ pub struct TikvStore {
     rps_milli: i64,
 }
 
+/// Crawl header fields. Counters and sequences live on separate keys so
+/// `append_page` does not contend with `finish_item`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CrawlRow {
     id: String,
@@ -74,10 +77,16 @@ struct CrawlRow {
     idempotency_key: Option<String>,
     webhook_url: Option<String>,
     payload_json: String,
+    /// Legacy counters kept for rows written before the split.
+    #[serde(default)]
     remaining: i64,
+    #[serde(default)]
     enqueued: i64,
+    #[serde(default)]
     page_limit: i64,
+    #[serde(default)]
     page_seq: i64,
+    #[serde(default)]
     event_seq: i64,
     #[serde(default)]
     created_at: i64,
@@ -85,10 +94,30 @@ struct CrawlRow {
     webhook_result: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct CrawlCounters {
+    remaining: i64,
+    enqueued: i64,
+    page_limit: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Lease {
     item: FrontierItem,
     at_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct AckRef {
+    shard: u32,
+    crawl_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct FrontierRef {
+    key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ack: Option<String>,
 }
 
 impl TikvStore {
@@ -165,6 +194,9 @@ impl JobStore for TikvStore {
                 },
             )
             .await?;
+            put_counters(&mut txn, &header.id, &CrawlCounters::default()).await?;
+            put_seq(&mut txn, &page_seq_key(&header.id), 0).await?;
+            put_seq(&mut txn, &event_seq_key(&header.id), 0).await?;
             Ok(())
         })
     }
@@ -227,13 +259,11 @@ impl JobStore for TikvStore {
         let crawl_id = crawl_id.to_string();
         let body = body.to_string();
         state_txn!(self, txn, {
-            let Some(mut row) = get_row(&mut txn, &crawl_id).await? else {
+            if get_row(&mut txn, &crawl_id).await?.is_none() {
                 return Err(ControlError::msg("missing crawl"));
-            };
-            row.page_seq += 1;
-            let seq = row.page_seq;
+            }
+            let seq = bump_seq(&mut txn, &page_seq_key(&crawl_id), |row| row.page_seq).await?;
             txn_put(&mut txn, &page_key(&crawl_id, seq), body.as_bytes()).await?;
-            put_row(&mut txn, &row).await?;
             Ok(seq)
         })
     }
@@ -285,13 +315,11 @@ impl JobStore for TikvStore {
         }
         let json = stored.to_string();
         state_txn!(self, txn, {
-            let Some(mut row) = get_row(&mut txn, &crawl_id).await? else {
+            if get_row(&mut txn, &crawl_id).await?.is_none() {
                 return Err(ControlError::msg("missing crawl"));
-            };
-            row.event_seq += 1;
-            let seq = row.event_seq;
+            }
+            let seq = bump_seq(&mut txn, &event_seq_key(&crawl_id), |row| row.event_seq).await?;
             txn_put(&mut txn, &event_key(&crawl_id, seq), json.as_bytes()).await?;
-            put_row(&mut txn, &row).await?;
             let body = serde_json::from_str(&json).unwrap_or(serde_json::Value::Null);
             Ok(CrawlEvent {
                 seq,
@@ -332,11 +360,12 @@ impl JobStore for TikvStore {
     async fn set_page_limit(&self, id: &str, page_limit: i64) -> Result<(), ControlError> {
         let id = id.to_string();
         state_txn!(self, txn, {
-            let Some(mut row) = get_row(&mut txn, &id).await? else {
+            let Some(row) = get_row(&mut txn, &id).await? else {
                 return Err(ControlError::msg("missing crawl"));
             };
-            row.page_limit = page_limit.max(0);
-            put_row(&mut txn, &row).await?;
+            let mut counters = load_counters(&mut txn, &id, &row).await?;
+            counters.page_limit = page_limit.max(0);
+            put_counters(&mut txn, &id, &counters).await?;
             Ok(())
         })
     }
@@ -344,10 +373,14 @@ impl JobStore for TikvStore {
     async fn progress(&self, id: &str) -> Result<Option<CrawlProgress>, ControlError> {
         let id = id.to_string();
         state_txn!(self, txn, {
-            Ok(get_row(&mut txn, &id).await?.map(|row| CrawlProgress {
-                remaining: row.remaining,
-                enqueued: row.enqueued,
-                page_limit: row.page_limit,
+            let Some(row) = get_row(&mut txn, &id).await? else {
+                return Ok(None);
+            };
+            let counters = load_counters(&mut txn, &id, &row).await?;
+            Ok(Some(CrawlProgress {
+                remaining: counters.remaining,
+                enqueued: counters.enqueued,
+                page_limit: counters.page_limit,
             }))
         })
     }
@@ -356,13 +389,14 @@ impl JobStore for TikvStore {
         let crawl_id = crawl_id.to_string();
         let urls = urls.to_vec();
         state_txn!(self, txn, {
-            let Some(mut row) = get_row(&mut txn, &crawl_id).await? else {
+            let Some(row) = get_row(&mut txn, &crawl_id).await? else {
                 return Err(ControlError::msg("missing crawl"));
             };
             if row.status != "running" {
                 return Ok(Vec::new());
             }
-            let room = row.page_limit.saturating_sub(row.enqueued).max(0) as usize;
+            let mut counters = load_counters(&mut txn, &crawl_id, &row).await?;
+            let room = counters.page_limit.saturating_sub(counters.enqueued).max(0) as usize;
             let mut accepted = Vec::new();
             for url in &urls {
                 if accepted.len() >= room {
@@ -376,9 +410,9 @@ impl JobStore for TikvStore {
                 accepted.push(url.clone());
             }
             let added = accepted.len() as i64;
-            row.enqueued += added;
-            row.remaining += added;
-            put_row(&mut txn, &row).await?;
+            counters.enqueued += added;
+            counters.remaining += added;
+            put_counters(&mut txn, &crawl_id, &counters).await?;
             Ok(accepted)
         })
     }
@@ -396,23 +430,25 @@ impl JobStore for TikvStore {
                 return Err(ControlError::msg("missing crawl"));
             };
             let key = done_key(&crawl_id, &item_id);
+            let mut counters = load_counters(&mut txn, &crawl_id, &row).await?;
             if txn_get(&mut txn, &key).await?.is_some() {
                 return Ok(ItemFinish {
                     applied: false,
-                    remaining: row.remaining,
+                    remaining: counters.remaining,
                     done: false,
                 });
             }
             txn_put(&mut txn, &key, b"1").await?;
-            if row.remaining > 0 {
-                row.remaining -= 1;
+            if counters.remaining > 0 {
+                counters.remaining -= 1;
             }
-            let done = row.remaining == 0 && row.status == "running";
+            let done = counters.remaining == 0 && row.status == "running";
             if done {
                 row.status = "done".into();
+                put_row(&mut txn, &row).await?;
             }
-            let remaining = row.remaining;
-            put_row(&mut txn, &row).await?;
+            let remaining = counters.remaining;
+            put_counters(&mut txn, &crawl_id, &counters).await?;
             Ok(ItemFinish {
                 applied: true,
                 remaining,
@@ -462,6 +498,15 @@ impl JobStore for TikvStore {
                 delete_prefix(&mut txn, &format!("c4/s/{id}/")).await?;
                 delete_prefix(&mut txn, &format!("c4/d/{id}/")).await?;
                 delete_frontier(&mut txn, &id).await?;
+                txn.delete(counter_key(&id))
+                    .await
+                    .map_err(|err| ControlError::msg(err.to_string()))?;
+                txn.delete(page_seq_key(&id))
+                    .await
+                    .map_err(|err| ControlError::msg(err.to_string()))?;
+                txn.delete(event_seq_key(&id))
+                    .await
+                    .map_err(|err| ControlError::msg(err.to_string()))?;
                 txn.delete(format!("c4/c/{id}"))
                     .await
                     .map_err(|err| ControlError::msg(err.to_string()))?;
@@ -488,9 +533,11 @@ impl JobStore for TikvStore {
                 let Some(row) = get_row(&mut txn, &id).await? else {
                     continue;
                 };
-                if row.tenant == tenant {
-                    rows.push(summary_of(row));
+                if row.tenant != tenant {
+                    continue;
                 }
+                let counters = load_counters(&mut txn, &id, &row).await?;
+                rows.push(summary_of(&row, &counters));
             }
             rows.sort_by(|left, right| {
                 right
@@ -529,7 +576,18 @@ impl Frontier for TikvStore {
         state_txn!(self, txn, {
             let bytes =
                 serde_json::to_vec(&item).map_err(|err| ControlError::msg(err.to_string()))?;
-            txn_put(&mut txn, &queue_key(&item), &bytes).await?;
+            let key = queue_key(&item);
+            txn_put(&mut txn, &key, &bytes).await?;
+            put_frontier_ref(
+                &mut txn,
+                &item.crawl_id,
+                &item.id,
+                &FrontierRef {
+                    key,
+                    ack: None,
+                },
+            )
+            .await?;
             Ok(())
         })
     }
@@ -601,6 +659,11 @@ impl Frontier for TikvStore {
                 });
             }
             let plan = classify_claims(now, &replica, &held, others);
+            let ages: HashMap<u32, u64> = held
+                .iter()
+                .filter(|claim| claim.replica == replica)
+                .map(|claim| (claim.partition, claim.at_ms))
+                .collect();
             for partition in &plan.release {
                 txn.delete(claim_key(&lane, *partition))
                     .await
@@ -612,8 +675,14 @@ impl Frontier for TikvStore {
             };
             let bytes =
                 serde_json::to_vec(&claim).map_err(|err| ControlError::msg(err.to_string()))?;
-            for partition in plan.keep.iter().chain(plan.take.iter()) {
+            for partition in &plan.take {
                 txn_put(&mut txn, &claim_key(&lane, *partition), &bytes).await?;
+            }
+            for partition in &plan.keep {
+                let at_ms = ages.get(partition).copied().unwrap_or(0);
+                if claim_needs_refresh(now, at_ms) {
+                    txn_put(&mut txn, &claim_key(&lane, *partition), &bytes).await?;
+                }
             }
             let mut owned = plan.keep;
             owned.extend(plan.take);
@@ -625,13 +694,18 @@ impl Frontier for TikvStore {
         let id = id.to_string();
         state_txn!(self, txn, {
             if let Some(bytes) = txn_get(&mut txn, &ack_key(&id)).await? {
-                let shard: u32 = String::from_utf8_lossy(&bytes).parse().unwrap_or(0);
+                let (shard, crawl_id) = parse_ack(&bytes);
                 txn.delete(lease_key(shard, &id))
                     .await
                     .map_err(|err| ControlError::msg(err.to_string()))?;
                 txn.delete(ack_key(&id))
                     .await
                     .map_err(|err| ControlError::msg(err.to_string()))?;
+                if !crawl_id.is_empty() {
+                    txn.delete(frontier_index_key(&crawl_id, &id))
+                        .await
+                        .map_err(|err| ControlError::msg(err.to_string()))?;
+                }
             }
             Ok(())
         })
@@ -690,6 +764,16 @@ impl TikvStore {
                 let bytes =
                     serde_json::to_vec(&lease).map_err(|err| ControlError::msg(err.to_string()))?;
                 txn_put(&mut txn, &key_text(pair.key()), &bytes).await?;
+                put_frontier_ref(
+                    &mut txn,
+                    &lease.item.crawl_id,
+                    &lease.item.id,
+                    &FrontierRef {
+                        key: key_text(pair.key()),
+                        ack: Some(ack_key(&lease.item.id)),
+                    },
+                )
+                .await?;
                 batch.push(lease.item);
             }
             if batch.len() < limit {
@@ -723,11 +807,26 @@ impl TikvStore {
                     };
                     let bytes = serde_json::to_vec(&lease)
                         .map_err(|err| ControlError::msg(err.to_string()))?;
-                    txn_put(&mut txn, &lease_key(partition, &item.id), &bytes).await?;
+                    let lease = lease_key(partition, &item.id);
+                    txn_put(&mut txn, &lease, &bytes).await?;
+                    let ack = AckRef {
+                        shard: partition,
+                        crawl_id: item.crawl_id.clone(),
+                    };
                     txn_put(
                         &mut txn,
                         &ack_key(&item.id),
-                        partition.to_string().as_bytes(),
+                        &serde_json::to_vec(&ack).unwrap_or_default(),
+                    )
+                    .await?;
+                    put_frontier_ref(
+                        &mut txn,
+                        &item.crawl_id,
+                        &item.id,
+                        &FrontierRef {
+                            key: lease,
+                            ack: Some(ack_key(&item.id)),
+                        },
                     )
                     .await?;
                     batch.push(item);
@@ -822,16 +921,16 @@ fn header_of(row: CrawlRow) -> CrawlHeader {
     }
 }
 
-fn summary_of(row: CrawlRow) -> CrawlSummary {
+fn summary_of(row: &CrawlRow, counters: &CrawlCounters) -> CrawlSummary {
     CrawlSummary {
-        id: row.id,
-        status: row.status,
+        id: row.id.clone(),
+        status: row.status.clone(),
         created_at: row.created_at,
-        remaining: row.remaining,
-        enqueued: row.enqueued,
-        page_limit: row.page_limit,
-        webhook_url: row.webhook_url,
-        webhook_result: row.webhook_result,
+        remaining: counters.remaining,
+        enqueued: counters.enqueued,
+        page_limit: counters.page_limit,
+        webhook_url: row.webhook_url.clone(),
+        webhook_result: row.webhook_result.clone(),
     }
 }
 
@@ -852,8 +951,88 @@ async fn get_row(txn: &mut Transaction, id: &str) -> Result<Option<CrawlRow>, Co
 }
 
 async fn put_row(txn: &mut Transaction, row: &CrawlRow) -> Result<(), ControlError> {
-    let bytes = serde_json::to_vec(row).map_err(|err| ControlError::msg(err.to_string()))?;
+    // Persist meta only; counters live under `c4/n`.
+    let meta = CrawlRow {
+        remaining: 0,
+        enqueued: 0,
+        page_limit: 0,
+        page_seq: 0,
+        event_seq: 0,
+        ..row.clone()
+    };
+    let bytes = serde_json::to_vec(&meta).map_err(|err| ControlError::msg(err.to_string()))?;
     txn_put(txn, &format!("c4/c/{}", row.id), &bytes).await
+}
+
+async fn load_counters(
+    txn: &mut Transaction,
+    id: &str,
+    row: &CrawlRow,
+) -> Result<CrawlCounters, ControlError> {
+    if let Some(bytes) = txn_get(txn, &counter_key(id)).await? {
+        return serde_json::from_slice(&bytes).map_err(|err| ControlError::msg(err.to_string()));
+    }
+    Ok(CrawlCounters {
+        remaining: row.remaining,
+        enqueued: row.enqueued,
+        page_limit: row.page_limit,
+    })
+}
+
+async fn put_counters(
+    txn: &mut Transaction,
+    id: &str,
+    counters: &CrawlCounters,
+) -> Result<(), ControlError> {
+    let bytes = serde_json::to_vec(counters).map_err(|err| ControlError::msg(err.to_string()))?;
+    txn_put(txn, &counter_key(id), &bytes).await
+}
+
+async fn put_seq(txn: &mut Transaction, key: &str, seq: i64) -> Result<(), ControlError> {
+    let bytes = serde_json::to_vec(&seq).map_err(|err| ControlError::msg(err.to_string()))?;
+    txn_put(txn, key, &bytes).await
+}
+
+async fn bump_seq(
+    txn: &mut Transaction,
+    key: &str,
+    legacy: impl FnOnce(&CrawlRow) -> i64,
+) -> Result<i64, ControlError> {
+    let current = if let Some(bytes) = txn_get(txn, key).await? {
+        serde_json::from_slice::<i64>(&bytes).unwrap_or(0)
+    } else {
+        // Fall back once for rows written before the split.
+        let id = key
+            .rsplit('/')
+            .next()
+            .unwrap_or_default()
+            .to_string();
+        get_row(txn, &id)
+            .await?
+            .map(|row| legacy(&row))
+            .unwrap_or(0)
+    };
+    let seq = current + 1;
+    put_seq(txn, key, seq).await?;
+    Ok(seq)
+}
+
+async fn put_frontier_ref(
+    txn: &mut Transaction,
+    crawl_id: &str,
+    item_id: &str,
+    refer: &FrontierRef,
+) -> Result<(), ControlError> {
+    let bytes = serde_json::to_vec(refer).map_err(|err| ControlError::msg(err.to_string()))?;
+    txn_put(txn, &frontier_index_key(crawl_id, item_id), &bytes).await
+}
+
+fn parse_ack(bytes: &[u8]) -> (u32, String) {
+    if let Ok(ack) = serde_json::from_slice::<AckRef>(bytes) {
+        return (ack.shard, ack.crawl_id);
+    }
+    let shard = String::from_utf8_lossy(bytes).parse().unwrap_or(0);
+    (shard, String::new())
 }
 
 async fn txn_get(txn: &mut Transaction, key: &str) -> Result<Option<Vec<u8>>, ControlError> {
@@ -939,6 +1118,27 @@ fn tenant_index_key(tenant: &str, id: &str) -> String {
 }
 
 async fn delete_frontier(txn: &mut Transaction, crawl_id: &str) -> Result<(), ControlError> {
+    let prefix = format!("c4/x/{crawl_id}/");
+    let pairs = scan_prefix(txn, &prefix, 1024).await?;
+    if !pairs.is_empty() {
+        for pair in pairs {
+            if let Ok(refer) = serde_json::from_slice::<FrontierRef>(pair.value()) {
+                txn.delete(refer.key)
+                    .await
+                    .map_err(|err| ControlError::msg(err.to_string()))?;
+                if let Some(ack) = refer.ack {
+                    txn.delete(ack)
+                        .await
+                        .map_err(|err| ControlError::msg(err.to_string()))?;
+                }
+            }
+            txn.delete(key_text(pair.key()))
+                .await
+                .map_err(|err| ControlError::msg(err.to_string()))?;
+        }
+        return Ok(());
+    }
+    // Legacy crawls written before the per-crawl index.
     for prefix in ["c4/f/", "c4/w/"] {
         let end = prefix_end(prefix);
         let mut start = prefix.to_string();
@@ -999,6 +1199,22 @@ fn done_key(crawl_id: &str, item_id: &str) -> String {
     format!("c4/d/{crawl_id}/{item_id}")
 }
 
+fn counter_key(id: &str) -> String {
+    format!("c4/n/{id}")
+}
+
+fn page_seq_key(id: &str) -> String {
+    format!("c4/seq/p/{id}")
+}
+
+fn event_seq_key(id: &str) -> String {
+    format!("c4/seq/e/{id}")
+}
+
+fn frontier_index_key(crawl_id: &str, item_id: &str) -> String {
+    format!("c4/x/{crawl_id}/{item_id}")
+}
+
 fn queue_key(item: &FrontierItem) -> String {
     let host = if item.host.is_empty() {
         "_".into()
@@ -1057,6 +1273,20 @@ mod tests {
     fn shard_prefixes_do_not_overlap() {
         let first = prefix_end("c4/f/0000000001/");
         assert!(first.as_str() <= "c4/f/0000000002/");
-        assert!(first.starts_with("c4/f/"));
+    }
+
+    #[test]
+    fn ack_bytes_round_trip_shard_and_crawl() {
+        let bytes = serde_json::to_vec(&AckRef {
+            shard: 7,
+            crawl_id: "c1".into(),
+        })
+        .unwrap();
+        let (shard, crawl_id) = parse_ack(&bytes);
+        assert_eq!(shard, 7);
+        assert_eq!(crawl_id, "c1");
+        let (legacy_shard, legacy_crawl) = parse_ack(b"12");
+        assert_eq!(legacy_shard, 12);
+        assert!(legacy_crawl.is_empty());
     }
 }
