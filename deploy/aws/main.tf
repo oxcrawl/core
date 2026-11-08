@@ -293,7 +293,11 @@ resource "aws_launch_template" "api" {
     name = aws_iam_instance_profile.ecs.name
   }
   vpc_security_group_ids = [aws_security_group.api.id]
-  user_data = base64encode("#!/bin/bash\necho ECS_CLUSTER=${aws_ecs_cluster.main.name} >> /etc/ecs/ecs.config\n")
+  # Official ECS AMI is still kernel 6.1; ecs-host.sh upgrades to 6.18 and
+  # loads BBR/tls + busy-poll so fetch-uring NAPI/SQPOLL/KTLS survive replace.
+  user_data = base64encode(templatefile("${path.module}/ecs-host.sh", {
+    ecs_cluster = aws_ecs_cluster.main.name
+  }))
 }
 
 resource "aws_autoscaling_group" "api" {
