@@ -13,7 +13,7 @@
         },
         "StringLike": {
           "token.actions.githubusercontent.com:sub": [
-            "repo:crawl4rs@353348459/crawl4rs@1443219014:ref:refs/tags/*",
+            "repo:crawl4rs@353348459/core@1443219014:ref:refs/tags/*",
             "repo:crawl4rs@353348459/crawl4rs-gateway@1448309675:ref:refs/tags/*",
             "repo:crawl4rs@353348459/crawl4rs-web@1449078466:ref:refs/tags/*"
           ]
