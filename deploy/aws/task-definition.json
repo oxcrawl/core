@@ -1,0 +1,407 @@
+{
+  "family": "crawl4rs",
+  "networkMode": "host",
+  "requiresCompatibilities": [
+    "EC2"
+  ],
+  "executionRoleArn": "arn:aws:iam::723743794130:role/crawl4rs-ecs-execution",
+  "containerDefinitions": [
+    {
+      "name": "pd",
+      "image": "docker.io/pingcap/pd@sha256:424e896800e42e1b7eb585b604c8daa3454110d0f0df5ab41f7c5f49164d3aef",
+      "cpu": 0,
+      "memoryReservation": 128,
+      "portMappings": [],
+      "essential": true,
+      "entryPoint": [
+        "/pd-server"
+      ],
+      "command": [
+        "--name=crawl4rs-pd-0",
+        "--client-urls=http://127.0.0.1:2379",
+        "--peer-urls=http://127.0.0.1:2380",
+        "--advertise-client-urls=http://crawl4rs-pd-0.crawl4rs-pd:2379",
+        "--advertise-peer-urls=http://crawl4rs-pd-0.crawl4rs-pd:2380",
+        "--initial-cluster=crawl4rs-pd-0=http://crawl4rs-pd-0.crawl4rs-pd:2380",
+        "--data-dir=/data"
+      ],
+      "environment": [],
+      "mountPoints": [
+        {
+          "sourceVolume": "pd",
+          "containerPath": "/data",
+          "readOnly": false
+        }
+      ],
+      "volumesFrom": [],
+      "extraHosts": [
+        {
+          "hostname": "crawl4rs-pd-0.crawl4rs-pd",
+          "ipAddress": "127.0.0.1"
+        },
+        {
+          "hostname": "crawl4rs-tikv-0.crawl4rs-tikv",
+          "ipAddress": "127.0.0.1"
+        }
+      ],
+      "ulimits": [
+        {
+          "name": "nofile",
+          "softLimit": 1048576,
+          "hardLimit": 1048576
+        }
+      ],
+      "logConfiguration": {
+        "logDriver": "awslogs",
+        "options": {
+          "awslogs-group": "/ecs/crawl4rs",
+          "awslogs-region": "ap-northeast-1",
+          "awslogs-stream-prefix": "crawl4rs"
+        }
+      },
+      "systemControls": []
+    },
+    {
+      "name": "tikv",
+      "image": "docker.io/pingcap/tikv@sha256:ab84580b6795868940231aa778a34b082d19e4417e6d66f755c609bebdbbfd69",
+      "cpu": 0,
+      "memoryReservation": 512,
+      "portMappings": [],
+      "essential": true,
+      "entryPoint": [
+        "/tikv-server"
+      ],
+      "command": [
+        "--addr=127.0.0.1:20160",
+        "--advertise-addr=crawl4rs-tikv-0.crawl4rs-tikv:20160",
+        "--status-addr=127.0.0.1:20180",
+        "--pd=crawl4rs-pd-0.crawl4rs-pd:2379",
+        "--data-dir=/data"
+      ],
+      "environment": [],
+      "mountPoints": [
+        {
+          "sourceVolume": "tikv",
+          "containerPath": "/data",
+          "readOnly": false
+        }
+      ],
+      "volumesFrom": [],
+      "dependsOn": [
+        {
+          "containerName": "pd",
+          "condition": "START"
+        }
+      ],
+      "extraHosts": [
+        {
+          "hostname": "crawl4rs-pd-0.crawl4rs-pd",
+          "ipAddress": "127.0.0.1"
+        },
+        {
+          "hostname": "crawl4rs-tikv-0.crawl4rs-tikv",
+          "ipAddress": "127.0.0.1"
+        }
+      ],
+      "ulimits": [
+        {
+          "name": "nofile",
+          "softLimit": 1048576,
+          "hardLimit": 1048576
+        }
+      ],
+      "logConfiguration": {
+        "logDriver": "awslogs",
+        "options": {
+          "awslogs-group": "/ecs/crawl4rs",
+          "awslogs-region": "ap-northeast-1",
+          "awslogs-stream-prefix": "crawl4rs"
+        }
+      },
+      "systemControls": []
+    },
+    {
+      "name": "postgres",
+      "image": "docker.io/library/postgres@sha256:3540c0362c809df084ffac0ae69fe794515f9de92692f02178bcdce0ef0302ac",
+      "cpu": 0,
+      "memoryReservation": 128,
+      "portMappings": [],
+      "essential": true,
+      "command": [
+        "postgres",
+        "-c",
+        "listen_addresses=127.0.0.1"
+      ],
+      "environment": [
+        {
+          "name": "POSTGRES_USER",
+          "value": "crawl4rs"
+        },
+        {
+          "name": "PGDATA",
+          "value": "/var/lib/postgresql/data/pgdata"
+        },
+        {
+          "name": "POSTGRES_DB",
+          "value": "crawl4rs"
+        }
+      ],
+      "mountPoints": [
+        {
+          "sourceVolume": "postgres",
+          "containerPath": "/var/lib/postgresql/data",
+          "readOnly": false
+        }
+      ],
+      "volumesFrom": [],
+      "secrets": [
+        {
+          "name": "POSTGRES_PASSWORD",
+          "valueFrom": "arn:aws:ssm:ap-northeast-1:723743794130:parameter/crawl4rs/postgres-password"
+        }
+      ],
+      "logConfiguration": {
+        "logDriver": "awslogs",
+        "options": {
+          "awslogs-group": "/ecs/crawl4rs",
+          "awslogs-region": "ap-northeast-1",
+          "awslogs-stream-prefix": "crawl4rs"
+        }
+      },
+      "healthCheck": {
+        "command": [
+          "CMD-SHELL",
+          "pg_isready -h 127.0.0.1 -U crawl4rs -d crawl4rs"
+        ],
+        "interval": 10,
+        "timeout": 5,
+        "retries": 8,
+        "startPeriod": 20
+      },
+      "systemControls": []
+    },
+    {
+      "name": "worker",
+      "image": "723743794130.dkr.ecr.ap-northeast-1.amazonaws.com/crawl4rs@sha256:429fa597e58e0ab6b43a2ca41cb9ba91ea6849f2269cd4b5fc4006ecb62ddd34",
+      "cpu": 0,
+      "memoryReservation": 384,
+      "portMappings": [],
+      "essential": true,
+      "entryPoint": [
+        "/bin/sh",
+        "-c"
+      ],
+      "command": [
+        "i=0; while [ $i -lt 90 ]; do crawl4rs-worker serve --bind 127.0.0.1:8081 && exit 0; i=$((i+1)); sleep 2; done; exit 1"
+      ],
+      "environment": [
+        {
+          "name": "CRAWL4RS_TIKV_PD",
+          "value": "crawl4rs-pd-0.crawl4rs-pd:2379"
+        },
+        {
+          "name": "CRAWL4RS_DATA",
+          "value": "/var/lib/crawl4rs"
+        },
+        {
+          "name": "CRAWL4RS_ROLE",
+          "value": "all"
+        }
+      ],
+      "mountPoints": [
+        {
+          "sourceVolume": "worker",
+          "containerPath": "/var/lib/crawl4rs",
+          "readOnly": false
+        }
+      ],
+      "volumesFrom": [],
+      "secrets": [
+        {
+          "name": "CRAWL4RS_INTERNAL_TOKEN",
+          "valueFrom": "arn:aws:ssm:ap-northeast-1:723743794130:parameter/crawl4rs/internal-token"
+        }
+      ],
+      "dependsOn": [
+        {
+          "containerName": "tikv",
+          "condition": "START"
+        }
+      ],
+      "workingDirectory": "/var/lib/crawl4rs",
+      "extraHosts": [
+        {
+          "hostname": "crawl4rs-pd-0.crawl4rs-pd",
+          "ipAddress": "127.0.0.1"
+        },
+        {
+          "hostname": "crawl4rs-tikv-0.crawl4rs-tikv",
+          "ipAddress": "127.0.0.1"
+        }
+      ],
+      "ulimits": [
+        {
+          "name": "nofile",
+          "softLimit": 1048576,
+          "hardLimit": 1048576
+        }
+      ],
+      "logConfiguration": {
+        "logDriver": "awslogs",
+        "options": {
+          "awslogs-group": "/ecs/crawl4rs",
+          "awslogs-region": "ap-northeast-1",
+          "awslogs-stream-prefix": "crawl4rs"
+        }
+      },
+      "systemControls": []
+    },
+    {
+      "name": "gateway",
+      "image": "723743794130.dkr.ecr.ap-northeast-1.amazonaws.com/crawl4rs-gateway@sha256:6463a130b74e2d9dd8ce58dfb40dcbfe2374ab75b06be2e518cf05112d762732",
+      "cpu": 0,
+      "memoryReservation": 64,
+      "portMappings": [],
+      "essential": true,
+      "entryPoint": [
+        "crawl4rs-gateway",
+        "serve",
+        "--bind",
+        "127.0.0.1:8080"
+      ],
+      "environment": [
+        {
+          "name": "CRAWL4RS_WORKER_URL",
+          "value": "http://127.0.0.1:8081"
+        },
+        {
+          "name": "CRAWL4RS_ADMIN_EMAIL",
+          "value": "admin@crawl4rs.local"
+        },
+        {
+          "name": "CRAWL4RS_PUBLIC",
+          "value": "1"
+        }
+      ],
+      "mountPoints": [],
+      "volumesFrom": [],
+      "secrets": [
+        {
+          "name": "CRAWL4RS_INTERNAL_TOKEN",
+          "valueFrom": "arn:aws:ssm:ap-northeast-1:723743794130:parameter/crawl4rs/internal-token"
+        },
+        {
+          "name": "CRAWL4AI_API_TOKEN",
+          "valueFrom": "arn:aws:ssm:ap-northeast-1:723743794130:parameter/crawl4rs/api-token"
+        },
+        {
+          "name": "CRAWL4RS_DATABASE_URL",
+          "valueFrom": "arn:aws:ssm:ap-northeast-1:723743794130:parameter/crawl4rs/database-url"
+        },
+        {
+          "name": "CRAWL4RS_ADMIN_PASSWORD",
+          "valueFrom": "arn:aws:ssm:ap-northeast-1:723743794130:parameter/crawl4rs/admin-password"
+        }
+      ],
+      "dependsOn": [
+        {
+          "containerName": "worker",
+          "condition": "START"
+        },
+        {
+          "containerName": "postgres",
+          "condition": "HEALTHY"
+        }
+      ],
+      "logConfiguration": {
+        "logDriver": "awslogs",
+        "options": {
+          "awslogs-group": "/ecs/crawl4rs",
+          "awslogs-region": "ap-northeast-1",
+          "awslogs-stream-prefix": "crawl4rs"
+        }
+      },
+      "systemControls": []
+    },
+    {
+      "name": "web",
+      "image": "723743794130.dkr.ecr.ap-northeast-1.amazonaws.com/crawl4rs-web@sha256:20454954203871c4db99a349570e9b584e0d6876d38872c45732f5ae3ffd43ee",
+      "cpu": 0,
+      "memoryReservation": 64,
+      "portMappings": [],
+      "essential": true,
+      "environment": [
+        {
+          "name": "GATEWAY_URL",
+          "value": "http://127.0.0.1:8080"
+        }
+      ],
+      "mountPoints": [
+        {
+          "sourceVolume": "nginx-template",
+          "containerPath": "/etc/nginx/templates/default.conf.template",
+          "readOnly": true
+        },
+        {
+          "sourceVolume": "nginx-certs",
+          "containerPath": "/etc/nginx/certs",
+          "readOnly": true
+        }
+      ],
+      "volumesFrom": [],
+      "dependsOn": [
+        {
+          "containerName": "gateway",
+          "condition": "START"
+        }
+      ],
+      "logConfiguration": {
+        "logDriver": "awslogs",
+        "options": {
+          "awslogs-group": "/ecs/crawl4rs",
+          "awslogs-region": "ap-northeast-1",
+          "awslogs-stream-prefix": "crawl4rs"
+        }
+      },
+      "systemControls": []
+    }
+  ],
+  "volumes": [
+    {
+      "name": "pd",
+      "host": {
+        "sourcePath": "/mnt/crawl4rs/pd"
+      }
+    },
+    {
+      "name": "tikv",
+      "host": {
+        "sourcePath": "/mnt/crawl4rs/tikv"
+      }
+    },
+    {
+      "name": "postgres",
+      "host": {
+        "sourcePath": "/mnt/crawl4rs/postgres"
+      }
+    },
+    {
+      "name": "worker",
+      "host": {
+        "sourcePath": "/var/lib/crawl4rs-worker"
+      }
+    },
+    {
+      "name": "nginx-template",
+      "host": {
+        "sourcePath": "/etc/crawl4rs/nginx/default.conf.template"
+      }
+    },
+    {
+      "name": "nginx-certs",
+      "host": {
+        "sourcePath": "/etc/crawl4rs/tls"
+      }
+    }
+  ]
+}

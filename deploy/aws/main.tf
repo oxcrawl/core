@@ -1,3 +1,7 @@
+# Not the running stack. The live service is the host-network task in
+# task-definition.json on the crawl4rs ECS cluster in ap-northeast-1.
+# Do not apply this file.
+#
 # Private TiKV cluster plus the public API.
 # State is TiKV. HTML, screenshots, and PDF are the only objects in S3.
 
