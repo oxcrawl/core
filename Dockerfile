@@ -1,4 +1,4 @@
-FROM rust:1.99.1-bookworm AS build
+FROM rust:1.99.1-trixie AS build
 WORKDIR /src
 RUN apt-get update \
     && apt-get install -y --no-install-recommends cmake g++ make pkg-config libclang-dev \
@@ -8,7 +8,7 @@ ENV CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}
 COPY . .
 RUN cargo build --release --locked -p crawl4rs-cli
 
-FROM debian:bookworm-slim
+FROM debian:trixie-slim
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
