@@ -20,9 +20,12 @@ use crate::ledger::{UsageLedger, today};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tikv_client::{Key, Transaction, TransactionClient};
 use xxhash_rust::xxh3::xxh3_64;
 
+/// Partitions scanned concurrently by one `pull`.
+const PULL_FANOUT: usize = 16;
 /// Items written by one `enqueue_many` transaction.
 const ENQUEUE_BATCH: usize = 128;
 /// Keys removed by one transaction while deleting a crawl. Keeps each commit small.
@@ -85,6 +88,8 @@ macro_rules! state_txn {
 pub struct TikvStore {
     client: TransactionClient,
     rps_milli: i64,
+    /// Rotates where `pull` starts so a busy low partition cannot starve the rest.
+    pull_cursor: AtomicUsize,
 }
 
 /// Crawl header fields. Counters and sequences live on separate keys so
@@ -157,6 +162,7 @@ impl TikvStore {
         Ok(Self {
             client,
             rps_milli: rps_milli_from_env(),
+            pull_cursor: AtomicUsize::new(0),
         })
     }
 }
@@ -698,16 +704,30 @@ impl Frontier for TikvStore {
         lane: &str,
         limit: usize,
     ) -> Result<Vec<FrontierItem>, ControlError> {
-        let mut batch = Vec::new();
         let limit = limit.max(1);
-        for partition in partitions {
-            if batch.len() >= limit {
-                break;
+        if partitions.is_empty() {
+            return Ok(Vec::new());
+        }
+        let start = self.pull_cursor.fetch_add(1, Ordering::Relaxed) % partitions.len();
+        let order: Vec<u32> = partitions[start..]
+            .iter()
+            .chain(&partitions[..start])
+            .copied()
+            .collect();
+        let mut batch = Vec::new();
+        let mut next = 0;
+        while batch.len() < limit && next < order.len() {
+            let remaining = limit - batch.len();
+            let wave = &order[next..order.len().min(next + PULL_FANOUT.min(remaining))];
+            next += wave.len();
+            // Quotas sum to `remaining`, so the batch never exceeds `limit`.
+            let (each, extra) = (remaining / wave.len(), remaining % wave.len());
+            let pulls = wave.iter().enumerate().map(|(index, partition)| {
+                self.pull_partition(*partition, lane, each + usize::from(index < extra))
+            });
+            for more in futures_util::future::join_all(pulls).await {
+                batch.extend(more?);
             }
-            let more = self
-                .pull_partition(*partition, lane, limit - batch.len())
-                .await?;
-            batch.extend(more);
         }
         Ok(batch)
     }
