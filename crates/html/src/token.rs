@@ -52,20 +52,34 @@ pub fn tokenize(html: &str) -> Vec<Tok<'_>> {
                     let raw = match &tok {
                         Tok::Start {
                             name,
+                            attrs,
                             self_closing: false,
                             ..
-                        } if is_raw_text(name) => Some(*name),
+                        } if is_raw_text(name) => Some(script_region(name, attrs)),
+                        Tok::Start {
+                            name,
+                            self_closing: false,
+                            ..
+                        } if name.eq_ignore_ascii_case("pre") => Some(RawRegion::Keep(*name)),
                         _ => None,
                     };
                     out.push(tok);
                     i = next;
-                    if let Some(name) = raw {
-                        let Some(end) = find_raw_end(bytes, i, name) else {
+                    if let Some(region) = raw {
+                        let name = region.name();
+                        // `<pre>` keeps its body as text. `Vec<String>` and
+                        // `a < b` must not open a tag. Script and style bodies
+                        // are dropped; they are not page content.
+                        let Some((body_end, end)) = find_raw_bounds(bytes, i, name) else {
+                            if region.keep_body() && i < html.len() {
+                                out.push(Tok::Text(&html[i..]));
+                                out.push(Tok::End { name });
+                            }
                             break;
                         };
-                        // The body is not markup. A comparison or a CSS value
-                        // that contains '<' must not open a tag and swallow
-                        // the rest of the page.
+                        if region.keep_body() && body_end > i {
+                            out.push(Tok::Text(&html[i..body_end]));
+                        }
                         out.push(Tok::End { name });
                         i = end;
                     }
@@ -167,13 +181,58 @@ fn parse_start(html: &str, start: usize) -> Option<(Tok<'_>, usize)> {
     }
 }
 
+#[derive(Copy, Clone)]
+enum RawRegion<'a> {
+    /// Script, style, and noscript. The body is not page text.
+    Drop(&'a str),
+    /// `<pre>`. The body is code and must survive as text.
+    Keep(&'a str),
+}
+
+impl<'a> RawRegion<'a> {
+    fn name(self) -> &'a str {
+        match self {
+            RawRegion::Drop(name) | RawRegion::Keep(name) => name,
+        }
+    }
+
+    fn keep_body(self) -> bool {
+        matches!(self, RawRegion::Keep(_))
+    }
+}
+
 fn is_raw_text(name: &str) -> bool {
     name.eq_ignore_ascii_case("script")
         || name.eq_ignore_ascii_case("style")
         || name.eq_ignore_ascii_case("noscript")
 }
 
-fn find_raw_end(bytes: &[u8], from: usize, name: &str) -> Option<usize> {
+fn script_region<'a>(name: &'a str, attrs: &[(&str, &str)]) -> RawRegion<'a> {
+    if name.eq_ignore_ascii_case("script") && is_math_script(attrs) {
+        RawRegion::Keep(name)
+    } else {
+        RawRegion::Drop(name)
+    }
+}
+
+/// MathJax stores the formula in `<script type="math/tex">`. That body is the
+/// TeX source, unlike a normal script.
+pub(crate) fn is_math_script(attrs: &[(&str, &str)]) -> bool {
+    attrs
+        .iter()
+        .any(|(key, value)| key.eq_ignore_ascii_case("type") && is_math_type(value))
+}
+
+pub(crate) fn is_math_type(value: &str) -> bool {
+    let value = value.trim().to_ascii_lowercase();
+    value == "math/tex"
+        || value.starts_with("math/tex;")
+        || value == "math/asciimath"
+        || value.starts_with("math/asciimath;")
+}
+
+/// `(index of the closing tag, index after that tag's `>`)`.
+fn find_raw_bounds(bytes: &[u8], from: usize, name: &str) -> Option<(usize, usize)> {
     let mut i = from;
     while let Some(rel) = memchr::memchr(b'<', &bytes[i..]) {
         i += rel;
@@ -188,7 +247,7 @@ fn find_raw_end(bytes: &[u8], from: usize, name: &str) -> Option<usize> {
                 j += 1;
             }
             if j < bytes.len() && bytes[j] == b'>' {
-                return Some(j + 1);
+                return Some((i, j + 1));
             }
         }
         i += 1;
@@ -233,6 +292,43 @@ mod tests {
             .collect();
         assert!(texts.iter().any(|text| text.contains('槟')));
         assert!(texts.iter().all(|text| !text.contains("if (a")));
+    }
+
+    #[test]
+    fn pre_body_is_text_and_does_not_swallow_the_page() {
+        let toks = tokenize(
+            "<p>前</p><pre><code class=\"language-rust\">let v: Vec<String> = vec![];</code></pre><p>后</p>",
+        );
+        let texts: Vec<&str> = toks
+            .iter()
+            .filter_map(|tok| match tok {
+                Tok::Text(text) => Some(*text),
+                _ => None,
+            })
+            .collect();
+        assert!(texts.iter().any(|text| text.contains("Vec<String>")));
+        assert!(texts.iter().any(|text| text.contains('后')));
+        assert!(toks.iter().any(|tok| matches!(
+            tok,
+            Tok::Start { name, .. } if name.eq_ignore_ascii_case("pre")
+        )));
+    }
+
+    #[test]
+    fn math_script_keeps_tex_and_a_normal_script_does_not() {
+        let toks = tokenize(
+            "<p>前</p><script type=\"math/tex\">a<b</script><script>if (a < b)</script><p>后</p>",
+        );
+        let texts: Vec<&str> = toks
+            .iter()
+            .filter_map(|tok| match tok {
+                Tok::Text(text) => Some(*text),
+                _ => None,
+            })
+            .collect();
+        assert!(texts.iter().any(|text| text.contains("a<b")));
+        assert!(texts.iter().all(|text| !text.contains("if (a")));
+        assert!(texts.iter().any(|text| text.contains('后')));
     }
 
     #[test]

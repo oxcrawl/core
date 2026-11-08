@@ -14,9 +14,30 @@ impl PageProcessor for HtmlProcessor {
         let html = prepare_html(&page.body, cfg);
         let toks = tokenize(&html);
         let base = base_from_tokens(&toks, &page.final_url);
-        let (filtered, meta, links, media, tables) = walk(&toks, &base, cfg, &page.final_url);
+        let (filtered, meta, mut links, media, tables) = walk(&toks, &base, cfg, &page.final_url);
         let mut cleaned_html = serialize(&filtered, cfg.keep_data_attributes);
-        let markdown_raw = markdown_for_targets(&html, &filtered, cfg, &base);
+        let repo = crate::github::repo_view(&html, &page.final_url).map(|mut view| {
+            view.markdown = apply_only_text(std::mem::take(&mut view.markdown), cfg);
+            view
+        });
+        if let Some(view) = &repo {
+            for (href, text) in &view.links {
+                if links.internal.iter().any(|link| link.href == *href) {
+                    continue;
+                }
+                links.internal.push(Link {
+                    href: href.clone(),
+                    text: text.clone(),
+                    domain: "github.com".into(),
+                    ..Link::default()
+                });
+            }
+        }
+        let markdown_raw = if let Some(view) = &repo {
+            view.markdown.clone()
+        } else {
+            markdown_for_targets(&html, &filtered, cfg, &base)
+        };
         let filtered_on = !matches!(cfg.content_filter, ContentFilterKind::None);
         let (fit_html, fit_md) = if !filtered_on {
             let mut fit_html = cleaned_html.clone();
@@ -38,19 +59,31 @@ impl PageProcessor for HtmlProcessor {
             truncate_utf8(&mut fit_html, 300_000);
             (fit_html, render_markdown(&fit_toks, cfg, &base))
         };
-        let chosen = match cfg.markdown_source {
-            MarkdownSource::Raw => render_markdown(&toks, cfg, &base),
-            MarkdownSource::Cleaned => markdown_raw,
-            MarkdownSource::Fit => fit_md.clone(),
+        let fit_md = repo
+            .as_ref()
+            .map(|view| view.markdown.clone())
+            .unwrap_or(fit_md);
+        let chosen = if let Some(view) = &repo {
+            view.markdown.clone()
+        } else {
+            match cfg.markdown_source {
+                MarkdownSource::Raw => render_markdown(&toks, cfg, &base),
+                MarkdownSource::Cleaned => markdown_raw,
+                MarkdownSource::Fit => fit_md.clone(),
+            }
         };
-        let plain_text = filtered
-            .iter()
-            .filter_map(|t| match t {
-                Tok::Text(text) => Some(*text),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join(" ");
+        let plain_text = if let Some(view) = &repo {
+            view.plain.clone()
+        } else {
+            filtered
+                .iter()
+                .filter_map(|t| match t {
+                    Tok::Text(text) => Some(*text),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
         if cfg.prettiify {
             cleaned_html = prettify(&cleaned_html);
         }
@@ -68,7 +101,15 @@ impl PageProcessor for HtmlProcessor {
 }
 
 fn render_markdown(toks: &[Tok<'_>], cfg: &CrawlerRunConfig, base: &str) -> String {
-    let md = markdown_from(toks, cfg.word_count_threshold, base);
+    let thinned =
+        (cfg.word_count_threshold > 0).then(|| thin_tokens(toks, cfg.word_count_threshold));
+    let toks = thinned.as_deref().unwrap_or(toks);
+    let html = serialize(toks, true);
+    let md = collapse_blank(&crate::markdown::convert_markdown(&html, base));
+    apply_only_text(md, cfg)
+}
+
+fn apply_only_text(md: String, cfg: &CrawlerRunConfig) -> String {
     if cfg.only_text {
         md.chars()
             .filter(|ch| *ch != '#' && *ch != '*' && *ch != '`')
@@ -297,7 +338,8 @@ fn walk<'a>(
                     }
                     continue;
                 }
-                if dropped_tag(&lname, cfg) || is_chrome(&lname, attrs) {
+                let math_script = lname == "script" && crate::token::is_math_script(attrs);
+                if !math_script && (dropped_tag(&lname, cfg) || is_chrome(&lname, attrs)) {
                     if !*self_closing && !is_void(&lname) {
                         skip.push(lname);
                     }
@@ -589,7 +631,7 @@ fn capture_meta(attrs: &[(&str, &str)], meta: &mut BTreeMap<String, String>) {
     }
 }
 
-fn absolute(base: &str, href: &str) -> Option<String> {
+pub(crate) fn absolute(base: &str, href: &str) -> Option<String> {
     if href.starts_with("javascript:") || href.starts_with("data:") {
         return None;
     }
@@ -599,7 +641,7 @@ fn absolute(base: &str, href: &str) -> Option<String> {
 
 /// Cloudflare injects hidden `/cdn-cgi/` links. Following them fetches a decoy
 /// page and spends a crawl slot that should have gone to a real document.
-fn is_infrastructure_url(url: &str) -> bool {
+pub(crate) fn is_infrastructure_url(url: &str) -> bool {
     let Ok(parsed) = Url::parse(url) else {
         return false;
     };
@@ -635,6 +677,7 @@ fn image_score(src: &str, alt: &str, desc: &str) -> i32 {
 
 fn serialize(toks: &[Tok<'_>], keep_data: bool) -> String {
     let mut out = String::new();
+    let mut in_pre = 0i32;
     for tok in toks {
         match tok {
             Tok::Start {
@@ -658,214 +701,94 @@ fn serialize(toks: &[Tok<'_>], keep_data: bool) -> String {
                     out.push_str(" />");
                 } else {
                     out.push('>');
+                    if name.eq_ignore_ascii_case("pre")
+                        || (name.eq_ignore_ascii_case("script")
+                            && crate::token::is_math_script(attrs))
+                    {
+                        in_pre += 1;
+                    }
                 }
             }
             Tok::End { name } => {
+                if name.eq_ignore_ascii_case("pre") || name.eq_ignore_ascii_case("script") {
+                    in_pre = (in_pre - 1).max(0);
+                }
                 out.push_str("</");
                 out.push_str(name);
                 out.push('>');
             }
-            Tok::Text(text) => out.push_str(text),
+            Tok::Text(text) => {
+                if in_pre > 0 {
+                    push_escaped_pre(&mut out, text);
+                } else {
+                    out.push_str(text);
+                }
+            }
         }
     }
     out
+}
+
+/// `<pre>` text is raw source. Escape it so the markdown parser sees code,
+/// not a new tag, then decodes `&lt;` back to `<`.
+fn push_escaped_pre(out: &mut String, text: &str) {
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
 }
 
 fn prettify(html: &str) -> String {
     html.replace("><", ">\n<")
 }
 
-pub fn markdown_from(toks: &[Tok<'_>], word_threshold: usize, base: &str) -> String {
-    let mut out = String::new();
-    let mut list_depth = 0i32;
-    let mut ol = false;
-    let mut ol_index = 0i32;
-    let mut in_pre = false;
-    let mut in_code = false;
+fn thin_tokens<'a>(toks: &[Tok<'a>], word_threshold: usize) -> Vec<Tok<'a>> {
+    let mut out = Vec::with_capacity(toks.len());
     let mut heading = 0i32;
-    let mut link: Option<String> = None;
-    let mut link_text = String::new();
-    let mut link_title = String::new();
-    let mut skip_title = false;
-    // `Some(true)` is `<sup>`, `Some(false)` is `<sub>`.
-    let mut script: Option<bool> = None;
+    let mut in_pre = 0i32;
+    let mut in_code = false;
+    let mut in_link = false;
     for (index, tok) in toks.iter().enumerate() {
         match tok {
-            Tok::Start { name, attrs, .. } => {
-                let lname = name.to_ascii_lowercase();
-                match lname.as_str() {
-                    "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
-                        let level = lname.as_bytes()[1] - b'0';
-                        heading += 1;
-                        if !out.is_empty() && !out.ends_with('\n') {
-                            out.push('\n');
-                        }
-                        out.push('\n');
-                        for _ in 0..level {
-                            out.push('#');
-                        }
-                        out.push(' ');
-                    }
-                    "p" | "div" | "section" | "article" | "br" => {
-                        if lname == "br" {
-                            out.push('\n');
-                        } else if !out.ends_with("\n\n") && !out.is_empty() {
-                            out.push_str("\n\n");
-                        }
-                    }
-                    "li" => {
-                        out.push('\n');
-                        for _ in 1..list_depth {
-                            out.push_str("  ");
-                        }
-                        if ol {
-                            ol_index += 1;
-                            out.push_str(&format!("{ol_index}. "));
-                        } else {
-                            out.push_str("- ");
-                        }
-                    }
-                    "ul" => {
-                        list_depth += 1;
-                        ol = false;
-                    }
-                    "ol" => {
-                        list_depth += 1;
-                        ol = true;
-                        ol_index = 0;
-                    }
-                    "pre" => {
-                        out.push_str("\n\n```\n");
-                        in_pre = true;
-                    }
-                    "code" if !in_pre => {
-                        // Commands in <code> are short on purpose. The word-count
-                        // gate below is for nav crumbs, so it must not apply here.
-                        in_code = true;
-                        out.push('`');
-                    }
-                    "a" => {
-                        link = attr(attrs, "href").map(|s| decode_entities(s).into_owned());
-                        link_title = decode_entities(attr(attrs, "title").unwrap_or(""))
-                            .trim()
-                            .to_string();
-                        link_text.clear();
-                    }
-                    "sub" => script = Some(false),
-                    "sup" => script = Some(true),
-                    "img" => {
-                        let alt = decode_entities(attr(attrs, "alt").unwrap_or(""));
-                        let src = decode_entities(attr(attrs, "src").unwrap_or(""));
-                        out.push_str(&format!("![{alt}]({src})"));
-                    }
-                    "strong" | "b" => out.push_str("**"),
-                    "em" | "i" => out.push('*'),
-                    "blockquote" => out.push_str("\n> "),
-                    "title" => skip_title = true,
+            Tok::Start { name, .. } => {
+                match name.to_ascii_lowercase().as_str() {
+                    "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => heading += 1,
+                    "pre" => in_pre += 1,
+                    "code" if in_pre == 0 => in_code = true,
+                    "a" => in_link = true,
                     _ => {}
                 }
+                out.push(tok.clone());
             }
             Tok::End { name } => {
-                let lname = name.to_ascii_lowercase();
-                match lname.as_str() {
-                    "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
-                        heading = (heading - 1).max(0);
-                        out.push('\n');
-                    }
-                    "p" => out.push('\n'),
-                    "ul" | "ol" => {
-                        list_depth = (list_depth - 1).max(0);
-                        out.push('\n');
-                    }
-                    "pre" => {
-                        out.push_str("\n```\n");
-                        in_pre = false;
-                    }
-                    "code" if !in_pre => {
-                        in_code = false;
-                        out.push('`');
-                    }
-                    "sub" | "sup" => script = None,
-                    "a" => {
-                        let visible = link_text.trim().replace('\n', " ");
-                        let title = std::mem::take(&mut link_title);
-                        link_text.clear();
-                        let href = link.take();
-                        if is_formula_atom(&visible)
-                            && (next_element_is_script(toks, index) || ends_with_script(&out))
-                        {
-                            out.push_str(&visible);
-                        } else if let Some(href) = href {
-                            match absolute(base, &href) {
-                                Some(href) if !is_infrastructure_url(&href) => {
-                                    let text = if visible.is_empty() {
-                                        title.clone()
-                                    } else {
-                                        unwrap_citation(&visible).to_string()
-                                    };
-                                    if !text.is_empty() {
-                                        let quoted = if !title.is_empty()
-                                            && title != text
-                                            && title != visible
-                                        {
-                                            title.as_str()
-                                        } else {
-                                            ""
-                                        };
-                                        out.push_str(&markdown_link(&text, &href, quoted));
-                                    }
-                                }
-                                _ => {
-                                    if !visible.is_empty() {
-                                        out.push_str(&visible);
-                                    }
-                                }
-                            }
-                        } else if !visible.is_empty() {
-                            out.push_str(&visible);
-                        }
-                    }
-                    "strong" | "b" => out.push_str("**"),
-                    "em" | "i" => out.push('*'),
-                    "title" => skip_title = false,
+                match name.to_ascii_lowercase().as_str() {
+                    "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => heading = (heading - 1).max(0),
+                    "pre" => in_pre = (in_pre - 1).max(0),
+                    "code" if in_pre == 0 => in_code = false,
+                    "a" => in_link = false,
                     _ => {}
                 }
+                out.push(tok.clone());
             }
             Tok::Text(text) => {
-                if skip_title {
-                    continue;
-                }
-                let decoded = decode_entities(text);
-                if let Some(sup) = script {
-                    if link.is_some() {
-                        link_text.push_str(decoded.as_ref());
-                    } else {
-                        for ch in decoded.chars() {
-                            out.push(map_script(ch, sup));
-                        }
-                    }
-                    continue;
-                }
-                if heading == 0
-                    && word_threshold > 0
-                    && !in_pre
+                let short = heading == 0
+                    && in_pre == 0
                     && !in_code
-                    && link.is_none()
+                    && !in_link
                     && !adjacent_to_inline(toks, index)
                     && word_count(text) < word_threshold
-                    && text.trim().len() < 40
-                {
-                    continue;
-                }
-                if link.is_some() {
-                    link_text.push_str(decoded.as_ref());
-                } else {
-                    out.push_str(decoded.as_ref());
+                    && text.trim().len() < 40;
+                if !short {
+                    out.push(tok.clone());
                 }
             }
         }
     }
-    collapse_blank(&out)
+    out
 }
 
 /// Short words glued to an inline command, formula, or link, such as 「为」 or
@@ -893,7 +816,7 @@ fn is_kept_inline(name: &str) -> bool {
         .any(|tag| name.eq_ignore_ascii_case(tag))
 }
 
-fn markdown_link(text: &str, href: &str, title: &str) -> String {
+pub(crate) fn markdown_link(text: &str, href: &str, title: &str) -> String {
     if title.is_empty() {
         format!("[{text}]({href})")
     } else {
@@ -989,7 +912,7 @@ fn chrome_token(token: &str) -> bool {
     CHROME.iter().any(|item| token.eq_ignore_ascii_case(item))
 }
 
-fn is_formula_atom(text: &str) -> bool {
+pub(crate) fn is_formula_atom(text: &str) -> bool {
     let mut count = 0usize;
     for ch in text.chars() {
         if !ch.is_ascii_alphabetic() {
@@ -1003,35 +926,7 @@ fn is_formula_atom(text: &str) -> bool {
     count > 0
 }
 
-fn next_element_is_script(toks: &[Tok<'_>], index: usize) -> bool {
-    let mut cursor = index + 1;
-    while cursor < toks.len() {
-        match &toks[cursor] {
-            Tok::Text(text) if text.trim().is_empty() => cursor += 1,
-            Tok::Start { name, .. } => {
-                return name.eq_ignore_ascii_case("sub") || name.eq_ignore_ascii_case("sup");
-            }
-            _ => return false,
-        }
-    }
-    false
-}
-
-fn ends_with_script(text: &str) -> bool {
-    text.chars()
-        .rev()
-        .find(|ch| !ch.is_whitespace())
-        .is_some_and(is_script_char)
-}
-
-fn is_script_char(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{00B2}' | '\u{00B3}' | '\u{00B9}' | '\u{2070}'..='\u{209C}'
-    )
-}
-
-fn map_script(ch: char, sup: bool) -> char {
+pub(crate) fn map_script(ch: char, sup: bool) -> char {
     if sup {
         match ch {
             '0' => '\u{2070}',
@@ -1063,7 +958,7 @@ fn map_script(ch: char, sup: bool) -> char {
 
 /// Wikipedia writes citation brackets as `&#91;2&#93;`. The markdown link then
 /// only needs the inner label, so the line reads `[2](url)` rather than `[[2]](url)`.
-fn unwrap_citation(text: &str) -> &str {
+pub(crate) fn unwrap_citation(text: &str) -> &str {
     let trimmed = text.trim();
     if trimmed.len() >= 3
         && trimmed.starts_with('[')
@@ -1076,7 +971,7 @@ fn unwrap_citation(text: &str) -> &str {
     }
 }
 
-fn decode_entities(input: &str) -> std::borrow::Cow<'_, str> {
+pub(crate) fn decode_entities(input: &str) -> std::borrow::Cow<'_, str> {
     if !input.contains('&') {
         return std::borrow::Cow::Borrowed(input);
     }
@@ -1181,7 +1076,7 @@ fn named_entity(name: &str) -> Option<char> {
     })
 }
 
-fn escape_markdown_title(title: &str) -> String {
+pub(crate) fn escape_markdown_title(title: &str) -> String {
     let mut out = String::with_capacity(title.len());
     for ch in title.chars() {
         match ch {
@@ -1269,7 +1164,12 @@ mod tests {
                 .contains("https://example.com/a")
         );
         assert!(!processed.markdown.filtered);
-        assert!(processed.markdown.raw.contains("![pic](/i.png)"));
+        assert!(
+            processed
+                .markdown
+                .raw
+                .contains("![pic](https://example.com/i.png)")
+        );
         assert!(
             processed
                 .links
@@ -1530,6 +1430,241 @@ mod tests {
             "{}",
             processed.markdown.raw
         );
+    }
+
+    #[test]
+    fn markdown_keeps_tables_lists_quotes_and_code() {
+        let html = r#"<html><body>
+            <table><tr><th>H</th><th>I</th></tr><tr><td>C</td><td>D|E</td></tr></table>
+            <ol><li>One<ul><li>Nest</li></ul></li><li>Two</li></ol>
+            <blockquote><p>First line</p><p>Second line</p></blockquote>
+            <hr>
+            <pre><code class="language-rust">fn main() { let v: Vec<String> = vec![]; }</code></pre>
+            <p>之后还有正文</p>
+            <p>see <a href="/a"><strong>world</strong></a> now</p>
+        </body></html>"#;
+        let mut cfg = CrawlerRunConfig::default();
+        cfg.word_count_threshold = 0;
+        let processed = HtmlProcessor.process(&page_of(html), &cfg);
+        let md = &processed.markdown.raw;
+        assert!(
+            md.lines()
+                .any(|line| line.contains("| H |") && line.contains('I')),
+            "{md}"
+        );
+        assert!(md.contains("| C |") && md.contains("D\\|E"), "{md}");
+        assert!(md.contains("1. One"), "{md}");
+        assert!(md.contains("2. Two"), "{md}");
+        assert!(md.contains("Nest"), "{md}");
+        assert!(md.contains("> First line"), "{md}");
+        assert!(md.contains("> Second line"), "{md}");
+        assert!(md.lines().any(|line| line.trim() == "---"), "{md}");
+        assert!(md.contains("```rust"), "{md}");
+        assert!(md.contains("Vec<String>"), "{md}");
+        assert!(md.contains("之后还有正文"), "{md}");
+        assert!(md.contains("[**world**](https://example.com/a)"), "{md}");
+    }
+
+    #[test]
+    fn markdown_keeps_tex_strike_tasks_and_footnotes() {
+        let html = r##"<html><body>
+            <p>Energy <script type="math/tex">E=mc^2</script> and <script type="math/tex; mode=display">\frac{1}{2}</script> then <span id="eq" class="math math-inline">a^2+b^2</span>.</p>
+            <span class="katex"><span class="katex-mathml"><math><semantics><mrow><mi>1</mi></mrow><annotation encoding="application/x-tex">\frac{1}{2}</annotation></semantics></math></span><span class="katex-html" aria-hidden="true"><span>12</span></span></span>
+            <span class="mwe-math-element"><span class="mwe-math-mathml-inline"><math alttext="{\displaystyle E=mc^{2}}"><semantics><mrow><mi>E</mi></mrow><annotation encoding="application/x-tex">E=mc^{2}</annotation></semantics></math></span><img class="mwe-math-fallback-image-inline" alt="E=mc^{2}" src="/formula.svg"></span>
+            <p>see <del>old</del> and <s>gone</s></p>
+            <ul><li><input type="checkbox" checked> Done</li><li><input type="checkbox"> Later</li></ul>
+            <p>Note<sup class="footnote-ref"><a href="#fn1" id="fnref1">[1]</a></sup> and <a href="#cite_note-2"><span>[</span>2<span>]</span></a></p>
+            <section class="footnotes"><ol><li id="fn1" role="doc-endnote"><p>The note.</p><a href="#fnref1" class="footnote-backref">↩</a></li></ol></section>
+            <p>之后</p>
+        </body></html>"##;
+        let mut cfg = CrawlerRunConfig::default();
+        cfg.word_count_threshold = 0;
+        let md = HtmlProcessor.process(&page_of(html), &cfg).markdown.raw;
+        assert!(md.contains("$E=mc^2$"), "{md}");
+        assert!(md.contains("$$") && md.contains("\\frac{1}{2}"), "{md}");
+        assert!(md.contains("$a^2+b^2$"), "{md}");
+        assert_eq!(md.matches("$E=mc^{2}$").count(), 1, "{md}");
+        assert!(!md.contains("!["), "{md}");
+        assert!(!md.contains(">12<") && !md.contains("12"), "{md}");
+        assert!(md.contains("~~old~~") && md.contains("~~gone~~"), "{md}");
+        assert!(md.contains("[x]") && md.contains("Done"), "{md}");
+        assert!(md.contains("[ ]") && md.contains("Later"), "{md}");
+        assert!(md.contains("[^1]"), "{md}");
+        assert!(md.contains("[^1]: The note."), "{md}");
+        assert!(md.contains("[2]("), "{md}");
+        assert!(!md.contains("fnref"), "{md}");
+        assert!(md.contains("之后"), "{md}");
+    }
+
+    #[test]
+    fn markdown_keeps_common_extensions() {
+        let html = r##"<html><body>
+            <p>Press <kbd>Ctrl</kbd>+<kbd>C</kbd>, <mark>this</mark>, and <ins>new</ins>.</p>
+            <p><abbr title="Hypertext Transfer Protocol">HTTP</abbr> <q>hello</q> <cite>Book</cite> <var>x</var></p>
+            <dl><dt>Term</dt><dd>Means this.</dd></dl>
+            <figure><img src="/pic.png" alt="pic"><figcaption>A caption</figcaption></figure>
+            <iframe src="https://example.com/embed" title="Demo"></iframe>
+            <video><source src="/clip.mp4"></video>
+            <div class="markdown-alert markdown-alert-warning"><p class="markdown-alert-title">Warning</p><p>Be careful.</p></div>
+            <details><summary>More</summary><p>Hidden fact.</p></details>
+            <p><ruby>漢<rp>(</rp><rt>かん</rt><rp>)</rp>字<rt>じ</rt></ruby></p>
+            <p><span class="spoiler">secret</span> <time datetime="2024-03-01">March</time></p>
+            <img class="emoji" alt="🎉" src="/e.png">
+            <p>正文还在</p>
+        </body></html>"##;
+        let mut cfg = CrawlerRunConfig::default();
+        cfg.word_count_threshold = 0;
+        let md = HtmlProcessor.process(&page_of(html), &cfg).markdown.raw;
+        assert!(
+            md.contains("<kbd>Ctrl</kbd>") && md.contains("<kbd>C</kbd>"),
+            "{md}"
+        );
+        assert!(
+            md.contains("<mark>this</mark>") && md.contains("<ins>new</ins>"),
+            "{md}"
+        );
+        assert!(md.contains("HTTP (Hypertext Transfer Protocol)"), "{md}");
+        assert!(
+            md.contains("\"hello\"") && md.contains("*Book*") && md.contains("*x*"),
+            "{md}"
+        );
+        assert!(
+            md.contains("<dt>Term</dt>") && md.contains("<dd>Means this.</dd>"),
+            "{md}"
+        );
+        assert!(md.contains("![pic](https://example.com/pic.png)"), "{md}");
+        assert!(md.contains("*A caption*"), "{md}");
+        assert!(md.contains("[Demo](https://example.com/embed)"), "{md}");
+        assert!(
+            md.contains("[clip.mp4](https://example.com/clip.mp4)"),
+            "{md}"
+        );
+        assert!(md.contains("> [!WARNING]"), "{md}");
+        assert!(md.contains("> Be careful."), "{md}");
+        assert!(!md.contains("> Warning"), "{md}");
+        assert!(
+            md.contains("<summary>More</summary>") && md.contains("Hidden fact."),
+            "{md}"
+        );
+        assert!(
+            md.contains("<rt>かん</rt>") && md.contains("<rt>じ</rt>"),
+            "{md}"
+        );
+        assert!(!md.contains("（かん）"), "{md}");
+        assert!(
+            md.contains("<summary>spoiler</summary>") && md.contains("secret"),
+            "{md}"
+        );
+        assert!(md.contains("March (2024-03-01)"), "{md}");
+        assert!(md.contains('🎉'), "{md}");
+        assert!(!md.contains("/e.png"), "{md}");
+        assert!(md.contains("正文还在"), "{md}");
+    }
+
+    #[test]
+    fn markdown_uses_github_forms() {
+        let html = r##"<html><body>
+            <p><a href="https://example.com/docs">https://example.com/docs</a></p>
+            <p><a href="mailto:dev@example.com">dev@example.com</a></p>
+            <p><a href="https://www.example.com/guide">www.example.com/guide</a></p>
+            <p><a href="https://github.com/octocat">@octocat</a></p>
+            <p><a href="https://github.com/octocat">The Octocat</a></p>
+            <p><a href="https://github.com/orgs/octo/teams/dev">@octo/dev</a></p>
+            <p><a href="https://github.com/octo/hello/issues/12">#12</a></p>
+            <p><a href="https://github.com/octo/hello/commit/abcdef1">abcdef1</a></p>
+            <p><a href="https://en.wikipedia.org/wiki/Water#cite_note-2">[2]</a></p>
+            <table>
+              <tr><th align="left">L</th><th align="center">C</th><th align="right">R</th></tr>
+              <tr><td>a</td><td>b</td><td>c</td></tr>
+            </table>
+            <div class="markdown-alert markdown-alert-note"><p>FYI.</p></div>
+            <div class="markdown-alert markdown-alert-tip"><p>Try this.</p></div>
+            <div class="markdown-alert markdown-alert-important"><p>Read this.</p></div>
+            <div class="markdown-alert markdown-alert-caution"><p>Stop.</p></div>
+            <p><g-emoji alias="tada">🎉</g-emoji> H<sup>th</sup></p>
+            <pre class="mermaid"><code>graph TD
+A-->B</code></pre>
+            <img src="/pic.png" alt="pic" title="A picture">
+            <p>正文还在</p>
+        </body></html>"##;
+        let mut cfg = CrawlerRunConfig::default();
+        cfg.word_count_threshold = 0;
+        let md = HtmlProcessor.process(&page_of(html), &cfg).markdown.raw;
+        assert!(md.contains("https://example.com/docs"), "{md}");
+        assert!(!md.contains("[https://example.com/docs]"), "{md}");
+        assert!(md.contains("dev@example.com"), "{md}");
+        assert!(!md.contains("mailto:"), "{md}");
+        assert!(md.contains("www.example.com/guide"), "{md}");
+        assert!(!md.contains("[www.example.com/guide]"), "{md}");
+        assert!(md.contains("@octocat"), "{md}");
+        assert!(!md.contains("[@octocat]"), "{md}");
+        assert!(
+            md.contains("[The Octocat](https://github.com/octocat)"),
+            "{md}"
+        );
+        assert!(md.contains("@octo/dev"), "{md}");
+        assert!(!md.contains("teams/dev"), "{md}");
+        assert!(md.contains("octo/hello#12"), "{md}");
+        assert!(!md.contains("/issues/12"), "{md}");
+        assert!(md.contains("octo/hello@abcdef1"), "{md}");
+        assert!(!md.contains("/commit/abcdef1"), "{md}");
+        assert!(md.contains("[2]("), "{md}");
+        assert!(!md.contains("[^2]"), "{md}");
+        assert!(
+            md.lines().any(|line| {
+                let cells: Vec<&str> = line
+                    .trim()
+                    .trim_matches('|')
+                    .split('|')
+                    .map(str::trim)
+                    .collect();
+                cells.as_slice() == [":---", ":---:", "---:"]
+            }),
+            "{md}"
+        );
+        assert!(md.contains("> [!NOTE]") && md.contains("> FYI."), "{md}");
+        assert!(
+            md.contains("> [!TIP]") && md.contains("> Try this."),
+            "{md}"
+        );
+        assert!(
+            md.contains("> [!IMPORTANT]") && md.contains("> Read this."),
+            "{md}"
+        );
+        assert!(
+            md.contains("> [!CAUTION]") && md.contains("> Stop."),
+            "{md}"
+        );
+        assert!(md.contains(":tada:"), "{md}");
+        assert!(md.contains("<sup>th</sup>"), "{md}");
+        assert!(md.contains("```mermaid"), "{md}");
+        assert!(md.contains("A-->B"), "{md}");
+        assert!(
+            md.contains("![pic](https://example.com/pic.png \"A picture\")"),
+            "{md}"
+        );
+        assert!(md.contains("正文还在"), "{md}");
+    }
+
+    #[test]
+    fn github_repository_markdown_keeps_code_and_file_links() {
+        let html = r#"<html><body><nav role="navigation">Sign in</nav>
+            <script type="application/json">{"refInfo":{"name":"main"},"path":"src/main.rs","rawLines":["fn main() {","    let v: Vec<String> = vec![];","}"]}</script>
+            <p>Star this repository</p></body></html>"#;
+        let page = FetchedPage {
+            url: "https://github.com/octo/hello/blob/main/src/main.rs".into(),
+            final_url: "https://github.com/octo/hello/blob/main/src/main.rs".into(),
+            status: 200,
+            body: html.as_bytes().to_vec(),
+            ..FetchedPage::default()
+        };
+        let processed = HtmlProcessor.process(&page, &CrawlerRunConfig::default());
+        let md = &processed.markdown.raw;
+        assert!(md.contains("```rust"), "{md}");
+        assert!(md.contains("Vec<String>"), "{md}");
+        assert!(!md.contains("Sign in"), "{md}");
+        assert!(!md.contains("Star this repository"), "{md}");
+        assert_eq!(processed.markdown.fit, processed.markdown.raw);
     }
 
     fn page_of(html: &str) -> FetchedPage {
