@@ -499,6 +499,106 @@
       "systemControls": []
     },
     {
+      "name": "browser",
+      "image": "123456789012.dkr.ecr.ap-northeast-1.amazonaws.com/crawl4rs-browser@sha256:8fac941495f2522e3aa37e8f01343c3268852c447e7b0e188c60103d165f3a0a",
+      "cpu": 0,
+      "memoryReservation": 512,
+      "portMappings": [],
+      "essential": true,
+      "entryPoint": [
+        "/bin/sh",
+        "-c"
+      ],
+      "command": [
+        "i=0; while [ $i -lt 90 ]; do crawl4rs-worker serve --bind 127.0.0.1:8084 && exit 0; i=$((i+1)); sleep 2; done; exit 1"
+      ],
+      "environment": [
+        {
+          "name": "CRAWL4RS_TIKV_PD",
+          "value": "crawl4rs-pd-0.crawl4rs-pd:2379"
+        },
+        {
+          "name": "CRAWL4RS_DATA",
+          "value": "/var/lib/crawl4rs"
+        },
+        {
+          "name": "CRAWL4RS_ROLE",
+          "value": "fetch"
+        },
+        {
+          "name": "CRAWL4RS_WORKER_ROLE",
+          "value": "browser"
+        },
+        {
+          "name": "CRAWL4RS_REPLICA_ID",
+          "value": "browser-0"
+        },
+        {
+          "name": "CRAWL4RS_PARTITIONS",
+          "value": "256"
+        },
+        {
+          "name": "CRAWL4RS_CHROME_NO_SANDBOX",
+          "value": "1"
+        },
+        {
+          "name": "CRAWL4RS_BROWSERS",
+          "value": "1"
+        },
+        {
+          "name": "RUST_LOG",
+          "value": "info,tikv_client=warn,h2=warn"
+        }
+      ],
+      "mountPoints": [
+        {
+          "sourceVolume": "worker",
+          "containerPath": "/var/lib/crawl4rs",
+          "readOnly": false
+        }
+      ],
+      "volumesFrom": [],
+      "secrets": [
+        {
+          "name": "CRAWL4RS_INTERNAL_TOKEN",
+          "valueFrom": "arn:aws:ssm:ap-northeast-1:123456789012:parameter/crawl4rs/internal-token"
+        }
+      ],
+      "dependsOn": [
+        {
+          "containerName": "tikv",
+          "condition": "START"
+        }
+      ],
+      "workingDirectory": "/var/lib/crawl4rs",
+      "extraHosts": [
+        {
+          "hostname": "crawl4rs-pd-0.crawl4rs-pd",
+          "ipAddress": "127.0.0.1"
+        },
+        {
+          "hostname": "crawl4rs-tikv-0.crawl4rs-tikv",
+          "ipAddress": "127.0.0.1"
+        }
+      ],
+      "ulimits": [
+        {
+          "name": "nofile",
+          "softLimit": 1048576,
+          "hardLimit": 1048576
+        }
+      ],
+      "logConfiguration": {
+        "logDriver": "awslogs",
+        "options": {
+          "awslogs-group": "/ecs/crawl4rs",
+          "awslogs-region": "ap-northeast-1",
+          "awslogs-stream-prefix": "crawl4rs"
+        }
+      },
+      "systemControls": []
+    },
+    {
       "name": "gateway",
       "image": "123456789012.dkr.ecr.ap-northeast-1.amazonaws.com/crawl4rs-gateway@sha256:00b97554b6e2dd8c62aea4ec579e7cd5be028d48b58bebd64696b4d74a9c18a4",
       "cpu": 0,
