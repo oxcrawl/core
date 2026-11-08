@@ -316,6 +316,13 @@ mod tests {
         assert!(header.webhook_result.is_none());
         let events = service.events_after(&crawl_id, 0).await.unwrap();
         assert!(events.iter().any(|event| event.kind == "done"));
+        let page = events
+            .iter()
+            .find(|event| event.kind == "page")
+            .expect("page event");
+        assert!(page.body.get("page_seq").is_some());
+        assert!(page.body.get("card").is_none());
+        assert!(page.body.get("markdown").is_none());
         assert_eq!(
             service.header(&crawl_id).await.unwrap().unwrap().status,
             "done"

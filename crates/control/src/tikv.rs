@@ -9,7 +9,7 @@
 
 use crate::error::ControlError;
 use crate::frontier::{
-    Frontier, FrontierItem, HeldClaim, PARTITIONS, RateRow, claim_needs_refresh, classify_claims,
+    Frontier, FrontierItem, HeldClaim, RateRow, claim_needs_refresh, classify_claims, partitions,
     item_lane, take_token, unix_ms,
 };
 use crate::job::{
@@ -612,6 +612,21 @@ impl Frontier for TikvStore {
         Ok(batch)
     }
 
+    async fn heartbeat(&self, replica: &str, lane: &str) -> Result<(), ControlError> {
+        let replica = replica.to_string();
+        let lane = lane.to_string();
+        state_txn!(self, txn, {
+            let now = unix_ms();
+            txn_put(
+                &mut txn,
+                &live_key(&lane, &replica),
+                &serde_json::to_vec(&now).unwrap_or_default(),
+            )
+            .await?;
+            Ok(())
+        })
+    }
+
     async fn claim(&self, replica: &str, lane: &str) -> Result<Vec<u32>, ControlError> {
         let replica = replica.to_string();
         let lane = lane.to_string();
@@ -634,14 +649,8 @@ impl Frontier for TikvStore {
                     others += 1;
                 }
             }
-            txn_put(
-                &mut txn,
-                &live_key(&lane, &replica),
-                &serde_json::to_vec(&now).unwrap_or_default(),
-            )
-            .await?;
             let claim_pairs =
-                scan_prefix(&mut txn, &format!("c4/claim/{lane}/"), PARTITIONS).await?;
+                scan_prefix(&mut txn, &format!("c4/claim/{lane}/"), partitions()).await?;
             let mut held = Vec::new();
             for pair in claim_pairs {
                 let key = key_text(pair.key());
@@ -687,6 +696,30 @@ impl Frontier for TikvStore {
             let mut owned = plan.keep;
             owned.extend(plan.take);
             Ok(owned)
+        })
+    }
+
+    async fn signal_work(&self, lane: &str) -> Result<(), ControlError> {
+        let lane = lane.to_string();
+        state_txn!(self, txn, {
+            let now = unix_ms().max(1);
+            txn_put(
+                &mut txn,
+                &wake_key(&lane),
+                &serde_json::to_vec(&now).unwrap_or_default(),
+            )
+            .await?;
+            Ok(())
+        })
+    }
+
+    async fn wake_epoch(&self, lane: &str) -> Result<u64, ControlError> {
+        let lane = lane.to_string();
+        state_txn!(self, txn, {
+            let Some(bytes) = txn_get(&mut txn, &wake_key(&lane)).await? else {
+                return Ok(0);
+            };
+            Ok(serde_json::from_slice::<u64>(&bytes).unwrap_or(0))
         })
     }
 
@@ -1235,6 +1268,10 @@ fn claim_key(lane: &str, partition: u32) -> String {
 
 fn live_key(lane: &str, replica: &str) -> String {
     format!("c4/live/{lane}/{replica}")
+}
+
+fn wake_key(lane: &str) -> String {
+    format!("c4/wake/{lane}")
 }
 
 fn rate_key(host: &str) -> String {

@@ -5,22 +5,42 @@ use crate::error::ControlError;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 use xxhash_rust::xxh3::xxh3_64;
 
-/// Logical partitions. Replica count stays below this so a new pod can take a share.
+/// Default logical partitions. Override with `CRAWL4RS_PARTITIONS` (cluster-wide).
+/// Keep this at least about `2 × fetch_replicas` so a new pod can take a share.
 pub const PARTITIONS: u32 = 256;
 /// How long a partition claim or replica heartbeat stays valid.
 pub const CLAIM_MS: u64 = 15_000;
 /// Rewrite a kept claim only after this much of [`CLAIM_MS`] has elapsed.
 pub const CLAIM_REFRESH_MS: u64 = 5_000;
+/// Shortest interval between live-key heartbeats.
+pub const LIVE_REFRESH_MS: u64 = 3_000;
 const TOKEN_MILLI: i64 = 1_000;
+
+/// Runtime partition count. All replicas must agree; changing it requires an empty frontier.
+pub fn partitions() -> u32 {
+    static N: OnceLock<u32> = OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("CRAWL4RS_PARTITIONS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .filter(|n| *n >= 1)
+            .unwrap_or(PARTITIONS)
+    })
+}
 
 /// True when a kept partition claim should be rewritten to refresh its lease.
 pub fn claim_needs_refresh(now: u64, at_ms: u64) -> bool {
     now.saturating_sub(at_ms) >= CLAIM_REFRESH_MS
+}
+
+/// True when a live heartbeat should be rewritten.
+pub fn live_needs_refresh(now: u64, at_ms: u64) -> bool {
+    now.saturating_sub(at_ms) >= LIVE_REFRESH_MS
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -30,7 +50,7 @@ pub struct FrontierItem {
     pub tenant: String,
     pub url: String,
     pub host: String,
-    /// Partition index in `0..PARTITIONS`. Any replica that currently holds the claim may pull it.
+    /// Partition index in `0..partitions()`. Any replica that currently holds the claim may pull it.
     pub shard: u32,
     pub attempt: u32,
     #[serde(default)]
@@ -54,7 +74,7 @@ pub fn partition_of(host: &str) -> u32 {
     } else {
         crawl4rs_core::registrable_host(host)
     };
-    (xxh3_64(name.as_bytes()) % u64::from(PARTITIONS)) as u32
+    (xxh3_64(name.as_bytes()) % u64::from(partitions())) as u32
 }
 
 pub fn unix_ms() -> u64 {
@@ -80,19 +100,20 @@ pub struct ClaimPlan {
 
 /// `others` is the number of live replicas in this lane besides the caller.
 pub fn plan_claims(owned: &[u32], free: &[u32], others: usize) -> ClaimPlan {
+    let parts = partitions();
     let live = others.saturating_add(1).max(1);
-    let target = (PARTITIONS as usize).div_ceil(live);
+    let target = (parts as usize).div_ceil(live);
     let mut owned: Vec<u32> = owned
         .iter()
         .copied()
-        .filter(|part| *part < PARTITIONS)
+        .filter(|part| *part < parts)
         .collect();
     owned.sort_unstable();
     owned.dedup();
     let mut free: Vec<u32> = free
         .iter()
         .copied()
-        .filter(|part| *part < PARTITIONS)
+        .filter(|part| *part < parts)
         .collect();
     free.sort_unstable();
     free.dedup();
@@ -116,10 +137,11 @@ pub fn plan_claims(owned: &[u32], free: &[u32], others: usize) -> ClaimPlan {
 /// Split live claims into what this replica should hold. Expired claims are free.
 /// A live owner hides an older claim for the same partition.
 pub fn classify_claims(now: u64, replica: &str, claims: &[HeldClaim], others: usize) -> ClaimPlan {
+    let parts = partitions();
     let mut live_self = HashSet::new();
     let mut live_other = HashSet::new();
     for claim in claims {
-        if claim.partition >= PARTITIONS || claim.replica.is_empty() {
+        if claim.partition >= parts || claim.replica.is_empty() {
             continue;
         }
         if now.saturating_sub(claim.at_ms) >= CLAIM_MS {
@@ -133,7 +155,7 @@ pub fn classify_claims(now: u64, replica: &str, claims: &[HeldClaim], others: us
     }
     let mut owned = Vec::new();
     let mut free = Vec::new();
-    for part in 0..PARTITIONS {
+    for part in 0..parts {
         if live_self.contains(&part) {
             owned.push(part);
         } else if !live_other.contains(&part) {
@@ -180,11 +202,22 @@ pub trait Frontier: Send + Sync {
         limit: usize,
     ) -> Result<Vec<FrontierItem>, ControlError>;
     async fn ack(&self, id: &str) -> Result<(), ControlError>;
-    /// Heartbeat this replica and take or release partitions in `lane`.
+    /// Refresh this replica's live key without rescanning claims.
+    async fn heartbeat(&self, replica: &str, lane: &str) -> Result<(), ControlError>;
+    /// Take or release partitions in `lane`. Does not rewrite the live key.
     async fn claim(&self, replica: &str, lane: &str) -> Result<Vec<u32>, ControlError>;
+    /// Bump the lane wake epoch so idle fetchers can notice new work.
+    async fn signal_work(&self, lane: &str) -> Result<(), ControlError>;
+    /// Current wake epoch for `lane` (0 when unset).
+    async fn wake_epoch(&self, lane: &str) -> Result<u64, ControlError>;
     async fn enqueue_many(&self, items: Vec<FrontierItem>) -> Result<(), ControlError> {
+        let mut lanes = HashSet::new();
         for item in items {
+            lanes.insert(item_lane(&item).to_string());
             self.enqueue(item).await?;
+        }
+        for lane in lanes {
+            self.signal_work(&lane).await?;
         }
         Ok(())
     }
@@ -203,6 +236,7 @@ struct MemoryClaim {
 struct MemoryMeta {
     presence: HashMap<(String, String), u64>,
     claims: Vec<MemoryClaim>,
+    wake: HashMap<String, u64>,
 }
 
 /// Single-process frontier. Interactive calls never enqueue unless the caller opts into [`Self::cluster`].
@@ -221,6 +255,7 @@ impl MemoryFrontier {
             meta: Mutex::new(MemoryMeta {
                 presence: HashMap::new(),
                 claims: Vec::new(),
+                wake: HashMap::new(),
             }),
             distributed: false,
         }
@@ -234,6 +269,7 @@ impl MemoryFrontier {
             meta: Mutex::new(MemoryMeta {
                 presence: HashMap::new(),
                 claims: Vec::new(),
+                wake: HashMap::new(),
             }),
             distributed: true,
         }
@@ -315,7 +351,7 @@ impl Frontier for MemoryFrontier {
         Ok(())
     }
 
-    async fn claim(&self, replica: &str, lane: &str) -> Result<Vec<u32>, ControlError> {
+    async fn heartbeat(&self, replica: &str, lane: &str) -> Result<(), ControlError> {
         let mut meta = self
             .meta
             .lock()
@@ -323,6 +359,17 @@ impl Frontier for MemoryFrontier {
         let now = unix_ms();
         meta.presence
             .insert((lane.to_string(), replica.to_string()), now);
+        meta.presence
+            .retain(|_, at| now.saturating_sub(*at) < CLAIM_MS);
+        Ok(())
+    }
+
+    async fn claim(&self, replica: &str, lane: &str) -> Result<Vec<u32>, ControlError> {
+        let mut meta = self
+            .meta
+            .lock()
+            .map_err(|_| ControlError::msg("frontier lock poisoned"))?;
+        let now = unix_ms();
         meta.presence
             .retain(|_, at| now.saturating_sub(*at) < CLAIM_MS);
         let others = meta
@@ -396,6 +443,24 @@ impl Frontier for MemoryFrontier {
         Ok(held)
     }
 
+    async fn signal_work(&self, lane: &str) -> Result<(), ControlError> {
+        let mut meta = self
+            .meta
+            .lock()
+            .map_err(|_| ControlError::msg("frontier lock poisoned"))?;
+        let now = unix_ms().max(1);
+        meta.wake.insert(lane.to_string(), now);
+        Ok(())
+    }
+
+    async fn wake_epoch(&self, lane: &str) -> Result<u64, ControlError> {
+        let meta = self
+            .meta
+            .lock()
+            .map_err(|_| ControlError::msg("frontier lock poisoned"))?;
+        Ok(meta.wake.get(lane).copied().unwrap_or(0))
+    }
+
     fn is_distributed(&self) -> bool {
         self.distributed
     }
@@ -464,15 +529,27 @@ mod tests {
 
     #[test]
     fn a_second_replica_takes_half_once_the_first_releases() {
-        let all: Vec<u32> = (0..PARTITIONS).collect();
+        let parts = partitions();
+        let all: Vec<u32> = (0..parts).collect();
         let first = plan_claims(&[], &all, 0);
-        assert_eq!(first.take.len(), PARTITIONS as usize);
+        assert_eq!(first.take.len(), parts as usize);
         assert!(first.release.is_empty());
         let shrink = plan_claims(&first.take, &[], 1);
-        assert_eq!(shrink.keep.len(), (PARTITIONS as usize) / 2);
-        assert_eq!(shrink.release.len(), (PARTITIONS as usize) / 2);
+        assert_eq!(shrink.keep.len(), (parts as usize) / 2);
+        assert_eq!(shrink.release.len(), (parts as usize) / 2);
         let second = plan_claims(&[], &shrink.release, 1);
-        assert_eq!(second.take.len(), (PARTITIONS as usize) / 2);
+        assert_eq!(second.take.len(), (parts as usize) / 2);
+    }
+
+    #[tokio::test]
+    async fn heartbeat_and_claim_are_separate_and_wake_bumps() {
+        let frontier = MemoryFrontier::cluster();
+        frontier.heartbeat("a", "http").await.unwrap();
+        let owned = frontier.claim("a", "http").await.unwrap();
+        assert_eq!(owned.len(), partitions() as usize);
+        assert_eq!(frontier.wake_epoch("http").await.unwrap(), 0);
+        frontier.signal_work("http").await.unwrap();
+        assert!(frontier.wake_epoch("http").await.unwrap() > 0);
     }
 
     #[test]

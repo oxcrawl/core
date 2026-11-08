@@ -2,7 +2,7 @@
 //! Without that variable the test returns immediately so CI does not need a cluster.
 
 use crawl4rs_control::{
-    CrawlHeader, Frontier, FrontierItem, JobStore, PARTITIONS, TikvStore, partition_of,
+    CrawlHeader, Frontier, FrontierItem, JobStore, TikvStore, partition_of, partitions,
 };
 use std::collections::HashSet;
 
@@ -22,13 +22,21 @@ async fn claim_splits_and_one_host_budget_is_shared() {
     let replica_b = format!("live-b-{stamp}");
     let lane = "http";
 
+    store
+        .heartbeat(&replica_a, lane)
+        .await
+        .expect("first heartbeat");
     let first = store.claim(&replica_a, lane).await.expect("first claim");
     assert_eq!(
         first.len(),
-        PARTITIONS as usize,
+        partitions() as usize,
         "one replica holds every partition"
     );
 
+    store
+        .heartbeat(&replica_b, lane)
+        .await
+        .expect("second heartbeat");
     let waiting = store
         .claim(&replica_b, lane)
         .await
@@ -46,10 +54,10 @@ async fn claim_splits_and_one_host_budget_is_shared() {
         .claim(&replica_b, lane)
         .await
         .expect("new replica takes half");
-    assert_eq!(held_a.len(), (PARTITIONS as usize) / 2, "owner keeps half");
+    assert_eq!(held_a.len(), (partitions() as usize) / 2, "owner keeps half");
     assert_eq!(
         held_b.len(),
-        (PARTITIONS as usize) / 2,
+        (partitions() as usize) / 2,
         "new replica takes half"
     );
     let set_a: HashSet<u32> = held_a.iter().copied().collect();
@@ -58,7 +66,7 @@ async fn claim_splits_and_one_host_budget_is_shared() {
         set_a.is_disjoint(&set_b),
         "replicas must not share a partition"
     );
-    assert_eq!(set_a.len() + set_b.len(), PARTITIONS as usize);
+    assert_eq!(set_a.len() + set_b.len(), partitions() as usize);
 
     let host = format!("{stamp}.test");
     let partition = partition_of(&host);

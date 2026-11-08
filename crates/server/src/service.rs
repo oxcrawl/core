@@ -3,8 +3,8 @@
 
 use crawl4rs::Crawler;
 use crawl4rs_control::{
-    BlobStore, CrawlEvent, CrawlHeader, CrawlProgress, CrawlSummary, Frontier, FrontierItem,
-    JobStore, StoredPage, partition_of,
+    BlobStore, CLAIM_REFRESH_MS, CrawlEvent, CrawlHeader, CrawlProgress, CrawlSummary, Frontier,
+    FrontierItem, JobStore, LIVE_REFRESH_MS, StoredPage, partition_of,
 };
 use crawl4rs_core::{
     ArtifactRef, ChangeTracking, CrawlResult, CrawlerRunConfig, FetchMode, LinkSet, PageDocument,
@@ -59,6 +59,15 @@ pub struct CrawlService {
     pub webhook_secret: Option<String>,
     observer: Arc<dyn PageObserver>,
     wakes: Arc<Mutex<HashMap<String, Arc<Notify>>>>,
+    /// Same-process admit→fetch wake. Cross-replica uses TiKV `c4/wake/{lane}`.
+    frontier_notify: Arc<Notify>,
+}
+
+struct LaneDrain {
+    owned: Vec<u32>,
+    next_live_ms: u64,
+    next_claim_ms: u64,
+    wake_epoch: u64,
 }
 
 #[derive(Debug)]
@@ -91,7 +100,12 @@ impl CrawlService {
             webhook_secret,
             observer: Arc::new(NopObserver),
             wakes: Arc::new(Mutex::new(HashMap::new())),
+            frontier_notify: Arc::new(Notify::new()),
         }
+    }
+
+    fn kick_frontier(&self) {
+        self.frontier_notify.notify_waiters();
     }
 
     pub fn set_observer(&mut self, observer: Arc<dyn PageObserver>) {
@@ -224,6 +238,7 @@ impl CrawlService {
                     .await;
                 return Err(err.to_string());
             }
+            self.kick_frontier();
             self.emit(
                 &id,
                 "started",
@@ -343,44 +358,83 @@ impl CrawlService {
         Ok(Some((header.status, results)))
     }
 
-    /// Claims partitions for this replica and fetches whatever they hold.
-    /// A shutdown signal stops new claims. The batch already in flight finishes first.
+    /// Heartbeats, claims on a timer, and pulls owned partitions.
+    /// Idle waits on same-process notify / wake epoch / 2s safety net — not a 200ms claim loop.
     pub async fn drain_frontier(
         self: Arc<Self>,
         replica: String,
         mut shutdown: tokio::sync::watch::Receiver<bool>,
     ) {
+        let mut lanes: HashMap<String, LaneDrain> = HashMap::new();
+        for lane in self.role.lanes() {
+            lanes.insert(
+                lane.to_string(),
+                LaneDrain {
+                    owned: Vec::new(),
+                    next_live_ms: 0,
+                    next_claim_ms: 0,
+                    wake_epoch: 0,
+                },
+            );
+        }
         loop {
             if *shutdown.borrow() {
                 break;
             }
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
             let mut pulled = false;
-            for lane in self.role.lanes() {
+            for &lane in self.role.lanes() {
                 if *shutdown.borrow() {
                     break;
                 }
-                let partitions = match self.frontier.claim(&replica, lane).await {
-                    Ok(partitions) => partitions,
-                    Err(err) => {
-                        tracing::debug!(%err, "frontier claim");
-                        Vec::new()
-                    }
+                let Some(state) = lanes.get_mut(lane) else {
+                    continue;
                 };
-                if partitions.is_empty() {
+                if let Ok(epoch) = self.frontier.wake_epoch(lane).await {
+                    if epoch > state.wake_epoch {
+                        state.wake_epoch = epoch;
+                        // New work may sit on free partitions; rebalance soon.
+                        state.next_claim_ms = 0;
+                    }
+                }
+                if now_ms >= state.next_live_ms {
+                    if let Err(err) = self.frontier.heartbeat(&replica, lane).await {
+                        tracing::debug!(%err, "frontier heartbeat");
+                    }
+                    state.next_live_ms = now_ms.saturating_add(LIVE_REFRESH_MS);
+                }
+                if now_ms >= state.next_claim_ms || state.owned.is_empty() {
+                    match self.frontier.claim(&replica, lane).await {
+                        Ok(partitions) => {
+                            state.owned = partitions;
+                            state.next_claim_ms = now_ms.saturating_add(CLAIM_REFRESH_MS);
+                        }
+                        Err(err) => {
+                            tracing::debug!(%err, "frontier claim");
+                            state.next_claim_ms = now_ms.saturating_add(CLAIM_REFRESH_MS);
+                        }
+                    }
+                }
+                if state.owned.is_empty() {
                     continue;
                 }
-                if self.drain_once(&partitions, lane).await {
+                if self.drain_once(&state.owned, lane).await {
                     pulled = true;
                 }
             }
             if *shutdown.borrow() {
                 break;
             }
-            if !pulled {
-                tokio::select! {
-                    _ = shutdown.changed() => {}
-                    _ = tokio::time::sleep(Duration::from_millis(200)) => {}
-                }
+            if pulled {
+                continue;
+            }
+            tokio::select! {
+                _ = shutdown.changed() => {}
+                _ = self.frontier_notify.notified() => {}
+                _ = tokio::time::sleep(Duration::from_secs(2)) => {}
             }
         }
     }
@@ -504,6 +558,8 @@ impl CrawlService {
             next.lane = "browser".to_string();
             match self.frontier.enqueue(next).await {
                 Ok(()) => {
+                    let _ = self.frontier.signal_work("browser").await;
+                    self.kick_frontier();
                     if let Err(err) = self.jobs.release_item(&item.crawl_id, &item.id).await {
                         tracing::debug!(%err, "release escalated item");
                     }
@@ -517,7 +573,14 @@ impl CrawlService {
         if retryable(&result, item.attempt) {
             let mut again = item.clone();
             again.attempt += 1;
+            let lane = if again.lane == "browser" {
+                "browser"
+            } else {
+                "http"
+            };
             if self.frontier.enqueue(again).await.is_ok() {
+                let _ = self.frontier.signal_work(lane).await;
+                self.kick_frontier();
                 return;
             }
         }
@@ -546,10 +609,13 @@ impl CrawlService {
                 lane,
                 item.depth + 1,
             );
-            if let Err(err) = self.frontier.enqueue_many(items.clone()).await {
-                tracing::debug!(%err, "enqueue children");
-                for child in items {
-                    self.complete_item(&item.crawl_id, &child.id).await;
+            match self.frontier.enqueue_many(items.clone()).await {
+                Ok(()) => self.kick_frontier(),
+                Err(err) => {
+                    tracing::debug!(%err, "enqueue children");
+                    for child in items {
+                        self.complete_item(&item.crawl_id, &child.id).await;
+                    }
                 }
             }
         }
@@ -623,10 +689,28 @@ impl CrawlService {
     async fn persist_page(&self, crawl_id: &str, tenant: &str, mut document: PageDocument) {
         self.offload_page_bodies(tenant, &mut document).await;
         let body = serde_json::to_value(&document).unwrap_or(Value::Null);
-        if let Err(err) = self.jobs.append_page(crawl_id, &body).await {
-            tracing::debug!(%err, "append page");
-        }
-        self.emit(crawl_id, "page", body).await;
+        let page_seq = match self.jobs.append_page(crawl_id, &body).await {
+            Ok(seq) => seq,
+            Err(err) => {
+                tracing::debug!(%err, "append page");
+                0
+            }
+        };
+        // Events stay tiny: pages + hydrate carry the document.
+        self.emit(
+            crawl_id,
+            "page",
+            json!({
+                "page_seq": page_seq,
+                "url": document.card.url,
+                "final_url": document.card.final_url,
+                "title": document.card.title,
+                "success": document.card.success,
+                "status_code": document.card.status_code,
+                "artifacts": document.artifacts,
+            }),
+        )
+        .await;
     }
 
     async fn offload_page_bodies(&self, tenant: &str, document: &mut PageDocument) {
@@ -926,10 +1010,13 @@ impl CrawlService {
         if let Ok(accepted) = self.jobs.reserve(crawl_id, &urls).await {
             let lane = lane_of(&spec.config);
             let items = self.seed_items(crawl_id, tenant, &accepted, lane, 0);
-            if let Err(err) = self.frontier.enqueue_many(items.clone()).await {
-                tracing::debug!(%err, "enqueue sitemap");
-                for child in items {
-                    self.complete_item(crawl_id, &child.id).await;
+            match self.frontier.enqueue_many(items.clone()).await {
+                Ok(()) => self.kick_frontier(),
+                Err(err) => {
+                    tracing::debug!(%err, "enqueue sitemap");
+                    for child in items {
+                        self.complete_item(crawl_id, &child.id).await;
+                    }
                 }
             }
         }
