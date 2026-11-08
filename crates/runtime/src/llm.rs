@@ -20,6 +20,9 @@ pub struct LlmSettings {
     pub attempts: u32,
     pub base_delay: Duration,
     pub factor: f32,
+    /// Longest one request may take. Without it a provider that stops answering holds the
+    /// page for as long as the connection stays open.
+    pub request_timeout: Duration,
 }
 
 impl LlmSettings {
@@ -57,6 +60,12 @@ impl LlmSettings {
             attempts: 3,
             base_delay: Duration::from_secs(2),
             factor: 2.0,
+            request_timeout: std::env::var("CRAWL4RS_LLM_TIMEOUT_SECS")
+                .ok()
+                .and_then(|value| value.parse::<u64>().ok())
+                .filter(|secs| *secs > 0)
+                .map(Duration::from_secs)
+                .unwrap_or(Duration::from_secs(60)),
         })
     }
 }
@@ -97,7 +106,18 @@ impl LlmClient for OpenAiLlm {
         let attempts = self.settings.attempts.max(1);
         let mut last = CrawlError::Other("llm request failed".into());
         for attempt in 0..attempts {
-            match self.once(&url, &payload).await {
+            let outcome = tokio::time::timeout(
+                self.settings.request_timeout,
+                self.once(&url, &payload),
+            )
+            .await
+            .unwrap_or_else(|_| {
+                Err(CrawlError::Other(format!(
+                    "llm request timed out after {}s",
+                    self.settings.request_timeout.as_secs_f32()
+                )))
+            });
+            match outcome {
                 Ok(text) => return Ok(text),
                 Err(err) => {
                     last = err;
@@ -163,3 +183,36 @@ pub fn llm_from_env() -> ArcDyn {
 }
 
 pub type ArcDyn = std::sync::Arc<dyn LlmClient>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_provider_that_never_answers_times_out() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Accept the connection and then say nothing.
+        let held = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            drop(socket);
+        });
+        let llm = OpenAiLlm::new(LlmSettings {
+            provider: "openai/test".into(),
+            api_token: String::new(),
+            base_url: format!("http://{addr}"),
+            model: "test".into(),
+            temperature: 0.0,
+            attempts: 1,
+            base_delay: Duration::from_millis(1),
+            factor: 1.0,
+            request_timeout: Duration::from_millis(150),
+        });
+        let started = std::time::Instant::now();
+        let err = llm.complete("hello").await.unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        held.abort();
+    }
+}

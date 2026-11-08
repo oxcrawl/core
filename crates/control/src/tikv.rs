@@ -9,26 +9,45 @@
 
 use crate::error::ControlError;
 use crate::frontier::{
-    Frontier, FrontierItem, HeldClaim, RateRow, claim_needs_refresh, classify_claims, partitions,
-    item_lane, take_token, unix_ms,
+    Frontier, FrontierItem, HeldClaim, LEASE_MS, RateRow, claim_needs_refresh, classify_claims,
+    item_lane, partitions, take_token, unix_ms,
 };
 use crate::job::{
-    CrawlEvent, CrawlHeader, CrawlProgress, CrawlSummary, ItemFinish, JobStore, StoredPage,
+    CrawlEvent, CrawlHeader, CrawlProgress, CrawlSummary, ItemFinish, JobStore, PageWrite,
+    StoredPage,
 };
 use crate::ledger::{UsageLedger, today};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use tikv_client::{Key, Transaction, TransactionClient};
 use xxhash_rust::xxh3::xxh3_64;
 
-const LEASE_MS: u64 = 180_000;
+/// Items written by one `enqueue_many` transaction.
+const ENQUEUE_BATCH: usize = 128;
+/// Keys removed by one transaction while deleting a crawl. Keeps each commit small.
+const DELETE_BATCH: u32 = 512;
+/// Windows `pull_partition` reads from one partition before it gives up.
+const QUEUE_SCANS: usize = 16;
+
+/// Wait before retrying a conflicted transaction: exponential, capped, with jitter so
+/// replicas that collided on one key do not collide again together.
+fn conflict_backoff(attempt: u32) -> std::time::Duration {
+    let base = (4u64 << attempt.min(6)).min(200);
+    let jitter = u64::from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0),
+    ) % base.max(1);
+    std::time::Duration::from_millis(base + jitter)
+}
 
 macro_rules! state_txn {
     ($self:expr, $txn:ident, $body:block) => {{
         let mut last = ControlError::msg("tikv write conflict");
         let mut done = None;
-        for _ in 0..8 {
+        for attempt in 0..8u32 {
             let mut $txn = $self
                 .client
                 .begin_optimistic()
@@ -44,6 +63,7 @@ macro_rules! state_txn {
                     Err(err) if conflicted(&err) => {
                         let _ = $txn.rollback().await;
                         last = ControlError::msg(err.to_string());
+                        tokio::time::sleep(conflict_backoff(attempt)).await;
                     }
                     Err(err) => {
                         let _ = $txn.rollback().await;
@@ -268,6 +288,34 @@ impl JobStore for TikvStore {
         })
     }
 
+    async fn append_page_once(
+        &self,
+        crawl_id: &str,
+        item_id: &str,
+        body: &serde_json::Value,
+    ) -> Result<PageWrite, ControlError> {
+        let crawl_id = crawl_id.to_string();
+        let item_id = item_id.to_string();
+        let body = body.to_string();
+        state_txn!(self, txn, {
+            if get_row(&mut txn, &crawl_id).await?.is_none() {
+                return Err(ControlError::msg("missing crawl"));
+            }
+            let marker = page_item_key(&crawl_id, &item_id);
+            if let Some(bytes) = txn_get(&mut txn, &marker).await? {
+                let seq = serde_json::from_slice::<i64>(&bytes).unwrap_or(0);
+                return Ok(PageWrite {
+                    seq,
+                    created: false,
+                });
+            }
+            let seq = bump_seq(&mut txn, &page_seq_key(&crawl_id), |row| row.page_seq).await?;
+            txn_put(&mut txn, &page_key(&crawl_id, seq), body.as_bytes()).await?;
+            put_seq(&mut txn, &marker, seq).await?;
+            Ok(PageWrite { seq, created: true })
+        })
+    }
+
     async fn list_pages(
         &self,
         crawl_id: &str,
@@ -470,7 +518,7 @@ impl JobStore for TikvStore {
     async fn tenant_crawl_ids(&self, tenant: &str) -> Result<Vec<String>, ControlError> {
         let prefix = format!("c4/t/{:016x}/", xxh3_64(tenant.as_bytes()));
         state_txn!(self, txn, {
-            let pairs = scan_prefix(&mut txn, &prefix, 1024).await?;
+            let pairs = scan_all(&mut txn, &prefix).await?;
             let mut ids = Vec::new();
             for pair in pairs {
                 if let Ok(id) = String::from_utf8(pair.value().to_vec()) {
@@ -483,34 +531,42 @@ impl JobStore for TikvStore {
 
     async fn delete_crawl(&self, id: &str) -> Result<(), ControlError> {
         let id = id.to_string();
+        let Some(row) = state_txn!(self, txn, { get_row(&mut txn, &id).await })? else {
+            return Ok(());
+        };
+        // A crawl can hold far more keys than one transaction should write, so the bulk
+        // prefixes go in batches. The header goes last: a failed delete can be retried.
+        for prefix in [
+            format!("c4/p/{id}/"),
+            format!("c4/pi/{id}/"),
+            format!("c4/e/{id}/"),
+            format!("c4/s/{id}/"),
+            format!("c4/d/{id}/"),
+        ] {
+            self.delete_prefix_batched(&prefix).await?;
+        }
+        self.delete_frontier_batched(&id).await?;
         state_txn!(self, txn, {
-            if let Some(row) = get_row(&mut txn, &id).await? {
-                if let Some(key) = &row.idempotency_key {
-                    txn.delete(idem_key(&row.tenant, key))
-                        .await
-                        .map_err(|err| ControlError::msg(err.to_string()))?;
-                }
-                txn.delete(tenant_index_key(&row.tenant, &id))
-                    .await
-                    .map_err(|err| ControlError::msg(err.to_string()))?;
-                delete_prefix(&mut txn, &format!("c4/p/{id}/")).await?;
-                delete_prefix(&mut txn, &format!("c4/e/{id}/")).await?;
-                delete_prefix(&mut txn, &format!("c4/s/{id}/")).await?;
-                delete_prefix(&mut txn, &format!("c4/d/{id}/")).await?;
-                delete_frontier(&mut txn, &id).await?;
-                txn.delete(counter_key(&id))
-                    .await
-                    .map_err(|err| ControlError::msg(err.to_string()))?;
-                txn.delete(page_seq_key(&id))
-                    .await
-                    .map_err(|err| ControlError::msg(err.to_string()))?;
-                txn.delete(event_seq_key(&id))
-                    .await
-                    .map_err(|err| ControlError::msg(err.to_string()))?;
-                txn.delete(format!("c4/c/{id}"))
+            if let Some(key) = &row.idempotency_key {
+                txn.delete(idem_key(&row.tenant, key))
                     .await
                     .map_err(|err| ControlError::msg(err.to_string()))?;
             }
+            txn.delete(tenant_index_key(&row.tenant, &id))
+                .await
+                .map_err(|err| ControlError::msg(err.to_string()))?;
+            txn.delete(counter_key(&id))
+                .await
+                .map_err(|err| ControlError::msg(err.to_string()))?;
+            txn.delete(page_seq_key(&id))
+                .await
+                .map_err(|err| ControlError::msg(err.to_string()))?;
+            txn.delete(event_seq_key(&id))
+                .await
+                .map_err(|err| ControlError::msg(err.to_string()))?;
+            txn.delete(format!("c4/c/{id}"))
+                .await
+                .map_err(|err| ControlError::msg(err.to_string()))?;
             Ok(())
         })
     }
@@ -566,13 +622,8 @@ impl JobStore for TikvStore {
 
 #[async_trait]
 impl Frontier for TikvStore {
-    async fn enqueue(&self, mut item: FrontierItem) -> Result<(), ControlError> {
-        if item.id.is_empty() {
-            item.id = uuid::Uuid::new_v4().to_string();
-        }
-        if item.lane.is_empty() {
-            item.lane = "http".to_string();
-        }
+    async fn enqueue(&self, item: FrontierItem) -> Result<(), ControlError> {
+        let item = ready_item(item);
         state_txn!(self, txn, {
             let bytes =
                 serde_json::to_vec(&item).map_err(|err| ControlError::msg(err.to_string()))?;
@@ -589,6 +640,55 @@ impl Frontier for TikvStore {
             )
             .await?;
             Ok(())
+        })
+    }
+
+    /// One transaction per [`ENQUEUE_BATCH`] items instead of one per item. A failure part
+    /// way leaves earlier chunks queued; callers close every child on error, and a child that
+    /// runs anyway is skipped because its item is already finished.
+    async fn enqueue_many(&self, items: Vec<FrontierItem>) -> Result<(), ControlError> {
+        let items: Vec<FrontierItem> = items.into_iter().map(ready_item).collect();
+        let lanes: HashSet<String> = items
+            .iter()
+            .map(|item| item_lane(item).to_string())
+            .collect();
+        for chunk in items.chunks(ENQUEUE_BATCH) {
+            state_txn!(self, txn, {
+                for item in chunk {
+                    let bytes = serde_json::to_vec(item)
+                        .map_err(|err| ControlError::msg(err.to_string()))?;
+                    let key = queue_key(item);
+                    txn_put(&mut txn, &key, &bytes).await?;
+                    put_frontier_ref(
+                        &mut txn,
+                        &item.crawl_id,
+                        &item.id,
+                        &FrontierRef { key, ack: None },
+                    )
+                    .await?;
+                }
+                Ok(())
+            })?;
+        }
+        for lane in lanes {
+            self.signal_work(&lane).await?;
+        }
+        Ok(())
+    }
+
+    async fn renew(&self, item: &FrontierItem) -> Result<(), ControlError> {
+        let key = lease_key(item.shard, &item.id);
+        state_txn!(self, txn, {
+            let Some(bytes) = txn_get(&mut txn, &key).await? else {
+                return Ok(());
+            };
+            let Ok(mut lease) = serde_json::from_slice::<Lease>(&bytes) else {
+                return Ok(());
+            };
+            lease.at_ms = unix_ms();
+            let bytes =
+                serde_json::to_vec(&lease).map_err(|err| ControlError::msg(err.to_string()))?;
+            txn_put(&mut txn, &key, &bytes).await
         })
     }
 
@@ -794,6 +894,7 @@ impl TikvStore {
                     continue;
                 }
                 lease.at_ms = now;
+                lease.item.redelivered = lease.item.redelivered.saturating_add(1);
                 let bytes =
                     serde_json::to_vec(&lease).map_err(|err| ControlError::msg(err.to_string()))?;
                 txn_put(&mut txn, &key_text(pair.key()), &bytes).await?;
@@ -810,59 +911,82 @@ impl TikvStore {
                 batch.push(lease.item);
             }
             if batch.len() < limit {
-                let queued = scan_prefix(
-                    &mut txn,
-                    &format!("c4/f/{partition:010}/{lane}/"),
-                    limit.saturating_mul(4).max(8) as u32,
-                )
-                .await?;
-                for pair in queued {
-                    if batch.len() >= limit {
+                let lane_prefix = format!("c4/f/{partition:010}/{lane}/");
+                let end = prefix_end(&lane_prefix);
+                let window = limit.saturating_mul(4).max(8) as u32;
+                let mut start = lane_prefix.clone();
+                'scan: for _ in 0..QUEUE_SCANS {
+                    let pairs = txn
+                        .scan(Key::from(start.clone())..Key::from(end.clone()), window)
+                        .await
+                        .map_err(|err| ControlError::msg(err.to_string()))?
+                        .collect::<Vec<_>>();
+                    if pairs.is_empty() {
                         break;
                     }
-                    let Ok(item) = serde_json::from_slice::<FrontierItem>(pair.value()) else {
-                        continue;
-                    };
-                    if item_lane(&item) != lane {
-                        continue;
+                    let full = pairs.len() as u32 >= window;
+                    let mut last = String::new();
+                    for pair in pairs {
+                        if batch.len() >= limit {
+                            break 'scan;
+                        }
+                        last = key_text(pair.key());
+                        let Ok(item) = serde_json::from_slice::<FrontierItem>(pair.value()) else {
+                            continue;
+                        };
+                        if item_lane(&item) != lane {
+                            continue;
+                        }
+                        if !host_allowed(&mut txn, &mut budgets, &mut dirty, &item.host, now, rps)
+                            .await?
+                        {
+                            // Keys sort by host, so one throttled site would fill the window
+                            // and hide every other host behind it. Step over its whole run.
+                            start = prefix_end(&format!(
+                                "{lane_prefix}{}/",
+                                host_segment(&item.host)
+                            ));
+                            continue 'scan;
+                        }
+                        txn.delete(last.clone())
+                            .await
+                            .map_err(|err| ControlError::msg(err.to_string()))?;
+                        let lease = Lease {
+                            item: item.clone(),
+                            at_ms: now,
+                        };
+                        let bytes = serde_json::to_vec(&lease)
+                            .map_err(|err| ControlError::msg(err.to_string()))?;
+                        let lease = lease_key(partition, &item.id);
+                        txn_put(&mut txn, &lease, &bytes).await?;
+                        let ack = AckRef {
+                            shard: partition,
+                            crawl_id: item.crawl_id.clone(),
+                        };
+                        txn_put(
+                            &mut txn,
+                            &ack_key(&item.id),
+                            &serde_json::to_vec(&ack).unwrap_or_default(),
+                        )
+                        .await?;
+                        put_frontier_ref(
+                            &mut txn,
+                            &item.crawl_id,
+                            &item.id,
+                            &FrontierRef {
+                                key: lease,
+                                ack: Some(ack_key(&item.id)),
+                            },
+                        )
+                        .await?;
+                        batch.push(item);
                     }
-                    if !host_allowed(&mut txn, &mut budgets, &mut dirty, &item.host, now, rps)
-                        .await?
-                    {
-                        continue;
+                    if !full {
+                        break;
                     }
-                    txn.delete(key_text(pair.key()))
-                        .await
-                        .map_err(|err| ControlError::msg(err.to_string()))?;
-                    let lease = Lease {
-                        item: item.clone(),
-                        at_ms: now,
-                    };
-                    let bytes = serde_json::to_vec(&lease)
-                        .map_err(|err| ControlError::msg(err.to_string()))?;
-                    let lease = lease_key(partition, &item.id);
-                    txn_put(&mut txn, &lease, &bytes).await?;
-                    let ack = AckRef {
-                        shard: partition,
-                        crawl_id: item.crawl_id.clone(),
-                    };
-                    txn_put(
-                        &mut txn,
-                        &ack_key(&item.id),
-                        &serde_json::to_vec(&ack).unwrap_or_default(),
-                    )
-                    .await?;
-                    put_frontier_ref(
-                        &mut txn,
-                        &item.crawl_id,
-                        &item.id,
-                        &FrontierRef {
-                            key: lease,
-                            ack: Some(ack_key(&item.id)),
-                        },
-                    )
-                    .await?;
-                    batch.push(item);
+                    let mut next = last.into_bytes();
+                    next.push(0);
+                    start = String::from_utf8(next).unwrap_or_else(|_| format!("{lane_prefix}~"));
                 }
             }
             for (key, row) in dirty {
@@ -934,10 +1058,7 @@ impl UsageLedger for TikvStore {
 
     async fn delete_tenant(&self, tenant: &str) -> Result<(), ControlError> {
         let prefix = format!("c4/u/{:016x}/", xxh3_64(tenant.as_bytes()));
-        state_txn!(self, txn, {
-            delete_prefix(&mut txn, &prefix).await?;
-            Ok(())
-        })
+        self.delete_prefix_batched(&prefix).await
     }
 }
 
@@ -1093,6 +1214,35 @@ async fn scan_prefix(
     Ok(pairs.collect())
 }
 
+/// Every pair under `prefix`, read in windows. For small indexes only; bulk data is deleted in batches.
+async fn scan_all(
+    txn: &mut Transaction,
+    prefix: &str,
+) -> Result<Vec<tikv_client::KvPair>, ControlError> {
+    const WINDOW: u32 = 1024;
+    let end = prefix_end(prefix);
+    let mut start = prefix.to_string();
+    let mut all = Vec::new();
+    loop {
+        let pairs = txn
+            .scan(Key::from(start.clone())..Key::from(end.clone()), WINDOW)
+            .await
+            .map_err(|err| ControlError::msg(err.to_string()))?
+            .collect::<Vec<_>>();
+        let count = pairs.len() as u32;
+        let last = pairs.last().map(|pair| key_text(pair.key()));
+        all.extend(pairs);
+        match last {
+            Some(last) if count >= WINDOW => {
+                let mut next = last.into_bytes();
+                next.push(0);
+                start = String::from_utf8(next).unwrap_or_else(|_| format!("{prefix}~"));
+            }
+            _ => return Ok(all),
+        }
+    }
+}
+
 fn usage_key(tenant: &str, day: &str) -> String {
     format!("c4/u/{:016x}/{day}", xxh3_64(tenant.as_bytes()))
 }
@@ -1103,16 +1253,6 @@ struct UsageRow {
     browser_pages: i64,
     artifact_bytes: i64,
     llm_calls: i64,
-}
-
-async fn delete_prefix(txn: &mut Transaction, prefix: &str) -> Result<(), ControlError> {
-    let pairs = scan_prefix(txn, prefix, 1024).await?;
-    for pair in pairs {
-        txn.delete(key_text(pair.key()))
-            .await
-            .map_err(|err| ControlError::msg(err.to_string()))?;
-    }
-    Ok(())
 }
 
 fn prefix_end(prefix: &str) -> String {
@@ -1150,28 +1290,34 @@ fn tenant_index_key(tenant: &str, id: &str) -> String {
     format!("c4/t/{:016x}/{id}", xxh3_64(tenant.as_bytes()))
 }
 
-async fn delete_frontier(txn: &mut Transaction, crawl_id: &str) -> Result<(), ControlError> {
-    let prefix = format!("c4/x/{crawl_id}/");
-    let pairs = scan_prefix(txn, &prefix, 1024).await?;
-    if !pairs.is_empty() {
-        for pair in pairs {
-            if let Ok(refer) = serde_json::from_slice::<FrontierRef>(pair.value()) {
-                txn.delete(refer.key)
-                    .await
-                    .map_err(|err| ControlError::msg(err.to_string()))?;
-                if let Some(ack) = refer.ack {
-                    txn.delete(ack)
-                        .await
-                        .map_err(|err| ControlError::msg(err.to_string()))?;
-                }
-            }
-            txn.delete(key_text(pair.key()))
+/// Removes up to `limit` frontier entries of one crawl. Returns how many index rows it saw.
+async fn delete_frontier_index(
+    txn: &mut Transaction,
+    crawl_id: &str,
+    limit: u32,
+) -> Result<u32, ControlError> {
+    let pairs = scan_prefix(txn, &format!("c4/x/{crawl_id}/"), limit).await?;
+    let seen = pairs.len() as u32;
+    for pair in pairs {
+        if let Ok(refer) = serde_json::from_slice::<FrontierRef>(pair.value()) {
+            txn.delete(refer.key)
                 .await
                 .map_err(|err| ControlError::msg(err.to_string()))?;
+            if let Some(ack) = refer.ack {
+                txn.delete(ack)
+                    .await
+                    .map_err(|err| ControlError::msg(err.to_string()))?;
+            }
         }
-        return Ok(());
+        txn.delete(key_text(pair.key()))
+            .await
+            .map_err(|err| ControlError::msg(err.to_string()))?;
     }
-    // Legacy crawls written before the per-crawl index.
+    Ok(seen)
+}
+
+/// Crawls written before the per-crawl index have no `c4/x` rows; find their items by value.
+async fn delete_frontier_legacy(txn: &mut Transaction, crawl_id: &str) -> Result<(), ControlError> {
     for prefix in ["c4/f/", "c4/w/"] {
         let end = prefix_end(prefix);
         let mut start = prefix.to_string();
@@ -1202,6 +1348,44 @@ async fn delete_frontier(txn: &mut Transaction, crawl_id: &str) -> Result<(), Co
         }
     }
     Ok(())
+}
+
+impl TikvStore {
+    /// Deletes every key under `prefix`, [`DELETE_BATCH`] per transaction.
+    async fn delete_prefix_batched(&self, prefix: &str) -> Result<(), ControlError> {
+        loop {
+            let removed = state_txn!(self, txn, {
+                let pairs = scan_prefix(&mut txn, prefix, DELETE_BATCH).await?;
+                let count = pairs.len() as u32;
+                for pair in pairs {
+                    txn.delete(key_text(pair.key()))
+                        .await
+                        .map_err(|err| ControlError::msg(err.to_string()))?;
+                }
+                Ok(count)
+            })?;
+            if removed < DELETE_BATCH {
+                return Ok(());
+            }
+        }
+    }
+
+    async fn delete_frontier_batched(&self, crawl_id: &str) -> Result<(), ControlError> {
+        let mut indexed = false;
+        loop {
+            let seen = state_txn!(self, txn, {
+                delete_frontier_index(&mut txn, crawl_id, DELETE_BATCH).await
+            })?;
+            indexed |= seen > 0;
+            if seen < DELETE_BATCH {
+                break;
+            }
+        }
+        if !indexed {
+            state_txn!(self, txn, { delete_frontier_legacy(&mut txn, crawl_id).await })?;
+        }
+        Ok(())
+    }
 }
 
 fn frontier_belongs(value: &[u8], crawl_id: &str) -> bool {
@@ -1248,18 +1432,37 @@ fn frontier_index_key(crawl_id: &str, item_id: &str) -> String {
     format!("c4/x/{crawl_id}/{item_id}")
 }
 
-fn queue_key(item: &FrontierItem) -> String {
-    let host = if item.host.is_empty() {
+/// The host part of a queue key. Everything `queue_key` writes for one host shares it.
+fn host_segment(host: &str) -> String {
+    if host.is_empty() {
         "_".into()
     } else {
-        item.host.replace('/', "_")
-    };
+        host.replace('/', "_")
+    }
+}
+
+fn queue_key(item: &FrontierItem) -> String {
     format!(
-        "c4/f/{:010}/{}/{host}/{}",
+        "c4/f/{:010}/{}/{}/{}",
         item.shard,
         item_lane(item),
+        host_segment(&item.host),
         item.id
     )
+}
+
+fn ready_item(mut item: FrontierItem) -> FrontierItem {
+    if item.id.is_empty() {
+        item.id = uuid::Uuid::new_v4().to_string();
+    }
+    if item.lane.is_empty() {
+        item.lane = "http".to_string();
+    }
+    item
+}
+
+fn page_item_key(crawl_id: &str, item_id: &str) -> String {
+    format!("c4/pi/{crawl_id}/{item_id}")
 }
 
 fn claim_key(lane: &str, partition: u32) -> String {
@@ -1325,5 +1528,51 @@ mod tests {
         let (legacy_shard, legacy_crawl) = parse_ack(b"12");
         assert_eq!(legacy_shard, 12);
         assert!(legacy_crawl.is_empty());
+    }
+
+    fn queued(host: &str, id: &str) -> FrontierItem {
+        FrontierItem {
+            id: id.into(),
+            crawl_id: "c1".into(),
+            tenant: "acme".into(),
+            url: format!("https://{host}/{id}"),
+            host: host.into(),
+            shard: 3,
+            attempt: 0,
+            depth: 0,
+            lane: "http".into(),
+            redelivered: 0,
+        }
+    }
+
+    #[test]
+    fn skipping_a_host_lands_on_the_next_one() {
+        let lane = "c4/f/0000000003/http/";
+        let skip = prefix_end(&format!("{lane}{}/", host_segment("a.example")));
+        let same_host = queue_key(&queued("a.example", "zzz"));
+        let next_host = queue_key(&queued("b.example", "aaa"));
+        assert!(same_host < skip, "every key of the skipped host sorts before the cursor");
+        assert!(next_host >= skip, "the next host is still ahead of the cursor");
+        let empty = queue_key(&queued("", "x"));
+        assert!(empty.starts_with(&format!("{lane}_/")));
+    }
+
+    #[test]
+    fn conflict_backoff_grows_and_stays_bounded() {
+        for attempt in 0..20 {
+            let wait = conflict_backoff(attempt);
+            assert!(wait.as_millis() >= 4);
+            assert!(wait.as_millis() < 400, "capped at 2x the 200ms base");
+        }
+        assert!(conflict_backoff(0).as_millis() < 8);
+    }
+
+    #[test]
+    fn a_ready_item_gets_an_id_and_a_lane() {
+        let mut item = queued("a.example", "");
+        item.lane.clear();
+        let item = ready_item(item);
+        assert!(!item.id.is_empty());
+        assert_eq!(item.lane, "http");
     }
 }

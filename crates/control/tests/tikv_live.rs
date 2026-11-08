@@ -113,6 +113,7 @@ async fn claim_splits_and_one_host_budget_is_shared() {
                 attempt: 0,
                 depth: 0,
                 lane: lane.into(),
+                redelivered: 0,
             })
             .await
             .expect("enqueue");
