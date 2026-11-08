@@ -513,15 +513,23 @@
       ],
       "environment": [
         {
-          "name": "CRAWL4RS_WORKER_URL",
+          "name": "OXCRAWL_WEB_ORIGIN",
+          "value": "https://oxcrawl.com"
+        },
+        {
+          "name": "OXCRAWL_WORKER_URL",
           "value": "http://127.0.0.1:8081"
         },
         {
-          "name": "CRAWL4RS_ADMIN_EMAIL",
+          "name": "OXCRAWL_MCP_ALLOWED_HOSTS",
+          "value": "oxcrawl.com"
+        },
+        {
+          "name": "OXCRAWL_ADMIN_EMAIL",
           "value": "admin@crawl4rs.local"
         },
         {
-          "name": "CRAWL4RS_PUBLIC",
+          "name": "OXCRAWL_PUBLIC",
           "value": "1"
         }
       ],
@@ -529,19 +537,19 @@
       "volumesFrom": [],
       "secrets": [
         {
-          "name": "CRAWL4RS_INTERNAL_TOKEN",
+          "name": "OXCRAWL_INTERNAL_TOKEN",
           "valueFrom": "arn:aws:ssm:ap-northeast-1:123456789012:parameter/crawl4rs/internal-token"
         },
         {
-          "name": "CRAWL4AI_API_TOKEN",
+          "name": "OXCRAWL_API_TOKEN",
           "valueFrom": "arn:aws:ssm:ap-northeast-1:123456789012:parameter/crawl4rs/api-token"
         },
         {
-          "name": "CRAWL4RS_DATABASE_URL",
+          "name": "OXCRAWL_DATABASE_URL",
           "valueFrom": "arn:aws:ssm:ap-northeast-1:123456789012:parameter/crawl4rs/database-url"
         },
         {
-          "name": "CRAWL4RS_ADMIN_PASSWORD",
+          "name": "OXCRAWL_ADMIN_PASSWORD",
           "valueFrom": "arn:aws:ssm:ap-northeast-1:123456789012:parameter/crawl4rs/admin-password"
         }
       ],
