@@ -52,7 +52,26 @@ pub fn probe() -> bool {
     )
 }
 
+/// True when the negotiated suite can be handed to kernel TLS (AES-GCM only).
+pub fn cipher_supported(tls: &rustls::ClientConnection) -> bool {
+    let Some(suite) = tls.negotiated_cipher_suite() else {
+        return false;
+    };
+    matches!(
+        suite.suite(),
+        rustls::CipherSuite::TLS13_AES_128_GCM_SHA256
+            | rustls::CipherSuite::TLS13_AES_256_GCM_SHA384
+            | rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
+            | rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384
+            | rustls::CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
+            | rustls::CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384
+    )
+}
+
 pub fn take_offload(fd: RawFd, tls: rustls::ClientConnection) -> io::Result<()> {
+    if !cipher_supported(&tls) {
+        return Err(io::Error::other("ktls does not offload this cipher"));
+    }
     let secrets = tls
         .dangerous_extract_secrets()
         .map_err(|err| io::Error::other(err.to_string()))?;

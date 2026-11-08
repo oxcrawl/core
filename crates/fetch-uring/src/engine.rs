@@ -537,6 +537,16 @@ fn shard_main(id: usize, rx: Receiver<Job>, wake: RawFd, sqpoll: bool, tls: Arc<
     advise_large(shard.buffers.as_mut_ptr(), shard.buffers.len());
     shard.zc_send = setup_send_buffers(&mut shard);
     advise_large(shard.send_slab.as_mut_ptr(), shard.send_slab.len());
+    tracing::info!(
+        shard = id,
+        sqpoll,
+        provided = shard.provided,
+        zc_send = shard.zc_send,
+        host_cap = host_cap(),
+        streams = streams_per_conn(),
+        ktls = std::env::var("CRAWL4RS_KTLS").ok().as_deref() == Some("1"),
+        "uring shard ready"
+    );
     arm_wake(&mut shard);
     arm_timeout(&mut shard);
     loop {
@@ -620,7 +630,10 @@ fn enable_napi(ring: &IoUring) {
         .set_busy_poll_timeout(50)
         .set_prefer_busy_poll(true)
         .set_tracking(types::NapiTracking::Dynamic);
-    let _ = ring.submitter().register_napi(&mut napi);
+    match ring.submitter().register_napi(&mut napi) {
+        Ok(()) => tracing::info!("io_uring napi busy-poll enabled"),
+        Err(err) => tracing::warn!(%err, "io_uring napi busy-poll unavailable"),
+    }
 }
 
 fn advise_large(ptr: *mut u8, len: usize) {
@@ -2005,6 +2018,15 @@ fn maybe_ktls(shard: &mut Shard, slot: u32) -> bool {
     {
         return false;
     }
+    // `dangerous_extract_secrets` is one-way. Skip ciphers kTLS cannot take so
+    // the rustls session stays usable on ChaCha / unknown suites.
+    if !conn
+        .tls
+        .as_ref()
+        .is_some_and(crate::ktls::cipher_supported)
+    {
+        return false;
+    }
     let alpn_h2 = conn.tls.as_ref().and_then(|tls| tls.alpn_protocol()) == Some(b"h2");
     let fd = conn.fd;
     let Some(tls) = conn.tls.take() else {
@@ -2022,6 +2044,7 @@ fn maybe_ktls(shard: &mut Shard, slot: u32) -> bool {
             false
         }
         Err(err) => {
+            tracing::debug!(%err, "ktls offload failed after secret extract");
             fail(shard, slot, err);
             true
         }

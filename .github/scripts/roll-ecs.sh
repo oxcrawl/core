@@ -92,6 +92,8 @@ task_arn=$(aws ecs describe-services \
   --query 'services[0].taskDefinition' \
   --output text)
 
+# Roll every crawl4rs worker role that shares this image: admit, fetch-*, or
+# a legacy single "worker" container.
 aws ecs describe-task-definition \
   --region "$AWS_REGION" \
   --task-definition "$task_arn" \
@@ -99,11 +101,25 @@ aws ecs describe-task-definition \
   --output json \
   | jq --arg name "$ECS_CONTAINER" --arg image "$IMAGE" '
       del(.taskDefinitionArn, .revision, .status, .requiresAttributes, .compatibilities, .registeredAt, .registeredBy, .deregisteredAt)
-      | .containerDefinitions |= map(if .name == $name then .image = $image else . end)
+      | .containerDefinitions |= map(
+          if (.name == $name)
+             or (.name == "admit")
+             or (.name | startswith("fetch-"))
+             or (.name == "worker")
+          then .image = $image
+          else .
+          end
+        )
     ' > "$WORKDIR/task.json"
 
-if ! jq -e --arg name "$ECS_CONTAINER" 'any(.containerDefinitions[]; .name == $name)' "$WORKDIR/task.json" >/dev/null; then
-  echo "container ${ECS_CONTAINER} is not in the task definition" >&2
+if ! jq -e '
+      any(.containerDefinitions[];
+        .name == "admit"
+        or (.name | startswith("fetch-"))
+        or .name == "worker"
+      )
+    ' "$WORKDIR/task.json" >/dev/null; then
+  echo "no admit/fetch/worker container in the task definition" >&2
   exit 1
 fi
 
