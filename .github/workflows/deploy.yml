@@ -1,7 +1,6 @@
 name: Deploy
 
-# A tag is the image tag. This publishes the worker and the browser image.
-# Only the worker runs in ECS. The browser image is pushed and left unused.
+# A tag is the worker image tag. Publish the browser image separately.
 # The service is one task, so a roll restarts pd, tikv, postgres, the worker,
 # the gateway, and the site together. Host volumes keep their data.
 on:
@@ -34,26 +33,34 @@ jobs:
       - name: Check the tag
         run: |
           [[ "${GITHUB_REF_NAME}" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]
+      - name: Check deployment tools
+        run: |
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.local/bin:$PATH"
+          command -v aws
+          command -v podman
+          command -v jq
       - uses: aws-actions/configure-aws-credentials@v6
         with:
           role-to-assume: ${{ env.ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
+      - name: Build worker image
+        run: |
+          set -euo pipefail
+          export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+          podman build --format docker -f Dockerfile -t "$ECR_REGISTRY/crawl4rs:$GITHUB_REF_NAME" .
       - id: image
-        name: Build and push
+        name: Push worker image
         run: |
           set -euo pipefail
           export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
           export REGISTRY_AUTH_FILE="${RUNNER_TEMP}/containers-auth.json"
           aws ecr get-login-password --region "$AWS_REGION" \
             | podman login --username AWS --password-stdin "$ECR_REGISTRY"
-          tag="$GITHUB_REF_NAME"
-          podman build --format docker -f Dockerfile -t "$ECR_REGISTRY/crawl4rs:$tag" .
-          podman build --format docker -f Dockerfile.browser -t "$ECR_REGISTRY/crawl4rs-browser:$tag" .
-          podman push "$ECR_REGISTRY/crawl4rs:$tag"
-          podman push "$ECR_REGISTRY/crawl4rs-browser:$tag"
+          podman push "$ECR_REGISTRY/crawl4rs:$GITHUB_REF_NAME"
           digest=$(aws ecr describe-images \
             --repository-name crawl4rs \
-            --image-ids "imageTag=${tag}" \
+            --image-ids "imageTag=${GITHUB_REF_NAME}" \
             --query 'imageDetails[0].imageDigest' \
             --output text)
           echo "image=${ECR_REGISTRY}/crawl4rs@${digest}" >> "$GITHUB_OUTPUT"
@@ -70,6 +77,12 @@ jobs:
       IMAGE: ${{ needs.push.outputs.image }}
     steps:
       - uses: actions/checkout@v7
+      - name: Check deployment tools
+        run: |
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.local/bin:$PATH"
+          command -v aws
+          command -v jq
       - uses: aws-actions/configure-aws-credentials@v6
         with:
           role-to-assume: ${{ env.ROLE_ARN }}

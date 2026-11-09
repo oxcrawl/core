@@ -24,4 +24,5 @@ uuid = { workspace = true }
 [dev-dependencies]
 crawl4rs-extract = { workspace = true }
 crawl4rs-html = { workspace = true }
+rusqlite = { workspace = true }
 tempfile = { workspace = true }

@@ -6,14 +6,18 @@ RUN apt-get update \
 ARG CARGO_BUILD_JOBS=4
 ENV CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}
 COPY . .
-RUN cargo build --release --locked -p crawl4rs-cli
+RUN --mount=type=cache,id=crawl4rs-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=crawl4rs-cargo-git,target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=cache,id=crawl4rs-cargo-target,target=/src/target,sharing=locked \
+    cargo build --release --locked -p crawl4rs-cli \
+    && install -D target/release/oxcrawl-worker /out/oxcrawl-worker
 
 FROM debian:trixie-slim
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /var/lib/crawl4rs
-COPY --from=build /src/target/release/oxcrawl-worker /usr/local/bin/oxcrawl-worker
+COPY --from=build /out/oxcrawl-worker /usr/local/bin/oxcrawl-worker
 ENV OXCRAWL_DATA=/var/lib/crawl4rs
 WORKDIR /var/lib/crawl4rs
 EXPOSE 8080
