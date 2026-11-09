@@ -865,6 +865,27 @@ impl Frontier for TikvStore {
         })
     }
 
+    async fn renew(&self, id: &str) -> Result<bool, ControlError> {
+        let id = id.to_string();
+        state_txn!(self, txn, {
+            let Some(bytes) = txn_get(&mut txn, &ack_key(&id)).await? else {
+                return Ok(false);
+            };
+            let (shard, _) = parse_ack(&bytes);
+            let key = lease_key(shard, &id);
+            let Some(bytes) = txn_get(&mut txn, &key).await? else {
+                return Ok(false);
+            };
+            let mut lease: Lease = serde_json::from_slice(&bytes)
+                .map_err(|err| ControlError::msg(err.to_string()))?;
+            lease.at_ms = unix_ms();
+            let bytes =
+                serde_json::to_vec(&lease).map_err(|err| ControlError::msg(err.to_string()))?;
+            txn_put(&mut txn, &key, &bytes).await?;
+            Ok(true)
+        })
+    }
+
     fn is_distributed(&self) -> bool {
         true
     }
