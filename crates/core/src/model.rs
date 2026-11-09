@@ -558,8 +558,7 @@ fn trim_ascii_start(body: &[u8]) -> &[u8] {
 
 /// Why this response cannot be used. A real article is not blocked just because
 /// it mentions captcha, and a 403 that still carries the page is kept.
-/// 429, challenge pages, short block pages, and body-less shells are failures
-/// so the caller can impersonate or render them. A long article stays usable.
+/// 429, challenge pages, short block pages, and body-less shells are failures.
 pub fn block_reason(status: u16, body: &[u8]) -> Option<&'static str> {
     if status == 429 {
         return Some("HTTP 429 Too Many Requests");
@@ -577,6 +576,27 @@ pub fn block_reason(status: u16, body: &[u8]) -> Option<&'static str> {
         return None;
     }
     Some("Near-empty content")
+}
+
+/// Whether a response is an explicit access challenge or anti-bot block.
+/// This classification prevents automatic retry and alternate fetch paths.
+pub fn access_restriction_reason(
+    status: u16,
+    headers: &[(String, String)],
+    body: &[u8],
+) -> Option<&'static str> {
+    if header_value(headers, "cf-mitigated")
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("challenge"))
+    {
+        return Some("Cloudflare challenge response");
+    }
+    if let Some(reason) = challenge_reason(body).or_else(|| short_page_reason(body)) {
+        return Some(reason);
+    }
+    if matches!(status, 401 | 403) && !usable_content(body) {
+        return Some("HTTP access denied");
+    }
+    None
 }
 
 const SHORT_PAGE_BYTES: usize = 10_000;
@@ -954,7 +974,8 @@ fn has_external_script(sample: &[u8]) -> bool {
         {
             continue;
         }
-        if memchr::memmem::find(tag, b"src=").is_some() || memchr::memmem::find(tag, b"src =").is_some()
+        if memchr::memmem::find(tag, b"src=").is_some()
+            || memchr::memmem::find(tag, b"src =").is_some()
         {
             return true;
         }

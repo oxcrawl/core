@@ -42,6 +42,12 @@ pub trait CacheStore: Send + Sync {
 pub trait RobotsPolicy: Send + Sync {
     async fn allowed(&self, url: &str, user_agent: &str) -> Result<bool, CrawlError>;
 
+    /// Whether a trusted operator has configured explicit publisher permission
+    /// for this URL. Request-level crawl options cannot set this override.
+    fn publisher_authorized(&self, _url: &str) -> bool {
+        false
+    }
+
     /// Wait out a robots `Crawl-delay` for this host. The default is a no-op.
     async fn pace(&self, _url: &str, _user_agent: &str) -> Duration {
         Duration::ZERO
@@ -51,6 +57,10 @@ pub trait RobotsPolicy: Send + Sync {
 #[async_trait]
 pub trait HostLimiter: Send + Sync {
     async fn acquire(&self, host: &str);
+
+    async fn acquire_at(&self, host: &str, _rps: Option<f64>) {
+        self.acquire(host).await;
+    }
 }
 
 #[async_trait]
@@ -92,8 +102,8 @@ pub struct Pipeline {
     pub default_user_agent: String,
     pub hooks: Arc<dyn PageHooks>,
     pub proxy_cursor: Arc<AtomicUsize>,
-    /// When set, `FetchMode::Auto` renders a challenge or shell in this process.
-    /// HTTP workers leave this unset and return `CrawlResult::needs_browser` instead.
+    /// When set, `FetchMode::Auto` renders JavaScript shells in this process.
+    /// Access challenges are reported without browser retries.
     pub local_browser: bool,
     /// Shared 429/503 wait for every request to the same host.
     pub host_pace: Arc<HostPace>,

@@ -195,3 +195,20 @@ async fn books_shallow_https_deep_crawl() {
     }
     assert!(pages.iter().any(|page| page.depth == 1));
 }
+
+#[tokio::test]
+#[ignore = "requires publisher authorization and CRAWL4RS_ROBOTS_AUTHORIZED_URL_PREFIXES"]
+async fn authorized_9to5linux_feed_over_https() {
+    let (crawler, dir) = crawler("9to5linux");
+    let mut cfg = http_cfg(None);
+    cfg.host_rps = Some(1.0);
+    let pages = crawler.arun("https://9to5linux.com/feed", cfg).await;
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert_eq!(pages.len(), 1);
+    assert_https(&pages[0], "Linux");
+    assert!(
+        pages[0].html.contains("https://9to5linux.com/"),
+        "feed article links missing"
+    );
+}

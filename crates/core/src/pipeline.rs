@@ -1,8 +1,8 @@
 use crate::config::{CacheMode, CrawlerRunConfig, FetchMode, FetchRequest};
 use crate::error::CrawlError;
 use crate::model::{
-    CacheStatus, CrawlResult, FetchedPage, block_reason, header_value, html_redirect_location,
-    looks_like_shell, meta_charset, response_set_cookies,
+    CacheStatus, CrawlResult, FetchedPage, access_restriction_reason, block_reason, header_value,
+    html_redirect_location, looks_like_shell, meta_charset, response_set_cookies,
 };
 use crate::traits::{HostDelay, HostPace, Pipeline};
 use std::sync::Arc;
@@ -26,7 +26,9 @@ impl Pipeline {
         if cfg.c4a_script.is_some() {
             return CrawlResult::failure(url, "c4a_script is not supported; pass js_code");
         }
-        if let Err(reason) = crate::content::check_actions(&cfg.actions, cfg.delay_before_return_html_ms) {
+        if let Err(reason) =
+            crate::content::check_actions(&cfg.actions, cfg.delay_before_return_html_ms)
+        {
             return CrawlResult::failure(url, reason);
         }
         if let Some(rest) = url.strip_prefix("file://") {
@@ -59,6 +61,13 @@ impl Pipeline {
             Ok(u) => u,
             Err(err) => return CrawlResult::failure(url, format!("invalid url: {err}")),
         };
+        if cfg
+            .host_rps
+            .is_some_and(|rps| !rps.is_finite() || rps <= 0.0)
+        {
+            return CrawlResult::failure(url, "host_rps must be a finite positive number");
+        }
+        let publisher_authorized = self.robots.publisher_authorized(url);
         let ua = cfg.user_agent_or(&self.default_user_agent);
 
         let cache_key = crate::public::cache_key(&cfg.cache_scope, url);
@@ -117,7 +126,7 @@ impl Pipeline {
             // Fresh network read. Nothing is written unless the mode says so.
         }
 
-        if cfg.check_robots_txt && parsed.scheme().starts_with("http") {
+        if cfg.check_robots_txt && parsed.scheme().starts_with("http") && !publisher_authorized {
             let delay = self.robots.pace(url, ua).await;
             if !delay.is_zero() {
                 tokio::time::sleep(delay).await;
@@ -137,7 +146,12 @@ impl Pipeline {
         let host = parsed.host_str().unwrap_or("").to_string();
         // Politeness waits on the host queue. It must not hold a global
         // in-flight permit, or a slow host stalls every other origin.
-        self.limiter.acquire(&host).await;
+        let host_rps = if publisher_authorized {
+            Some(cfg.host_rps.unwrap_or(1.0).min(1.0))
+        } else {
+            cfg.host_rps
+        };
+        self.limiter.acquire_at(&host, host_rps).await;
         self.memory.enter().await;
         let permit = MemoryPermit(Arc::clone(&self.memory));
         let fetched = self.fetch_with_retries(url, cfg).await;
@@ -336,9 +350,12 @@ impl Pipeline {
                         self.host_pace.press(&host, &page.headers);
                     }
                     let blocked = block_reason(page.status, &page.body);
-                    let configured = attempt + 1 < attempts
+                    let restricted =
+                        access_restriction_reason(page.status, &page.headers, &page.body).is_some();
+                    let configured = !restricted
+                        && attempt + 1 < attempts
                         && blocked.is_some_and(|reason| reason != "Near-empty content");
-                    let status_retry = bonus_status && limited;
+                    let status_retry = !restricted && bonus_status && limited;
                     if (configured || status_retry) && attempt + 1 < cap {
                         if status_retry {
                             bonus_status = false;
@@ -404,7 +421,7 @@ impl Pipeline {
         Err(CrawlError::fetch("too many redirects"))
     }
 
-    /// HTTP that only captured a challenge or an empty shell gets one browser try.
+    /// JavaScript shells get one browser try. Access challenges are terminal.
     /// Browser mode already rendered, so it is not fetched again.
     async fn recover_unusable(
         &self,
@@ -414,9 +431,9 @@ impl Pipeline {
     ) -> Result<FetchedPage, CrawlError> {
         let recover = matches!(cfg.fetch_mode, FetchMode::Auto);
         let shell = looks_like_shell(&page.body);
-        let empty_or_challenge =
-            page.status != 429 && block_reason(page.status, &page.body).is_some();
-        if recover && page.pdf.is_none() && (shell || empty_or_challenge) {
+        let restricted =
+            access_restriction_reason(page.status, &page.headers, &page.body).is_some();
+        if recover && !restricted && page.pdf.is_none() && shell {
             let mut rendered = FetchRequest::from_run(url, cfg, &self.browser_config);
             rendered.url = page.final_url.clone();
             rendered.remove_overlay_elements = true;
@@ -454,10 +471,23 @@ impl Pipeline {
     ) -> CrawlResult {
         let fetch_us = started.elapsed().as_micros();
         let process_started = Instant::now();
+        let decoded_html = decode_body(&page);
+        let content_type = header_value(&page.headers, "content-type").unwrap_or("");
+        let html = match crate::feed::render_if_feed(&decoded_html, content_type) {
+            Ok(Some(feed_html)) => feed_html,
+            Ok(None) => decoded_html,
+            Err(error) => {
+                let mut result = CrawlResult::failure(url, error);
+                result.fetch_us = fetch_us;
+                result.status_code = Some(page.status);
+                result.final_url = page.final_url.clone();
+                result.response_headers = page.headers.clone();
+                return result;
+            }
+        };
         let process = Arc::clone(&self.process);
         let cfg_cpu = cfg.clone();
         let (html, processed, page) = crate::run_cpu(move || {
-            let html = decode_body(&page);
             let processed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 process.process(&page_with_text(&page, &html), &cfg_cpu)
             }));
@@ -494,7 +524,8 @@ impl Pipeline {
         let blocked = if has_pdf {
             None
         } else {
-            block_reason(page.status, html.as_bytes())
+            access_restriction_reason(page.status, &page.headers, html.as_bytes())
+                .or_else(|| block_reason(page.status, html.as_bytes()))
         };
         let mut result = CrawlResult {
             url: url.to_string(),
@@ -559,7 +590,8 @@ impl Pipeline {
             .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
             .map(|(_, value)| value.clone())
             .unwrap_or_default();
-        if crate::content::sniff_document(result.html.as_bytes(), &content_type, &result.url) == "image"
+        if crate::content::sniff_document(result.html.as_bytes(), &content_type, &result.url)
+            == "image"
             && cfg.parses("image")
         {
             result.success = page.status < 400;
@@ -607,8 +639,8 @@ enum Revalidate {
     Stale(FetchedPage),
 }
 
-/// HTTP workers have no Chromium. A challenge or script shell is queued for the
-/// browser deployment instead of rendered here. Rate limits stay on HTTP.
+/// HTTP workers have no Chromium. A JavaScript shell is queued for the browser
+/// deployment; access challenges are reported directly. Rate limits stay on HTTP.
 fn escalate_without_local_browser(cfg: &CrawlerRunConfig, page: &FetchedPage) -> bool {
     if !matches!(cfg.fetch_mode, FetchMode::Auto) || page.status == 429 {
         return false;
@@ -616,12 +648,12 @@ fn escalate_without_local_browser(cfg: &CrawlerRunConfig, page: &FetchedPage) ->
     if page.pdf.as_ref().is_some_and(|bytes| !bytes.is_empty()) {
         return false;
     }
-    looks_like_shell(&page.body) || block_reason(page.status, &page.body).is_some()
+    access_restriction_reason(page.status, &page.headers, &page.body).is_none()
+        && looks_like_shell(&page.body)
 }
 
 fn browser_handoff(url: &str, page: FetchedPage, started: Instant) -> CrawlResult {
-    let reason = block_reason(page.status, &page.body).unwrap_or("JavaScript shell");
-    let mut result = CrawlResult::failure(url, format!("Blocked by anti-bot protection: {reason}"));
+    let mut result = CrawlResult::failure(url, "JavaScript shell requires browser rendering");
     result.needs_browser = true;
     result.status_code = Some(page.status);
     result.final_url = page.final_url;
