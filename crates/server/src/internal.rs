@@ -19,6 +19,7 @@ use crawl4rs_wire::{
 use futures_util::stream::unfold;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+use std::time::Duration;
 
 #[async_trait]
 pub trait TenantUsage: Send + Sync {
@@ -37,6 +38,7 @@ pub fn router(state: WorkerState) -> Router {
     let state = Arc::new(state);
     Router::new()
         .route("/health", get(health))
+        .route("/ready", get(ready))
         .route("/internal/pages", post(pages))
         .route("/internal/crawls", get(list_crawls).post(admit))
         .route("/internal/crawls/{id}", get(status))
@@ -70,13 +72,14 @@ pub async fn serve(
         .await
 }
 
-/// Fetch replicas only answer liveness. Crawl routes stay on admit replicas.
+/// Fetch replicas expose health checks but not crawl routes.
 pub async fn serve_health(
     addr: &str,
+    service: Arc<CrawlService>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> std::io::Result<()> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    let app = Router::new().route("/health", get(health));
+    let app = fetch_router(service);
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             let _ = shutdown.changed().await;
@@ -84,8 +87,125 @@ pub async fn serve_health(
         .await
 }
 
+fn fetch_router(service: Arc<CrawlService>) -> Router {
+    Router::new()
+        .route("/health", get(health))
+        .route("/ready", get(fetch_ready))
+        .with_state(service)
+}
+
 async fn health() -> Json<serde_json::Value> {
     Json(serde_json::json!({"status": "ok"}))
+}
+
+async fn ready(State(state): State<Arc<WorkerState>>) -> StatusCode {
+    control_ready(&state.service).await
+}
+
+async fn fetch_ready(State(service): State<Arc<CrawlService>>) -> StatusCode {
+    control_ready(&service).await
+}
+
+async fn control_ready(service: &CrawlService) -> StatusCode {
+    let check = async {
+        service.jobs.get("__crawl4rs_readiness_probe__").await?;
+        if service.frontier.is_distributed() {
+            service.frontier.wake_epoch("http").await?;
+        }
+        Ok::<(), crawl4rs_control::ControlError>(())
+    };
+    match tokio::time::timeout(Duration::from_secs(2), check).await {
+        Ok(Ok(())) => StatusCode::OK,
+        Ok(Err(err)) => {
+            tracing::warn!(%err, "control plane readiness check failed");
+            StatusCode::SERVICE_UNAVAILABLE
+        }
+        Err(_) => {
+            tracing::warn!("control plane readiness check timed out");
+            StatusCode::SERVICE_UNAVAILABLE
+        }
+    }
+}
+
+#[cfg(test)]
+mod readiness_tests {
+    use super::*;
+    use crate::service::WorkerRole;
+    use crawl4rs::Crawler;
+    use crawl4rs_control::{DirBlob, MemoryFrontier, SqliteJobs};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn request(addr: std::net::SocketAddr, path: &str) -> String {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stream
+            .write_all(
+                format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).await.unwrap();
+        response
+    }
+
+    #[tokio::test]
+    async fn readiness_reports_control_plane_failure_without_authentication() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("jobs.sqlite");
+        let jobs = SqliteJobs::open(&database).unwrap();
+        let service = Arc::new(CrawlService::new(
+            Arc::new(Crawler::idle()),
+            Arc::new(jobs),
+            Arc::new(DirBlob::open(dir.path().join("objects")).unwrap()),
+            Arc::new(MemoryFrontier::new()),
+            WorkerRole::Http,
+            None,
+        ));
+        let state = WorkerState {
+            service: Arc::clone(&service),
+            llm: Arc::new(crawl4rs_core::DisabledLlm),
+            token: Some("test-token".into()),
+            usage: None,
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, router(state)).await });
+        let fetch_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fetch_addr = fetch_listener.local_addr().unwrap();
+        let fetch_server =
+            tokio::spawn(async move { axum::serve(fetch_listener, fetch_router(service)).await });
+
+        assert!(request(addr, "/ready").await.starts_with("HTTP/1.1 200"));
+        assert!(
+            request(fetch_addr, "/ready")
+                .await
+                .starts_with("HTTP/1.1 200")
+        );
+        assert!(
+            request(fetch_addr, "/internal/crawls")
+                .await
+                .starts_with("HTTP/1.1 404")
+        );
+        assert!(
+            request(addr, "/internal/crawls")
+                .await
+                .starts_with("HTTP/1.1 401")
+        );
+        rusqlite::Connection::open(database)
+            .unwrap()
+            .execute("DROP TABLE crawls", [])
+            .unwrap();
+        assert!(request(addr, "/ready").await.starts_with("HTTP/1.1 503"));
+        assert!(
+            request(fetch_addr, "/ready")
+                .await
+                .starts_with("HTTP/1.1 503")
+        );
+        assert!(request(addr, "/health").await.starts_with("HTTP/1.1 200"));
+        server.abort();
+        fetch_server.abort();
+    }
 }
 
 async fn authorize(
@@ -93,7 +213,7 @@ async fn authorize(
     request: Request<Body>,
     next: Next,
 ) -> Result<Response, StatusCode> {
-    if request.uri().path() == "/health" {
+    if matches!(request.uri().path(), "/health" | "/ready") {
         return Ok(next.run(request).await);
     }
     let Some(token) = &state.token else {

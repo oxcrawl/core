@@ -852,6 +852,7 @@ dependencies = [
  "crawl4rs-html",
  "crawl4rs-wire",
  "futures-util",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",

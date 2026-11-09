@@ -134,10 +134,9 @@ async fn main() {
         None
     };
     let served = if role == ProcessRole::Fetch {
-        let _service = service;
         let _token = token;
         let _usage = usage;
-        serve_health(&bind, shutdown_rx).await
+        serve_health(&bind, service, shutdown_rx).await
     } else {
         let state = WorkerState {
             service,
