@@ -1,6 +1,6 @@
 # 使用条款
 
-使用 crawl4rs 的 HTTP API 即表示你同意以下条款。
+使用 OXCRAWL 的 HTTP API 即表示你同意以下条款。
 
 ## 你可以做什么
 

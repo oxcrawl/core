@@ -14,6 +14,8 @@ pub enum CrawlError {
     Http(String),
     #[error("robots.txt denied {0}")]
     RobotsDenied(String),
+    #[error("robots.txt unavailable {0}")]
+    RobotsUnavailable(String),
     #[error("io: {0}")]
     Io(#[from] io::Error),
     #[error("{0}")]

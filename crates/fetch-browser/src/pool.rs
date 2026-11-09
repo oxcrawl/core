@@ -61,7 +61,8 @@ impl BrowserPool {
             returned: Notify::new(),
             cold_ttl: Duration::from_secs(30),
             hot_ttl: Duration::from_secs(180),
-            max_sessions: std::env::var("CRAWL4RS_BROWSERS")
+            max_sessions: std::env::var("OXCRAWL_BROWSERS")
+                .or_else(|_| std::env::var("CRAWL4RS_BROWSERS"))
                 .ok()
                 .and_then(|value| value.parse().ok())
                 .unwrap_or(4)

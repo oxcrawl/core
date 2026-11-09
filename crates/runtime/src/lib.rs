@@ -43,10 +43,14 @@ impl Default for Options {
             shards,
             sqpoll: std::env::var("CRAWL4RS_SQPOLL").ok().as_deref() == Some("1"),
             cache_dir: PathBuf::from(".crawl4rs"),
-            per_host_rps: std::env::var("CRAWL4RS_RPS")
+            per_host_rps: std::env::var("OXCRAWL_RPS")
+                .or_else(|_| std::env::var("CRAWL4RS_RPS"))
                 .ok()
                 .and_then(|value| value.parse().ok())
-                .unwrap_or(10.0),
+                // A single request per second is a conservative default for
+                // unsolicited crawling. Publisher directives can slow this
+                // down further, but never speed it up.
+                .unwrap_or(1.0),
             max_in_flight: std::env::var("CRAWL4RS_MAX_IN_FLIGHT")
                 .ok()
                 .and_then(|value| value.parse().ok())
@@ -114,14 +118,18 @@ impl Crawler {
         let cache = SqliteCache::open(&opts.cache_dir)?;
         // Only trusted process configuration can override robots denial.
         // For example, an authorized deployment may set:
-        // CRAWL4RS_ROBOTS_AUTHORIZED_URL_PREFIXES=https://9to5linux.com/
-        let authorized_prefixes = match std::env::var("CRAWL4RS_ROBOTS_AUTHORIZED_URL_PREFIXES") {
+        // OXCRAWL_ROBOTS_AUTHORIZED_URL_PREFIXES=https://publisher.example/
+        // This requires direct publisher permission and never bypasses a
+        // Cloudflare challenge or access denial.
+        let authorized_prefixes = match std::env::var("OXCRAWL_ROBOTS_AUTHORIZED_URL_PREFIXES")
+            .or_else(|_| std::env::var("CRAWL4RS_ROBOTS_AUTHORIZED_URL_PREFIXES"))
+        {
             Ok(value) => value,
             Err(std::env::VarError::NotPresent) => String::new(),
             Err(std::env::VarError::NotUnicode(_)) => {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
-                    "CRAWL4RS_ROBOTS_AUTHORIZED_URL_PREFIXES is not valid Unicode",
+                    "OXCRAWL_ROBOTS_AUTHORIZED_URL_PREFIXES is not valid Unicode",
                 ));
             }
         }
@@ -177,7 +185,7 @@ impl Crawler {
     ///
     /// Feed endpoints use the same host pacing as HTML pages and obey robots.txt.
     /// A trusted operator may explicitly authorize URL prefixes through
-    /// `CRAWL4RS_ROBOTS_AUTHORIZED_URL_PREFIXES`; per-crawl `host_rps` can lower
+    /// `OXCRAWL_ROBOTS_AUTHORIZED_URL_PREFIXES`; per-crawl `host_rps` can lower
     /// the request rate without exceeding the crawler's configured maximum.
     /// Detected access challenges are returned as failures rather than retried
     /// through browser rendering or an alternate HTTP fingerprint.

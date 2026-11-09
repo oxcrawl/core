@@ -49,7 +49,9 @@ impl Plane {
         std::fs::create_dir_all(data_dir)?;
         let blobs = open_blobs(data_dir).await?;
         #[cfg(feature = "tikv")]
-        if let Ok(pd) = std::env::var("CRAWL4RS_TIKV_PD") {
+        if let Ok(pd) = std::env::var("OXCRAWL_TIKV_PD")
+            .or_else(|_| std::env::var("CRAWL4RS_TIKV_PD"))
+        {
             if !pd.is_empty() {
                 let store = TikvStore::connect(&pd)
                     .await

@@ -418,9 +418,11 @@ impl CrawlService {
         replica: String,
         shutdown: tokio::sync::watch::Receiver<bool>,
     ) {
-        let lanes = self.role.lanes().iter().map(|&lane| {
-            Arc::clone(&self).drain_lane(replica.clone(), lane, shutdown.clone())
-        });
+        let lanes = self
+            .role
+            .lanes()
+            .iter()
+            .map(|&lane| Arc::clone(&self).drain_lane(replica.clone(), lane, shutdown.clone()));
         futures_util::future::join_all(lanes).await;
     }
 
@@ -483,7 +485,9 @@ impl CrawlService {
                                         let _ = service.frontier.ack(&item.id).await;
                                     }
                                     // Not acked: the lease runs out and the item is pulled again.
-                                    Err(err) => tracing::warn!(%err, item = %item.id, "item left for redelivery"),
+                                    Err(err) => {
+                                        tracing::warn!(%err, item = %item.id, "item left for redelivery")
+                                    }
                                 }
                                 drop(permit);
                                 freed.notify_one();
@@ -533,7 +537,9 @@ impl CrawlService {
                             let _ = service.frontier.ack(&item.id).await;
                         }
                         // Not acked: the lease runs out and the item is pulled again.
-                        Err(err) => tracing::warn!(%err, item = %item.id, "item left for redelivery"),
+                        Err(err) => {
+                            tracing::warn!(%err, item = %item.id, "item left for redelivery")
+                        }
                     }
                 }
             })
@@ -630,12 +636,24 @@ impl CrawlService {
             // store says, so one bad item cannot cycle forever.
             let result = CrawlResult::failure(&item.url, "gave up after repeated redelivery");
             let _ = self
-                .record_page(&item.crawl_id, &item.tenant, &item.id, false, false, &result)
+                .record_page(
+                    &item.crawl_id,
+                    &item.tenant,
+                    &item.id,
+                    false,
+                    false,
+                    &result,
+                )
                 .await;
             let _ = self.complete_item(&item.crawl_id, &item.id).await;
             return Ok(());
         }
-        if self.jobs.item_finished(&item.crawl_id, &item.id).await.unwrap_or(false) {
+        if self
+            .jobs
+            .item_finished(&item.crawl_id, &item.id)
+            .await
+            .unwrap_or(false)
+        {
             return Ok(());
         }
         let Some(header) = self.header(&item.crawl_id).await? else {
@@ -646,9 +664,7 @@ impl CrawlService {
             return self.complete_item(&item.crawl_id, &item.id).await;
         }
         let Ok(spec) = serde_json::from_str::<CrawlSpec>(&header.payload_json) else {
-            return self
-                .fail_item(item, "crawl spec missing".to_string())
-                .await;
+            return self.fail_item(item, "crawl spec missing".to_string()).await;
         };
         if let Err(err) = screen_public_url(&item.url).await {
             return self.fail_item(item, err).await;
@@ -705,8 +721,15 @@ impl CrawlService {
             }
         }
         let result = self.decorate(&item.tenant, &cfg, result).await;
-        self.record_page(&item.crawl_id, &item.tenant, &item.id, browser, llm, &result)
-            .await?;
+        self.record_page(
+            &item.crawl_id,
+            &item.tenant,
+            &item.id,
+            browser,
+            llm,
+            &result,
+        )
+        .await?;
         if item.depth == 0 {
             self.seed_sitemap(&item.crawl_id, &item.tenant, &item.url, &spec)
                 .await;
@@ -746,8 +769,15 @@ impl CrawlService {
     /// Records a failed page for an item that never reached the fetcher, then closes it.
     async fn fail_item(&self, item: &FrontierItem, error: String) -> Result<(), String> {
         let result = CrawlResult::failure(&item.url, error);
-        self.record_page(&item.crawl_id, &item.tenant, &item.id, false, false, &result)
-            .await?;
+        self.record_page(
+            &item.crawl_id,
+            &item.tenant,
+            &item.id,
+            false,
+            false,
+            &result,
+        )
+        .await?;
         self.complete_item(&item.crawl_id, &item.id).await
     }
 
@@ -1169,8 +1199,13 @@ impl CrawlService {
         };
         let json_changes = if change_wants(change, "json") {
             json_diff(
-                previous.get("extracted").unwrap_or(&serde_json::Value::Null),
-                result.extracted.as_ref().unwrap_or(&serde_json::Value::Null),
+                previous
+                    .get("extracted")
+                    .unwrap_or(&serde_json::Value::Null),
+                result
+                    .extracted
+                    .as_ref()
+                    .unwrap_or(&serde_json::Value::Null),
             )
         } else {
             serde_json::Value::Null
@@ -1482,8 +1517,14 @@ mod tests {
         let day = Duration::from_secs(86_400);
         assert!(!crawl_expired(1_000, 1_000 + 86_400, day));
         assert!(crawl_expired(1_000, 1_000 + 86_401, day));
-        assert!(!crawl_expired(1_000, i64::MAX, Duration::ZERO), "zero turns the limit off");
-        assert!(!crawl_expired(0, i64::MAX, day), "no creation time never expires");
+        assert!(
+            !crawl_expired(1_000, i64::MAX, Duration::ZERO),
+            "zero turns the limit off"
+        );
+        assert!(
+            !crawl_expired(0, i64::MAX, day),
+            "no creation time never expires"
+        );
     }
 
     #[tokio::test]
@@ -1506,7 +1547,10 @@ mod tests {
             Err(ControlError::msg("unavailable"))
         })
         .await;
-        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), STORE_ATTEMPTS);
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::Relaxed),
+            STORE_ATTEMPTS
+        );
         assert!(failed.unwrap_err().contains("unavailable"));
     }
 
@@ -1593,7 +1637,7 @@ pub fn prepare_public(cfg: &mut CrawlerRunConfig, tenant: &str) {
 }
 
 pub fn process_role_from_env() -> ProcessRole {
-    match std::env::var("CRAWL4RS_ROLE").ok().as_deref() {
+    match env("ROLE").ok().as_deref() {
         Some("admit") => ProcessRole::Admit,
         Some("fetch") => ProcessRole::Fetch,
         _ => ProcessRole::All,
@@ -1601,18 +1645,23 @@ pub fn process_role_from_env() -> ProcessRole {
 }
 
 pub fn replica_id_from_env() -> String {
-    std::env::var("CRAWL4RS_REPLICA_ID")
+    env("REPLICA_ID")
         .ok()
         .filter(|id| !id.is_empty())
         .unwrap_or_else(|| format!("replica-{}-{}", std::process::id(), Uuid::new_v4()))
 }
 
 pub fn worker_role_from_env() -> WorkerRole {
-    match std::env::var("CRAWL4RS_WORKER_ROLE").ok().as_deref() {
+    match env("WORKER_ROLE").ok().as_deref() {
         Some("http") => WorkerRole::Http,
         Some("browser") => WorkerRole::Browser,
         _ => WorkerRole::All,
     }
+}
+
+fn env(suffix: &str) -> Result<String, std::env::VarError> {
+    std::env::var(format!("OXCRAWL_{suffix}"))
+        .or_else(|_| std::env::var(format!("CRAWL4RS_{suffix}")))
 }
 
 fn lane_of(cfg: &CrawlerRunConfig) -> &'static str {

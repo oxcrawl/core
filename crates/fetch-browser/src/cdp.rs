@@ -82,7 +82,12 @@ impl BrowserFactory for CdpFactory {
         if cfg.headless {
             cmd.arg("--headless=new");
         }
-        if std::env::var("CRAWL4RS_CHROME_NO_SANDBOX").ok().as_deref() == Some("1") {
+        if std::env::var("OXCRAWL_CHROME_NO_SANDBOX")
+            .or_else(|_| std::env::var("CRAWL4RS_CHROME_NO_SANDBOX"))
+            .ok()
+            .as_deref()
+            == Some("1")
+        {
             cmd.arg("--no-sandbox");
             cmd.arg("--disable-setuid-sandbox");
         }

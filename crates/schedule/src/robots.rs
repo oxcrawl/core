@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use crawl4rs_core::{CrawlError, FetchRequest, Fetcher, RobotsPolicy};
+use crawl4rs_core::{CrawlError, FetchRequest, Fetcher, RobotsPolicy, access_restriction_reason};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -60,8 +60,26 @@ pub fn parse_robots(body: &str) -> RobotsTxt {
             });
         } else if key.eq_ignore_ascii_case("crawl-delay") {
             if let Ok(secs) = value.parse::<f64>() {
-                let agent = agents.last().cloned().unwrap_or_else(|| "*".into());
-                delays.push((agent, secs));
+                if !secs.is_finite() || secs <= 0.0 {
+                    continue;
+                }
+                for agent in agents
+                    .iter()
+                    .cloned()
+                    .chain(agents.is_empty().then(|| "*".into()))
+                {
+                    delays.push((agent, secs));
+                }
+            }
+        } else if key.eq_ignore_ascii_case("request-rate") {
+            if let Some(secs) = request_rate_delay(value) {
+                for agent in agents
+                    .iter()
+                    .cloned()
+                    .chain(agents.is_empty().then(|| "*".into()))
+                {
+                    delays.push((agent, secs));
+                }
             }
         }
     }
@@ -100,14 +118,21 @@ impl RobotsTxt {
 
     pub fn delay_secs(&self, user_agent: &str) -> f64 {
         if let Some((agent, _)) = self.specific_group(user_agent) {
-            if let Some((_, secs)) = self.delays.iter().find(|(name, _)| name == agent) {
-                return *secs;
+            if let Some(secs) = self
+                .delays
+                .iter()
+                .filter(|(name, _)| name == agent)
+                .map(|(_, secs)| *secs)
+                .max_by(f64::total_cmp)
+            {
+                return secs;
             }
         }
         self.delays
             .iter()
-            .find(|(agent, _)| agent == "*")
+            .filter(|(agent, _)| agent == "*")
             .map(|(_, secs)| *secs)
+            .max_by(f64::total_cmp)
             .unwrap_or(0.0)
     }
 
@@ -137,6 +162,14 @@ impl RobotsTxt {
         }
         best.map(|idx| &self.groups[idx])
     }
+}
+
+fn request_rate_delay(value: &str) -> Option<f64> {
+    let (requests, seconds) = value.split_once('/')?;
+    let requests = requests.trim().parse::<f64>().ok()?;
+    let seconds = seconds.trim().parse::<f64>().ok()?;
+    (requests.is_finite() && seconds.is_finite() && requests > 0.0 && seconds > 0.0)
+        .then_some(seconds / requests)
 }
 
 enum Slot {
@@ -269,6 +302,33 @@ impl RobotsCache {
             let mut cache = self.cache.lock().await;
             match fetched {
                 Ok(page) => {
+                    // A missing robots file is conventionally equivalent to
+                    // an empty one. Other denial, challenge, rate-limit, and
+                    // server-error responses remain fail-closed.
+                    if matches!(page.status, 404 | 410) {
+                        let robots = RobotsTxt::default();
+                        cache.insert(origin.to_string(), Slot::Ready(robots.clone()));
+                        notify.notify_waiters();
+                        return Ok(robots);
+                    }
+                    if !(200..300).contains(&page.status) {
+                        cache.remove(origin);
+                        notify.notify_waiters();
+                        return Err(CrawlError::RobotsUnavailable(format!(
+                            "{} returned HTTP {}",
+                            page.final_url, page.status
+                        )));
+                    }
+                    if let Some(reason) =
+                        access_restriction_reason(page.status, &page.headers, &page.body)
+                    {
+                        cache.remove(origin);
+                        notify.notify_waiters();
+                        return Err(CrawlError::RobotsUnavailable(format!(
+                            "{}: {reason}",
+                            page.final_url
+                        )));
+                    }
                     let robots = parse_robots(&String::from_utf8_lossy(&page.body));
                     cache.insert(origin.to_string(), Slot::Ready(robots.clone()));
                     notify.notify_waiters();
@@ -277,7 +337,7 @@ impl RobotsCache {
                 Err(err) => {
                     cache.remove(origin);
                     notify.notify_waiters();
-                    return Err(err);
+                    return Err(CrawlError::RobotsUnavailable(err.to_string()));
                 }
             }
         }
@@ -315,11 +375,14 @@ impl RobotsPolicy for RobotsCache {
         let wait = {
             let mut last = self.last.lock().await;
             let now = std::time::Instant::now();
-            let previous = last.insert(origin, now);
-            match previous {
-                Some(previous) => delay - previous.elapsed().as_secs_f64(),
-                None => 0.0,
-            }
+            let scheduled = last
+                .get(&origin)
+                .copied()
+                .map(|previous| previous + Duration::from_secs_f64(delay))
+                .filter(|scheduled| *scheduled > now)
+                .unwrap_or(now);
+            last.insert(origin, scheduled);
+            scheduled.saturating_duration_since(now).as_secs_f64()
         };
         if wait > 0.0 {
             Duration::from_secs_f64(wait)
@@ -378,6 +441,15 @@ mod tests {
     }
 
     #[test]
+    fn crawl_directives_apply_to_every_agent_and_take_the_slower_rate() {
+        let txt = parse_robots(
+            "User-agent: firstbot\nUser-agent: secondbot\nCrawl-delay: 2\nRequest-rate: 3/12\n",
+        );
+        assert_eq!(txt.delay_secs("firstbot/1.0"), 4.0);
+        assert_eq!(txt.delay_secs("secondbot/1.0"), 4.0);
+    }
+
+    #[test]
     fn operator_authorization_prefix_is_origin_and_path_scoped() {
         let robots = RobotsCache::with_authorized_prefixes(
             Arc::new(RobotsFetcher),
@@ -410,5 +482,81 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    struct ChallengeRobotsFetcher;
+
+    #[async_trait]
+    impl Fetcher for ChallengeRobotsFetcher {
+        async fn fetch(&self, req: FetchRequest) -> Result<FetchedPage, CrawlError> {
+            Ok(FetchedPage {
+                url: req.url.clone(),
+                final_url: req.url,
+                status: 403,
+                headers: vec![("cf-mitigated".into(), "challenge".into())],
+                body: b"<title>Just a moment...</title>".to_vec(),
+                ..FetchedPage::default()
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn cloudflare_challenge_for_robots_fails_closed() {
+        let robots = RobotsCache::new(Arc::new(ChallengeRobotsFetcher), "Crawl4rs");
+        let error = robots
+            .allowed("https://9to5linux.com/feed/atom", "Crawl4rs")
+            .await
+            .unwrap_err();
+        assert!(matches!(error, CrawlError::RobotsUnavailable(_)));
+        assert!(error.to_string().contains("HTTP 403"));
+    }
+
+    struct MissingRobotsFetcher;
+
+    #[async_trait]
+    impl Fetcher for MissingRobotsFetcher {
+        async fn fetch(&self, req: FetchRequest) -> Result<FetchedPage, CrawlError> {
+            Ok(FetchedPage {
+                url: req.url.clone(),
+                final_url: req.url,
+                status: 404,
+                ..FetchedPage::default()
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_robots_is_an_empty_policy() {
+        let robots = RobotsCache::new(Arc::new(MissingRobotsFetcher), "oxcrawl");
+        assert!(
+            robots
+                .allowed("https://example.com/a", "oxcrawl/0.1")
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn crawl_delay_reserves_distinct_slots_for_concurrent_callers() {
+        let robots = RobotsCache::new(Arc::new(RobotsFetcher), "oxcrawl");
+        {
+            let mut cache = robots.cache.lock().await;
+            cache.insert(
+                "https://example.com".into(),
+                Slot::Ready(parse_robots("User-agent: *\nCrawl-delay: 0.05\n")),
+            );
+        }
+        assert!(
+            robots
+                .pace("https://example.com/one", "oxcrawl/0.1")
+                .await
+                .is_zero()
+        );
+        let second = robots.pace("https://example.com/two", "oxcrawl/0.1").await;
+        let third = robots
+            .pace("https://example.com/three", "oxcrawl/0.1")
+            .await;
+        assert!(second >= Duration::from_millis(40), "second={second:?}");
+        assert!(third >= Duration::from_millis(90), "third={third:?}");
     }
 }
