@@ -1,5 +1,6 @@
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
+use quick_xml::XmlVersion;
 use scraper::Html;
 
 #[derive(Default)]
@@ -48,7 +49,6 @@ impl Parser {
         tag: &str,
         depth: usize,
         element: &BytesStart<'_>,
-        reader: &Reader<&[u8]>,
     ) -> Result<(), String> {
         if depth == 1 {
             self.root = Some(tag.to_ascii_lowercase());
@@ -66,9 +66,9 @@ impl Parser {
             "link" => {
                 for attribute in element.attributes() {
                     let attribute = attribute.map_err(|error| error.to_string())?;
-                    if local_name(attribute.key.as_ref()).eq_ignore_ascii_case(b"href") {
+                    if local_name(attribute.key.as_ref()).eq_ignore_ascii_case("href") {
                         let href = attribute
-                            .decode_and_unescape_value(reader.decoder())
+                            .normalized_value(XmlVersion::Implicit1_0)
                             .map_err(|error| error.to_string())?;
                         if let Some(entry) = &mut self.current {
                             if entry.link.is_empty() {
@@ -138,31 +138,26 @@ pub(crate) fn render_if_feed(xml: &str, content_type: &str) -> Result<Option<Str
         match reader.read_event() {
             Ok(Event::Start(element)) => {
                 depth += 1;
-                let tag = String::from_utf8_lossy(local_name(element.name().as_ref()))
-                    .to_ascii_lowercase();
-                parser.start(&tag, depth, &element, &reader)?;
+                let tag = local_name(element.name().as_ref()).to_ascii_lowercase();
+                parser.start(&tag, depth, &element)?;
             }
             Ok(Event::Empty(element)) => {
                 depth += 1;
-                let tag = String::from_utf8_lossy(local_name(element.name().as_ref()))
-                    .to_ascii_lowercase();
-                parser.start(&tag, depth, &element, &reader)?;
+                let tag = local_name(element.name().as_ref()).to_ascii_lowercase();
+                parser.start(&tag, depth, &element)?;
                 parser.end(depth);
                 depth -= 1;
             }
             Ok(Event::Text(text)) => {
-                let decoded = text.decode().map_err(|error| error.to_string())?;
-                let unescaped =
-                    quick_xml::escape::unescape(&decoded).map_err(|error| error.to_string())?;
+                let unescaped = quick_xml::escape::unescape(text.as_ref())
+                    .map_err(|error| error.to_string())?;
                 parser.text(&unescaped);
             }
             Ok(Event::CData(text)) => {
-                let decoded = text.decode().map_err(|error| error.to_string())?;
-                parser.text(&decoded);
+                parser.text(text.as_ref());
             }
             Ok(Event::GeneralRef(reference)) => {
-                let decoded = reference.decode().map_err(|error| error.to_string())?;
-                let value = format!("&{decoded};");
+                let value = format!("&{};", reference.as_ref());
                 let unescaped =
                     quick_xml::escape::unescape(&value).map_err(|error| error.to_string())?;
                 parser.text(&unescaped);
@@ -234,8 +229,8 @@ fn looks_like_feed_root(xml: &str) -> bool {
     matches!(local.to_ascii_lowercase().as_str(), "rss" | "rdf" | "feed")
 }
 
-fn local_name(name: &[u8]) -> &[u8] {
-    name.rsplit(|byte| *byte == b':').next().unwrap_or(name)
+fn local_name(name: &str) -> &str {
+    name.rsplit(':').next().unwrap_or(name)
 }
 
 fn render_entries(entries: &[Entry]) -> String {
