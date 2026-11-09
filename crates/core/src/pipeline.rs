@@ -972,9 +972,11 @@ pub fn decode_bytes(body: &[u8], charset: Option<&str>) -> String {
     }
     // No charset and the bytes are not UTF-8. chardetng is the Firefox
     // detector, the same job Crawl4AI gives to chardet.
-    let mut detector = chardetng::EncodingDetector::new();
+    let mut detector = chardetng::EncodingDetector::new(chardetng::Iso2022JpDetection::Deny);
     detector.feed(body, true);
-    let (text, _, _) = detector.guess(None, true).decode(body);
+    let (text, _, _) = detector
+        .guess(None, chardetng::Utf8Detection::Allow)
+        .decode(body);
     text.into_owned()
 }
 

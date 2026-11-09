@@ -1,6 +1,6 @@
 use crate::error::ControlError;
 use bytes::Bytes;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use http_body_util::Full;
 use hyper::Request;
 use hyper_util::client::legacy::Client;
