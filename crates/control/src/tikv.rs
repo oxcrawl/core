@@ -154,7 +154,7 @@ impl TikvStore {
             .map(str::to_string)
             .collect();
         if endpoints.is_empty() {
-            return Err(ControlError::msg("CRAWL4RS_TIKV_PD is empty"));
+            return Err(ControlError::msg("OXCRAWL_TIKV_PD is empty"));
         }
         let client = TransactionClient::new(endpoints)
             .await
@@ -168,10 +168,11 @@ impl TikvStore {
 }
 
 fn rps_milli_from_env() -> i64 {
-    let rps = std::env::var("CRAWL4RS_RPS")
+    let rps = std::env::var("OXCRAWL_RPS")
+        .or_else(|_| std::env::var("CRAWL4RS_RPS"))
         .ok()
         .and_then(|value| value.parse::<f64>().ok())
-        .unwrap_or(10.0)
+        .unwrap_or(1.0)
         .max(0.1);
     (rps * 1_000.0) as i64
 }

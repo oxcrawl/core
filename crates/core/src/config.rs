@@ -4,14 +4,28 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-pub fn mobile_user_agent() -> &'static str {
-    "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
+pub fn default_user_agent() -> String {
+    // Crawlers must identify themselves truthfully. Operators may override
+    // this with a stable, documented identity and contact URL, but it must
+    // never default to a browser impersonation string.
+    std::env::var("OXCRAWL_USER_AGENT")
+        .or_else(|_| std::env::var("CRAWL4RS_USER_AGENT"))
+        .ok()
+        .filter(|value| valid_header_value(value))
+        .unwrap_or_else(|| {
+            format!(
+                "oxcrawl/{} (+https://github.com/crawl4rs/core)",
+                env!("CARGO_PKG_VERSION")
+            )
+        })
 }
 
-pub fn default_user_agent() -> String {
-    // Same string the Chrome 147 Linux profile sends, and the string both
-    // comparison jobs pass to Crawl4AI.
-    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36".into()
+fn valid_header_value(value: &str) -> bool {
+    !value.trim().is_empty() && value.bytes().all(|byte| byte.is_ascii() && byte >= 0x20)
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -25,7 +39,7 @@ pub struct BrowserConfig {
     pub verbose: bool,
     #[serde(default)]
     pub user_data_dir: Option<String>,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub ignore_https_errors: bool,
     #[serde(default)]
     pub text_mode: bool,
@@ -48,17 +62,14 @@ impl Default for BrowserConfig {
             proxy: None,
             verbose: false,
             user_data_dir: None,
-            ignore_https_errors: true,
+            // Do not suppress TLS failures when visiting protected sites.
+            ignore_https_errors: false,
             text_mode: false,
             extra_args: Vec::new(),
             headers: Vec::new(),
             cookies: Vec::new(),
         }
     }
-}
-
-fn default_true() -> bool {
-    true
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -1037,13 +1048,11 @@ impl FetchRequest {
         Self {
             url: url.to_string(),
             timeout: cfg.timeout(),
-            user_agent: cfg.user_agent.clone().unwrap_or_else(|| {
-                if cfg.mobile {
-                    mobile_user_agent().to_string()
-                } else {
-                    browser.user_agent.clone()
-                }
-            }),
+            // `mobile` changes rendering behaviour, not crawler identity.
+            user_agent: cfg
+                .user_agent
+                .clone()
+                .unwrap_or_else(|| browser.user_agent.clone()),
             headers,
             proxy: cfg
                 .proxies

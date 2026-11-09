@@ -118,6 +118,7 @@ pub struct HostPace {
 pub(crate) struct HostDelay {
     pub delay: Duration,
     pub until: std::time::Instant,
+    pub restricted: bool,
 }
 
 impl HostPace {

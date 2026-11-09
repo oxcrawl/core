@@ -15,13 +15,13 @@ RUN apt-get update \
     && mkdir -p /var/lib/crawl4rs \
     && printf '%s\n' '#!/bin/sh' 'exec /usr/bin/chromium --no-sandbox "$@"' > /usr/local/bin/chromium \
     && chmod 755 /usr/local/bin/chromium
-COPY --from=build /src/target/release/crawl4rs-worker /usr/local/bin/crawl4rs-worker
-ENV CRAWL4RS_ROLE=fetch \
-    CRAWL4RS_WORKER_ROLE=browser \
-    CRAWL4RS_CHROME_NO_SANDBOX=1 \
-    CRAWL4RS_BROWSERS=1 \
-    CRAWL4RS_DATA=/var/lib/crawl4rs \
+COPY --from=build /src/target/release/oxcrawl-worker /usr/local/bin/oxcrawl-worker
+ENV OXCRAWL_ROLE=fetch \
+    OXCRAWL_WORKER_ROLE=browser \
+    OXCRAWL_CHROME_NO_SANDBOX=1 \
+    OXCRAWL_BROWSERS=1 \
+    OXCRAWL_DATA=/var/lib/crawl4rs \
     PATH="/usr/local/bin:${PATH}"
 WORKDIR /var/lib/crawl4rs
 EXPOSE 8080
-ENTRYPOINT ["crawl4rs-worker", "serve", "--bind", "0.0.0.0:8080"]
+ENTRYPOINT ["oxcrawl-worker", "serve", "--bind", "0.0.0.0:8080"]

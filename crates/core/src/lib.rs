@@ -545,6 +545,32 @@ mod tests {
         assert_eq!(result.status_code, Some(403));
     }
 
+    #[tokio::test]
+    async fn unavailable_robots_short_circuits() {
+        struct Unavailable;
+        #[async_trait]
+        impl RobotsPolicy for Unavailable {
+            async fn allowed(&self, _url: &str, _ua: &str) -> Result<bool, CrawlError> {
+                Err(CrawlError::RobotsUnavailable(
+                    "Cloudflare challenge response".into(),
+                ))
+            }
+        }
+        let mut p = pipeline(200, "content must not be fetched", vec![]);
+        p.robots = std::sync::Arc::new(Unavailable);
+        let mut cfg = CrawlerRunConfig::default();
+        cfg.fetch_mode = FetchMode::Http;
+        cfg.check_robots_txt = true;
+        let result = p.arun("https://example.com/feed", &cfg).await;
+        assert!(!result.success);
+        assert_eq!(result.status_code, Some(503));
+        assert!(
+            result
+                .error_message
+                .contains("robots.txt verification unavailable")
+        );
+    }
+
     struct CountingFetch {
         status: u16,
         body: Vec<u8>,
@@ -571,6 +597,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cloudflare_restriction_cools_down_the_host_without_refetching() {
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut p = pipeline(200, "unused", vec![]);
+        p.http = std::sync::Arc::new(CountingFetch {
+            status: 403,
+            body: b"<html><body>Just a moment</body></html>".to_vec(),
+            hits: hits.clone(),
+        });
+        let mut cfg = CrawlerRunConfig::default();
+        cfg.cache_mode = CacheMode::Bypass;
+        cfg.fetch_mode = FetchMode::Http;
+
+        let challenged = p.arun("https://example.com/first", &cfg).await;
+        assert!(!challenged.success);
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let cooled_down = p.arun("https://example.com/second", &cfg).await;
+        assert!(!cooled_down.success);
+        assert!(cooled_down.error_message.contains("cooldown"));
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
     async fn http_challenge_never_launches_browser_or_handoff() {
         let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let mut p = pipeline(
@@ -592,6 +641,7 @@ mod tests {
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
 
         hits.store(0, std::sync::atomic::Ordering::SeqCst);
+        p.host_pace = HostPace::new();
         cfg.fetch_mode = FetchMode::Auto;
         let result = p.arun("https://example.com/blocked", &cfg).await;
         assert!(!result.success);
@@ -600,6 +650,7 @@ mod tests {
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
 
         hits.store(0, std::sync::atomic::Ordering::SeqCst);
+        p.host_pace = HostPace::new();
         p.local_browser = false;
         let result = p.arun("https://example.com/blocked", &cfg).await;
         assert!(!result.needs_browser);

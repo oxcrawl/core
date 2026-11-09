@@ -1,5 +1,5 @@
-//! One image, two roles. `CRAWL4RS_ROLE=admit` writes the frontier.
-//! `CRAWL4RS_ROLE=fetch` claims partitions and runs pages. Callers use the gateway.
+//! One image, two roles. `OXCRAWL_ROLE=admit` writes the frontier.
+//! `OXCRAWL_ROLE=fetch` claims partitions and runs pages. Callers use the gateway.
 
 use clap::{Parser, Subcommand};
 use crawl4rs::{Crawler, Options, llm_from_env};
@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 #[derive(Parser)]
 #[command(
-    name = "crawl4rs-worker",
+    name = "oxcrawl-worker",
     about = "Crawl worker. Public calls go to crawl4rs-gateway."
 )]
 struct Cli {
@@ -55,21 +55,19 @@ async fn main() {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
     let Cmd::Serve { bind } = Cli::parse().cmd;
-    let token = std::env::var("CRAWL4RS_INTERNAL_TOKEN")
-        .ok()
-        .filter(|value| !value.is_empty());
+    let token = env("INTERNAL_TOKEN").ok().filter(|value| !value.is_empty());
     if token.is_none() && !is_loopback(&bind) {
-        eprintln!("set CRAWL4RS_INTERNAL_TOKEN before binding the worker outside localhost");
+        eprintln!("set OXCRAWL_INTERNAL_TOKEN before binding the worker outside localhost");
         std::process::exit(1);
     }
     let role = process_role_from_env();
-    let data = std::env::var("CRAWL4RS_DATA")
+    let data = env("DATA")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from(".crawl4rs"));
     let plane = Plane::open(&data).await.expect("control plane");
     let distributed = plane.frontier.is_distributed();
     let worker_role = if role == ProcessRole::Fetch
-        && std::env::var("CRAWL4RS_WORKER_ROLE")
+        && env("WORKER_ROLE")
             .ok()
             .filter(|value| !value.is_empty())
             .is_none()
@@ -98,7 +96,7 @@ async fn main() {
         plane.blobs,
         Arc::clone(&frontier),
         worker_role,
-        std::env::var("CRAWL4RS_WEBHOOK_SECRET").ok(),
+        env("WEBHOOK_SECRET").ok(),
     );
     let usage = UsageReporter::new(plane.ledger);
     let usage_flusher = usage.spawn_flusher(std::time::Duration::from_secs(5));
@@ -152,14 +150,21 @@ async fn main() {
     });
 }
 
-/// `CRAWL4RS_CRAWL_MAX_AGE_SECS`: a crawl still running after this long is failed. Defaults to
+/// `OXCRAWL_CRAWL_MAX_AGE_SECS`: a crawl still running after this long is failed. Defaults to
 /// a day; 0 turns the limit off.
 fn crawl_max_age() -> std::time::Duration {
-    let secs = std::env::var("CRAWL4RS_CRAWL_MAX_AGE_SECS")
+    let secs = env("CRAWL_MAX_AGE_SECS")
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
         .unwrap_or(86_400);
     std::time::Duration::from_secs(secs)
+}
+
+/// OXCRAWL_* is canonical. The legacy name keeps rolling upgrades and existing
+/// deployments working until operators migrate their environment configuration.
+fn env(suffix: &str) -> Result<String, std::env::VarError> {
+    std::env::var(format!("OXCRAWL_{suffix}"))
+        .or_else(|_| std::env::var(format!("CRAWL4RS_{suffix}")))
 }
 
 async fn watch_shutdown(tx: tokio::sync::watch::Sender<bool>) {

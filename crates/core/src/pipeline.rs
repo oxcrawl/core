@@ -6,7 +6,6 @@ use crate::model::{
 };
 use crate::traits::{HostDelay, HostPace, Pipeline};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tracing::debug;
@@ -126,11 +125,21 @@ impl Pipeline {
             // Fresh network read. Nothing is written unless the mode says so.
         }
 
+        let host = parsed.host_str().unwrap_or("").to_string();
+        if let Some(remaining) = self.host_pace.restriction_wait(&host) {
+            let mut result = CrawlResult::failure(
+                url,
+                format!(
+                    "host is in a Cloudflare/access-restriction cooldown ({}s remaining)",
+                    remaining.as_secs().max(1)
+                ),
+            );
+            result.status_code = Some(403);
+            result.cache_status = CacheStatus::Bypassed;
+            return result;
+        }
+
         if cfg.check_robots_txt && parsed.scheme().starts_with("http") && !publisher_authorized {
-            let delay = self.robots.pace(url, ua).await;
-            if !delay.is_zero() {
-                tokio::time::sleep(delay).await;
-            }
             match self.robots.allowed(url, ua).await {
                 Ok(false) => {
                     let mut result = CrawlResult::failure(url, "Access denied by robots.txt");
@@ -138,12 +147,26 @@ impl Pipeline {
                     result.cache_status = CacheStatus::Bypassed;
                     return result;
                 }
-                Err(err) => debug!(%err, "robots check failed open"),
+                Err(err) => {
+                    let mut result = CrawlResult::failure(
+                        url,
+                        format!("robots.txt verification unavailable: {err}"),
+                    );
+                    result.status_code = Some(503);
+                    result.cache_status = CacheStatus::Bypassed;
+                    return result;
+                }
                 Ok(true) => {}
+            }
+            // `allowed` loads robots.txt into the policy cache. Reserve the
+            // host's next slot only after that succeeds, so its Crawl-delay
+            // and Request-rate apply to this and all concurrent requests.
+            let delay = self.robots.pace(url, ua).await;
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
             }
         }
 
-        let host = parsed.host_str().unwrap_or("").to_string();
         // Politeness waits on the host queue. It must not hold a global
         // in-flight permit, or a slow host stalls every other origin.
         let host_rps = if publisher_authorized {
@@ -314,23 +337,20 @@ impl Pipeline {
         url: &str,
         cfg: &CrawlerRunConfig,
     ) -> Result<FetchedPage, CrawlError> {
-        let mut proxies = cfg.proxies.clone();
-        if proxies.is_empty() {
-            if let Some(proxy) = &self.browser_config.proxy {
-                proxies.push(proxy.clone());
-            }
-        }
+        // A proxy can be configured for ordinary network routing, but retrying
+        // through a rotating proxy pool would evade a publisher's access
+        // decision. Every attempt keeps the same route.
+        let proxy = cfg
+            .proxies
+            .first()
+            .cloned()
+            .or_else(|| self.browser_config.proxy.clone());
         let attempts =
             usize::try_from(cfg.max_retries.saturating_add(1).max(1)).unwrap_or(usize::MAX);
         let cap = attempts.saturating_add(1);
         let mut last_err = CrawlError::fetch("no attempt");
         let mut bonus_transport = true;
         let mut bonus_status = true;
-        let start = if proxies.is_empty() {
-            0
-        } else {
-            self.proxy_cursor.fetch_add(1, Ordering::Relaxed)
-        };
         let host = host_of(url);
         let mut attempt = 0usize;
         loop {
@@ -338,12 +358,7 @@ impl Pipeline {
                 break;
             }
             self.host_pace.wait(&host).await;
-            let proxy = if proxies.is_empty() {
-                None
-            } else {
-                proxies.get((start + attempt) % proxies.len()).cloned()
-            };
-            match self.fetch_once(url, cfg, proxy).await {
+            match self.fetch_once(url, cfg, proxy.clone()).await {
                 Ok(page) => {
                     let limited = matches!(page.status, 429 | 503);
                     if limited {
@@ -352,6 +367,10 @@ impl Pipeline {
                     let blocked = block_reason(page.status, &page.body);
                     let restricted =
                         access_restriction_reason(page.status, &page.headers, &page.body).is_some();
+                    if restricted {
+                        self.host_pace.restrict(&host);
+                        return Ok(page);
+                    }
                     let configured = !restricted
                         && attempt + 1 < attempts
                         && blocked.is_some_and(|reason| reason != "Near-empty content");
@@ -694,7 +713,9 @@ fn host_of(url: &str) -> String {
 }
 
 const MAX_STATUS_BACKOFF: Duration = Duration::from_secs(8);
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 const BASE_STATUS_BACKOFF: Duration = Duration::from_millis(200);
+const ACCESS_RESTRICTION_COOLDOWN: Duration = Duration::from_secs(30 * 60);
 
 impl HostPace {
     pub(crate) async fn wait(&self, host: &str) {
@@ -722,8 +743,44 @@ impl HostPace {
             HostDelay {
                 delay,
                 until: Instant::now() + delay,
+                restricted: false,
             },
         );
+    }
+
+    /// A challenge or access-denial is a publisher decision, not a transient
+    /// error. Keep the host quiet instead of retrying with another identity,
+    /// browser, or proxy route.
+    pub(crate) fn restrict(&self, host: &str) {
+        if host.is_empty() {
+            return;
+        }
+        let mut guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        guard.insert(
+            host.to_string(),
+            HostDelay {
+                delay: ACCESS_RESTRICTION_COOLDOWN,
+                until: Instant::now() + ACCESS_RESTRICTION_COOLDOWN,
+                restricted: true,
+            },
+        );
+    }
+
+    /// Returns the remaining cooldown without sleeping so the caller can stop
+    /// the crawl immediately and avoid any additional request to that host.
+    pub(crate) fn restriction_wait(&self, host: &str) -> Option<Duration> {
+        let mut guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        let pace = guard.get(host)?;
+        if !pace.restricted {
+            return None;
+        }
+        let remaining = pace.until.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            guard.remove(host);
+            None
+        } else {
+            Some(remaining)
+        }
     }
 
     pub(crate) fn ease(&self, host: &str) {
@@ -786,13 +843,13 @@ fn retry_after_delay(headers: &[(String, String)], now: std::time::SystemTime) -
         return None;
     }
     if let Ok(seconds) = value.parse::<u64>() {
-        return Some(Duration::from_secs(seconds).min(MAX_STATUS_BACKOFF));
+        return Some(Duration::from_secs(seconds).min(MAX_RETRY_AFTER));
     }
     let when = http_date(value)?;
     Some(
         when.duration_since(now)
             .unwrap_or(Duration::ZERO)
-            .min(MAX_STATUS_BACKOFF),
+            .min(MAX_RETRY_AFTER),
     )
 }
 
@@ -979,7 +1036,7 @@ mod tests {
         let huge = vec![("Retry-After".into(), "120".into())];
         assert_eq!(
             retry_after_delay(&huge, UNIX_EPOCH),
-            Some(Duration::from_secs(8))
+            Some(Duration::from_secs(120))
         );
         let date = vec![("Retry-After".into(), "Sun, 06 Nov 1994 08:49:37 GMT".into())];
         let stamp = http_date("Sun, 06 Nov 1994 08:49:37 GMT").unwrap();

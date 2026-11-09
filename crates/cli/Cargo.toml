@@ -7,7 +7,7 @@ license.workspace = true
 publish.workspace = true
 
 [[bin]]
-name = "crawl4rs-worker"
+name = "oxcrawl-worker"
 path = "src/main.rs"
 
 [dependencies]
