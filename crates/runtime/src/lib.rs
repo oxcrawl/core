@@ -30,7 +30,7 @@ pub struct Options {
     pub per_host_rps: f64,
     pub max_in_flight: usize,
     pub browser: BrowserConfig,
-    /// HTTP workers leave this false so a challenge is queued, not rendered here.
+    /// HTTP workers leave this false so JavaScript shells are queued, not rendered here.
     pub local_browser: bool,
 }
 
@@ -112,7 +112,30 @@ impl Crawler {
                 (Arc::new(IdleFetch), None)
             };
         let cache = SqliteCache::open(&opts.cache_dir)?;
-        let robots = RobotsCache::new(http.clone(), opts.browser.user_agent.clone());
+        // Only trusted process configuration can override robots denial.
+        // For example, an authorized deployment may set:
+        // CRAWL4RS_ROBOTS_AUTHORIZED_URL_PREFIXES=https://9to5linux.com/
+        let authorized_prefixes = match std::env::var("CRAWL4RS_ROBOTS_AUTHORIZED_URL_PREFIXES") {
+            Ok(value) => value,
+            Err(std::env::VarError::NotPresent) => String::new(),
+            Err(std::env::VarError::NotUnicode(_)) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "CRAWL4RS_ROBOTS_AUTHORIZED_URL_PREFIXES is not valid Unicode",
+                ));
+            }
+        }
+        .split(',')
+        .map(str::trim)
+        .filter(|prefix| !prefix.is_empty())
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+        let robots = RobotsCache::with_authorized_prefixes(
+            http.clone(),
+            opts.browser.user_agent.clone(),
+            authorized_prefixes,
+        )
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
         let pipeline = Pipeline {
             http,
             browser,
@@ -150,6 +173,14 @@ impl Crawler {
         &self.pipeline
     }
 
+    /// Crawls a page or a publisher-provided RSS/Atom feed URL.
+    ///
+    /// Feed endpoints use the same host pacing as HTML pages and obey robots.txt.
+    /// A trusted operator may explicitly authorize URL prefixes through
+    /// `CRAWL4RS_ROBOTS_AUTHORIZED_URL_PREFIXES`; per-crawl `host_rps` can lower
+    /// the request rate without exceeding the crawler's configured maximum.
+    /// Detected access challenges are returned as failures rather than retried
+    /// through browser rendering or an alternate HTTP fingerprint.
     pub async fn arun(&self, url: &str, cfg: CrawlerRunConfig) -> Vec<crawl4rs_core::CrawlResult> {
         if cfg.adaptive.is_some() {
             return adaptive_crawl(&self.pipeline, url, cfg).await;
@@ -245,14 +276,7 @@ struct HybridHttp {
 #[async_trait]
 impl Fetcher for HybridHttp {
     async fn fetch(&self, req: FetchRequest) -> Result<FetchedPage, crawl4rs_core::CrawlError> {
-        let primary = self.fetch_rustls(&req).await;
-        if matches!(&primary, Ok(page) if block_reason(page.status, &page.body).is_none()) {
-            return primary;
-        }
-        // A rustls reset never produces a body, so the challenge check above
-        // cannot reach BoringSSL on its own. Keep the impersonated page only
-        // when that body is itself usable.
-        adopt_fetch(primary, impersonate::fetch(&req).await)
+        self.fetch_rustls(&req).await
     }
 }
 
@@ -275,66 +299,5 @@ impl HybridHttp {
         } else {
             self.tokio.fetch(req.clone()).await
         }
-    }
-}
-
-fn adopt_fetch(
-    primary: Result<FetchedPage, CrawlError>,
-    fallback: Result<FetchedPage, CrawlError>,
-) -> Result<FetchedPage, CrawlError> {
-    match primary {
-        Ok(page) if block_reason(page.status, &page.body).is_none() => Ok(page),
-        other => match fallback {
-            Ok(next) if block_reason(next.status, &next.body).is_none() => Ok(next),
-            _ => other,
-        },
-    }
-}
-
-mod impersonate;
-
-#[cfg(test)]
-mod adopt_tests {
-    use super::*;
-
-    fn page(body: &str) -> FetchedPage {
-        FetchedPage {
-            status: 200,
-            body: body.as_bytes().to_vec(),
-            ..FetchedPage::default()
-        }
-    }
-
-    #[test]
-    fn clean_primary_is_kept() {
-        let primary = page(
-            "<html><body><p>real article text that is long enough to keep as content.</p></body></html>",
-        );
-        let fallback = page(
-            "<html><body><p>other article text that is also long enough to keep.</p></body></html>",
-        );
-        let kept = adopt_fetch(Ok(primary.clone()), Ok(fallback)).unwrap();
-        assert_eq!(kept.body, primary.body);
-    }
-
-    #[test]
-    fn transport_error_adopts_a_clean_impersonated_page() {
-        let fallback = page(
-            "<html><body><p>real article text that is long enough to keep as content.</p></body></html>",
-        );
-        let kept = adopt_fetch(
-            Err(CrawlError::fetch("connection reset")),
-            Ok(fallback.clone()),
-        )
-        .unwrap();
-        assert_eq!(kept.body, fallback.body);
-    }
-
-    #[test]
-    fn transport_error_stays_when_impersonation_is_still_blocked() {
-        let fallback = page("<html><body><p>Just a moment...</p></body></html>");
-        let err =
-            adopt_fetch(Err(CrawlError::fetch("connection reset")), Ok(fallback)).unwrap_err();
-        assert!(err.to_string().contains("connection reset"));
     }
 }

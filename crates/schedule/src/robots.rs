@@ -149,6 +149,7 @@ pub struct RobotsCache {
     ua: String,
     cache: Mutex<HashMap<String, Slot>>,
     last: Mutex<HashMap<String, std::time::Instant>>,
+    authorized_prefixes: Vec<Url>,
 }
 
 impl RobotsCache {
@@ -158,7 +159,67 @@ impl RobotsCache {
             ua: ua.into(),
             cache: Mutex::new(HashMap::new()),
             last: Mutex::new(HashMap::new()),
+            authorized_prefixes: Vec::new(),
         }
+    }
+
+    /// Adds trusted, operator-configured URL prefixes with explicit publisher
+    /// permission. Prefixes affect robots denial only, never challenge handling.
+    pub fn with_authorized_prefixes(
+        fetcher: Arc<dyn Fetcher>,
+        ua: impl Into<String>,
+        prefixes: impl IntoIterator<Item = String>,
+    ) -> Result<Self, String> {
+        let authorized_prefixes = prefixes
+            .into_iter()
+            .map(|prefix| {
+                let parsed = Url::parse(&prefix)
+                    .map_err(|error| format!("invalid authorized URL prefix {prefix:?}: {error}"))?;
+                if !matches!(parsed.scheme(), "http" | "https")
+                    || parsed.host_str().is_none()
+                    || !parsed.username().is_empty()
+                    || parsed.password().is_some()
+                    || parsed.query().is_some()
+                    || parsed.fragment().is_some()
+                {
+                    return Err(format!(
+                        "invalid authorized URL prefix {prefix:?}: expected an HTTP(S) URL prefix without credentials, query, or fragment"
+                    ));
+                }
+                Ok(parsed)
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        Ok(Self {
+            fetcher,
+            ua: ua.into(),
+            cache: Mutex::new(HashMap::new()),
+            last: Mutex::new(HashMap::new()),
+            authorized_prefixes,
+        })
+    }
+
+    fn publisher_authorized_url(&self, url: &str) -> bool {
+        let Ok(url) = Url::parse(url) else {
+            return false;
+        };
+        self.authorized_prefixes.iter().any(|prefix| {
+            if prefix.scheme() != url.scheme()
+                || prefix.host_str() != url.host_str()
+                || prefix.port_or_known_default() != url.port_or_known_default()
+            {
+                return false;
+            }
+            let path = prefix.path();
+            if path.ends_with('/') {
+                url.path().starts_with(path)
+            } else {
+                url.path() == path
+                    || url
+                        .path()
+                        .strip_prefix(path)
+                        .is_some_and(|rest| rest.starts_with('/'))
+            }
+        })
     }
 
     /// The map lock only covers the lookup. The robots.txt fetch runs outside
@@ -232,6 +293,10 @@ impl RobotsPolicy for RobotsCache {
         Ok(robots.allowed(user_agent, parsed.path()))
     }
 
+    fn publisher_authorized(&self, url: &str) -> bool {
+        self.publisher_authorized_url(url)
+    }
+
     async fn pace(&self, url: &str, user_agent: &str) -> Duration {
         let Ok(parsed) = Url::parse(url) else {
             return Duration::ZERO;
@@ -267,6 +332,22 @@ impl RobotsPolicy for RobotsCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crawl4rs_core::FetchedPage;
+
+    struct RobotsFetcher;
+
+    #[async_trait]
+    impl Fetcher for RobotsFetcher {
+        async fn fetch(&self, req: FetchRequest) -> Result<FetchedPage, CrawlError> {
+            Ok(FetchedPage {
+                url: req.url.clone(),
+                final_url: req.url,
+                status: 200,
+                body: b"User-agent: *\nDisallow: /\n".to_vec(),
+                ..FetchedPage::default()
+            })
+        }
+    }
 
     #[test]
     fn longest_rule_wins() {
@@ -294,5 +375,40 @@ mod tests {
         let txt = parse_robots("User-agent: bot\nDisallow: /\n\nUser-agent: googlebot\nAllow: /\n");
         assert!(txt.allowed("Mozilla/5.0 (compatible; Googlebot/2.1)", "/"));
         assert!(!txt.allowed("somebot/1.0", "/"));
+    }
+
+    #[test]
+    fn operator_authorization_prefix_is_origin_and_path_scoped() {
+        let robots = RobotsCache::with_authorized_prefixes(
+            Arc::new(RobotsFetcher),
+            "Crawl4rs",
+            ["https://9to5linux.com/".to_string()],
+        )
+        .unwrap();
+
+        assert!(robots.publisher_authorized_url("https://9to5linux.com/feed"));
+        assert!(robots.publisher_authorized_url("https://9to5linux.com/article/"));
+        assert!(!robots.publisher_authorized_url("http://9to5linux.com/feed"));
+        assert!(!robots.publisher_authorized_url("https://other.example/feed"));
+    }
+
+    #[test]
+    fn operator_authorization_rejects_malformed_or_credentialed_prefixes() {
+        assert!(
+            RobotsCache::with_authorized_prefixes(
+                Arc::new(RobotsFetcher),
+                "Crawl4rs",
+                ["javascript:alert(1)".to_string()],
+            )
+            .is_err()
+        );
+        assert!(
+            RobotsCache::with_authorized_prefixes(
+                Arc::new(RobotsFetcher),
+                "Crawl4rs",
+                ["https://user:pass@example.com/".to_string()],
+            )
+            .is_err()
+        );
     }
 }

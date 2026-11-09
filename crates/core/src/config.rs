@@ -117,7 +117,7 @@ pub enum FetchMode {
     Browser,
     /// HTTP only. The result stays on this response.
     Http,
-    /// HTTP first. A challenge or JavaScript shell is handed to the browser.
+    /// HTTP first. A JavaScript shell may be handed to the browser.
     #[default]
     Auto,
 }
@@ -659,6 +659,10 @@ pub struct CrawlerRunConfig {
     pub cache_mode: CacheMode,
     pub check_cache_freshness: bool,
     pub check_robots_txt: bool,
+    /// Per-host request rate override for this crawl. The crawler's configured
+    /// maximum rate remains an upper bound.
+    #[serde(default)]
+    pub host_rps: Option<f64>,
     pub fetch_mode: FetchMode,
     pub markdown_source: MarkdownSource,
     pub content_filter: ContentFilterKind,
@@ -820,6 +824,7 @@ impl Default for CrawlerRunConfig {
             cache_mode: CacheMode::Enabled,
             check_cache_freshness: false,
             check_robots_txt: false,
+            host_rps: None,
             fetch_mode: FetchMode::Auto,
             markdown_source: MarkdownSource::Cleaned,
             content_filter: ContentFilterKind::None,

@@ -7,6 +7,7 @@ mod config;
 mod content;
 mod cpu;
 mod error;
+mod feed;
 mod model;
 mod pipeline;
 mod public;
@@ -30,6 +31,7 @@ mod tests {
     use super::*;
     use async_trait::async_trait;
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct FakeFetch {
         status: u16,
@@ -52,6 +54,61 @@ mod tests {
                 js_result: None,
                 ..FetchedPage::default()
             })
+        }
+    }
+
+    struct TrackingFetch {
+        calls: std::sync::Arc<AtomicUsize>,
+        status: u16,
+        body: Vec<u8>,
+        headers: Vec<(String, String)>,
+    }
+
+    #[async_trait]
+    impl Fetcher for TrackingFetch {
+        async fn fetch(&self, req: FetchRequest) -> Result<FetchedPage, CrawlError> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            Ok(FetchedPage {
+                url: req.url.clone(),
+                final_url: req.url,
+                status: self.status,
+                headers: self.headers.clone(),
+                body: self.body.clone(),
+                ..FetchedPage::default()
+            })
+        }
+    }
+
+    struct DenyRobots;
+
+    #[async_trait]
+    impl RobotsPolicy for DenyRobots {
+        async fn allowed(&self, _url: &str, _user_agent: &str) -> Result<bool, CrawlError> {
+            Ok(false)
+        }
+    }
+
+    struct RecordingLimiter(std::sync::Arc<Mutex<Vec<Option<f64>>>>);
+
+    #[async_trait]
+    impl HostLimiter for RecordingLimiter {
+        async fn acquire(&self, _host: &str) {}
+
+        async fn acquire_at(&self, _host: &str, rps: Option<f64>) {
+            self.0.lock().unwrap().push(rps);
+        }
+    }
+
+    struct AuthorizedRobots;
+
+    #[async_trait]
+    impl RobotsPolicy for AuthorizedRobots {
+        async fn allowed(&self, _url: &str, _user_agent: &str) -> Result<bool, CrawlError> {
+            Ok(false)
+        }
+
+        fn publisher_authorized(&self, url: &str) -> bool {
+            url.starts_with("https://9to5linux.com/")
         }
     }
 
@@ -153,6 +210,126 @@ mod tests {
         cfg.cache_mode = CacheMode::Bypass;
         let result = pipeline.arun("https://example.com/short", &cfg).await;
         assert_eq!(result.markdown.raw, "hi");
+    }
+
+    #[tokio::test]
+    async fn detected_challenge_does_not_retry_or_launch_browser() {
+        let body = b"<html><body><p>This is a normal-looking response body with enough text to resemble an ordinary document.</p></body></html>".to_vec();
+        let http_calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let browser_calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let mut pipeline = pipeline(403, "", vec![]);
+        pipeline.http = std::sync::Arc::new(TrackingFetch {
+            calls: http_calls.clone(),
+            status: 403,
+            body: body.clone(),
+            headers: vec![("cf-mitigated".into(), "challenge".into())],
+        });
+        pipeline.browser = std::sync::Arc::new(TrackingFetch {
+            calls: browser_calls.clone(),
+            status: 200,
+            body: b"<html><body>browser page</body></html>".to_vec(),
+            headers: vec![],
+        });
+        let mut cfg = CrawlerRunConfig::default();
+        cfg.cache_mode = CacheMode::Bypass;
+        cfg.max_retries = 3;
+        let result = pipeline.arun("https://example.com/blocked", &cfg).await;
+
+        assert!(!result.success);
+        assert_eq!(result.status_code, Some(403));
+        assert!(result.error_message.contains("Cloudflare"));
+        assert!(!result.needs_browser);
+        assert_eq!(http_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(browser_calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn parses_rss_response_into_a_normal_crawl_result() {
+        let rss = r#"<?xml version="1.0"?><rss version="2.0"><channel><item><title>Feed article title</title><link>https://example.com/story</link><description><![CDATA[<p>Feed article body text with useful detail.</p>]]></description></item></channel></rss>"#;
+        let pipeline = pipeline(
+            200,
+            rss,
+            vec![("content-type".into(), "application/rss+xml".into())],
+        );
+        let mut cfg = CrawlerRunConfig::default();
+        cfg.cache_mode = CacheMode::Bypass;
+        cfg.fetch_mode = FetchMode::Http;
+        let result = pipeline.arun("https://example.com/feed", &cfg).await;
+
+        assert!(result.success, "{}", result.error_message);
+        assert!(result.markdown.raw.contains("Feed article title"));
+        assert!(result.markdown.raw.contains("Feed article body text"));
+        assert!(result.html.contains("https://example.com/story"));
+    }
+
+    #[tokio::test]
+    async fn robots_denied_feed_is_not_fetched() {
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let mut pipeline = pipeline(
+            200,
+            "<rss><channel><item><title>Should not fetch</title></item></channel></rss>",
+            vec![("content-type".into(), "application/rss+xml".into())],
+        );
+        pipeline.http = std::sync::Arc::new(TrackingFetch {
+            calls: calls.clone(),
+            status: 200,
+            body: b"<rss><channel><item><title>Should not fetch</title></item></channel></rss>"
+                .to_vec(),
+            headers: vec![("content-type".into(), "application/rss+xml".into())],
+        });
+        pipeline.robots = std::sync::Arc::new(DenyRobots);
+        let mut cfg = CrawlerRunConfig::default();
+        cfg.cache_mode = CacheMode::Bypass;
+        cfg.check_robots_txt = true;
+        let result = pipeline.arun("https://example.com/feed", &cfg).await;
+
+        assert!(!result.success);
+        assert_eq!(result.status_code, Some(403));
+        assert!(result.error_message.contains("robots.txt"));
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn per_crawl_host_rate_is_applied_by_the_limiter() {
+        let rates = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let mut pipeline = pipeline(
+            200,
+            "<html><body><p>This regular page has enough text to pass the content check.</p></body></html>",
+            vec![],
+        );
+        pipeline.limiter = std::sync::Arc::new(RecordingLimiter(rates.clone()));
+        let mut cfg = CrawlerRunConfig::default();
+        cfg.cache_mode = CacheMode::Bypass;
+        cfg.host_rps = Some(1.0);
+        let result = pipeline.arun("https://example.com/", &cfg).await;
+
+        assert!(result.success);
+        assert_eq!(*rates.lock().unwrap(), vec![Some(1.0)]);
+    }
+
+    #[tokio::test]
+    async fn publisher_authorization_is_host_scoped_and_preserves_robots_default() {
+        let feed = r#"<rss><channel><item><title>Authorized feed entry</title><link>https://9to5linux.com/story</link><description>Authorized summary</description></item></channel></rss>"#;
+        let mut pipeline = pipeline(
+            200,
+            feed,
+            vec![("content-type".into(), "application/rss+xml".into())],
+        );
+        pipeline.robots = std::sync::Arc::new(AuthorizedRobots);
+        let rates = std::sync::Arc::new(Mutex::new(Vec::new()));
+        pipeline.limiter = std::sync::Arc::new(RecordingLimiter(rates.clone()));
+        let mut cfg = CrawlerRunConfig::default();
+        cfg.cache_mode = CacheMode::Bypass;
+        cfg.check_robots_txt = true;
+        let result = pipeline.arun("https://9to5linux.com/feed", &cfg).await;
+
+        assert!(result.success, "{}", result.error_message);
+        assert!(result.markdown.raw.contains("Authorized feed entry"));
+        assert_eq!(*rates.lock().unwrap(), vec![Some(1.0)]);
+
+        let denied = pipeline.arun("https://other.example/feed", &cfg).await;
+        assert!(!denied.success);
+        assert!(denied.error_message.contains("robots.txt"));
     }
 
     #[test]
@@ -394,7 +571,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn http_challenge_is_rendered_once() {
+    async fn http_challenge_never_launches_browser_or_handoff() {
         let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let mut p = pipeline(
             200,
@@ -417,14 +594,15 @@ mod tests {
         hits.store(0, std::sync::atomic::Ordering::SeqCst);
         cfg.fetch_mode = FetchMode::Auto;
         let result = p.arun("https://example.com/blocked", &cfg).await;
-        assert!(result.success, "{}", result.error_message);
-        assert!(result.html.contains("rendered article"));
-        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(!result.success);
+        assert!(result.error_message.contains("Akamai challenge"));
+        assert!(result.html.contains("Pardon Our Interruption"));
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
 
         hits.store(0, std::sync::atomic::Ordering::SeqCst);
         p.local_browser = false;
         let result = p.arun("https://example.com/blocked", &cfg).await;
-        assert!(result.needs_browser);
+        assert!(!result.needs_browser);
         assert!(!result.success);
         assert!(result.html.contains("Pardon Our Interruption"));
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
@@ -712,7 +890,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn browser_recovery_rejects_another_challenge() {
+    async fn browser_recovery_does_not_retry_challenge() {
         let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let mut p = pipeline(
             200,
@@ -730,6 +908,6 @@ mod tests {
         let result = p.arun("https://example.com/challenge", &cfg).await;
         assert!(!result.success);
         assert!(result.html.contains("ORIGINAL"));
-        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 }

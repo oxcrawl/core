@@ -107,6 +107,14 @@ aws ecs describe-task-definition \
              or (.name | startswith("fetch-"))
              or (.name == "worker")
           then .image = $image
+            | .environment = (
+                (.environment // [])
+                | map(select(.name != "CRAWL4RS_ROBOTS_AUTHORIZED_URL_PREFIXES"))
+                + [{
+                    name: "CRAWL4RS_ROBOTS_AUTHORIZED_URL_PREFIXES",
+                    value: "https://9to5linux.com/"
+                  }]
+              )
           else .
           end
         )

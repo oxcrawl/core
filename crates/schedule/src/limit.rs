@@ -37,16 +37,35 @@ impl TokenLimiter {
 #[async_trait]
 impl HostLimiter for TokenLimiter {
     async fn acquire(&self, host: &str) {
+        self.acquire_with_rate(host, None).await;
+    }
+
+    async fn acquire_at(&self, host: &str, rps: Option<f64>) {
+        self.acquire_with_rate(host, rps).await;
+    }
+}
+
+impl TokenLimiter {
+    async fn acquire_with_rate(&self, host: &str, override_rps: Option<f64>) {
+        let rps = override_rps
+            .filter(|value| value.is_finite() && *value > 0.0)
+            .map(|value| value.min(self.rps))
+            .unwrap_or(self.rps)
+            .max(0.1);
+        let burst = if override_rps.is_some() {
+            1.0
+        } else {
+            self.burst
+        };
         loop {
             let wait = {
                 let mut guard = self.shards[self.shard(host)].lock().await;
-                let burst = self.burst;
-                let rps = self.rps;
                 let bucket = guard.entry(host.to_string()).or_insert_with(|| Bucket {
                     tokens: burst,
                     updated: Instant::now(),
                 });
                 let elapsed = bucket.updated.elapsed().as_secs_f64();
+                bucket.tokens = bucket.tokens.min(burst);
                 bucket.tokens = (bucket.tokens + elapsed * rps).min(burst);
                 bucket.updated = Instant::now();
                 if bucket.tokens >= 1.0 {

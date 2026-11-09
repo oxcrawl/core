@@ -263,7 +263,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn http_worker_hands_a_challenge_to_the_browser_lane() {
+    async fn http_worker_does_not_handoff_a_challenge_to_the_browser_lane() {
         let frontier = Arc::new(crawl4rs_control::MemoryFrontier::cluster());
         let dir = tempfile::tempdir().unwrap();
         let jobs =
@@ -272,13 +272,12 @@ mod tests {
         let challenge = Arc::new(FixedFetch {
             body: b"<html><body>Pardon Our Interruption</body></html>",
         });
-        let article = Arc::new(FixedFetch {
-            body: b"<html><body><p>rendered article text that is long enough to keep as a real page.</p></body></html>",
-        });
         let http = Arc::new(CrawlService::new(
             Arc::new(Crawler::from_pipeline(pipeline_with(
                 challenge,
-                article.clone(),
+                Arc::new(FixedFetch {
+                    body: b"browser must not fetch a challenge",
+                }),
                 false,
             ))),
             jobs.clone(),
@@ -307,43 +306,15 @@ mod tests {
                 break;
             }
         }
-        assert!(http.pages(&crawl_id, 0, 10).await.unwrap().is_empty());
+        let pages = http.pages(&crawl_id, 0, 10).await.unwrap();
+        assert_eq!(pages.len(), 1);
+        assert!(pages[0].body.to_string().contains("Akamai challenge"));
         let progress = http.progress(&crawl_id).await.unwrap().unwrap();
-        assert_eq!(progress.remaining, 1);
+        assert_eq!(progress.remaining, 0);
         assert_eq!(
             http.header(&crawl_id).await.unwrap().unwrap().status,
-            "running"
-        );
-
-        let browser = Arc::new(CrawlService::new(
-            Arc::new(Crawler::from_pipeline(pipeline_with(
-                Arc::new(FixedFetch {
-                    body: b"http lane should not render this",
-                }),
-                article,
-                true,
-            ))),
-            jobs,
-            blobs,
-            frontier,
-            WorkerRole::Browser,
-            None,
-        ));
-        let parts = browser
-            .frontier
-            .claim("browser-1", "browser")
-            .await
-            .unwrap();
-        assert!(browser.drain_once(&parts, "browser").await);
-        assert_eq!(
-            browser.header(&crawl_id).await.unwrap().unwrap().status,
             "done"
         );
-        let pages = browser.pages(&crawl_id, 0, 10).await.unwrap();
-        assert_eq!(pages.len(), 1);
-        assert!(pages[0].body.to_string().contains("rendered article"));
-        let progress = browser.progress(&crawl_id).await.unwrap().unwrap();
-        assert_eq!(progress.remaining, 0);
     }
 
     #[tokio::test]
@@ -383,10 +354,7 @@ mod tests {
         }
         assert_eq!(status, "done");
         let header = service.header(&crawl_id).await.unwrap().unwrap();
-        assert_eq!(
-            header.webhook_url.as_deref(),
-            Some("http://1.1.1.1:9/hook")
-        );
+        assert_eq!(header.webhook_url.as_deref(), Some("http://1.1.1.1:9/hook"));
         assert!(header.webhook_result.is_none());
         let events = service.events_after(&crawl_id, 0).await.unwrap();
         assert!(events.iter().any(|event| event.kind == "done"));
@@ -475,7 +443,12 @@ mod tests {
     async fn one_item(
         fetch: Arc<dyn Fetcher>,
         frontier: Arc<dyn crawl4rs_control::Frontier>,
-    ) -> (Arc<CrawlService>, Arc<Hits>, String, crawl4rs_control::FrontierItem) {
+    ) -> (
+        Arc<CrawlService>,
+        Arc<Hits>,
+        String,
+        crawl4rs_control::FrontierItem,
+    ) {
         let hits = Arc::new(Hits(AtomicU64::new(0)));
         let dir = tempfile::tempdir().unwrap().keep();
         let jobs = crawl4rs_control::SqliteJobs::open(dir.join("jobs.sqlite")).unwrap();
@@ -534,7 +507,10 @@ mod tests {
         assert_eq!(hits.0.load(Ordering::Relaxed), 1);
         let progress = service.progress(&crawl_id).await.unwrap().unwrap();
         assert_eq!(progress.remaining, 0);
-        assert_eq!(service.header(&crawl_id).await.unwrap().unwrap().status, "done");
+        assert_eq!(
+            service.header(&crawl_id).await.unwrap().unwrap().status,
+            "done"
+        );
     }
 
     #[tokio::test]
@@ -546,7 +522,15 @@ mod tests {
         let pages = service.pages(&crawl_id, 0, 10).await.unwrap();
         assert_eq!(pages.len(), 1);
         assert!(pages[0].body.to_string().contains("repeated redelivery"));
-        assert_eq!(service.progress(&crawl_id).await.unwrap().unwrap().remaining, 0);
+        assert_eq!(
+            service
+                .progress(&crawl_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .remaining,
+            0
+        );
     }
 
     #[tokio::test]
