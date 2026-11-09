@@ -68,6 +68,15 @@ async fn main() {
         .unwrap_or_else(|_| PathBuf::from(".crawl4rs"));
     let plane = Plane::open(&data).await.expect("control plane");
     let distributed = plane.frontier.is_distributed();
+    // A role split only works when every replica sees the same durable
+    // frontier. Refuse the deceptively-successful SQLite/Memory setup rather
+    // than starting an admit-only or fetch-only pod that cannot make progress.
+    if role != ProcessRole::All && !distributed {
+        eprintln!(
+            "CRAWL4RS_ROLE={role:?} requires CRAWL4RS_TIKV_PD so replicas share the frontier"
+        );
+        std::process::exit(2);
+    }
     let worker_role = if role == ProcessRole::Fetch
         && std::env::var("CRAWL4RS_WORKER_ROLE")
             .ok()

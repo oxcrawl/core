@@ -19,6 +19,10 @@ pub const CLAIM_MS: u64 = 15_000;
 pub const CLAIM_REFRESH_MS: u64 = 5_000;
 /// Shortest interval between live-key heartbeats.
 pub const LIVE_REFRESH_MS: u64 = 3_000;
+/// A running page refreshes its queue lease at this interval.  It is deliberately
+/// well below TiKV's item lease so a slow browser render is never picked up by a
+/// second replica merely because the first one is still alive.
+pub const LEASE_REFRESH_MS: u64 = 60_000;
 const TOKEN_MILLI: i64 = 1_000;
 
 /// Runtime partition count. All replicas must agree; changing it requires an empty frontier.
@@ -202,6 +206,13 @@ pub trait Frontier: Send + Sync {
         limit: usize,
     ) -> Result<Vec<FrontierItem>, ControlError>;
     async fn ack(&self, id: &str) -> Result<(), ControlError>;
+    /// Extends the lease for an item that is still executing. Returns `false`
+    /// when the item is no longer leased (for example, after an ack).
+    ///
+    /// The default keeps lightweight, non-leased frontiers source-compatible.
+    async fn renew(&self, _id: &str) -> Result<bool, ControlError> {
+        Ok(false)
+    }
     /// Refresh this replica's live key without rescanning claims.
     async fn heartbeat(&self, replica: &str, lane: &str) -> Result<(), ControlError>;
     /// Take or release partitions in `lane`. Does not rewrite the live key.
@@ -351,6 +362,14 @@ impl Frontier for MemoryFrontier {
         Ok(())
     }
 
+    async fn renew(&self, id: &str) -> Result<bool, ControlError> {
+        let inflight = self
+            .inflight
+            .lock()
+            .map_err(|_| ControlError::msg("frontier lock poisoned"))?;
+        Ok(inflight.contains_key(id))
+    }
+
     async fn heartbeat(&self, replica: &str, lane: &str) -> Result<(), ControlError> {
         let mut meta = self
             .meta
@@ -492,7 +511,9 @@ mod tests {
         let pulled = frontier.pull(&[1], "http", 10).await.unwrap();
         assert_eq!(pulled.len(), 1);
         assert!(frontier.pull(&[1], "http", 10).await.unwrap().is_empty());
+        assert!(frontier.renew(&pulled[0].id).await.unwrap());
         frontier.ack(&pulled[0].id).await.unwrap();
+        assert!(!frontier.renew(&pulled[0].id).await.unwrap());
     }
 
     #[tokio::test]

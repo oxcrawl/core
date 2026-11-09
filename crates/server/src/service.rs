@@ -4,7 +4,7 @@
 use crawl4rs::Crawler;
 use crawl4rs_control::{
     BlobStore, CLAIM_REFRESH_MS, CrawlEvent, CrawlHeader, CrawlProgress, CrawlSummary, Frontier,
-    FrontierItem, JobStore, LIVE_REFRESH_MS, StoredPage, partition_of, unix_ms,
+    FrontierItem, JobStore, LEASE_REFRESH_MS, LIVE_REFRESH_MS, StoredPage, partition_of, unix_ms,
 };
 use crawl4rs_core::{
     ArtifactRef, ChangeTracking, CrawlResult, CrawlerRunConfig, FetchMode, LinkSet, PageDocument,
@@ -444,7 +444,7 @@ impl CrawlService {
                             let service = Arc::clone(&self);
                             let freed = Arc::clone(&freed);
                             tokio::spawn(async move {
-                                service.run_frontier_item(&item).await;
+                                service.run_leased_frontier_item(&item).await;
                                 let _ = service.frontier.ack(&item.id).await;
                                 drop(permit);
                                 freed.notify_one();
@@ -489,12 +489,61 @@ impl CrawlService {
             .for_each_concurrent(8, move |item| {
                 let service = Arc::clone(&service);
                 async move {
-                    service.run_frontier_item(&item).await;
+                    service.run_leased_frontier_item(&item).await;
                     let _ = service.frontier.ack(&item.id).await;
                 }
             })
             .await;
         true
+    }
+
+    /// Runs one leased item while a separate asynchronous task refreshes its
+    /// lease.  Fetching, parsing, and object-store writes can legitimately run
+    /// longer than the queue lease (especially in the browser lane); without
+    /// this heartbeat another replica could re-run the same page mid-flight.
+    async fn run_leased_frontier_item(&self, item: &FrontierItem) {
+        self.run_frontier_item_with_renew_interval(
+            item,
+            Duration::from_millis(LEASE_REFRESH_MS),
+        )
+        .await;
+    }
+
+    async fn run_frontier_item_with_renew_interval(
+        &self,
+        item: &FrontierItem,
+        renew_every: Duration,
+    ) {
+        let (stop, mut stopped) = tokio::sync::watch::channel(false);
+        let frontier = Arc::clone(&self.frontier);
+        let id = item.id.clone();
+        let renew = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    changed = stopped.changed() => {
+                        if changed.is_err() || *stopped.borrow() {
+                            return;
+                        }
+                    }
+                    _ = tokio::time::sleep(renew_every) => {
+                        match frontier.renew(&id).await {
+                            Ok(true) => {}
+                            // Acking the item concurrently is normal. Any other
+                            // loss is observable, while idempotent completion still
+                            // makes duplicate delivery safe.
+                            Ok(false) => {
+                                tracing::debug!(item_id = %id, "frontier lease no longer present");
+                                return;
+                            }
+                            Err(err) => tracing::debug!(%err, item_id = %id, "frontier lease renewal"),
+                        }
+                    }
+                }
+            }
+        });
+        self.run_frontier_item(item).await;
+        let _ = stop.send(true);
+        let _ = renew.await;
     }
 
     async fn run_local(
