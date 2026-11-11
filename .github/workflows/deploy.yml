@@ -30,6 +30,9 @@ jobs:
       image: ${{ steps.image.outputs.image }}
     steps:
       - uses: actions/checkout@v7
+      - name: Require complete io_uring migration before release
+        run: python3 scripts/check-io-contract.py --strict
+
       - name: Check rollout shutdown configuration
         run: python3 .github/scripts/test-rollout-optimization.py
       - name: Check the tag

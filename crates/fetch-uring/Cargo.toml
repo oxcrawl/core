@@ -13,7 +13,7 @@ crawl4rs-core = { workspace = true }
 crawl4rs-html = { workspace = true }
 crawl4rs-simd = { workspace = true }
 core_affinity = { workspace = true }
-crossbeam-channel = { workspace = true }
+serde = { workspace = true }
 flate2 = { workspace = true }
 hpack = { workspace = true }
 io-uring = { workspace = true }
@@ -26,9 +26,6 @@ url = { workspace = true }
 webpki-roots = { workspace = true }
 bytes = { workspace = true }
 http = { workspace = true }
-quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
-h3 = { version = "0.0.8", default-features = false }
-h3-quinn = { version = "0.0.10", default-features = false }
 
 [dev-dependencies]
 hyper = { workspace = true }

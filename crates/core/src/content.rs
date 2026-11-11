@@ -3,7 +3,6 @@
 
 use crate::config::{AttributeSelector, ChangeTracking, PageAction, SitemapMode};
 use crate::model::{AttributeHit, CrawlResult, MediaSet};
-use flate2::read::DeflateDecoder;
 use regex::Regex;
 use scraper::{Html, Selector};
 use serde_json::{Map, Value, json};
@@ -48,7 +47,6 @@ pub fn decorate_result(
     result.include_raw_html = cfg.include_raw_html;
     result.include_links = cfg.include_links;
     result.include_images = cfg.include_images;
-    result.javascript_returns = Vec::new();
     if !cfg.attributes.is_empty() {
         result.attributes = extract_attributes(html, &cfg.attributes);
     }
@@ -556,6 +554,32 @@ pub fn sniff_document(bytes: &[u8], content_type: &str, name: &str) -> &'static 
     if bytes.starts_with(b"PK") && (name.ends_with(".xlsx") || kind.contains("spreadsheetml")) {
         return "xlsx";
     }
+    if bytes.starts_with(b"PK") {
+        if name.ends_with(".epub") || kind.contains("epub") {
+            return "epub";
+        }
+        if name.ends_with(".odt") || kind.contains("opendocument.text") {
+            return "odt";
+        }
+        if name.ends_with(".odp") || kind.contains("opendocument.presentation") {
+            return "odp";
+        }
+        if name.ends_with(".ods") || kind.contains("opendocument.spreadsheet") {
+            return "ods";
+        }
+    }
+    if name.ends_with(".xls") || kind.contains("application/vnd.ms-excel") {
+        return "xls";
+    }
+    if name.ends_with(".xlsb") {
+        return "xlsb";
+    }
+    if name.ends_with(".doc") || name.ends_with(".ppt") {
+        return "legacy_office";
+    }
+    if name.ends_with(".csv") || kind.contains("text/csv") {
+        return "csv";
+    }
     if kind.starts_with("image/")
         || name.ends_with(".png")
         || name.ends_with(".jpg")
@@ -576,139 +600,263 @@ pub fn sniff_document(bytes: &[u8], content_type: &str, name: &str) -> &'static 
     "text"
 }
 
+const DOCUMENT_INPUT_LIMIT: usize = 10 * 1024 * 1024;
+const DOCUMENT_OUTPUT_LIMIT: usize = 8 * 1024 * 1024;
+const ARCHIVE_LIMIT: u64 = 64 * 1024 * 1024;
+
 pub fn document_markdown(bytes: &[u8], content_type: &str, name: &str) -> Result<String, String> {
-    match sniff_document(bytes, content_type, name) {
-        "pdf" => Ok(pdf_text(bytes)),
-        "docx" => office_xml(bytes, "word/document.xml"),
-        "pptx" => office_slides(bytes),
-        "xlsx" => office_xml(bytes, "xl/sharedStrings.xml"),
-        "image" => Err("image has no text layer".into()),
-        "html" | "text" => Ok(String::from_utf8_lossy(bytes).into_owned()),
-        _ => Err("unsupported file".into()),
+    if bytes.len() > DOCUMENT_INPUT_LIMIT {
+        return Err("document exceeds 10MB input limit".into());
     }
+    if bytes.starts_with(b"PK") {
+        checked_archive(bytes)?;
+    }
+    let result = match sniff_document(bytes, content_type, name) {
+        "pdf" => {
+            let text = pdf_extract::extract_text_from_mem(bytes)
+                .map_err(|error| format!("PDF parse failed: {error}"))?;
+            if text.trim().is_empty() {
+                return Err("OCR unavailable: PDF has no extractable text layer".into());
+            }
+            text
+        }
+        "docx" => office_xml(bytes, "word/document.xml")?,
+        "pptx" => office_slides(bytes)?,
+        "odt" | "odp" => office_xml(bytes, "content.xml")?,
+        "xlsx" | "xls" | "xlsb" | "ods" => spreadsheet_markdown(bytes)?,
+        "epub" => epub_markdown(bytes)?,
+        "csv" => csv_markdown(bytes)?,
+        "legacy_office" => {
+            return Err("legacy Word/PowerPoint parser unavailable; convert to DOCX/PPTX".into());
+        }
+        "image" => return Err("OCR unavailable: image parser is not configured".into()),
+        "html" => {
+            let html = Html::parse_document(&String::from_utf8_lossy(bytes));
+            html.root_element().text().collect::<Vec<_>>().join(" ")
+        }
+        _ => String::from_utf8_lossy(bytes).into_owned(),
+    };
+    if result.len() > DOCUMENT_OUTPUT_LIMIT {
+        return Err("document output exceeds 8MB limit".into());
+    }
+    Ok(result)
 }
 
+/// Compatibility helper. Production parsing uses document_markdown to retain errors.
 pub fn pdf_text(bytes: &[u8]) -> String {
-    let mut out = String::new();
-    let mut i = 0;
-    while i + 1 < bytes.len() {
-        if bytes[i] == b'(' {
-            if let Some((text, next)) = pdf_literal(&bytes[i..]) {
-                if text.chars().any(|ch| ch.is_alphanumeric()) {
-                    if !out.is_empty() && !out.ends_with(' ') {
-                        out.push(' ');
-                    }
-                    out.push_str(text.trim());
-                }
-                i += next;
-                continue;
-            }
-        }
-        i += 1;
-    }
-    out.split_whitespace().collect::<Vec<_>>().join(" ")
+    pdf_extract::extract_text_from_mem(bytes).unwrap_or_default()
 }
 
-fn pdf_literal(bytes: &[u8]) -> Option<(&str, usize)> {
-    if bytes.first() != Some(&b'(') {
-        return None;
+fn checked_archive(bytes: &[u8]) -> Result<zip::ZipArchive<std::io::Cursor<&[u8]>>, String> {
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))
+        .map_err(|error| format!("invalid ZIP: {error}"))?;
+    if archive.len() > 4096 {
+        return Err("archive exceeds 4096 entries".into());
     }
-    let mut depth = 1i32;
-    let mut i = 1;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\\' => i += 2,
-            b'(' => {
-                depth += 1;
-                i += 1;
-            }
-            b')' => {
-                depth -= 1;
-                i += 1;
-                if depth == 0 {
-                    let text = std::str::from_utf8(&bytes[1..i - 1]).ok()?;
-                    return Some((text, i));
-                }
-            }
-            _ => i += 1,
+    let mut size = 0u64;
+    for index in 0..archive.len() {
+        let entry = archive.by_index(index).map_err(|error| error.to_string())?;
+        size = size
+            .checked_add(entry.size())
+            .ok_or("archive size overflow")?;
+        if size > ARCHIVE_LIMIT {
+            return Err("archive expands beyond 64MB limit".into());
         }
     }
-    None
+    Ok(archive)
+}
+
+fn spreadsheet_markdown(bytes: &[u8]) -> Result<String, String> {
+    use calamine::Reader;
+    let mut workbook = calamine::open_workbook_auto_from_rs(std::io::Cursor::new(bytes))
+        .map_err(|error| error.to_string())?;
+    let names = workbook.sheet_names();
+    if names.len() > 256 {
+        return Err("spreadsheet exceeds 256 sheets".into());
+    }
+    let mut output = String::new();
+    let mut cells = 0usize;
+    for name in names {
+        output.push_str(&format!("## {name}\n\n"));
+        let range = workbook
+            .worksheet_range(&name)
+            .map_err(|error| error.to_string())?;
+        cells = cells.saturating_add(range.height().saturating_mul(range.width()));
+        if cells > 1_000_000 {
+            return Err("spreadsheet exceeds one million cells".into());
+        }
+        for row in range.rows() {
+            output.push_str(
+                &row.iter()
+                    .map(|cell| cell.to_string().replace('|', "\\|").replace('\n', " "))
+                    .collect::<Vec<_>>()
+                    .join(" | "),
+            );
+            output.push('\n');
+            if output.len() > DOCUMENT_OUTPUT_LIMIT {
+                return Err("spreadsheet output exceeds limit".into());
+            }
+        }
+    }
+    Ok(output)
+}
+
+fn csv_markdown(bytes: &[u8]) -> Result<String, String> {
+    let mut reader = csv::ReaderBuilder::new()
+        .has_headers(false)
+        .from_reader(bytes);
+    let mut output = String::new();
+    for (index, record) in reader.records().enumerate() {
+        if index >= 100_000 {
+            return Err("CSV exceeds 100000 rows".into());
+        }
+        let record = record.map_err(|error| error.to_string())?;
+        output.push_str(
+            &record
+                .iter()
+                .map(|cell| cell.replace('|', "\\|").replace('\n', " "))
+                .collect::<Vec<_>>()
+                .join(" | "),
+        );
+        output.push('\n');
+        if output.len() > DOCUMENT_OUTPUT_LIMIT {
+            return Err("CSV output exceeds limit".into());
+        }
+    }
+    Ok(output)
+}
+
+fn epub_markdown(bytes: &[u8]) -> Result<String, String> {
+    let container =
+        zip_entry(bytes, "META-INF/container.xml").ok_or("EPUB missing container.xml")?;
+    let doc = Html::parse_document(&container);
+    let root = doc
+        .select(&Selector::parse("rootfile").unwrap())
+        .next()
+        .and_then(|node| node.value().attr("full-path"))
+        .ok_or("EPUB missing package path")?;
+    let package = zip_entry(bytes, root).ok_or("EPUB missing package")?;
+    let package = Html::parse_document(&package);
+    let items: std::collections::BTreeMap<_, _> = package
+        .select(&Selector::parse("item").unwrap())
+        .filter_map(|node| {
+            Some((
+                node.value().attr("id")?.to_owned(),
+                node.value().attr("href")?.to_owned(),
+            ))
+        })
+        .collect();
+    let base = url::Url::parse(&format!("https://epub.invalid/{root}"))
+        .map_err(|error| error.to_string())?;
+    let mut output = String::new();
+    for item in package.select(&Selector::parse("itemref").unwrap()) {
+        let href = item
+            .value()
+            .attr("idref")
+            .and_then(|id| items.get(id))
+            .ok_or("EPUB invalid spine reference")?;
+        let target = base.join(href).map_err(|error| error.to_string())?;
+        if target.host_str() != Some("epub.invalid") {
+            return Err("EPUB external spine entry".into());
+        }
+        let text = zip_entry(bytes, target.path().trim_start_matches('/'))
+            .ok_or("EPUB missing chapter")?;
+        output.push_str(
+            &Html::parse_document(&text)
+                .root_element()
+                .text()
+                .collect::<Vec<_>>()
+                .join(" "),
+        );
+        output.push_str("\n\n");
+        if output.len() > DOCUMENT_OUTPUT_LIMIT {
+            return Err("EPUB output exceeds limit".into());
+        }
+    }
+    if output.is_empty() {
+        return Err("EPUB has no spine content".into());
+    }
+    Ok(output)
 }
 
 fn office_xml(bytes: &[u8], wanted: &str) -> Result<String, String> {
     let xml = zip_entry(bytes, wanted).ok_or_else(|| format!("missing {wanted}"))?;
-    Ok(strip_tags(&xml))
+    strip_tags(&xml)
 }
 
 fn office_slides(bytes: &[u8]) -> Result<String, String> {
-    let mut parts = Vec::new();
-    for index in 1..=30 {
-        let name = format!("ppt/slides/slide{index}.xml");
-        let Some(xml) = zip_entry(bytes, &name) else {
-            if index == 1 {
-                return Err("missing slides".into());
-            }
-            break;
-        };
-        parts.push(strip_tags(&xml));
+    let archive = checked_archive(bytes)?;
+    let mut slides: Vec<_> = archive
+        .file_names()
+        .filter_map(|name| {
+            let number = name
+                .strip_prefix("ppt/slides/slide")?
+                .strip_suffix(".xml")?
+                .parse::<u32>()
+                .ok()?;
+            Some((number, name.to_owned()))
+        })
+        .collect();
+    slides.sort_by_key(|(number, _)| *number);
+    if slides.is_empty() {
+        return Err("missing slides".into());
     }
-    Ok(parts.join("\n\n"))
+    let mut output = String::new();
+    for (_, name) in slides {
+        output.push_str(&office_xml(bytes, &name)?);
+        output.push_str("\n\n");
+        if output.len() > DOCUMENT_OUTPUT_LIMIT {
+            return Err("presentation output exceeds limit".into());
+        }
+    }
+    Ok(output)
 }
 
-fn strip_tags(xml: &str) -> String {
-    let mut out = String::new();
-    let mut in_tag = false;
-    for ch in xml.chars() {
-        match ch {
-            '<' => in_tag = true,
-            '>' => {
-                in_tag = false;
-                if !out.ends_with(' ') {
-                    out.push(' ');
-                }
+fn strip_tags(xml: &str) -> Result<String, String> {
+    let mut reader = quick_xml::Reader::from_str(xml);
+    let mut output = String::new();
+    loop {
+        match reader.read_event().map_err(|error| error.to_string())? {
+            quick_xml::events::Event::Text(text) => {
+                let decoded = text.as_ref();
+                let decoded =
+                    quick_xml::escape::unescape(decoded).map_err(|error| error.to_string())?;
+                output.push_str(&decoded);
             }
-            _ if !in_tag => out.push(ch),
+            quick_xml::events::Event::CData(text) => output.push_str(text.as_ref()),
+            quick_xml::events::Event::End(tag)
+                if matches!(tag.local_name().as_ref(), "p" | "row" | "tr" | "h") =>
+            {
+                output.push('\n')
+            }
+            quick_xml::events::Event::GeneralRef(reference) => {
+                let entity = format!("&{};", reference.as_ref());
+                output.push_str(
+                    &quick_xml::escape::unescape(&entity).map_err(|error| error.to_string())?,
+                );
+            }
+            quick_xml::events::Event::Eof => break,
             _ => {}
         }
     }
-    out.split_whitespace().collect::<Vec<_>>().join(" ")
+    Ok(output.trim().into())
 }
 
 fn zip_entry(bytes: &[u8], name: &str) -> Option<String> {
-    let mut i = 0;
-    while i + 30 < bytes.len() && &bytes[i..i + 4] == b"PK\x03\x04" {
-        let method = u16::from_le_bytes([bytes[i + 8], bytes[i + 9]]);
-        let comp_size = u32::from_le_bytes(bytes[i + 18..i + 22].try_into().ok()?) as usize;
-        let name_len = u16::from_le_bytes([bytes[i + 26], bytes[i + 27]]) as usize;
-        let extra_len = u16::from_le_bytes([bytes[i + 28], bytes[i + 29]]) as usize;
-        let name_at = i + 30;
-        let data_at = name_at + name_len + extra_len;
-        if data_at + comp_size > bytes.len() || name_at + name_len > bytes.len() {
-            break;
-        }
-        let entry = std::str::from_utf8(&bytes[name_at..name_at + name_len]).unwrap_or("");
-        if entry == name {
-            let data = &bytes[data_at..data_at + comp_size];
-            return inflate_zip(method, data);
-        }
-        i = data_at + comp_size;
+    let mut archive = checked_archive(bytes).ok()?;
+    let entry = archive.by_name(name).ok()?;
+    if entry.size() > DOCUMENT_OUTPUT_LIMIT as u64 {
+        return None;
     }
-    None
-}
-
-fn inflate_zip(method: u16, data: &[u8]) -> Option<String> {
-    let text = match method {
-        0 => data.to_vec(),
-        8 => {
-            let mut decoder = DeflateDecoder::new(data);
-            let mut out = Vec::new();
-            decoder.read_to_end(&mut out).ok()?;
-            out
-        }
-        _ => return None,
-    };
-    Some(String::from_utf8_lossy(&text).into_owned())
+    let mut output = String::new();
+    entry
+        .take(DOCUMENT_OUTPUT_LIMIT as u64 + 1)
+        .read_to_string(&mut output)
+        .ok()?;
+    if output.len() > DOCUMENT_OUTPUT_LIMIT {
+        return None;
+    }
+    Some(output)
 }
 
 pub fn origin_of(url: &str) -> Option<String> {
@@ -847,9 +995,14 @@ mod tests {
         assert!(!cache_is_fresh(Some(0), 10, 11));
         assert!(cache_is_fresh(Some(5_000), 10, 12));
         assert!(!cache_is_fresh(Some(1_000), 10, 20));
-        let text = pdf_text(b"%PDF-1.4 (Hello) Tj (World) Tj");
-        assert!(text.contains("Hello"));
-        assert!(text.contains("World"));
+        assert!(
+            document_markdown(
+                b"%PDF-1.4 (Hello) Tj (World) Tj",
+                "application/pdf",
+                "test.pdf"
+            )
+            .is_err()
+        );
         assert_eq!(check_actions(&[], 0), Ok(()));
         let waits = vec![
             PageAction::Wait {
@@ -865,5 +1018,130 @@ mod tests {
         let preview = preview_crawl("docs depth 2 and 10 pages");
         assert_eq!(preview["max_depth"], 2);
         assert!(preview["include_paths"].to_string().contains("docs"));
+    }
+}
+
+#[cfg(test)]
+mod document_tests {
+    use super::*;
+    use std::io::{Cursor, Write};
+
+    fn archive(entries: &[(&str, &str)]) -> Vec<u8> {
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, text) in entries {
+            zip.start_file(*name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(text.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn parses_a_real_pdf_text_layer_and_rejects_fake_pdf() {
+        let content = "BT /F1 12 Tf 20 100 Td (Hello World) Tj ET";
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>".to_string(),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+            format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()),
+        ];
+        let mut pdf = String::from("%PDF-1.4\n");
+        let mut offsets = Vec::new();
+        for (index, object) in objects.iter().enumerate() {
+            offsets.push(pdf.len());
+            pdf.push_str(&format!("{} 0 obj\n{object}\nendobj\n", index + 1));
+        }
+        let xref = pdf.len();
+        pdf.push_str("xref\n0 6\n0000000000 65535 f \n");
+        for offset in offsets {
+            pdf.push_str(&format!("{offset:010} 00000 n \n"));
+        }
+        pdf.push_str(&format!(
+            "trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n"
+        ));
+        let text = document_markdown(pdf.as_bytes(), "application/pdf", "sample.pdf").unwrap();
+        assert!(text.contains("Hello World"), "{text}");
+        assert!(
+            document_markdown(b"%PDF (not a document)", "application/pdf", "fake.pdf").is_err()
+        );
+    }
+
+    #[test]
+    fn office_and_epub_follow_actual_document_content() {
+        let docx = archive(&[(
+            "word/document.xml",
+            "<w:document><w:p><w:t>Real document</w:t></w:p></w:document>",
+        )]);
+        assert!(
+            document_markdown(&docx, "", "sample.docx")
+                .unwrap()
+                .contains("Real document")
+        );
+        let odt = archive(&[(
+            "content.xml",
+            "<office:document><text:p>Open document</text:p></office:document>",
+        )]);
+        assert!(
+            document_markdown(&odt, "", "sample.odt")
+                .unwrap()
+                .contains("Open document")
+        );
+        let epub = archive(&[
+            (
+                "META-INF/container.xml",
+                "<container><rootfiles><rootfile full-path='OEBPS/book.opf'/></rootfiles></container>",
+            ),
+            (
+                "OEBPS/book.opf",
+                "<package><manifest><item id='c2' href='two.xhtml'/><item id='c1' href='one.xhtml'/></manifest><spine><itemref idref='c1'/><itemref idref='c2'/></spine></package>",
+            ),
+            ("OEBPS/one.xhtml", "<html><body>First chapter</body></html>"),
+            (
+                "OEBPS/two.xhtml",
+                "<html><body>Second chapter</body></html>",
+            ),
+        ]);
+        let text = document_markdown(&epub, "application/epub+zip", "sample.epub").unwrap();
+        assert!(text.find("First chapter").unwrap() < text.find("Second chapter").unwrap());
+    }
+
+    #[test]
+    fn xlsx_includes_numeric_and_inline_cells_not_only_shared_strings() {
+        let xlsx = archive(&[
+            (
+                "_rels/.rels",
+                "<Relationships xmlns='http://schemas.openxmlformats.org/package/2006/relationships'><Relationship Id='rId1' Type='http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument' Target='xl/workbook.xml'/></Relationships>",
+            ),
+            (
+                "[Content_Types].xml",
+                "<Types xmlns='http://schemas.openxmlformats.org/package/2006/content-types'><Override PartName='/xl/workbook.xml' ContentType='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml'/></Types>",
+            ),
+            (
+                "xl/workbook.xml",
+                "<workbook xmlns='http://schemas.openxmlformats.org/spreadsheetml/2006/main' xmlns:r='http://schemas.openxmlformats.org/officeDocument/2006/relationships'><sheets><sheet name='Data' sheetId='1' r:id='rId1'/></sheets></workbook>",
+            ),
+            (
+                "xl/_rels/workbook.xml.rels",
+                "<Relationships xmlns='http://schemas.openxmlformats.org/package/2006/relationships'><Relationship Id='rId1' Type='http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet' Target='worksheets/sheet1.xml'/></Relationships>",
+            ),
+            (
+                "xl/worksheets/sheet1.xml",
+                "<worksheet xmlns='http://schemas.openxmlformats.org/spreadsheetml/2006/main'><dimension ref='A1:B1'/><sheetData><row r='1'><c r='A1' t='inlineStr'><is><t>Revenue</t></is></c><c r='B1'><v>42</v></c></row></sheetData></worksheet>",
+            ),
+        ]);
+        let text = document_markdown(&xlsx, "", "sample.xlsx").unwrap();
+        assert!(text.contains("Revenue") && text.contains("42"), "{text}");
+    }
+
+    #[test]
+    fn csv_quotes_and_missing_ocr_are_explicit() {
+        assert!(
+            document_markdown(b"name,value\n\"a,b\",42\n", "text/csv", "data.csv")
+                .unwrap()
+                .contains("a,b | 42")
+        );
+        let error = document_markdown(b"image", "image/png", "image.png").unwrap_err();
+        assert!(error.contains("OCR unavailable"));
     }
 }

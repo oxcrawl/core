@@ -9,8 +9,8 @@ use axum::middleware::{Next, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
-use crawl4rs_core::{CrawlResult, CrawlerRunConfig, LlmClient};
 use crawl4rs_control::CrawlSummary;
+use crawl4rs_core::{CrawlResult, CrawlerRunConfig, LlmClient};
 use crawl4rs_wire::{
     AdmitOutcome as WireAdmit, AdmitRequest, CrawlView, EventPoll, LegacyJob, LegacyJobCreated,
     LegacyJobRequest, LlmRequest, LlmResponse, MapRequest, MapResponse, PageList, PageRequest,
@@ -39,6 +39,7 @@ pub fn router(state: WorkerState) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/ready", get(ready))
+        .route("/internal/io", get(io_report))
         .route("/internal/pages", post(pages))
         .route("/internal/crawls", get(list_crawls).post(admit))
         .route("/internal/crawls/{id}", get(status))
@@ -91,7 +92,12 @@ fn fetch_router(service: Arc<CrawlService>) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/ready", get(fetch_ready))
+        .route("/health/io", get(fetch_io_report))
         .with_state(service)
+}
+
+async fn fetch_io_report(State(service): State<Arc<CrawlService>>) -> Json<serde_json::Value> {
+    Json(service.crawler.io_report())
 }
 
 async fn health() -> Json<serde_json::Value> {
@@ -106,10 +112,19 @@ async fn fetch_ready(State(service): State<Arc<CrawlService>>) -> StatusCode {
     control_ready(&service).await
 }
 
+async fn io_report(State(state): State<Arc<WorkerState>>) -> Json<serde_json::Value> {
+    Json(state.service.crawler.io_report())
+}
+
 async fn control_ready(service: &CrawlService) -> StatusCode {
+    if !service.crawler.io_ready() {
+        return StatusCode::SERVICE_UNAVAILABLE;
+    }
     let check = async {
         service.jobs.get("__crawl4rs_readiness_probe__").await?;
+        service.blobs.get("__crawl4rs_readiness_probe__").await?;
         if service.frontier.is_distributed() {
+            service.frontier.validate_cluster().await?;
             service.frontier.wake_epoch("http").await?;
         }
         Ok::<(), crawl4rs_control::ControlError>(())
@@ -216,18 +231,37 @@ async fn authorize(
     if matches!(request.uri().path(), "/health" | "/ready") {
         return Ok(next.run(request).await);
     }
-    let Some(token) = &state.token else {
-        return Ok(next.run(request).await);
-    };
-    let header = request
-        .headers()
-        .get("x-internal-token")
-        .and_then(|value| value.to_str().ok());
-    if header == Some(token) {
-        Ok(next.run(request).await)
-    } else {
-        Err(StatusCode::UNAUTHORIZED)
+    if let Some(token) = &state.token {
+        let header = request
+            .headers()
+            .get("x-internal-token")
+            .and_then(|value| value.to_str().ok());
+        if header != Some(token) {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
     }
+    // Existing tasks never migrate implicitly when a latency route changes.
+    if let Some(id) = request
+        .uri()
+        .path()
+        .strip_prefix("/internal/crawls/")
+        .and_then(|path| path.split('/').next())
+    {
+        if let Some(owner) = crawl4rs_control::crawl_owner(id) {
+            if std::env::var("OXCRAWL_CLUSTER_REGION").ok().as_deref() != Some(owner) {
+                let mut response = (
+                    StatusCode::CONFLICT,
+                    Json(serde_json::json!({"error": "wrong_region", "region": owner})),
+                )
+                    .into_response();
+                response
+                    .headers_mut()
+                    .insert("x-oxcrawl-region", owner.parse().expect("validated region"));
+                return Ok(response);
+            }
+        }
+    }
+    Ok(next.run(request).await)
 }
 
 async fn pages(State(state): State<Arc<WorkerState>>, Json(body): Json<PageRequest>) -> Response {
@@ -489,7 +523,10 @@ async fn llm(State(state): State<Arc<WorkerState>>, Json(body): Json<LlmRequest>
     }
 }
 
-async fn map_links(State(state): State<Arc<WorkerState>>, Json(body): Json<MapRequest>) -> Response {
+async fn map_links(
+    State(state): State<Arc<WorkerState>>,
+    Json(body): Json<MapRequest>,
+) -> Response {
     let sitemap = match body.sitemap.as_str() {
         "skip" => crawl4rs_core::SitemapMode::Skip,
         "only" => crawl4rs_core::SitemapMode::Only,
@@ -522,7 +559,7 @@ async fn parse_document(
     };
     match state
         .service
-        .parse_document(&body.content_type, &body.name, &bytes)
+        .parse_document(&body.content_type, &body.name, &bytes).await
     {
         Ok(markdown) => Json(ParseResponse { markdown }).into_response(),
         Err(err) => (StatusCode::BAD_REQUEST, err).into_response(),

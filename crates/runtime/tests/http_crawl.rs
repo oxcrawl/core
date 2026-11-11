@@ -135,3 +135,83 @@ async fn routes_content_formats_and_exposes_provenance() {
     }
     let _ = std::fs::remove_dir_all(dir);
 }
+
+async fn assert_fresh_navigation(mode: FetchMode) {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let requests = Arc::new(AtomicUsize::new(0));
+    let observed = requests.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let observed = observed.clone();
+            tokio::spawn(async move {
+                let service = service_fn(move |request: Request<hyper::body::Incoming>| {
+                    let observed = observed.clone();
+                    async move {
+                        let body = if request.uri().path() == "/robots.txt" {
+                            "User-agent: *\nAllow: /\n".to_owned()
+                        } else {
+                            assert!(request.headers().get("if-none-match").is_none());
+                            assert!(request.headers().get("if-modified-since").is_none());
+                            let sequence = observed.fetch_add(1, Ordering::SeqCst);
+                            format!(
+                                "<html><body><p>Live complete response number {sequence} with fresh content.</p></body></html>"
+                            )
+                        };
+                        Ok::<_, Infallible>(
+                            Response::builder()
+                                .status(200)
+                                .header("content-type", "text/html")
+                                .header("etag", "fixed-validator")
+                                .header("cache-control", "public, max-age=86400")
+                                .body(Full::new(Bytes::from(body)))
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    });
+    let crawler = Crawler::bootstrap_async(Options {
+        shards: 1,
+        max_in_flight: 4,
+        local_browser: mode == FetchMode::Browser,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let config = CrawlerRunConfig {
+        fetch_mode: mode,
+        ..Default::default()
+    };
+    let url = format!("{base}/fresh");
+    let first = crawler.arun(&url, config.clone()).await.remove(0);
+    let second = crawler.arun(&url, config).await.remove(0);
+    server.abort();
+    assert!(first.success, "{}", first.error_message);
+    assert!(second.success, "{}", second.error_message);
+    assert_ne!(first.markdown.raw, second.markdown.raw);
+    assert_eq!(requests.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn http_and_auto_fetch_again_despite_cacheable_response() {
+    assert_fresh_navigation(FetchMode::Http).await;
+    assert_fresh_navigation(FetchMode::Auto).await;
+}
+
+#[tokio::test]
+#[ignore = "requires installed Chromium; execute in the browser image"]
+async fn browser_revisits_cacheable_page() {
+    assert_fresh_navigation(FetchMode::Browser).await;
+}

@@ -108,7 +108,7 @@ async fn signals_scrub_outputs_and_never_write_body_blobs() {
         ("immediate", SavingMode::Immediate),
     ] {
         let mut conf = cfg();
-        conf.cache_mode = CacheMode::Enabled;
+        conf.cache_mode = CacheMode::Bypass;
         let result = c.arun(&format!("{base}/{path}"), conf).await;
         let page = &result[0];
         assert!(page.success, "{}", page.error_message);
@@ -120,7 +120,10 @@ async fn signals_scrub_outputs_and_never_write_body_blobs() {
             assert!(page.markdown.raw.is_empty());
         }
     }
-    assert_eq!(std::fs::read_dir(dir.join("bodies")).unwrap().count(), 0);
+    assert!(
+        !dir.join("bodies").exists(),
+        "runtime must not open a local body cache"
+    );
     task.abort();
     let _ = std::fs::remove_dir_all(dir);
 }

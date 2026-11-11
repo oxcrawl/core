@@ -16,9 +16,13 @@ impl S3Blob {
         let mut builder = AmazonS3Builder::from_env()
             .with_bucket_name(bucket)
             .with_region(
-                std::env::var("CRAWL4RS_S3_REGION").unwrap_or_else(|_| "us-east-1".to_string()),
+                std::env::var("OXCRAWL_S3_REGION")
+                    .or_else(|_| std::env::var("CRAWL4RS_S3_REGION"))
+                    .unwrap_or_else(|_| "us-east-1".to_string()),
             );
-        if let Ok(endpoint) = std::env::var("CRAWL4RS_S3_ENDPOINT") {
+        if let Ok(endpoint) =
+            std::env::var("OXCRAWL_S3_ENDPOINT").or_else(|_| std::env::var("CRAWL4RS_S3_ENDPOINT"))
+        {
             builder = builder.with_endpoint(endpoint).with_allow_http(true);
         }
         let store = builder

@@ -622,4 +622,24 @@ mod tests {
         let events = service.events_after(&id, 0).await.unwrap();
         assert!(events.iter().any(|event| event.kind == "failed"));
     }
+    #[tokio::test]
+    async fn artifact_delivery_failure_is_not_reported_as_a_successful_page() {
+        struct Unavailable;
+        #[async_trait]
+        impl crawl4rs_control::BlobStore for Unavailable {
+            async fn put(&self, _: &str, _: &[u8]) -> Result<(), crawl4rs_control::ControlError> {
+                Err(crawl4rs_control::ControlError::msg("object store unavailable"))
+            }
+            async fn get(&self, _: &str) -> Result<Option<Vec<u8>>, crawl4rs_control::ControlError> { Ok(None) }
+            async fn delete(&self, _: &str) -> Result<(), crawl4rs_control::ControlError> { Ok(()) }
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let jobs = crawl4rs_control::SqliteJobs::open(directory.path().join("jobs.sqlite")).unwrap();
+        let service = CrawlService::new(Arc::new(Crawler::from_pipeline(pipeline())), Arc::new(jobs),
+            Arc::new(Unavailable), Arc::new(crawl4rs_control::MemoryFrontier::new()), WorkerRole::All, None);
+        let result = service.fetch_page("tenant", CrawlerRunConfig::default(), "https://example.com/page").await;
+        assert!(result.is_err());
+        assert!(result.err().unwrap().contains("delivery failed"));
+    }
+
 }

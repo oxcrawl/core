@@ -4,6 +4,7 @@
 //! proxy CONNECT, TLS, request bytes, response bytes, inflate, scan. The shard
 //! thread never awaits a future.
 
+use crate::capabilities::RingCapabilities;
 use crate::h2::H2Machine;
 use crate::http1::{Http1, build_request};
 use crate::ktls::probe as ktls_probe;
@@ -11,7 +12,6 @@ use async_trait::async_trait;
 use base64::Engine;
 use crawl4rs_core::{CrawlError, FetchRequest, FetchedPage, Fetcher};
 use crawl4rs_simd::xxh3;
-use crossbeam_channel::{Receiver, Sender};
 use io_uring::{IoUring, cqueue, opcode, squeue, types};
 use rustls::ClientConfig;
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
@@ -21,7 +21,8 @@ use std::net::SocketAddr;
 use std::os::fd::{AsRawFd, IntoRawFd, RawFd};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::oneshot;
+use tokio::sync::mpsc::{self, Receiver, Sender};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use url::Url;
 
 const OP_CONNECT: u8 = 1;
@@ -74,6 +75,24 @@ fn unpack(ud: u64) -> (u32, u16, u8) {
     (slot, generation, op)
 }
 
+/// Admission lives with the shard, including after the awaiting caller is cancelled.
+struct Reply {
+    sender: oneshot::Sender<Result<FetchedPage, CrawlError>>,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl Reply {
+    fn send(
+        self,
+        value: Result<FetchedPage, CrawlError>,
+    ) -> Result<(), Result<FetchedPage, CrawlError>> {
+        self.sender.send(value)
+    }
+    fn is_closed(&self) -> bool {
+        self.sender.is_closed()
+    }
+}
+
 struct Job {
     url: Url,
     addrs: Vec<SocketAddr>,
@@ -87,7 +106,7 @@ struct Job {
     prefetch: bool,
     h2c: bool,
     deadline: Instant,
-    reply: oneshot::Sender<Result<FetchedPage, CrawlError>>,
+    reply: Reply,
     /// When false, do not piggyback on a handshake that is still in progress.
     /// HTTP/1.1 spills use this so each request dials instead of lining up.
     coalesce: bool,
@@ -96,11 +115,11 @@ struct Job {
 struct H2Live {
     id: u32,
     url: Url,
-    reply: oneshot::Sender<Result<FetchedPage, CrawlError>>,
+    reply: Reply,
 }
 
 struct HeldReply {
-    reply: oneshot::Sender<Result<FetchedPage, CrawlError>>,
+    reply: Reply,
     result: Result<FetchedPage, CrawlError>,
 }
 
@@ -125,7 +144,7 @@ struct Conn {
     extra: Vec<(String, String)>,
     prefetch: bool,
     deadline: Instant,
-    reply: Option<oneshot::Sender<Result<FetchedPage, CrawlError>>>,
+    reply: Option<Reply>,
     tls: Option<rustls::ClientConnection>,
     ktls: bool,
     h2: Option<H2Machine>,
@@ -206,10 +225,20 @@ struct Shard {
     shutdown_spins: u32,
 }
 
+#[derive(Debug, serde::Serialize)]
+pub struct EngineLoad {
+    pub capacity: usize,
+    pub admitted: usize,
+    pub queued: usize,
+    pub running: bool,
+}
+
 pub struct UringEngine {
     shards: Vec<ShardHandle>,
     dns: DnsCache,
-    h3: crate::h3::H3Pool,
+    admission: Arc<Semaphore>,
+    capabilities: Vec<RingCapabilities>,
+    capacity: usize,
 }
 
 struct ShardHandle {
@@ -249,10 +278,16 @@ impl DnsCache {
                 "dns returned no addresses for {host}"
             )));
         }
-        self.inner
-            .lock()
-            .unwrap()
-            .insert(key, (Instant::now(), addrs.clone()));
+        let mut cache = self.inner.lock().unwrap();
+        if cache.len() >= 4096 {
+            cache.retain(|_, (at, _)| at.elapsed() < Duration::from_secs(300));
+            if cache.len() >= 4096 {
+                if let Some(key) = cache.keys().next().cloned() {
+                    cache.remove(&key);
+                }
+            }
+        }
+        cache.insert(key, (Instant::now(), addrs.clone()));
         Ok(addrs)
     }
 
@@ -318,10 +353,17 @@ impl UringEngine {
     }
 
     pub fn spawn_with_tls(shards: usize, sqpoll: bool, tls: Arc<ClientConfig>) -> io::Result<Self> {
-        let shards = shards.max(1);
+        if shards == 0 || shards > 64 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "uring shards must be in 1..=64",
+            ));
+        }
         let mut handles = Vec::with_capacity(shards);
+        let mut capabilities = Vec::with_capacity(shards);
         for id in 0..shards {
-            let (tx, rx) = crossbeam_channel::unbounded();
+            let (tx, rx) = mpsc::channel(256);
+            let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
             let wake = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
             if wake < 0 {
                 return Err(io::Error::last_os_error());
@@ -329,18 +371,107 @@ impl UringEngine {
             let tls = tls.clone();
             let join = std::thread::Builder::new()
                 .name(format!("crawl4rs-uring-{id}"))
-                .spawn(move || shard_main(id, rx, wake, sqpoll, tls))?;
+                .spawn(move || shard_main(id, rx, wake, sqpoll, tls, ready_tx));
+            let join = match join {
+                Ok(join) => join,
+                Err(err) => {
+                    unsafe {
+                        libc::close(wake);
+                    }
+                    return Err(err);
+                }
+            };
+            // The ring must be created by its SINGLE_ISSUER thread. Wait for an
+            // explicit capability acknowledgement, never report a dead shard ready.
+            let initialized = ready_rx.recv_timeout(Duration::from_secs(5));
             handles.push(ShardHandle {
                 tx: Some(tx),
                 wake,
                 join: Some(join),
             });
+            match initialized {
+                Ok(Ok(report)) => capabilities.push(report),
+                result => {
+                    let error = match result {
+                        Ok(Err(error)) => error,
+                        Err(error) => {
+                            io::Error::other(format!("uring startup acknowledgement: {error}"))
+                        }
+                        _ => unreachable!(),
+                    };
+                    drop(Self {
+                        shards: handles,
+                        dns: DnsCache::new(),
+                        admission: Arc::new(Semaphore::new(1)),
+                        capabilities,
+                        capacity: 1,
+                    });
+                    return Err(error);
+                }
+            }
         }
         Ok(Self {
             shards: handles,
             dns: DnsCache::new(),
-            h3: crate::h3::H3Pool::new(),
+            admission: Arc::new(Semaphore::new(256)),
+            capabilities,
+            capacity: 256,
         })
+    }
+
+    pub fn set_capacity(&mut self, capacity: usize) -> io::Result<()> {
+        if capacity == 0 || capacity > 4096 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "uring capacity must be in 1..=4096",
+            ));
+        }
+        if self.admission.available_permits() != self.capacity {
+            return Err(io::Error::other("cannot resize an active engine"));
+        }
+        self.capacity = capacity;
+        self.admission = Arc::new(Semaphore::new(capacity));
+        Ok(())
+    }
+
+    pub fn load(&self) -> EngineLoad {
+        EngineLoad {
+            capacity: self.capacity,
+            admitted: self.capacity - self.admission.available_permits(),
+            queued: self
+                .shards
+                .iter()
+                .filter_map(|shard| shard.tx.as_ref())
+                .map(|tx| tx.max_capacity() - tx.capacity())
+                .sum(),
+            running: self
+                .shards
+                .iter()
+                .all(|shard| shard.tx.as_ref().is_some_and(|tx| !tx.is_closed())),
+        }
+    }
+
+    pub fn capabilities(&self) -> &[RingCapabilities] {
+        &self.capabilities
+    }
+
+    /// Initialization runs off the executor; only thread creation, ring setup and
+    /// capability checks happen here, never request or file I/O.
+    pub async fn start(shards: usize, sqpoll: bool) -> io::Result<Self> {
+        tokio::task::spawn_blocking(move || Self::spawn(shards, sqpoll))
+            .await
+            .map_err(|error| io::Error::other(error.to_string()))?
+    }
+
+    pub async fn shutdown(mut self) -> io::Result<()> {
+        self.admission.close();
+        let mut shards = std::mem::take(&mut self.shards);
+        for shard in &mut shards {
+            shard.tx.take();
+        }
+        tokio::task::spawn_blocking(move || drop(shards))
+            .await
+            .map_err(|error| io::Error::other(error.to_string()))
     }
 
     fn shard_for(host: &str, n: usize) -> usize {
@@ -348,25 +479,76 @@ impl UringEngine {
     }
 }
 
+impl Drop for ShardHandle {
+    fn drop(&mut self) {
+        self.tx.take();
+        let one = 1u64;
+        unsafe {
+            libc::write(self.wake, &one as *const u64 as *const libc::c_void, 8);
+        }
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+        unsafe {
+            libc::close(self.wake);
+        }
+    }
+}
+
 impl Drop for UringEngine {
     fn drop(&mut self) {
-        for shard in &mut self.shards {
+        self.admission.close();
+        // Dropping the last Arc may run on an executor. Teardown joins belong
+        // on a reaper, never on that executor. Explicit shutdown awaits them.
+        let mut shards = std::mem::take(&mut self.shards);
+        for shard in &mut shards {
             shard.tx.take();
-            let one = 1u64;
-            unsafe {
-                libc::write(shard.wake, &one as *const u64 as *const libc::c_void, 8);
-            }
-            if let Some(join) = shard.join.take() {
-                let _ = join.join();
-            }
-            unsafe { libc::close(shard.wake) };
+        }
+        if !shards.is_empty() {
+            std::thread::spawn(move || drop(shards));
         }
     }
 }
 
 #[async_trait]
 impl Fetcher for UringEngine {
-    async fn fetch(&self, mut req: FetchRequest) -> Result<FetchedPage, CrawlError> {
+    async fn fetch(&self, req: FetchRequest) -> Result<FetchedPage, CrawlError> {
+        if req.body.len() > crawl4rs_core::MAX_BODY_BYTES
+            || req.url.len() > 8192
+            || req.user_agent.len() > 8192
+            || req.method.len() > 32
+            || req.headers.len() > 128
+            || req
+                .headers
+                .iter()
+                .map(|(key, value)| key.len() + value.len())
+                .sum::<usize>()
+                > 65536
+        {
+            return Err(CrawlError::fetch("request exceeds io_uring payload limits"));
+        }
+        if (!req.method.is_empty() && http::Method::from_bytes(req.method.as_bytes()).is_err())
+            || http::HeaderValue::from_str(&req.user_agent).is_err()
+            || req.headers.iter().any(|(key, value)| {
+                http::HeaderName::from_bytes(key.as_bytes()).is_err()
+                    || http::HeaderValue::from_str(value).is_err()
+            })
+        {
+            return Err(CrawlError::fetch("invalid request method or headers"));
+        }
+        if req.http2_prior_knowledge && requires_http1(&req.method, &req.body) {
+            return Err(CrawlError::fetch(
+                "io_uring HTTP/2 request bodies and non-GET methods are not supported",
+            ));
+        }
+        tokio::time::timeout(req.timeout, self.fetch_inner(req))
+            .await
+            .map_err(|_| CrawlError::fetch("uring fetch timed out (deadline exceeded)"))?
+    }
+}
+
+impl UringEngine {
+    async fn fetch_inner(&self, mut req: FetchRequest) -> Result<FetchedPage, CrawlError> {
         let mut current = req.url.clone();
         for _hop in 0..5 {
             req.url = current.clone();
@@ -384,20 +566,12 @@ impl Fetcher for UringEngine {
             } else {
                 race_addrs(&self.dns.resolve(host, port).await?)
             };
-            let page = if url.scheme() == "https" {
-                if let Some(page) = self.h3.try_fetch(&req, &url, &addrs).await {
-                    page
-                } else {
-                    let page = self.roundtrip(&req, url.clone(), addrs.clone()).await?;
-                    if let Some(host) = url.host_str() {
-                        self.h3.note(host, &page.headers, &addrs);
-                    }
-                    page
-                }
-            } else {
-                self.roundtrip(&req, url, addrs).await?
-            };
-            if !req.follow_redirects { return Ok(page); }
+            // QUIC's current runtime-tokio transport is not an io_uring path.
+            // HTTP/1.1 and HTTP/2 both stay on the ring, including policy round trips.
+            let page = self.roundtrip(&req, url, addrs).await?;
+            if !req.follow_redirects {
+                return Ok(page);
+            }
             if let Some(next) =
                 crawl4rs_core::redirect_location(page.status, &page.headers, &current)
             {
@@ -424,6 +598,11 @@ impl UringEngine {
         url: Url,
         addrs: Vec<SocketAddr>,
     ) -> Result<FetchedPage, CrawlError> {
+        let deadline = tokio::time::Instant::now() + req.timeout;
+        let permit = tokio::time::timeout_at(deadline, self.admission.clone().acquire_owned())
+            .await
+            .map_err(|_| CrawlError::fetch("uring admission timed out"))?
+            .map_err(|_| CrawlError::fetch("uring engine shutting down"))?;
         let host = url.host_str().unwrap_or("").to_string();
         let idx = Self::shard_for(&host, self.shards.len());
         let (tx, rx) = oneshot::channel();
@@ -437,8 +616,11 @@ impl UringEngine {
             proxy: req.proxy.clone(),
             prefetch: req.prefetch,
             h2c: req.http2_prior_knowledge,
-            deadline: Instant::now() + req.timeout,
-            reply: tx,
+            deadline: deadline.into_std(),
+            reply: Reply {
+                sender: tx,
+                _permit: permit,
+            },
             coalesce: true,
             proxy_addr: match req.proxy.as_ref() {
                 Some(proxy) => Some(self.resolve_proxy(proxy).await?),
@@ -451,6 +633,7 @@ impl UringEngine {
             .ok_or_else(|| CrawlError::fetch("uring shard stopped"))?;
         sender
             .send(job)
+            .await
             .map_err(|_| CrawlError::fetch("uring shard disconnected"))?;
         let one = 1u64;
         unsafe {
@@ -486,23 +669,41 @@ impl UringEngine {
     }
 }
 
-fn shard_main(id: usize, rx: Receiver<Job>, wake: RawFd, sqpoll: bool, tls: Arc<ClientConfig>) {
-    if let Some(ids) = core_affinity::get_core_ids() {
-        if !ids.is_empty() {
-            let core = ids[id % ids.len()];
-            let _ = core_affinity::set_for_current(core);
+fn shard_main(
+    id: usize,
+    rx: Receiver<Job>,
+    wake: RawFd,
+    sqpoll: bool,
+    tls: Arc<ClientConfig>,
+    ready: std::sync::mpsc::SyncSender<io::Result<RingCapabilities>>,
+) {
+    // ECS tasks commonly share the same host cpuset. Pinning every task's
+    // first shard to host CPU 0 concentrates the fleet on the same cores.
+    if std::env::var("OXCRAWL_PIN_CORES").ok().as_deref() == Some("1") {
+        if let Some(ids) = core_affinity::get_core_ids() {
+            if !ids.is_empty() {
+                let core = ids[id % ids.len()];
+                let _ = core_affinity::set_for_current(core);
+            }
         }
     }
     let ring = match open_ring(512, sqpoll) {
         Ok(ring) => {
-            enable_napi(&ring);
+            if std::env::var("OXCRAWL_NAPI").ok().as_deref() == Some("1") {
+                enable_napi(&ring);
+            }
             ring
         }
         Err(err) => {
             tracing::error!(%err, "io_uring setup failed");
-            while let Ok(job) = rx.recv() {
-                let _ = job.reply.send(Err(CrawlError::fetch(err.to_string())));
-            }
+            let _ = ready.send(Err(err));
+            return;
+        }
+    };
+    let report = match RingCapabilities::probe(&ring) {
+        Ok(report) => report,
+        Err(error) => {
+            let _ = ready.send(Err(error));
             return;
         }
     };
@@ -550,6 +751,9 @@ fn shard_main(id: usize, rx: Receiver<Job>, wake: RawFd, sqpoll: bool, tls: Arc<
     );
     arm_wake(&mut shard);
     arm_timeout(&mut shard);
+    if ready.send(Ok(report)).is_err() {
+        return;
+    }
     loop {
         if shard.shutting_down
             && shard.conns.iter().all(|c| c.is_none())
@@ -563,8 +767,8 @@ fn shard_main(id: usize, rx: Receiver<Job>, wake: RawFd, sqpoll: bool, tls: Arc<
         loop {
             match shard.rx.try_recv() {
                 Ok(job) => shard.pending.push_back(job),
-                Err(crossbeam_channel::TryRecvError::Empty) => break,
-                Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                Err(mpsc::error::TryRecvError::Empty) => break,
+                Err(mpsc::error::TryRecvError::Disconnected) => {
                     shard.shutting_down = true;
                     break;
                 }
@@ -650,11 +854,8 @@ fn advise_large(ptr: *mut u8, len: usize) {
 fn open_ring(entries: u32, sqpoll: bool) -> io::Result<IoUring> {
     if sqpoll {
         let mut builder = IoUring::builder();
-        builder
-            .setup_sqpoll(2_000)
-            .setup_single_issuer()
-            .setup_coop_taskrun()
-            .setup_defer_taskrun();
+        // DEFER_TASKRUN and COOP_TASKRUN cannot be combined with SQPOLL.
+        builder.setup_sqpoll(2_000).setup_single_issuer();
         if let Ok(ring) = builder.build(entries) {
             return Ok(ring);
         }
@@ -758,7 +959,16 @@ fn push_sq(ring: &mut IoUring, entry: &squeue::Entry) -> io::Result<()> {
 fn pump_pending(shard: &mut Shard) {
     let mut deferred = VecDeque::new();
     while let Some(job) = shard.pending.pop_front() {
-        let host_key = pool_key(&job.url, job.h2c);
+        if job.reply.is_closed() {
+            continue;
+        }
+        if job.deadline <= Instant::now() {
+            let _ = job.reply.send(Err(CrawlError::fetch(
+                "uring queue timed out (deadline exceeded)",
+            )));
+            continue;
+        }
+        let host_key = job_pool_key(&job);
         let inflight = shard.host_inflight.get(&host_key).copied().unwrap_or(0);
         if inflight >= host_cap() {
             deferred.push_back(job);
@@ -786,12 +996,29 @@ fn race_addrs(addrs: &[SocketAddr]) -> Vec<SocketAddr> {
 
 fn pool_key(url: &Url, h2c: bool) -> String {
     let mut key = format!(
-        "{}:{}",
+        "{}://{}:{}",
+        url.scheme(),
         url.host_str().unwrap_or(""),
         url.port_or_known_default().unwrap_or(0)
     );
     if h2c {
         key.push_str("/h2c");
+    }
+    key
+}
+
+fn requires_http1(method: &str, body: &[u8]) -> bool {
+    !body.is_empty() || (!method.is_empty() && !method.eq_ignore_ascii_case("GET"))
+}
+
+fn job_pool_key(job: &Job) -> String {
+    let mut key = pool_key(&job.url, job.h2c);
+    if requires_http1(&job.method, &job.body) {
+        key.push_str("/http1");
+    }
+    if let Some(proxy) = &job.proxy {
+        let identity = format!("{:?}|{:?}|{}", proxy.username, proxy.password, proxy.server);
+        key.push_str(&format!("/proxy/{:016x}", xxh3(identity.as_bytes())));
     }
     key
 }
@@ -805,8 +1032,9 @@ fn dial_key(url: &Url) -> String {
 }
 
 fn start_job(shard: &mut Shard, job: Job) -> io::Result<()> {
-    let host_key = pool_key(&job.url, job.h2c);
-    if job.coalesce {
+    let parser = Http1::for_method(job.prefetch, &job.method);
+    let host_key = job_pool_key(&job);
+    if job.coalesce && !requires_http1(&job.method, &job.body) {
         if let Some(slot) = h2_slot(shard, &host_key, job.h2c) {
             attach_h2(shard, slot, job);
             return Ok(());
@@ -833,7 +1061,7 @@ fn start_job(shard: &mut Shard, job: Job) -> io::Result<()> {
             tls: pooled.tls.take(),
             ktls: false,
             h2: pooled.h2.take(),
-            http: Http1::new(job.prefetch),
+            http: parser,
             phase: Phase::Body,
             out_buf: Vec::new(),
             out_off: 0,
@@ -909,7 +1137,7 @@ fn start_job(shard: &mut Shard, job: Job) -> io::Result<()> {
         tls: None,
         ktls: false,
         h2: None,
-        http: Http1::new(job.prefetch),
+        http: parser,
         phase: Phase::Connect,
         out_buf: Vec::new(),
         out_off: 0,
@@ -1405,6 +1633,9 @@ fn on_connect(shard: &mut Shard, slot: u32, ud: u64) {
         return;
     }
     if remember {
+        if shard.seen_tcp.len() >= 4096 {
+            shard.seen_tcp.clear();
+        }
         shard.seen_tcp.insert(dkey);
     }
     after_tcp(shard, slot);
@@ -1416,9 +1647,19 @@ fn after_tcp(shard: &mut Shard, slot: u32) {
     };
     if conn.url.scheme() == "https" && conn.tls.is_none() && !conn.ktls {
         let host = conn.url.host_str().unwrap_or("").to_string();
+        let config = if requires_http1(&conn.method, &conn.body) {
+            // Never send HTTP/1 bytes after negotiating h2. Request bodies stay
+            // on the ring's HTTP/1 transport until h2 upload flow control exists.
+            let mut config = (*shard.tls).clone();
+            config.alpn_protocols = vec![b"http/1.1".to_vec()];
+            Arc::new(config)
+        } else {
+            shard.tls.clone()
+        };
         match rustls::pki_types::ServerName::try_from(host) {
-            Ok(name) => match rustls::ClientConnection::new(shard.tls.clone(), name) {
-                Ok(tls) => {
+            Ok(name) => match rustls::ClientConnection::new(config, name) {
+                Ok(mut tls) => {
+                    tls.set_buffer_limit(Some(crawl4rs_core::MAX_BODY_BYTES + 128 * 1024));
                     conn.tls = Some(tls);
                     conn.phase = Phase::Tls;
                 }
@@ -1523,7 +1764,7 @@ fn open_h2_stream(
     url: Url,
     ua: String,
     extra: Vec<(String, String)>,
-    reply: Option<oneshot::Sender<Result<FetchedPage, CrawlError>>>,
+    reply: Option<Reply>,
 ) -> Result<(), String> {
     if conn.h2.is_none() {
         conn.h2 = Some(H2Machine::new());
@@ -1540,8 +1781,7 @@ fn open_h2_stream(
     if let Some(reply) = reply {
         conn.h2_live.push(H2Live { id, url, reply });
     }
-    queue_app(conn, &bytes);
-    Ok(())
+    queue_app(conn, &bytes)
 }
 
 fn dispatch_queued(shard: &mut Shard, slot: u32) {
@@ -1626,13 +1866,17 @@ fn begin_request(conn: &mut Conn) -> Result<(), String> {
         return open_h2_stream(conn, url, ua, extra, reply);
     }
     let bytes = build_request(&conn.url, &conn.ua, &conn.extra, &conn.method, &conn.body);
-    queue_app(conn, &bytes);
-    Ok(())
+    queue_app(conn, &bytes)
 }
 
-fn queue_app(conn: &mut Conn, bytes: &[u8]) {
+fn queue_app(conn: &mut Conn, bytes: &[u8]) -> Result<(), String> {
     if bytes.is_empty() {
-        return;
+        return Ok(());
+    }
+    if bytes.len() + conn.out_buf.len() + conn.pending_app.len()
+        > crawl4rs_core::MAX_BODY_BYTES + 128 * 1024
+    {
+        return Err("connection output buffer limit exceeded".into());
     }
     if conn.ktls || conn.tls.is_none() {
         // A live send still points at `out_buf`. Appending can reallocate it.
@@ -1642,8 +1886,11 @@ fn queue_app(conn: &mut Conn, bytes: &[u8]) {
             conn.out_buf.extend_from_slice(bytes);
         }
     } else if let Some(tls) = conn.tls.as_mut() {
-        let _ = tls.writer().write_all(bytes);
+        tls.writer()
+            .write_all(bytes)
+            .map_err(|error| format!("TLS request buffering failed: {error}"))?;
     }
+    Ok(())
 }
 
 fn pump_conn(shard: &mut Shard, slot: u32) {
@@ -1729,8 +1976,10 @@ fn arm_send_buf(shard: &mut Shard, slot: u32) {
     let remaining = conn.out_buf.len() - off;
     let generation = conn.generation;
     let plain = conn.plain_send;
-    let use_zc =
-        shard.zc_send && !plain && remaining <= shard.send_len && !shard.send_free.is_empty();
+    let use_zc = shard.zc_send && !plain && remaining <= shard.send_len && !shard.send_free.is_empty()
+        // A data CQE can precede its notification. Do not overwrite that
+        // buffer's ownership entry with a second send using the same token.
+        && !shard.zc_pending.contains_key(&pack(slot, generation, OP_SEND_ZC));
     if use_zc {
         let id = shard.send_free.pop().unwrap();
         let start = id as usize * shard.send_len;
@@ -2021,11 +2270,7 @@ fn maybe_ktls(shard: &mut Shard, slot: u32) -> bool {
     }
     // `dangerous_extract_secrets` is one-way. Skip ciphers kTLS cannot take so
     // the rustls session stays usable on ChaCha / unknown suites.
-    if !conn
-        .tls
-        .as_ref()
-        .is_some_and(crate::ktls::cipher_supported)
-    {
+    if !conn.tls.as_ref().is_some_and(crate::ktls::cipher_supported) {
         return false;
     }
     let alpn_h2 = conn.tls.as_ref().and_then(|tls| tls.alpn_protocol()) == Some(b"h2");
@@ -2053,6 +2298,8 @@ fn maybe_ktls(shard: &mut Shard, slot: u32) -> bool {
 }
 
 fn evict_idle(shard: &mut Shard) {
+    shard.host_inflight.retain(|_, count| *count > 0);
+    let mut remaining = 256usize;
     let now = Instant::now();
     let hosts: Vec<String> = shard.pool.keys().cloned().collect();
     for host in hosts {
@@ -2065,9 +2312,10 @@ fn evict_idle(shard: &mut Shard) {
         }
         let mut kept = Vec::new();
         for item in pooled {
-            if now.duration_since(item.idle_since) > IDLE_TTL {
+            if now.duration_since(item.idle_since) > IDLE_TTL || remaining == 0 {
                 unsafe { libc::close(item.fd) };
             } else {
+                remaining -= 1;
                 kept.push(item);
             }
         }
@@ -2120,7 +2368,10 @@ fn settle_h2(shard: &mut Shard, slot: u32, plain: &[u8]) {
     };
     if !control.is_empty() {
         if let Some(conn) = shard.conns[slot as usize].as_mut() {
-            queue_app(conn, &control);
+            if let Err(error) = queue_app(conn, &control) {
+                fail(shard, slot, io::Error::other(error));
+                return;
+            }
         }
     }
     let mut held = Vec::new();
@@ -2350,13 +2601,22 @@ fn fail(shard: &mut Shard, slot: u32, err: io::Error) {
         flush_held(conn);
         let message = err.to_string();
         if let Some(reply) = conn.reply.take() {
-            let _ = reply.send(Err(CrawlError::Io(err)));
+            conn.held.push(HeldReply {
+                reply,
+                result: Err(CrawlError::Io(err)),
+            });
         }
         for live in conn.h2_live.drain(..) {
-            let _ = live.reply.send(Err(CrawlError::fetch(message.clone())));
+            conn.held.push(HeldReply {
+                reply: live.reply,
+                result: Err(CrawlError::fetch(message.clone())),
+            });
         }
         for job in conn.h2_queue.drain(..) {
-            let _ = job.reply.send(Err(CrawlError::fetch(message.clone())));
+            conn.held.push(HeldReply {
+                reply: job.reply,
+                result: Err(CrawlError::fetch(message.clone())),
+            });
         }
         conn.phase = Phase::Done;
         conn.pool_on_idle = false;
@@ -2405,7 +2665,13 @@ fn reap_timeouts(shard: &mut Shard) {
         .enumerate()
         .filter_map(|(i, c)| {
             c.as_ref()
-                .filter(|c| c.phase != Phase::Done && c.deadline <= now)
+                .filter(|c| {
+                    c.phase != Phase::Done
+                        && (c.deadline <= now
+                            || (c.reply.as_ref().is_some_and(Reply::is_closed)
+                                && c.h2_live.is_empty()
+                                && c.h2_queue.is_empty()))
+                })
                 .map(|_| i as u32)
         })
         .collect();
@@ -2413,7 +2679,7 @@ fn reap_timeouts(shard: &mut Shard) {
         fail(
             shard,
             slot,
-            io::Error::new(io::ErrorKind::TimedOut, "page timeout"),
+            io::Error::new(io::ErrorKind::TimedOut, "page timed out"),
         );
     }
 }

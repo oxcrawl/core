@@ -8,6 +8,7 @@ ENV CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}
 # The base image pins Rust; CI images do not need the editor lint components.
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
+COPY scripts/io-contract.json ./scripts/io-contract.json
 RUN --mount=type=cache,id=crawl4rs-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=crawl4rs-cargo-git,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,id=crawl4rs-cargo-target,target=/src/target,sharing=locked \

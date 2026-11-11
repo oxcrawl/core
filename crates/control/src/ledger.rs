@@ -2,8 +2,11 @@
 
 use crate::error::ControlError;
 use async_trait::async_trait;
+#[cfg(any(test, feature = "local"))]
 use rusqlite::{Connection, params};
+#[cfg(any(test, feature = "local"))]
 use std::path::Path;
+#[cfg(any(test, feature = "local"))]
 use std::sync::{Arc, Mutex};
 
 #[async_trait]
@@ -20,10 +23,12 @@ pub trait UsageLedger: Send + Sync {
     async fn delete_tenant(&self, tenant: &str) -> Result<(), ControlError>;
 }
 
+#[cfg(any(test, feature = "local"))]
 pub struct SqliteLedger {
     conn: Arc<Mutex<Connection>>,
 }
 
+#[cfg(any(test, feature = "local"))]
 impl SqliteLedger {
     pub fn open(path: impl AsRef<Path>) -> std::io::Result<Self> {
         if let Some(parent) = path.as_ref().parent() {
@@ -50,6 +55,7 @@ impl SqliteLedger {
     }
 }
 
+#[cfg(any(test, feature = "local"))]
 #[async_trait]
 impl UsageLedger for SqliteLedger {
     async fn add(

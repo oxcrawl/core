@@ -300,13 +300,16 @@ impl BrowserSession for CdpSession {
             }
             let _ = self.call("Network.setCookie", params).await;
         }
-        self.run_hook(req, "before").await;
-        if !(req.js_only && self.loaded) {
-            self.call("Page.navigate", json!({"url": req.url})).await?;
-            self.wait_until(req).await?;
+        self.run_hook(req, "before").await?;
+        if req.js_only {
+            return Err(CrawlError::fetch(
+                "js_only conflicts with mandatory fresh navigation",
+            ));
         }
-        self.run_hook(req, "after").await;
-        self.run_js(&req.js_code_before_wait).await;
+        self.call("Page.navigate", json!({"url": req.url})).await?;
+        self.wait_until(req).await?;
+        self.run_hook(req, "after").await?;
+        self.run_js(&req.js_code_before_wait).await?;
         if let Some(selector) = &req.wait_for {
             self.wait_for_condition(selector, req.timeout).await?;
         }
@@ -330,12 +333,12 @@ impl BrowserSession for CdpSession {
         if req.remove_overlay_elements {
             let _ = self.eval(REMOVE_OVERLAYS, false).await;
         }
-        self.run_js(&req.js_code).await;
+        self.run_js(&req.js_code).await?;
         if let Err(err) = self.run_actions(req).await {
             return Err(err);
         }
         let mut js_result = self.last_js.clone();
-        self.run_hook(req, "retrieve").await;
+        self.run_hook(req, "retrieve").await?;
         let eval = self
             .call(
                 "Runtime.evaluate",
@@ -354,7 +357,10 @@ impl BrowserSession for CdpSession {
             let shot = self
                 .call("Page.captureScreenshot", json!({"format": "png"}))
                 .await?;
-            decode_data(&shot)
+            Some(
+                decode_data(&shot)
+                    .ok_or_else(|| CrawlError::fetch("missing screenshot artifact"))?,
+            )
         } else {
             None
         };
@@ -363,7 +369,7 @@ impl BrowserSession for CdpSession {
         }
         let mut pdf = if req.pdf {
             let doc = self.call("Page.printToPDF", json!({})).await?;
-            decode_data(&doc)
+            Some(decode_data(&doc).ok_or_else(|| CrawlError::fetch("missing PDF artifact"))?)
         } else {
             None
         };
@@ -371,13 +377,29 @@ impl BrowserSession for CdpSession {
             pdf = Some(bytes);
         }
         let mhtml = if req.capture_mhtml {
-            self.call("Page.captureSnapshot", json!({"format": "mhtml"}))
-                .await
-                .ok()
-                .and_then(|value| value["result"]["data"].as_str().map(|s| s.to_string()))
+            Some(
+                self.call("Page.captureSnapshot", json!({"format": "mhtml"}))
+                    .await?["result"]["data"]
+                    .as_str()
+                    .ok_or_else(|| CrawlError::fetch("missing MHTML artifact"))?
+                    .to_owned(),
+            )
         } else {
             None
         };
+        if html.len() > 16 * 1024 * 1024
+            || mhtml
+                .as_ref()
+                .is_some_and(|data| data.len() > 16 * 1024 * 1024)
+            || screenshot
+                .as_ref()
+                .is_some_and(|data| data.len() > 16 * 1024 * 1024)
+            || pdf
+                .as_ref()
+                .is_some_and(|data| data.len() > 16 * 1024 * 1024)
+        {
+            return Err(CrawlError::fetch("browser artifact exceeds 16MB limit"));
+        }
         let status = if self.status == 0 { 200 } else { self.status };
         let final_url = if self.final_url.is_empty() {
             req.url.clone()
@@ -444,10 +466,14 @@ impl CdpSession {
             || method == "Network.responseReceived"
             || method == "Network.loadingFailed"
         {
-            self.network.push(value.clone());
+            if self.network.len() < 2048 {
+                self.network.push(value.clone());
+            }
         }
         if method == "Runtime.consoleAPICalled" {
-            self.console.push(value.clone());
+            if self.console.len() < 2048 {
+                self.console.push(value.clone());
+            }
         }
         if method == "Network.responseReceived" {
             let params = &value["params"];
@@ -551,9 +577,9 @@ impl CdpSession {
         }
     }
 
-    async fn run_hook(&mut self, req: &FetchRequest, which: &str) {
+    async fn run_hook(&mut self, req: &FetchRequest, which: &str) -> Result<(), CrawlError> {
         let Some(hooks) = &req.hooks else {
-            return;
+            return Ok(());
         };
         let action = match which {
             "before" => hooks.0.before_goto(&req.url).await,
@@ -569,7 +595,7 @@ impl CdpSession {
                 .call("Network.setExtraHTTPHeaders", json!({"headers": map}))
                 .await;
         }
-        self.run_js(&action.js).await;
+        self.run_js(&action.js).await
     }
 
     async fn wait_until(&mut self, req: &FetchRequest) -> Result<(), CrawlError> {
@@ -595,21 +621,21 @@ impl CdpSession {
                     let script = format!(
                         "(() => {{ const nodes = [...document.querySelectorAll({sel})]; if (!nodes.length) return {{ok:false, error:'missing'}}; const list = {all} ? nodes : nodes.slice(0, 1); list.forEach((el) => el.click()); return {{ok:true, count:list.length}}; }})()"
                     );
-                    self.record_eval(&script).await;
+                    self.record_eval(&script).await?;
                 }
                 crawl4rs_core::PageAction::Write { text } => {
                     let text = serde_json::to_string(text).unwrap_or_else(|_| "\"\"".into());
                     let script = format!(
                         "(() => {{ const el = document.activeElement; if (!el) return {{ok:false}}; el.focus(); if ('value' in el) el.value = {text}; el.dispatchEvent(new InputEvent('input', {{bubbles:true}})); return {{ok:true}}; }})()"
                     );
-                    self.record_eval(&script).await;
+                    self.record_eval(&script).await?;
                 }
                 crawl4rs_core::PageAction::Press { key } => {
                     let key = serde_json::to_string(key).unwrap_or_else(|_| "\"\"".into());
                     let script = format!(
                         "(() => {{ const el = document.activeElement || document.body; const init = {{key: {key}, bubbles:true}}; el.dispatchEvent(new KeyboardEvent('keydown', init)); el.dispatchEvent(new KeyboardEvent('keyup', init)); return {{ok:true}}; }})()"
                     );
-                    self.record_eval(&script).await;
+                    self.record_eval(&script).await?;
                 }
                 crawl4rs_core::PageAction::Scroll { direction, selector } => {
                     let down = direction.as_deref().unwrap_or("down") != "up";
@@ -622,7 +648,7 @@ impl CdpSession {
                     } else {
                         format!("(() => {{ window.scrollBy(0, {dy}); return {{ok:true}}; }})()")
                     };
-                    self.record_eval(&script).await;
+                    self.record_eval(&script).await?;
                 }
                 crawl4rs_core::PageAction::Screenshot { .. } => {
                     if let Ok(shot) = self.call("Page.captureScreenshot", json!({"format": "png"})).await {
@@ -647,7 +673,7 @@ impl CdpSession {
                     }
                 }
                 crawl4rs_core::PageAction::ExecuteJavascript { script } => {
-                    self.record_eval(script).await;
+                    self.record_eval(script).await?;
                 }
                 crawl4rs_core::PageAction::Pdf { format, landscape } => {
                     let paper = format.as_deref().unwrap_or("Letter");
@@ -669,39 +695,38 @@ impl CdpSession {
         Ok(())
     }
 
-    async fn record_eval(&mut self, script: &str) {
-        match self.eval(script, true).await {
-            Ok(value) => {
-                let returned = value
-                    .get("result")
-                    .and_then(|result| result.get("result"))
-                    .and_then(|result| result.get("value"))
-                    .cloned()
-                    .unwrap_or(Value::Null);
-                self.action_returns.push(returned.clone());
-                self.last_js = Some(returned.to_string());
-            }
-            Err(err) => {
-                self.action_returns
-                    .push(json!({"ok": false, "error": err.to_string()}));
-            }
+    async fn record_eval(&mut self, script: &str) -> Result<(), CrawlError> {
+        let value = self.eval(script, true).await?;
+        let returned = value["result"]["result"]["value"].clone();
+        self.action_returns.push(returned.clone());
+        self.last_js = Some(returned.to_string());
+        if returned["ok"] == false {
+            return Err(CrawlError::fetch(format!(
+                "browser action failed: {returned}"
+            )));
         }
+        Ok(())
     }
 
-    async fn run_js(&mut self, scripts: &[String]) {
+    async fn run_js(&mut self, scripts: &[String]) -> Result<(), CrawlError> {
         for code in scripts {
-            if let Ok(value) = self.eval(code, true).await {
-                self.last_js = Some(value.to_string());
-            }
+            let value = self.eval(code, true).await?;
+            self.last_js = Some(value.to_string());
         }
+        Ok(())
     }
 
     async fn eval(&mut self, expression: &str, value: bool) -> Result<Value, CrawlError> {
-        self.call(
-            "Runtime.evaluate",
-            json!({"expression": expression, "returnByValue": value, "awaitPromise": true}),
-        )
-        .await
+        let response = self
+            .call(
+                "Runtime.evaluate",
+                json!({"expression": expression, "returnByValue": value, "awaitPromise": true}),
+            )
+            .await?;
+        if !response["result"]["exceptionDetails"].is_null() {
+            return Err(CrawlError::fetch("browser JavaScript evaluation failed"));
+        }
+        Ok(response)
     }
 
     async fn scroll_limited(&mut self) {
@@ -721,7 +746,7 @@ impl CdpSession {
             r#"(async () => {{
                 const step = window.innerHeight || 800;
                 const height = Math.max(document.body.scrollHeight, document.documentElement.scrollHeight);
-                for (let y = 0; y < height; y += step) {{
+                for (let y = 0, count = 0; y < height && count < 100; y += step, count++) {{
                     window.scrollTo(0, y);
                     await new Promise((resolve) => setTimeout(resolve, {ms}));
                 }}
@@ -849,8 +874,8 @@ struct PolicySocket {
     wire: WebSocketStream<MaybeTlsStream<TcpStream>>,
     policy: Option<SharedNetworkPolicy>,
     identity: String,
-    tx: mpsc::UnboundedSender<AuthorizedRequest>,
-    rx: mpsc::UnboundedReceiver<AuthorizedRequest>,
+    tx: mpsc::Sender<AuthorizedRequest>,
+    rx: mpsc::Receiver<AuthorizedRequest>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
     leases: HashMap<String, NetworkLease>,
     next_policy_id: i64,
@@ -858,7 +883,7 @@ struct PolicySocket {
 }
 impl PolicySocket {
     fn new(wire: WebSocketStream<MaybeTlsStream<TcpStream>>) -> Self {
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::channel(128);
         Self {
             signals: Default::default(),
             bodies: HashMap::new(),
@@ -1023,6 +1048,9 @@ async fn read_cdp(socket: &mut PolicySocket) -> Result<Value, CrawlError> {
                             json!({"requestId":request}),
                         )
                         .await?;
+                    if socket.bodies.len() >= 128 {
+                        return Err(CrawlError::fetch("browser response capacity exhausted"));
+                    }
                     socket.bodies.insert(
                         id,
                         PausedDocument {
@@ -1047,15 +1075,23 @@ async fn read_cdp(socket: &mut PolicySocket) -> Result<Value, CrawlError> {
                     )
                     .await?;
             } else if url.starts_with("http://") || url.starts_with("https://") {
+                socket.tasks.retain(|task| !task.is_finished());
+                if socket.tasks.len() + socket.leases.len() >= 128 {
+                    return Err(CrawlError::fetch(
+                        "browser authorization capacity exhausted",
+                    ));
+                }
                 let tx = socket.tx.clone();
                 socket.tasks.push(tokio::spawn(async move {
                     let result = policy.0.before(&url).await;
-                    let _ = tx.send(AuthorizedRequest {
-                        session,
-                        request,
-                        network,
-                        result,
-                    });
+                    let _ = tx
+                        .send(AuthorizedRequest {
+                            session,
+                            request,
+                            network,
+                            result,
+                        })
+                        .await;
                 }));
             } else if url.starts_with("data:") || url == "about:blank" || url.starts_with("blob:") {
                 socket

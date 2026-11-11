@@ -44,6 +44,9 @@ async fn seed_sitemaps_inner(
         }
         let body = fetch_text(pipeline, &map, config).await?;
         let locs = extract_locs(&body);
+        if locs.len().saturating_add(urls.len()) > 100_000 {
+            return Err(CrawlError::Other("sitemap URL capacity exceeded".into()));
+        }
         if body.to_ascii_lowercase().contains("<sitemapindex") {
             pending.extend(locs);
         } else {
@@ -65,7 +68,18 @@ async fn fetch_text(
             "sitemap identity must match crawler identity".into(),
         ));
     }
-    let mut cfg = config.clone();
+    // Discovery is a control fetch, independent of page rendering options.
+    let mut cfg = CrawlerRunConfig {
+        public_only: config.public_only,
+        user_agent: config.user_agent.clone(),
+        headers: config.headers.clone(),
+        cookies: config.cookies.clone(),
+        proxies: config.proxies.clone(),
+        host_rps: config.host_rps,
+        site_policies: config.site_policies.clone(),
+        page_timeout_ms: config.page_timeout_ms,
+        ..Default::default()
+    };
     cfg.fetch_mode = crawl4rs_core::FetchMode::Http;
     cfg.method = "GET".into();
     cfg.body = None;

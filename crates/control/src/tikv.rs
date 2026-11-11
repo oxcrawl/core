@@ -56,7 +56,13 @@ macro_rules! state_txn {
                 .begin_optimistic()
                 .await
                 .map_err(|err| ControlError::msg(err.to_string()))?;
-            let outcome = async { $body }.await;
+            let outcome = async {
+                if let Some(item) = crate::lease::active_item() {
+                    check_item_lease(&mut $txn, &item).await?;
+                }
+                $body
+            }
+            .await;
             match outcome {
                 Ok(value) => match $txn.commit().await {
                     Ok(_) => {
@@ -87,6 +93,7 @@ macro_rules! state_txn {
 
 pub struct TikvStore {
     client: TransactionClient,
+    contract: Option<crate::ClusterContract>,
     rps_milli: i64,
     /// Rotates where `pull` starts so a busy low partition cannot starve the rest.
     pull_cursor: AtomicUsize,
@@ -147,6 +154,24 @@ struct FrontierRef {
 
 impl TikvStore {
     pub async fn connect(pd: &str) -> Result<Self, ControlError> {
+        Self::connect_configured(pd, crate::ClusterContract::from_env()?).await
+    }
+
+    pub async fn connect_regional(
+        pd: &str,
+        contract: crate::ClusterContract,
+    ) -> Result<Self, ControlError> {
+        let expected = crate::ClusterContract::new(contract.region.clone(), contract.partitions)?;
+        if contract != expected {
+            return Err(ControlError::msg("unsupported cluster protocol"));
+        }
+        Self::connect_configured(pd, Some(contract)).await
+    }
+
+    async fn connect_configured(
+        pd: &str,
+        contract: Option<crate::ClusterContract>,
+    ) -> Result<Self, ControlError> {
         let endpoints: Vec<String> = pd
             .split(',')
             .map(str::trim)
@@ -159,12 +184,78 @@ impl TikvStore {
         let client = TransactionClient::new(endpoints)
             .await
             .map_err(|err| ControlError::msg(err.to_string()))?;
-        Ok(Self {
+        let store = Self {
             client,
+            contract,
             rps_milli: rps_milli_from_env(),
             pull_cursor: AtomicUsize::new(0),
+        };
+        store.register_contract().await?;
+        Ok(store)
+    }
+    async fn register_contract(&self) -> Result<(), ControlError> {
+        let Some(contract) = &self.contract else {
+            return state_txn!(self, txn, {
+                if txn_get(&mut txn, crate::cluster::CLUSTER_KEY)
+                    .await?
+                    .is_some()
+                {
+                    return Err(ControlError::msg(
+                        "regional database requires an explicit cluster contract",
+                    ));
+                }
+                Ok(())
+            });
+        };
+        state_txn!(self, txn, {
+            if let Some(bytes) = txn_get(&mut txn, crate::cluster::CLUSTER_KEY).await? {
+                let existing: crate::ClusterContract = serde_json::from_slice(&bytes)
+                    .map_err(|err| ControlError::msg(err.to_string()))?;
+                if &existing != contract {
+                    return Err(ControlError::msg("regional cluster contract mismatch"));
+                }
+            } else {
+                for prefix in ["c4/live/", "c4/w/", "c4/f/"] {
+                    if !scan_prefix(&mut txn, prefix, 1).await?.is_empty() {
+                        return Err(ControlError::msg(
+                            "drain legacy workers and frontier before registering protocol 2",
+                        ));
+                    }
+                }
+                let bytes = serde_json::to_vec(contract)
+                    .map_err(|err| ControlError::msg(err.to_string()))?;
+                txn_put(&mut txn, crate::cluster::CLUSTER_KEY, &bytes).await?;
+            }
+            Ok(())
         })
     }
+}
+
+fn lease_matches(lease: &Lease, item: &FrontierItem, now: u64) -> bool {
+    !item.lease_token.is_empty()
+        && lease.item.lease_token == item.lease_token
+        && lease.item.id == item.id
+        && lease.item.crawl_id == item.crawl_id
+        && lease.item.shard == item.shard
+        && now.saturating_sub(lease.at_ms) < LEASE_MS
+}
+
+async fn check_item_lease(
+    txn: &mut Transaction,
+    item: &FrontierItem,
+) -> Result<Lease, ControlError> {
+    // A snapshot read alone does not join TiKV's optimistic write conflict set.
+    let bytes = txn
+        .get_for_update(lease_key(item.shard, &item.id))
+        .await
+        .map_err(|err| ControlError::msg(err.to_string()))?
+        .ok_or_else(|| ControlError::msg("execution lease missing"))?;
+    let lease: Lease =
+        serde_json::from_slice(&bytes).map_err(|err| ControlError::msg(err.to_string()))?;
+    if !lease_matches(&lease, item, unix_ms()) {
+        return Err(ControlError::msg("execution lease expired or superseded"));
+    }
+    Ok(lease)
 }
 
 fn rps_milli_from_env() -> i64 {
@@ -640,10 +731,7 @@ impl Frontier for TikvStore {
                 &mut txn,
                 &item.crawl_id,
                 &item.id,
-                &FrontierRef {
-                    key,
-                    ack: None,
-                },
+                &FrontierRef { key, ack: None },
             )
             .await?;
             Ok(())
@@ -686,12 +774,7 @@ impl Frontier for TikvStore {
     async fn renew(&self, item: &FrontierItem) -> Result<(), ControlError> {
         let key = lease_key(item.shard, &item.id);
         state_txn!(self, txn, {
-            let Some(bytes) = txn_get(&mut txn, &key).await? else {
-                return Ok(());
-            };
-            let Ok(mut lease) = serde_json::from_slice::<Lease>(&bytes) else {
-                return Ok(());
-            };
+            let mut lease = check_item_lease(&mut txn, item).await?;
             lease.at_ms = unix_ms();
             let bytes =
                 serde_json::to_vec(&lease).map_err(|err| ControlError::msg(err.to_string()))?;
@@ -865,6 +948,48 @@ impl Frontier for TikvStore {
         })
     }
 
+    async fn ack_item(&self, item: &FrontierItem) -> Result<(), ControlError> {
+        state_txn!(self, txn, {
+            check_item_lease(&mut txn, item).await?;
+            let key = lease_key(item.shard, &item.id);
+            txn.delete(key.clone())
+                .await
+                .map_err(|err| ControlError::msg(err.to_string()))?;
+            txn.delete(ack_key(&item.id))
+                .await
+                .map_err(|err| ControlError::msg(err.to_string()))?;
+            // A retry may already have created a new queued index under the same id.
+            let index = frontier_index_key(&item.crawl_id, &item.id);
+            if let Some(bytes) = txn_get(&mut txn, &index).await? {
+                let entry: FrontierRef = serde_json::from_slice(&bytes)
+                    .map_err(|err| ControlError::msg(err.to_string()))?;
+                if entry.key == key {
+                    txn.delete(index)
+                        .await
+                        .map_err(|err| ControlError::msg(err.to_string()))?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    async fn validate_cluster(&self) -> Result<(), ControlError> {
+        let Some(contract) = &self.contract else {
+            return Ok(());
+        };
+        state_txn!(self, txn, {
+            let bytes = txn_get(&mut txn, crate::cluster::CLUSTER_KEY)
+                .await?
+                .ok_or_else(|| ControlError::msg("regional cluster contract missing"))?;
+            let existing: crate::ClusterContract =
+                serde_json::from_slice(&bytes).map_err(|err| ControlError::msg(err.to_string()))?;
+            if &existing != contract {
+                return Err(ControlError::msg("regional cluster contract mismatch"));
+            }
+            Ok(())
+        })
+    }
+
     fn is_distributed(&self) -> bool {
         true
     }
@@ -915,6 +1040,7 @@ impl TikvStore {
                     continue;
                 }
                 lease.at_ms = now;
+                lease.item.lease_token = uuid::Uuid::new_v4().to_string();
                 lease.item.redelivered = lease.item.redelivered.saturating_add(1);
                 let bytes =
                     serde_json::to_vec(&lease).map_err(|err| ControlError::msg(err.to_string()))?;
@@ -952,7 +1078,8 @@ impl TikvStore {
                             break 'scan;
                         }
                         last = key_text(pair.key());
-                        let Ok(item) = serde_json::from_slice::<FrontierItem>(pair.value()) else {
+                        let Ok(mut item) = serde_json::from_slice::<FrontierItem>(pair.value())
+                        else {
                             continue;
                         };
                         if item_lane(&item) != lane {
@@ -963,15 +1090,14 @@ impl TikvStore {
                         {
                             // Keys sort by host, so one throttled site would fill the window
                             // and hide every other host behind it. Step over its whole run.
-                            start = prefix_end(&format!(
-                                "{lane_prefix}{}/",
-                                host_segment(&item.host)
-                            ));
+                            start =
+                                prefix_end(&format!("{lane_prefix}{}/", host_segment(&item.host)));
                             continue 'scan;
                         }
                         txn.delete(last.clone())
                             .await
                             .map_err(|err| ControlError::msg(err.to_string()))?;
+                        item.lease_token = uuid::Uuid::new_v4().to_string();
                         let lease = Lease {
                             item: item.clone(),
                             at_ms: now,
@@ -1177,11 +1303,7 @@ async fn bump_seq(
         serde_json::from_slice::<i64>(&bytes).unwrap_or(0)
     } else {
         // Fall back once for rows written before the split.
-        let id = key
-            .rsplit('/')
-            .next()
-            .unwrap_or_default()
-            .to_string();
+        let id = key.rsplit('/').next().unwrap_or_default().to_string();
         get_row(txn, &id)
             .await?
             .map(|row| legacy(&row))
@@ -1403,7 +1525,9 @@ impl TikvStore {
             }
         }
         if !indexed {
-            state_txn!(self, txn, { delete_frontier_legacy(&mut txn, crawl_id).await })?;
+            state_txn!(self, txn, {
+                delete_frontier_legacy(&mut txn, crawl_id).await
+            })?;
         }
         Ok(())
     }
@@ -1551,8 +1675,26 @@ mod tests {
         assert!(legacy_crawl.is_empty());
     }
 
+    #[test]
+    fn lease_tokens_fence_redelivery_and_expiry() {
+        let mut item = queued("example.com", "fence");
+        item.lease_token = "first".into();
+        let lease = Lease {
+            item: item.clone(),
+            at_ms: 100,
+        };
+        assert!(lease_matches(&lease, &item, 101));
+        item.lease_token = "second".into();
+        assert!(!lease_matches(&lease, &item, 101));
+        item.lease_token = "first".into();
+        assert!(!lease_matches(&lease, &item, 100 + LEASE_MS));
+        item.lease_token.clear();
+        assert!(!lease_matches(&lease, &item, 101));
+    }
+
     fn queued(host: &str, id: &str) -> FrontierItem {
         FrontierItem {
+            page_execution: None,
             id: id.into(),
             crawl_id: "c1".into(),
             tenant: "acme".into(),
@@ -1563,6 +1705,7 @@ mod tests {
             depth: 0,
             lane: "http".into(),
             redelivered: 0,
+            lease_token: String::new(),
         }
     }
 
@@ -1572,8 +1715,14 @@ mod tests {
         let skip = prefix_end(&format!("{lane}{}/", host_segment("a.example")));
         let same_host = queue_key(&queued("a.example", "zzz"));
         let next_host = queue_key(&queued("b.example", "aaa"));
-        assert!(same_host < skip, "every key of the skipped host sorts before the cursor");
-        assert!(next_host >= skip, "the next host is still ahead of the cursor");
+        assert!(
+            same_host < skip,
+            "every key of the skipped host sorts before the cursor"
+        );
+        assert!(
+            next_host >= skip,
+            "the next host is still ahead of the cursor"
+        );
         let empty = queue_key(&queued("", "x"));
         assert!(empty.starts_with(&format!("{lane}_/")));
     }

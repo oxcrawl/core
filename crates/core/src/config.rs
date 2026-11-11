@@ -103,8 +103,8 @@ pub struct ProxyConfig {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum CacheMode {
-    #[default]
     Enabled,
+    #[default]
     Disabled,
     ReadOnly,
     WriteOnly,
@@ -250,11 +250,11 @@ pub struct DeepCrawlConfig {
     #[serde(default)]
     pub regex_on_full_url: bool,
     /// Compare the registrable host. False keeps the crawl on the exact host.
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub allow_subdomains: bool,
     #[serde(default)]
     pub sitemap: SitemapMode,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub deduplicate_similar: bool,
     #[serde(default)]
     pub ignore_query: bool,
@@ -280,9 +280,9 @@ impl Default for DeepCrawlConfig {
             include_paths: Vec::new(),
             exclude_paths: Vec::new(),
             regex_on_full_url: false,
-            allow_subdomains: true,
+            allow_subdomains: false,
             sitemap: SitemapMode::Include,
-            deduplicate_similar: true,
+            deduplicate_similar: false,
             ignore_query: false,
             delay_ms: 0,
         }
@@ -667,6 +667,8 @@ where
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CrawlerRunConfig {
+    #[serde(skip)]
+    pub execution: Option<std::sync::Arc<crate::ExecutionContext>>,
     pub content_purpose: crate::ContentPurpose,
     pub saving_mode: crate::SavingMode,
     pub allow_policy_downgrade: bool,
@@ -836,7 +838,8 @@ pub struct CrawlerRunConfig {
 impl Default for CrawlerRunConfig {
     fn default() -> Self {
         Self {
-            cache_mode: CacheMode::Enabled,
+            execution: None,
+            cache_mode: CacheMode::Disabled,
             check_cache_freshness: false,
             check_robots_txt: true,
             content_purpose: crate::ContentPurpose::Collection,
@@ -933,13 +936,191 @@ impl Default for CrawlerRunConfig {
 impl CrawlerRunConfig {
     pub fn parses(&self, kind: &str) -> bool {
         match &self.parsers {
-            None => kind == "pdf" || kind == "image",
+            None => matches!(
+                kind,
+                "pdf"
+                    | "image"
+                    | "docx"
+                    | "pptx"
+                    | "xlsx"
+                    | "xls"
+                    | "xlsb"
+                    | "odt"
+                    | "odp"
+                    | "ods"
+                    | "epub"
+                    | "csv"
+                    | "legacy_office"
+            ),
             Some(kinds) => kinds.iter().any(|item| item == kind),
         }
     }
 }
 
 impl CrawlerRunConfig {
+    /// Shared by API admission, scheduling and direct SDK calls.
+    pub fn validate(&self) -> Result<(), String> {
+        if !matches!(self.cache_mode, CacheMode::Disabled | CacheMode::Bypass) {
+            return Err(
+                "cache_mode: cached responses are forbidden; use disabled or bypass".into(),
+            );
+        }
+        if self.prefetch {
+            return Err(
+                "prefetch is discovery-only; crawl requires a complete response body".into(),
+            );
+        }
+        if self
+            .session_id
+            .as_ref()
+            .is_some_and(|id| id.is_empty() || id.len() > 256)
+        {
+            return Err("session_id must contain 1..=256 bytes".into());
+        }
+        if self.max_age_ms.is_some_and(|age| age > 0) {
+            return Err("max_age_ms: must be zero; every crawl fetches a fresh response".into());
+        }
+        if self.check_cache_freshness || self.lockdown || self.js_only {
+            return Err("check_cache_freshness, lockdown and js_only conflict with mandatory fresh navigation".into());
+        }
+        if self
+            .headers
+            .iter()
+            .any(|(name, _)| conditional_header(name))
+        {
+            return Err(
+                "headers: conditional and range requests cannot retrieve a fresh complete body"
+                    .into(),
+            );
+        }
+        if !self.method.eq_ignore_ascii_case("GET") && !self.method.eq_ignore_ascii_case("POST") {
+            return Err("method: crawling supports GET or explicitly configured POST".into());
+        }
+        if self.fetch_mode == FetchMode::Http && self.requires_browser() {
+            return Err("fetch_mode: http conflicts with browser-only options".into());
+        }
+        if self.page_timeout_ms == 0 || self.page_timeout_ms > 300_000 || self.max_retries > 5 {
+            return Err("page_timeout_ms must be 1..=300000 and max_retries must be <=5".into());
+        }
+        if self.semaphore_count == 0 || self.semaphore_count > 1024 || self.configs.len() > 100 {
+            return Err(
+                "semaphore_count must be 1..=1024 and configs must contain <=100 entries".into(),
+            );
+        }
+        if self.scroll_delay_ms > 60_000
+            || self.virtual_scroll.as_ref().is_some_and(|scroll| {
+                scroll.scroll_count > 100 || scroll.wait_after_scroll_ms > 60_000
+            })
+        {
+            return Err("scroll count must be <=100 and scroll delays <=60000ms".into());
+        }
+        if let Some(deep) = &self.deep {
+            if deep.max_pages == 0 || deep.max_pages > 100_000 || deep.max_depth > 100 {
+                return Err("deep.max_pages must be 1..=100000 and max_depth <=100".into());
+            }
+        }
+        if let Some(adaptive) = &self.adaptive {
+            if adaptive.max_pages == 0
+                || adaptive.max_pages > 4096
+                || adaptive.top_k_links > 32
+                || adaptive.query.len() > 8192
+                || !adaptive.confidence_threshold.is_finite()
+                || !adaptive.min_gain.is_finite()
+            {
+                return Err("adaptive limits exceeded or thresholds are not finite".into());
+            }
+        }
+        crate::content::check_actions(&self.actions, self.delay_before_return_html_ms)?;
+        for config in &self.configs {
+            config.validate()?;
+        }
+        Ok(())
+    }
+
+    pub fn requires_browser(&self) -> bool {
+        !self.js_code.is_empty()
+            || !self.js_code_before_wait.is_empty()
+            || !self.actions.is_empty()
+            || self.screenshot
+            || self.pdf
+            || self.capture_mhtml
+            || self.capture_network_requests
+            || self.capture_console_messages
+            || self.wait_for.is_some()
+            || !matches!(self.wait_until, WaitUntil::DomContentLoaded)
+            || self.scan_full_page
+            || self.virtual_scroll.is_some()
+            || self.process_iframes
+            || self.flatten_shadow_dom
+            || self.remove_overlay_elements
+            || self.locale.is_some()
+            || self.timezone_id.is_some()
+            || self.geolocation.is_some()
+            || self.mobile
+            || self.delay_before_return_html_ms > 0
+    }
+
+    pub fn effective_fetch_mode(&self) -> FetchMode {
+        if self.fetch_mode == FetchMode::Auto && self.requires_browser() {
+            FetchMode::Browser
+        } else {
+            self.fetch_mode
+        }
+    }
+
+    pub(crate) fn begin_attempt(
+        &self,
+        url: &str,
+        mode: FetchMode,
+    ) -> Result<usize, crate::CrawlError> {
+        let Some(context) = &self.execution else {
+            return Ok(0);
+        };
+        let mut report = context.report.lock().unwrap();
+        // A bounded redirect/retry allowance, plus at most one browser upgrade.
+        let budget = (self.max_retries as usize + 1) * 5 + 1;
+        if report.attempts.len() >= budget {
+            return Err(crate::CrawlError::fetch(
+                "shared page attempt budget exhausted",
+            ));
+        }
+        let mode = if mode == FetchMode::Browser {
+            "browser"
+        } else {
+            "http"
+        }
+        .to_owned();
+        report.actual_mode = Some(mode.clone());
+        let index = report.attempts.len();
+        report.attempts.push(crate::FetchAttempt {
+            url: url.into(),
+            mode,
+            status: None,
+            final_url: None,
+            error: None,
+        });
+        Ok(index)
+    }
+
+    pub(crate) fn end_attempt(
+        &self,
+        index: usize,
+        result: &Result<crate::FetchedPage, crate::CrawlError>,
+    ) {
+        if let Some(context) = &self.execution {
+            let mut report = context.report.lock().unwrap();
+            if let Some(attempt) = report.attempts.get_mut(index) {
+                match result {
+                    Ok(page) => {
+                        attempt.status = Some(page.status);
+                        attempt.final_url = Some(page.final_url.clone());
+                    }
+                    Err(error) => attempt.error = Some(error.to_string()),
+                }
+            }
+        }
+    }
+
     pub fn timeout(&self) -> Duration {
         Duration::from_millis(self.page_timeout_ms)
     }
@@ -1048,6 +1229,16 @@ impl FetchRequest {
     pub fn from_run(url: &str, cfg: &CrawlerRunConfig, browser: &BrowserConfig) -> Self {
         let mut headers = cfg.headers.clone();
         headers.extend(browser.headers.clone());
+        headers.retain(|(name, _)| {
+            !conditional_header(name)
+                && !name.eq_ignore_ascii_case("cache-control")
+                && !name.eq_ignore_ascii_case("pragma")
+        });
+        headers.push((
+            "Cache-Control".into(),
+            "no-cache, no-store, max-age=0".into(),
+        ));
+        headers.push(("Pragma".into(), "no-cache".into()));
         let mut cookies = browser.cookies.clone();
         cookies.extend(cfg.cookies.clone());
         if !cookies.is_empty() {
@@ -1100,7 +1291,10 @@ impl FetchRequest {
             timezone_id: cfg.timezone_id.clone(),
             geolocation: cfg.geolocation.clone(),
             text_mode: browser.text_mode,
-            session_id: cfg.session_id.clone(),
+            session_id: cfg
+                .session_id
+                .as_ref()
+                .map(|id| format!("{}:{id}", cfg.cache_scope)),
             cookies,
             browser: browser.clone(),
             hooks: None,
@@ -1187,4 +1381,17 @@ pub fn match_config<'a>(url: &str, configs: &'a [CrawlerRunConfig]) -> &'a Crawl
         })
         .or_else(|| configs.iter().find(|cfg| cfg.url_matcher.is_none()))
         .unwrap_or(&configs[0])
+}
+
+fn conditional_header(name: &str) -> bool {
+    [
+        "if-none-match",
+        "if-modified-since",
+        "if-match",
+        "if-unmodified-since",
+        "if-range",
+        "range",
+    ]
+    .iter()
+    .any(|header| name.eq_ignore_ascii_case(header))
 }

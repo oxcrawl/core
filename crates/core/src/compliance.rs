@@ -388,6 +388,7 @@ pub fn validate_network_config(
     pipeline: &Pipeline,
     cfg: &CrawlerRunConfig,
 ) -> Result<(), CrawlError> {
+    cfg.validate().map_err(CrawlError::Other)?;
     if !cfg.check_robots_txt {
         return Err(CrawlError::PolicyDenied(
             "check_robots_txt=false is forbidden for network requests".into(),

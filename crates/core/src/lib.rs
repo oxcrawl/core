@@ -1,8 +1,10 @@
 //! Types and the single-page pipeline shared by every Crawl4rs engine.
 //!
-//! `arun` is cache, robots, politeness, fetch, HTML processing, extraction, cache write.
+//! `arun` validates fresh-fetch semantics, then applies robots, pacing, fetching and extraction.
 //! The HTTP data plane and the browser pool implement [`Fetcher`] and stay outside this crate.
 
+mod io_contract;
+pub use io_contract::validate_io_policy;
 mod compliance;
 pub use compliance::*;
 mod config;
@@ -154,7 +156,9 @@ mod tests {
 
     #[async_trait]
     impl CacheStore for MemCache {
-        async fn remove(&self,url:&str) {self.inner.lock().unwrap().retain(|r|r.url!=url);}
+        async fn remove(&self, url: &str) {
+            self.inner.lock().unwrap().retain(|r| r.url != url);
+        }
         async fn lookup(&self, url: &str) -> Option<CachedPage> {
             let guard = self.inner.lock().unwrap();
             guard.iter().find(|r| r.url == url).map(|r| CachedPage {
@@ -469,7 +473,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn single_page_pipeline_writes_cache() {
+    async fn single_page_pipeline_never_reads_or_writes_cache() {
         let p = pipeline(
             200,
             "<html><head></head><body><p>Hi</p></body></html>",
@@ -481,7 +485,8 @@ mod tests {
         assert!(result.success);
         assert!(result.markdown.raw.contains("Hi"));
         let again = p.arun("https://example.com/", &cfg).await;
-        assert_eq!(again.cache_status, CacheStatus::Hit);
+        assert_eq!(again.cache_status, CacheStatus::Miss);
+        assert!(p.cache.lookup("https://example.com/").await.is_none());
     }
 
     #[tokio::test]
@@ -525,7 +530,7 @@ mod tests {
         let first = p.arun("https://example.com/scoped", &cfg).await;
         assert_eq!(first.cache_status, CacheStatus::Miss);
         let again = p.arun("https://example.com/scoped", &cfg).await;
-        assert_eq!(again.cache_status, CacheStatus::Hit);
+        assert_eq!(again.cache_status, CacheStatus::Miss);
         assert_eq!(again.url, "https://example.com/scoped");
         cfg.cache_scope = "priv:b".into();
         let other = p.arun("https://example.com/scoped", &cfg).await;
@@ -666,7 +671,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn article_status_codes_succeed() {
+    async fn article_body_does_not_turn_http_errors_into_success() {
         for status in [200u16, 403, 404] {
             let p = pipeline(status, &article("captcha appears in the essay"), vec![]);
             let mut cfg = CrawlerRunConfig::default();
@@ -675,7 +680,7 @@ mod tests {
             let result = p.arun("https://example.com/page", &cfg).await;
             assert_eq!(
                 result.success,
-                status != 403,
+                status == 200,
                 "status {status}: {}",
                 result.error_message
             );
@@ -878,7 +883,9 @@ mod tests {
                 "https://example.com/flaky".into(),
                 200,
                 vec![],
-                "<html><body><p>recovered after reset</p></body></html>".into(),
+                article(
+                    "recovered after reset. This normal article contains enough substantive text to validate successful recovery without being classified as an empty response.",
+                ),
             )],
             seen: std::sync::Arc::new(Mutex::new(Vec::new())),
             hits: hits.clone(),
@@ -889,7 +896,7 @@ mod tests {
         let mut cfg = CrawlerRunConfig::default();
         cfg.fetch_mode = FetchMode::Http;
         cfg.cache_mode = CacheMode::Disabled;
-        cfg.max_retries = 0;
+        cfg.max_retries = 1;
         let result = p.arun("https://example.com/flaky", &cfg).await;
         assert!(result.success, "{}", result.error_message);
         assert!(result.html.contains("recovered after reset"));
@@ -933,7 +940,9 @@ mod tests {
                 "https://example.com/busy".into(),
                 200,
                 vec![],
-                "<html><body><p>back after the brief outage</p></body></html>".into(),
+                article(
+                    "back after the brief outage. This normal article contains enough substantive text to validate successful recovery without being classified as an empty response.",
+                ),
             )],
             seen: std::sync::Arc::new(Mutex::new(Vec::new())),
             hits: hits.clone(),
@@ -944,7 +953,7 @@ mod tests {
         let mut cfg = CrawlerRunConfig::default();
         cfg.fetch_mode = FetchMode::Http;
         cfg.cache_mode = CacheMode::Disabled;
-        cfg.max_retries = 0;
+        cfg.max_retries = 1;
         let result = p.arun("https://example.com/busy", &cfg).await;
         assert!(result.success, "{}", result.error_message);
         assert!(result.html.contains("back after the brief outage"));
@@ -973,28 +982,292 @@ mod tests {
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
     #[tokio::test]
-    async fn conditional_content_restriction_scrubs_and_deletes_cached_body() {
-        let mut p=pipeline(200,&article("original full cached article"),vec![("etag".into(),"v1".into())]);
-        let mut cfg=CrawlerRunConfig::default();cfg.fetch_mode=FetchMode::Http;
-        let first=p.arun("https://example.com/page",&cfg).await;assert!(first.success);
-        p.http=std::sync::Arc::new(FakeFetch {status:304,body:vec![],headers:vec![("content-signal".into(),"use=immediate".into())]});
-        cfg.check_cache_freshness=true;
-        let second=p.arun("https://example.com/page",&cfg).await;
-        assert!(second.success,"{}",second.error_message);
-        assert_eq!(second.policy.unwrap().saving_mode,SavingMode::Immediate);
-        assert!(second.html.is_empty()&&second.markdown.raw.is_empty());
-        assert!(p.cache.lookup("https://example.com/page").await.is_none());
+    async fn conditional_content_requests_are_rejected_without_reusing_body() {
+        let mut p = pipeline(200, &article("original article"), vec![]);
+        let mut cfg = CrawlerRunConfig::default();
+        cfg.fetch_mode = FetchMode::Http;
+        assert!(p.arun("https://example.com/page", &cfg).await.success);
+        p.http = std::sync::Arc::new(FakeFetch {
+            status: 304,
+            body: vec![],
+            headers: vec![],
+        });
+        cfg.check_cache_freshness = true;
+        let rejected = p.arun("https://example.com/page", &cfg).await;
+        assert!(!rejected.success);
+        assert!(rejected.error_message.contains("check_cache_freshness"));
+        cfg.check_cache_freshness = false;
+        let second = p.arun("https://example.com/page", &cfg).await;
+        assert!(!second.success);
+        assert!(second.error_message.contains("304"));
+        assert!(second.html.is_empty());
     }
     #[tokio::test]
     async fn legacy_cache_is_not_served_and_denied_cache_is_deleted() {
-        let mut p=pipeline(200,&article("fresh article"),vec![]);
-        let mut old=CrawlResult::failure("https://example.com/page","");old.success=true;old.html="old forbidden body".into();
+        let mut p = pipeline(200, &article("fresh article"), vec![]);
+        let mut old = CrawlResult::failure("https://example.com/page", "");
+        old.success = true;
+        old.html = "old forbidden body".into();
         p.cache.store(&old).await;
-        let mut cfg=CrawlerRunConfig::default();cfg.fetch_mode=FetchMode::Http;
-        let fresh=p.arun("https://example.com/page",&cfg).await;assert!(!fresh.html.contains("old forbidden body"));
-        p.robots=std::sync::Arc::new(DenyRobots);
-        assert!(!p.arun("https://example.com/page",&cfg).await.success);
+        let mut cfg = CrawlerRunConfig::default();
+        cfg.fetch_mode = FetchMode::Http;
+        let fresh = p.arun("https://example.com/page", &cfg).await;
+        assert!(!fresh.html.contains("old forbidden body"));
+        p.robots = std::sync::Arc::new(DenyRobots);
+        assert!(!p.arun("https://example.com/page", &cfg).await.success);
         assert!(p.cache.lookup("https://example.com/page").await.is_none());
     }
 
+    #[tokio::test]
+    async fn every_mode_fetches_again_and_records_its_lane() {
+        struct Changing(std::sync::Arc<AtomicUsize>);
+        #[async_trait]
+        impl Fetcher for Changing {
+            async fn fetch(&self, req: FetchRequest) -> Result<FetchedPage, CrawlError> {
+                assert!(
+                    req.headers
+                        .iter()
+                        .any(|(name, value)| name.eq_ignore_ascii_case("cache-control")
+                            && value.contains("no-cache"))
+                );
+                let number = self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(FetchedPage {
+                    url: req.url.clone(),
+                    final_url: req.url,
+                    status: 200,
+                    body: format!("<html><body><p>fresh response {number}</p></body></html>")
+                        .into_bytes(),
+                    ..Default::default()
+                })
+            }
+        }
+        for mode in [FetchMode::Http, FetchMode::Auto, FetchMode::Browser] {
+            let calls = std::sync::Arc::new(AtomicUsize::new(0));
+            let mut p = pipeline(200, "unused", vec![]);
+            p.http = std::sync::Arc::new(Changing(calls.clone()));
+            p.browser = std::sync::Arc::new(Changing(calls.clone()));
+            let cfg = CrawlerRunConfig {
+                fetch_mode: mode,
+                ..Default::default()
+            };
+            let first = p.arun("https://example.com/fresh", &cfg).await;
+            let second = p.arun("https://example.com/fresh", &cfg).await;
+            assert!(
+                first.success && second.success,
+                "{} / {}",
+                first.error_message,
+                second.error_message
+            );
+            assert_ne!(first.html, second.html);
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
+            let report = second.execution.unwrap();
+            assert_eq!(report.attempts.len(), 1);
+            assert_eq!(
+                report.actual_mode.as_deref(),
+                Some(if mode == FetchMode::Browser {
+                    "browser"
+                } else {
+                    "http"
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn conflicting_freshness_and_mode_options_are_rejected() {
+        for mode in [
+            CacheMode::Enabled,
+            CacheMode::ReadOnly,
+            CacheMode::WriteOnly,
+        ] {
+            assert!(
+                CrawlerRunConfig {
+                    cache_mode: mode,
+                    ..Default::default()
+                }
+                .validate()
+                .is_err()
+            );
+        }
+        for cfg in [
+            CrawlerRunConfig {
+                max_age_ms: Some(1),
+                ..Default::default()
+            },
+            CrawlerRunConfig {
+                lockdown: true,
+                ..Default::default()
+            },
+            CrawlerRunConfig {
+                js_only: true,
+                ..Default::default()
+            },
+            CrawlerRunConfig {
+                check_cache_freshness: true,
+                ..Default::default()
+            },
+            CrawlerRunConfig {
+                headers: vec![("If-None-Match".into(), "old".into())],
+                ..Default::default()
+            },
+            CrawlerRunConfig {
+                fetch_mode: FetchMode::Http,
+                screenshot: true,
+                ..Default::default()
+            },
+        ] {
+            assert!(cfg.validate().is_err());
+        }
+        let cfg = CrawlerRunConfig {
+            screenshot: true,
+            ..Default::default()
+        };
+        assert_eq!(cfg.effective_fetch_mode(), FetchMode::Browser);
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[tokio::test]
+    async fn explicit_browser_capability_never_fetches_http_first() {
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let mut p = pipeline(500, "must not fetch", vec![]);
+        p.browser = std::sync::Arc::new(CountingFetch {
+            status: 200,
+            body: article("browser content").into_bytes(),
+            hits: calls.clone(),
+        });
+        let result = p
+            .arun(
+                "https://example.com/",
+                &CrawlerRunConfig {
+                    screenshot: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(result.success, "{}", result.error_message);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(result.execution.unwrap().attempts[0].mode, "browser");
+    }
+
+    #[tokio::test]
+    async fn failed_browser_upgrade_does_not_succeed_with_shell() {
+        struct Broken;
+        #[async_trait]
+        impl Fetcher for Broken {
+            async fn fetch(&self, _: FetchRequest) -> Result<FetchedPage, CrawlError> {
+                Err(CrawlError::fetch("browser crashed"))
+            }
+        }
+        let mut p = pipeline(
+            200,
+            "<html><body><div id='root'></div><script src='/app.js'></script></body></html>",
+            vec![],
+        );
+        p.local_browser = true;
+        p.browser = std::sync::Arc::new(Broken);
+        let result = p.arun("https://example.com/", &Default::default()).await;
+        assert!(!result.success);
+        assert!(result.error_message.contains("browser upgrade failed"));
+        let report = result.execution.unwrap();
+        assert_eq!(report.upgrade_reason.as_deref(), Some("javascript_shell"));
+        assert_eq!(report.attempts.len(), 2);
+        assert_eq!(report.attempts[0].status, Some(200));
+        assert!(
+            report.attempts[1]
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("browser crashed")
+        );
+    }
+
+    #[tokio::test]
+    async fn unavailable_extractor_is_a_stage_failure_with_page_preserved() {
+        struct Broken;
+        #[async_trait]
+        impl Extractor for Broken {
+            async fn extract(
+                &self,
+                _: &ProcessedPage,
+                _: &str,
+                _: &CrawlerRunConfig,
+            ) -> Result<Option<serde_json::Value>, CrawlError> {
+                Err(CrawlError::Other("provider unavailable".into()))
+            }
+        }
+        let mut p = pipeline(200, &article("acquired content"), vec![]);
+        p.extract = std::sync::Arc::new(Broken);
+        let result = p.arun("https://example.com/", &Default::default()).await;
+        assert!(!result.success);
+        assert!(result.html.contains("acquired content"));
+        let report = result.execution.unwrap();
+        assert_eq!(report.error_stage.as_deref(), Some("extraction"));
+        assert_eq!(report.acquisition, "succeeded");
+    }
+    #[tokio::test]
+    async fn browser_handoff_preserves_attempt_history_and_original_mode() {
+        let mut p = pipeline(
+            200,
+            "<html><body><div id='root'></div><script src='/app.js'></script></body></html>",
+            vec![],
+        );
+        p.local_browser = false;
+        let first = p.arun("https://example.com/", &Default::default()).await;
+        assert!(first.needs_browser);
+        let original = first.execution.unwrap();
+        p.browser = std::sync::Arc::new(FakeFetch {
+            status: 200,
+            body: article("rendered body").into_bytes(),
+            headers: vec![],
+        });
+        let cfg = CrawlerRunConfig {
+            fetch_mode: FetchMode::Browser,
+            execution: Some(std::sync::Arc::new(ExecutionContext {
+                report: Mutex::new(original.clone()),
+            })),
+            ..Default::default()
+        };
+        let result = p.arun("https://example.com/", &cfg).await;
+        assert!(result.success, "{}", result.error_message);
+        let report = result.execution.unwrap();
+        assert_eq!(report.started_at_ms, original.started_at_ms);
+        assert_eq!(report.requested_mode, "auto");
+        assert_eq!(report.actual_mode.as_deref(), Some("browser"));
+        assert_eq!(report.attempts.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn expired_handoff_does_not_start_another_request() {
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let mut p = pipeline(200, "unused", vec![]);
+        p.browser = std::sync::Arc::new(CountingFetch {
+            status: 200,
+            body: article("unused").into_bytes(),
+            hits: calls.clone(),
+        });
+        let report = ExecutionReport {
+            requested_mode: "auto".into(),
+            started_at_ms: 1,
+            ..Default::default()
+        };
+        let cfg = CrawlerRunConfig {
+            fetch_mode: FetchMode::Browser,
+            execution: Some(std::sync::Arc::new(ExecutionContext {
+                report: Mutex::new(report),
+            })),
+            ..Default::default()
+        };
+        let result = p.arun("https://example.com/", &cfg).await;
+        assert!(!result.success);
+        assert!(result.error_message.contains("deadline expired"));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+    #[test]
+    fn deserialized_defaults_preserve_exact_hosts_and_query_identity() {
+        let deep: DeepCrawlConfig = serde_json::from_str("{}").unwrap();
+        assert!(!deep.allow_subdomains && !deep.deduplicate_similar && !deep.ignore_query);
+        let cfg: CrawlerRunConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(cfg.cache_mode, CacheMode::Disabled);
+        assert_eq!(cfg.fetch_mode, FetchMode::Auto);
+    }
 }

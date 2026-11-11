@@ -8,6 +8,7 @@ publish.workspace = true
 
 [features]
 default = ["tikv", "s3"]
+local = ["dep:rusqlite"]
 tikv = ["dep:tikv-client"]
 s3 = ["dep:object_store"]
 
@@ -23,7 +24,7 @@ hyper-rustls = { workspace = true }
 hyper-util = { workspace = true }
 http = { workspace = true }
 object_store = { version = "0.14", default-features = false, features = ["aws"], optional = true }
-rusqlite = { workspace = true }
+rusqlite = { workspace = true, optional = true }
 rustls = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -37,4 +38,5 @@ uuid = { workspace = true }
 xxhash-rust = { workspace = true }
 
 [dev-dependencies]
+rusqlite = { workspace = true }
 tempfile = { workspace = true }

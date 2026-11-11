@@ -40,6 +40,7 @@ pub struct Http1 {
     pub early_links: Vec<String>,
     carry: Vec<u8>,
     prefetch: bool,
+    head_only: bool,
 }
 
 impl Http1 {
@@ -64,7 +65,14 @@ impl Http1 {
             early_links: Vec::new(),
             carry: Vec::new(),
             prefetch,
+            head_only: false,
         }
+    }
+
+    pub fn for_method(prefetch: bool, method: &str) -> Self {
+        let mut parser = Self::new(prefetch);
+        parser.head_only = method.eq_ignore_ascii_case("HEAD");
+        parser
     }
 
     pub fn push(&mut self, data: &[u8]) {
@@ -122,6 +130,11 @@ impl Http1 {
     }
 
     fn choose_mode(&mut self) {
+        if self.head_only || matches!(self.status, 204 | 304) {
+            self.mode = BodyMode::Length(0);
+            self.done = true;
+            return;
+        }
         let encoding = self
             .header("content-encoding")
             .unwrap_or("")

@@ -1,6 +1,9 @@
 # ECS image publishing
 
-Pushing a tag builds and deploys the worker image. The self-hosted runner needs
+Worker tag publication now requires `scripts/check-io-contract.py --strict`.
+That gate currently fails on recorded unmigrated transports; no new strict
+worker should be rolled out yet. See [regional migration](regional/README.md).
+After this gate passes, pushing a tag builds and deploys the worker image. The self-hosted runner needs
 `podman`, `jq`, and the AWS CLI; the workflows also search `$HOME/.local/bin`.
 The image build keeps Cargo's registry, git, and target directories in Podman
 build caches. These caches are local to the runner and can be rebuilt from
@@ -22,11 +25,11 @@ Browser and worker releases therefore need explicit compatibility checks.
 These build changes do not change the ECS topology. The current service still
 restarts its single task, including its databases and website, during a deploy.
 
-Workers expose `/health` as liveness and `/ready` as a read-only control-plane
-connectivity check. `/ready` returns 503 if the job store or distributed
-frontier cannot be read within two seconds. It does not check the blob store,
-fetch partition ownership, gateway, or end-to-end request handling; do not use
-it as the sole gate for production traffic switching.
+Workers expose `/health` for liveness. `/ready` reads the job store, blob store,
+regional contract and distributed frontier within two seconds, and rejects a
+configured fetch engine whose shard receiver has stopped. It still does not
+prove partition ownership, gateway routing, ring progress or end-to-end request
+handling; complete the canary checks in the regional migration runbook.
 
 ## Faster task replacement
 
