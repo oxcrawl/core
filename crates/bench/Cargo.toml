@@ -30,6 +30,14 @@ path = "src/biglocal.rs"
 name = "crawl4rs-deepseek"
 path = "src/deepseek.rs"
 
+[[bin]]
+name = "crawl4rs-quality"
+path = "src/quality.rs"
+
+[[bin]]
+name = "crawl4rs-english"
+path = "src/english.rs"
+
 [dependencies]
 async-trait = { workspace = true }
 bytes = { workspace = true }
@@ -40,6 +48,7 @@ crawl4rs-fetch-tokio = { workspace = true }
 crawl4rs-fetch-uring = { workspace = true }
 crawl4rs-schedule = { workspace = true }
 crawl4rs-simd = { workspace = true }
+futures-util = { workspace = true }
 flate2 = { workspace = true }
 http-body-util = { workspace = true }
 hyper = { workspace = true }
