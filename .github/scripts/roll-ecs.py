@@ -21,7 +21,7 @@ READ_ONLY = {'taskDefinitionArn', 'revision', 'status', 'requiresAttributes',
              'compatibilities', 'registeredAt', 'registeredBy', 'deregisteredAt'}
 
 
-def desired_task(task, service, image):
+def desired_task(task, service, image, io_policy=None):
     if service not in TARGETS or task['family'] != service:
         raise ValueError('Refusing to deploy a legacy or unexpected task family')
     names = {c['name'] for c in task['containerDefinitions']}
@@ -29,9 +29,18 @@ def desired_task(task, service, image):
         raise ValueError('Unexpected container set; deployment would cross service boundaries')
     if not re.fullmatch(r'[^\s]+@sha256:[0-9a-f]{64}', image):
         raise ValueError('IMAGE must be pinned by digest')
+    if io_policy is not None and (service not in {'crawl4rs-worker', 'crawl4rs-browser'}
+                                  or io_policy not in {'strict', 'migration'}):
+        raise ValueError('I/O policy overrides apply only to core worker/browser services')
     result = {k: copy.deepcopy(v) for k, v in task.items() if k not in READ_ONLY}
     for c in result['containerDefinitions']:
         c['image'] = image
+        if io_policy is not None:
+            if any(secret['name'] == 'OXCRAWL_IO_POLICY' for secret in c.get('secrets', [])):
+                raise ValueError('I/O policy cannot override a secret-backed configuration')
+            c['environment'] = [entry for entry in c.get('environment', [])
+                                if entry['name'] != 'OXCRAWL_IO_POLICY']
+            c['environment'].append({'name': 'OXCRAWL_IO_POLICY', 'value': io_policy})
     return result
 
 
@@ -123,7 +132,7 @@ def main():
         if state['desiredCount'] != 1:
             raise ValueError('Service is paused for maintenance; refusing to update it')
         current = aws('ecs', 'describe-task-definition', '--task-definition', state['taskDefinition'])['taskDefinition']
-        desired = desired_task(current, name, image)
+        desired = desired_task(current, name, image, os.environ.get("IO_POLICY"))
         previous = {k: v for k, v in current.items() if k not in READ_ONLY}
         if (desired == previous and healthy(state, state['taskDefinition'])
                 and ready_tasks(cluster, name, state['taskDefinition']) and smoke_ok()):
