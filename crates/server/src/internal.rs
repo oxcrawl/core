@@ -42,6 +42,8 @@ pub fn router(state: WorkerState) -> Router {
         .route("/internal/io", get(io_report))
         .route("/internal/pages", post(pages))
         .route("/internal/crawls", get(list_crawls).post(admit))
+        .route("/internal/crawl", post(crawl))
+        .route("/internal/batch/scrape", post(batch_scrape))
         .route("/internal/crawls/{id}", get(status))
         .route("/internal/crawls/{id}/pages", get(list_pages))
         .route("/internal/crawls/{id}/events", get(events))
@@ -272,6 +274,66 @@ async fn pages(State(state): State<Arc<WorkerState>>, Json(body): Json<PageReque
     {
         Ok(FetchOutcome::Page(document)) => Json(PageResponse::Page { document }).into_response(),
         Ok(FetchOutcome::Remote { peer }) => Json(PageResponse::Remote { peer }).into_response(),
+        Err(err) => (StatusCode::BAD_REQUEST, err).into_response(),
+    }
+}
+
+async fn crawl(State(state): State<Arc<WorkerState>>, Json(body): Json<AdmitRequest>) -> Response {
+    let mut urls = body.urls.into_iter();
+    let Some(url) = urls.next() else {
+        return (
+            StatusCode::BAD_REQUEST,
+            "crawl requires exactly one seed URL",
+        )
+            .into_response();
+    };
+    if urls.next().is_some() {
+        return (
+            StatusCode::BAD_REQUEST,
+            "crawl requires exactly one seed URL; use batch scrape for URL lists",
+        )
+            .into_response();
+    }
+    admission_response(
+        state
+            .service
+            .crawl(
+                &body.tenant,
+                url,
+                body.config,
+                body.idempotency_key,
+                body.webhook_url,
+            )
+            .await,
+    )
+}
+
+async fn batch_scrape(
+    State(state): State<Arc<WorkerState>>,
+    Json(body): Json<AdmitRequest>,
+) -> Response {
+    admission_response(
+        state
+            .service
+            .batch_scrape(
+                &body.tenant,
+                body.urls,
+                body.config,
+                body.idempotency_key,
+                body.webhook_url,
+            )
+            .await,
+    )
+}
+
+fn admission_response(outcome: Result<AdmitOutcome, String>) -> Response {
+    match outcome {
+        Ok(AdmitOutcome::Created { crawl_id }) => {
+            Json(WireAdmit::Created { crawl_id }).into_response()
+        }
+        Ok(AdmitOutcome::Existing { crawl_id }) => {
+            Json(WireAdmit::Existing { crawl_id }).into_response()
+        }
         Err(err) => (StatusCode::BAD_REQUEST, err).into_response(),
     }
 }

@@ -50,6 +50,300 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct LinkedSite(std::sync::Mutex<Vec<String>>);
+
+    #[async_trait]
+    impl Fetcher for LinkedSite {
+        async fn fetch(&self, req: FetchRequest) -> Result<FetchedPage, CrawlError> {
+            self.0.lock().unwrap().push(req.url.clone());
+            let body = if req.url.ends_with("/sitemap.xml") {
+                "<urlset><url><loc>https://example.com/allowed/mapped</loc></url><url><loc>https://example.com/blocked/map</loc></url><url><loc>https://example.org/out</loc></url></urlset>"
+            } else {
+                "<html><body><h1>Site</h1><p>Test document.</p><a href='/allowed/linked'>Next</a><a href='/blocked/page'>Excluded</a><a href='https://example.org/out'>External</a></body></html>"
+            };
+            Ok(FetchedPage {
+                url: req.url.clone(),
+                final_url: req.url,
+                status: 200,
+                body: body.as_bytes().to_vec(),
+                ..Default::default()
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn operations_schedule_only_their_intended_urls() {
+        for operation in [
+            "scrape",
+            "batch",
+            "crawl",
+            "crawl_cap",
+            "crawl_depth_zero",
+            "map",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let site = Arc::new(LinkedSite::default());
+            let frontier = if operation == "scrape" {
+                crawl4rs_control::MemoryFrontier::new()
+            } else {
+                crawl4rs_control::MemoryFrontier::cluster()
+            };
+            let service = Arc::new(CrawlService::new(
+                Arc::new(Crawler::from_pipeline(pipeline_over(site.clone()))),
+                Arc::new(
+                    crawl4rs_control::SqliteJobs::open(dir.path().join("jobs.sqlite")).unwrap(),
+                ),
+                Arc::new(crawl4rs_control::DirBlob::open(dir.path().join("objects")).unwrap()),
+                Arc::new(frontier),
+                WorkerRole::All,
+                None,
+            ));
+            let cfg = CrawlerRunConfig {
+                include_links: true,
+                deep: Some(DeepCrawlConfig {
+                    max_depth: if operation == "crawl_depth_zero" {
+                        0
+                    } else {
+                        1
+                    },
+                    max_pages: if operation == "crawl_cap" { 2 } else { 3 },
+                    include_paths: vec!["/allowed.*".into()],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            match operation {
+                "scrape" => {
+                    let FetchOutcome::Page(page) = service
+                        .fetch_page("test", cfg, "https://example.com/")
+                        .await
+                        .unwrap()
+                    else {
+                        panic!("page expected")
+                    };
+                    assert_eq!(page.card.url, "https://example.com/");
+                }
+                "map" => {
+                    let links = service
+                        .map_links(
+                            "test",
+                            "https://example.com/",
+                            None,
+                            100,
+                            SitemapMode::Include,
+                            false,
+                        )
+                        .await
+                        .unwrap();
+                    assert!(links.contains(&"https://example.com/allowed/mapped".into()));
+                    assert!(links.contains(&"https://example.com/allowed/linked".into()));
+                    assert!(
+                        links
+                            .iter()
+                            .all(|url| url.starts_with("https://example.com/"))
+                    );
+                }
+                _ => {
+                    let outcome = if operation == "batch" {
+                        service
+                            .batch_scrape(
+                                "test",
+                                vec![
+                                    "https://example.com/".into(),
+                                    "https://example.com/explicit".into(),
+                                    "https://example.com/explicit".into(),
+                                ],
+                                cfg,
+                                None,
+                                None,
+                            )
+                            .await
+                    } else {
+                        service
+                            .crawl("test", "https://example.com/".into(), cfg, None, None)
+                            .await
+                    }
+                    .unwrap();
+                    let crate::service::AdmitOutcome::Created { crawl_id } = outcome else {
+                        panic!("new job expected")
+                    };
+                    for _ in 0..10 {
+                        let parts = service.frontier.claim("test", "http").await.unwrap();
+                        if !service.drain_once(&parts, "http").await {
+                            break;
+                        }
+                    }
+                    assert_eq!(
+                        service.header(&crawl_id).await.unwrap().unwrap().status,
+                        "done"
+                    );
+                    let pages = service.pages(&crawl_id, 0, 100).await.unwrap();
+                    assert_eq!(
+                        pages.len(),
+                        match operation {
+                            "batch" | "crawl_cap" => 2,
+                            "crawl_depth_zero" => 1,
+                            _ => 3,
+                        }
+                    );
+                }
+            }
+            let hits = site.0.lock().unwrap();
+            match operation {
+                "scrape" => assert_eq!(*hits, ["https://example.com/"]),
+                "batch" => {
+                    assert_eq!(hits.len(), 2);
+                    assert!(hits.contains(&"https://example.com/explicit".into()));
+                    assert!(!hits.iter().any(|url| url.ends_with("sitemap.xml")));
+                }
+                "crawl" => {
+                    assert!(hits.contains(&"https://example.com/allowed/mapped".into()));
+                    assert!(hits.contains(&"https://example.com/allowed/linked".into()));
+                    assert!(
+                        !hits
+                            .iter()
+                            .any(|url| url.contains("blocked") || url.contains("example.org"))
+                    );
+                }
+                "crawl_cap" => {
+                    assert_eq!(hits.len(), 3, "two documents plus the discovery sitemap");
+                }
+                "crawl_depth_zero" => {
+                    assert_eq!(
+                        *hits,
+                        ["https://example.com/"],
+                        "depth zero does not discover more pages"
+                    );
+                }
+                "map" => {
+                    assert_eq!(
+                        hits.len(),
+                        2,
+                        "map fetches discovery sources, not discovered pages"
+                    );
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn explicit_wire_operations_persist_distinct_execution_specs() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = Arc::new(CrawlService::new(
+            Arc::new(Crawler::from_pipeline(pipeline())),
+            Arc::new(crawl4rs_control::SqliteJobs::open(dir.path().join("jobs.sqlite")).unwrap()),
+            Arc::new(crawl4rs_control::DirBlob::open(dir.path().join("objects")).unwrap()),
+            Arc::new(crawl4rs_control::MemoryFrontier::cluster()),
+            WorkerRole::All,
+            None,
+        ));
+        let state = WorkerState {
+            service: service.clone(),
+            llm: Arc::new(DisabledLlm),
+            token: Some("test-token".into()),
+            usage: None,
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client =
+            crawl4rs_wire::WorkerClient::new(format!("http://{addr}"), Some("test-token".into()));
+        let server = tokio::spawn(async move { axum::serve(listener, worker_router(state)).await });
+        // The internal crawl route enforces its own cardinality, independently
+        // of public gateway validation and the typed client's single URL.
+        for urls in [
+            vec![],
+            vec!["https://example.com/a", "https://example.com/b"],
+        ] {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let body = serde_json::json!({"tenant": "test", "urls": urls, "config": {}, "idempotency_key": null, "webhook_url": null}).to_string();
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            stream.write_all(format!("POST /internal/crawl HTTP/1.1\r\nHost: localhost\r\nx-internal-token: test-token\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).await.unwrap();
+            assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+        }
+        let created = client
+            .crawl(
+                "test",
+                "https://example.com/".into(),
+                CrawlerRunConfig::default(),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let crawl4rs_wire::AdmitOutcome::Created { crawl_id } = created else {
+            panic!("new job expected")
+        };
+        let header = service.header(&crawl_id).await.unwrap().unwrap();
+        let original = header.payload_json;
+        let spec: serde_json::Value = serde_json::from_str(&original).unwrap();
+        assert_eq!(spec["max_depth"], 1);
+        assert_eq!(spec["allow_subdomains"], true);
+        assert_eq!(spec["sitemap"], "include");
+        assert_eq!(
+            service
+                .progress(&crawl_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .page_limit,
+            50
+        );
+        let created = client
+            .batch_scrape(
+                "test",
+                vec![
+                    "https://example.com/a".into(),
+                    "https://example.com/b".into(),
+                ],
+                CrawlerRunConfig {
+                    deep: Some(DeepCrawlConfig {
+                        max_pages: 101,
+                        ..Default::default()
+                    }),
+                    adaptive: Some(Default::default()),
+                    ..Default::default()
+                },
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let crawl4rs_wire::AdmitOutcome::Created { crawl_id: batch_id } = created else {
+            panic!("new job expected")
+        };
+        let header = service.header(&batch_id).await.unwrap().unwrap();
+        let spec: serde_json::Value = serde_json::from_str(&header.payload_json).unwrap();
+        assert_eq!(spec["batch"], true);
+        assert_eq!(spec["max_depth"], 0);
+        assert_eq!(spec["sitemap"], "skip");
+        assert!(spec["config"]["deep"].is_null());
+        assert!(spec["config"]["adaptive"].is_null());
+        assert_eq!(
+            service
+                .progress(&batch_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .page_limit,
+            2
+        );
+        assert_eq!(
+            service
+                .header(&crawl_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .payload_json,
+            original
+        );
+        server.abort();
+        let _ = server.await;
+    }
+
     fn pipeline() -> Pipeline {
         pipeline_over(Arc::new(EchoFetch))
     }
@@ -628,18 +922,39 @@ mod tests {
         #[async_trait]
         impl crawl4rs_control::BlobStore for Unavailable {
             async fn put(&self, _: &str, _: &[u8]) -> Result<(), crawl4rs_control::ControlError> {
-                Err(crawl4rs_control::ControlError::msg("object store unavailable"))
+                Err(crawl4rs_control::ControlError::msg(
+                    "object store unavailable",
+                ))
             }
-            async fn get(&self, _: &str) -> Result<Option<Vec<u8>>, crawl4rs_control::ControlError> { Ok(None) }
-            async fn delete(&self, _: &str) -> Result<(), crawl4rs_control::ControlError> { Ok(()) }
+            async fn get(
+                &self,
+                _: &str,
+            ) -> Result<Option<Vec<u8>>, crawl4rs_control::ControlError> {
+                Ok(None)
+            }
+            async fn delete(&self, _: &str) -> Result<(), crawl4rs_control::ControlError> {
+                Ok(())
+            }
         }
         let directory = tempfile::tempdir().unwrap();
-        let jobs = crawl4rs_control::SqliteJobs::open(directory.path().join("jobs.sqlite")).unwrap();
-        let service = CrawlService::new(Arc::new(Crawler::from_pipeline(pipeline())), Arc::new(jobs),
-            Arc::new(Unavailable), Arc::new(crawl4rs_control::MemoryFrontier::new()), WorkerRole::All, None);
-        let result = service.fetch_page("tenant", CrawlerRunConfig::default(), "https://example.com/page").await;
+        let jobs =
+            crawl4rs_control::SqliteJobs::open(directory.path().join("jobs.sqlite")).unwrap();
+        let service = CrawlService::new(
+            Arc::new(Crawler::from_pipeline(pipeline())),
+            Arc::new(jobs),
+            Arc::new(Unavailable),
+            Arc::new(crawl4rs_control::MemoryFrontier::new()),
+            WorkerRole::All,
+            None,
+        );
+        let result = service
+            .fetch_page(
+                "tenant",
+                CrawlerRunConfig::default(),
+                "https://example.com/page",
+            )
+            .await;
         assert!(result.is_err());
         assert!(result.err().unwrap().contains("delivery failed"));
     }
-
 }
