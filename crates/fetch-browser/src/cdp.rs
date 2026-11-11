@@ -554,6 +554,21 @@ impl CdpSession {
     }
 
     async fn apply_identity(&mut self, req: &FetchRequest) {
+        if !req.mobile {
+            // --window-size includes browser chrome; it does not establish
+            // the CSS viewport promised by BrowserConfig.
+            let _ = self
+                .call(
+                    "Emulation.setDeviceMetricsOverride",
+                    json!({
+                        "width":req.browser.viewport_width,
+                        "height":req.browser.viewport_height,
+                        "deviceScaleFactor":1,
+                        "mobile":false,
+                    }),
+                )
+                .await;
+        }
         if req.mobile {
             let _ = self
                 .call(
@@ -1435,18 +1450,33 @@ mod tests {
     use crate::pool::BrowserPool;
     use std::sync::Arc;
 
+    struct ExamplePolicy(Arc<tokio::sync::Mutex<std::time::Instant>>);
+    #[async_trait]
+    impl crawl4rs_core::NetworkPolicy for ExamplePolicy {
+        async fn before(&self, url: &str) -> Result<NetworkLease, CrawlError> {
+            if !url.starts_with("https://example.com/") {
+                return Err(CrawlError::RobotsDenied(url.into()));
+            }
+            Ok(NetworkLease::new(self.0.clone().lock_owned().await))
+        }
+        fn after(&self, _: &str, _: u16, _: &[(String, String)], _: &[u8]) {}
+    }
+
     fn request(url: &str) -> FetchRequest {
         FetchRequest {
             url: url.to_string(),
             timeout: Duration::from_secs(25),
             user_agent: crawl4rs_core::default_user_agent(),
+            network_policy: Some(SharedNetworkPolicy(Arc::new(ExamplePolicy(Arc::new(
+                tokio::sync::Mutex::new(std::time::Instant::now()),
+            ))))),
             ..FetchRequest::default()
         }
     }
 
     #[tokio::test]
     #[ignore]
-    async fn leaves_about_blank_and_reuses_one_chrome() {
+    async fn guarded_navigation_leaves_about_blank_and_disposes_sessions() {
         if find_browser().is_none() {
             return;
         }
@@ -1468,7 +1498,7 @@ mod tests {
             .await
             .expect("second navigation");
         assert!(String::from_utf8_lossy(&second.body).contains("Example Domain"));
-        assert_eq!(pool.len().await, 1);
+        assert_eq!(pool.len().await, 0, "guarded sessions are disposable");
     }
 }
 

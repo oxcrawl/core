@@ -1,0 +1,4000 @@
+{
+  "generated_at_singapore": "2026-11-11T23:59:04.788288+08:00",
+  "method": "Live Crawler HTTP/Browser, bounded 30s/1rps; DOM/screenshot reference; uniform per-page samples. Raw scores retain intentional cleaning misses. Aggregates do not replace per-page acceptance.",
+  "tested_urls": 16,
+  "browser_reference_pages": 13,
+  "browser_aggregate": {
+    "body": {
+      "hits": 111,
+      "total": 115,
+      "rate": 0.9652173913043478
+    },
+    "link_recall": {
+      "hits": 178,
+      "total": 191,
+      "rate": 0.9319371727748691
+    },
+    "link_precision": {
+      "hits": 226,
+      "total": 226,
+      "rate": 1.0
+    },
+    "image_recall": {
+      "hits": 34,
+      "total": 42,
+      "rate": 0.8095238095238095
+    },
+    "image_precision": {
+      "hits": 44,
+      "total": 44,
+      "rate": 1.0
+    },
+    "image_loaded_current_src_recall": {
+      "hits": 12,
+      "total": 12,
+      "rate": 1.0
+    }
+  },
+  "all_per_page_goals_met": false,
+  "same_snapshot_replay": "32 previously saved processor snapshots replayed identically after transport/diagnostic repairs. Acquisition before/after comparisons use separate live requests; causal repairs are verified by deterministic regression tests.",
+  "limitations": [
+    "Image candidate URL precision is not image download or display success. Inline SVG/CSS backgrounds are excluded.",
+    "Wikipedia maintenance/navigation removal keeps several raw recall metrics below goal; no threshold was lowered.",
+    "Snapshots preserve site-supplied duplicated/navigation text. No universal main-content-only policy was enabled.",
+    "Acquisition failures do not establish empty source content. Unknown deadline subcauses remain explicitly unknown.",
+    "Shared worktree has unrelated active changes; compiled source fingerprints identify acquisition versions.",
+    "No production deployment, live regional failover or capacity certification."
+  ],
+  "original_failures": [
+    {
+      "id": "books",
+      "mode": "browser",
+      "error": "robots.txt verification unavailable: robots.txt unavailable io: No buffer space available (os error 105)",
+      "reported_status": 503,
+      "execution": {
+        "acquisition": "not_started",
+        "actual_mode": null,
+        "attempts": [],
+        "delivery": "not_started",
+        "error_stage": "validation_or_policy",
+        "extraction": "not_started",
+        "finished_at_ms": 1794411889676,
+        "parsing": "not_started",
+        "requested_mode": "browser",
+        "started_at_ms": 1794411889676,
+        "upgrade_reason": null
+      },
+      "evidence_directory": "target/quality-live/books/browser"
+    },
+    {
+      "id": "books",
+      "mode": "http",
+      "error": "robots.txt verification unavailable: robots.txt unavailable io: No buffer space available (os error 105)",
+      "reported_status": 503,
+      "execution": {
+        "acquisition": "not_started",
+        "actual_mode": null,
+        "attempts": [],
+        "delivery": "not_started",
+        "error_stage": "validation_or_policy",
+        "extraction": "not_started",
+        "finished_at_ms": 1794411889676,
+        "parsing": "not_started",
+        "requested_mode": "http",
+        "started_at_ms": 1794411889362,
+        "upgrade_reason": null
+      },
+      "evidence_directory": "target/quality-live/books/http"
+    },
+    {
+      "id": "github",
+      "mode": "browser",
+      "error": "policy denied: network task deadline exceeded; retry later",
+      "reported_status": null,
+      "execution": {
+        "acquisition": "failed",
+        "actual_mode": "browser",
+        "attempts": [
+          {
+            "error": null,
+            "final_url": null,
+            "mode": "browser",
+            "status": null,
+            "url": "https://github.com/rust-lang/rust"
+          }
+        ],
+        "delivery": "not_started",
+        "error_stage": "acquisition",
+        "extraction": "not_started",
+        "finished_at_ms": 1794411828917,
+        "parsing": "not_started",
+        "requested_mode": "browser",
+        "started_at_ms": 1794411798914,
+        "upgrade_reason": null
+      },
+      "evidence_directory": "target/quality-live/github/browser"
+    },
+    {
+      "id": "mdn",
+      "mode": "browser",
+      "error": "task timeout while waiting for policy or response; retry later",
+      "reported_status": null,
+      "execution": {
+        "acquisition": "failed",
+        "actual_mode": "browser",
+        "attempts": [
+          {
+            "error": "browser request denied: robots.txt denied https://developer.mozilla.org/api/v1/whoami",
+            "final_url": null,
+            "mode": "browser",
+            "status": null,
+            "url": "https://developer.mozilla.org/en-US/docs/Web/JavaScript/Guide"
+          },
+          {
+            "error": null,
+            "final_url": null,
+            "mode": "browser",
+            "status": null,
+            "url": "https://developer.mozilla.org/en-US/docs/Web/JavaScript/Guide"
+          }
+        ],
+        "delivery": "not_started",
+        "error_stage": "acquisition",
+        "extraction": "not_started",
+        "finished_at_ms": 1794411759822,
+        "parsing": "not_started",
+        "requested_mode": "browser",
+        "started_at_ms": 1794411729821,
+        "upgrade_reason": null
+      },
+      "evidence_directory": "target/quality-live/mdn/browser"
+    },
+    {
+      "id": "nasa",
+      "mode": "browser",
+      "error": "browser request denied: robots.txt unavailable io: No buffer space available (os error 105)",
+      "reported_status": null,
+      "execution": {
+        "acquisition": "failed",
+        "actual_mode": "browser",
+        "attempts": [
+          {
+            "error": "browser request denied: robots.txt unavailable io: No buffer space available (os error 105)",
+            "final_url": null,
+            "mode": "browser",
+            "status": null,
+            "url": "https://www.nasa.gov/news/all-news/"
+          },
+          {
+            "error": "browser request denied: robots.txt unavailable io: No buffer space available (os error 105)",
+            "final_url": null,
+            "mode": "browser",
+            "status": null,
+            "url": "https://www.nasa.gov/news/all-news/"
+          }
+        ],
+        "delivery": "not_started",
+        "error_stage": "acquisition",
+        "extraction": "not_started",
+        "finished_at_ms": 1794411888660,
+        "parsing": "not_started",
+        "requested_mode": "browser",
+        "started_at_ms": 1794411876692,
+        "upgrade_reason": null
+      },
+      "evidence_directory": "target/quality-live/nasa/browser"
+    },
+    {
+      "id": "nasa",
+      "mode": "http",
+      "error": "fetch: cannot decrypt peer's message",
+      "reported_status": null,
+      "execution": {
+        "acquisition": "failed",
+        "actual_mode": "http",
+        "attempts": [
+          {
+            "error": null,
+            "final_url": "https://www.nasa.gov/news/all-news/",
+            "mode": "http",
+            "status": 301,
+            "url": "https://www.nasa.gov/news/all-news/"
+          },
+          {
+            "error": null,
+            "final_url": "https://www.nasa.gov/news/recently-published",
+            "mode": "http",
+            "status": 301,
+            "url": "https://www.nasa.gov/news/recently-published"
+          },
+          {
+            "error": "fetch: received corrupt message of type InvalidContentType",
+            "final_url": null,
+            "mode": "http",
+            "status": null,
+            "url": "https://www.nasa.gov/news/recently-published/"
+          },
+          {
+            "error": null,
+            "final_url": "https://www.nasa.gov/news/all-news/",
+            "mode": "http",
+            "status": 301,
+            "url": "https://www.nasa.gov/news/all-news/"
+          },
+          {
+            "error": null,
+            "final_url": "https://www.nasa.gov/news/recently-published",
+            "mode": "http",
+            "status": 301,
+            "url": "https://www.nasa.gov/news/recently-published"
+          },
+          {
+            "error": "fetch: cannot decrypt peer's message",
+            "final_url": null,
+            "mode": "http",
+            "status": null,
+            "url": "https://www.nasa.gov/news/recently-published/"
+          }
+        ],
+        "delivery": "not_started",
+        "error_stage": "acquisition",
+        "extraction": "not_started",
+        "finished_at_ms": 1794411876691,
+        "parsing": "not_started",
+        "requested_mode": "http",
+        "started_at_ms": 1794411870441,
+        "upgrade_reason": null
+      },
+      "evidence_directory": "target/quality-live/nasa/http"
+    },
+    {
+      "id": "python-blog",
+      "mode": "browser",
+      "error": "browser request denied: robots.txt denied https://analytics.python.org/js/script.hash.outbound-links.js",
+      "reported_status": null,
+      "execution": {
+        "acquisition": "failed",
+        "actual_mode": "browser",
+        "attempts": [
+          {
+            "error": "browser request denied: robots.txt denied https://analytics.python.org/js/script.hash.outbound-links.js",
+            "final_url": null,
+            "mode": "browser",
+            "status": null,
+            "url": "https://blog.python.org/"
+          },
+          {
+            "error": "browser request denied: robots.txt denied https://analytics.python.org/js/script.hash.outbound-links.js",
+            "final_url": null,
+            "mode": "browser",
+            "status": null,
+            "url": "https://blog.python.org/"
+          }
+        ],
+        "delivery": "not_started",
+        "error_stage": "acquisition",
+        "extraction": "not_started",
+        "finished_at_ms": 1794411870441,
+        "parsing": "not_started",
+        "requested_mode": "browser",
+        "started_at_ms": 1794411865279,
+        "upgrade_reason": null
+      },
+      "evidence_directory": "target/quality-live/python-blog/browser"
+    },
+    {
+      "id": "quotes",
+      "mode": "browser",
+      "error": "robots.txt verification unavailable: robots.txt unavailable io: No buffer space available (os error 105)",
+      "reported_status": 503,
+      "execution": {
+        "acquisition": "not_started",
+        "actual_mode": null,
+        "attempts": [],
+        "delivery": "not_started",
+        "error_stage": "validation_or_policy",
+        "extraction": "not_started",
+        "finished_at_ms": 1794411889912,
+        "parsing": "not_started",
+        "requested_mode": "browser",
+        "started_at_ms": 1794411889912,
+        "upgrade_reason": null
+      },
+      "evidence_directory": "target/quality-live/quotes/browser"
+    },
+    {
+      "id": "quotes",
+      "mode": "http",
+      "error": "robots.txt verification unavailable: robots.txt unavailable io: No buffer space available (os error 105)",
+      "reported_status": 503,
+      "execution": {
+        "acquisition": "not_started",
+        "actual_mode": null,
+        "attempts": [],
+        "delivery": "not_started",
+        "error_stage": "validation_or_policy",
+        "extraction": "not_started",
+        "finished_at_ms": 1794411889912,
+        "parsing": "not_started",
+        "requested_mode": "http",
+        "started_at_ms": 1794411889676,
+        "upgrade_reason": null
+      },
+      "evidence_directory": "target/quality-live/quotes/http"
+    },
+    {
+      "id": "quotes-js",
+      "mode": "auto",
+      "error": "robots.txt verification unavailable: robots.txt unavailable io: No buffer space available (os error 105)",
+      "reported_status": 503,
+      "execution": {
+        "acquisition": "not_started",
+        "actual_mode": null,
+        "attempts": [],
+        "delivery": "not_started",
+        "error_stage": "validation_or_policy",
+        "extraction": "not_started",
+        "finished_at_ms": 1794411889913,
+        "parsing": "not_started",
+        "requested_mode": "auto",
+        "started_at_ms": 1794411889913,
+        "upgrade_reason": null
+      },
+      "evidence_directory": "target/quality-live/quotes-js/auto"
+    },
+    {
+      "id": "quotes-js",
+      "mode": "browser",
+      "error": "robots.txt verification unavailable: robots.txt unavailable io: No buffer space available (os error 105)",
+      "reported_status": 503,
+      "execution": {
+        "acquisition": "not_started",
+        "actual_mode": null,
+        "attempts": [],
+        "delivery": "not_started",
+        "error_stage": "validation_or_policy",
+        "extraction": "not_started",
+        "finished_at_ms": 1794411889913,
+        "parsing": "not_started",
+        "requested_mode": "browser",
+        "started_at_ms": 1794411889913,
+        "upgrade_reason": null
+      },
+      "evidence_directory": "target/quality-live/quotes-js/browser"
+    },
+    {
+      "id": "quotes-js",
+      "mode": "http",
+      "error": "robots.txt verification unavailable: robots.txt unavailable io: No buffer space available (os error 105)",
+      "reported_status": 503,
+      "execution": {
+        "acquisition": "not_started",
+        "actual_mode": null,
+        "attempts": [],
+        "delivery": "not_started",
+        "error_stage": "validation_or_policy",
+        "extraction": "not_started",
+        "finished_at_ms": 1794411889912,
+        "parsing": "not_started",
+        "requested_mode": "http",
+        "started_at_ms": 1794411889912,
+        "upgrade_reason": null
+      },
+      "evidence_directory": "target/quality-live/quotes-js/http"
+    },
+    {
+      "id": "unsplash",
+      "mode": "auto",
+      "error": "robots.txt verification unavailable: robots.txt unavailable io: No buffer space available (os error 105)",
+      "reported_status": 503,
+      "execution": {
+        "acquisition": "not_started",
+        "actual_mode": null,
+        "attempts": [],
+        "delivery": "not_started",
+        "error_stage": "validation_or_policy",
+        "extraction": "not_started",
+        "finished_at_ms": 1794411889362,
+        "parsing": "not_started",
+        "requested_mode": "auto",
+        "started_at_ms": 1794411889362,
+        "upgrade_reason": null
+      },
+      "evidence_directory": "target/quality-live/unsplash/auto"
+    },
+    {
+      "id": "unsplash",
+      "mode": "browser",
+      "error": "robots.txt verification unavailable: robots.txt unavailable io: No buffer space available (os error 105)",
+      "reported_status": 503,
+      "execution": {
+        "acquisition": "not_started",
+        "actual_mode": null,
+        "attempts": [],
+        "delivery": "not_started",
+        "error_stage": "validation_or_policy",
+        "extraction": "not_started",
+        "finished_at_ms": 1794411889362,
+        "parsing": "not_started",
+        "requested_mode": "browser",
+        "started_at_ms": 1794411889362,
+        "upgrade_reason": null
+      },
+      "evidence_directory": "target/quality-live/unsplash/browser"
+    },
+    {
+      "id": "unsplash",
+      "mode": "http",
+      "error": "robots.txt verification unavailable: robots.txt unavailable io: No buffer space available (os error 105)",
+      "reported_status": 503,
+      "execution": {
+        "acquisition": "not_started",
+        "actual_mode": null,
+        "attempts": [],
+        "delivery": "not_started",
+        "error_stage": "validation_or_policy",
+        "extraction": "not_started",
+        "finished_at_ms": 1794411889361,
+        "parsing": "not_started",
+        "requested_mode": "http",
+        "started_at_ms": 1794411888661,
+        "upgrade_reason": null
+      },
+      "evidence_directory": "target/quality-live/unsplash/http"
+    },
+    {
+      "id": "wiki-en",
+      "mode": "browser",
+      "error": "browser request denied: robots.txt denied https://en.wikipedia.org/w/skins/Vector/resources/skins.vector.styles/images/arrow-down-progressive.svg?5cd6d",
+      "reported_status": null,
+      "execution": {
+        "acquisition": "failed",
+        "actual_mode": "browser",
+        "attempts": [
+          {
+            "error": "browser request denied: robots.txt denied https://en.wikipedia.org/w/skins/Vector/resources/skins.vector.styles/images/arrow-down-progressive.svg?5cd6d",
+            "final_url": null,
+            "mode": "browser",
+            "status": null,
+            "url": "https://en.wikipedia.org/wiki/Web_scraping"
+          },
+          {
+            "error": "browser request denied: robots.txt denied https://en.wikipedia.org/w/skins/Vector/resources/skins.vector.styles/images/arrow-down-progressive.svg?5cd6d",
+            "final_url": null,
+            "mode": "browser",
+            "status": null,
+            "url": "https://en.wikipedia.org/wiki/Web_scraping"
+          }
+        ],
+        "delivery": "not_started",
+        "error_stage": "acquisition",
+        "extraction": "not_started",
+        "finished_at_ms": 1794411839017,
+        "parsing": "not_started",
+        "requested_mode": "browser",
+        "started_at_ms": 1794411830919,
+        "upgrade_reason": null
+      },
+      "evidence_directory": "target/quality-live/wiki-en/browser"
+    },
+    {
+      "id": "wiki-ja",
+      "mode": "browser",
+      "error": "browser request denied: robots.txt denied https://ja.wikipedia.org/w/skins/Vector/resources/skins.vector.styles/images/arrow-down-progressive.svg?5cd6d",
+      "reported_status": null,
+      "execution": {
+        "acquisition": "failed",
+        "actual_mode": "browser",
+        "attempts": [
+          {
+            "error": "browser request denied: robots.txt denied https://ja.wikipedia.org/w/skins/Vector/resources/skins.vector.styles/images/arrow-down-progressive.svg?5cd6d",
+            "final_url": null,
+            "mode": "browser",
+            "status": null,
+            "url": "https://ja.wikipedia.org/wiki/ウェブスクレイピング"
+          },
+          {
+            "error": "browser request denied: robots.txt denied https://ja.wikipedia.org/w/skins/Vector/resources/skins.vector.styles/images/arrow-down-progressive.svg?5cd6d",
+            "final_url": null,
+            "mode": "browser",
+            "status": null,
+            "url": "https://ja.wikipedia.org/wiki/ウェブスクレイピング"
+          }
+        ],
+        "delivery": "not_started",
+        "error_stage": "acquisition",
+        "extraction": "not_started",
+        "finished_at_ms": 1794411863937,
+        "parsing": "not_started",
+        "requested_mode": "browser",
+        "started_at_ms": 1794411853120,
+        "upgrade_reason": null
+      },
+      "evidence_directory": "target/quality-live/wiki-ja/browser"
+    },
+    {
+      "id": "wiki-zh",
+      "mode": "browser",
+      "error": "browser request denied: robots.txt denied https://zh.wikipedia.org/w/skins/Vector/resources/skins.vector.styles/images/arrow-down-progressive.svg?5cd6d",
+      "reported_status": null,
+      "execution": {
+        "acquisition": "failed",
+        "actual_mode": "browser",
+        "attempts": [
+          {
+            "error": "browser request denied: robots.txt denied https://zh.wikipedia.org/w/skins/Vector/resources/skins.vector.styles/images/arrow-down-progressive.svg?5cd6d",
+            "final_url": null,
+            "mode": "browser",
+            "status": null,
+            "url": "https://zh.wikipedia.org/wiki/网络爬虫"
+          },
+          {
+            "error": "browser request denied: robots.txt denied https://zh.wikipedia.org/w/skins/Vector/resources/skins.vector.styles/images/arrow-down-progressive.svg?5cd6d",
+            "final_url": null,
+            "mode": "browser",
+            "status": null,
+            "url": "https://zh.wikipedia.org/wiki/网络爬虫"
+          }
+        ],
+        "delivery": "not_started",
+        "error_stage": "acquisition",
+        "extraction": "not_started",
+        "finished_at_ms": 1794411851275,
+        "parsing": "not_started",
+        "requested_mode": "browser",
+        "started_at_ms": 1794411840955,
+        "upgrade_reason": null
+      },
+      "evidence_directory": "target/quality-live/wiki-zh/browser"
+    }
+  ],
+  "pages": [
+    {
+      "id": "books",
+      "mode": "browser",
+      "success": false,
+      "url": "https://books.toscrape.com/",
+      "final_url": "",
+      "status": null,
+      "error": "policy denied: page deadline expired (budget=30000ms, stage=acquisition, mode=browser, attempts=1); last attempt: browser https://books.toscrape.com/; no completed transport error was recorded before cancellation",
+      "evaluated": false,
+      "metrics": {},
+      "below_goal": [],
+      "note": "HTTP succeeds, but browser exceeds the fixed 30s page budget. No completed browser transport error proves a more specific cause; no rendered baseline is claimed.",
+      "diagnostic": {
+        "requested_url": "https://books.toscrape.com/",
+        "final_url": null,
+        "success": false,
+        "category": "deadline",
+        "stage": "acquisition",
+        "reason": "policy denied: page deadline expired (budget=30000ms, stage=acquisition, mode=browser, attempts=1); last attempt: browser https://books.toscrape.com/; no completed transport error was recorded before cancellation",
+        "no_markdown_reason": "policy denied: page deadline expired (budget=30000ms, stage=acquisition, mode=browser, attempts=1); last attempt: browser https://books.toscrape.com/; no completed transport error was recorded before cancellation",
+        "reported_status": null,
+        "status_note": "Reported status may be a synthetic policy response; upstream status is only established by completed attempts or captured responses.",
+        "elapsed_ms": 30003,
+        "requested_mode": "browser",
+        "actual_mode": "browser",
+        "upgrade_reason": null,
+        "attempts": [
+          {
+            "error": null,
+            "final_url": null,
+            "mode": "browser",
+            "status": null,
+            "url": "https://books.toscrape.com/"
+          }
+        ],
+        "captured_responses": [],
+        "html_bytes_returned": 0,
+        "markdown_characters": 0,
+        "quality": null,
+        "uncertainty": "No completed upstream response is available; do not infer an HTTP status or a specific DNS/TLS cause from a deadline alone.",
+        "id": "books",
+        "mode": "browser"
+      },
+      "blocked_subresources": [],
+      "evidence_directory": "target/quality-final/books/browser",
+      "compiled_sources": {
+        "browser": 11858257899549954247,
+        "engine": 14347348966994189750,
+        "html": 14360144671618422363,
+        "pipeline": 1082283173156204338,
+        "reference": 6543807042989753763
+      }
+    },
+    {
+      "id": "books",
+      "mode": "http",
+      "success": true,
+      "url": "https://books.toscrape.com/",
+      "final_url": "https://books.toscrape.com/",
+      "status": 200,
+      "error": "",
+      "evaluated": false,
+      "metrics": {},
+      "below_goal": [],
+      "note": "HTTP succeeds, but browser exceeds the fixed 30s page budget. No completed browser transport error proves a more specific cause; no rendered baseline is claimed.",
+      "diagnostic": {
+        "requested_url": "https://books.toscrape.com/",
+        "final_url": "https://books.toscrape.com/",
+        "success": true,
+        "category": "acquired",
+        "stage": "complete",
+        "reason": "Acquisition completed; extraction quality is evaluated separately.",
+        "no_markdown_reason": null,
+        "reported_status": 200,
+        "status_note": "Reported status may be a synthetic policy response; upstream status is only established by completed attempts or captured responses.",
+        "elapsed_ms": 1581,
+        "requested_mode": "http",
+        "actual_mode": "http",
+        "upgrade_reason": null,
+        "attempts": [
+          {
+            "error": null,
+            "final_url": "https://books.toscrape.com/",
+            "mode": "http",
+            "status": 200,
+            "url": "https://books.toscrape.com/"
+          }
+        ],
+        "captured_responses": [
+          {
+            "body_hash": 12361746678763506060,
+            "bytes": 51294,
+            "final_url": "https://books.toscrape.com/",
+            "lane": "http",
+            "requested": "https://books.toscrape.com/",
+            "status": 200,
+            "truncated": false,
+            "unix_seconds": 1794412413,
+            "url": "https://books.toscrape.com/"
+          }
+        ],
+        "html_bytes_returned": 51294,
+        "markdown_characters": 13453,
+        "quality": {
+          "decoding_errors": false,
+          "encoding": "UTF-8",
+          "encoding_source": "meta",
+          "input_format": "html",
+          "replacement_characters": 0,
+          "truncated": false,
+          "warnings": []
+        },
+        "uncertainty": null,
+        "id": "books",
+        "mode": "http"
+      },
+      "blocked_subresources": [],
+      "evidence_directory": "target/quality-final/books/http",
+      "compiled_sources": {
+        "browser": 11858257899549954247,
+        "engine": 14347348966994189750,
+        "html": 14360144671618422363,
+        "pipeline": 1082283173156204338,
+        "reference": 6543807042989753763
+      }
+    },
+    {
+      "id": "books-detail",
+      "mode": "browser",
+      "success": true,
+      "url": "https://books.toscrape.com/catalogue/a-light-in-the-attic_1000/index.html",
+      "final_url": "https://books.toscrape.com/catalogue/a-light-in-the-attic_1000/index.html",
+      "status": 200,
+      "error": "",
+      "evaluated": true,
+      "title_match": true,
+      "body_order_preserved": true,
+      "metrics": {
+        "body": {
+          "hits": 1,
+          "total": 1,
+          "rate": 1.0
+        },
+        "link_recall": {
+          "hits": 0,
+          "total": 0,
+          "rate": null
+        },
+        "link_precision": {
+          "hits": 3,
+          "total": 3,
+          "rate": 1.0
+        },
+        "image_recall": {
+          "hits": 1,
+          "total": 1,
+          "rate": 1.0
+        },
+        "image_precision": {
+          "hits": 1,
+          "total": 1,
+          "rate": 1.0
+        },
+        "image_loaded_current_src_recall": {
+          "hits": 1,
+          "total": 1,
+          "rate": 1.0
+        }
+      },
+      "below_goal": [],
+      "note": "The source itself contains a repeated description/expansion fragment; source text is retained. One sampled cover is loaded and extracted.",
+      "diagnostic": {
+        "requested_url": "https://books.toscrape.com/catalogue/a-light-in-the-attic_1000/index.html",
+        "final_url": "https://books.toscrape.com/catalogue/a-light-in-the-attic_1000/index.html",
+        "success": true,
+        "category": "acquired",
+        "stage": "complete",
+        "reason": "Acquisition completed; extraction quality is evaluated separately.",
+        "no_markdown_reason": null,
+        "reported_status": 200,
+        "status_note": "Reported status may be a synthetic policy response; upstream status is only established by completed attempts or captured responses.",
+        "elapsed_ms": 11438,
+        "requested_mode": "browser",
+        "actual_mode": "browser",
+        "upgrade_reason": null,
+        "attempts": [
+          {
+            "error": null,
+            "final_url": "https://books.toscrape.com/catalogue/a-light-in-the-attic_1000/index.html",
+            "mode": "browser",
+            "status": 200,
+            "url": "https://books.toscrape.com/catalogue/a-light-in-the-attic_1000/index.html"
+          }
+        ],
+        "captured_responses": [
+          {
+            "body_hash": 4974371522297795415,
+            "bytes": 9022,
+            "final_url": "https://books.toscrape.com/catalogue/a-light-in-the-attic_1000/index.html",
+            "lane": "browser",
+            "requested": "https://books.toscrape.com/catalogue/a-light-in-the-attic_1000/index.html",
+            "status": 200,
+            "truncated": false,
+            "unix_seconds": 1794412528,
+            "url": "https://books.toscrape.com/catalogue/a-light-in-the-attic_1000/index.html"
+          }
+        ],
+        "html_bytes_returned": 9022,
+        "markdown_characters": 1922,
+        "quality": {
+          "decoding_errors": false,
+          "encoding": "UTF-8",
+          "encoding_source": "meta",
+          "input_format": "html",
+          "replacement_characters": 0,
+          "truncated": false,
+          "warnings": []
+        },
+        "uncertainty": null,
+        "id": "books-detail",
+        "mode": "browser"
+      },
+      "blocked_subresources": [],
+      "evidence_directory": "target/quality-final/books-detail/browser",
+      "compiled_sources": {
+        "browser": 11858257899549954247,
+        "engine": 14347348966994189750,
+        "html": 14360144671618422363,
+        "pipeline": 1082283173156204338,
+        "reference": 6543807042989753763
+      }
+    },
+    {
+      "id": "books-detail",
+      "mode": "http",
+      "success": true,
+      "url": "https://books.toscrape.com/catalogue/a-light-in-the-attic_1000/index.html",
+      "final_url": "https://books.toscrape.com/catalogue/a-light-in-the-attic_1000/index.html",
+      "status": 200,
+      "error": "",
+      "evaluated": true,
+      "title_match": true,
+      "body_order_preserved": true,
+      "metrics": {
+        "body": {
+          "hits": 1,
+          "total": 1,
+          "rate": 1.0
+        },
+        "link_recall": {
+          "hits": 0,
+          "total": 0,
+          "rate": null
+        },
+        "link_precision": {
+          "hits": 3,
+          "total": 3,
+          "rate": 1.0
+        },
+        "image_recall": {
+          "hits": 1,
+          "total": 1,
+          "rate": 1.0
+        },
+        "image_precision": {
+          "hits": 1,
+          "total": 1,
+          "rate": 1.0
+        },
+        "image_loaded_current_src_recall": {
+          "hits": 1,
+          "total": 1,
+          "rate": 1.0
+        }
+      },
+      "below_goal": [],
+      "note": "The source itself contains a repeated description/expansion fragment; source text is retained. One sampled cover is loaded and extracted.",
+      "diagnostic": {
+        "requested_url": "https://books.toscrape.com/catalogue/a-light-in-the-attic_1000/index.html",
+        "final_url": "https://books.toscrape.com/catalogue/a-light-in-the-attic_1000/index.html",
+        "success": true,
+        "category": "acquired",
+        "stage": "complete",
+        "reason": "Acquisition completed; extraction quality is evaluated separately.",
+        "no_markdown_reason": null,
+        "reported_status": 200,
+        "status_note": "Reported status may be a synthetic policy response; upstream status is only established by completed attempts or captured responses.",
+        "elapsed_ms": 1457,
+        "requested_mode": "http",
+        "actual_mode": "http",
+        "upgrade_reason": null,
+        "attempts": [
+          {
+            "error": null,
+            "final_url": "https://books.toscrape.com/catalogue/a-light-in-the-attic_1000/index.html",
+            "mode": "http",
+            "status": 200,
+            "url": "https://books.toscrape.com/catalogue/a-light-in-the-attic_1000/index.html"
+          }
+        ],
+        "captured_responses": [
+          {
+            "body_hash": 3624054016943176866,
+            "bytes": 9279,
+            "final_url": "https://books.toscrape.com/catalogue/a-light-in-the-attic_1000/index.html",
+            "lane": "http",
+            "requested": "https://books.toscrape.com/catalogue/a-light-in-the-attic_1000/index.html",
+            "status": 200,
+            "truncated": false,
+            "unix_seconds": 1794412517,
+            "url": "https://books.toscrape.com/catalogue/a-light-in-the-attic_1000/index.html"
+          }
+        ],
+        "html_bytes_returned": 9279,
+        "markdown_characters": 1922,
+        "quality": {
+          "decoding_errors": false,
+          "encoding": "UTF-8",
+          "encoding_source": "meta",
+          "input_format": "html",
+          "replacement_characters": 0,
+          "truncated": false,
+          "warnings": []
+        },
+        "uncertainty": null,
+        "id": "books-detail",
+        "mode": "http"
+      },
+      "blocked_subresources": [],
+      "evidence_directory": "target/quality-final/books-detail/http",
+      "compiled_sources": {
+        "browser": 11858257899549954247,
+        "engine": 14347348966994189750,
+        "html": 14360144671618422363,
+        "pipeline": 1082283173156204338,
+        "reference": 6543807042989753763
+      }
+    },
+    {
+      "id": "books-travel",
+      "mode": "browser",
+      "success": true,
+      "url": "https://books.toscrape.com/catalogue/category/books/travel_2/index.html",
+      "final_url": "https://books.toscrape.com/catalogue/category/books/travel_2/index.html",
+      "status": 200,
+      "error": "",
+      "evaluated": true,
+      "title_match": true,
+      "body_order_preserved": true,
+      "metrics": {
+        "body": {
+          "hits": 10,
+          "total": 10,
+          "rate": 1.0
+        },
+        "link_recall": {
+          "hits": 20,
+          "total": 20,
+          "rate": 1.0
+        },
+        "link_precision": {
+          "hits": 20,
+          "total": 20,
+          "rate": 1.0
+        },
+        "image_recall": {
+          "hits": 11,
+          "total": 11,
+          "rate": 1.0
+        },
+        "image_precision": {
+          "hits": 11,
+          "total": 11,
+          "rate": 1.0
+        },
+        "image_loaded_current_src_recall": {
+          "hits": 11,
+          "total": 11,
+          "rate": 1.0
+        }
+      },
+      "below_goal": [],
+      "note": "All eleven sampled covers are loaded and extracted; screenshot confirms the visible first-row covers.",
+      "diagnostic": {
+        "requested_url": "https://books.toscrape.com/catalogue/category/books/travel_2/index.html",
+        "final_url": "https://books.toscrape.com/catalogue/category/books/travel_2/index.html",
+        "success": true,
+        "category": "acquired",
+        "stage": "complete",
+        "reason": "Acquisition completed; extraction quality is evaluated separately.",
+        "no_markdown_reason": null,
+        "reported_status": 200,
+        "status_note": "Reported status may be a synthetic policy response; upstream status is only established by completed attempts or captured responses.",
+        "elapsed_ms": 23556,
+        "requested_mode": "browser",
+        "actual_mode": "browser",
+        "upgrade_reason": null,
+        "attempts": [
+          {
+            "error": null,
+            "final_url": "https://books.toscrape.com/catalogue/category/books/travel_2/index.html",
+            "mode": "browser",
+            "status": 200,
+            "url": "https://books.toscrape.com/catalogue/category/books/travel_2/index.html"
+          }
+        ],
+        "captured_responses": [
+          {
+            "body_hash": 2587838597994517900,
+            "bytes": 36758,
+            "final_url": "https://books.toscrape.com/catalogue/category/books/travel_2/index.html",
+            "lane": "browser",
+            "requested": "https://books.toscrape.com/catalogue/category/books/travel_2/index.html",
+            "status": 200,
+            "truncated": false,
+            "unix_seconds": 1794412650,
+            "url": "https://books.toscrape.com/catalogue/category/books/travel_2/index.html"
+          }
+        ],
+        "html_bytes_returned": 36758,
+        "markdown_characters": 10116,
+        "quality": {
+          "decoding_errors": false,
+          "encoding": "UTF-8",
+          "encoding_source": "meta",
+          "input_format": "html",
+          "replacement_characters": 0,
+          "truncated": false,
+          "warnings": []
+        },
+        "uncertainty": null,
+        "id": "books-travel",
+        "mode": "browser"
+      },
+      "blocked_subresources": [],
+      "evidence_directory": "target/quality-latest/books-travel/browser",
+      "compiled_sources": {
+        "browser": 14004252822684170622,
+        "engine": 14347348966994189750,
+        "html": 14360144671618422363,
+        "pipeline": 1082283173156204338,
+        "reference": 6543807042989753763
+      }
+    },
+    {
+      "id": "books-travel",
+      "mode": "http",
+      "success": true,
+      "url": "https://books.toscrape.com/catalogue/category/books/travel_2/index.html",
+      "final_url": "https://books.toscrape.com/catalogue/category/books/travel_2/index.html",
+      "status": 200,
+      "error": "",
+      "evaluated": true,
+      "title_match": true,
+      "body_order_preserved": true,
+      "metrics": {
+        "body": {
+          "hits": 10,
+          "total": 10,
+          "rate": 1.0
+        },
+        "link_recall": {
+          "hits": 20,
+          "total": 20,
+          "rate": 1.0
+        },
+        "link_precision": {
+          "hits": 20,
+          "total": 20,
+          "rate": 1.0
+        },
+        "image_recall": {
+          "hits": 11,
+          "total": 11,
+          "rate": 1.0
+        },
+        "image_precision": {
+          "hits": 11,
+          "total": 11,
+          "rate": 1.0
+        },
+        "image_loaded_current_src_recall": {
+          "hits": 11,
+          "total": 11,
+          "rate": 1.0
+        }
+      },
+      "below_goal": [],
+      "note": "All eleven sampled covers are loaded and extracted; screenshot confirms the visible first-row covers.",
+      "diagnostic": {
+        "requested_url": "https://books.toscrape.com/catalogue/category/books/travel_2/index.html",
+        "final_url": "https://books.toscrape.com/catalogue/category/books/travel_2/index.html",
+        "success": true,
+        "category": "acquired",
+        "stage": "complete",
+        "reason": "Acquisition completed; extraction quality is evaluated separately.",
+        "no_markdown_reason": null,
+        "reported_status": 200,
+        "status_note": "Reported status may be a synthetic policy response; upstream status is only established by completed attempts or captured responses.",
+        "elapsed_ms": 2040,
+        "requested_mode": "http",
+        "actual_mode": "http",
+        "upgrade_reason": null,
+        "attempts": [
+          {
+            "error": null,
+            "final_url": "https://books.toscrape.com/catalogue/category/books/travel_2/index.html",
+            "mode": "http",
+            "status": 200,
+            "url": "https://books.toscrape.com/catalogue/category/books/travel_2/index.html"
+          }
+        ],
+        "captured_responses": [
+          {
+            "body_hash": 14890477445748509276,
+            "bytes": 37009,
+            "final_url": "https://books.toscrape.com/catalogue/category/books/travel_2/index.html",
+            "lane": "http",
+            "requested": "https://books.toscrape.com/catalogue/category/books/travel_2/index.html",
+            "status": 200,
+            "truncated": false,
+            "unix_seconds": 1794412626,
+            "url": "https://books.toscrape.com/catalogue/category/books/travel_2/index.html"
+          }
+        ],
+        "html_bytes_returned": 37009,
+        "markdown_characters": 10116,
+        "quality": {
+          "decoding_errors": false,
+          "encoding": "UTF-8",
+          "encoding_source": "meta",
+          "input_format": "html",
+          "replacement_characters": 0,
+          "truncated": false,
+          "warnings": []
+        },
+        "uncertainty": null,
+        "id": "books-travel",
+        "mode": "http"
+      },
+      "blocked_subresources": [],
+      "evidence_directory": "target/quality-latest/books-travel/http",
+      "compiled_sources": {
+        "browser": 14004252822684170622,
+        "engine": 14347348966994189750,
+        "html": 14360144671618422363,
+        "pipeline": 1082283173156204338,
+        "reference": 6543807042989753763
+      }
+    },
+    {
+      "id": "github",
+      "mode": "browser",
+      "success": false,
+      "url": "https://github.com/rust-lang/rust",
+      "final_url": "",
+      "status": null,
+      "error": "policy denied: page deadline expired (budget=30000ms, stage=acquisition, mode=browser, attempts=1); last attempt: browser https://github.com/rust-lang/rust; no completed transport error was recorded before cancellation",
+      "evaluated": false,
+      "metrics": {},
+      "below_goal": [],
+      "note": "HTTP succeeds, but browser exceeds the fixed 30s page budget. No completed browser transport error proves a more specific cause; no rendered baseline is claimed.",
+      "diagnostic": {
+        "requested_url": "https://github.com/rust-lang/rust",
+        "final_url": null,
+        "success": false,
+        "category": "deadline",
+        "stage": "acquisition",
+        "reason": "policy denied: page deadline expired (budget=30000ms, stage=acquisition, mode=browser, attempts=1); last attempt: browser https://github.com/rust-lang/rust; no completed transport error was recorded before cancellation",
+        "no_markdown_reason": "policy denied: page deadline expired (budget=30000ms, stage=acquisition, mode=browser, attempts=1); last attempt: browser https://github.com/rust-lang/rust; no completed transport error was recorded before cancellation",
+        "reported_status": null,
+        "status_note": "Reported status may be a synthetic policy response; upstream status is only established by completed attempts or captured responses.",
+        "elapsed_ms": 30003,
+        "requested_mode": "browser",
+        "actual_mode": "browser",
+        "upgrade_reason": null,
+        "attempts": [
+          {
+            "error": null,
+            "final_url": null,
+            "mode": "browser",
+            "status": null,
+            "url": "https://github.com/rust-lang/rust"
+          }
+        ],
+        "captured_responses": [],
+        "html_bytes_returned": 0,
+        "markdown_characters": 0,
+        "quality": null,
+        "uncertainty": "No completed upstream response is available; do not infer an HTTP status or a specific DNS/TLS cause from a deadline alone.",
+        "id": "github",
+        "mode": "browser"
+      },
+      "blocked_subresources": [],
+      "evidence_directory": "target/quality-final/github/browser",
+      "compiled_sources": {
+        "browser": 11858257899549954247,
+        "engine": 14347348966994189750,
+        "html": 14360144671618422363,
+        "pipeline": 1082283173156204338,
+        "reference": 6543807042989753763
+      }
+    },
+    {
+      "id": "github",
+      "mode": "http",
+      "success": true,
+      "url": "https://github.com/rust-lang/rust",
+      "final_url": "https://github.com/rust-lang/rust",
+      "status": 200,
+      "error": "",
+      "evaluated": false,
+      "metrics": {},
+      "below_goal": [],
+      "note": "HTTP succeeds, but browser exceeds the fixed 30s page budget. No completed browser transport error proves a more specific cause; no rendered baseline is claimed.",
+      "diagnostic": {
+        "requested_url": "https://github.com/rust-lang/rust",
+        "final_url": "https://github.com/rust-lang/rust",
+        "success": true,
+        "category": "acquired",
+        "stage": "complete",
+        "reason": "Acquisition completed; extraction quality is evaluated separately.",
+        "no_markdown_reason": null,
+        "reported_status": 200,
+        "status_note": "Reported status may be a synthetic policy response; upstream status is only established by completed attempts or captured responses.",
+        "elapsed_ms": 2243,
+        "requested_mode": "http",
+        "actual_mode": "http",
+        "upgrade_reason": null,
+        "attempts": [
+          {
+            "error": null,
+            "final_url": "https://github.com/rust-lang/rust",
+            "mode": "http",
+            "status": 200,
+            "url": "https://github.com/rust-lang/rust"
+          }
+        ],
+        "captured_responses": [
+          {
+            "body_hash": 588188484883649791,
+            "bytes": 320658,
+            "final_url": "https://github.com/rust-lang/rust",
+            "lane": "http",
+            "requested": "https://github.com/rust-lang/rust",
+            "status": 200,
+            "truncated": false,
+            "unix_seconds": 1794412341,
+            "url": "https://github.com/rust-lang/rust"
+          }
+        ],
+        "html_bytes_returned": 320658,
+        "markdown_characters": 5668,
+        "quality": {
+          "decoding_errors": false,
+          "encoding": "UTF-8",
+          "encoding_source": "http",
+          "input_format": "html",
+          "replacement_characters": 0,
+          "truncated": false,
+          "warnings": []
+        },
+        "uncertainty": null,
+        "id": "github",
+        "mode": "http"
+      },
+      "blocked_subresources": [],
+      "evidence_directory": "target/quality-final/github/http",
+      "compiled_sources": {
+        "browser": 11858257899549954247,
+        "engine": 14347348966994189750,
+        "html": 14360144671618422363,
+        "pipeline": 1082283173156204338,
+        "reference": 6543807042989753763
+      }
+    },
+    {
+      "id": "mdn",
+      "mode": "browser",
+      "success": true,
+      "url": "https://developer.mozilla.org/en-US/docs/Web/JavaScript/Guide",
+      "final_url": "https://developer.mozilla.org/en-US/docs/Web/JavaScript/Guide",
+      "status": 200,
+      "error": "",
+      "evaluated": true,
+      "title_match": true,
+      "body_order_preserved": true,
+      "metrics": {
+        "body": {
+          "hits": 10,
+          "total": 10,
+          "rate": 1.0
+        },
+        "link_recall": {
+          "hits": 20,
+          "total": 20,
+          "rate": 1.0
+        },
+        "link_precision": {
+          "hits": 20,
+          "total": 20,
+          "rate": 1.0
+        },
+        "image_recall": {
+          "hits": 0,
+          "total": 0,
+          "rate": null
+        },
+        "image_precision": {
+          "hits": 0,
+          "total": 0,
+          "rate": null
+        },
+        "image_loaded_current_src_recall": {
+          "hits": 0,
+          "total": 0,
+          "rate": null
+        }
+      },
+      "below_goal": [],
+      "note": "Repeated chapter labels also occur in source sidebars/in-page navigation. Default output retains some navigation; measured block counts do not imply newly generated duplication.",
+      "diagnostic": {
+        "requested_url": "https://developer.mozilla.org/en-US/docs/Web/JavaScript/Guide",
+        "final_url": "https://developer.mozilla.org/en-US/docs/Web/JavaScript/Guide",
+        "success": true,
+        "category": "acquired",
+        "stage": "complete",
+        "reason": "Acquisition completed; extraction quality is evaluated separately.",
+        "no_markdown_reason": null,
+        "reported_status": 200,
+        "status_note": "Reported status may be a synthetic policy response; upstream status is only established by completed attempts or captured responses.",
+        "elapsed_ms": 23807,
+        "requested_mode": "browser",
+        "actual_mode": "browser",
+        "upgrade_reason": null,
+        "attempts": [
+          {
+            "error": null,
+            "final_url": "https://developer.mozilla.org/en-US/docs/Web/JavaScript/Guide",
+            "mode": "browser",
+            "status": 200,
+            "url": "https://developer.mozilla.org/en-US/docs/Web/JavaScript/Guide"
+          }
+        ],
+        "captured_responses": [
+          {
+            "body_hash": 2217606697015387348,
+            "bytes": 128511,
+            "final_url": "https://developer.mozilla.org/en-US/docs/Web/JavaScript/Guide",
+            "lane": "browser",
+            "requested": "https://developer.mozilla.org/en-US/docs/Web/JavaScript/Guide",
+            "status": 200,
+            "truncated": false,
+            "unix_seconds": 1794412316,
+            "url": "https://developer.mozilla.org/en-US/docs/Web/JavaScript/Guide"
+          }
+        ],
+        "html_bytes_returned": 128511,
+        "markdown_characters": 83918,
+        "quality": {
+          "decoding_errors": false,
+          "encoding": "UTF-8",
+          "encoding_source": "meta",
+          "input_format": "html",
+          "replacement_characters": 0,
+          "truncated": false,
+          "warnings": []
+        },
+        "uncertainty": null,
+        "id": "mdn",
+        "mode": "browser"
+      },
+      "blocked_subresources": [
+        {
+          "reason": "robots.txt denied https://developer.mozilla.org/api/v1/whoami",
+          "type": "policy_denied_subresource",
+          "url": "https://developer.mozilla.org/api/v1/whoami"
+        }
+      ],
+      "evidence_directory": "target/quality-final/mdn/browser",
+      "compiled_sources": {
+        "browser": 11858257899549954247,
+        "engine": 14347348966994189750,
+        "html": 14360144671618422363,
+        "pipeline": 1082283173156204338,
+        "reference": 6543807042989753763
+      }
+    },
+    {
+      "id": "mdn",
+      "mode": "http",
+      "success": true,
+      "url": "https://developer.mozilla.org/en-US/docs/Web/JavaScript/Guide",
+      "final_url": "https://developer.mozilla.org/en-US/docs/Web/JavaScript/Guide",
+      "status": 200,
+      "error": "",
+      "evaluated": true,
+      "title_match": true,
+      "body_order_preserved": true,
+      "metrics": {
+        "body": {
+          "hits": 10,
+          "total": 10,
+          "rate": 1.0
+        },
+        "link_recall": {
+          "hits": 20,
+          "total": 20,
+          "rate": 1.0
+        },
+        "link_precision": {
+          "hits": 20,
+          "total": 20,
+          "rate": 1.0
+        },
+        "image_recall": {
+          "hits": 0,
+          "total": 0,
+          "rate": null
+        },
+        "image_precision": {
+          "hits": 0,
+          "total": 0,
+          "rate": null
+        },
+        "image_loaded_current_src_recall": {
+          "hits": 0,
+          "total": 0,
+          "rate": null
+        }
+      },
+      "below_goal": [],
+      "note": "Repeated chapter labels also occur in source sidebars/in-page navigation. Default output retains some navigation; measured block counts do not imply newly generated duplication.",
+      "diagnostic": {
+        "requested_url": "https://developer.mozilla.org/en-US/docs/Web/JavaScript/Guide",
+        "final_url": "https://developer.mozilla.org/en-US/docs/Web/JavaScript/Guide",
+        "success": true,
+        "category": "tls",
+        "stage": "complete",
+        "reason": "Acquisition completed; extraction quality is evaluated separately.",
+        "no_markdown_reason": null,
+        "reported_status": 200,
+        "status_note": "Reported status may be a synthetic policy response; upstream status is only established by completed attempts or captured responses.",
+        "elapsed_ms": 3299,
+        "requested_mode": "http",
+        "actual_mode": "http",
+        "upgrade_reason": null,
+        "attempts": [
+          {
+            "error": "fetch: cannot decrypt peer's message",
+            "final_url": null,
+            "mode": "http",
+            "status": null,
+            "url": "https://developer.mozilla.org/en-US/docs/Web/JavaScript/Guide"
+          },
+          {
+            "error": null,
+            "final_url": "https://developer.mozilla.org/en-US/docs/Web/JavaScript/Guide",
+            "mode": "http",
+            "status": 200,
+            "url": "https://developer.mozilla.org/en-US/docs/Web/JavaScript/Guide"
+          }
+        ],
+        "captured_responses": [
+          {
+            "body_hash": 13538710853698883752,
+            "bytes": 212470,
+            "final_url": "https://developer.mozilla.org/en-US/docs/Web/JavaScript/Guide",
+            "lane": "http",
+            "requested": "https://developer.mozilla.org/en-US/docs/Web/JavaScript/Guide",
+            "status": 200,
+            "truncated": false,
+            "unix_seconds": 1794412292,
+            "url": "https://developer.mozilla.org/en-US/docs/Web/JavaScript/Guide"
+          }
+        ],
+        "html_bytes_returned": 212470,
+        "markdown_characters": 83918,
+        "quality": {
+          "decoding_errors": false,
+          "encoding": "UTF-8",
+          "encoding_source": "meta",
+          "input_format": "html",
+          "replacement_characters": 0,
+          "truncated": false,
+          "warnings": []
+        },
+        "uncertainty": null,
+        "id": "mdn",
+        "mode": "http"
+      },
+      "blocked_subresources": [],
+      "evidence_directory": "target/quality-final/mdn/http",
+      "compiled_sources": {
+        "browser": 11858257899549954247,
+        "engine": 14347348966994189750,
+        "html": 14360144671618422363,
+        "pipeline": 1082283173156204338,
+        "reference": 6543807042989753763
+      }
+    },
+    {
+      "id": "nasa",
+      "mode": "browser",
+      "success": true,
+      "url": "https://www.nasa.gov/news/all-news/",
+      "final_url": "https://www.nasa.gov/news/recently-published/",
+      "status": 200,
+      "error": "",
+      "evaluated": true,
+      "title_match": true,
+      "body_order_preserved": true,
+      "metrics": {
+        "body": {
+          "hits": 10,
+          "total": 10,
+          "rate": 1.0
+        },
+        "link_recall": {
+          "hits": 20,
+          "total": 20,
+          "rate": 1.0
+        },
+        "link_precision": {
+          "hits": 20,
+          "total": 20,
+          "rate": 1.0
+        },
+        "image_recall": {
+          "hits": 20,
+          "total": 20,
+          "rate": 1.0
+        },
+        "image_precision": {
+          "hits": 20,
+          "total": 20,
+          "rate": 1.0
+        },
+        "image_loaded_current_src_recall": {
+          "hits": 0,
+          "total": 0,
+          "rate": null
+        }
+      },
+      "below_goal": [],
+      "note": "Blocked analytics subresource no longer discards the allowed news document. All sampled image URLs are extracted, but none of the twenty sampled images had loaded at capture time; image download/display success is unproven.",
+      "diagnostic": {
+        "requested_url": "https://www.nasa.gov/news/all-news/",
+        "final_url": "https://www.nasa.gov/news/recently-published/",
+        "success": true,
+        "category": "acquired",
+        "stage": "complete",
+        "reason": "Acquisition completed; extraction quality is evaluated separately.",
+        "no_markdown_reason": null,
+        "reported_status": 200,
+        "status_note": "Reported status may be a synthetic policy response; upstream status is only established by completed attempts or captured responses.",
+        "elapsed_ms": 6403,
+        "requested_mode": "browser",
+        "actual_mode": "browser",
+        "upgrade_reason": null,
+        "attempts": [
+          {
+            "error": null,
+            "final_url": "https://www.nasa.gov/news/recently-published/",
+            "mode": "browser",
+            "status": 200,
+            "url": "https://www.nasa.gov/news/all-news/"
+          }
+        ],
+        "captured_responses": [
+          {
+            "body_hash": 2790132015006533739,
+            "bytes": 527342,
+            "final_url": "https://www.nasa.gov/news/recently-published/",
+            "lane": "browser",
+            "requested": "https://www.nasa.gov/news/all-news/",
+            "status": 200,
+            "truncated": false,
+            "unix_seconds": 1794412599,
+            "url": "https://www.nasa.gov/news/all-news/"
+          }
+        ],
+        "html_bytes_returned": 527342,
+        "markdown_characters": 43760,
+        "quality": {
+          "decoding_errors": false,
+          "encoding": "UTF-8",
+          "encoding_source": "http",
+          "input_format": "html",
+          "replacement_characters": 0,
+          "truncated": true,
+          "warnings": [
+            "fit_html_truncated"
+          ]
+        },
+        "uncertainty": null,
+        "id": "nasa",
+        "mode": "browser"
+      },
+      "blocked_subresources": [
+        {
+          "reason": "robots.txt unavailable robots.txt unavailable Access Denied on short page",
+          "type": "policy_denied_subresource",
+          "url": "https://dap.digitalgov.gov/Universal-Federated-Analytics-Min.js?agency=NASA&pga4=G-82GWVTTXCZ"
+        }
+      ],
+      "evidence_directory": "target/quality-latest/nasa/browser",
+      "compiled_sources": {
+        "browser": 14004252822684170622,
+        "engine": 14347348966994189750,
+        "html": 14360144671618422363,
+        "pipeline": 1082283173156204338,
+        "reference": 6543807042989753763
+      }
+    },
+    {
+      "id": "nasa",
+      "mode": "http",
+      "success": true,
+      "url": "https://www.nasa.gov/news/all-news/",
+      "final_url": "https://www.nasa.gov/news/recently-published/",
+      "status": 200,
+      "error": "",
+      "evaluated": true,
+      "title_match": true,
+      "body_order_preserved": true,
+      "metrics": {
+        "body": {
+          "hits": 10,
+          "total": 10,
+          "rate": 1.0
+        },
+        "link_recall": {
+          "hits": 20,
+          "total": 20,
+          "rate": 1.0
+        },
+        "link_precision": {
+          "hits": 20,
+          "total": 20,
+          "rate": 1.0
+        },
+        "image_recall": {
+          "hits": 20,
+          "total": 20,
+          "rate": 1.0
+        },
+        "image_precision": {
+          "hits": 20,
+          "total": 20,
+          "rate": 1.0
+        },
+        "image_loaded_current_src_recall": {
+          "hits": 0,
+          "total": 0,
+          "rate": null
+        }
+      },
+      "below_goal": [],
+      "note": "Blocked analytics subresource no longer discards the allowed news document. All sampled image URLs are extracted, but none of the twenty sampled images had loaded at capture time; image download/display success is unproven.",
+      "diagnostic": {
+        "requested_url": "https://www.nasa.gov/news/all-news/",
+        "final_url": "https://www.nasa.gov/news/recently-published/",
+        "success": true,
+        "category": "acquired",
+        "stage": "complete",
+        "reason": "Acquisition completed; extraction quality is evaluated separately.",
+        "no_markdown_reason": null,
+        "reported_status": 200,
+        "status_note": "Reported status may be a synthetic policy response; upstream status is only established by completed attempts or captured responses.",
+        "elapsed_ms": 3881,
+        "requested_mode": "http",
+        "actual_mode": "http",
+        "upgrade_reason": null,
+        "attempts": [
+          {
+            "error": null,
+            "final_url": "https://www.nasa.gov/news/all-news/",
+            "mode": "http",
+            "status": 301,
+            "url": "https://www.nasa.gov/news/all-news/"
+          },
+          {
+            "error": null,
+            "final_url": "https://www.nasa.gov/news/recently-published",
+            "mode": "http",
+            "status": 301,
+            "url": "https://www.nasa.gov/news/recently-published"
+          },
+          {
+            "error": null,
+            "final_url": "https://www.nasa.gov/news/recently-published/",
+            "mode": "http",
+            "status": 200,
+            "url": "https://www.nasa.gov/news/recently-published/"
+          }
+        ],
+        "captured_responses": [
+          {
+            "body_hash": 3244421341483603138,
+            "bytes": 0,
+            "final_url": "https://www.nasa.gov/news/all-news/",
+            "lane": "http",
+            "requested": "https://www.nasa.gov/news/all-news/",
+            "status": 301,
+            "truncated": false,
+            "unix_seconds": 1794412590,
+            "url": "https://www.nasa.gov/news/all-news/"
+          },
+          {
+            "body_hash": 3244421341483603138,
+            "bytes": 0,
+            "final_url": "https://www.nasa.gov/news/recently-published",
+            "lane": "http",
+            "requested": "https://www.nasa.gov/news/recently-published",
+            "status": 301,
+            "truncated": false,
+            "unix_seconds": 1794412591,
+            "url": "https://www.nasa.gov/news/recently-published"
+          },
+          {
+            "body_hash": 8088557049488190772,
+            "bytes": 535416,
+            "final_url": "https://www.nasa.gov/news/recently-published/",
+            "lane": "http",
+            "requested": "https://www.nasa.gov/news/recently-published/",
+            "status": 200,
+            "truncated": false,
+            "unix_seconds": 1794412592,
+            "url": "https://www.nasa.gov/news/recently-published/"
+          }
+        ],
+        "html_bytes_returned": 535416,
+        "markdown_characters": 43760,
+        "quality": {
+          "decoding_errors": false,
+          "encoding": "UTF-8",
+          "encoding_source": "http",
+          "input_format": "html",
+          "replacement_characters": 0,
+          "truncated": true,
+          "warnings": [
+            "fit_html_truncated"
+          ]
+        },
+        "uncertainty": null,
+        "id": "nasa",
+        "mode": "http"
+      },
+      "blocked_subresources": [],
+      "evidence_directory": "target/quality-latest/nasa/http",
+      "compiled_sources": {
+        "browser": 14004252822684170622,
+        "engine": 14347348966994189750,
+        "html": 14360144671618422363,
+        "pipeline": 1082283173156204338,
+        "reference": 6543807042989753763
+      }
+    },
+    {
+      "id": "python-blog",
+      "mode": "browser",
+      "success": true,
+      "url": "https://blog.python.org/",
+      "final_url": "https://blog.python.org/",
+      "status": 200,
+      "error": "",
+      "evaluated": true,
+      "title_match": true,
+      "body_order_preserved": true,
+      "metrics": {
+        "body": {
+          "hits": 10,
+          "total": 10,
+          "rate": 1.0
+        },
+        "link_recall": {
+          "hits": 12,
+          "total": 12,
+          "rate": 1.0
+        },
+        "link_precision": {
+          "hits": 18,
+          "total": 18,
+          "rate": 1.0
+        },
+        "image_recall": {
+          "hits": 0,
+          "total": 0,
+          "rate": null
+        },
+        "image_precision": {
+          "hits": 0,
+          "total": 0,
+          "rate": null
+        },
+        "image_loaded_current_src_recall": {
+          "hits": 0,
+          "total": 0,
+          "rate": null
+        }
+      },
+      "below_goal": [],
+      "note": "Inline SVG logos are outside the img/source metric, so no article image recall score is claimed.",
+      "diagnostic": {
+        "requested_url": "https://blog.python.org/",
+        "final_url": "https://blog.python.org/",
+        "success": true,
+        "category": "acquired",
+        "stage": "complete",
+        "reason": "Acquisition completed; extraction quality is evaluated separately.",
+        "no_markdown_reason": null,
+        "reported_status": 200,
+        "status_note": "Reported status may be a synthetic policy response; upstream status is only established by completed attempts or captured responses.",
+        "elapsed_ms": 4227,
+        "requested_mode": "browser",
+        "actual_mode": "browser",
+        "upgrade_reason": null,
+        "attempts": [
+          {
+            "error": null,
+            "final_url": "https://blog.python.org/",
+            "mode": "browser",
+            "status": 200,
+            "url": "https://blog.python.org/"
+          }
+        ],
+        "captured_responses": [
+          {
+            "body_hash": 11070802705244003072,
+            "bytes": 31449,
+            "final_url": "https://blog.python.org/",
+            "lane": "browser",
+            "requested": "https://blog.python.org/",
+            "status": 200,
+            "truncated": false,
+            "unix_seconds": 1794412400,
+            "url": "https://blog.python.org/"
+          }
+        ],
+        "html_bytes_returned": 31449,
+        "markdown_characters": 3318,
+        "quality": {
+          "decoding_errors": false,
+          "encoding": "UTF-8",
+          "encoding_source": "http",
+          "input_format": "html",
+          "replacement_characters": 0,
+          "truncated": false,
+          "warnings": []
+        },
+        "uncertainty": null,
+        "id": "python-blog",
+        "mode": "browser"
+      },
+      "blocked_subresources": [
+        {
+          "reason": "robots.txt denied https://analytics.python.org/js/script.hash.outbound-links.js",
+          "type": "policy_denied_subresource",
+          "url": "https://analytics.python.org/js/script.hash.outbound-links.js"
+        }
+      ],
+      "evidence_directory": "target/quality-final/python-blog/browser",
+      "compiled_sources": {
+        "browser": 11858257899549954247,
+        "engine": 14347348966994189750,
+        "html": 14360144671618422363,
+        "pipeline": 1082283173156204338,
+        "reference": 6543807042989753763
+      }
+    },
+    {
+      "id": "python-blog",
+      "mode": "http",
+      "success": true,
+      "url": "https://blog.python.org/",
+      "final_url": "https://blog.python.org/",
+      "status": 200,
+      "error": "",
+      "evaluated": true,
+      "title_match": true,
+      "body_order_preserved": true,
+      "metrics": {
+        "body": {
+          "hits": 10,
+          "total": 10,
+          "rate": 1.0
+        },
+        "link_recall": {
+          "hits": 12,
+          "total": 12,
+          "rate": 1.0
+        },
+        "link_precision": {
+          "hits": 18,
+          "total": 18,
+          "rate": 1.0
+        },
+        "image_recall": {
+          "hits": 0,
+          "total": 0,
+          "rate": null
+        },
+        "image_precision": {
+          "hits": 0,
+          "total": 0,
+          "rate": null
+        },
+        "image_loaded_current_src_recall": {
+          "hits": 0,
+          "total": 0,
+          "rate": null
+        }
+      },
+      "below_goal": [],
+      "note": "Inline SVG logos are outside the img/source metric, so no article image recall score is claimed.",
+      "diagnostic": {
+        "requested_url": "https://blog.python.org/",
+        "final_url": "https://blog.python.org/",
+        "success": true,
+        "category": "acquired",
+        "stage": "complete",
+        "reason": "Acquisition completed; extraction quality is evaluated separately.",
+        "no_markdown_reason": null,
+        "reported_status": 200,
+        "status_note": "Reported status may be a synthetic policy response; upstream status is only established by completed attempts or captured responses.",
+        "elapsed_ms": 1396,
+        "requested_mode": "http",
+        "actual_mode": "http",
+        "upgrade_reason": null,
+        "attempts": [
+          {
+            "error": null,
+            "final_url": "https://blog.python.org/",
+            "mode": "http",
+            "status": 200,
+            "url": "https://blog.python.org/"
+          }
+        ],
+        "captured_responses": [
+          {
+            "body_hash": 13567506924745222720,
+            "bytes": 31501,
+            "final_url": "https://blog.python.org/",
+            "lane": "http",
+            "requested": "https://blog.python.org/",
+            "status": 200,
+            "truncated": false,
+            "unix_seconds": 1794412396,
+            "url": "https://blog.python.org/"
+          }
+        ],
+        "html_bytes_returned": 31501,
+        "markdown_characters": 3318,
+        "quality": {
+          "decoding_errors": false,
+          "encoding": "UTF-8",
+          "encoding_source": "http",
+          "input_format": "html",
+          "replacement_characters": 0,
+          "truncated": false,
+          "warnings": []
+        },
+        "uncertainty": null,
+        "id": "python-blog",
+        "mode": "http"
+      },
+      "blocked_subresources": [],
+      "evidence_directory": "target/quality-final/python-blog/http",
+      "compiled_sources": {
+        "browser": 11858257899549954247,
+        "engine": 14347348966994189750,
+        "html": 14360144671618422363,
+        "pipeline": 1082283173156204338,
+        "reference": 6543807042989753763
+      }
+    },
+    {
+      "id": "python-docs",
+      "mode": "browser",
+      "success": true,
+      "url": "https://docs.python.org/3/tutorial/introduction.html",
+      "final_url": "https://docs.python.org/3/tutorial/introduction.html",
+      "status": 200,
+      "error": "",
+      "evaluated": true,
+      "title_match": true,
+      "body_order_preserved": true,
+      "metrics": {
+        "body": {
+          "hits": 10,
+          "total": 10,
+          "rate": 1.0
+        },
+        "link_recall": {
+          "hits": 18,
+          "total": 18,
+          "rate": 1.0
+        },
+        "link_precision": {
+          "hits": 20,
+          "total": 20,
+          "rate": 1.0
+        },
+        "image_recall": {
+          "hits": 0,
+          "total": 0,
+          "rate": null
+        },
+        "image_precision": {
+          "hits": 0,
+          "total": 0,
+          "rate": null
+        },
+        "image_loaded_current_src_recall": {
+          "hits": 0,
+          "total": 0,
+          "rate": null
+        }
+      },
+      "below_goal": [],
+      "note": "No sampled content/link/image defect found. N/A metrics are not scored as passes.",
+      "diagnostic": {
+        "requested_url": "https://docs.python.org/3/tutorial/introduction.html",
+        "final_url": "https://docs.python.org/3/tutorial/introduction.html",
+        "success": true,
+        "category": "acquired",
+        "stage": "complete",
+        "reason": "Acquisition completed; extraction quality is evaluated separately.",
+        "no_markdown_reason": null,
+        "reported_status": 200,
+        "status_note": "Reported status may be a synthetic policy response; upstream status is only established by completed attempts or captured responses.",
+        "elapsed_ms": 17805,
+        "requested_mode": "browser",
+        "actual_mode": "browser",
+        "upgrade_reason": null,
+        "attempts": [
+          {
+            "error": null,
+            "final_url": "https://docs.python.org/3/tutorial/introduction.html",
+            "mode": "browser",
+            "status": 200,
+            "url": "https://docs.python.org/3/tutorial/introduction.html"
+          }
+        ],
+        "captured_responses": [
+          {
+            "body_hash": 560468725887407768,
+            "bytes": 81329,
+            "final_url": "https://docs.python.org/3/tutorial/introduction.html",
+            "lane": "browser",
+            "requested": "https://docs.python.org/3/tutorial/introduction.html",
+            "status": 200,
+            "truncated": false,
+            "unix_seconds": 1794412480,
+            "url": "https://docs.python.org/3/tutorial/introduction.html"
+          }
+        ],
+        "html_bytes_returned": 81329,
+        "markdown_characters": 21187,
+        "quality": {
+          "decoding_errors": false,
+          "encoding": "UTF-8",
+          "encoding_source": "meta",
+          "input_format": "html",
+          "replacement_characters": 0,
+          "truncated": false,
+          "warnings": []
+        },
+        "uncertainty": null,
+        "id": "python-docs",
+        "mode": "browser"
+      },
+      "blocked_subresources": [
+        {
+          "reason": "robots.txt denied https://analytics.python.org/js/script.file-downloads.outbound-links.js",
+          "type": "policy_denied_subresource",
+          "url": "https://analytics.python.org/js/script.file-downloads.outbound-links.js"
+        }
+      ],
+      "evidence_directory": "target/quality-final/python-docs/browser",
+      "compiled_sources": {
+        "browser": 11858257899549954247,
+        "engine": 14347348966994189750,
+        "html": 14360144671618422363,
+        "pipeline": 1082283173156204338,
+        "reference": 6543807042989753763
+      }
+    },
+    {
+      "id": "python-docs",
+      "mode": "http",
+      "success": true,
+      "url": "https://docs.python.org/3/tutorial/introduction.html",
+      "final_url": "https://docs.python.org/3/tutorial/introduction.html",
+      "status": 200,
+      "error": "",
+      "evaluated": true,
+      "title_match": true,
+      "body_order_preserved": true,
+      "metrics": {
+        "body": {
+          "hits": 10,
+          "total": 10,
+          "rate": 1.0
+        },
+        "link_recall": {
+          "hits": 18,
+          "total": 18,
+          "rate": 1.0
+        },
+        "link_precision": {
+          "hits": 20,
+          "total": 20,
+          "rate": 1.0
+        },
+        "image_recall": {
+          "hits": 0,
+          "total": 0,
+          "rate": null
+        },
+        "image_precision": {
+          "hits": 0,
+          "total": 0,
+          "rate": null
+        },
+        "image_loaded_current_src_recall": {
+          "hits": 0,
+          "total": 0,
+          "rate": null
+        }
+      },
+      "below_goal": [],
+      "note": "No sampled content/link/image defect found. N/A metrics are not scored as passes.",
+      "diagnostic": {
+        "requested_url": "https://docs.python.org/3/tutorial/introduction.html",
+        "final_url": "https://docs.python.org/3/tutorial/introduction.html",
+        "success": true,
+        "category": "acquired",
+        "stage": "complete",
+        "reason": "Acquisition completed; extraction quality is evaluated separately.",
+        "no_markdown_reason": null,
+        "reported_status": 200,
+        "status_note": "Reported status may be a synthetic policy response; upstream status is only established by completed attempts or captured responses.",
+        "elapsed_ms": 1572,
+        "requested_mode": "http",
+        "actual_mode": "http",
+        "upgrade_reason": null,
+        "attempts": [
+          {
+            "error": null,
+            "final_url": "https://docs.python.org/3/tutorial/introduction.html",
+            "mode": "http",
+            "status": 200,
+            "url": "https://docs.python.org/3/tutorial/introduction.html"
+          }
+        ],
+        "captured_responses": [
+          {
+            "body_hash": 13086940327403890286,
+            "bytes": 71957,
+            "final_url": "https://docs.python.org/3/tutorial/introduction.html",
+            "lane": "http",
+            "requested": "https://docs.python.org/3/tutorial/introduction.html",
+            "status": 200,
+            "truncated": false,
+            "unix_seconds": 1794412462,
+            "url": "https://docs.python.org/3/tutorial/introduction.html"
+          }
+        ],
+        "html_bytes_returned": 71957,
+        "markdown_characters": 20931,
+        "quality": {
+          "decoding_errors": false,
+          "encoding": "UTF-8",
+          "encoding_source": "meta",
+          "input_format": "html",
+          "replacement_characters": 0,
+          "truncated": false,
+          "warnings": []
+        },
+        "uncertainty": null,
+        "id": "python-docs",
+        "mode": "http"
+      },
+      "blocked_subresources": [],
+      "evidence_directory": "target/quality-final/python-docs/http",
+      "compiled_sources": {
+        "browser": 11858257899549954247,
+        "engine": 14347348966994189750,
+        "html": 14360144671618422363,
+        "pipeline": 1082283173156204338,
+        "reference": 6543807042989753763
+      }
+    },
+    {
+      "id": "quotes",
+      "mode": "browser",
+      "success": true,
+      "url": "https://quotes.toscrape.com/",
+      "final_url": "https://quotes.toscrape.com/",
+      "status": 200,
+      "error": "",
+      "evaluated": true,
+      "title_match": true,
+      "body_order_preserved": true,
+      "metrics": {
+        "body": {
+          "hits": 10,
+          "total": 10,
+          "rate": 1.0
+        },
+        "link_recall": {
+          "hits": 18,
+          "total": 18,
+          "rate": 1.0
+        },
+        "link_precision": {
+          "hits": 20,
+          "total": 20,
+          "rate": 1.0
+        },
+        "image_recall": {
+          "hits": 0,
+          "total": 0,
+          "rate": null
+        },
+        "image_precision": {
+          "hits": 0,
+          "total": 0,
+          "rate": null
+        },
+        "image_loaded_current_src_recall": {
+          "hits": 0,
+          "total": 0,
+          "rate": null
+        }
+      },
+      "below_goal": [],
+      "note": "No sampled content/link/image defect found. N/A metrics are not scored as passes.",
+      "diagnostic": {
+        "requested_url": "https://quotes.toscrape.com/",
+        "final_url": "https://quotes.toscrape.com/",
+        "success": true,
+        "category": "acquired",
+        "stage": "complete",
+        "reason": "Acquisition completed; extraction quality is evaluated separately.",
+        "no_markdown_reason": null,
+        "reported_status": 200,
+        "status_note": "Reported status may be a synthetic policy response; upstream status is only established by completed attempts or captured responses.",
+        "elapsed_ms": 4541,
+        "requested_mode": "browser",
+        "actual_mode": "browser",
+        "upgrade_reason": null,
+        "attempts": [
+          {
+            "error": null,
+            "final_url": "https://quotes.toscrape.com/",
+            "mode": "browser",
+            "status": 200,
+            "url": "https://quotes.toscrape.com/"
+          }
+        ],
+        "captured_responses": [
+          {
+            "body_hash": 4562229823955472458,
+            "bytes": 10998,
+            "final_url": "https://quotes.toscrape.com/",
+            "lane": "browser",
+            "requested": "https://quotes.toscrape.com/",
+            "status": 200,
+            "truncated": false,
+            "unix_seconds": 1794412449,
+            "url": "https://quotes.toscrape.com/"
+          }
+        ],
+        "html_bytes_returned": 10998,
+        "markdown_characters": 4530,
+        "quality": {
+          "decoding_errors": false,
+          "encoding": "UTF-8",
+          "encoding_source": "http",
+          "input_format": "html",
+          "replacement_characters": 0,
+          "truncated": false,
+          "warnings": []
+        },
+        "uncertainty": null,
+        "id": "quotes",
+        "mode": "browser"
+      },
+      "blocked_subresources": [],
+      "evidence_directory": "target/quality-final/quotes/browser",
+      "compiled_sources": {
+        "browser": 11858257899549954247,
+        "engine": 14347348966994189750,
+        "html": 14360144671618422363,
+        "pipeline": 1082283173156204338,
+        "reference": 6543807042989753763
+      }
+    },
+    {
+      "id": "quotes",
+      "mode": "http",
+      "success": true,
+      "url": "https://quotes.toscrape.com/",
+      "final_url": "https://quotes.toscrape.com/",
+      "status": 200,
+      "error": "",
+      "evaluated": true,
+      "title_match": true,
+      "body_order_preserved": true,
+      "metrics": {
+        "body": {
+          "hits": 10,
+          "total": 10,
+          "rate": 1.0
+        },
+        "link_recall": {
+          "hits": 18,
+          "total": 18,
+          "rate": 1.0
+        },
+        "link_precision": {
+          "hits": 20,
+          "total": 20,
+          "rate": 1.0
+        },
+        "image_recall": {
+          "hits": 0,
+          "total": 0,
+          "rate": null
+        },
+        "image_precision": {
+          "hits": 0,
+          "total": 0,
+          "rate": null
+        },
+        "image_loaded_current_src_recall": {
+          "hits": 0,
+          "total": 0,
+          "rate": null
+        }
+      },
+      "below_goal": [],
+      "note": "No sampled content/link/image defect found. N/A metrics are not scored as passes.",
+      "diagnostic": {
+        "requested_url": "https://quotes.toscrape.com/",
+        "final_url": "https://quotes.toscrape.com/",
+        "success": true,
+        "category": "acquired",
+        "stage": "complete",
+        "reason": "Acquisition completed; extraction quality is evaluated separately.",
+        "no_markdown_reason": null,
+        "reported_status": 200,
+        "status_note": "Reported status may be a synthetic policy response; upstream status is only established by completed attempts or captured responses.",
+        "elapsed_ms": 1326,
+        "requested_mode": "http",
+        "actual_mode": "http",
+        "upgrade_reason": null,
+        "attempts": [
+          {
+            "error": null,
+            "final_url": "https://quotes.toscrape.com/",
+            "mode": "http",
+            "status": 200,
+            "url": "https://quotes.toscrape.com/"
+          }
+        ],
+        "captured_responses": [
+          {
+            "body_hash": 5774906752493456333,
+            "bytes": 11064,
+            "final_url": "https://quotes.toscrape.com/",
+            "lane": "http",
+            "requested": "https://quotes.toscrape.com/",
+            "status": 200,
+            "truncated": false,
+            "unix_seconds": 1794412445,
+            "url": "https://quotes.toscrape.com/"
+          }
+        ],
+        "html_bytes_returned": 11064,
+        "markdown_characters": 4530,
+        "quality": {
+          "decoding_errors": false,
+          "encoding": "UTF-8",
+          "encoding_source": "http",
+          "input_format": "html",
+          "replacement_characters": 0,
+          "truncated": false,
+          "warnings": []
+        },
+        "uncertainty": null,
+        "id": "quotes",
+        "mode": "http"
+      },
+      "blocked_subresources": [],
+      "evidence_directory": "target/quality-final/quotes/http",
+      "compiled_sources": {
+        "browser": 11858257899549954247,
+        "engine": 14347348966994189750,
+        "html": 14360144671618422363,
+        "pipeline": 1082283173156204338,
+        "reference": 6543807042989753763
+      }
+    },
+    {
+      "id": "quotes-js",
+      "mode": "auto",
+      "success": true,
+      "url": "https://quotes.toscrape.com/js/",
+      "final_url": "https://quotes.toscrape.com/js/",
+      "status": 200,
+      "error": "",
+      "evaluated": true,
+      "title_match": true,
+      "body_order_preserved": true,
+      "metrics": {
+        "body": {
+          "hits": 10,
+          "total": 10,
+          "rate": 1.0
+        },
+        "link_recall": {
+          "hits": 3,
+          "total": 3,
+          "rate": 1.0
+        },
+        "link_precision": {
+          "hits": 5,
+          "total": 5,
+          "rate": 1.0
+        },
+        "image_recall": {
+          "hits": 0,
+          "total": 0,
+          "rate": null
+        },
+        "image_precision": {
+          "hits": 0,
+          "total": 0,
+          "rate": null
+        },
+        "image_loaded_current_src_recall": {
+          "hits": 0,
+          "total": 0,
+          "rate": null
+        }
+      },
+      "below_goal": [],
+      "note": "HTTP-only returns a JavaScript shell: zero of ten reference quote blocks. Browser and Auto recover all ten. HTTP success is acquisition success, not sufficient content quality.",
+      "diagnostic": {
+        "requested_url": "https://quotes.toscrape.com/js/",
+        "final_url": "https://quotes.toscrape.com/js/",
+        "success": true,
+        "category": "browser_recovered_javascript_shell",
+        "stage": "complete",
+        "reason": "Acquisition completed; extraction quality is evaluated separately.",
+        "no_markdown_reason": null,
+        "reported_status": 200,
+        "status_note": "Reported status may be a synthetic policy response; upstream status is only established by completed attempts or captured responses.",
+        "elapsed_ms": 4701,
+        "requested_mode": "auto",
+        "actual_mode": "browser",
+        "upgrade_reason": "javascript_shell",
+        "attempts": [
+          {
+            "error": null,
+            "final_url": "https://quotes.toscrape.com/js/",
+            "mode": "http",
+            "status": 200,
+            "url": "https://quotes.toscrape.com/js/"
+          },
+          {
+            "error": null,
+            "final_url": "https://quotes.toscrape.com/js/",
+            "mode": "browser",
+            "status": 200,
+            "url": "https://quotes.toscrape.com/js/"
+          }
+        ],
+        "captured_responses": [
+          {
+            "body_hash": 17132376534560750705,
+            "bytes": 8970,
+            "final_url": "https://quotes.toscrape.com/js/",
+            "lane": "browser",
+            "requested": "https://quotes.toscrape.com/js/",
+            "status": 200,
+            "truncated": false,
+            "unix_seconds": 1794412612,
+            "url": "https://quotes.toscrape.com/js/"
+          },
+          {
+            "body_hash": 7559737916879596935,
+            "bytes": 5808,
+            "final_url": "https://quotes.toscrape.com/js/",
+            "lane": "http",
+            "requested": "https://quotes.toscrape.com/js/",
+            "status": 200,
+            "truncated": false,
+            "unix_seconds": 1794412607,
+            "url": "https://quotes.toscrape.com/js/"
+          }
+        ],
+        "html_bytes_returned": 8970,
+        "markdown_characters": 1817,
+        "quality": {
+          "decoding_errors": false,
+          "encoding": "UTF-8",
+          "encoding_source": "http",
+          "input_format": "html",
+          "replacement_characters": 0,
+          "truncated": false,
+          "warnings": []
+        },
+        "uncertainty": null,
+        "id": "quotes-js",
+        "mode": "auto"
+      },
+      "blocked_subresources": [],
+      "evidence_directory": "target/quality-latest/quotes-js/auto",
+      "compiled_sources": {
+        "browser": 14004252822684170622,
+        "engine": 14347348966994189750,
+        "html": 14360144671618422363,
+        "pipeline": 1082283173156204338,
+        "reference": 6543807042989753763
+      }
+    },
+    {
+      "id": "quotes-js",
+      "mode": "browser",
+      "success": true,
+      "url": "https://quotes.toscrape.com/js/",
+      "final_url": "https://quotes.toscrape.com/js/",
+      "status": 200,
+      "error": "",
+      "evaluated": true,
+      "title_match": true,
+      "body_order_preserved": true,
+      "metrics": {
+        "body": {
+          "hits": 10,
+          "total": 10,
+          "rate": 1.0
+        },
+        "link_recall": {
+          "hits": 3,
+          "total": 3,
+          "rate": 1.0
+        },
+        "link_precision": {
+          "hits": 5,
+          "total": 5,
+          "rate": 1.0
+        },
+        "image_recall": {
+          "hits": 0,
+          "total": 0,
+          "rate": null
+        },
+        "image_precision": {
+          "hits": 0,
+          "total": 0,
+          "rate": null
+        },
+        "image_loaded_current_src_recall": {
+          "hits": 0,
+          "total": 0,
+          "rate": null
+        }
+      },
+      "below_goal": [],
+      "note": "HTTP-only returns a JavaScript shell: zero of ten reference quote blocks. Browser and Auto recover all ten. HTTP success is acquisition success, not sufficient content quality.",
+      "diagnostic": {
+        "requested_url": "https://quotes.toscrape.com/js/",
+        "final_url": "https://quotes.toscrape.com/js/",
+        "success": true,
+        "category": "acquired",
+        "stage": "complete",
+        "reason": "Acquisition completed; extraction quality is evaluated separately.",
+        "no_markdown_reason": null,
+        "reported_status": 200,
+        "status_note": "Reported status may be a synthetic policy response; upstream status is only established by completed attempts or captured responses.",
+        "elapsed_ms": 6167,
+        "requested_mode": "browser",
+        "actual_mode": "browser",
+        "upgrade_reason": null,
+        "attempts": [
+          {
+            "error": null,
+            "final_url": "https://quotes.toscrape.com/js/",
+            "mode": "browser",
+            "status": 200,
+            "url": "https://quotes.toscrape.com/js/"
+          }
+        ],
+        "captured_responses": [
+          {
+            "body_hash": 17132376534560750705,
+            "bytes": 8970,
+            "final_url": "https://quotes.toscrape.com/js/",
+            "lane": "browser",
+            "requested": "https://quotes.toscrape.com/js/",
+            "status": 200,
+            "truncated": false,
+            "unix_seconds": 1794412607,
+            "url": "https://quotes.toscrape.com/js/"
+          }
+        ],
+        "html_bytes_returned": 8970,
+        "markdown_characters": 1817,
+        "quality": {
+          "decoding_errors": false,
+          "encoding": "UTF-8",
+          "encoding_source": "http",
+          "input_format": "html",
+          "replacement_characters": 0,
+          "truncated": false,
+          "warnings": []
+        },
+        "uncertainty": null,
+        "id": "quotes-js",
+        "mode": "browser"
+      },
+      "blocked_subresources": [],
+      "evidence_directory": "target/quality-latest/quotes-js/browser",
+      "compiled_sources": {
+        "browser": 14004252822684170622,
+        "engine": 14347348966994189750,
+        "html": 14360144671618422363,
+        "pipeline": 1082283173156204338,
+        "reference": 6543807042989753763
+      }
+    },
+    {
+      "id": "quotes-js",
+      "mode": "http",
+      "success": true,
+      "url": "https://quotes.toscrape.com/js/",
+      "final_url": "https://quotes.toscrape.com/js/",
+      "status": 200,
+      "error": "",
+      "evaluated": true,
+      "title_match": true,
+      "body_order_preserved": true,
+      "metrics": {
+        "body": {
+          "hits": 0,
+          "total": 10,
+          "rate": 0.0
+        },
+        "link_recall": {
+          "hits": 3,
+          "total": 3,
+          "rate": 1.0
+        },
+        "link_precision": {
+          "hits": 5,
+          "total": 5,
+          "rate": 1.0
+        },
+        "image_recall": {
+          "hits": 0,
+          "total": 0,
+          "rate": null
+        },
+        "image_precision": {
+          "hits": 0,
+          "total": 0,
+          "rate": null
+        },
+        "image_loaded_current_src_recall": {
+          "hits": 0,
+          "total": 0,
+          "rate": null
+        }
+      },
+      "below_goal": [
+        "body"
+      ],
+      "note": "HTTP-only returns a JavaScript shell: zero of ten reference quote blocks. Browser and Auto recover all ten. HTTP success is acquisition success, not sufficient content quality.",
+      "diagnostic": {
+        "requested_url": "https://quotes.toscrape.com/js/",
+        "final_url": "https://quotes.toscrape.com/js/",
+        "success": true,
+        "category": "acquired",
+        "stage": "complete",
+        "reason": "Acquisition completed; extraction quality is evaluated separately.",
+        "no_markdown_reason": null,
+        "reported_status": 200,
+        "status_note": "Reported status may be a synthetic policy response; upstream status is only established by completed attempts or captured responses.",
+        "elapsed_ms": 1952,
+        "requested_mode": "http",
+        "actual_mode": "http",
+        "upgrade_reason": null,
+        "attempts": [
+          {
+            "error": null,
+            "final_url": "https://quotes.toscrape.com/js/",
+            "mode": "http",
+            "status": 200,
+            "url": "https://quotes.toscrape.com/js/"
+          }
+        ],
+        "captured_responses": [
+          {
+            "body_hash": 7559737916879596935,
+            "bytes": 5808,
+            "final_url": "https://quotes.toscrape.com/js/",
+            "lane": "http",
+            "requested": "https://quotes.toscrape.com/js/",
+            "status": 200,
+            "truncated": false,
+            "unix_seconds": 1794412601,
+            "url": "https://quotes.toscrape.com/js/"
+          }
+        ],
+        "html_bytes_returned": 5808,
+        "markdown_characters": 256,
+        "quality": {
+          "decoding_errors": false,
+          "encoding": "UTF-8",
+          "encoding_source": "http",
+          "input_format": "html",
+          "replacement_characters": 0,
+          "truncated": false,
+          "warnings": []
+        },
+        "uncertainty": null,
+        "id": "quotes-js",
+        "mode": "http"
+      },
+      "blocked_subresources": [],
+      "evidence_directory": "target/quality-latest/quotes-js/http",
+      "compiled_sources": {
+        "browser": 14004252822684170622,
+        "engine": 14347348966994189750,
+        "html": 14360144671618422363,
+        "pipeline": 1082283173156204338,
+        "reference": 6543807042989753763
+      }
+    },
+    {
+      "id": "rust-blog",
+      "mode": "browser",
+      "success": true,
+      "url": "https://blog.rust-lang.org/",
+      "final_url": "https://blog.rust-lang.org/",
+      "status": 200,
+      "error": "",
+      "evaluated": true,
+      "title_match": true,
+      "body_order_preserved": true,
+      "metrics": {
+        "body": {
+          "hits": 10,
+          "total": 10,
+          "rate": 1.0
+        },
+        "link_recall": {
+          "hits": 20,
+          "total": 20,
+          "rate": 1.0
+        },
+        "link_precision": {
+          "hits": 20,
+          "total": 20,
+          "rate": 1.0
+        },
+        "image_recall": {
+          "hits": 0,
+          "total": 0,
+          "rate": null
+        },
+        "image_precision": {
+          "hits": 6,
+          "total": 6,
+          "rate": 1.0
+        },
+        "image_loaded_current_src_recall": {
+          "hits": 0,
+          "total": 0,
+          "rate": null
+        }
+      },
+      "below_goal": [],
+      "note": "A baseline screenshot caught unresolved fonts. Servicing CDP policy events during render delays restores visible text on the latest recheck. DOM blocks remain preserved.",
+      "diagnostic": {
+        "requested_url": "https://blog.rust-lang.org/",
+        "final_url": "https://blog.rust-lang.org/",
+        "success": true,
+        "category": "acquired",
+        "stage": "complete",
+        "reason": "Acquisition completed; extraction quality is evaluated separately.",
+        "no_markdown_reason": null,
+        "reported_status": 200,
+        "status_note": "Reported status may be a synthetic policy response; upstream status is only established by completed attempts or captured responses.",
+        "elapsed_ms": 8729,
+        "requested_mode": "browser",
+        "actual_mode": "browser",
+        "upgrade_reason": null,
+        "attempts": [
+          {
+            "error": null,
+            "final_url": "https://blog.rust-lang.org/",
+            "mode": "browser",
+            "status": 200,
+            "url": "https://blog.rust-lang.org/"
+          }
+        ],
+        "captured_responses": [
+          {
+            "body_hash": 5578345277445946253,
+            "bytes": 98733,
+            "final_url": "https://blog.rust-lang.org/",
+            "lane": "browser",
+            "requested": "https://blog.rust-lang.org/",
+            "status": 200,
+            "truncated": false,
+            "unix_seconds": 1794412624,
+            "url": "https://blog.rust-lang.org/"
+          }
+        ],
+        "html_bytes_returned": 98733,
+        "markdown_characters": 45250,
+        "quality": {
+          "decoding_errors": false,
+          "encoding": "UTF-8",
+          "encoding_source": "http",
+          "input_format": "html",
+          "replacement_characters": 0,
+          "truncated": false,
+          "warnings": []
+        },
+        "uncertainty": null,
+        "id": "rust-blog",
+        "mode": "browser"
+      },
+      "blocked_subresources": [],
+      "evidence_directory": "target/quality-latest/rust-blog/browser",
+      "compiled_sources": {
+        "browser": 14004252822684170622,
+        "engine": 14347348966994189750,
+        "html": 14360144671618422363,
+        "pipeline": 1082283173156204338,
+        "reference": 6543807042989753763
+      }
+    },
+    {
+      "id": "rust-blog",
+      "mode": "http",
+      "success": true,
+      "url": "https://blog.rust-lang.org/",
+      "final_url": "https://blog.rust-lang.org/",
+      "status": 200,
+      "error": "",
+      "evaluated": true,
+      "title_match": true,
+      "body_order_preserved": true,
+      "metrics": {
+        "body": {
+          "hits": 10,
+          "total": 10,
+          "rate": 1.0
+        },
+        "link_recall": {
+          "hits": 20,
+          "total": 20,
+          "rate": 1.0
+        },
+        "link_precision": {
+          "hits": 20,
+          "total": 20,
+          "rate": 1.0
+        },
+        "image_recall": {
+          "hits": 0,
+          "total": 0,
+          "rate": null
+        },
+        "image_precision": {
+          "hits": 6,
+          "total": 6,
+          "rate": 1.0
+        },
+        "image_loaded_current_src_recall": {
+          "hits": 0,
+          "total": 0,
+          "rate": null
+        }
+      },
+      "below_goal": [],
+      "note": "A baseline screenshot caught unresolved fonts. Servicing CDP policy events during render delays restores visible text on the latest recheck. DOM blocks remain preserved.",
+      "diagnostic": {
+        "requested_url": "https://blog.rust-lang.org/",
+        "final_url": "https://blog.rust-lang.org/",
+        "success": true,
+        "category": "acquired",
+        "stage": "complete",
+        "reason": "Acquisition completed; extraction quality is evaluated separately.",
+        "no_markdown_reason": null,
+        "reported_status": 200,
+        "status_note": "Reported status may be a synthetic policy response; upstream status is only established by completed attempts or captured responses.",
+        "elapsed_ms": 3418,
+        "requested_mode": "http",
+        "actual_mode": "http",
+        "upgrade_reason": null,
+        "attempts": [
+          {
+            "error": "fetch: received corrupt message of type InvalidContentType",
+            "final_url": null,
+            "mode": "http",
+            "status": null,
+            "url": "https://blog.rust-lang.org/"
+          },
+          {
+            "error": null,
+            "final_url": "https://blog.rust-lang.org/",
+            "mode": "http",
+            "status": 200,
+            "url": "https://blog.rust-lang.org/"
+          }
+        ],
+        "captured_responses": [
+          {
+            "body_hash": 1160622458962285728,
+            "bytes": 98910,
+            "final_url": "https://blog.rust-lang.org/",
+            "lane": "http",
+            "requested": "https://blog.rust-lang.org/",
+            "status": 200,
+            "truncated": false,
+            "unix_seconds": 1794412615,
+            "url": "https://blog.rust-lang.org/"
+          }
+        ],
+        "html_bytes_returned": 98910,
+        "markdown_characters": 45250,
+        "quality": {
+          "decoding_errors": false,
+          "encoding": "UTF-8",
+          "encoding_source": "http",
+          "input_format": "html",
+          "replacement_characters": 0,
+          "truncated": false,
+          "warnings": []
+        },
+        "uncertainty": null,
+        "id": "rust-blog",
+        "mode": "http"
+      },
+      "blocked_subresources": [],
+      "evidence_directory": "target/quality-latest/rust-blog/http",
+      "compiled_sources": {
+        "browser": 14004252822684170622,
+        "engine": 14347348966994189750,
+        "html": 14360144671618422363,
+        "pipeline": 1082283173156204338,
+        "reference": 6543807042989753763
+      }
+    },
+    {
+      "id": "rust-book",
+      "mode": "browser",
+      "success": true,
+      "url": "https://doc.rust-lang.org/book/ch01-00-getting-started.html",
+      "final_url": "https://doc.rust-lang.org/book/ch01-00-getting-started.html",
+      "status": 200,
+      "error": "",
+      "evaluated": true,
+      "title_match": true,
+      "body_order_preserved": true,
+      "metrics": {
+        "body": {
+          "hits": 4,
+          "total": 4,
+          "rate": 1.0
+        },
+        "link_recall": {
+          "hits": 1,
+          "total": 1,
+          "rate": 1.0
+        },
+        "link_precision": {
+          "hits": 20,
+          "total": 20,
+          "rate": 1.0
+        },
+        "image_recall": {
+          "hits": 0,
+          "total": 0,
+          "rate": null
+        },
+        "image_precision": {
+          "hits": 0,
+          "total": 0,
+          "rate": null
+        },
+        "image_loaded_current_src_recall": {
+          "hits": 0,
+          "total": 0,
+          "rate": null
+        }
+      },
+      "below_goal": [],
+      "note": "No sampled content/link/image defect found. N/A metrics are not scored as passes.",
+      "diagnostic": {
+        "requested_url": "https://doc.rust-lang.org/book/ch01-00-getting-started.html",
+        "final_url": "https://doc.rust-lang.org/book/ch01-00-getting-started.html",
+        "success": true,
+        "category": "acquired",
+        "stage": "complete",
+        "reason": "Acquisition completed; extraction quality is evaluated separately.",
+        "no_markdown_reason": null,
+        "reported_status": 200,
+        "status_note": "Reported status may be a synthetic policy response; upstream status is only established by completed attempts or captured responses.",
+        "elapsed_ms": 21102,
+        "requested_mode": "browser",
+        "actual_mode": "browser",
+        "upgrade_reason": null,
+        "attempts": [
+          {
+            "error": null,
+            "final_url": "https://doc.rust-lang.org/book/ch01-00-getting-started.html",
+            "mode": "browser",
+            "status": 200,
+            "url": "https://doc.rust-lang.org/book/ch01-00-getting-started.html"
+          }
+        ],
+        "captured_responses": [
+          {
+            "body_hash": 1457307219319361438,
+            "bytes": 46908,
+            "final_url": "https://doc.rust-lang.org/book/ch01-00-getting-started.html",
+            "lane": "browser",
+            "requested": "https://doc.rust-lang.org/book/ch01-00-getting-started.html",
+            "status": 200,
+            "truncated": false,
+            "unix_seconds": 1794412339,
+            "url": "https://doc.rust-lang.org/book/ch01-00-getting-started.html"
+          }
+        ],
+        "html_bytes_returned": 46908,
+        "markdown_characters": 13342,
+        "quality": {
+          "decoding_errors": false,
+          "encoding": "UTF-8",
+          "encoding_source": "meta",
+          "input_format": "html",
+          "replacement_characters": 0,
+          "truncated": false,
+          "warnings": []
+        },
+        "uncertainty": null,
+        "id": "rust-book",
+        "mode": "browser"
+      },
+      "blocked_subresources": [],
+      "evidence_directory": "target/quality-final/rust-book/browser",
+      "compiled_sources": {
+        "browser": 11858257899549954247,
+        "engine": 14347348966994189750,
+        "html": 14360144671618422363,
+        "pipeline": 1082283173156204338,
+        "reference": 6543807042989753763
+      }
+    },
+    {
+      "id": "rust-book",
+      "mode": "http",
+      "success": true,
+      "url": "https://doc.rust-lang.org/book/ch01-00-getting-started.html",
+      "final_url": "https://doc.rust-lang.org/book/ch01-00-getting-started.html",
+      "status": 200,
+      "error": "",
+      "evaluated": true,
+      "title_match": true,
+      "body_order_preserved": true,
+      "metrics": {
+        "body": {
+          "hits": 4,
+          "total": 4,
+          "rate": 1.0
+        },
+        "link_recall": {
+          "hits": 1,
+          "total": 1,
+          "rate": 1.0
+        },
+        "link_precision": {
+          "hits": 5,
+          "total": 5,
+          "rate": 1.0
+        },
+        "image_recall": {
+          "hits": 0,
+          "total": 0,
+          "rate": null
+        },
+        "image_precision": {
+          "hits": 0,
+          "total": 0,
+          "rate": null
+        },
+        "image_loaded_current_src_recall": {
+          "hits": 0,
+          "total": 0,
+          "rate": null
+        }
+      },
+      "below_goal": [],
+      "note": "No sampled content/link/image defect found. N/A metrics are not scored as passes.",
+      "diagnostic": {
+        "requested_url": "https://doc.rust-lang.org/book/ch01-00-getting-started.html",
+        "final_url": "https://doc.rust-lang.org/book/ch01-00-getting-started.html",
+        "success": true,
+        "category": "acquired",
+        "stage": "complete",
+        "reason": "Acquisition completed; extraction quality is evaluated separately.",
+        "no_markdown_reason": null,
+        "reported_status": 200,
+        "status_note": "Reported status may be a synthetic policy response; upstream status is only established by completed attempts or captured responses.",
+        "elapsed_ms": 1613,
+        "requested_mode": "http",
+        "actual_mode": "http",
+        "upgrade_reason": null,
+        "attempts": [
+          {
+            "error": null,
+            "final_url": "https://doc.rust-lang.org/book/ch01-00-getting-started.html",
+            "mode": "http",
+            "status": 200,
+            "url": "https://doc.rust-lang.org/book/ch01-00-getting-started.html"
+          }
+        ],
+        "captured_responses": [
+          {
+            "body_hash": 7950248026971999033,
+            "bytes": 22877,
+            "final_url": "https://doc.rust-lang.org/book/ch01-00-getting-started.html",
+            "lane": "http",
+            "requested": "https://doc.rust-lang.org/book/ch01-00-getting-started.html",
+            "status": 200,
+            "truncated": false,
+            "unix_seconds": 1794412318,
+            "url": "https://doc.rust-lang.org/book/ch01-00-getting-started.html"
+          }
+        ],
+        "html_bytes_returned": 22877,
+        "markdown_characters": 1098,
+        "quality": {
+          "decoding_errors": false,
+          "encoding": "UTF-8",
+          "encoding_source": "meta",
+          "input_format": "html",
+          "replacement_characters": 0,
+          "truncated": false,
+          "warnings": []
+        },
+        "uncertainty": null,
+        "id": "rust-book",
+        "mode": "http"
+      },
+      "blocked_subresources": [],
+      "evidence_directory": "target/quality-final/rust-book/http",
+      "compiled_sources": {
+        "browser": 11858257899549954247,
+        "engine": 14347348966994189750,
+        "html": 14360144671618422363,
+        "pipeline": 1082283173156204338,
+        "reference": 6543807042989753763
+      }
+    },
+    {
+      "id": "unsplash",
+      "mode": "auto",
+      "success": false,
+      "url": "https://unsplash.com/",
+      "final_url": "",
+      "status": 403,
+      "error": "host is in a Cloudflare/access-restriction cooldown (1799s remaining)",
+      "evaluated": false,
+      "metrics": {},
+      "below_goal": [],
+      "note": "Observed upstream HTTP 401 at the access-restriction redirect. Subsequent Browser/Auto requests are stopped by the shared restriction cooldown, not separate upstream 403 responses.",
+      "diagnostic": {
+        "requested_url": "https://unsplash.com/",
+        "final_url": null,
+        "success": false,
+        "category": "access_restriction_cooldown",
+        "stage": "validation_or_policy",
+        "reason": "host is in a Cloudflare/access-restriction cooldown (1799s remaining)",
+        "no_markdown_reason": "host is in a Cloudflare/access-restriction cooldown (1799s remaining)",
+        "reported_status": 403,
+        "status_note": "Reported status may be a synthetic policy response; upstream status is only established by completed attempts or captured responses.",
+        "elapsed_ms": 0,
+        "requested_mode": "auto",
+        "actual_mode": null,
+        "upgrade_reason": null,
+        "attempts": [],
+        "captured_responses": [],
+        "html_bytes_returned": 0,
+        "markdown_characters": 0,
+        "quality": null,
+        "uncertainty": "No completed upstream response is available; do not infer an HTTP status or a specific DNS/TLS cause from a deadline alone.",
+        "id": "unsplash",
+        "mode": "auto"
+      },
+      "blocked_subresources": [],
+      "evidence_directory": "target/quality-final/unsplash/auto",
+      "compiled_sources": {
+        "browser": 11858257899549954247,
+        "engine": 14347348966994189750,
+        "html": 14360144671618422363,
+        "pipeline": 1082283173156204338,
+        "reference": 6543807042989753763
+      }
+    },
+    {
+      "id": "unsplash",
+      "mode": "browser",
+      "success": false,
+      "url": "https://unsplash.com/",
+      "final_url": "",
+      "status": 403,
+      "error": "host is in a Cloudflare/access-restriction cooldown (1799s remaining)",
+      "evaluated": false,
+      "metrics": {},
+      "below_goal": [],
+      "note": "Observed upstream HTTP 401 at the access-restriction redirect. Subsequent Browser/Auto requests are stopped by the shared restriction cooldown, not separate upstream 403 responses.",
+      "diagnostic": {
+        "requested_url": "https://unsplash.com/",
+        "final_url": null,
+        "success": false,
+        "category": "access_restriction_cooldown",
+        "stage": "validation_or_policy",
+        "reason": "host is in a Cloudflare/access-restriction cooldown (1799s remaining)",
+        "no_markdown_reason": "host is in a Cloudflare/access-restriction cooldown (1799s remaining)",
+        "reported_status": 403,
+        "status_note": "Reported status may be a synthetic policy response; upstream status is only established by completed attempts or captured responses.",
+        "elapsed_ms": 0,
+        "requested_mode": "browser",
+        "actual_mode": null,
+        "upgrade_reason": null,
+        "attempts": [],
+        "captured_responses": [],
+        "html_bytes_returned": 0,
+        "markdown_characters": 0,
+        "quality": null,
+        "uncertainty": "No completed upstream response is available; do not infer an HTTP status or a specific DNS/TLS cause from a deadline alone.",
+        "id": "unsplash",
+        "mode": "browser"
+      },
+      "blocked_subresources": [],
+      "evidence_directory": "target/quality-final/unsplash/browser",
+      "compiled_sources": {
+        "browser": 11858257899549954247,
+        "engine": 14347348966994189750,
+        "html": 14360144671618422363,
+        "pipeline": 1082283173156204338,
+        "reference": 6543807042989753763
+      }
+    },
+    {
+      "id": "unsplash",
+      "mode": "http",
+      "success": false,
+      "url": "https://unsplash.com/",
+      "final_url": "https://unsplash.com/.within.website?redir=%2F",
+      "status": 401,
+      "error": "access restricted: HTTP access denied; HTTP 401; final URL https://unsplash.com/.within.website?redir=%2F; response bytes=9357",
+      "evaluated": false,
+      "metrics": {},
+      "below_goal": [],
+      "note": "Observed upstream HTTP 401 at the access-restriction redirect. Subsequent Browser/Auto requests are stopped by the shared restriction cooldown, not separate upstream 403 responses.",
+      "diagnostic": {
+        "requested_url": "https://unsplash.com/",
+        "final_url": "https://unsplash.com/.within.website?redir=%2F",
+        "success": false,
+        "category": "access_restriction",
+        "stage": "acquisition",
+        "reason": "access restricted: HTTP access denied; HTTP 401; final URL https://unsplash.com/.within.website?redir=%2F; response bytes=9357",
+        "no_markdown_reason": "access restricted: HTTP access denied; HTTP 401; final URL https://unsplash.com/.within.website?redir=%2F; response bytes=9357",
+        "reported_status": 401,
+        "status_note": "Reported status may be a synthetic policy response; upstream status is only established by completed attempts or captured responses.",
+        "elapsed_ms": 2592,
+        "requested_mode": "http",
+        "actual_mode": "http",
+        "upgrade_reason": null,
+        "attempts": [
+          {
+            "error": null,
+            "final_url": "https://unsplash.com/",
+            "mode": "http",
+            "status": 307,
+            "url": "https://unsplash.com/"
+          },
+          {
+            "error": null,
+            "final_url": "https://unsplash.com/.within.website?redir=%2F",
+            "mode": "http",
+            "status": 401,
+            "url": "https://unsplash.com/.within.website?redir=%2F"
+          }
+        ],
+        "captured_responses": [
+          {
+            "body_hash": 16408354048802681257,
+            "bytes": 22,
+            "final_url": "https://unsplash.com/",
+            "lane": "http",
+            "requested": "https://unsplash.com/",
+            "status": 307,
+            "truncated": false,
+            "unix_seconds": 1794412411,
+            "url": "https://unsplash.com/"
+          },
+          {
+            "body_hash": 6794121650543548076,
+            "bytes": 9357,
+            "final_url": "https://unsplash.com/.within.website?redir=%2F",
+            "lane": "http",
+            "requested": "https://unsplash.com/.within.website?redir=%2F",
+            "status": 401,
+            "truncated": false,
+            "unix_seconds": 1794412412,
+            "url": "https://unsplash.com/.within.website?redir=%2F"
+          }
+        ],
+        "html_bytes_returned": 0,
+        "markdown_characters": 0,
+        "quality": null,
+        "uncertainty": null,
+        "id": "unsplash",
+        "mode": "http"
+      },
+      "blocked_subresources": [],
+      "evidence_directory": "target/quality-final/unsplash/http",
+      "compiled_sources": {
+        "browser": 11858257899549954247,
+        "engine": 14347348966994189750,
+        "html": 14360144671618422363,
+        "pipeline": 1082283173156204338,
+        "reference": 6543807042989753763
+      }
+    },
+    {
+      "id": "wiki-en",
+      "mode": "browser",
+      "success": true,
+      "url": "https://en.wikipedia.org/wiki/Web_scraping",
+      "final_url": "https://en.wikipedia.org/wiki/Web_scraping",
+      "status": 200,
+      "error": "",
+      "evaluated": true,
+      "title_match": true,
+      "body_order_preserved": true,
+      "metrics": {
+        "body": {
+          "hits": 8,
+          "total": 10,
+          "rate": 0.8
+        },
+        "link_recall": {
+          "hits": 17,
+          "total": 20,
+          "rate": 0.85
+        },
+        "link_precision": {
+          "hits": 20,
+          "total": 20,
+          "rate": 1.0
+        },
+        "image_recall": {
+          "hits": 0,
+          "total": 4,
+          "rate": 0.0
+        },
+        "image_precision": {
+          "hits": 0,
+          "total": 0,
+          "rate": null
+        },
+        "image_loaded_current_src_recall": {
+          "hits": 0,
+          "total": 0,
+          "rate": null
+        }
+      },
+      "below_goal": [
+        "body",
+        "link_recall",
+        "image_recall"
+      ],
+      "note": "Raw misses are two maintenance/advice boxes, edit/maintenance links and decorative notice icons intentionally removed by existing cleaning. Per-page raw recall goals are NOT met.",
+      "diagnostic": {
+        "requested_url": "https://en.wikipedia.org/wiki/Web_scraping",
+        "final_url": "https://en.wikipedia.org/wiki/Web_scraping",
+        "success": true,
+        "category": "acquired",
+        "stage": "complete",
+        "reason": "Acquisition completed; extraction quality is evaluated separately.",
+        "no_markdown_reason": null,
+        "reported_status": 200,
+        "status_note": "Reported status may be a synthetic policy response; upstream status is only established by completed attempts or captured responses.",
+        "elapsed_ms": 5161,
+        "requested_mode": "browser",
+        "actual_mode": "browser",
+        "upgrade_reason": null,
+        "attempts": [
+          {
+            "error": null,
+            "final_url": "https://en.wikipedia.org/wiki/Web_scraping",
+            "mode": "browser",
+            "status": 200,
+            "url": "https://en.wikipedia.org/wiki/Web_scraping"
+          }
+        ],
+        "captured_responses": [
+          {
+            "body_hash": 16943567812377056188,
+            "bytes": 259792,
+            "final_url": "https://en.wikipedia.org/wiki/Web_scraping",
+            "lane": "browser",
+            "requested": "https://en.wikipedia.org/wiki/Web_scraping",
+            "status": 200,
+            "truncated": false,
+            "unix_seconds": 1794412378,
+            "url": "https://en.wikipedia.org/wiki/Web_scraping"
+          }
+        ],
+        "html_bytes_returned": 259792,
+        "markdown_characters": 51855,
+        "quality": {
+          "decoding_errors": false,
+          "encoding": "UTF-8",
+          "encoding_source": "http",
+          "input_format": "html",
+          "replacement_characters": 0,
+          "truncated": false,
+          "warnings": []
+        },
+        "uncertainty": null,
+        "id": "wiki-en",
+        "mode": "browser"
+      },
+      "blocked_subresources": [
+        {
+          "reason": "robots.txt denied https://en.wikipedia.org/w/skins/Vector/resources/skins.vector.styles/images/arrow-down-progressive.svg?5cd6d",
+          "type": "policy_denied_subresource",
+          "url": "https://en.wikipedia.org/w/skins/Vector/resources/skins.vector.styles/images/arrow-down-progressive.svg?5cd6d"
+        },
+        {
+          "reason": "robots.txt denied https://en.wikipedia.org/w/skins/Vector/resources/skins.vector.styles/images/link-external-small-ltr-progressive.svg?fb64d",
+          "type": "policy_denied_subresource",
+          "url": "https://en.wikipedia.org/w/skins/Vector/resources/skins.vector.styles/images/link-external-small-ltr-progressive.svg?fb64d"
+        }
+      ],
+      "evidence_directory": "target/quality-final/wiki-en/browser",
+      "compiled_sources": {
+        "browser": 11858257899549954247,
+        "engine": 14347348966994189750,
+        "html": 14360144671618422363,
+        "pipeline": 1082283173156204338,
+        "reference": 6543807042989753763
+      }
+    },
+    {
+      "id": "wiki-en",
+      "mode": "http",
+      "success": true,
+      "url": "https://en.wikipedia.org/wiki/Web_scraping",
+      "final_url": "https://en.wikipedia.org/wiki/Web_scraping",
+      "status": 200,
+      "error": "",
+      "evaluated": true,
+      "title_match": true,
+      "body_order_preserved": true,
+      "metrics": {
+        "body": {
+          "hits": 8,
+          "total": 10,
+          "rate": 0.8
+        },
+        "link_recall": {
+          "hits": 17,
+          "total": 20,
+          "rate": 0.85
+        },
+        "link_precision": {
+          "hits": 20,
+          "total": 20,
+          "rate": 1.0
+        },
+        "image_recall": {
+          "hits": 0,
+          "total": 4,
+          "rate": 0.0
+        },
+        "image_precision": {
+          "hits": 0,
+          "total": 0,
+          "rate": null
+        },
+        "image_loaded_current_src_recall": {
+          "hits": 0,
+          "total": 0,
+          "rate": null
+        }
+      },
+      "below_goal": [
+        "body",
+        "link_recall",
+        "image_recall"
+      ],
+      "note": "Raw misses are two maintenance/advice boxes, edit/maintenance links and decorative notice icons intentionally removed by existing cleaning. Per-page raw recall goals are NOT met.",
+      "diagnostic": {
+        "requested_url": "https://en.wikipedia.org/wiki/Web_scraping",
+        "final_url": "https://en.wikipedia.org/wiki/Web_scraping",
+        "success": true,
+        "category": "acquired",
+        "stage": "complete",
+        "reason": "Acquisition completed; extraction quality is evaluated separately.",
+        "no_markdown_reason": null,
+        "reported_status": 200,
+        "status_note": "Reported status may be a synthetic policy response; upstream status is only established by completed attempts or captured responses.",
+        "elapsed_ms": 1813,
+        "requested_mode": "http",
+        "actual_mode": "http",
+        "upgrade_reason": null,
+        "attempts": [
+          {
+            "error": null,
+            "final_url": "https://en.wikipedia.org/wiki/Web_scraping",
+            "mode": "http",
+            "status": 200,
+            "url": "https://en.wikipedia.org/wiki/Web_scraping"
+          }
+        ],
+        "captured_responses": [
+          {
+            "body_hash": 7286069873622459657,
+            "bytes": 238903,
+            "final_url": "https://en.wikipedia.org/wiki/Web_scraping",
+            "lane": "http",
+            "requested": "https://en.wikipedia.org/wiki/Web_scraping",
+            "status": 200,
+            "truncated": false,
+            "unix_seconds": 1794412373,
+            "url": "https://en.wikipedia.org/wiki/Web_scraping"
+          }
+        ],
+        "html_bytes_returned": 238903,
+        "markdown_characters": 51855,
+        "quality": {
+          "decoding_errors": false,
+          "encoding": "UTF-8",
+          "encoding_source": "http",
+          "input_format": "html",
+          "replacement_characters": 0,
+          "truncated": false,
+          "warnings": []
+        },
+        "uncertainty": null,
+        "id": "wiki-en",
+        "mode": "http"
+      },
+      "blocked_subresources": [],
+      "evidence_directory": "target/quality-final/wiki-en/http",
+      "compiled_sources": {
+        "browser": 11858257899549954247,
+        "engine": 14347348966994189750,
+        "html": 14360144671618422363,
+        "pipeline": 1082283173156204338,
+        "reference": 6543807042989753763
+      }
+    },
+    {
+      "id": "wiki-ja",
+      "mode": "browser",
+      "success": true,
+      "url": "https://ja.wikipedia.org/wiki/ウェブスクレイピング",
+      "final_url": "https://ja.wikipedia.org/wiki/%E3%82%A6%E3%82%A7%E3%83%96%E3%82%B9%E3%82%AF%E3%83%AC%E3%82%A4%E3%83%94%E3%83%B3%E3%82%B0",
+      "status": 200,
+      "error": "",
+      "evaluated": true,
+      "title_match": true,
+      "body_order_preserved": true,
+      "metrics": {
+        "body": {
+          "hits": 9,
+          "total": 10,
+          "rate": 0.9
+        },
+        "link_recall": {
+          "hits": 17,
+          "total": 19,
+          "rate": 0.8947368421052632
+        },
+        "link_precision": {
+          "hits": 20,
+          "total": 20,
+          "rate": 1.0
+        },
+        "image_recall": {
+          "hits": 1,
+          "total": 3,
+          "rate": 0.3333333333333333
+        },
+        "image_precision": {
+          "hits": 2,
+          "total": 2,
+          "rate": 1.0
+        },
+        "image_loaded_current_src_recall": {
+          "hits": 0,
+          "total": 0,
+          "rate": null
+        }
+      },
+      "below_goal": [
+        "body",
+        "link_recall",
+        "image_recall"
+      ],
+      "note": "Raw misses are a translation-maintenance box, an edit link, authority navigation and notice/edit icons. Per-page raw recall goals are NOT met.",
+      "diagnostic": {
+        "requested_url": "https://ja.wikipedia.org/wiki/ウェブスクレイピング",
+        "final_url": "https://ja.wikipedia.org/wiki/%E3%82%A6%E3%82%A7%E3%83%96%E3%82%B9%E3%82%AF%E3%83%AC%E3%82%A4%E3%83%94%E3%83%B3%E3%82%B0",
+        "success": true,
+        "category": "acquired",
+        "stage": "complete",
+        "reason": "Acquisition completed; extraction quality is evaluated separately.",
+        "no_markdown_reason": null,
+        "reported_status": 200,
+        "status_note": "Reported status may be a synthetic policy response; upstream status is only established by completed attempts or captured responses.",
+        "elapsed_ms": 5219,
+        "requested_mode": "browser",
+        "actual_mode": "browser",
+        "upgrade_reason": null,
+        "attempts": [
+          {
+            "error": null,
+            "final_url": "https://ja.wikipedia.org/wiki/%E3%82%A6%E3%82%A7%E3%83%96%E3%82%B9%E3%82%AF%E3%83%AC%E3%82%A4%E3%83%94%E3%83%B3%E3%82%B0",
+            "mode": "browser",
+            "status": 200,
+            "url": "https://ja.wikipedia.org/wiki/ウェブスクレイピング"
+          }
+        ],
+        "captured_responses": [
+          {
+            "body_hash": 2881233811096090829,
+            "bytes": 108327,
+            "final_url": "https://ja.wikipedia.org/wiki/%E3%82%A6%E3%82%A7%E3%83%96%E3%82%B9%E3%82%AF%E3%83%AC%E3%82%A4%E3%83%94%E3%83%B3%E3%82%B0",
+            "lane": "browser",
+            "requested": "https://ja.wikipedia.org/wiki/ウェブスクレイピング",
+            "status": 200,
+            "truncated": false,
+            "unix_seconds": 1794412395,
+            "url": "https://ja.wikipedia.org/wiki/ウェブスクレイピング"
+          }
+        ],
+        "html_bytes_returned": 108327,
+        "markdown_characters": 11174,
+        "quality": {
+          "decoding_errors": false,
+          "encoding": "UTF-8",
+          "encoding_source": "http",
+          "input_format": "html",
+          "replacement_characters": 0,
+          "truncated": false,
+          "warnings": []
+        },
+        "uncertainty": null,
+        "id": "wiki-ja",
+        "mode": "browser"
+      },
+      "blocked_subresources": [
+        {
+          "reason": "robots.txt denied https://ja.wikipedia.org/w/skins/Vector/resources/skins.vector.styles/images/arrow-down-progressive.svg?5cd6d",
+          "type": "policy_denied_subresource",
+          "url": "https://ja.wikipedia.org/w/skins/Vector/resources/skins.vector.styles/images/arrow-down-progressive.svg?5cd6d"
+        },
+        {
+          "reason": "robots.txt denied https://ja.wikipedia.org/w/skins/Vector/resources/skins.vector.styles/images/link-external-small-ltr-progressive.svg?fb64d",
+          "type": "policy_denied_subresource",
+          "url": "https://ja.wikipedia.org/w/skins/Vector/resources/skins.vector.styles/images/link-external-small-ltr-progressive.svg?fb64d"
+        }
+      ],
+      "evidence_directory": "target/quality-final/wiki-ja/browser",
+      "compiled_sources": {
+        "browser": 11858257899549954247,
+        "engine": 14347348966994189750,
+        "html": 14360144671618422363,
+        "pipeline": 1082283173156204338,
+        "reference": 6543807042989753763
+      }
+    },
+    {
+      "id": "wiki-ja",
+      "mode": "http",
+      "success": true,
+      "url": "https://ja.wikipedia.org/wiki/ウェブスクレイピング",
+      "final_url": "https://ja.wikipedia.org/wiki/%E3%82%A6%E3%82%A7%E3%83%96%E3%82%B9%E3%82%AF%E3%83%AC%E3%82%A4%E3%83%94%E3%83%B3%E3%82%B0",
+      "status": 200,
+      "error": "",
+      "evaluated": true,
+      "title_match": true,
+      "body_order_preserved": true,
+      "metrics": {
+        "body": {
+          "hits": 9,
+          "total": 10,
+          "rate": 0.9
+        },
+        "link_recall": {
+          "hits": 17,
+          "total": 19,
+          "rate": 0.8947368421052632
+        },
+        "link_precision": {
+          "hits": 20,
+          "total": 20,
+          "rate": 1.0
+        },
+        "image_recall": {
+          "hits": 1,
+          "total": 3,
+          "rate": 0.3333333333333333
+        },
+        "image_precision": {
+          "hits": 2,
+          "total": 2,
+          "rate": 1.0
+        },
+        "image_loaded_current_src_recall": {
+          "hits": 0,
+          "total": 0,
+          "rate": null
+        }
+      },
+      "below_goal": [
+        "body",
+        "link_recall",
+        "image_recall"
+      ],
+      "note": "Raw misses are a translation-maintenance box, an edit link, authority navigation and notice/edit icons. Per-page raw recall goals are NOT met.",
+      "diagnostic": {
+        "requested_url": "https://ja.wikipedia.org/wiki/ウェブスクレイピング",
+        "final_url": "https://ja.wikipedia.org/wiki/%E3%82%A6%E3%82%A7%E3%83%96%E3%82%B9%E3%82%AF%E3%83%AC%E3%82%A4%E3%83%94%E3%83%B3%E3%82%B0",
+        "success": true,
+        "category": "acquired",
+        "stage": "complete",
+        "reason": "Acquisition completed; extraction quality is evaluated separately.",
+        "no_markdown_reason": null,
+        "reported_status": 200,
+        "status_note": "Reported status may be a synthetic policy response; upstream status is only established by completed attempts or captured responses.",
+        "elapsed_ms": 2085,
+        "requested_mode": "http",
+        "actual_mode": "http",
+        "upgrade_reason": null,
+        "attempts": [
+          {
+            "error": null,
+            "final_url": "https://ja.wikipedia.org/wiki/%E3%82%A6%E3%82%A7%E3%83%96%E3%82%B9%E3%82%AF%E3%83%AC%E3%82%A4%E3%83%94%E3%83%B3%E3%82%B0",
+            "mode": "http",
+            "status": 200,
+            "url": "https://ja.wikipedia.org/wiki/ウェブスクレイピング"
+          }
+        ],
+        "captured_responses": [
+          {
+            "body_hash": 4843906171799339989,
+            "bytes": 104918,
+            "final_url": "https://ja.wikipedia.org/wiki/%E3%82%A6%E3%82%A7%E3%83%96%E3%82%B9%E3%82%AF%E3%83%AC%E3%82%A4%E3%83%94%E3%83%B3%E3%82%B0",
+            "lane": "http",
+            "requested": "https://ja.wikipedia.org/wiki/ウェブスクレイピング",
+            "status": 200,
+            "truncated": false,
+            "unix_seconds": 1794412389,
+            "url": "https://ja.wikipedia.org/wiki/%E3%82%A6%E3%82%A7%E3%83%96%E3%82%B9%E3%82%AF%E3%83%AC%E3%82%A4%E3%83%94%E3%83%B3%E3%82%B0"
+          }
+        ],
+        "html_bytes_returned": 104918,
+        "markdown_characters": 11174,
+        "quality": {
+          "decoding_errors": false,
+          "encoding": "UTF-8",
+          "encoding_source": "http",
+          "input_format": "html",
+          "replacement_characters": 0,
+          "truncated": false,
+          "warnings": []
+        },
+        "uncertainty": null,
+        "id": "wiki-ja",
+        "mode": "http"
+      },
+      "blocked_subresources": [],
+      "evidence_directory": "target/quality-final/wiki-ja/http",
+      "compiled_sources": {
+        "browser": 11858257899549954247,
+        "engine": 14347348966994189750,
+        "html": 14360144671618422363,
+        "pipeline": 1082283173156204338,
+        "reference": 6543807042989753763
+      }
+    },
+    {
+      "id": "wiki-zh",
+      "mode": "browser",
+      "success": true,
+      "url": "https://zh.wikipedia.org/wiki/网络爬虫",
+      "final_url": "https://zh.wikipedia.org/wiki/%E7%BD%91%E7%BB%9C%E7%88%AC%E8%99%AB",
+      "status": 200,
+      "error": "",
+      "evaluated": true,
+      "title_match": true,
+      "body_order_preserved": true,
+      "metrics": {
+        "body": {
+          "hits": 9,
+          "total": 10,
+          "rate": 0.9
+        },
+        "link_recall": {
+          "hits": 12,
+          "total": 20,
+          "rate": 0.6
+        },
+        "link_precision": {
+          "hits": 20,
+          "total": 20,
+          "rate": 1.0
+        },
+        "image_recall": {
+          "hits": 1,
+          "total": 3,
+          "rate": 0.3333333333333333
+        },
+        "image_precision": {
+          "hits": 4,
+          "total": 4,
+          "rate": 1.0
+        },
+        "image_loaded_current_src_recall": {
+          "hits": 0,
+          "total": 0,
+          "rate": null
+        }
+      },
+      "below_goal": [
+        "body",
+        "link_recall",
+        "image_recall"
+      ],
+      "note": "Raw misses are a maintenance box, edit/maintenance/authority-navigation links and notice/edit icons. The article diagram and its responsive size are extracted. Per-page raw recall goals are NOT met.",
+      "diagnostic": {
+        "requested_url": "https://zh.wikipedia.org/wiki/网络爬虫",
+        "final_url": "https://zh.wikipedia.org/wiki/%E7%BD%91%E7%BB%9C%E7%88%AC%E8%99%AB",
+        "success": true,
+        "category": "acquired",
+        "stage": "complete",
+        "reason": "Acquisition completed; extraction quality is evaluated separately.",
+        "no_markdown_reason": null,
+        "reported_status": 200,
+        "status_note": "Reported status may be a synthetic policy response; upstream status is only established by completed attempts or captured responses.",
+        "elapsed_ms": 7761,
+        "requested_mode": "browser",
+        "actual_mode": "browser",
+        "upgrade_reason": null,
+        "attempts": [
+          {
+            "error": null,
+            "final_url": "https://zh.wikipedia.org/wiki/%E7%BD%91%E7%BB%9C%E7%88%AC%E8%99%AB",
+            "mode": "browser",
+            "status": 200,
+            "url": "https://zh.wikipedia.org/wiki/网络爬虫"
+          }
+        ],
+        "captured_responses": [
+          {
+            "body_hash": 2342846996660390477,
+            "bytes": 143047,
+            "final_url": "https://zh.wikipedia.org/wiki/%E7%BD%91%E7%BB%9C%E7%88%AC%E8%99%AB",
+            "lane": "browser",
+            "requested": "https://zh.wikipedia.org/wiki/网络爬虫",
+            "status": 200,
+            "truncated": false,
+            "unix_seconds": 1794412387,
+            "url": "https://zh.wikipedia.org/wiki/网络爬虫"
+          }
+        ],
+        "html_bytes_returned": 143047,
+        "markdown_characters": 14929,
+        "quality": {
+          "decoding_errors": false,
+          "encoding": "UTF-8",
+          "encoding_source": "http",
+          "input_format": "html",
+          "replacement_characters": 0,
+          "truncated": false,
+          "warnings": []
+        },
+        "uncertainty": null,
+        "id": "wiki-zh",
+        "mode": "browser"
+      },
+      "blocked_subresources": [
+        {
+          "reason": "robots.txt denied https://zh.wikipedia.org/w/skins/Vector/resources/skins.vector.styles/images/arrow-down-progressive.svg?5cd6d",
+          "type": "policy_denied_subresource",
+          "url": "https://zh.wikipedia.org/w/skins/Vector/resources/skins.vector.styles/images/arrow-down-progressive.svg?5cd6d"
+        },
+        {
+          "reason": "robots.txt denied https://zh.wikipedia.org/w/resources/src/mediawiki.skinning/images/magnify-clip-ltr.svg?8330e",
+          "type": "policy_denied_subresource",
+          "url": "https://zh.wikipedia.org/w/resources/src/mediawiki.skinning/images/magnify-clip-ltr.svg?8330e"
+        },
+        {
+          "reason": "robots.txt denied https://zh.wikipedia.org/w/skins/Vector/resources/skins.vector.styles/images/link-external-small-ltr-progressive.svg?fb64d",
+          "type": "policy_denied_subresource",
+          "url": "https://zh.wikipedia.org/w/skins/Vector/resources/skins.vector.styles/images/link-external-small-ltr-progressive.svg?fb64d"
+        }
+      ],
+      "evidence_directory": "target/quality-final/wiki-zh/browser",
+      "compiled_sources": {
+        "browser": 11858257899549954247,
+        "engine": 14347348966994189750,
+        "html": 14360144671618422363,
+        "pipeline": 1082283173156204338,
+        "reference": 6543807042989753763
+      }
+    },
+    {
+      "id": "wiki-zh",
+      "mode": "http",
+      "success": true,
+      "url": "https://zh.wikipedia.org/wiki/网络爬虫",
+      "final_url": "https://zh.wikipedia.org/wiki/%E7%BD%91%E7%BB%9C%E7%88%AC%E8%99%AB",
+      "status": 200,
+      "error": "",
+      "evaluated": true,
+      "title_match": true,
+      "body_order_preserved": true,
+      "metrics": {
+        "body": {
+          "hits": 9,
+          "total": 10,
+          "rate": 0.9
+        },
+        "link_recall": {
+          "hits": 12,
+          "total": 20,
+          "rate": 0.6
+        },
+        "link_precision": {
+          "hits": 20,
+          "total": 20,
+          "rate": 1.0
+        },
+        "image_recall": {
+          "hits": 1,
+          "total": 3,
+          "rate": 0.3333333333333333
+        },
+        "image_precision": {
+          "hits": 4,
+          "total": 4,
+          "rate": 1.0
+        },
+        "image_loaded_current_src_recall": {
+          "hits": 0,
+          "total": 0,
+          "rate": null
+        }
+      },
+      "below_goal": [
+        "body",
+        "link_recall",
+        "image_recall"
+      ],
+      "note": "Raw misses are a maintenance box, edit/maintenance/authority-navigation links and notice/edit icons. The article diagram and its responsive size are extracted. Per-page raw recall goals are NOT met.",
+      "diagnostic": {
+        "requested_url": "https://zh.wikipedia.org/wiki/网络爬虫",
+        "final_url": "https://zh.wikipedia.org/wiki/%E7%BD%91%E7%BB%9C%E7%88%AC%E8%99%AB",
+        "success": true,
+        "category": "acquired",
+        "stage": "complete",
+        "reason": "Acquisition completed; extraction quality is evaluated separately.",
+        "no_markdown_reason": null,
+        "reported_status": 200,
+        "status_note": "Reported status may be a synthetic policy response; upstream status is only established by completed attempts or captured responses.",
+        "elapsed_ms": 1682,
+        "requested_mode": "http",
+        "actual_mode": "http",
+        "upgrade_reason": null,
+        "attempts": [
+          {
+            "error": null,
+            "final_url": "https://zh.wikipedia.org/wiki/%E7%BD%91%E7%BB%9C%E7%88%AC%E8%99%AB",
+            "mode": "http",
+            "status": 200,
+            "url": "https://zh.wikipedia.org/wiki/网络爬虫"
+          }
+        ],
+        "captured_responses": [
+          {
+            "body_hash": 5939267642783559008,
+            "bytes": 141178,
+            "final_url": "https://zh.wikipedia.org/wiki/%E7%BD%91%E7%BB%9C%E7%88%AC%E8%99%AB",
+            "lane": "http",
+            "requested": "https://zh.wikipedia.org/wiki/网络爬虫",
+            "status": 200,
+            "truncated": false,
+            "unix_seconds": 1794412380,
+            "url": "https://zh.wikipedia.org/wiki/%E7%BD%91%E7%BB%9C%E7%88%AC%E8%99%AB"
+          }
+        ],
+        "html_bytes_returned": 141178,
+        "markdown_characters": 14929,
+        "quality": {
+          "decoding_errors": false,
+          "encoding": "UTF-8",
+          "encoding_source": "http",
+          "input_format": "html",
+          "replacement_characters": 0,
+          "truncated": false,
+          "warnings": []
+        },
+        "uncertainty": null,
+        "id": "wiki-zh",
+        "mode": "http"
+      },
+      "blocked_subresources": [],
+      "evidence_directory": "target/quality-final/wiki-zh/http",
+      "compiled_sources": {
+        "browser": 11858257899549954247,
+        "engine": 14347348966994189750,
+        "html": 14360144671618422363,
+        "pipeline": 1082283173156204338,
+        "reference": 6543807042989753763
+      }
+    }
+  ]
+}
