@@ -30,11 +30,7 @@ integration call sites and their limits are in scripts/io-contract.json.
 - Existing migration debt is recorded in scripts/io-debt.json. Do not add or
   disguise violations, increase an allowance, or declare the project compliant
   while owned debt remains. The migration CI gate prevents new debt; the strict
-  audit must fail until owned findings and owned transport gaps are removed.
-  Explicitly authorized migration-mode releases may retain recorded debt;
-  release workflows must still reject new debt and forbidden dependencies,
-  and worker task definitions must explicitly set OXCRAWL_IO_POLICY=migration.
-  Mandatory ring capabilities must still pass in the deployment container.
+  gate must fail until owned findings and owned transport gaps are removed.
   Dependency exclusions must name exact existing call sites; they cannot
   exempt direct sockets, DNS, files, queues, or payload work in blocking workers.
   Report third-party I/O as excluded, never as io_uring-certified.

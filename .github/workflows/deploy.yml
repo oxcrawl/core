@@ -23,11 +23,8 @@ jobs:
       image: ${{ steps.image.outputs.image }}
     steps:
       - uses: actions/checkout@v7
-      - name: Validate explicitly authorized migration-mode release
-        run: |
-          python3 scripts/test-io-contract.py
-          python3 scripts/check-io-contract.py
-          python3 scripts/check-production-deps.py
+      - name: Require complete core-owned io_uring migration before release
+        run: python3 scripts/check-io-contract.py --strict
       - name: Validate release and deployment code
         run: |
           set -euo pipefail
