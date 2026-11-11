@@ -236,6 +236,7 @@ async fn browser_render_delay_keeps_request_policy_events_moving() {
     let crawler = Crawler::bootstrap_async(Options {
         shards: 1,
         sqpoll: false,
+        per_host_rps: 100.0,
         local_browser: true,
         ..Default::default()
     })
