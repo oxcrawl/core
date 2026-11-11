@@ -22,6 +22,8 @@ RUN apt-get update \
     && printf '%s\n' '#!/bin/sh' 'exec /usr/bin/chromium --no-sandbox "$@"' > /usr/local/bin/chromium \
     && chmod 755 /usr/local/bin/chromium
 COPY --from=build /out/oxcrawl-worker /usr/local/bin/oxcrawl-worker
+# Existing ECS revisions still invoke the pre-rename command.
+RUN ln -s oxcrawl-worker /usr/local/bin/crawl4rs-worker
 ENV OXCRAWL_ROLE=fetch \
     OXCRAWL_WORKER_ROLE=browser \
     OXCRAWL_CHROME_NO_SANDBOX=1 \

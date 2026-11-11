@@ -20,6 +20,8 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /var/lib/crawl4rs
 COPY --from=build /out/oxcrawl-worker /usr/local/bin/oxcrawl-worker
+# Existing ECS revisions still invoke the pre-rename command.
+RUN ln -s oxcrawl-worker /usr/local/bin/crawl4rs-worker
 ENV OXCRAWL_DATA=/var/lib/crawl4rs
 WORKDIR /var/lib/crawl4rs
 EXPOSE 8080
