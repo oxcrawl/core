@@ -71,6 +71,26 @@
         "dynamodb:UpdateItem"
       ],
       "Resource": "arn:aws:dynamodb:ap-northeast-1:123456789012:table/crawl4rs-deploy-lock"
+    },
+    {
+      "Sid": "PublishWebAssets",
+      "Effect": "Allow",
+      "Action": "ssm:SendCommand",
+      "Resource": [
+        "arn:aws:ssm:ap-northeast-1:123456789012:document/crawl4rs-publish-web-assets",
+        "arn:aws:ec2:ap-northeast-1:123456789012:instance/i-0123456789abcdef0"
+      ]
+    },
+    {
+      "Sid": "ReadWebPublication",
+      "Effect": "Allow",
+      "Action": "ssm:GetCommandInvocation",
+      "Resource": "*",
+      "Condition": {
+        "StringEquals": {
+          "aws:RequestedRegion": "ap-northeast-1"
+        }
+      }
     }
   ]
 }
