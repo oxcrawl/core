@@ -153,7 +153,7 @@ impl BrowserFactory for CdpFactory {
             next_id,
             session_id,
             events,
-            loaded: false,
+            readiness: NavigationReadiness::default(),
             status: 0,
             final_url: String::new(),
             headers: Vec::new(),
@@ -167,13 +167,41 @@ impl BrowserFactory for CdpFactory {
     }
 }
 
+/// Only main-session document events establish navigation readiness. Child-frame
+/// completion must not release a page whose deferred scripts are still loading.
+#[derive(Default)]
+struct NavigationReadiness {
+    dom: bool,
+    load: bool,
+}
+
+impl NavigationReadiness {
+    fn note(&mut self, method: &str) {
+        match method {
+            "Page.domContentEventFired" => self.dom = true,
+            "Page.loadEventFired" => {
+                self.dom = true;
+                self.load = true;
+            }
+            _ => {}
+        }
+    }
+
+    fn ready(&self, until: crawl4rs_core::WaitUntil) -> bool {
+        match until {
+            crawl4rs_core::WaitUntil::DomContentLoaded => self.dom,
+            crawl4rs_core::WaitUntil::Load | crawl4rs_core::WaitUntil::NetworkIdle => self.load,
+        }
+    }
+}
+
 struct CdpSession {
     child: Child,
     socket: PolicySocket,
     next_id: i64,
     session_id: String,
     events: VecDeque<Value>,
-    loaded: bool,
+    readiness: NavigationReadiness,
     status: u16,
     final_url: String,
     headers: Vec<(String, String)>,
@@ -239,7 +267,7 @@ impl BrowserSession for CdpSession {
         self.socket.identity = req.user_agent.clone();
         self.socket.fatal = None;
         self.socket.signals = Default::default();
-        self.loaded = false;
+        self.readiness = NavigationReadiness::default();
         self.status = 0;
         self.final_url.clear();
         self.headers.clear();
@@ -456,11 +484,8 @@ impl CdpSession {
 
     fn note(&mut self, value: &Value) {
         let method = value.get("method").and_then(|m| m.as_str()).unwrap_or("");
-        if method == "Page.loadEventFired"
-            || method == "Page.frameStoppedLoading"
-            || method == "Page.domContentEventFired"
-        {
-            self.loaded = true;
+        if value.get("sessionId").and_then(Value::as_str) == Some(self.session_id.as_str()) {
+            self.readiness.note(method);
         }
         if method == "Network.requestWillBeSent"
             || method == "Network.responseReceived"
@@ -499,9 +524,13 @@ impl CdpSession {
         }
     }
 
-    async fn wait_load(&mut self, budget: Duration) -> Result<(), CrawlError> {
+    async fn wait_load(
+        &mut self,
+        budget: Duration,
+        until: crawl4rs_core::WaitUntil,
+    ) -> Result<(), CrawlError> {
         self.drain_notes();
-        if self.loaded {
+        if self.readiness.ready(until) {
             return Ok(());
         }
         let session = self.session_id.clone();
@@ -509,7 +538,7 @@ impl CdpSession {
             loop {
                 if let Some(value) = self.events.pop_front() {
                     self.note(&value);
-                    if self.loaded {
+                    if self.readiness.ready(until) {
                         return Ok(());
                     }
                     continue;
@@ -524,7 +553,7 @@ impl CdpSession {
                     }
                 }
                 self.note(&value);
-                if self.loaded {
+                if self.readiness.ready(until) {
                     return Ok(());
                 }
             }
@@ -599,7 +628,7 @@ impl CdpSession {
     }
 
     async fn wait_until(&mut self, req: &FetchRequest) -> Result<(), CrawlError> {
-        self.wait_load(req.timeout).await?;
+        self.wait_load(req.timeout, req.wait_until).await?;
         if matches!(req.wait_until, crawl4rs_core::WaitUntil::NetworkIdle) {
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
