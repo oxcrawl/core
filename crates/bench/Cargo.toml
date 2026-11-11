@@ -30,6 +30,10 @@ path = "src/biglocal.rs"
 name = "crawl4rs-deepseek"
 path = "src/deepseek.rs"
 
+[[bin]]
+name = "crawl4rs-quality"
+path = "src/quality.rs"
+
 [dependencies]
 async-trait = { workspace = true }
 bytes = { workspace = true }

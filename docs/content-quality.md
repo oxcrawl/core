@@ -60,6 +60,27 @@ extraction retains responsive and lazy-load candidates and associates `source`
 with picture, video, or audio parents. Canonical URLs are metadata, not implicit
 redirects. Metadata also contains Open Graph values and JSON-encoded `json_ld`.
 
+Content selection preserves document context: `css_selector` and
+`excluded_selector` affect extracted content, while base URL, title, meta tags,
+language, canonical, alternates, and JSON-LD remain sourced from the original
+document. Selector-enabled processing retains an additional DOM; ordinary
+processing does not. A missing content selector retains the full document and
+reports `css_selector_no_match_fallback`. Invalid selectors report
+`invalid_css_selector` or `invalid_excluded_selector`. Responsive media URL
+tokens retain embedded commas; data URL payload fragments are not treated as
+relative image URLs.
+
+Further quality work should be driven by representative site fixtures. Encoding,
+Markdown structure, selection context, URL resolution, media candidates, and
+fallback diagnostics can be checked deterministically offline. Browser rendering
+can recover client-rendered content, but requires Chromium-image validation and
+bounded escalation budgets. Site-specific selectors need drift monitoring;
+aggressive boilerplate removal risks losing short or navigation-heavy content.
+LLM extraction and OCR require separate accuracy, latency, and cost evaluation
+before becoming defaults. Existing retry/pacing and robots restrictions remain
+the acquisition contract. None of these parser checks establish production
+transport compliance or replica capacity.
+
 ## Result contract
 
 `CrawlResult.content_quality` and `PageDocument.content_quality` are optional,
@@ -136,3 +157,66 @@ The content-quality-only change was isolated from concurrent policy work before
 publication. `cargo test --workspace --lib` passed in that isolated worktree,
 as did the two local HTTP tests and nine HTML quality integration tests. The
 shared-worktree failures above do not reproduce in this isolated change.
+
+### Live-site investigation (2026-11-11–12, Asia/Singapore)
+
+The reproducible [bench and evidence format](../crates/bench/quality/README.md)
+and [per-page results](../crates/bench/quality/results.json) cover sixteen URLs:
+the twelve original samples plus four explicitly labelled replacements. Thirteen
+pages obtained usable rendered references after repairs; original failures remain
+in the report. Page jobs were sequential, admission capped at two, origin pacing
+at one request/second, page budgets at thirty seconds and retries at one. The
+browser used the same crawler identity/language and a measured 1280×900 viewport.
+No regional service or production deployment was involved.
+
+Across those thirteen browser references, raw body block matches were 111/115,
+link precision 226/226, link recall 178/191, image-candidate URL precision 44/44,
+and image-candidate recall 34/42. These are sampled aggregate counts, not whole-page
+coverage or per-page acceptance. Wikipedia's English/Chinese/Japanese pages miss
+maintenance boxes, editing/authority-navigation links and decorative notice icons
+because existing cleaning intentionally removes them. Several per-page recall
+goals therefore remain unmet; the report retains these misses without lowering
+thresholds. Titles and sampled block order matched all thirteen references.
+
+The JavaScript Quotes page matched 0/10 body blocks in HTTP-only mode and 10/10
+in Browser and Auto modes; Auto recorded `javascript_shell` escalation. Books
+Travel retained all eleven sampled covers and the detail page its one cover.
+All twelve loaded `currentSrc` samples were extracted. NASA retained twenty
+sampled image URLs, but none of those images had loaded at the capture instant;
+this does not establish image download/display success. Default output also
+retains some source navigation and repeated labels, notably on MDN. This run does
+not establish universal main-content-only extraction or image-pixel fidelity.
+
+Repairs found by the investigation include recycling selected io_uring buffers
+on discarded/late receive completions; retaining an authorized main document when
+optional subresources fail robots checks (while still blocking those resources);
+setting the actual CSS viewport rather than only the outer window size; and
+servicing CDP authorization events during explicit render delays. The last issue
+was reproduced by an asynchronous local article that remained at its placeholder
+despite a two-second wait. A real Chromium regression now receives its body.
+NASA's analytics-robots failure no longer discards its news document, and the
+latest live run succeeds. Thirty-two pre-existing saved processor snapshots
+replayed identically after the transport/diagnostic repairs. Live acquisition
+rechecks are separate observations; deterministic tests establish the repaired
+lifecycle behavior.
+
+GitHub and Books homepages still exceed the fixed browser budget; no completed
+transport error establishes a narrower cause. Unsplash returns upstream HTTP 401
+at an access-restriction redirect; subsequent Browser/Auto requests are blocked
+by cooldown without another upstream request. NASA HTTP additionally showed an
+intermittent TLS decryption failure on one recheck, while other attempts succeeded;
+no certificate bypass or speculative TLS workaround was introduced. Detailed
+records distinguish those cases from empty source bytes and from parsing errors.
+The existing public failure reason now carries stage/mode/URL/budget/last-error
+context, and empty HTTP responses carry status, final URL and byte count rather
+than an unsupported anti-bot attribution. The frontend placeholder text mentioned
+in the request does not exist in this repository; consumers must retain the
+backend reason instead of replacing it with a generic empty-content message.
+
+Validation includes core/html/extract tests, the HTML quality corpus, five local
+HTTP/Chromium integrations (including viewport and asynchronous-render checks),
+nine browser tests including the live guarded-navigation test, workspace library
+tests, source/dependency gates and fetch-ring syscall verification. Kernel buffer
+ownership, malformed TLS bursts, protocol reuse and cancellation tests pass.
+Existing owned I/O debt remains. These checks do not certify excluded third-party
+transports, live regional failover or 128-replica capacity.

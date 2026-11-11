@@ -9,6 +9,7 @@ fn page(text: &str, content_type: &str, url: &str) -> FetchedPage {
         ..Default::default()
     }
 }
+
 #[test]
 fn html5_multilingual_structures_and_media() {
     let page = page(
@@ -286,4 +287,89 @@ fn pruning_does_not_split_inline_text_in_a_leaf_container() {
         "{}",
         out.markdown.fit
     );
+}
+
+#[test]
+fn content_selection_preserves_document_context() {
+    let input = r#"<html lang="zh-Hans"><head>
+        <base href="/assets/">
+        <title> 文档 &amp; 示例 </title>
+        <meta property="og:title" content="分享标题">
+        <link rel="canonical" href="article">
+        <script type="application/ld+json">{"@type":"Article"}</script>
+        </head><body><aside>外部噪声</aside>
+        <main><p>正文 <a href="next">下一页</a></p><img src="photo.png" alt="photo"></main>
+        </body></html>"#;
+    for exclude in [false, true] {
+        let mut cfg = CrawlerRunConfig::default();
+        if exclude {
+            cfg.excluded_selector = Some("head, aside".into());
+        } else {
+            cfg.css_selector = Some("main".into());
+        }
+        let out = HtmlProcessor.process(
+            &page(input, "text/html", "https://example.com/redirected/page"),
+            &cfg,
+        );
+        assert_eq!(out.metadata["title"], "文档 & 示例");
+        assert_eq!(out.metadata["og:title"], "分享标题");
+        assert_eq!(out.metadata["lang"], "zh-Hans");
+        assert_eq!(
+            out.metadata["canonical"],
+            "https://example.com/assets/article"
+        );
+        assert!(out.metadata["json_ld"].contains("Article"));
+        assert!(
+            out.links
+                .internal
+                .iter()
+                .any(|l| l.href == "https://example.com/assets/next")
+        );
+        assert!(
+            out.media
+                .images
+                .iter()
+                .any(|m| m.src == "https://example.com/assets/photo.png")
+        );
+        assert!(out.markdown.raw.contains("https://example.com/assets/next"));
+        assert!(!out.plain_text.contains("外部噪声"));
+        assert!(!out.plain_text.contains("Article"));
+    }
+}
+
+#[test]
+fn responsive_media_urls_keep_embedded_commas() {
+    let out = HtmlProcessor.process(
+        &page(
+            r#"<picture><source srcset="data:image/png;base64,AAAA 1x, /img/large,wide.png 2x"><img src="/fallback.png" srcset="/small.png, /large.png 2x"></picture>"#,
+            "text/html", "https://example.com/page",
+        ), &Default::default(),
+    );
+    let urls: Vec<_> = out.media.images.iter().map(|m| m.src.as_str()).collect();
+    assert!(
+        urls.contains(&"https://example.com/img/large,wide.png"),
+        "{urls:?}"
+    );
+    assert!(urls.contains(&"https://example.com/small.png"));
+    assert!(urls.contains(&"https://example.com/large.png"));
+    assert!(!urls.contains(&"https://example.com/AAAA"), "{urls:?}");
+}
+
+#[test]
+fn selector_fallbacks_are_visible_without_losing_content() {
+    for (selector, warning) in [
+        (".missing", "css_selector_no_match_fallback"),
+        ("[", "invalid_css_selector"),
+    ] {
+        let mut cfg = CrawlerRunConfig::default();
+        cfg.css_selector = Some(selector.into());
+        cfg.excluded_selector = Some("[".into());
+        let out = HtmlProcessor.process(
+            &page("<main>保留正文</main>", "text/html", "https://example.com"),
+            &cfg,
+        );
+        assert!(out.plain_text.contains("保留正文"));
+        assert!(out.metadata["content_quality.warnings"].contains(warning));
+        assert!(out.metadata["content_quality.warnings"].contains("invalid_excluded_selector"));
+    }
 }
