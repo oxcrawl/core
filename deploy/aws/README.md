@@ -9,8 +9,8 @@ The image build keeps Cargo's registry, git, and target directories in Podman
 build caches. These caches are local to the runner and can be rebuilt from
 scratch if removed. The target cache is shared with the browser image build.
 
-The live ECS service also runs a browser container. Publish its image separately
-when needed, using an existing tag that contains this workflow:
+The independent browser service is also built and deployed for release tags.
+To rerun it explicitly, select an existing tag:
 
 ```sh
 gh workflow run browser-image.yml --ref <tag>
@@ -18,12 +18,12 @@ gh workflow run browser-image.yml --ref <tag>
 
 The AWS deployment role only trusts tag refs, so selecting a branch will fail.
 Both image builds use the tagged source and push an image with that tag. The
-browser workflow only publishes an image; it does not update the running
-browser container. The worker rollout also does not update that container.
+browser workflow updates only its independent ECS service. Worker releases
+update only the worker service. Both retain the strict I/O release gate.
 Browser and worker releases therefore need explicit compatibility checks.
 
-These build changes do not change the ECS topology. The current service still
-restarts its single task, including its databases and website, during a deploy.
+Application releases use independent worker, browser, gateway and web services.
+The data service remains running. See [migration and rollback](independent/README.md).
 
 Workers expose `/health` for liveness. `/ready` reads the job store, blob store,
 regional contract and distributed frontier within two seconds, and rejects a
@@ -39,7 +39,7 @@ all service images pinned by digest or immutable release tag; mutable tags
 must not be used with this cache policy. Existing hosts require updating
 `/etc/ecs/ecs.config` and restarting only the ECS agent, not Docker or the host.
 
-Each repository's rollout applies `optimize-task.jq` before registering the
+Legacy task preparation uses `optimize-task.jq` before registering the
 new revision. It replaces only the known worker startup retry command with a
 signal-forwarding supervisor, preserving its binary, bind address and retries.
 Custom commands are left untouched. On SIGTERM the supervisor stops retrying,

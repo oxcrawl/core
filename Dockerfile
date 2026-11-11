@@ -16,8 +16,9 @@ RUN --mount=type=cache,id=crawl4rs-cargo-registry,target=/usr/local/cargo/regist
     && install -D target/release/oxcrawl-worker /out/oxcrawl-worker
 
 FROM debian:trixie-slim
+LABEL org.opencontainers.image.source="https://github.com/crawl4rs/core"
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /var/lib/crawl4rs
 COPY --from=build /out/oxcrawl-worker /usr/local/bin/oxcrawl-worker

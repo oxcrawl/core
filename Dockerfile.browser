@@ -16,8 +16,9 @@ RUN --mount=type=cache,id=crawl4rs-cargo-registry,target=/usr/local/cargo/regist
     && install -D target/release/oxcrawl-worker /out/oxcrawl-worker
 
 FROM debian:trixie-slim
+LABEL org.opencontainers.image.source="https://github.com/crawl4rs/core"
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates chromium fonts-liberation \
+    && apt-get install -y --no-install-recommends ca-certificates curl chromium fonts-liberation \
     && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /var/lib/crawl4rs \
     && printf '%s\n' '#!/bin/sh' 'exec /usr/bin/chromium --no-sandbox "$@"' > /usr/local/bin/chromium \
