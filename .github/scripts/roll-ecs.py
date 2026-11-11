@@ -21,7 +21,7 @@ READ_ONLY = {'taskDefinitionArn', 'revision', 'status', 'requiresAttributes',
              'compatibilities', 'registeredAt', 'registeredBy', 'deregisteredAt'}
 
 
-def desired_task(task, service, image, io_policy=None):
+def desired_task(task, service, image, io_policy=None, storage=None):
     if service not in TARGETS or task['family'] != service:
         raise ValueError('Refusing to deploy a legacy or unexpected task family')
     names = {c['name'] for c in task['containerDefinitions']}
@@ -32,7 +32,12 @@ def desired_task(task, service, image, io_policy=None):
     if io_policy is not None and (service not in {'crawl4rs-worker', 'crawl4rs-browser'}
                                   or io_policy not in {'strict', 'migration'}):
         raise ValueError('I/O policy overrides apply only to core worker/browser services')
+    if storage is not None:
+        if service not in {'crawl4rs-worker', 'crawl4rs-browser'} or set(storage) != {'bucket', 'region', 'task_role_arn'} or not all(storage.values()):
+            raise ValueError('Regional S3 settings require a bucket, region and task role for core services')
     result = {k: copy.deepcopy(v) for k, v in task.items() if k not in READ_ONLY}
+    if storage is not None:
+        result['taskRoleArn'] = storage['task_role_arn']
     for c in result['containerDefinitions']:
         c['image'] = image
         if io_policy is not None:
@@ -41,6 +46,20 @@ def desired_task(task, service, image, io_policy=None):
             c['environment'] = [entry for entry in c.get('environment', [])
                                 if entry['name'] != 'OXCRAWL_IO_POLICY']
             c['environment'].append({'name': 'OXCRAWL_IO_POLICY', 'value': io_policy})
+        if storage is not None:
+            settings = {'OXCRAWL_S3_BUCKET': storage['bucket'], 'OXCRAWL_S3_REGION': storage['region']}
+            if any(secret['name'] in settings for secret in c.get('secrets', [])):
+                raise ValueError('S3 settings cannot override secret-backed configuration')
+            c['environment'] = [entry for entry in c.get('environment', []) if entry['name'] not in settings]
+            c['environment'].extend({'name': key, 'value': value} for key, value in settings.items())
+    if io_policy is not None:
+        for c in result['containerDefinitions']:
+            configured = {entry['name']: entry['value'] for entry in c.get('environment', [])}
+            secret_names = {entry['name'] for entry in c.get('secrets', [])}
+            if not any(configured.get(key) or key in secret_names for key in ['OXCRAWL_S3_BUCKET', 'CRAWL4RS_S3_BUCKET']):
+                raise ValueError('Production worker requires regional S3 before replacing healthy tasks')
+        if not result.get('taskRoleArn'):
+            raise ValueError('Production worker requires an S3 task role before replacing healthy tasks')
     return result
 
 
@@ -132,7 +151,11 @@ def main():
         if state['desiredCount'] != 1:
             raise ValueError('Service is paused for maintenance; refusing to update it')
         current = aws('ecs', 'describe-task-definition', '--task-definition', state['taskDefinition'])['taskDefinition']
-        desired = desired_task(current, name, image, os.environ.get("IO_POLICY"))
+        storage = {key: os.environ.get(env) for key, env in [
+            ('bucket', 'S3_BUCKET'), ('region', 'S3_REGION'), ('task_role_arn', 'S3_TASK_ROLE_ARN')]}
+        if not any(storage.values()):
+            storage = None
+        desired = desired_task(current, name, image, os.environ.get("IO_POLICY"), storage)
         previous = {k: v for k, v in current.items() if k not in READ_ONLY}
         if (desired == previous and healthy(state, state['taskDefinition'])
                 and ready_tasks(cluster, name, state['taskDefinition']) and smoke_ok()):

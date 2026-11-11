@@ -63,6 +63,9 @@ jobs:
       ECS_CLUSTER: crawl4rs
       ECS_SERVICE: crawl4rs-worker
       IO_POLICY: migration
+      S3_BUCKET: oxcrawl-ap-northeast-1-123456789012
+      S3_REGION: ap-northeast-1
+      S3_TASK_ROLE_ARN: arn:aws:iam::123456789012:role/oxcrawl-worker-regional-s3
       ECS_CONTAINER: admit
       IMAGE: ${{ needs.push.outputs.image }}
     steps:
