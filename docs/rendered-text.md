@@ -16,3 +16,5 @@ arbitrary timers, infinite feeds, or content behind user interactions.
 Markdown still follows the requested extraction settings. The default `cleaned`
 source removes page chrome; `markdown_source: "raw"` converts the captured DOM
 without that cleaning step. Neither mode includes script/style source as text.
+
+Auxiliary browser targets remain paused until their Fetch request guard is acknowledged. After successful installation they resume, allowing a denied child-frame error page to finish without blocking the parent load event. A failed guard installation fails closed; guard installations are capped at 128.

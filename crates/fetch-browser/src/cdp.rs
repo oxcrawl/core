@@ -949,6 +949,7 @@ struct PolicySocket {
     fatal: Option<CrawlError>,
     denied: Vec<Value>,
     frame_denials: HashMap<i64, (String, String, CrawlError)>,
+    guard_installs: HashMap<i64, String>,
 }
 impl PolicySocket {
     fn new(wire: WebSocketStream<MaybeTlsStream<TcpStream>>) -> Self {
@@ -967,6 +968,7 @@ impl PolicySocket {
             fatal: None,
             denied: Vec::new(),
             frame_denials: HashMap::new(),
+            guard_installs: HashMap::new(),
         }
     }
     async fn command(
@@ -1065,7 +1067,11 @@ async fn read_cdp(socket: &mut PolicySocket) -> Result<Value, CrawlError> {
         let p = &value["params"];
         if method == "Target.attachedToTarget" {
             // New workers/frames stay paused until the same request guard is installed.
-            let child = p["sessionId"].as_str().unwrap_or("");
+            let child = p["sessionId"].as_str().filter(|id| !id.is_empty())
+                .ok_or_else(|| CrawlError::fetch("missing auxiliary target session"))?;
+            if socket.guard_installs.len() >= 128 {
+                return Err(CrawlError::fetch("browser target guard capacity exhausted"));
+            }
             socket.command(child, "Network.enable", json!({})).await?;
             socket
                 .command(
@@ -1088,8 +1094,9 @@ async fn read_cdp(socket: &mut PolicySocket) -> Result<Value, CrawlError> {
                     json!({"userAgent":socket.identity}),
                 )
                 .await?;
-            socket.command(child,"Fetch.enable",json!({"patterns":[{"urlPattern":"*","requestStage":"Request"},{"urlPattern":"*","requestStage":"Response"}]})).await?;
-            // Fail closed: do not resume auxiliary targets until their guard installation is acknowledged.
+            let guard = socket.command_id(child,"Fetch.enable",json!({"patterns":[{"urlPattern":"*","requestStage":"Request"},{"urlPattern":"*","requestStage":"Response"}]})).await?;
+            socket.guard_installs.insert(guard, child.to_string());
+            // Keep auxiliary targets paused until their request guard is acknowledged.
             continue;
         }
         if method == "Fetch.requestPaused" {
@@ -1232,6 +1239,13 @@ async fn read_cdp(socket: &mut PolicySocket) -> Result<Value, CrawlError> {
         if method == "Network.loadingFinished" || method == "Network.loadingFailed" {
             let id = p["requestId"].as_str().unwrap_or("");
             socket.leases.remove(&format!("{session}:{id}"));
+        }
+        if let Some(child) = value["id"].as_i64().and_then(|id| socket.guard_installs.remove(&id)) {
+            if value.get("error").is_some() {
+                return Err(CrawlError::fetch("cannot install auxiliary target request guard"));
+            }
+            socket.command(&child, "Runtime.runIfWaitingForDebugger", json!({})).await?;
+            continue;
         }
         if let Some((frame,url,error)) = value["id"].as_i64().and_then(|id|socket.frame_denials.remove(&id)) {
             if value.get("error").is_none() && frame_tree_has_child(&value["result"]["frameTree"],&frame) {
@@ -1631,6 +1645,40 @@ mod policy_tests {
             .await
             .unwrap();
         assert!(read.await.unwrap().is_ok());
+    }
+    #[tokio::test]
+    async fn auxiliary_target_resumes_only_after_guard_acknowledgement() {
+        for denied in [false, true] {
+            let (mut socket, mut server) = fixture(false).await;
+            let read = tokio::spawn(async move {
+                loop {
+                    let value = read_cdp(&mut socket).await?;
+                    if value["method"] == "done" { return Ok::<_, CrawlError>(()); }
+                }
+            });
+            server.send(Message::Text(json!({"method":"Target.attachedToTarget","params":{"sessionId":"child","waitingForDebugger":true}}).to_string().into())).await.unwrap();
+            for expected in ["Network.enable", "Network.setCacheDisabled", "Network.setBypassServiceWorker", "Network.setUserAgentOverride"] {
+                assert_eq!(command(&mut server).await["method"], expected);
+            }
+            let guard = command(&mut server).await;
+            assert_eq!(guard["method"], "Fetch.enable");
+            assert!(timeout(Duration::from_millis(30), server.next()).await.is_err());
+            let reply = if denied {
+                json!({"id":guard["id"],"error":{"message":"guard failed"}})
+            } else {
+                json!({"id":guard["id"],"result":{}})
+            };
+            server.send(Message::Text(reply.to_string().into())).await.unwrap();
+            if denied {
+                assert!(read.await.unwrap().is_err());
+            } else {
+                let resume = command(&mut server).await;
+                assert_eq!(resume["method"], "Runtime.runIfWaitingForDebugger");
+                assert_eq!(resume["sessionId"], "child");
+                server.send(Message::Text(json!({"method":"done"}).to_string().into())).await.unwrap();
+                assert!(read.await.unwrap().is_ok());
+            }
+        }
     }
     #[tokio::test]
     async fn robots_denied_child_document_remains_blocked_without_discarding_parent() {
