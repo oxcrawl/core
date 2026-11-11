@@ -1,14 +1,38 @@
 import os
 from pathlib import Path
 import tempfile
+import hashlib
+import subprocess
 import unittest
 from unittest.mock import patch
 import publish_web_assets as web
+from configure_static_routes import update
 
 IMAGE = '123456789012.dkr.ecr.ap-northeast-1.amazonaws.com/crawl4rs-web@sha256:'
 KEY = 'f' * 64
 
 class StaticPublicationTest(unittest.TestCase):
+    def test_origin_checks_asset_bytes_and_rejects_missing_assets(self):
+        asset = b'actual browser asset'
+        digest = hashlib.sha256(asset).hexdigest()[:16]
+        html = ('<script src="/__releases/' + 'a' * 64 + '/site.js?v=' + digest + '"></script><link href="/__releases/' + 'a' * 64 + '/site.css?v=' + digest + '">').encode()
+        def result(data): return subprocess.CompletedProcess([], 0, stdout=data)
+        with patch.object(web, 'docker_json', return_value={'healthy': True}):
+            with patch.object(web, 'run', side_effect=[result(b'web\n'), result(html), result(asset), result(asset)]):
+                self.assertEqual(web.local_check(), {'healthy': True})
+            with patch.object(web, 'run', side_effect=[result(b'web\n'), result(html), subprocess.CalledProcessError(8, 'wget')]):
+                with self.assertRaises(subprocess.CalledProcessError): web.local_check()
+            with patch.object(web, 'run', side_effect=[result(b'web\n'), result(html), result(b'wrong bytes')]):
+                with self.assertRaises(ValueError): web.local_check()
+
+    def test_production_whitelist_adds_restricted_versioned_assets_idempotently(self):
+        template = 'server {\n    location = /site.css { try_files /site.css =444; }\n    location / { return 404; }\n}\n'
+        configured = update(template * 2)
+        self.assertEqual(configured.count('^/__releases/'), 2)
+        self.assertIn('[a-f0-9]{64}/(?:site[.]js|admin[.]js|site[.]css)', configured)
+        self.assertEqual(update(configured), configured)
+        self.assertIn('location / { return 404; }', configured)
+
     def assets(self, directory, content='first'):
         (directory / 'index.html').write_text('<script src="site.js?v=old"></script><link href="site.css?v=old">')
         (directory / 'site.js').write_text(content)

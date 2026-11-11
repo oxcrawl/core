@@ -2,6 +2,7 @@
 """Privileged host helper: publish only validated static assets from the web ECR repository."""
 import argparse
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -71,7 +72,15 @@ def local_check(probe=True):
     if len(ids) != 1:
         raise ValueError('Expected exactly one running web container')
     if probe:
-        run('docker', 'exec', ids[0], 'wget', '-T', '5', '-q', '--no-check-certificate', '-O', '/dev/null', 'https://oxcrawl.com/')
+        def fetch(path):
+            return run('docker', 'exec', ids[0], 'wget', '-T', '5', '-q', '--no-check-certificate', '-O', '-', 'https://oxcrawl.com' + path).stdout
+        html = fetch('/').decode()
+        assets = re.findall(r'(?:src|href)="(/__releases/[a-f0-9]{64}/(?:site[.]js|admin[.]js|site[.]css)\?v=([a-f0-9]{16}))"', html)
+        if len(assets) < 2:
+            raise ValueError('Origin HTML must reference versioned JS and CSS')
+        for path, digest in assets:
+            if hashlib.sha256(fetch(path)).hexdigest()[:16] != digest:
+                raise ValueError('Origin asset content hash mismatch: ' + path)
     return docker_json('inspect', ids[0])
 
 
