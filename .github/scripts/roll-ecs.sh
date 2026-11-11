@@ -127,6 +127,12 @@ if ! jq -e '
   exit 1
 fi
 
+# Apply the same shutdown fix whichever repository initiates the rollout.
+scripts_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+jq --rawfile supervisor "$scripts_dir/worker-supervisor.sh" \
+  --from-file "$scripts_dir/optimize-task.jq" "$WORKDIR/task.json" > "$WORKDIR/task-optimized.json"
+mv "$WORKDIR/task-optimized.json" "$WORKDIR/task.json"
+
 new_arn=$(aws ecs register-task-definition \
   --region "$AWS_REGION" \
   --cli-input-json "file://${WORKDIR}/task.json" \

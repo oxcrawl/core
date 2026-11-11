@@ -30,6 +30,8 @@ jobs:
       image: ${{ steps.image.outputs.image }}
     steps:
       - uses: actions/checkout@v7
+      - name: Check rollout shutdown configuration
+        run: python3 .github/scripts/test-rollout-optimization.py
       - name: Check the tag
         run: |
           [[ "${GITHUB_REF_NAME}" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]
