@@ -1,9 +1,14 @@
 use async_trait::async_trait;
-use crawl4rs_core::{CrawlError, FetchRequest, Fetcher, RobotsPolicy, access_restriction_reason};
-use std::collections::HashMap;
-use std::sync::Arc;
-use std::time::Duration;
-use tokio::sync::{Mutex, Notify};
+use crawl4rs_core::{
+    ContentSignals, CrawlError, FetchRequest, Fetcher, RobotsPolicy, access_restriction_reason,
+    origin, redirect_location,
+};
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::sync::Mutex;
 use url::Url;
 
 #[derive(Debug, Clone)]
@@ -11,384 +16,453 @@ struct Rule {
     allow: bool,
     path: String,
 }
-
+#[derive(Debug, Clone, Default)]
+struct Group {
+    agents: Vec<String>,
+    rules: Vec<Rule>,
+    delay: f64,
+    signals: ContentSignals,
+}
 #[derive(Debug, Clone, Default)]
 pub struct RobotsTxt {
-    groups: Vec<(String, Vec<Rule>)>,
-    delays: Vec<(String, f64)>,
+    groups: Vec<Group>,
+    sitemaps: Vec<String>,
 }
-
 pub fn parse_robots(body: &str) -> RobotsTxt {
-    let mut groups = Vec::new();
-    let mut delays = Vec::new();
-    let mut agents: Vec<String> = Vec::new();
-    let mut rules = Vec::new();
-    let flush =
-        |agents: &mut Vec<String>, rules: &mut Vec<Rule>, groups: &mut Vec<(String, Vec<Rule>)>| {
-            if agents.is_empty() {
-                return;
-            }
-            for agent in agents.drain(..) {
-                groups.push((agent, rules.clone()));
-            }
-            rules.clear();
-        };
-    for line in body.lines() {
+    let mut out = RobotsTxt::default();
+    let mut g = Group::default();
+    let mut records = false;
+    for line in body.trim_start_matches('\u{feff}').lines() {
         let line = line.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
-            continue;
-        }
         let Some((key, value)) = line.split_once(':') else {
             continue;
         };
-        let key = key.trim();
         let value = value.trim();
-        if key.eq_ignore_ascii_case("user-agent") {
-            if !rules.is_empty() {
-                flush(&mut agents, &mut rules, &mut groups);
+        if key.trim().eq_ignore_ascii_case("sitemap") {
+            out.sitemaps.push(value.to_owned());
+            continue;
+        }
+        if key.trim().eq_ignore_ascii_case("user-agent") {
+            if records {
+                out.groups.push(std::mem::take(&mut g));
+                records = false;
             }
-            agents.push(value.to_ascii_lowercase());
-        } else if key.eq_ignore_ascii_case("allow") {
-            rules.push(Rule {
-                allow: true,
-                path: value.to_string(),
-            });
-        } else if key.eq_ignore_ascii_case("disallow") {
-            rules.push(Rule {
-                allow: false,
-                path: value.to_string(),
-            });
-        } else if key.eq_ignore_ascii_case("crawl-delay") {
-            if let Ok(secs) = value.parse::<f64>() {
-                if !secs.is_finite() || secs <= 0.0 {
+            g.agents.push(value.to_ascii_lowercase());
+        } else if !g.agents.is_empty() {
+            match key.trim().to_ascii_lowercase().as_str() {
+                "allow" | "disallow" => {
+                    records = true;
+                    g.rules.push(Rule {
+                        allow: key.trim().eq_ignore_ascii_case("allow"),
+                        path: normalize(value),
+                    });
+                }
+                "crawl-delay" => {
+                    records = true;
+                    if let Ok(n) = value.parse::<f64>() {
+                        if n.is_finite() && n > 0.0 {
+                            g.delay = g.delay.max(n);
+                        }
+                    }
+                }
+                "request-rate" => {
+                    records = true;
+                    if let Some(n) = request_rate_delay(value) {
+                        g.delay = g.delay.max(n);
+                    }
+                }
+                "content-signal" => {
+                    records = true;
+                    g.signals.merge(&ContentSignals::parse(value));
+                }
+                _ => {}
+            }
+        }
+    }
+    if !g.agents.is_empty() {
+        out.groups.push(g)
+    }
+    out
+}
+fn product(ua: &str) -> String {
+    ua.split('/')
+        .next()
+        .unwrap_or(ua)
+        .trim()
+        .to_ascii_lowercase()
+}
+impl RobotsTxt {
+    fn selected(&self, ua: &str) -> Vec<&Group> {
+        let token = product(ua);
+        let exact: Vec<_> = self
+            .groups
+            .iter()
+            .filter(|g| g.agents.iter().any(|a| a == &token))
+            .collect();
+        if exact.is_empty() {
+            self.groups
+                .iter()
+                .filter(|g| g.agents.iter().any(|a| a == "*"))
+                .collect()
+        } else {
+            exact
+        }
+    }
+    pub fn allowed(&self, ua: &str, path: &str) -> bool {
+        let path = normalize(path);
+        let mut winner: Option<(usize, bool)> = None;
+        for g in self.selected(ua) {
+            for rule in &g.rules {
+                if rule.path.is_empty() || !pattern_matches(&rule.path, &path) {
                     continue;
                 }
-                for agent in agents
-                    .iter()
-                    .cloned()
-                    .chain(agents.is_empty().then(|| "*".into()))
-                {
-                    delays.push((agent, secs));
-                }
-            }
-        } else if key.eq_ignore_ascii_case("request-rate") {
-            if let Some(secs) = request_rate_delay(value) {
-                for agent in agents
-                    .iter()
-                    .cloned()
-                    .chain(agents.is_empty().then(|| "*".into()))
-                {
-                    delays.push((agent, secs));
+                let len = rule
+                    .path
+                    .bytes()
+                    .filter(|b| *b != b'*' && *b != b'$')
+                    .count();
+                if winner.is_none_or(|(n, allow)| len > n || (len == n && rule.allow && !allow)) {
+                    winner = Some((len, rule.allow));
                 }
             }
         }
+        winner.map(|(_, a)| a).unwrap_or(true)
     }
-    flush(&mut agents, &mut rules, &mut groups);
-    RobotsTxt { groups, delays }
-}
-
-impl RobotsTxt {
-    pub fn allowed(&self, user_agent: &str, path: &str) -> bool {
-        let group = self
-            .specific_group(user_agent)
-            .or_else(|| self.groups.iter().find(|(agent, _)| agent == "*"));
-        let Some((_, rules)) = group else {
-            return true;
-        };
-        let mut winner: Option<&Rule> = None;
-        for rule in rules {
-            if rule.path.is_empty() {
-                continue;
-            }
-            if path.starts_with(&rule.path) {
-                let replace = match winner {
-                    None => true,
-                    Some(prev) => {
-                        rule.path.len() > prev.path.len()
-                            || (rule.path.len() == prev.path.len() && rule.allow && !prev.allow)
-                    }
-                };
-                if replace {
-                    winner = Some(rule);
-                }
-            }
-        }
-        winner.map(|rule| rule.allow).unwrap_or(true)
-    }
-
-    pub fn delay_secs(&self, user_agent: &str) -> f64 {
-        if let Some((agent, _)) = self.specific_group(user_agent) {
-            if let Some(secs) = self
-                .delays
-                .iter()
-                .filter(|(name, _)| name == agent)
-                .map(|(_, secs)| *secs)
-                .max_by(f64::total_cmp)
-            {
-                return secs;
-            }
-        }
-        self.delays
+    pub fn delay_secs(&self, ua: &str) -> f64 {
+        self.selected(ua)
             .iter()
-            .filter(|(agent, _)| agent == "*")
-            .map(|(_, secs)| *secs)
-            .max_by(f64::total_cmp)
-            .unwrap_or(0.0)
+            .map(|g| g.delay)
+            .fold(0.0, f64::max)
     }
-
-    /// Longest matching product token. A Chrome UA lists Safari only as a
-    /// compatibility token, so that group does not win over Chrome.
-    fn specific_group(&self, user_agent: &str) -> Option<&(String, Vec<Rule>)> {
-        let ua = user_agent.to_ascii_lowercase();
-        let chrome = ua.contains("chrome/");
-        let mut best: Option<usize> = None;
-        for (idx, (agent, _)) in self.groups.iter().enumerate() {
-            if agent.is_empty() || agent == "*" || !ua.contains(agent.as_str()) {
-                continue;
-            }
-            if chrome
-                && (agent == "safari"
-                    || agent.starts_with("safari/")
-                    || agent.starts_with("safari "))
+    pub fn signals(&self, ua: &str) -> ContentSignals {
+        let mut out = ContentSignals::default();
+        // Content-use restrictions are cumulative: a crawler-specific access
+        // group must not erase a publisher's global content-use reservations.
+        for g in self.selected(ua).into_iter().chain(
+            self.groups
+                .iter()
+                .filter(|g| g.agents.iter().any(|a| a == "*")),
+        ) {
+            out.merge(&g.signals)
+        }
+        out
+    }
+}
+fn normalize(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(n) = std::str::from_utf8(&bytes[i + 1..i + 3])
+                .ok()
+                .and_then(|s| u8::from_str_radix(s, 16).ok())
+                .ok_or(())
             {
+                if n.is_ascii_alphanumeric() || b"-._~".contains(&n) {
+                    out.push(n as char)
+                } else {
+                    out.push_str(&format!("%{n:02X}"))
+                }
+                i += 3;
                 continue;
-            }
-            let replace = best
-                .map(|prev| agent.len() > self.groups[prev].0.len())
-                .unwrap_or(true);
-            if replace {
-                best = Some(idx);
             }
         }
-        best.map(|idx| &self.groups[idx])
+        if bytes[i].is_ascii() {
+            out.push(bytes[i] as char)
+        } else {
+            out.push_str(&format!("%{:02X}", bytes[i]))
+        }
+        i += 1;
+    }
+    out
+}
+fn pattern_matches(pattern: &str, text: &str) -> bool {
+    let anchored = pattern.ends_with('$');
+    let p = pattern.strip_suffix('$').unwrap_or(pattern).as_bytes();
+    let t = text.as_bytes();
+    let (mut i, mut j, mut star, mut mark) = (0, 0, None, 0);
+    loop {
+        if i == p.len() {
+            if !anchored || j == t.len() {
+                return true;
+            }
+        } else if p[i] == b'*' {
+            star = Some(i);
+            i += 1;
+            mark = j;
+            continue;
+        } else if j < t.len() && p[i] == t[j] {
+            i += 1;
+            j += 1;
+            continue;
+        }
+        if let Some(s) = star {
+            if mark < t.len() {
+                mark += 1;
+                j = mark;
+                i = s + 1;
+                continue;
+            }
+        }
+        return false;
     }
 }
-
 fn request_rate_delay(value: &str) -> Option<f64> {
-    let (requests, seconds) = value.split_once('/')?;
-    let requests = requests.trim().parse::<f64>().ok()?;
-    let seconds = seconds.trim().parse::<f64>().ok()?;
-    (requests.is_finite() && seconds.is_finite() && requests > 0.0 && seconds > 0.0)
-        .then_some(seconds / requests)
+    let (r, s) = value.split_once('/')?;
+    let r = r.trim().parse::<f64>().ok()?;
+    let s = s.trim().parse::<f64>().ok()?;
+    (r.is_finite() && s.is_finite() && r > 0.0 && s > 0.0).then_some(s / r)
 }
-
-enum Slot {
-    Pending(Arc<Notify>),
-    Ready(RobotsTxt),
+#[derive(Clone)]
+struct Entry {
+    robots: Option<RobotsTxt>,
+    expires: Instant,
+    etag: Option<String>,
+    modified: Option<String>,
+    error: Option<String>,
 }
-
+type Cell = Arc<Mutex<Option<Entry>>>;
 pub struct RobotsCache {
+    coordinator: Arc<crawl4rs_core::HostPace>,
     fetcher: Arc<dyn Fetcher>,
     ua: String,
-    cache: Mutex<HashMap<String, Slot>>,
-    last: Mutex<HashMap<String, std::time::Instant>>,
-    authorized_prefixes: Vec<Url>,
+    cache: Mutex<HashMap<String, Cell>>,
+    last: Mutex<HashMap<String, Instant>>,
 }
-
 impl RobotsCache {
     pub fn new(fetcher: Arc<dyn Fetcher>, ua: impl Into<String>) -> Self {
         Self {
+            coordinator: crawl4rs_core::HostPace::new(),
             fetcher,
             ua: ua.into(),
             cache: Mutex::new(HashMap::new()),
             last: Mutex::new(HashMap::new()),
-            authorized_prefixes: Vec::new(),
         }
     }
-
-    /// Adds trusted, operator-configured URL prefixes with explicit publisher
-    /// permission. Prefixes affect robots denial only, never challenge handling.
+    pub fn with_coordinator(mut self, coordinator: Arc<crawl4rs_core::HostPace>) -> Self {
+        self.coordinator = coordinator;
+        self
+    }
+    /// Kept for source compatibility; publisher prefixes can no longer override robots.
     pub fn with_authorized_prefixes(
         fetcher: Arc<dyn Fetcher>,
         ua: impl Into<String>,
         prefixes: impl IntoIterator<Item = String>,
     ) -> Result<Self, String> {
-        let authorized_prefixes = prefixes
-            .into_iter()
-            .map(|prefix| {
-                let parsed = Url::parse(&prefix)
-                    .map_err(|error| format!("invalid authorized URL prefix {prefix:?}: {error}"))?;
-                if !matches!(parsed.scheme(), "http" | "https")
-                    || parsed.host_str().is_none()
-                    || !parsed.username().is_empty()
-                    || parsed.password().is_some()
-                    || parsed.query().is_some()
-                    || parsed.fragment().is_some()
-                {
-                    return Err(format!(
-                        "invalid authorized URL prefix {prefix:?}: expected an HTTP(S) URL prefix without credentials, query, or fragment"
-                    ));
-                }
-                Ok(parsed)
-            })
-            .collect::<Result<Vec<_>, String>>()?;
-        Ok(Self {
-            fetcher,
-            ua: ua.into(),
-            cache: Mutex::new(HashMap::new()),
-            last: Mutex::new(HashMap::new()),
-            authorized_prefixes,
-        })
+        if prefixes.into_iter().any(|p| !p.trim().is_empty()) {
+            return Err("robots authorization prefixes are no longer supported; ask the publisher to update robots.txt or provide an authorized API".into());
+        }
+        Ok(Self::new(fetcher, ua))
     }
-
-    fn publisher_authorized_url(&self, url: &str) -> bool {
-        let Ok(url) = Url::parse(url) else {
-            return false;
+    async fn load(&self, key: &str) -> Result<RobotsTxt, CrawlError> {
+        self.load_public(key, false).await
+    }
+    async fn load_public(&self, key: &str, public_only: bool) -> Result<RobotsTxt, CrawlError> {
+        let cell = {
+            let mut map = self.cache.lock().await;
+            map.entry(key.into())
+                .or_insert_with(|| Arc::new(Mutex::new(None)))
+                .clone()
         };
-        self.authorized_prefixes.iter().any(|prefix| {
-            if prefix.scheme() != url.scheme()
-                || prefix.host_str() != url.host_str()
-                || prefix.port_or_known_default() != url.port_or_known_default()
-            {
-                return false;
+        // Cancellation drops this lock; no abandoned Pending marker can strand waiters.
+        let mut entry = cell.lock().await;
+        if let Some(e) = entry.as_ref().filter(|e| e.expires > Instant::now()) {
+            return e
+                .robots
+                .clone()
+                .ok_or_else(|| CrawlError::RobotsUnavailable(e.error.clone().unwrap_or_default()));
+        }
+        let mut headers = Vec::new();
+        if let Some(e) = entry.as_ref().filter(|e| e.error.is_none()) {
+            if let Some(v) = &e.etag {
+                headers.push(("If-None-Match".into(), v.clone()))
             }
-            let path = prefix.path();
-            if path.ends_with('/') {
-                url.path().starts_with(path)
-            } else {
-                url.path() == path
-                    || url
-                        .path()
-                        .strip_prefix(path)
-                        .is_some_and(|rest| rest.starts_with('/'))
+            if let Some(v) = &e.modified {
+                headers.push(("If-Modified-Since".into(), v.clone()))
             }
-        })
-    }
-
-    /// The map lock only covers the lookup. The robots.txt fetch runs outside
-    /// it, and other origins share one in-flight fetch per origin.
-    async fn load(&self, origin: &str) -> Result<RobotsTxt, CrawlError> {
-        loop {
-            let pending = {
-                let cache = self.cache.lock().await;
-                match cache.get(origin) {
-                    Some(Slot::Ready(robots)) => return Ok(robots.clone()),
-                    Some(Slot::Pending(notify)) => Some(Arc::clone(notify)),
-                    None => None,
+        }
+        let fetched = async {
+            let mut url = format!("{key}/robots.txt");
+            for hop in 0..=5 {
+                let _slot = self.coordinator.robots_slot(&url).await?;
+                let page = self
+                    .fetcher
+                    .fetch(FetchRequest {
+                        public_only,
+                        follow_redirects: false,
+                        url: url.clone(),
+                        timeout: Duration::from_secs(10),
+                        user_agent: self.ua.clone(),
+                        headers: headers.clone(),
+                        ..FetchRequest::default()
+                    })
+                    .await?;
+                self.coordinator
+                    .robots_response(&url, page.status, &page.headers, &page.body);
+                if let Some(reason) =
+                    access_restriction_reason(page.status, &page.headers, &page.body)
+                {
+                    return Err(CrawlError::RobotsUnavailable(reason.into()));
                 }
-            };
-            if let Some(notify) = pending {
-                let waiter = notify.notified();
-                let ready = {
-                    let cache = self.cache.lock().await;
-                    match cache.get(origin) {
-                        Some(Slot::Ready(robots)) => Some(robots.clone()),
-                        _ => None,
+                if let Some(next) = redirect_location(page.status, &page.headers, &url) {
+                    if hop == 5 {
+                        break;
                     }
-                };
-                if let Some(robots) = ready {
-                    return Ok(robots);
-                }
-                waiter.await;
-                continue;
-            }
-            let notify = Arc::new(Notify::new());
-            {
-                let mut cache = self.cache.lock().await;
-                if cache.contains_key(origin) {
+                    url = next;
+                    headers.clear();
                     continue;
                 }
-                cache.insert(origin.to_string(), Slot::Pending(Arc::clone(&notify)));
+                return Ok(page);
             }
-            let fetched = self
-                .fetcher
-                .fetch(FetchRequest {
-                    url: format!("{origin}/robots.txt"),
-                    timeout: Duration::from_secs(10),
-                    user_agent: self.ua.clone(),
-                    ..FetchRequest::default()
-                })
-                .await;
-            let mut cache = self.cache.lock().await;
-            match fetched {
-                Ok(page) => {
-                    // A missing robots file is conventionally equivalent to
-                    // an empty one. Other denial, challenge, rate-limit, and
-                    // server-error responses remain fail-closed.
-                    if matches!(page.status, 404 | 410) {
-                        let robots = RobotsTxt::default();
-                        cache.insert(origin.to_string(), Slot::Ready(robots.clone()));
-                        notify.notify_waiters();
-                        return Ok(robots);
-                    }
-                    if !(200..300).contains(&page.status) {
-                        cache.remove(origin);
-                        notify.notify_waiters();
-                        return Err(CrawlError::RobotsUnavailable(format!(
-                            "{} returned HTTP {}",
-                            page.final_url, page.status
-                        )));
-                    }
-                    if let Some(reason) =
-                        access_restriction_reason(page.status, &page.headers, &page.body)
-                    {
-                        cache.remove(origin);
-                        notify.notify_waiters();
-                        return Err(CrawlError::RobotsUnavailable(format!(
-                            "{}: {reason}",
-                            page.final_url
-                        )));
-                    }
-                    let robots = parse_robots(&String::from_utf8_lossy(&page.body));
-                    cache.insert(origin.to_string(), Slot::Ready(robots.clone()));
-                    notify.notify_waiters();
-                    return Ok(robots);
-                }
-                Err(err) => {
-                    cache.remove(origin);
-                    notify.notify_waiters();
-                    return Err(CrawlError::RobotsUnavailable(err.to_string()));
-                }
-            }
+            Err(CrawlError::RobotsUnavailable(
+                "robots redirect limit exceeded".into(),
+            ))
         }
+        .await;
+        let page = match fetched {
+            Ok(page) => page,
+            Err(e) => {
+                let msg = e.to_string();
+                *entry = Some(Entry {
+                    robots: None,
+                    expires: Instant::now() + Duration::from_secs(60),
+                    etag: None,
+                    modified: None,
+                    error: Some(msg.clone()),
+                });
+                return Err(CrawlError::RobotsUnavailable(msg));
+            }
+        };
+        let robots = if page.status == 304 {
+            entry
+                .as_ref()
+                .filter(|e| e.error.is_none())
+                .and_then(|e| e.robots.clone())
+        } else if matches!(page.status, 404 | 410) {
+            Some(RobotsTxt::default())
+        } else if (200..300).contains(&page.status) && page.body.len() <= 512_000 {
+            Some(parse_robots(&String::from_utf8_lossy(&page.body)))
+        } else {
+            None
+        };
+        let Some(robots) = robots else {
+            let msg = format!(
+                "robots.txt returned HTTP {} or exceeded parsing limit",
+                page.status
+            );
+            *entry = Some(Entry {
+                robots: None,
+                expires: Instant::now() + Duration::from_secs(60),
+                etag: None,
+                modified: None,
+                error: Some(msg.clone()),
+            });
+            return Err(CrawlError::RobotsUnavailable(msg));
+        };
+        self.last
+            .lock()
+            .await
+            .insert(key.to_owned(), Instant::now());
+        let old = if page.status == 304 {
+            entry.clone()
+        } else {
+            None
+        };
+        *entry = Some(Entry {
+            robots: Some(robots.clone()),
+            expires: Instant::now() + Duration::from_secs(3600),
+            etag: page
+                .header("etag")
+                .map(str::to_owned)
+                .or_else(|| old.as_ref().and_then(|e| e.etag.clone())),
+            modified: page
+                .header("last-modified")
+                .map(str::to_owned)
+                .or_else(|| old.and_then(|e| e.modified)),
+            error: None,
+        });
+        Ok(robots)
     }
 }
-
 #[async_trait]
 impl RobotsPolicy for RobotsCache {
-    async fn allowed(&self, url: &str, user_agent: &str) -> Result<bool, CrawlError> {
-        let parsed = Url::parse(url).map_err(|err| CrawlError::InvalidUrl(err.to_string()))?;
-        let origin = format!("{}://{}", parsed.scheme(), parsed.host_str().unwrap_or(""));
-        let robots = self.load(&origin).await?;
-        Ok(robots.allowed(user_agent, parsed.path()))
+    async fn sitemaps(
+        &self,
+        url: &str,
+        _ua: &str,
+        public_only: bool,
+    ) -> Result<Vec<String>, CrawlError> {
+        Ok(self.load_public(&origin(url)?, public_only).await?.sitemaps)
     }
-
-    fn publisher_authorized(&self, url: &str) -> bool {
-        self.publisher_authorized_url(url)
+    async fn allowed(&self, url: &str, ua: &str) -> Result<bool, CrawlError> {
+        let parsed = Url::parse(url).map_err(|e| CrawlError::InvalidUrl(e.to_string()))?;
+        let robots = self.load(&origin(url)?).await?;
+        let mut path = parsed.path().to_string();
+        if let Some(q) = parsed.query() {
+            path.push('?');
+            path.push_str(q)
+        }
+        Ok(robots.allowed(ua, &path))
     }
-
-    async fn pace(&self, url: &str, user_agent: &str) -> Duration {
-        let Ok(parsed) = Url::parse(url) else {
+    async fn allowed_public(
+        &self,
+        url: &str,
+        ua: &str,
+        public_only: bool,
+    ) -> Result<bool, CrawlError> {
+        let parsed = Url::parse(url).map_err(|e| CrawlError::InvalidUrl(e.to_string()))?;
+        let robots = self.load_public(&origin(url)?, public_only).await?;
+        let mut path = parsed.path().to_string();
+        if let Some(q) = parsed.query() {
+            path.push('?');
+            path.push_str(q)
+        }
+        Ok(robots.allowed(ua, &path))
+    }
+    async fn signals_public(
+        &self,
+        url: &str,
+        ua: &str,
+        public_only: bool,
+    ) -> Result<ContentSignals, CrawlError> {
+        Ok(self
+            .load_public(&origin(url)?, public_only)
+            .await?
+            .signals(ua))
+    }
+    async fn signals(&self, url: &str, ua: &str) -> Result<ContentSignals, CrawlError> {
+        Ok(self.load(&origin(url)?).await?.signals(ua))
+    }
+    async fn pace(&self, url: &str, ua: &str) -> Duration {
+        let Ok(key) = origin(url) else {
             return Duration::ZERO;
         };
-        let origin = format!("{}://{}", parsed.scheme(), parsed.host_str().unwrap_or(""));
-        let delay = {
-            let cache = self.cache.lock().await;
-            match cache.get(&origin) {
-                Some(Slot::Ready(robots)) => robots.delay_secs(user_agent),
-                _ => 0.0,
-            }
+        let cell = {
+            let map = self.cache.lock().await;
+            map.get(&key).cloned()
         };
-        if delay <= 0.0 {
+        let Some(cell) = cell else {
             return Duration::ZERO;
-        }
-        let wait = {
-            let mut last = self.last.lock().await;
-            let now = std::time::Instant::now();
-            let scheduled = last
-                .get(&origin)
-                .copied()
-                .map(|previous| previous + Duration::from_secs_f64(delay))
-                .filter(|scheduled| *scheduled > now)
-                .unwrap_or(now);
-            last.insert(origin, scheduled);
-            scheduled.saturating_duration_since(now).as_secs_f64()
         };
-        if wait > 0.0 {
-            Duration::from_secs_f64(wait)
-        } else {
-            Duration::ZERO
-        }
+        let entry = cell.lock().await;
+        let Some(robots) = entry.as_ref().and_then(|e| e.robots.as_ref()) else {
+            return Duration::ZERO;
+        };
+        let Ok(delay) = Duration::try_from_secs_f64(robots.delay_secs(ua)) else {
+            return Duration::MAX;
+        };
+        let mut last = self.last.lock().await;
+        let now = Instant::now();
+        let next = match last.get(&key) {
+            Some(x) => match x.checked_add(delay) {
+                Some(next) => next.max(now),
+                None => return Duration::MAX,
+            },
+            None => now,
+        };
+        last.insert(key, next);
+        next.saturating_duration_since(now)
     }
 }
 
@@ -396,167 +470,255 @@ impl RobotsPolicy for RobotsCache {
 mod tests {
     use super::*;
     use crawl4rs_core::FetchedPage;
-
-    struct RobotsFetcher;
-
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    #[test]
+    fn combined_groups_preserve_cloudflare_and_publisher_rules() {
+        let r = parse_robots(
+            "User-agent: *\nContent-signal: ai-train=no, use=reference\nAllow: /\nUser-agent: *\nDisallow: /private\nUser-agent: oxcrawl\nDisallow: /one\nUser-agent: OxCrawl\nDisallow: /two\n",
+        );
+        assert!(!r.allowed("otherbot/1", "/private"));
+        assert!(!r.allowed("oxcrawl/1", "/one"));
+        assert!(!r.allowed("oxcrawl/1", "/two"));
+        assert!(r.allowed("oxcrawl/1", "/private"));
+        assert_eq!(r.signals("otherbot/1").ai_train, Some(false));
+        assert_eq!(r.signals("oxcrawl/1").ai_train, Some(false));
+        assert_eq!(
+            r.signals("otherbot/1").saving,
+            Some(crawl4rs_core::SavingMode::Reference)
+        );
+    }
+    #[test]
+    fn patterns_encoding_query_and_longest_allow() {
+        let r = parse_robots(
+            "User-agent: *\nDisallow: /*.pdf$\nDisallow: /search?q=secret\nDisallow: /a%62c\nDisallow: /中文\nDisallow: /private/*\nAllow: /private/public$\n",
+        );
+        for p in [
+            "/book.pdf",
+            "/search?q=secret",
+            "/abc",
+            "/%E4%B8%AD%E6%96%87",
+            "/private/a",
+        ] {
+            assert!(!r.allowed("oxcrawl/1", p), "{p}");
+        }
+        for p in ["/book.pdf?download=1", "/search?q=open", "/private/public"] {
+            assert!(r.allowed("oxcrawl/1", p), "{p}");
+        }
+        assert!(!r.allowed("oxcrawl/1", "/private/public/more"));
+        assert!(!pattern_matches("/foo$", "/foobar"));
+        // Malformed percent encodings must not panic at UTF-8 boundaries.
+        let _ = normalize("/%中%");
+    }
+    #[test]
+    fn same_length_allow_wins_and_identity_is_exact() {
+        let r = parse_robots(
+            "User-agent: *\nDisallow: /\nUser-agent: oxcrawl\nDisallow: /a\nAllow: /a\n",
+        );
+        assert!(r.allowed("OxCrawl/2", "/a"));
+        assert!(!r.allowed("pretend-oxcrawl/2", "/a"));
+    }
+    struct Fake {
+        calls: Arc<AtomicUsize>,
+        status: u16,
+        challenge: bool,
+    }
     #[async_trait]
-    impl Fetcher for RobotsFetcher {
+    impl Fetcher for Fake {
         async fn fetch(&self, req: FetchRequest) -> Result<FetchedPage, CrawlError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
             Ok(FetchedPage {
                 url: req.url.clone(),
                 final_url: req.url,
-                status: 200,
-                body: b"User-agent: *\nDisallow: /\n".to_vec(),
-                ..FetchedPage::default()
+                status: self.status,
+                headers: if self.challenge {
+                    vec![("cf-mitigated".into(), "challenge".into())]
+                } else {
+                    vec![("etag".into(), "v1".into())]
+                },
+                body: b"User-agent: *\nDisallow: /private\n".to_vec(),
+                ..Default::default()
             })
         }
     }
-
-    #[test]
-    fn longest_rule_wins() {
-        let txt = parse_robots("User-agent: *\nDisallow: /private\nAllow: /private/public\n");
-        assert!(!txt.allowed("Crawl4rs", "/private/a"));
-        assert!(txt.allowed("Crawl4rs", "/private/public/x"));
-        assert!(txt.allowed("Crawl4rs", "/open"));
-    }
-
-    #[test]
-    fn chrome_is_not_treated_as_safari() {
-        let txt = parse_robots(
-            "User-agent: Safari\nDisallow: /\n\nUser-agent: Chrome\nAllow: /\nDisallow: /private\n\nUser-agent: *\nDisallow: /secret\n",
-        );
-        let chrome = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36";
-        assert!(txt.allowed(chrome, "/"));
-        assert!(txt.allowed(chrome, "/secret"));
-        assert!(!txt.allowed(chrome, "/private"));
-        let safari = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15";
-        assert!(!txt.allowed(safari, "/"));
-    }
-
-    #[test]
-    fn longest_user_agent_token_wins() {
-        let txt = parse_robots("User-agent: bot\nDisallow: /\n\nUser-agent: googlebot\nAllow: /\n");
-        assert!(txt.allowed("Mozilla/5.0 (compatible; Googlebot/2.1)", "/"));
-        assert!(!txt.allowed("somebot/1.0", "/"));
-    }
-
-    #[test]
-    fn crawl_directives_apply_to_every_agent_and_take_the_slower_rate() {
-        let txt = parse_robots(
-            "User-agent: firstbot\nUser-agent: secondbot\nCrawl-delay: 2\nRequest-rate: 3/12\n",
-        );
-        assert_eq!(txt.delay_secs("firstbot/1.0"), 4.0);
-        assert_eq!(txt.delay_secs("secondbot/1.0"), 4.0);
-    }
-
-    #[test]
-    fn operator_authorization_prefix_is_origin_and_path_scoped() {
-        let robots = RobotsCache::with_authorized_prefixes(
-            Arc::new(RobotsFetcher),
-            "Crawl4rs",
-            ["https://9to5linux.com/".to_string()],
+    fn cache(status: u16, challenge: bool) -> (Arc<RobotsCache>, Arc<AtomicUsize>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        (
+            Arc::new(RobotsCache::new(
+                Arc::new(Fake {
+                    calls: calls.clone(),
+                    status,
+                    challenge,
+                }),
+                "oxcrawl/1",
+            )),
+            calls,
         )
-        .unwrap();
-
-        assert!(robots.publisher_authorized_url("https://9to5linux.com/feed"));
-        assert!(robots.publisher_authorized_url("https://9to5linux.com/article/"));
-        assert!(!robots.publisher_authorized_url("http://9to5linux.com/feed"));
-        assert!(!robots.publisher_authorized_url("https://other.example/feed"));
     }
-
-    #[test]
-    fn operator_authorization_rejects_malformed_or_credentialed_prefixes() {
-        assert!(
-            RobotsCache::with_authorized_prefixes(
-                Arc::new(RobotsFetcher),
-                "Crawl4rs",
-                ["javascript:alert(1)".to_string()],
-            )
-            .is_err()
-        );
-        assert!(
-            RobotsCache::with_authorized_prefixes(
-                Arc::new(RobotsFetcher),
-                "Crawl4rs",
-                ["https://user:pass@example.com/".to_string()],
-            )
-            .is_err()
-        );
-    }
-
-    struct ChallengeRobotsFetcher;
-
-    #[async_trait]
-    impl Fetcher for ChallengeRobotsFetcher {
-        async fn fetch(&self, req: FetchRequest) -> Result<FetchedPage, CrawlError> {
-            Ok(FetchedPage {
-                url: req.url.clone(),
-                final_url: req.url,
-                status: 403,
-                headers: vec![("cf-mitigated".into(), "challenge".into())],
-                body: b"<title>Just a moment...</title>".to_vec(),
-                ..FetchedPage::default()
-            })
-        }
-    }
-
     #[tokio::test]
-    async fn cloudflare_challenge_for_robots_fails_closed() {
-        let robots = RobotsCache::new(Arc::new(ChallengeRobotsFetcher), "Crawl4rs");
-        let error = robots
-            .allowed("https://9to5linux.com/feed/atom", "Crawl4rs")
+    async fn origins_include_ports_and_errors_are_cached() {
+        let (r, calls) = cache(200, false);
+        assert!(
+            !r.allowed("http://localhost:1000/private", "oxcrawl/1")
+                .await
+                .unwrap()
+        );
+        assert!(
+            r.allowed("http://localhost:1000/public", "oxcrawl/1")
+                .await
+                .unwrap()
+        );
+        r.allowed("http://localhost:1001/public", "oxcrawl/1")
             .await
-            .unwrap_err();
-        assert!(matches!(error, CrawlError::RobotsUnavailable(_)));
-        assert!(error.to_string().contains("HTTP 403"));
-    }
-
-    struct MissingRobotsFetcher;
-
-    #[async_trait]
-    impl Fetcher for MissingRobotsFetcher {
-        async fn fetch(&self, req: FetchRequest) -> Result<FetchedPage, CrawlError> {
-            Ok(FetchedPage {
-                url: req.url.clone(),
-                final_url: req.url,
-                status: 404,
-                ..FetchedPage::default()
-            })
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let (r, calls) = cache(503, false);
+        for _ in 0..3 {
+            assert!(
+                r.allowed("http://localhost:1000/", "oxcrawl/1")
+                    .await
+                    .is_err()
+            );
         }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
-
     #[tokio::test]
-    async fn missing_robots_is_an_empty_policy() {
-        let robots = RobotsCache::new(Arc::new(MissingRobotsFetcher), "oxcrawl");
+    async fn challenged_missing_files_never_allow_content() {
+        for status in [200, 404, 410] {
+            let (r, _) = cache(status, true);
+            assert!(
+                r.allowed("https://example.com/", "oxcrawl/1")
+                    .await
+                    .is_err()
+            );
+        }
+        let (r, _) = cache(404, false);
         assert!(
-            robots
-                .allowed("https://example.com/a", "oxcrawl/0.1")
+            r.allowed("https://example.com/", "oxcrawl/1")
                 .await
                 .unwrap()
         );
     }
-
     #[tokio::test]
-    async fn crawl_delay_reserves_distinct_slots_for_concurrent_callers() {
-        let robots = RobotsCache::new(Arc::new(RobotsFetcher), "oxcrawl");
-        {
-            let mut cache = robots.cache.lock().await;
-            cache.insert(
-                "https://example.com".into(),
-                Slot::Ready(parse_robots("User-agent: *\nCrawl-delay: 0.05\n")),
-            );
-        }
-        assert!(
-            robots
-                .pace("https://example.com/one", "oxcrawl/0.1")
-                .await
-                .is_zero()
+    async fn concurrent_loads_share_one_fetch_and_expired_entries_refresh() {
+        let (r, calls) = cache(200, false);
+        let (a, b) = tokio::join!(
+            r.allowed("https://example.com/a", "oxcrawl/1"),
+            r.allowed("https://example.com/b", "oxcrawl/1")
         );
-        let second = robots.pace("https://example.com/two", "oxcrawl/0.1").await;
-        let third = robots
-            .pace("https://example.com/three", "oxcrawl/0.1")
-            .await;
-        assert!(second >= Duration::from_millis(40), "second={second:?}");
-        assert!(third >= Duration::from_millis(90), "third={third:?}");
+        assert!(a.unwrap() && b.unwrap());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let cell = r
+            .cache
+            .lock()
+            .await
+            .get("https://example.com")
+            .unwrap()
+            .clone();
+        cell.lock().await.as_mut().unwrap().expires = Instant::now();
+        r.allowed("https://example.com/a", "oxcrawl/1")
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+    #[tokio::test]
+    async fn cancelled_loading_does_not_strand_waiters() {
+        struct Hanging {
+            calls: AtomicUsize,
+        }
+        #[async_trait]
+        impl Fetcher for Hanging {
+            async fn fetch(&self, req: FetchRequest) -> Result<FetchedPage, CrawlError> {
+                if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    std::future::pending::<()>().await;
+                }
+                Ok(FetchedPage {
+                    url: req.url.clone(),
+                    final_url: req.url,
+                    status: 404,
+                    ..Default::default()
+                })
+            }
+        }
+        let fetcher = Arc::new(Hanging {
+            calls: AtomicUsize::new(0),
+        });
+        let r = Arc::new(RobotsCache::new(fetcher.clone(), "oxcrawl/1"));
+        let other = r.clone();
+        let task =
+            tokio::spawn(async move { other.allowed("https://example.com/", "oxcrawl/1").await });
+        while fetcher.calls.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+        task.abort();
+        let _ = task.await;
+        assert!(
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                r.allowed("https://example.com/", "oxcrawl/1")
+            )
+            .await
+            .unwrap()
+            .unwrap()
+        );
+    }
+    #[test]
+    fn authorization_prefixes_are_rejected() {
+        let (r, _) = cache(200, false);
+        assert!(
+            RobotsCache::with_authorized_prefixes(
+                r.fetcher.clone(),
+                "oxcrawl",
+                ["https://example.com/".into()]
+            )
+            .is_err()
+        );
+    }
+    #[tokio::test]
+    async fn conditional_refresh_preserves_rules_on_304() {
+        struct Conditional(AtomicUsize);
+        #[async_trait]
+        impl Fetcher for Conditional {
+            async fn fetch(&self, req: FetchRequest) -> Result<FetchedPage, CrawlError> {
+                let n = self.0.fetch_add(1, Ordering::SeqCst);
+                if n > 0 {
+                    assert!(
+                        req.headers
+                            .iter()
+                            .any(|(k, v)| k.eq_ignore_ascii_case("if-none-match") && v == "v1")
+                    );
+                }
+                Ok(FetchedPage {
+                    url: req.url.clone(),
+                    final_url: req.url,
+                    status: if n == 0 { 200 } else { 304 },
+                    headers: vec![("etag".into(), "v1".into())],
+                    body: if n == 0 {
+                        b"User-agent: *\nDisallow: /private\n".to_vec()
+                    } else {
+                        vec![]
+                    },
+                    ..Default::default()
+                })
+            }
+        }
+        let r = RobotsCache::new(Arc::new(Conditional(AtomicUsize::new(0))), "oxcrawl/1");
+        assert!(
+            !r.allowed("https://example.com/private", "oxcrawl/1")
+                .await
+                .unwrap()
+        );
+        let cell = r
+            .cache
+            .lock()
+            .await
+            .get("https://example.com")
+            .unwrap()
+            .clone();
+        cell.lock().await.as_mut().unwrap().expires = Instant::now();
+        assert!(
+            !r.allowed("https://example.com/private", "oxcrawl/1")
+                .await
+                .unwrap()
+        );
     }
 }

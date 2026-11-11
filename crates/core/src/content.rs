@@ -713,8 +713,8 @@ fn inflate_zip(method: u16, data: &[u8]) -> Option<String> {
 
 pub fn origin_of(url: &str) -> Option<String> {
     let parsed = url::Url::parse(url).ok()?;
-    let host = parsed.host_str()?;
-    Some(format!("{}://{host}", parsed.scheme()))
+    parsed.host_str()?;
+    Some(parsed.origin().ascii_serialization())
 }
 
 pub fn change_key(tenant: &str, url: &str, tag: &str) -> String {

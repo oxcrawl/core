@@ -667,6 +667,10 @@ where
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CrawlerRunConfig {
+    pub content_purpose: crate::ContentPurpose,
+    pub saving_mode: crate::SavingMode,
+    pub allow_policy_downgrade: bool,
+    pub site_policies: Vec<crate::SitePolicy>,
     pub cache_mode: CacheMode,
     pub check_cache_freshness: bool,
     pub check_robots_txt: bool,
@@ -834,7 +838,11 @@ impl Default for CrawlerRunConfig {
         Self {
             cache_mode: CacheMode::Enabled,
             check_cache_freshness: false,
-            check_robots_txt: false,
+            check_robots_txt: true,
+            content_purpose: crate::ContentPurpose::Collection,
+            saving_mode: crate::SavingMode::Full,
+            allow_policy_downgrade: true,
+            site_policies: Vec::new(),
             host_rps: None,
             fetch_mode: FetchMode::Auto,
             markdown_source: MarkdownSource::Cleaned,
@@ -944,6 +952,9 @@ impl CrawlerRunConfig {
 /// One HTTP round trip. Redirect following lives above the ring.
 #[derive(Debug, Clone)]
 pub struct FetchRequest {
+    /// Raw transports may follow redirects; policy-controlled callers handle each hop themselves.
+    pub follow_redirects: bool,
+    pub network_policy: Option<crate::SharedNetworkPolicy>,
     pub url: String,
     pub timeout: Duration,
     pub user_agent: String,
@@ -989,6 +1000,8 @@ pub struct FetchRequest {
 impl Default for FetchRequest {
     fn default() -> Self {
         Self {
+            follow_redirects: true,
+            network_policy: None,
             url: String::new(),
             timeout: Duration::from_secs(30),
             user_agent: default_user_agent(),
@@ -1046,6 +1059,8 @@ impl FetchRequest {
             headers.push(("Cookie".into(), cookie));
         }
         Self {
+            follow_redirects: true,
+            network_policy: None,
             url: url.to_string(),
             timeout: cfg.timeout(),
             // `mobile` changes rendering behaviour, not crawler identity.

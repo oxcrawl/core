@@ -59,6 +59,7 @@ impl Fetcher for TokioFetcher {
             let page = tokio::time::timeout(req.timeout, self.once(&req, &current))
                 .await
                 .map_err(|_| CrawlError::fetch("timeout"))??;
+            if !req.follow_redirects { return Ok(page); }
             if let Some(next) = redirect_location(page.status, &page.headers, &current) {
                 if same_host(&current, &next) {
                     for (name, value) in &page.set_cookies {

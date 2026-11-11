@@ -58,7 +58,26 @@ impl CacheStore for SqliteCache {
             .flatten()
     }
 
+    async fn remove(&self, url: &str) {
+        let conn = Arc::clone(&self.conn);
+        let path = self.body_path(url);
+        let url = url.to_string();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Ok(conn) = conn.lock() {
+                let _ = conn.execute("DELETE FROM pages WHERE url=?1", params![url]);
+            }
+            let _ = std::fs::remove_file(path);
+        })
+        .await;
+    }
     async fn store(&self, page: &CrawlResult) {
+        if page
+            .policy
+            .as_ref()
+            .is_none_or(|p| !p.allowed || p.saving_mode != crawl4rs_core::SavingMode::Full)
+        {
+            return;
+        }
         let conn = Arc::clone(&self.conn);
         let path = self.body_path(&page.url);
         let mut meta = page.clone();
@@ -255,6 +274,15 @@ mod tests {
         let cache = SqliteCache::open(&dir).unwrap();
         let mut page = CrawlResult::failure("https://example.com/a", "");
         page.success = true;
+        page.policy = Some(crawl4rs_core::PolicyDecision {
+            allowed: true,
+            reason: "test publisher policy".into(),
+            sources: vec!["https://example.com/robots.txt".into()],
+            checked_at: 1,
+            purpose: Default::default(),
+            saving_mode: Default::default(),
+            signals: Default::default(),
+        });
         page.html = "<html><head></head><body>cached</body></html>".into();
         page.etag = Some("\"v1\"".into());
         page.head_fingerprint = 42;
@@ -262,6 +290,12 @@ mod tests {
         let hit = cache.lookup("https://example.com/a").await.unwrap();
         assert_eq!(hit.etag.as_deref(), Some("\"v1\""));
         assert!(hit.result.html.contains("cached"));
+        cache.remove("https://example.com/a").await;
+        assert!(cache.lookup("https://example.com/a").await.is_none());
+        assert!(!cache.body_path("https://example.com/a").exists());
+        page.policy.as_mut().unwrap().saving_mode = crawl4rs_core::SavingMode::Immediate;
+        cache.store(&page).await;
+        assert!(cache.lookup("https://example.com/a").await.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

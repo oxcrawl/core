@@ -142,13 +142,9 @@ pub async fn deep_crawl(
         );
         if deep.seed_sitemap && !matches!(deep.sitemap, crawl4rs_core::SitemapMode::Skip) {
             if let Ok(origin) = Url::parse(start) {
-                let origin = format!("{}://{}", origin.scheme(), origin.host_str().unwrap_or(""));
-                if let Ok(urls) = crate::seed_sitemaps(
-                    pipeline.http.as_ref(),
-                    &origin,
-                    &pipeline.default_user_agent,
-                )
-                .await
+                let origin = origin.origin().ascii_serialization();
+                if let Ok(urls) =
+                    crate::seed_sitemaps(pipeline, &origin, &cfg).await
                 {
                     for url in urls {
                         let url = strip_fragment(&url);
@@ -714,6 +710,7 @@ mod tests {
     async fn bfs_follows_one_internal_link() {
         let fetch = Arc::new(MapFetch);
         let pipeline = Pipeline {
+            site_policies: Arc::new(Vec::new()),
             http: fetch.clone(),
             browser: fetch,
             cache: Arc::new(NullCache),
@@ -732,7 +729,7 @@ mod tests {
         let mut cfg = CrawlerRunConfig::default();
         cfg.fetch_mode = FetchMode::Http;
         cfg.cache_mode = CacheMode::Bypass;
-        cfg.check_robots_txt = false;
+        cfg.check_robots_txt = true;
         cfg.deep = Some(crawl4rs_core::DeepCrawlConfig {
             strategy: DeepStrategy::Bfs,
             max_depth: 1,
@@ -795,6 +792,7 @@ mod tests {
     async fn bfs_skips_fragment_and_cdn_cgi() {
         let fetch = Arc::new(MapFetch);
         let pipeline = Pipeline {
+            site_policies: Arc::new(Vec::new()),
             http: fetch.clone(),
             browser: fetch,
             cache: Arc::new(NullCache),
@@ -813,7 +811,7 @@ mod tests {
         let mut cfg = CrawlerRunConfig::default();
         cfg.fetch_mode = FetchMode::Http;
         cfg.cache_mode = CacheMode::Bypass;
-        cfg.check_robots_txt = false;
+        cfg.check_robots_txt = true;
         cfg.deep = Some(crawl4rs_core::DeepCrawlConfig {
             strategy: DeepStrategy::Bfs,
             max_depth: 1,
@@ -900,7 +898,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bfs_overlaps_same_depth() {
+    async fn bfs_serializes_same_origin() {
         let current = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let peak = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let fetch = Arc::new(OverlapFetch {
@@ -908,6 +906,7 @@ mod tests {
             peak: peak.clone(),
         });
         let pipeline = Pipeline {
+            site_policies: Arc::new(Vec::new()),
             http: fetch.clone(),
             browser: fetch,
             cache: Arc::new(NullCache),
@@ -926,7 +925,7 @@ mod tests {
         let mut cfg = CrawlerRunConfig::default();
         cfg.fetch_mode = FetchMode::Http;
         cfg.cache_mode = CacheMode::Bypass;
-        cfg.check_robots_txt = false;
+        cfg.check_robots_txt = true;
         cfg.deep = Some(crawl4rs_core::DeepCrawlConfig {
             strategy: DeepStrategy::Bfs,
             max_depth: 1,
@@ -936,6 +935,6 @@ mod tests {
         let pages = deep_crawl(&pipeline, "https://example.com/start", cfg, None).await;
         assert_eq!(pages.len(), 3);
         assert!(pages[0].url.contains("/start"));
-        assert!(peak.load(std::sync::atomic::Ordering::SeqCst) >= 2);
+        assert_eq!(peak.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

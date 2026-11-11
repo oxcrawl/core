@@ -1,4 +1,4 @@
-//! Composition root. HTTP goes to the io_uring shards and falls back to hyper.
+//! Composition root. Policy-controlled HTTP uses single-round-trip hyper requests.
 //! Browser fetches use the Chromium pool. `arun` on the pipeline stays single-page;
 //! deep and adaptive crawls live in the scheduler.
 
@@ -80,6 +80,7 @@ impl Crawler {
         let fetch: Arc<dyn Fetcher> = Arc::new(IdleFetch);
         Self {
             pipeline: Pipeline {
+                site_policies: Arc::new(Vec::new()),
                 http: fetch.clone(),
                 browser: fetch,
                 cache: Arc::new(NullCache),
@@ -116,35 +117,39 @@ impl Crawler {
                 (Arc::new(IdleFetch), None)
             };
         let cache = SqliteCache::open(&opts.cache_dir)?;
-        // Only trusted process configuration can override robots denial.
-        // For example, an authorized deployment may set:
-        // OXCRAWL_ROBOTS_AUTHORIZED_URL_PREFIXES=https://publisher.example/
-        // This requires direct publisher permission and never bypasses a
-        // Cloudflare challenge or access denial.
-        let authorized_prefixes = match std::env::var("OXCRAWL_ROBOTS_AUTHORIZED_URL_PREFIXES")
-            .or_else(|_| std::env::var("CRAWL4RS_ROBOTS_AUTHORIZED_URL_PREFIXES"))
-        {
-            Ok(value) => value,
-            Err(std::env::VarError::NotPresent) => String::new(),
-            Err(std::env::VarError::NotUnicode(_)) => {
+        for name in [
+            "OXCRAWL_ROBOTS_AUTHORIZED_URL_PREFIXES",
+            "CRAWL4RS_ROBOTS_AUTHORIZED_URL_PREFIXES",
+        ] {
+            if std::env::var_os(name).is_some() {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
-                    "OXCRAWL_ROBOTS_AUTHORIZED_URL_PREFIXES is not valid Unicode",
+                    format!(
+                        "{name} is no longer supported; ask the publisher to update robots.txt or provide an authorized API"
+                    ),
                 ));
             }
         }
-        .split(',')
-        .map(str::trim)
-        .filter(|prefix| !prefix.is_empty())
-        .map(str::to_string)
-        .collect::<Vec<_>>();
-        let robots = RobotsCache::with_authorized_prefixes(
-            http.clone(),
-            opts.browser.user_agent.clone(),
-            authorized_prefixes,
-        )
-        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
+        let site_policies: Vec<crawl4rs_core::SitePolicy> =
+            match std::env::var("OXCRAWL_SITE_POLICIES") {
+                Ok(json) => serde_json::from_str(&json).map_err(|e| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("invalid OXCRAWL_SITE_POLICIES: {e}"),
+                    )
+                })?,
+                Err(std::env::VarError::NotPresent) => Vec::new(),
+                Err(e) => return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, e)),
+            };
+        for site in &site_policies {
+            crawl4rs_core::origin(&site.url_prefix)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+        }
+        let host_pace = HostPace::new();
+        let robots = RobotsCache::new(http.clone(), opts.browser.user_agent.clone())
+            .with_coordinator(host_pace.clone());
         let pipeline = Pipeline {
+            site_policies: Arc::new(site_policies),
             http,
             browser,
             cache: Arc::new(cache),
@@ -161,7 +166,7 @@ impl Crawler {
             hooks: Arc::new(NoHooks),
             proxy_cursor: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             local_browser: opts.local_browser,
-            host_pace: HostPace::new(),
+            host_pace,
         };
         Ok(Self {
             pipeline,
@@ -290,6 +295,10 @@ impl Fetcher for HybridHttp {
 
 impl HybridHttp {
     async fn fetch_rustls(&self, req: &FetchRequest) -> Result<FetchedPage, CrawlError> {
+        // Policy-controlled round trips must not create unpaced protocol fallback attempts.
+        if !req.follow_redirects {
+            return self.tokio.fetch(req.clone()).await;
+        }
         if let Some(uring) = &self.uring {
             // A blackholed address or a stalled handshake used to burn the
             // whole page timeout before hyper could answer. The shard still

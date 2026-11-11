@@ -3,6 +3,8 @@
 //! `arun` is cache, robots, politeness, fetch, HTML processing, extraction, cache write.
 //! The HTTP data plane and the browser pool implement [`Fetcher`] and stay outside this crate.
 
+mod compliance;
+pub use compliance::*;
 mod config;
 mod content;
 mod cpu;
@@ -152,6 +154,7 @@ mod tests {
 
     #[async_trait]
     impl CacheStore for MemCache {
+        async fn remove(&self,url:&str) {self.inner.lock().unwrap().retain(|r|r.url!=url);}
         async fn lookup(&self, url: &str) -> Option<CachedPage> {
             let guard = self.inner.lock().unwrap();
             guard.iter().find(|r| r.url == url).map(|r| CachedPage {
@@ -177,6 +180,7 @@ mod tests {
 
     fn pipeline(status: u16, body: &str, headers: Vec<(String, String)>) -> Pipeline {
         Pipeline {
+            site_policies: std::sync::Arc::new(Vec::new()),
             http: std::sync::Arc::new(FakeFetch {
                 status,
                 body: body.as_bytes().to_vec(),
@@ -310,7 +314,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn publisher_authorization_is_host_scoped_and_preserves_robots_default() {
+    async fn publisher_authorization_cannot_override_robots() {
         let feed = r#"<rss><channel><item><title>Authorized feed entry</title><link>https://9to5linux.com/story</link><description>Authorized summary</description></item></channel></rss>"#;
         let mut pipeline = pipeline(
             200,
@@ -325,9 +329,9 @@ mod tests {
         cfg.check_robots_txt = true;
         let result = pipeline.arun("https://9to5linux.com/feed", &cfg).await;
 
-        assert!(result.success, "{}", result.error_message);
-        assert!(result.markdown.raw.contains("Authorized feed entry"));
-        assert_eq!(*rates.lock().unwrap(), vec![Some(1.0)]);
+        assert!(!result.success);
+        assert!(result.html.is_empty());
+        assert!(rates.lock().unwrap().is_empty());
 
         let denied = pipeline.arun("https://other.example/feed", &cfg).await;
         assert!(!denied.success);
@@ -639,7 +643,7 @@ mod tests {
         cfg.cache_mode = CacheMode::Disabled;
         let result = p.arun("https://example.com/blocked", &cfg).await;
         assert!(!result.success);
-        assert!(result.html.contains("Pardon Our Interruption"));
+        assert!(result.html.is_empty());
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
 
         hits.store(0, std::sync::atomic::Ordering::SeqCst);
@@ -648,7 +652,7 @@ mod tests {
         let result = p.arun("https://example.com/blocked", &cfg).await;
         assert!(!result.success);
         assert!(result.error_message.contains("Akamai challenge"));
-        assert!(result.html.contains("Pardon Our Interruption"));
+        assert!(result.html.is_empty());
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
 
         hits.store(0, std::sync::atomic::Ordering::SeqCst);
@@ -657,7 +661,7 @@ mod tests {
         let result = p.arun("https://example.com/blocked", &cfg).await;
         assert!(!result.needs_browser);
         assert!(!result.success);
-        assert!(result.html.contains("Pardon Our Interruption"));
+        assert!(result.html.is_empty());
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
@@ -669,7 +673,12 @@ mod tests {
             cfg.fetch_mode = FetchMode::Http;
             cfg.cache_mode = CacheMode::Disabled;
             let result = p.arun("https://example.com/page", &cfg).await;
-            assert!(result.success, "status {status}: {}", result.error_message);
+            assert_eq!(
+                result.success,
+                status != 403,
+                "status {status}: {}",
+                result.error_message
+            );
         }
         let empty = pipeline(200, "", vec![]);
         let mut cfg = CrawlerRunConfig::default();
@@ -960,7 +969,32 @@ mod tests {
         cfg.cache_mode = CacheMode::Disabled;
         let result = p.arun("https://example.com/challenge", &cfg).await;
         assert!(!result.success);
-        assert!(result.html.contains("ORIGINAL"));
+        assert!(result.html.is_empty());
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
+    #[tokio::test]
+    async fn conditional_content_restriction_scrubs_and_deletes_cached_body() {
+        let mut p=pipeline(200,&article("original full cached article"),vec![("etag".into(),"v1".into())]);
+        let mut cfg=CrawlerRunConfig::default();cfg.fetch_mode=FetchMode::Http;
+        let first=p.arun("https://example.com/page",&cfg).await;assert!(first.success);
+        p.http=std::sync::Arc::new(FakeFetch {status:304,body:vec![],headers:vec![("content-signal".into(),"use=immediate".into())]});
+        cfg.check_cache_freshness=true;
+        let second=p.arun("https://example.com/page",&cfg).await;
+        assert!(second.success,"{}",second.error_message);
+        assert_eq!(second.policy.unwrap().saving_mode,SavingMode::Immediate);
+        assert!(second.html.is_empty()&&second.markdown.raw.is_empty());
+        assert!(p.cache.lookup("https://example.com/page").await.is_none());
+    }
+    #[tokio::test]
+    async fn legacy_cache_is_not_served_and_denied_cache_is_deleted() {
+        let mut p=pipeline(200,&article("fresh article"),vec![]);
+        let mut old=CrawlResult::failure("https://example.com/page","");old.success=true;old.html="old forbidden body".into();
+        p.cache.store(&old).await;
+        let mut cfg=CrawlerRunConfig::default();cfg.fetch_mode=FetchMode::Http;
+        let fresh=p.arun("https://example.com/page",&cfg).await;assert!(!fresh.html.contains("old forbidden body"));
+        p.robots=std::sync::Arc::new(DenyRobots);
+        assert!(!p.arun("https://example.com/page",&cfg).await.success);
+        assert!(p.cache.lookup("https://example.com/page").await.is_none());
+    }
+
 }

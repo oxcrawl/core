@@ -29,6 +29,7 @@ pub trait Extractor: Send + Sync {
 pub trait CacheStore: Send + Sync {
     async fn lookup(&self, url: &str) -> Option<CachedPage>;
     async fn store(&self, page: &CrawlResult);
+    async fn remove(&self, url: &str);
     async fn touch(
         &self,
         url: &str,
@@ -40,8 +41,41 @@ pub trait CacheStore: Send + Sync {
 
 #[async_trait]
 pub trait RobotsPolicy: Send + Sync {
+    async fn sitemaps(
+        &self,
+        _url: &str,
+        _ua: &str,
+        _public_only: bool,
+    ) -> Result<Vec<String>, CrawlError> {
+        Ok(Vec::new())
+    }
     async fn allowed(&self, url: &str, user_agent: &str) -> Result<bool, CrawlError>;
+    async fn allowed_public(
+        &self,
+        url: &str,
+        ua: &str,
+        _public_only: bool,
+    ) -> Result<bool, CrawlError> {
+        self.allowed(url, ua).await
+    }
+    async fn signals_public(
+        &self,
+        url: &str,
+        ua: &str,
+        _public_only: bool,
+    ) -> Result<crate::ContentSignals, CrawlError> {
+        self.signals(url, ua).await
+    }
 
+    async fn signals(
+        &self,
+        _url: &str,
+        _user_agent: &str,
+    ) -> Result<crate::ContentSignals, CrawlError> {
+        Ok(crate::ContentSignals::default())
+    }
+
+    /// Deprecated: authorization never overrides robots.
     /// Whether a trusted operator has configured explicit publisher permission
     /// for this URL. Request-level crawl options cannot set this override.
     fn publisher_authorized(&self, _url: &str) -> bool {
@@ -90,6 +124,7 @@ impl LlmClient for DisabledLlm {
 
 #[derive(Clone)]
 pub struct Pipeline {
+    pub site_policies: Arc<Vec<crate::SitePolicy>>,
     pub http: Arc<dyn Fetcher>,
     pub browser: Arc<dyn Fetcher>,
     pub cache: Arc<dyn CacheStore>,
@@ -111,6 +146,9 @@ pub struct Pipeline {
 
 /// Per-host pause after HTTP 429 or 503. Normal requests do not wait.
 pub struct HostPace {
+    pub(crate) gates: tokio::sync::Mutex<
+        std::collections::HashMap<String, Arc<tokio::sync::Mutex<std::time::Instant>>>,
+    >,
     pub(crate) inner: std::sync::Mutex<std::collections::HashMap<String, HostDelay>>,
 }
 
@@ -124,6 +162,7 @@ pub(crate) struct HostDelay {
 impl HostPace {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
+            gates: tokio::sync::Mutex::new(std::collections::HashMap::new()),
             inner: std::sync::Mutex::new(std::collections::HashMap::new()),
         })
     }
@@ -157,6 +196,7 @@ pub struct NullCache;
 
 #[async_trait]
 impl CacheStore for NullCache {
+    async fn remove(&self, _url: &str) {}
     async fn lookup(&self, _url: &str) -> Option<CachedPage> {
         None
     }

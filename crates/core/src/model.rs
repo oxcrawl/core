@@ -109,6 +109,8 @@ pub struct ContentQuality {
 /// One page after fetch plus HTML processing and optional extraction.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CrawlResult {
+    #[serde(default)]
+    pub policy: Option<crate::PolicyDecision>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content_quality: Option<ContentQuality>,
     pub url: String,
@@ -179,6 +181,7 @@ pub struct CrawlResult {
 impl CrawlResult {
     pub fn failure(url: impl Into<String>, message: impl Into<String>) -> Self {
         Self {
+            policy: None,
             content_quality: None,
             url: url.into(),
             final_url: String::new(),
@@ -609,7 +612,7 @@ pub fn access_restriction_reason(
     if let Some(reason) = challenge_reason(body).or_else(|| short_page_reason(body)) {
         return Some(reason);
     }
-    if matches!(status, 401 | 403) && !usable_content(body) {
+    if matches!(status, 401 | 403) {
         return Some("HTTP access denied");
     }
     None

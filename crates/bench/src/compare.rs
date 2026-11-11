@@ -324,7 +324,7 @@ fn side(value: &Value, name: &str) -> Side {
 fn run_cfg(deep: Option<DeepCrawlConfig>) -> CrawlerRunConfig {
     CrawlerRunConfig {
         cache_mode: CacheMode::Bypass,
-        check_robots_txt: false,
+        check_robots_txt: true,
         fetch_mode: FetchMode::Http,
         deep,
         ..CrawlerRunConfig::default()

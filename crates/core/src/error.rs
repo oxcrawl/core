@@ -4,6 +4,8 @@ use std::io;
 /// The pipeline turns these into a `CrawlResult` with `success = false`.
 #[derive(Debug, thiserror::Error)]
 pub enum CrawlError {
+    #[error("policy denied: {0}")]
+    PolicyDenied(String),
     #[error("invalid url: {0}")]
     InvalidUrl(String),
     #[error("fetch: {0}")]

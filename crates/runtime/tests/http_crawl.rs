@@ -60,7 +60,7 @@ async fn crawls_a_local_page_over_http() {
     .expect("bootstrap");
     let cfg = CrawlerRunConfig {
         cache_mode: CacheMode::Bypass,
-        check_robots_txt: false,
+        check_robots_txt: true,
         fetch_mode: FetchMode::Http,
         ..CrawlerRunConfig::default()
     };
@@ -92,7 +92,7 @@ async fn routes_content_formats_and_exposes_provenance() {
     .unwrap();
     let cfg = CrawlerRunConfig {
         cache_mode: CacheMode::Bypass,
-        check_robots_txt: false,
+        check_robots_txt: true,
         fetch_mode: FetchMode::Http,
         ..Default::default()
     };
