@@ -67,7 +67,7 @@ async fn main() {
             .expect("io_uring probe");
         println!(
             "{}",
-            serde_json::json!({"scope": "ring capability probe only", "capabilities": engine.capabilities(), "strict_process_ready": crawl4rs::validate_io_policy("strict").is_ok()})
+            serde_json::json!({"scope": "ring capability probe only", "io_policy_scope": "core_owned_io", "third_party_io_certified": false, "capabilities": engine.capabilities(), "strict_process_ready": crawl4rs::validate_io_policy("strict").is_ok()})
         );
         engine.shutdown().await.expect("ring shutdown");
         return;

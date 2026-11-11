@@ -728,6 +728,64 @@ mod tests {
         assert!(result.markdown.raw.contains("Inline"));
     }
 
+    #[tokio::test]
+    async fn page_deadline_preserves_last_acquisition_failure_in_public_reason() {
+        let p = pipeline(200, "unused", vec![]);
+        let context = std::sync::Arc::new(ExecutionContext::default());
+        {
+            let mut report = context.report.lock().unwrap();
+            report.started_at_ms = 1;
+            report.requested_mode = "browser".into();
+            report.acquisition = "running".into();
+            report.attempts.push(FetchAttempt {
+                url: "https://example.com/page".into(),
+                mode: "browser".into(),
+                status: None,
+                final_url: None,
+                error: Some("tls: certificate verification failed".into()),
+            });
+        }
+        let cfg = CrawlerRunConfig {
+            page_timeout_ms: 1,
+            execution: Some(context),
+            ..Default::default()
+        };
+        let result = p.arun("https://example.com/page", &cfg).await;
+        assert!(!result.success);
+        let reason = PageCard::from_result(&result).block_reason.unwrap();
+        assert!(reason.contains("deadline"), "{reason}");
+        assert!(
+            reason.contains("tls: certificate verification failed"),
+            "{reason}"
+        );
+        assert!(reason.contains("browser"), "{reason}");
+        assert!(reason.contains("https://example.com/page"), "{reason}");
+    }
+
+    #[tokio::test]
+    async fn empty_http_response_reports_observed_response_context() {
+        let p = pipeline(200, "", vec![]);
+        let cfg = CrawlerRunConfig {
+            fetch_mode: FetchMode::Http,
+            ..Default::default()
+        };
+        let result = p.arun("https://example.com/empty", &cfg).await;
+        assert!(!result.success);
+        let reason = PageCard::from_result(&result).block_reason.unwrap();
+        for detail in [
+            "Near-empty content",
+            "HTTP 200",
+            "https://example.com/empty",
+            "bytes=0",
+        ] {
+            assert!(reason.contains(detail), "{reason}");
+        }
+        assert!(
+            !reason.contains("anti-bot"),
+            "empty bytes alone do not prove anti-bot protection"
+        );
+    }
+
     #[test]
     fn head_fingerprint_stops_at_head() {
         let html = b"<html><head><title>A</title></head><body>B</body>";

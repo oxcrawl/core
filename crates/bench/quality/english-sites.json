@@ -1,0 +1,839 @@
+[
+  {
+    "id": "mdn-1",
+    "site": "mdn",
+    "kind": "docs",
+    "url": "https://developer.mozilla.org/en-US/",
+    "root": "main",
+    "dynamic": false,
+    "role": "entry"
+  },
+  {
+    "id": "mdn-2",
+    "site": "mdn",
+    "kind": "docs",
+    "url": "https://developer.mozilla.org/en-US/docs/Web/JavaScript/Guide",
+    "root": "main",
+    "dynamic": false,
+    "role": "listing"
+  },
+  {
+    "id": "mdn-3",
+    "site": "mdn",
+    "kind": "docs",
+    "url": "https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Array/map",
+    "root": "main",
+    "dynamic": false,
+    "role": "representative"
+  },
+  {
+    "id": "python-1",
+    "site": "python",
+    "kind": "docs",
+    "url": "https://docs.python.org/3/",
+    "root": "main, [role=main]",
+    "dynamic": false,
+    "role": "entry"
+  },
+  {
+    "id": "python-2",
+    "site": "python",
+    "kind": "docs",
+    "url": "https://docs.python.org/3/tutorial/",
+    "root": "main, [role=main]",
+    "dynamic": false,
+    "role": "listing"
+  },
+  {
+    "id": "python-3",
+    "site": "python",
+    "kind": "docs",
+    "url": "https://docs.python.org/3/tutorial/introduction.html",
+    "root": "main, [role=main]",
+    "dynamic": false,
+    "role": "representative"
+  },
+  {
+    "id": "rust-1",
+    "site": "rust",
+    "kind": "docs",
+    "url": "https://doc.rust-lang.org/",
+    "root": "main",
+    "dynamic": false,
+    "role": "entry"
+  },
+  {
+    "id": "rust-2",
+    "site": "rust",
+    "kind": "docs",
+    "url": "https://doc.rust-lang.org/book/",
+    "root": "main",
+    "dynamic": false,
+    "role": "listing"
+  },
+  {
+    "id": "rust-3",
+    "site": "rust",
+    "kind": "docs",
+    "url": "https://doc.rust-lang.org/book/ch01-00-getting-started.html",
+    "root": "main",
+    "dynamic": false,
+    "role": "representative"
+  },
+  {
+    "id": "react-1",
+    "site": "react",
+    "kind": "docs",
+    "url": "https://react.dev/",
+    "root": "main",
+    "dynamic": true,
+    "role": "entry"
+  },
+  {
+    "id": "react-2",
+    "site": "react",
+    "kind": "docs",
+    "url": "https://react.dev/learn",
+    "root": "main",
+    "dynamic": true,
+    "role": "listing"
+  },
+  {
+    "id": "react-3",
+    "site": "react",
+    "kind": "docs",
+    "url": "https://react.dev/learn/thinking-in-react",
+    "root": "main",
+    "dynamic": true,
+    "role": "representative"
+  },
+  {
+    "id": "nodejs-1",
+    "site": "nodejs",
+    "kind": "docs",
+    "url": "https://nodejs.org/en",
+    "root": "main, #apicontent",
+    "dynamic": false,
+    "role": "entry"
+  },
+  {
+    "id": "nodejs-2",
+    "site": "nodejs",
+    "kind": "docs",
+    "url": "https://nodejs.org/api/",
+    "root": "main, #apicontent",
+    "dynamic": false,
+    "role": "listing"
+  },
+  {
+    "id": "nodejs-3",
+    "site": "nodejs",
+    "kind": "docs",
+    "url": "https://nodejs.org/api/fs.html",
+    "root": "main, #apicontent",
+    "dynamic": false,
+    "role": "representative"
+  },
+  {
+    "id": "wikipedia-1",
+    "site": "wikipedia",
+    "kind": "knowledge",
+    "url": "https://en.wikipedia.org/wiki/Main_Page",
+    "root": "#mw-content-text",
+    "dynamic": false,
+    "role": "entry"
+  },
+  {
+    "id": "wikipedia-2",
+    "site": "wikipedia",
+    "kind": "knowledge",
+    "url": "https://en.wikipedia.org/wiki/Category:Computer_science",
+    "root": "#mw-content-text",
+    "dynamic": false,
+    "role": "listing"
+  },
+  {
+    "id": "wikipedia-3",
+    "site": "wikipedia",
+    "kind": "knowledge",
+    "url": "https://en.wikipedia.org/wiki/Web_scraping",
+    "root": "#mw-content-text",
+    "dynamic": false,
+    "role": "representative"
+  },
+  {
+    "id": "britannica-1",
+    "site": "britannica",
+    "kind": "knowledge",
+    "url": "https://www.britannica.com/",
+    "root": "main, article, #content",
+    "dynamic": false,
+    "role": "entry"
+  },
+  {
+    "id": "britannica-2",
+    "site": "britannica",
+    "kind": "knowledge",
+    "url": "https://www.britannica.com/science",
+    "root": "main, article, #content",
+    "dynamic": false,
+    "role": "listing"
+  },
+  {
+    "id": "britannica-3",
+    "site": "britannica",
+    "kind": "knowledge",
+    "url": "https://www.britannica.com/technology/computer",
+    "root": "main, article, #content",
+    "dynamic": false,
+    "role": "representative"
+  },
+  {
+    "id": "stackoverflow-1",
+    "site": "stackoverflow",
+    "kind": "knowledge",
+    "url": "https://stackoverflow.com/",
+    "root": "#content",
+    "dynamic": false,
+    "role": "entry"
+  },
+  {
+    "id": "stackoverflow-2",
+    "site": "stackoverflow",
+    "kind": "knowledge",
+    "url": "https://stackoverflow.com/questions",
+    "root": "#content",
+    "dynamic": false,
+    "role": "listing"
+  },
+  {
+    "id": "stackoverflow-3",
+    "site": "stackoverflow",
+    "kind": "knowledge",
+    "url": "https://stackoverflow.com/questions/11227809/why-is-processing-a-sorted-array-faster-than-processing-an-unsorted-array",
+    "root": "#content",
+    "dynamic": false,
+    "role": "representative"
+  },
+  {
+    "id": "stackexchange-1",
+    "site": "stackexchange",
+    "kind": "knowledge",
+    "url": "https://stackexchange.com/",
+    "root": "main, #content",
+    "dynamic": false,
+    "role": "entry"
+  },
+  {
+    "id": "stackexchange-2",
+    "site": "stackexchange",
+    "kind": "knowledge",
+    "url": "https://stackexchange.com/sites",
+    "root": "main, #content",
+    "dynamic": false,
+    "role": "listing"
+  },
+  {
+    "id": "stackexchange-3",
+    "site": "stackexchange",
+    "kind": "knowledge",
+    "url": "https://stackexchange.com/tour",
+    "root": "main, #content",
+    "dynamic": false,
+    "role": "representative"
+  },
+  {
+    "id": "wikihow-1",
+    "site": "wikihow",
+    "kind": "knowledge",
+    "url": "https://www.wikihow.com/Main-Page",
+    "root": "#content",
+    "dynamic": false,
+    "role": "entry"
+  },
+  {
+    "id": "wikihow-2",
+    "site": "wikihow",
+    "kind": "knowledge",
+    "url": "https://www.wikihow.com/Category:Computers-and-Electronics",
+    "root": "#content",
+    "dynamic": false,
+    "role": "listing"
+  },
+  {
+    "id": "wikihow-3",
+    "site": "wikihow",
+    "kind": "knowledge",
+    "url": "https://www.wikihow.com/Take-a-Screenshot-in-Microsoft-Windows",
+    "root": "#content",
+    "dynamic": false,
+    "role": "representative"
+  },
+  {
+    "id": "bbc-1",
+    "site": "bbc",
+    "kind": "news",
+    "url": "https://www.bbc.com/",
+    "root": "main",
+    "dynamic": true,
+    "role": "entry"
+  },
+  {
+    "id": "bbc-2",
+    "site": "bbc",
+    "kind": "news",
+    "url": "https://www.bbc.com/news",
+    "root": "main",
+    "dynamic": true,
+    "role": "listing"
+  },
+  {
+    "id": "bbc-3",
+    "site": "bbc",
+    "kind": "news",
+    "url": "https://www.bbc.com/innovation",
+    "root": "main",
+    "dynamic": true,
+    "role": "representative"
+  },
+  {
+    "id": "cnn-1",
+    "site": "cnn",
+    "kind": "news",
+    "url": "https://www.cnn.com/",
+    "root": "main, .layout__main",
+    "dynamic": true,
+    "role": "entry"
+  },
+  {
+    "id": "cnn-2",
+    "site": "cnn",
+    "kind": "news",
+    "url": "https://www.cnn.com/world",
+    "root": "main, .layout__main",
+    "dynamic": true,
+    "role": "listing"
+  },
+  {
+    "id": "cnn-3",
+    "site": "cnn",
+    "kind": "news",
+    "url": "https://www.cnn.com/business",
+    "root": "main, .layout__main",
+    "dynamic": true,
+    "role": "representative"
+  },
+  {
+    "id": "reuters-1",
+    "site": "reuters",
+    "kind": "news",
+    "url": "https://www.reuters.com/",
+    "root": "main",
+    "dynamic": true,
+    "role": "entry"
+  },
+  {
+    "id": "reuters-2",
+    "site": "reuters",
+    "kind": "news",
+    "url": "https://www.reuters.com/world/",
+    "root": "main",
+    "dynamic": true,
+    "role": "listing"
+  },
+  {
+    "id": "reuters-3",
+    "site": "reuters",
+    "kind": "news",
+    "url": "https://www.reuters.com/technology/",
+    "root": "main",
+    "dynamic": true,
+    "role": "representative"
+  },
+  {
+    "id": "guardian-1",
+    "site": "guardian",
+    "kind": "news",
+    "url": "https://www.theguardian.com/international",
+    "root": "main, #maincontent",
+    "dynamic": false,
+    "role": "entry"
+  },
+  {
+    "id": "guardian-2",
+    "site": "guardian",
+    "kind": "news",
+    "url": "https://www.theguardian.com/world",
+    "root": "main, #maincontent",
+    "dynamic": false,
+    "role": "listing"
+  },
+  {
+    "id": "guardian-3",
+    "site": "guardian",
+    "kind": "news",
+    "url": "https://www.theguardian.com/technology",
+    "root": "main, #maincontent",
+    "dynamic": false,
+    "role": "representative"
+  },
+  {
+    "id": "npr-1",
+    "site": "npr",
+    "kind": "news",
+    "url": "https://www.npr.org/",
+    "root": "main, #main-section",
+    "dynamic": false,
+    "role": "entry"
+  },
+  {
+    "id": "npr-2",
+    "site": "npr",
+    "kind": "news",
+    "url": "https://www.npr.org/sections/news/",
+    "root": "main, #main-section",
+    "dynamic": false,
+    "role": "listing"
+  },
+  {
+    "id": "npr-3",
+    "site": "npr",
+    "kind": "news",
+    "url": "https://www.npr.org/sections/science/",
+    "root": "main, #main-section",
+    "dynamic": false,
+    "role": "representative"
+  },
+  {
+    "id": "github-1",
+    "site": "github",
+    "kind": "community",
+    "url": "https://github.com/",
+    "root": "main",
+    "dynamic": true,
+    "role": "entry"
+  },
+  {
+    "id": "github-2",
+    "site": "github",
+    "kind": "community",
+    "url": "https://github.com/topics/rust",
+    "root": "main",
+    "dynamic": true,
+    "role": "listing"
+  },
+  {
+    "id": "github-3",
+    "site": "github",
+    "kind": "community",
+    "url": "https://github.com/rust-lang/rust",
+    "root": "main",
+    "dynamic": true,
+    "role": "representative"
+  },
+  {
+    "id": "hackernews-1",
+    "site": "hackernews",
+    "kind": "community",
+    "url": "https://news.ycombinator.com/",
+    "root": "#hnmain",
+    "dynamic": false,
+    "role": "entry"
+  },
+  {
+    "id": "hackernews-2",
+    "site": "hackernews",
+    "kind": "community",
+    "url": "https://news.ycombinator.com/newest",
+    "root": "#hnmain",
+    "dynamic": false,
+    "role": "listing"
+  },
+  {
+    "id": "hackernews-3",
+    "site": "hackernews",
+    "kind": "community",
+    "url": "https://news.ycombinator.com/item?id=8863",
+    "root": "#hnmain",
+    "dynamic": false,
+    "role": "representative"
+  },
+  {
+    "id": "reddit-1",
+    "site": "reddit",
+    "kind": "community",
+    "url": "https://www.reddit.com/",
+    "root": "main, shreddit-app",
+    "dynamic": true,
+    "role": "entry"
+  },
+  {
+    "id": "reddit-2",
+    "site": "reddit",
+    "kind": "community",
+    "url": "https://www.reddit.com/r/programming/",
+    "root": "main, shreddit-app",
+    "dynamic": true,
+    "role": "listing"
+  },
+  {
+    "id": "reddit-3",
+    "site": "reddit",
+    "kind": "community",
+    "url": "https://www.reddit.com/r/rust/",
+    "root": "main, shreddit-app",
+    "dynamic": true,
+    "role": "representative"
+  },
+  {
+    "id": "devto-1",
+    "site": "devto",
+    "kind": "community",
+    "url": "https://dev.to/",
+    "root": "main",
+    "dynamic": false,
+    "role": "entry"
+  },
+  {
+    "id": "devto-2",
+    "site": "devto",
+    "kind": "community",
+    "url": "https://dev.to/t/rust",
+    "root": "main",
+    "dynamic": false,
+    "role": "listing"
+  },
+  {
+    "id": "devto-3",
+    "site": "devto",
+    "kind": "community",
+    "url": "https://dev.to/t/javascript",
+    "root": "main",
+    "dynamic": false,
+    "role": "representative"
+  },
+  {
+    "id": "huggingface-1",
+    "site": "huggingface",
+    "kind": "community",
+    "url": "https://huggingface.co/",
+    "root": "main",
+    "dynamic": true,
+    "role": "entry"
+  },
+  {
+    "id": "huggingface-2",
+    "site": "huggingface",
+    "kind": "community",
+    "url": "https://huggingface.co/models",
+    "root": "main",
+    "dynamic": true,
+    "role": "listing"
+  },
+  {
+    "id": "huggingface-3",
+    "site": "huggingface",
+    "kind": "community",
+    "url": "https://huggingface.co/bert-base-uncased",
+    "root": "main",
+    "dynamic": true,
+    "role": "representative"
+  },
+  {
+    "id": "amazon-1",
+    "site": "amazon",
+    "kind": "catalog",
+    "url": "https://www.amazon.com/",
+    "root": "main, #dp, #zg, #a-page",
+    "dynamic": true,
+    "role": "entry"
+  },
+  {
+    "id": "amazon-2",
+    "site": "amazon",
+    "kind": "catalog",
+    "url": "https://www.amazon.com/gp/bestsellers/books",
+    "root": "main, #dp, #zg, #a-page",
+    "dynamic": true,
+    "role": "listing"
+  },
+  {
+    "id": "amazon-3",
+    "site": "amazon",
+    "kind": "catalog",
+    "url": "https://www.amazon.com/dp/0132350882",
+    "root": "main, #dp, #zg, #a-page",
+    "dynamic": true,
+    "role": "representative"
+  },
+  {
+    "id": "ebay-1",
+    "site": "ebay",
+    "kind": "catalog",
+    "url": "https://www.ebay.com/",
+    "root": "main, #mainContent",
+    "dynamic": true,
+    "role": "entry"
+  },
+  {
+    "id": "ebay-2",
+    "site": "ebay",
+    "kind": "catalog",
+    "url": "https://www.ebay.com/b/Books/267/bn_1854946",
+    "root": "main, #mainContent",
+    "dynamic": true,
+    "role": "listing"
+  },
+  {
+    "id": "ebay-3",
+    "site": "ebay",
+    "kind": "catalog",
+    "url": "https://www.ebay.com/deals",
+    "root": "main, #mainContent",
+    "dynamic": true,
+    "role": "representative"
+  },
+  {
+    "id": "etsy-1",
+    "site": "etsy",
+    "kind": "catalog",
+    "url": "https://www.etsy.com/",
+    "root": "main, #content",
+    "dynamic": true,
+    "role": "entry"
+  },
+  {
+    "id": "etsy-2",
+    "site": "etsy",
+    "kind": "catalog",
+    "url": "https://www.etsy.com/c/art-and-collectibles",
+    "root": "main, #content",
+    "dynamic": true,
+    "role": "listing"
+  },
+  {
+    "id": "etsy-3",
+    "site": "etsy",
+    "kind": "catalog",
+    "url": "https://www.etsy.com/c/jewelry",
+    "root": "main, #content",
+    "dynamic": true,
+    "role": "representative"
+  },
+  {
+    "id": "ikea-1",
+    "site": "ikea",
+    "kind": "catalog",
+    "url": "https://www.ikea.com/us/en/",
+    "root": "main",
+    "dynamic": true,
+    "role": "entry"
+  },
+  {
+    "id": "ikea-2",
+    "site": "ikea",
+    "kind": "catalog",
+    "url": "https://www.ikea.com/us/en/cat/bookcases-10382/",
+    "root": "main",
+    "dynamic": true,
+    "role": "listing"
+  },
+  {
+    "id": "ikea-3",
+    "site": "ikea",
+    "kind": "catalog",
+    "url": "https://www.ikea.com/us/en/p/billy-bookcase-white-00263850/",
+    "root": "main",
+    "dynamic": true,
+    "role": "representative"
+  },
+  {
+    "id": "imdb-1",
+    "site": "imdb",
+    "kind": "catalog",
+    "url": "https://www.imdb.com/",
+    "root": "main",
+    "dynamic": true,
+    "role": "entry"
+  },
+  {
+    "id": "imdb-2",
+    "site": "imdb",
+    "kind": "catalog",
+    "url": "https://www.imdb.com/chart/top/",
+    "root": "main",
+    "dynamic": true,
+    "role": "listing"
+  },
+  {
+    "id": "imdb-3",
+    "site": "imdb",
+    "kind": "catalog",
+    "url": "https://www.imdb.com/title/tt0111161/",
+    "root": "main",
+    "dynamic": true,
+    "role": "representative"
+  },
+  {
+    "id": "unsplash-1",
+    "site": "unsplash",
+    "kind": "media",
+    "url": "https://unsplash.com/",
+    "root": "main",
+    "dynamic": true,
+    "role": "entry"
+  },
+  {
+    "id": "unsplash-2",
+    "site": "unsplash",
+    "kind": "media",
+    "url": "https://unsplash.com/t/nature",
+    "root": "main",
+    "dynamic": true,
+    "role": "listing"
+  },
+  {
+    "id": "unsplash-3",
+    "site": "unsplash",
+    "kind": "media",
+    "url": "https://unsplash.com/s/photos/mountains",
+    "root": "main",
+    "dynamic": true,
+    "role": "representative"
+  },
+  {
+    "id": "pexels-1",
+    "site": "pexels",
+    "kind": "media",
+    "url": "https://www.pexels.com/",
+    "root": "main",
+    "dynamic": true,
+    "role": "entry"
+  },
+  {
+    "id": "pexels-2",
+    "site": "pexels",
+    "kind": "media",
+    "url": "https://www.pexels.com/discover/",
+    "root": "main",
+    "dynamic": true,
+    "role": "listing"
+  },
+  {
+    "id": "pexels-3",
+    "site": "pexels",
+    "kind": "media",
+    "url": "https://www.pexels.com/search/mountains/",
+    "root": "main",
+    "dynamic": true,
+    "role": "representative"
+  },
+  {
+    "id": "youtube-1",
+    "site": "youtube",
+    "kind": "media",
+    "url": "https://www.youtube.com/",
+    "root": "ytd-page-manager, main",
+    "dynamic": true,
+    "role": "entry"
+  },
+  {
+    "id": "youtube-2",
+    "site": "youtube",
+    "kind": "media",
+    "url": "https://www.youtube.com/feed/trending",
+    "root": "ytd-page-manager, main",
+    "dynamic": true,
+    "role": "listing"
+  },
+  {
+    "id": "youtube-3",
+    "site": "youtube",
+    "kind": "media",
+    "url": "https://www.youtube.com/watch?v=jNQXAC9IVRw",
+    "root": "ytd-page-manager, main",
+    "dynamic": true,
+    "role": "representative"
+  },
+  {
+    "id": "vimeo-1",
+    "site": "vimeo",
+    "kind": "media",
+    "url": "https://vimeo.com/",
+    "root": "main, [role=main]",
+    "dynamic": true,
+    "role": "entry"
+  },
+  {
+    "id": "vimeo-2",
+    "site": "vimeo",
+    "kind": "media",
+    "url": "https://vimeo.com/categories",
+    "root": "main, [role=main]",
+    "dynamic": true,
+    "role": "listing"
+  },
+  {
+    "id": "vimeo-3",
+    "site": "vimeo",
+    "kind": "media",
+    "url": "https://vimeo.com/76979871",
+    "root": "main, [role=main]",
+    "dynamic": true,
+    "role": "representative"
+  },
+  {
+    "id": "googlemaps-1",
+    "site": "googlemaps",
+    "kind": "media",
+    "url": "https://www.google.com/maps/",
+    "root": "main, [role=main]",
+    "dynamic": true,
+    "role": "entry"
+  },
+  {
+    "id": "googlemaps-2",
+    "site": "googlemaps",
+    "kind": "media",
+    "url": "https://www.google.com/maps/search/museums+in+London/",
+    "root": "main, [role=main]",
+    "dynamic": true,
+    "role": "listing"
+  },
+  {
+    "id": "googlemaps-3",
+    "site": "googlemaps",
+    "kind": "media",
+    "url": "https://www.google.com/maps/place/British+Museum/",
+    "root": "main, [role=main]",
+    "dynamic": true,
+    "role": "representative"
+  },
+  {
+    "id": "control-books",
+    "site": "control",
+    "kind": "control",
+    "url": "https://books.toscrape.com/",
+    "root": ".page_inner",
+    "dynamic": false,
+    "role": "control"
+  },
+  {
+    "id": "control-quotes",
+    "site": "control",
+    "kind": "control",
+    "url": "https://quotes.toscrape.com/",
+    "root": ".container",
+    "dynamic": false,
+    "role": "control"
+  },
+  {
+    "id": "control-quotes-js",
+    "site": "control",
+    "kind": "control",
+    "url": "https://quotes.toscrape.com/js/",
+    "root": ".container",
+    "dynamic": true,
+    "role": "control"
+  }
+]
