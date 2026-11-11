@@ -48,7 +48,7 @@ jobs:
         run: |
           set -euo pipefail
           export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
-          podman build --format docker -f Dockerfile -t "$ECR_REGISTRY/crawl4rs:$GITHUB_REF_NAME" .
+          podman build --layers --format docker -f Dockerfile -t "$ECR_REGISTRY/crawl4rs:$GITHUB_REF_NAME" .
       - id: image
         name: Push worker image
         run: |

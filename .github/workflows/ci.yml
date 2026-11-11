@@ -13,7 +13,6 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  CARGO_NET_OFFLINE: "true"
   # CI only. The manifest has no release or dev profile, so local builds stay
   # on Cargo's defaults. Higher codegen units and thinner debug info shorten
   # the compile without changing which scenarios run.
@@ -59,6 +58,9 @@ jobs:
           echo "CMAKE_C_COMPILER_LAUNCHER=ccache" >> "$GITHUB_ENV"
           echo "CMAKE_CXX_COMPILER_LAUNCHER=ccache" >> "$GITHUB_ENV"
           echo "CRAWL4AI_PYTHON_BIN=$(command -v python3.14)" >> "$GITHUB_ENV"
+      - name: Fetch locked dependencies missing from the local cache
+        run: |
+          cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')"
       - name: Build the workspace
         run: cargo build --workspace --locked --all-targets
       - name: Run unit tests
@@ -71,12 +73,16 @@ jobs:
         run: |
           set -euo pipefail
           venv="${RUNNER_TOOL_CACHE}/ci-cache/c4ai-venv"
-          if [ -x "$venv/bin/python" ] && "$venv/bin/python" -c 'import crawl4ai' >/dev/null 2>&1; then
+          requirements_hash="$(sha256sum scripts/requirements-compare.txt | cut -d ' ' -f 1)"
+          if [ -x "$venv/bin/python" ] \
+            && [ "$(cat "$venv/requirements.sha256" 2>/dev/null || true)" = "$requirements_hash" ] \
+            && "$venv/bin/python" -c 'import crawl4ai' >/dev/null 2>&1; then
             exit 0
           fi
           py="$(readlink -f "$CRAWL4AI_PYTHON_BIN")"
           "$py" -m venv "$venv"
           "$venv/bin/pip" install --cache-dir "${RUNNER_TOOL_CACHE}/ci-cache/pip" -r scripts/requirements-compare.txt
+          printf '%s\n' "$requirements_hash" > "$venv/requirements.sha256"
       - name: Compare crawl4rs with crawl4ai
         env:
           CRAWL4AI_PYTHON: ${{ runner.tool_cache }}/ci-cache/c4ai-venv/bin/python
