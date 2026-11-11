@@ -77,7 +77,7 @@ def stable(cluster, name, expected=None):
     return len(tasks) == 1 and tasks[0]['lastStatus'] == 'RUNNING' and tasks[0]['healthStatus'] == 'HEALTHY'
 
 
-def policy_for_split(policy, service_arn):
+def policy_for_split(policy, service_arn, instance_id=None):
     policy = json.loads(json.dumps(policy))
     readers = [s for s in policy['Statement'] if s.get('Sid') == 'EcsReadRegister']
     if len(readers) != 1:
@@ -90,6 +90,17 @@ def policy_for_split(policy, service_arn):
     if len(statements) != 1 or statements[0]['Resource'] != service_arn:
         raise ValueError('Unexpected CI UpdateService policy; review before changing')
     statements[0]['Resource'] = [old + 'crawl4rs-' + group for group in GROUPS if group != 'data']
+    if instance_id:
+        parts = service_arn.split(':')
+        region, account = parts[3:5]
+        policy['Statement'] = [s for s in policy['Statement'] if s.get('Sid') not in {'PublishWebAssets', 'ReadWebPublication'}]
+        policy['Statement'].extend([
+            {'Sid': 'PublishWebAssets', 'Effect': 'Allow', 'Action': 'ssm:SendCommand',
+             'Resource': [f'arn:aws:ssm:{region}:{account}:document/crawl4rs-publish-web-assets',
+                          f'arn:aws:ec2:{region}:{account}:instance/{instance_id}']},
+            {'Sid': 'ReadWebPublication', 'Effect': 'Allow', 'Action': 'ssm:GetCommandInvocation',
+             'Resource': '*', 'Condition': {'StringEquals': {'aws:RequestedRegion': region}}},
+        ])
     return policy
 
 
@@ -141,7 +152,7 @@ def plan(args):
     save(directory / 'original-service.json', current)
     save(directory / 'original-task.json', task)
     save(directory / 'original-policy.json', role)
-    save(directory / 'split-policy.json', policy_for_split(role, current['serviceArn']))
+    save(directory / 'split-policy.json', policy_for_split(role, current['serviceArn'], instance))
     metadata = {'cluster': args.cluster, 'instance': instance,
                 'originalTask': current['taskDefinition'], 'originalDesiredCount': current['desiredCount']}
     save(directory / 'plan.json', metadata)

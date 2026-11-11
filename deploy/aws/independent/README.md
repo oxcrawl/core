@@ -96,3 +96,44 @@ is serving healthily, not when the ECS control-plane `rolloutState` text finally
 changes to COMPLETED. ECS circuit-breaker rollback remains enabled. The final
 ECS rollout state is printed explicitly, so pending finalization is visible.
 Reference: https://docs.aws.amazon.com/cli/latest/reference/ecs/wait/services-stable.html
+
+## Web assets without a container replacement
+
+The web runtime mounts `/var/lib/crawl4rs-web` read-only at `/usr/share/nginx`.
+Normal frontend releases extract validated assets from the digest-pinned web
+image and atomically switch `html` to a release directory. Existing hashed
+asset URLs remain accessible through `__releases`; at most twenty recent
+versions plus active/previous releases are retained. Symbolic links supplied
+by an image, special files, oversized images and oversized asset trees are
+rejected. Only the publisher creates its known version-directory symlink.
+A failed origin check restores the previously visible directory.
+
+The nginx base is pinned by digest. A fingerprint of Dockerfile and nginx
+configuration identifies runtime changes. Ordinary source/HTML/CSS changes do
+not restart nginx. A changed runtime requires an ECS update first, followed by
+origin verification and asset activation. The publisher verifies the running
+runtime image against its recorded identity, so an out-of-band runtime change
+cannot silently inherit an unrelated fingerprint.
+
+SSM exposes only `crawl4rs-publish-web-assets`, a fixed document executing the
+root-owned publisher. CI can invoke that document only on the pinned host;
+its image parameter accepts only a web repository digest, with bounded numeric
+serial and fingerprint inputs. CI cannot send arbitrary RunShellScript commands.
+The command checks local HTTPS inside the container, bypassing neither public
+TLS configuration nor edge security. Public site checks remain a separate check.
+
+For a new host, install `publish_web_assets.py` at
+`/usr/local/libexec/crawl4rs/publish_web_assets.py`, create the supplied SSM
+document, prepare `web-base-layers.json` from the pinned nginx image and
+`web-runtime-key` from the workflow fingerprint algorithm in the private plan.
+Then run `python3 bootstrap_static_web.py --directory /private/path/plan` after
+completed backups. The bootstrap verifies base layer identity before adding
+the read-only mount. It saves the previous web task definition for rollback.
+This initialization is a one-time container replacement.
+
+To roll back static assets, publish a previous allowed web image with a newer
+workflow serial, keeping the current runtime fingerprint. To roll back this
+mount migration, restore `web-before-static.json` as the web service revision;
+that image serves its packaged files and does not mount the static root.
+Full monolithic rollback also ignores the static root and uses the original
+saved image. Do not restore database snapshots for a frontend rollback.

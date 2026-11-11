@@ -1,0 +1,30 @@
+{
+  "schemaVersion": "2.2",
+  "description": "Publish only bounded web static assets; no database or arbitrary command access",
+  "parameters": {
+    "Image": {
+      "type": "String",
+      "allowedPattern": "^723743794130[.]dkr[.]ecr[.]ap-northeast-1[.]amazonaws[.]com/crawl4rs-web@sha256:[a-f0-9]{64}$"
+    },
+    "RuntimeKey": {
+      "type": "String",
+      "allowedPattern": "^[a-f0-9]{64}$"
+    },
+    "Serial": {
+      "type": "String",
+      "allowedPattern": "^[0-9]{1,20}$"
+    }
+  },
+  "mainSteps": [
+    {
+      "action": "aws:runShellScript",
+      "name": "publish",
+      "inputs": {
+        "timeoutSeconds": "180",
+        "runCommand": [
+          "set -eu\npython3 /usr/local/libexec/crawl4rs/publish_web_assets.py --image '{{ Image }}' --runtime-key '{{ RuntimeKey }}' --serial '{{ Serial }}'\n"
+        ]
+      }
+    }
+  ]
+}
