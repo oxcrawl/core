@@ -177,6 +177,7 @@ impl CrawlService {
         mut cfg: CrawlerRunConfig,
         url: &str,
     ) -> Result<FetchOutcome, String> {
+        single_page_config(&mut cfg);
         if !cfg.check_robots_txt {
             return Err("check_robots_txt=false is forbidden for network requests".into());
         }
@@ -214,6 +215,42 @@ impl CrawlService {
         )))
     }
 
+    /// Start recursive discovery from one seed. Page options remain shared with scrape.
+    pub async fn crawl(
+        &self,
+        tenant: &str,
+        url: String,
+        mut cfg: CrawlerRunConfig,
+        idempotency_key: Option<String>,
+        webhook_url: Option<String>,
+    ) -> Result<AdmitOutcome, String> {
+        cfg.batch = false;
+        cfg.adaptive = None;
+        cfg.deep
+            .get_or_insert_with(|| crawl4rs_core::DeepCrawlConfig {
+                allow_subdomains: true,
+                ..Default::default()
+            });
+        self.admit(tenant, vec![url], cfg, idempotency_key, webhook_url)
+            .await
+    }
+
+    /// Scrape only the supplied URLs; discovered links and sitemaps never add work.
+    pub async fn batch_scrape(
+        &self,
+        tenant: &str,
+        urls: Vec<String>,
+        mut cfg: CrawlerRunConfig,
+        idempotency_key: Option<String>,
+        webhook_url: Option<String>,
+    ) -> Result<AdmitOutcome, String> {
+        single_page_config(&mut cfg);
+        self.admit(tenant, urls, cfg, idempotency_key, webhook_url)
+            .await
+    }
+
+    /// Compatibility entry: traversal is selected by the legacy config fields.
+    /// New callers should use `crawl`, `batch_scrape`, or `fetch_page`.
     pub async fn admit(
         &self,
         tenant: &str,
@@ -222,6 +259,9 @@ impl CrawlService {
         idempotency_key: Option<String>,
         webhook_url: Option<String>,
     ) -> Result<AdmitOutcome, String> {
+        if cfg.batch {
+            single_page_config(&mut cfg);
+        }
         if !cfg.check_robots_txt {
             return Err("check_robots_txt=false is forbidden for network requests".into());
         }
@@ -583,7 +623,12 @@ impl CrawlService {
                     Ok(artifacts) => artifacts,
                     Err(error) => {
                         let _ = self.jobs.set_status(&crawl_id, "failed").await;
-                        self.emit(&crawl_id, "failed", json!({"stage":"delivery", "error":error})).await;
+                        self.emit(
+                            &crawl_id,
+                            "failed",
+                            json!({"stage":"delivery", "error":error}),
+                        )
+                        .await;
                         return;
                     }
                 };
@@ -689,7 +734,9 @@ impl CrawlService {
         }
         let mut cfg = spec.config.clone();
         if let Some(report) = &item.page_execution {
-            cfg.execution = Some(Arc::new(crawl4rs_core::ExecutionContext { report: std::sync::Mutex::new(report.clone()) }));
+            cfg.execution = Some(Arc::new(crawl4rs_core::ExecutionContext {
+                report: std::sync::Mutex::new(report.clone()),
+            }));
         }
         prepare_public(&mut cfg, &item.tenant);
         cfg.deep = None;
@@ -920,7 +967,11 @@ impl CrawlService {
         Ok(true)
     }
 
-    async fn offload_page_bodies(&self, tenant: &str, document: &mut PageDocument) -> Result<(), String> {
+    async fn offload_page_bodies(
+        &self,
+        tenant: &str,
+        document: &mut PageDocument,
+    ) -> Result<(), String> {
         if !document.markdown.is_empty() {
             let bytes = document.markdown.as_bytes();
             self.put_artifact(&mut document.artifacts, tenant, "markdown", bytes)
@@ -1264,7 +1315,7 @@ impl CrawlService {
     }
 
     async fn seed_sitemap(&self, crawl_id: &str, tenant: &str, page_url: &str, spec: &CrawlSpec) {
-        if spec.batch || matches!(spec.sitemap, SitemapMode::Skip) {
+        if spec.batch || spec.max_depth == 0 || matches!(spec.sitemap, SitemapMode::Skip) {
             return;
         }
         let Some(origin) = origin_of(page_url) else {
@@ -1273,22 +1324,10 @@ impl CrawlService {
         let urls = crawl4rs::seed_sitemaps(self.crawler.pipeline(), &origin, &spec.config)
             .await
             .unwrap_or_default();
-        let urls: Vec<String> = urls
-            .into_iter()
-            .filter_map(|url| canonical_http_url(&url))
-            .filter(|url| {
-                path_allowed(
-                    url,
-                    &spec.include_paths,
-                    &spec.exclude_paths,
-                    spec.regex_on_full_url,
-                )
-            })
-            .take(100)
-            .collect();
+        let urls = discovery_urls(page_url, urls.iter().map(String::as_str), spec);
         if let Ok(accepted) = self.jobs.reserve(crawl_id, &urls).await {
             let lane = lane_of(&spec.config);
-            let items = self.seed_items(crawl_id, tenant, &accepted, lane, 0);
+            let items = self.seed_items(crawl_id, tenant, &accepted, lane, 1);
             match self.frontier.enqueue_many(items.clone()).await {
                 Ok(()) => self.kick_frontier(),
                 Err(err) => {
@@ -1414,6 +1453,13 @@ struct CrawlSpec {
     batch: bool,
 }
 
+// A scrape may return links as output, but must never schedule those links.
+fn single_page_config(cfg: &mut CrawlerRunConfig) {
+    cfg.batch = true;
+    cfg.deep = None;
+    cfg.adaptive = None;
+}
+
 fn spec_from(cfg: &mut CrawlerRunConfig) -> (CrawlSpec, i64) {
     let deep = cfg.deep.take();
     let batch = cfg.batch;
@@ -1456,7 +1502,7 @@ fn spec_from(cfg: &mut CrawlerRunConfig) -> (CrawlSpec, i64) {
         sitemap: deep
             .as_ref()
             .map(|deep| deep.sitemap)
-            .unwrap_or(SitemapMode::Include),
+            .unwrap_or(SitemapMode::Skip),
         deduplicate_similar: deep
             .as_ref()
             .map(|deep| deep.deduplicate_similar)
@@ -1473,19 +1519,27 @@ fn child_urls(page_url: &str, links: &LinkSet, spec: &CrawlSpec, depth: u32) -> 
     if spec.batch || matches!(spec.sitemap, SitemapMode::Only) || depth >= spec.max_depth {
         return Vec::new();
     }
+    discovery_urls(
+        page_url,
+        links
+            .internal
+            .iter()
+            .chain(&links.external)
+            .map(|link| link.href.as_str()),
+        spec,
+    )
+}
+
+fn discovery_urls<'a>(
+    page_url: &str,
+    urls: impl IntoIterator<Item = &'a str>,
+    spec: &CrawlSpec,
+) -> Vec<String> {
     let page_host = host_name(page_url);
     let page_root = host_of_url(page_url);
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    let mut consider = links
-        .internal
-        .iter()
-        .map(|link| link.href.as_str())
-        .collect::<Vec<_>>();
-    if spec.include_external {
-        consider.extend(links.external.iter().map(|link| link.href.as_str()));
-    }
-    for href in consider {
+    for href in urls {
         let Some(url) = canonical_http_url(href) else {
             continue;
         };
@@ -1521,6 +1575,9 @@ fn child_urls(page_url: &str, links: &LinkSet, spec: &CrawlSpec, depth: u32) -> 
         };
         if seen.insert(key) {
             out.push(url);
+            if out.len() == 100 {
+                break;
+            }
         }
     }
     out
@@ -1558,6 +1615,47 @@ fn retryable(result: &CrawlResult, attempt: u32) -> bool {
 mod tests {
     use super::*;
     use crawl4rs_core::Link;
+
+    #[test]
+    fn scrape_cannot_expand_even_with_traversal_options() {
+        let mut cfg = CrawlerRunConfig {
+            deep: Some(Default::default()),
+            adaptive: Some(Default::default()),
+            include_links: true,
+            ..Default::default()
+        };
+        single_page_config(&mut cfg);
+        assert!(cfg.deep.is_none());
+        assert!(cfg.adaptive.is_none());
+        assert!(cfg.include_links, "links are still valid scrape output");
+        let (spec, limit) = spec_from(&mut cfg);
+        assert_eq!(limit, 0);
+        assert!(spec.batch);
+        assert!(matches!(spec.sitemap, SitemapMode::Skip));
+        let links = LinkSet {
+            internal: vec![Link {
+                href: "https://example.com/next".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(child_urls("https://example.com/", &links, &spec, 0).is_empty());
+        assert_eq!(crawl_page_cap(&["a".into(), "b".into()], &cfg).unwrap(), 2);
+    }
+
+    #[test]
+    fn legacy_nonrecursive_jobs_do_not_seed_sitemaps() {
+        let (spec, _) = spec_from(&mut CrawlerRunConfig::default());
+        assert!(matches!(spec.sitemap, SitemapMode::Skip));
+        let mut cfg = CrawlerRunConfig {
+            deep: Some(Default::default()),
+            ..Default::default()
+        };
+        let (spec, limit) = spec_from(&mut cfg);
+        assert!(matches!(spec.sitemap, SitemapMode::Include));
+        assert_eq!(limit, 50);
+        assert_eq!(spec.max_depth, 1);
+    }
 
     #[test]
     fn a_crawl_expires_only_past_its_max_age() {
