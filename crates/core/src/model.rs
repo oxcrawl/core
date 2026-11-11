@@ -107,8 +107,41 @@ pub struct ContentQuality {
 }
 
 /// One page after fetch plus HTML processing and optional extraction.
+/// Bounded diagnostics for one logical page acquisition, including browser upgrades.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, utoipa::ToSchema)]
+pub struct ExecutionReport {
+    pub requested_mode: String,
+    pub actual_mode: Option<String>,
+    pub upgrade_reason: Option<String>,
+    pub started_at_ms: u64,
+    pub finished_at_ms: u64,
+    pub attempts: Vec<FetchAttempt>,
+    pub error_stage: Option<String>,
+    pub acquisition: String,
+    pub parsing: String,
+    pub extraction: String,
+    #[serde(default)]
+    pub delivery: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, utoipa::ToSchema)]
+pub struct FetchAttempt {
+    pub url: String,
+    pub mode: String,
+    pub status: Option<u16>,
+    pub final_url: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Default)]
+pub struct ExecutionContext {
+    pub report: std::sync::Mutex<ExecutionReport>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CrawlResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<ExecutionReport>,
     #[serde(default)]
     pub policy: Option<crate::PolicyDecision>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -181,6 +214,7 @@ pub struct CrawlResult {
 impl CrawlResult {
     pub fn failure(url: impl Into<String>, message: impl Into<String>) -> Self {
         Self {
+            execution: None,
             policy: None,
             content_quality: None,
             url: url.into(),

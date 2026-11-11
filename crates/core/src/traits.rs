@@ -17,12 +17,46 @@ pub trait PageProcessor: Send + Sync {
 
 #[async_trait]
 pub trait Extractor: Send + Sync {
+    async fn parse_document(
+        &self,
+        bytes: Vec<u8>,
+        content_type: String,
+        name: String,
+    ) -> Result<String, CrawlError> {
+        BuiltinDocumentParser.parse(bytes, content_type, name).await
+    }
     async fn extract(
         &self,
         page: &ProcessedPage,
         html: &str,
         cfg: &CrawlerRunConfig,
     ) -> Result<Option<serde_json::Value>, CrawlError>;
+}
+
+/// Parsers consume owned bytes; no local-file transport is needed.
+#[async_trait]
+pub trait DocumentParser: Send + Sync {
+    async fn parse(
+        &self,
+        bytes: Vec<u8>,
+        content_type: String,
+        name: String,
+    ) -> Result<String, CrawlError>;
+}
+
+pub struct BuiltinDocumentParser;
+#[async_trait]
+impl DocumentParser for BuiltinDocumentParser {
+    async fn parse(
+        &self,
+        bytes: Vec<u8>,
+        content_type: String,
+        name: String,
+    ) -> Result<String, CrawlError> {
+        crate::run_cpu(move || crate::document_markdown(&bytes, &content_type, &name))
+            .await
+            .map_err(CrawlError::Other)
+    }
 }
 
 #[async_trait]

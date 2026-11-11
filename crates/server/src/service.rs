@@ -180,6 +180,7 @@ impl CrawlService {
         if !cfg.check_robots_txt {
             return Err("check_robots_txt=false is forbidden for network requests".into());
         }
+        cfg.validate()?;
         prepare_public(&mut cfg, tenant);
         screen_public_url(url).await?;
         if self.frontier.is_distributed() {
@@ -206,7 +207,7 @@ impl CrawlService {
             .next()
             .unwrap_or_else(|| crawl4rs_core::CrawlResult::failure(url, "no page"));
         let result = self.decorate(tenant, &cfg, result).await;
-        let artifacts = self.store_artifacts(tenant, &result).await;
+        let artifacts = self.store_artifacts(tenant, &result).await?;
         self.observe_page(tenant, browser, llm, &artifacts);
         Ok(FetchOutcome::Page(PageDocument::from_result(
             &result, artifacts,
@@ -224,6 +225,7 @@ impl CrawlService {
         if !cfg.check_robots_txt {
             return Err("check_robots_txt=false is forbidden for network requests".into());
         }
+        cfg.validate()?;
         prepare_public(&mut cfg, tenant);
         if urls.is_empty() {
             return Err("crawl needs a url".into());
@@ -245,7 +247,7 @@ impl CrawlService {
         if let Some(url) = &webhook_url {
             screen_public_url(url).await?;
         }
-        let id = Uuid::new_v4().to_string();
+        let id = crawl4rs_control::regional_crawl_id();
         let distributed = self.frontier.is_distributed();
         let (spec, page_limit) = if distributed {
             let (spec, deep_limit) = spec_from(&mut cfg);
@@ -378,7 +380,7 @@ impl CrawlService {
         urls: Vec<String>,
         cfg: CrawlerRunConfig,
     ) -> Result<String, String> {
-        let id = Uuid::new_v4().to_string();
+        let id = crawl4rs_control::regional_crawl_id();
         self.jobs
             .insert(&CrawlHeader {
                 id: id.clone(),
@@ -488,7 +490,7 @@ impl CrawlService {
                             tokio::spawn(async move {
                                 match service.run_guarded(&item).await {
                                     Ok(()) => {
-                                        let _ = service.frontier.ack(&item.id).await;
+                                        let _ = service.frontier.ack_item(&item).await;
                                     }
                                     // Not acked: the lease runs out and the item is pulled again.
                                     Err(err) => {
@@ -540,7 +542,7 @@ impl CrawlService {
                 async move {
                     match service.run_guarded(&item).await {
                         Ok(()) => {
-                            let _ = service.frontier.ack(&item.id).await;
+                            let _ = service.frontier.ack_item(&item).await;
                         }
                         // Not acked: the lease runs out and the item is pulled again.
                         Err(err) => {
@@ -577,7 +579,14 @@ impl CrawlService {
             let results = self.crawler.arun(&url, cfg.clone()).await;
             for result in results {
                 let result = self.decorate(&tenant, &cfg, result).await;
-                let artifacts = self.store_artifacts(&tenant, &result).await;
+                let artifacts = match self.store_artifacts(&tenant, &result).await {
+                    Ok(artifacts) => artifacts,
+                    Err(error) => {
+                        let _ = self.jobs.set_status(&crawl_id, "failed").await;
+                        self.emit(&crawl_id, "failed", json!({"stage":"delivery", "error":error})).await;
+                        return;
+                    }
+                };
                 self.observe_page(&tenant, browser, llm, &artifacts);
                 let document = PageDocument::from_result(&result, artifacts);
                 if let Err(err) = self.persist_page(&crawl_id, &tenant, None, document).await {
@@ -599,8 +608,11 @@ impl CrawlService {
     /// Runs one item while renewing its lease and watching for cancellation. A page can take
     /// longer than the lease, and a cancelled crawl should not keep fetching.
     async fn run_guarded(&self, item: &FrontierItem) -> Result<(), String> {
-        self.run_watched(item, WATCH_EVERY, Duration::from_millis(LEASE_RENEW_MS))
-            .await
+        crawl4rs_control::with_item_lease(
+            item.clone(),
+            self.run_watched(item, WATCH_EVERY, Duration::from_millis(LEASE_RENEW_MS)),
+        )
+        .await
     }
 
     /// [`Self::run_guarded`] with the check and renewal intervals as parameters.
@@ -622,7 +634,7 @@ impl CrawlService {
                 _ = tick.tick() => {
                     if renewed.elapsed() >= renew_every {
                         if let Err(err) = self.frontier.renew(item).await {
-                            tracing::debug!(%err, "renew lease");
+                            return Err(format!("execution lease lost: {err}"));
                         }
                         renewed = Instant::now();
                     }
@@ -676,6 +688,9 @@ impl CrawlService {
             return self.fail_item(item, err).await;
         }
         let mut cfg = spec.config.clone();
+        if let Some(report) = &item.page_execution {
+            cfg.execution = Some(Arc::new(crawl4rs_core::ExecutionContext { report: std::sync::Mutex::new(report.clone()) }));
+        }
         prepare_public(&mut cfg, &item.tenant);
         cfg.deep = None;
         cfg.adaptive = None;
@@ -697,6 +712,7 @@ impl CrawlService {
             next.id = Uuid::new_v4().to_string();
             next.lane = "browser".to_string();
             next.redelivered = 0;
+            next.page_execution = result.execution.clone();
             match self.frontier.enqueue(next).await {
                 Ok(()) => {
                     let _ = self.frontier.signal_work("browser").await;
@@ -799,6 +815,7 @@ impl CrawlService {
             .map(|url| {
                 let host = host_of_url(url).unwrap_or_default();
                 FrontierItem {
+                    page_execution: None,
                     id: Uuid::new_v4().to_string(),
                     crawl_id: crawl_id.to_string(),
                     tenant: tenant.to_string(),
@@ -809,6 +826,7 @@ impl CrawlService {
                     depth,
                     lane: lane.to_string(),
                     redelivered: 0,
+                    lease_token: String::new(),
                 }
             })
             .collect()
@@ -842,7 +860,7 @@ impl CrawlService {
         llm: bool,
         result: &CrawlResult,
     ) -> Result<(), String> {
-        let artifacts = self.store_artifacts(tenant, result).await;
+        let artifacts = self.store_artifacts(tenant, result).await?;
         let bytes: u64 = artifacts.iter().map(|artifact| artifact.bytes).sum();
         let document = PageDocument::from_result(result, artifacts);
         if self
@@ -864,7 +882,8 @@ impl CrawlService {
         item_id: Option<&str>,
         mut document: PageDocument,
     ) -> Result<bool, String> {
-        self.offload_page_bodies(tenant, &mut document).await;
+        self.offload_page_bodies(tenant, &mut document).await?;
+        if let Some(execution) = &mut document.execution { execution.delivery = "succeeded".into(); }
         let body = serde_json::to_value(&document).unwrap_or(Value::Null);
         let (page_seq, created) = match item_id {
             Some(item_id) => {
@@ -901,17 +920,17 @@ impl CrawlService {
         Ok(true)
     }
 
-    async fn offload_page_bodies(&self, tenant: &str, document: &mut PageDocument) {
+    async fn offload_page_bodies(&self, tenant: &str, document: &mut PageDocument) -> Result<(), String> {
         if !document.markdown.is_empty() {
             let bytes = document.markdown.as_bytes();
             self.put_artifact(&mut document.artifacts, tenant, "markdown", bytes)
-                .await;
+                .await?;
             document.markdown.clear();
         }
         if !document.html.is_empty() {
             let bytes = document.html.as_bytes();
             self.put_artifact(&mut document.artifacts, tenant, "cleaned", bytes)
-                .await;
+                .await?;
             document.html.clear();
         }
         if !document.raw_html.is_empty() {
@@ -922,10 +941,11 @@ impl CrawlService {
             {
                 let bytes = document.raw_html.as_bytes();
                 self.put_artifact(&mut document.artifacts, tenant, "html", bytes)
-                    .await;
+                    .await?;
             }
             document.raw_html.clear();
         }
+        Ok(())
     }
 
     async fn hydrate_page_body(&self, body: &mut Value) {
@@ -1113,24 +1133,24 @@ impl CrawlService {
         &self,
         tenant: &str,
         result: &crawl4rs_core::CrawlResult,
-    ) -> Vec<ArtifactRef> {
+    ) -> Result<Vec<ArtifactRef>, String> {
         let mut refs = Vec::new();
         if !result.html.is_empty() {
             self.put_artifact(&mut refs, tenant, "html", result.html.as_bytes())
-                .await;
+                .await?;
         }
         if let Some(bytes) = &result.screenshot {
             self.put_artifact(&mut refs, tenant, "screenshot", bytes)
-                .await;
+                .await?;
         }
         if let Some(bytes) = &result.pdf {
-            self.put_artifact(&mut refs, tenant, "pdf", bytes).await;
+            self.put_artifact(&mut refs, tenant, "pdf", bytes).await?;
         }
         if let Some(mhtml) = &result.mhtml {
             self.put_artifact(&mut refs, tenant, "mhtml", mhtml.as_bytes())
-                .await;
+                .await?;
         }
-        refs
+        Ok(refs)
     }
 
     async fn put_artifact(
@@ -1139,15 +1159,17 @@ impl CrawlService {
         tenant: &str,
         kind: &str,
         bytes: &[u8],
-    ) {
+    ) -> Result<(), String> {
         let key = artifact_key(tenant, bytes);
-        if self.blobs.put(&key, bytes).await.is_ok() {
+        self.blobs.put(&key, bytes).await.map_err(|error| format!("delivery failed for {kind}: {error}"))?;
+        {
             refs.push(ArtifactRef {
                 kind: kind.to_string(),
                 key,
                 bytes: bytes.len() as u64,
             });
         }
+        Ok(())
     }
 
     fn kick(&self, id: &str) {
@@ -1309,8 +1331,9 @@ impl CrawlService {
         }
         if sitemap != SitemapMode::Only {
             let mut cfg = CrawlerRunConfig::default();
-            prepare_public(&mut cfg, tenant);
-            cfg.cache_mode = crawl4rs_core::CacheMode::ReadOnly;
+            cfg.validate()?;
+        prepare_public(&mut cfg, tenant);
+            cfg.cache_mode = crawl4rs_core::CacheMode::Disabled;
             cfg.include_links = true;
             if let Some(page) = self.crawler.arun(url, cfg).await.into_iter().next() {
                 links.extend(
@@ -1353,7 +1376,7 @@ impl CrawlService {
         Ok(out)
     }
 
-    pub fn parse_document(
+    pub async fn parse_document(
         &self,
         content_type: &str,
         name: &str,
@@ -1362,7 +1385,10 @@ impl CrawlService {
         if bytes.len() > 10 * 1024 * 1024 {
             return Err("file is larger than 10MB".into());
         }
-        crawl4rs_core::document_markdown(bytes, content_type, name)
+        let bytes = bytes.to_vec();
+        let content_type = content_type.to_owned();
+        let name = name.to_owned();
+        self.crawler.pipeline().extract.parse_document(bytes, content_type, name).await.map_err(|error| error.to_string())
     }
 
     pub fn preview(&self, prompt: &str) -> serde_json::Value {
@@ -1426,7 +1452,7 @@ fn spec_from(cfg: &mut CrawlerRunConfig) -> (CrawlSpec, i64) {
         allow_subdomains: deep
             .as_ref()
             .map(|deep| deep.allow_subdomains)
-            .unwrap_or(true),
+            .unwrap_or(false),
         sitemap: deep
             .as_ref()
             .map(|deep| deep.sitemap)
@@ -1434,7 +1460,7 @@ fn spec_from(cfg: &mut CrawlerRunConfig) -> (CrawlSpec, i64) {
         deduplicate_similar: deep
             .as_ref()
             .map(|deep| deep.deduplicate_similar)
-            .unwrap_or(true),
+            .unwrap_or(false),
         ignore_query: deep.as_ref().map(|deep| deep.ignore_query).unwrap_or(false),
         delay_ms: deep.as_ref().map(|deep| deep.delay_ms).unwrap_or(0),
         batch,
@@ -1508,7 +1534,8 @@ fn domain_matches(host: &str, domains: &[String]) -> bool {
 }
 
 fn retryable(result: &CrawlResult, attempt: u32) -> bool {
-    if attempt >= 2 || result.success || result.needs_browser {
+    // The pipeline owns retries and the page deadline. Do not multiply its budget.
+    if result.execution.is_some() || attempt >= 2 || result.success || result.needs_browser {
         return false;
     }
     let message = result.error_message.to_ascii_lowercase();
@@ -1631,7 +1658,10 @@ mod tests {
             }],
         };
         let children = child_urls("https://example.com/a", &links, &spec, 0);
-        assert_eq!(children, vec!["https://www.example.com/next".to_string()]);
+        assert!(children.is_empty(), "subdomains require explicit opt-in");
+        let mut extended = spec.clone();
+        extended.allow_subdomains = true;
+        assert_eq!(child_urls("https://example.com/a", &links, &extended, 0), vec!["https://www.example.com/next".to_string()]);
         assert!(child_urls("https://example.com/a", &links, &spec, 1).is_empty());
     }
 }

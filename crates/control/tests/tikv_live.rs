@@ -54,7 +54,11 @@ async fn claim_splits_and_one_host_budget_is_shared() {
         .claim(&replica_b, lane)
         .await
         .expect("new replica takes half");
-    assert_eq!(held_a.len(), (partitions() as usize) / 2, "owner keeps half");
+    assert_eq!(
+        held_a.len(),
+        (partitions() as usize) / 2,
+        "owner keeps half"
+    );
     assert_eq!(
         held_b.len(),
         (partitions() as usize) / 2,
@@ -104,6 +108,7 @@ async fn claim_splits_and_one_host_budget_is_shared() {
     for name in ["one", "two"] {
         store
             .enqueue(FrontierItem {
+                page_execution: None,
                 id: format!("{crawl_id}-{name}"),
                 crawl_id: crawl_id.clone(),
                 tenant: "live".into(),
@@ -114,6 +119,7 @@ async fn claim_splits_and_one_host_budget_is_shared() {
                 depth: 0,
                 lane: lane.into(),
                 redelivered: 0,
+                lease_token: String::new(),
             })
             .await
             .expect("enqueue");
@@ -149,4 +155,120 @@ async fn claim_splits_and_one_host_budget_is_shared() {
     assert_ne!(again[0].id, pulled[0].id);
     store.ack(&again[0].id).await.expect("ack second");
     store.delete_crawl(&crawl_id).await.expect("delete crawl");
+}
+
+/// Run only against an isolated disposable cluster, never a production PD.
+#[tokio::test]
+#[ignore = "requires isolated local TiKV; uses OXCRAWL_TEST_TIKV_PD"]
+async fn stale_delivery_cannot_publish_renew_or_ack() {
+    use crawl4rs_control::with_item_lease;
+    let pd = std::env::var("OXCRAWL_TEST_TIKV_PD").expect("isolated PD endpoint");
+    assert!(pd.starts_with("127.0.0.1:"), "test requires loopback PD");
+    unsafe { std::env::set_var("OXCRAWL_RPS", "1000") };
+    let store = TikvStore::connect(&pd).await.unwrap();
+    let id = format!("fence-{}", uuid::Uuid::new_v4());
+    store
+        .insert(&CrawlHeader {
+            id: id.clone(),
+            tenant: "fence".into(),
+            status: "running".into(),
+            idempotency_key: None,
+            webhook_url: None,
+            payload_json: "{}".into(),
+            created_at: 0,
+            webhook_result: None,
+        })
+        .await
+        .unwrap();
+    let item = FrontierItem {
+        page_execution: None,
+        id: format!("{id}-item"),
+        crawl_id: id.clone(),
+        tenant: "fence".into(),
+        url: "https://example.com/".into(),
+        host: "example.com".into(),
+        shard: partition_of("example.com"),
+        attempt: 0,
+        depth: 0,
+        lane: "http".into(),
+        redelivered: 0,
+        lease_token: String::new(),
+    };
+    store.enqueue(item.clone()).await.unwrap();
+    let first = store
+        .pull(&[item.shard], "http", 1)
+        .await
+        .unwrap()
+        .remove(0);
+    assert!(!first.lease_token.is_empty());
+    let mut retry = first.clone();
+    retry.attempt += 1;
+    store.enqueue(retry).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    let second = store
+        .pull(&[item.shard], "http", 1)
+        .await
+        .unwrap()
+        .remove(0);
+    assert_ne!(first.lease_token, second.lease_token);
+    assert!(store.renew(&first).await.is_err());
+    assert!(store.ack_item(&first).await.is_err());
+    let body = serde_json::json!({"text": "current result"});
+    assert!(
+        with_item_lease(first.clone(), store.append_page_once(&id, &item.id, &body))
+            .await
+            .is_err()
+    );
+    assert!(
+        with_item_lease(first, store.finish_item(&id, &item.id))
+            .await
+            .is_err()
+    );
+    let written = with_item_lease(second.clone(), store.append_page_once(&id, &item.id, &body))
+        .await
+        .unwrap();
+    assert!(written.created);
+    assert!(
+        !with_item_lease(second.clone(), store.append_page_once(&id, &item.id, &body))
+            .await
+            .unwrap()
+            .created
+    );
+    store.ack_item(&second).await.unwrap();
+    assert!(store.renew(&second).await.is_err());
+    store.delete_crawl(&id).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires isolated local TiKV; uses OXCRAWL_TEST_TIKV_PD"]
+async fn regional_contract_rejects_mismatched_region_and_protocol() {
+    use crawl4rs_control::ClusterContract;
+    let pd = std::env::var("OXCRAWL_TEST_TIKV_PD").expect("isolated PD endpoint");
+    assert!(pd.starts_with("127.0.0.1:"));
+    let tokyo = ClusterContract::new("ap-northeast-1".into(), 256).unwrap();
+    let store = TikvStore::connect_regional(&pd, tokyo.clone())
+        .await
+        .unwrap();
+    store.validate_cluster().await.unwrap();
+    TikvStore::connect_regional(&pd, tokyo).await.unwrap();
+    let singapore = ClusterContract::new("ap-southeast-1".into(), 256).unwrap();
+    assert!(TikvStore::connect_regional(&pd, singapore).await.is_err());
+    // Simulate incompatible metadata appearing after startup. Readiness must
+    // reject it, rather than relying solely on the initial registration.
+    let client = tikv_client::TransactionClient::new(vec![pd]).await.unwrap();
+    let mut txn = client.begin_optimistic().await.unwrap();
+    txn.put(
+        "c4/config/cluster".to_string(),
+        serde_json::to_vec(&serde_json::json!({
+            "region": "ap-northeast-1", "partitions": 256, "protocol": 999
+        }))
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    txn.commit().await.unwrap();
+    assert!(store.validate_cluster().await.is_err());
+    let mut txn = client.begin_optimistic().await.unwrap();
+    txn.delete("c4/config/cluster".to_string()).await.unwrap();
+    txn.commit().await.unwrap();
 }

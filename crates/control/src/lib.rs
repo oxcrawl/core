@@ -1,32 +1,40 @@
-//! Admit replicas write the frontier. Fetch replicas claim partitions and run
-//! the pipeline. State keys live in SQLite on one machine and in TiKV across
-//! machines. HTML, screenshots, PDF, and large page bodies live in the object
-//! store: a local directory, or S3 when `CRAWL4RS_S3_BUCKET` is set. Without
-//! TiKV the frontier stays in this process.
+//! Regional shared state: TiKV for tasks, ownership and usage; S3 for payloads.
+//! SQLite and directory adapters are only compiled for tests or with the
+//! explicit `local` feature. The default worker never falls back to local state.
 
 mod blob;
+mod cluster;
+pub use cluster::{CLUSTER_PROTOCOL, ClusterContract, crawl_owner, regional_crawl_id};
 mod error;
 mod frontier;
 mod job;
+mod lease;
 mod ledger;
+pub use lease::with_item_lease;
 #[cfg(feature = "s3")]
 mod s3;
 #[cfg(feature = "tikv")]
 mod tikv;
 mod webhook;
 
-pub use blob::{BlobStore, DirBlob};
+pub use blob::BlobStore;
+#[cfg(any(test, feature = "local"))]
+pub use blob::DirBlob;
 pub use error::ControlError;
 pub use frontier::{
+    CLAIM_REFRESH_MS, Frontier, FrontierItem, LEASE_RENEW_MS, LIVE_REFRESH_MS, MAX_REDELIVERIES,
+    MemoryFrontier, PARTITIONS, claim_needs_refresh, live_needs_refresh, partition_of, partitions,
     unix_ms,
-    Frontier, FrontierItem, MemoryFrontier, PARTITIONS, LIVE_REFRESH_MS, CLAIM_REFRESH_MS,
-    LEASE_RENEW_MS, MAX_REDELIVERIES, claim_needs_refresh, live_needs_refresh, partition_of, partitions,
 };
+#[cfg(any(test, feature = "local"))]
+pub use job::SqliteJobs;
 pub use job::{
     CrawlEvent, CrawlHeader, CrawlProgress, CrawlSummary, ItemFinish, JobStore, PageWrite,
-    SqliteJobs, StoredPage,
+    StoredPage,
 };
-pub use ledger::{SqliteLedger, UsageLedger};
+#[cfg(any(test, feature = "local"))]
+pub use ledger::SqliteLedger;
+pub use ledger::UsageLedger;
 #[cfg(feature = "s3")]
 pub use s3::S3Blob;
 #[cfg(feature = "tikv")]
@@ -46,11 +54,10 @@ pub struct Plane {
 
 impl Plane {
     pub async fn open(data_dir: &Path) -> std::io::Result<Self> {
-        std::fs::create_dir_all(data_dir)?;
         let blobs = open_blobs(data_dir).await?;
         #[cfg(feature = "tikv")]
-        if let Ok(pd) = std::env::var("OXCRAWL_TIKV_PD")
-            .or_else(|_| std::env::var("CRAWL4RS_TIKV_PD"))
+        if let Ok(pd) =
+            std::env::var("OXCRAWL_TIKV_PD").or_else(|_| std::env::var("CRAWL4RS_TIKV_PD"))
         {
             if !pd.is_empty() {
                 let store = TikvStore::connect(&pd)
@@ -68,23 +75,47 @@ impl Plane {
                 });
             }
         }
-        Ok(Self {
-            jobs: Arc::new(SqliteJobs::open(data_dir.join("jobs.sqlite"))?),
-            blobs,
-            frontier: Arc::new(MemoryFrontier::new()),
-            ledger: Arc::new(SqliteLedger::open(data_dir.join("billing.sqlite"))?),
-        })
+        #[cfg(any(test, feature = "local"))]
+        {
+            return Ok(Self {
+                jobs: Arc::new(SqliteJobs::open(data_dir.join("jobs.sqlite"))?),
+                blobs,
+                frontier: Arc::new(MemoryFrontier::new()),
+                ledger: Arc::new(SqliteLedger::open(data_dir.join("billing.sqlite"))?),
+            });
+        }
+        #[cfg(not(any(test, feature = "local")))]
+        {
+            let _ = blobs;
+            Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "regional worker requires OXCRAWL_TIKV_PD; local storage is not compiled in",
+            ))
+        }
     }
 }
 
 async fn open_blobs(data_dir: &Path) -> std::io::Result<Arc<dyn BlobStore>> {
     #[cfg(feature = "s3")]
-    if let Ok(bucket) = std::env::var("CRAWL4RS_S3_BUCKET") {
+    if let Ok(bucket) =
+        std::env::var("OXCRAWL_S3_BUCKET").or_else(|_| std::env::var("CRAWL4RS_S3_BUCKET"))
+    {
         if !bucket.is_empty() {
             let blobs =
                 S3Blob::from_env(&bucket).map_err(|err| std::io::Error::other(err.to_string()))?;
             return Ok(Arc::new(blobs));
         }
     }
-    Ok(Arc::new(DirBlob::open(data_dir.join("objects"))?))
+    #[cfg(any(test, feature = "local"))]
+    {
+        return Ok(Arc::new(DirBlob::open(data_dir.join("objects"))?));
+    }
+    #[cfg(not(any(test, feature = "local")))]
+    {
+        let _ = data_dir;
+        Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "regional worker requires OXCRAWL_S3_BUCKET; local storage is not compiled in",
+        ))
+    }
 }

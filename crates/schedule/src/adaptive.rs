@@ -96,7 +96,6 @@ fn spawn_page(pipeline: &Pipeline, cfg: &CrawlerRunConfig, url: &str) -> JoinHan
     let mut one = cfg.clone();
     one.adaptive = None;
     one.deep = None;
-    one.fetch_mode = crawl4rs_core::FetchMode::Http;
     let url = url.to_string();
     tokio::spawn(async move { pipeline.arun(&url, &one).await })
 }

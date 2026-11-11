@@ -31,6 +31,12 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 1
+      - name: Prevent new production I/O debt
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git fetch --no-tags --depth=1 origin "$BASE_SHA"
+          python3 scripts/check-io-contract.py --baseline-ref "$BASE_SHA"
       - name: Check rollout shutdown configuration
         run: python3 .github/scripts/test-rollout-optimization.py
       - name: Use the local toolchain and caches
@@ -63,10 +69,16 @@ jobs:
       - name: Fetch locked dependencies missing from the local cache
         run: |
           cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')"
+      - name: Check the production dependency closure
+        run: python3 scripts/check-production-deps.py
       - name: Build the workspace
         run: cargo build --workspace --locked --all-targets
       - name: Run unit tests
         run: cargo test --workspace --locked --lib --bins
+      - name: Verify regional contract and stale-delivery fencing on isolated TiKV
+        run: bash scripts/test-regional-tikv.sh
+      - name: Trace io_uring fetch payload syscalls
+        run: bash scripts/trace-fetch-io.sh
       - name: Run integration tests
         run: cargo test --workspace --locked --test '*'
       - name: Build the compare binaries
@@ -112,3 +124,22 @@ jobs:
         run: |
           sccache --show-stats
           ccache --show-stats
+
+  regional-infrastructure:
+    name: regional infrastructure
+    runs-on: [self-hosted, crawl4rs]
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd
+        with:
+          terraform_version: 1.13.5
+          terraform_wrapper: false
+      - name: Validate regional service and routing plans with mocked AWS
+        run: |
+          terraform -chdir=deploy/aws/regional init -backend=false -lockfile=readonly
+          terraform -chdir=deploy/aws/regional validate
+          terraform -chdir=deploy/aws/regional test
+          terraform -chdir=deploy/aws/global-routing init -backend=false -lockfile=readonly
+          terraform -chdir=deploy/aws/global-routing validate
+          terraform -chdir=deploy/aws/global-routing test

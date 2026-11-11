@@ -22,6 +22,7 @@ tracing = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+crawl4rs-control = { workspace = true, features = ["local"] }
 crawl4rs-extract = { workspace = true }
 crawl4rs-html = { workspace = true }
 rusqlite = { workspace = true }

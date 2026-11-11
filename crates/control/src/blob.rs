@@ -1,5 +1,6 @@
 use crate::error::ControlError;
 use async_trait::async_trait;
+#[cfg(any(test, feature = "local"))]
 use std::path::PathBuf;
 
 #[async_trait]
@@ -9,10 +10,12 @@ pub trait BlobStore: Send + Sync {
     async fn delete(&self, key: &str) -> Result<(), ControlError>;
 }
 
+#[cfg(any(test, feature = "local"))]
 pub struct DirBlob {
     root: PathBuf,
 }
 
+#[cfg(any(test, feature = "local"))]
 impl DirBlob {
     pub fn open(root: impl Into<PathBuf>) -> std::io::Result<Self> {
         let root = root.into();
@@ -28,6 +31,7 @@ impl DirBlob {
     }
 }
 
+#[cfg(any(test, feature = "local"))]
 #[async_trait]
 impl BlobStore for DirBlob {
     async fn put(&self, key: &str, bytes: &[u8]) -> Result<(), ControlError> {

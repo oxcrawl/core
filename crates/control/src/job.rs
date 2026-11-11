@@ -1,8 +1,11 @@
 use crate::error::ControlError;
 use async_trait::async_trait;
+#[cfg(any(test, feature = "local"))]
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+#[cfg(any(test, feature = "local"))]
 use std::path::Path;
+#[cfg(any(test, feature = "local"))]
 use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -70,6 +73,7 @@ pub struct ItemFinish {
     pub done: bool,
 }
 
+#[cfg(any(test, feature = "local"))]
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS crawls (
     id TEXT PRIMARY KEY,
@@ -183,10 +187,12 @@ pub trait JobStore: Send + Sync {
     }
 }
 
+#[cfg(any(test, feature = "local"))]
 pub struct SqliteJobs {
     conn: Arc<Mutex<Connection>>,
 }
 
+#[cfg(any(test, feature = "local"))]
 impl SqliteJobs {
     pub fn open(path: impl AsRef<Path>) -> std::io::Result<Self> {
         if let Some(parent) = path.as_ref().parent() {
@@ -205,6 +211,7 @@ impl SqliteJobs {
     }
 }
 
+#[cfg(any(test, feature = "local"))]
 #[async_trait]
 impl JobStore for SqliteJobs {
     async fn insert(&self, header: &CrawlHeader) -> Result<(), ControlError> {
@@ -632,7 +639,9 @@ impl JobStore for SqliteJobs {
         spawn(move || {
             let conn = lock(&conn)?;
             let mut stmt = conn
-                .prepare("UPDATE crawls SET status = 'failed' WHERE status = 'running' RETURNING id")
+                .prepare(
+                    "UPDATE crawls SET status = 'failed' WHERE status = 'running' RETURNING id",
+                )
                 .map_err(|err| ControlError::msg(err.to_string()))?;
             let rows = stmt
                 .query_map([], |row| row.get::<_, String>(0))
@@ -664,6 +673,7 @@ impl JobStore for SqliteJobs {
     }
 }
 
+#[cfg(any(test, feature = "local"))]
 fn append_seq(
     conn: &Mutex<Connection>,
     table: &str,
@@ -681,6 +691,7 @@ fn append_seq(
     Ok(seq)
 }
 
+#[cfg(any(test, feature = "local"))]
 fn read_header(row: &rusqlite::Row<'_>) -> rusqlite::Result<CrawlHeader> {
     Ok(CrawlHeader {
         id: row.get(0)?,
@@ -694,6 +705,7 @@ fn read_header(row: &rusqlite::Row<'_>) -> rusqlite::Result<CrawlHeader> {
     })
 }
 
+#[cfg(any(test, feature = "local"))]
 fn read_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<CrawlSummary> {
     Ok(CrawlSummary {
         id: row.get(0)?,
@@ -707,11 +719,13 @@ fn read_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<CrawlSummary> {
     })
 }
 
+#[cfg(any(test, feature = "local"))]
 fn lock(conn: &Mutex<Connection>) -> Result<std::sync::MutexGuard<'_, Connection>, ControlError> {
     conn.lock()
         .map_err(|_| ControlError::msg("job store lock poisoned"))
 }
 
+#[cfg(any(test, feature = "local"))]
 async fn spawn<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, ControlError> + Send + 'static,
 ) -> Result<T, ControlError> {
@@ -720,6 +734,7 @@ async fn spawn<T: Send + 'static>(
         .map_err(|err| ControlError::msg(err.to_string()))?
 }
 
+#[cfg(any(test, feature = "local"))]
 fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     for (name, ddl) in [
         (
@@ -734,7 +749,10 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             "page_limit",
             "ALTER TABLE crawls ADD COLUMN page_limit INTEGER NOT NULL DEFAULT 0",
         ),
-        ("webhook_result", "ALTER TABLE crawls ADD COLUMN webhook_result TEXT"),
+        (
+            "webhook_result",
+            "ALTER TABLE crawls ADD COLUMN webhook_result TEXT",
+        ),
     ] {
         if !column_exists(conn, name)? {
             conn.execute(ddl, [])?;
@@ -743,6 +761,7 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+#[cfg(any(test, feature = "local"))]
 fn column_exists(conn: &Connection, column: &str) -> rusqlite::Result<bool> {
     let mut stmt = conn.prepare("PRAGMA table_info(crawls)")?;
     let names = stmt.query_map([], |row| row.get::<_, String>(1))?;
@@ -754,6 +773,7 @@ fn column_exists(conn: &Connection, column: &str) -> rusqlite::Result<bool> {
     Ok(false)
 }
 
+#[cfg(any(test, feature = "local"))]
 fn reserve_tx(
     conn: &Connection,
     crawl_id: &str,
@@ -809,6 +829,7 @@ fn reserve_tx(
     Ok(accepted)
 }
 
+#[cfg(any(test, feature = "local"))]
 fn finish_tx(conn: &Connection, crawl_id: &str, item_id: &str) -> Result<ItemFinish, ControlError> {
     let tx = conn
         .unchecked_transaction()
@@ -864,6 +885,7 @@ fn finish_tx(conn: &Connection, crawl_id: &str, item_id: &str) -> Result<ItemFin
     })
 }
 
+#[cfg(any(test, feature = "local"))]
 fn now_secs() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -897,14 +919,35 @@ mod tests {
         let first = jobs.append_page_once("c1", "item-a", &body).await.unwrap();
         let again = jobs.append_page_once("c1", "item-a", &body).await.unwrap();
         let other = jobs.append_page_once("c1", "item-b", &body).await.unwrap();
-        assert_eq!(first, PageWrite { seq: 1, created: true });
-        assert_eq!(again, PageWrite { seq: 1, created: false });
-        assert_eq!(other, PageWrite { seq: 2, created: true });
+        assert_eq!(
+            first,
+            PageWrite {
+                seq: 1,
+                created: true
+            }
+        );
+        assert_eq!(
+            again,
+            PageWrite {
+                seq: 1,
+                created: false
+            }
+        );
+        assert_eq!(
+            other,
+            PageWrite {
+                seq: 2,
+                created: true
+            }
+        );
         assert_eq!(jobs.list_pages("c1", 0, 10).await.unwrap().len(), 2);
         jobs.delete_crawl("c1").await.unwrap();
         jobs.insert(&running("c1")).await.unwrap();
         let fresh = jobs.append_page_once("c1", "item-a", &body).await.unwrap();
-        assert!(fresh.created, "deleting a crawl forgets which items wrote a page");
+        assert!(
+            fresh.created,
+            "deleting a crawl forgets which items wrote a page"
+        );
     }
 
     #[tokio::test]
@@ -1082,13 +1125,21 @@ mod tests {
             listed.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
             vec!["newer", "older"]
         );
-        assert_eq!(listed[0].webhook_result.as_deref(), Some("webhook status 500"));
+        assert_eq!(
+            listed[0].webhook_result.as_deref(),
+            Some("webhook status 500")
+        );
         assert_eq!(
             listed[0].webhook_url.as_deref(),
             Some("https://example.com/hook")
         );
         assert_eq!(jobs.get("newer").await.unwrap().unwrap().status, "running");
         assert!(jobs.list_for_tenant("beta", 1).await.unwrap().len() == 1);
-        assert!(jobs.list_for_tenant("missing", 50).await.unwrap().is_empty());
+        assert!(
+            jobs.list_for_tenant("missing", 50)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 }

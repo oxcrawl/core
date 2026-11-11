@@ -24,6 +24,16 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Probe mandatory ring capabilities inside this container without starting a worker.
+    ProbeIo {
+        #[arg(long)]
+        sqpoll: bool,
+    },
+    /// Check the worker readiness endpoint using an io_uring HTTP request.
+    Health {
+        #[arg(long, default_value = "http://127.0.0.1:8081/ready")]
+        url: String,
+    },
     /// Admit replicas serve the internal API. Fetch replicas only drain the frontier.
     Serve {
         #[arg(long, default_value = "127.0.0.1:8081")]
@@ -50,15 +60,61 @@ impl TenantUsage for ForgetUsage {
 
 #[tokio::main]
 async fn main() {
+    let command = Cli::parse().cmd;
+    if let Cmd::ProbeIo { sqpoll } = &command {
+        let engine = crawl4rs::UringEngine::start(1, *sqpoll)
+            .await
+            .expect("io_uring probe");
+        println!(
+            "{}",
+            serde_json::json!({"scope": "ring capability probe only", "capabilities": engine.capabilities(), "strict_process_ready": crawl4rs::validate_io_policy("strict").is_ok()})
+        );
+        engine.shutdown().await.expect("ring shutdown");
+        return;
+    }
+    let io_policy = std::env::var("OXCRAWL_IO_POLICY").unwrap_or_else(|_| "strict".into());
+    if let Err(error) = crawl4rs::validate_io_policy(&io_policy) {
+        eprintln!("{error}");
+        std::process::exit(2);
+    }
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
-    let Cmd::Serve { bind } = Cli::parse().cmd;
+    let bind = match command {
+        Cmd::Serve { bind } => bind,
+        Cmd::Health { url } => {
+            use crawl4rs::Fetcher;
+            let engine = crawl4rs::UringEngine::start(1, false)
+                .await
+                .expect("health ring");
+            let result = engine
+                .fetch(crawl4rs::FetchRequest {
+                    url,
+                    follow_redirects: false,
+                    timeout: std::time::Duration::from_secs(2),
+                    ..Default::default()
+                })
+                .await;
+            engine.shutdown().await.expect("health ring shutdown");
+            std::process::exit(if result.is_ok_and(|page| page.status == 200) {
+                0
+            } else {
+                1
+            });
+        }
+        Cmd::ProbeIo { .. } => unreachable!(),
+    };
     let token = env("INTERNAL_TOKEN").ok().filter(|value| !value.is_empty());
     if token.is_none() && !is_loopback(&bind) {
         eprintln!("set OXCRAWL_INTERNAL_TOKEN before binding the worker outside localhost");
         std::process::exit(1);
+    }
+    let regional_contract =
+        crawl4rs_control::ClusterContract::from_env().expect("regional contract");
+    if io_policy == "strict" && regional_contract.is_none() {
+        eprintln!("strict mode requires OXCRAWL_CLUSTER_REGION");
+        std::process::exit(2);
     }
     let role = process_role_from_env();
     let data = env("DATA")
@@ -70,9 +126,7 @@ async fn main() {
     // frontier. Refuse the deceptively-successful SQLite/Memory setup rather
     // than starting an admit-only or fetch-only pod that cannot make progress.
     if role != ProcessRole::All && !distributed {
-        eprintln!(
-            "OXCRAWL_ROLE={role:?} requires OXCRAWL_TIKV_PD so replicas share the frontier"
-        );
+        eprintln!("OXCRAWL_ROLE={role:?} requires OXCRAWL_TIKV_PD so replicas share the frontier");
         std::process::exit(2);
     }
     let worker_role = if role == ProcessRole::Fetch
@@ -90,7 +144,7 @@ async fn main() {
     } else {
         let mut opts = Options::default();
         opts.local_browser = worker_role != WorkerRole::Http;
-        Crawler::bootstrap(opts).expect("bootstrap")
+        Crawler::bootstrap_async(opts).await.expect("bootstrap")
     };
     if worker_role == WorkerRole::Browser && role != ProcessRole::Admit {
         if let Err(err) = crawler.warm_browser().await {
@@ -98,6 +152,7 @@ async fn main() {
             std::process::exit(1);
         }
     }
+    let llm = llm_from_env(crawler.pipeline().http.clone());
     let frontier = Arc::clone(&plane.frontier);
     let mut service = CrawlService::new(
         Arc::new(crawler),
@@ -140,7 +195,7 @@ async fn main() {
     } else {
         let state = WorkerState {
             service,
-            llm: llm_from_env(),
+            llm,
             token,
             usage: Some(Arc::new(ForgetUsage(usage))),
         };

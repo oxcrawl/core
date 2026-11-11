@@ -31,7 +31,8 @@ const TOKEN_MILLI: i64 = 1_000;
 pub fn partitions() -> u32 {
     static N: OnceLock<u32> = OnceLock::new();
     *N.get_or_init(|| {
-        std::env::var("CRAWL4RS_PARTITIONS")
+        std::env::var("OXCRAWL_PARTITIONS")
+            .or_else(|_| std::env::var("CRAWL4RS_PARTITIONS"))
             .ok()
             .and_then(|value| value.parse().ok())
             .filter(|n| *n >= 1)
@@ -51,6 +52,9 @@ pub fn live_needs_refresh(now: u64, at_ms: u64) -> bool {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FrontierItem {
+    /// Carries the logical page deadline and attempt history across worker lanes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_execution: Option<crawl4rs_core::ExecutionReport>,
     pub id: String,
     pub crawl_id: String,
     pub tenant: String,
@@ -67,6 +71,9 @@ pub struct FrontierItem {
     /// Times the lease expired and another pull took the item. Not the same as `attempt`.
     #[serde(default)]
     pub redelivered: u32,
+    /// New for every delivery, including retries that reset redelivered.
+    #[serde(default)]
+    pub lease_token: String,
 }
 
 pub fn item_lane(item: &FrontierItem) -> &str {
@@ -112,18 +119,10 @@ pub fn plan_claims(owned: &[u32], free: &[u32], others: usize) -> ClaimPlan {
     let parts = partitions();
     let live = others.saturating_add(1).max(1);
     let target = (parts as usize).div_ceil(live);
-    let mut owned: Vec<u32> = owned
-        .iter()
-        .copied()
-        .filter(|part| *part < parts)
-        .collect();
+    let mut owned: Vec<u32> = owned.iter().copied().filter(|part| *part < parts).collect();
     owned.sort_unstable();
     owned.dedup();
-    let mut free: Vec<u32> = free
-        .iter()
-        .copied()
-        .filter(|part| *part < parts)
-        .collect();
+    let mut free: Vec<u32> = free.iter().copied().filter(|part| *part < parts).collect();
     free.sort_unstable();
     free.dedup();
     if owned.len() > target {
@@ -211,6 +210,9 @@ pub trait Frontier: Send + Sync {
         limit: usize,
     ) -> Result<Vec<FrontierItem>, ControlError>;
     async fn ack(&self, id: &str) -> Result<(), ControlError>;
+    async fn ack_item(&self, item: &FrontierItem) -> Result<(), ControlError> {
+        self.ack(&item.id).await
+    }
     /// Extends the lease of an item that is still running. Without this a page that runs past
     /// [`LEASE_MS`] is pulled again by another replica. Stores that never expire leases keep the no-op.
     async fn renew(&self, _item: &FrontierItem) -> Result<(), ControlError> {
@@ -233,6 +235,9 @@ pub trait Frontier: Send + Sync {
         for lane in lanes {
             self.signal_work(&lane).await?;
         }
+        Ok(())
+    }
+    async fn validate_cluster(&self) -> Result<(), ControlError> {
         Ok(())
     }
     fn is_distributed(&self) -> bool {
@@ -486,6 +491,7 @@ mod tests {
 
     fn item(id: &str, shard: u32, lane: &str) -> FrontierItem {
         FrontierItem {
+            page_execution: None,
             id: id.into(),
             crawl_id: "c".into(),
             tenant: "t".into(),
@@ -496,6 +502,7 @@ mod tests {
             depth: 0,
             lane: lane.into(),
             redelivered: 0,
+            lease_token: String::new(),
         }
     }
 

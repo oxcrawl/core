@@ -42,6 +42,8 @@ pub struct PageCard {
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct PageDocument {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<crate::ExecutionReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(value_type = Object)]
     pub policy: Option<crate::PolicyDecision>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -141,6 +143,7 @@ impl PageDocument {
         };
         Self {
             policy: result.policy.clone(),
+            execution: result.execution.clone(),
             card: PageCard::from_result(result),
             content_quality: result.content_quality.clone(),
             markdown: result.markdown.raw.clone(),
@@ -217,12 +220,7 @@ pub fn private_context(cfg: &CrawlerRunConfig) -> bool {
 }
 
 pub fn wants_browser(cfg: &CrawlerRunConfig) -> bool {
-    matches!(cfg.fetch_mode, FetchMode::Browser)
-        || !cfg.js_code.is_empty()
-        || !cfg.actions.is_empty()
-        || cfg.screenshot
-        || cfg.pdf
-        || cfg.capture_mhtml
+    cfg.effective_fetch_mode() == FetchMode::Browser
 }
 
 /// Registrable host used to pin politeness and connection pools.

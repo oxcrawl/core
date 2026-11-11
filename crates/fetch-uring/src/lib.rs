@@ -3,14 +3,16 @@
 //! Public entry point is [`UringEngine`], which implements the core [`Fetcher`]
 //! trait. Inside each shard, connections are completion-driven state machines.
 
+mod capabilities;
+pub use capabilities::RingCapabilities;
 mod dns;
 mod engine;
 mod h2;
-mod h3;
+
 mod http1;
 mod ktls;
 
-pub use engine::{DnsCache, UringEngine, default_tls_config};
+pub use engine::{DnsCache, EngineLoad, UringEngine, default_tls_config};
 pub use ktls::{probe as ktls_probe, splice_to_file};
 
 #[cfg(test)]
@@ -186,6 +188,55 @@ mod tests {
         assert_eq!(first.body, b"ok");
         assert_eq!(second.body, b"ok");
         assert_eq!(accepts.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn https_post_and_head_preserve_method_body_and_alpn() {
+        use http_body_util::BodyExt;
+        let (client, server) = local_tls(vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let acceptor = tokio_rustls::TlsAcceptor::from(server);
+        let task = tokio::spawn(async move {
+            loop {
+                let (socket, _) = listener.accept().await.unwrap();
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let tls = acceptor.accept(socket).await.unwrap();
+                    assert_eq!(
+                        tls.get_ref().1.alpn_protocol(),
+                        Some(b"http/1.1".as_slice())
+                    );
+                    let service = hyper::service::service_fn(
+                        |request: hyper::Request<hyper::body::Incoming>| async move {
+                            let head = request.method() == hyper::Method::HEAD;
+                            let body = request.into_body().collect().await.unwrap().to_bytes();
+                            if !head {
+                                assert_eq!(body.as_ref(), vec![b'x'; 128 * 1024].as_slice());
+                            }
+                            Ok::<_, std::convert::Infallible>(hyper::Response::new(
+                                http_body_util::Full::new(hyper::body::Bytes::from_static(b"ok")),
+                            ))
+                        },
+                    );
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(hyper_util::rt::TokioIo::new(tls), service)
+                        .await;
+                });
+            }
+        });
+        let engine = UringEngine::spawn_with_tls(1, false, client).unwrap();
+        let mut post = req(format!("https://127.0.0.1:{port}/post"));
+        post.method = "POST".into();
+        post.body = vec![b'x'; 128 * 1024];
+        assert_eq!(engine.fetch(post).await.unwrap().body, b"ok");
+        let mut head = req(format!("https://127.0.0.1:{port}/head"));
+        head.method = "HEAD".into();
+        let response = engine.fetch(head).await.unwrap();
+        assert_eq!(response.status, 200);
+        assert!(response.body.is_empty());
+        engine.shutdown().await.unwrap();
+        task.abort();
     }
 
     #[test]
@@ -702,5 +753,126 @@ mod tests {
             }
         }
         drop(engine);
+    }
+}
+
+#[cfg(test)]
+mod contract_tests {
+    use super::*;
+    use crawl4rs_core::{FetchRequest, Fetcher};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    #[test]
+    fn refuses_invalid_shard_count() {
+        assert!(UringEngine::spawn(0, false).is_err());
+        assert!(UringEngine::spawn(65, false).is_err());
+    }
+
+    #[test]
+    fn kernel_denial_is_a_startup_error() {
+        // A real kernel seccomp denial, isolated to this thread and its children.
+        std::thread::spawn(|| {
+            let mut filter = [
+                libc::sock_filter {
+                    code: (libc::BPF_LD | libc::BPF_W | libc::BPF_ABS) as u16,
+                    jt: 0,
+                    jf: 0,
+                    k: 0,
+                },
+                libc::sock_filter {
+                    code: (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16,
+                    jt: 0,
+                    jf: 1,
+                    k: libc::SYS_io_uring_setup as u32,
+                },
+                libc::sock_filter {
+                    code: (libc::BPF_RET | libc::BPF_K) as u16,
+                    jt: 0,
+                    jf: 0,
+                    k: libc::SECCOMP_RET_ERRNO | libc::EPERM as u32,
+                },
+                libc::sock_filter {
+                    code: (libc::BPF_RET | libc::BPF_K) as u16,
+                    jt: 0,
+                    jf: 0,
+                    k: libc::SECCOMP_RET_ALLOW,
+                },
+            ];
+            let program = libc::sock_fprog {
+                len: filter.len() as u16,
+                filter: filter.as_mut_ptr(),
+            };
+            unsafe {
+                assert_eq!(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), 0);
+                assert_eq!(
+                    libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &program),
+                    0
+                );
+            }
+            let error = match UringEngine::spawn(1, false) {
+                Ok(_) => panic!("engine acknowledged readiness after a real kernel denial"),
+                Err(error) => error,
+            };
+            assert_eq!(error.raw_os_error(), Some(libc::EPERM));
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn bounded_admission_survives_timeout_and_cancellation() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut engine = UringEngine::start(1, false).await.unwrap();
+        engine.set_capacity(1).unwrap();
+        let engine = Arc::new(engine);
+        let first_engine = engine.clone();
+        let first = tokio::spawn(async move {
+            first_engine
+                .fetch(FetchRequest {
+                    url: format!("http://{address}/"),
+                    timeout: Duration::from_secs(5),
+                    follow_redirects: false,
+                    ..Default::default()
+                })
+                .await
+        });
+        let (_blackhole, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(engine.load().admitted, 1);
+        assert!(
+            engine
+                .fetch(FetchRequest {
+                    url: format!("http://{address}/second"),
+                    timeout: Duration::from_millis(25),
+                    follow_redirects: false,
+                    ..Default::default()
+                })
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            engine.load().admitted,
+            1,
+            "queue timeout must not over-admit"
+        );
+        first.abort();
+        let _ = first.await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while engine.load().admitted != 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("cancelled receiver must retire kernel work and release admission");
+        Arc::try_unwrap(engine)
+            .ok()
+            .unwrap()
+            .shutdown()
+            .await
+            .unwrap();
     }
 }

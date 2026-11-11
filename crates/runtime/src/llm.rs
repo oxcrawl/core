@@ -1,13 +1,9 @@
 //! OpenAI-compatible chat client. Ollama and most gateways speak the same JSON.
 
 use async_trait::async_trait;
-use bytes::Bytes;
-use crawl4rs_core::{CrawlError, LlmClient};
-use http_body_util::{BodyExt, Full};
-use hyper_rustls::HttpsConnectorBuilder;
-use hyper_util::client::legacy::Client;
-use hyper_util::rt::TokioExecutor;
+use crawl4rs_core::{CrawlError, FetchRequest, Fetcher, LlmClient};
 use serde_json::{Value, json};
+use std::sync::Arc;
 use std::time::Duration;
 
 #[derive(Debug, Clone)]
@@ -72,23 +68,15 @@ impl LlmSettings {
 
 pub struct OpenAiLlm {
     settings: LlmSettings,
-    client: Client<
-        hyper_rustls::HttpsConnector<hyper_util::client::legacy::connect::HttpConnector>,
-        Full<Bytes>,
-    >,
+    transport: Arc<dyn Fetcher>,
 }
 
 impl OpenAiLlm {
-    pub fn new(settings: LlmSettings) -> Self {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        let https = HttpsConnectorBuilder::new()
-            .with_webpki_roots()
-            .https_or_http()
-            .enable_http1()
-            .build();
+    /// Use the application's probed io_uring transport; no alternate HTTP backend.
+    pub fn new(settings: LlmSettings, transport: Arc<dyn Fetcher>) -> Self {
         Self {
             settings,
-            client: Client::builder(TokioExecutor::new()).build(https),
+            transport,
         }
     }
 }
@@ -103,7 +91,7 @@ impl LlmClient for OpenAiLlm {
             "messages": [{"role": "user", "content": prompt}],
         });
         let mut delay = self.settings.base_delay;
-        let attempts = self.settings.attempts.max(1);
+        let attempts = self.settings.attempts.clamp(1, 6);
         let mut last = CrawlError::Other("llm request failed".into());
         for attempt in 0..attempts {
             let outcome =
@@ -132,40 +120,39 @@ impl LlmClient for OpenAiLlm {
 
 impl OpenAiLlm {
     async fn once(&self, url: &str, payload: &Value) -> Result<String, CrawlError> {
-        let body = serde_json::to_vec(payload).map_err(|err| CrawlError::Other(err.to_string()))?;
-        let mut builder = hyper::Request::builder()
-            .method("POST")
-            .uri(url)
-            .header("content-type", "application/json");
+        let payload = payload.clone();
+        let body = crawl4rs_core::run_cpu(move || serde_json::to_vec(&payload))
+            .await
+            .map_err(|err| CrawlError::Other(err.to_string()))?;
+        let mut headers = vec![("content-type".into(), "application/json".into())];
         if !self.settings.api_token.is_empty() {
-            builder = builder.header(
-                "authorization",
+            headers.push((
+                "authorization".into(),
                 format!("Bearer {}", self.settings.api_token),
-            );
+            ));
         }
-        let request = builder
-            .body(Full::new(Bytes::from(body)))
-            .map_err(|err| CrawlError::Other(err.to_string()))?;
         let response = self
-            .client
-            .request(request)
+            .transport
+            .fetch(FetchRequest {
+                url: url.into(),
+                method: "POST".into(),
+                body,
+                headers,
+                timeout: self.settings.request_timeout,
+                follow_redirects: false,
+                ..Default::default()
+            })
+            .await?;
+        if !(200..300).contains(&response.status) {
+            return Err(CrawlError::Other(format!("llm status {}", response.status)));
+        }
+        if response.truncated || response.body.len() > 8 * 1024 * 1024 {
+            return Err(CrawlError::Other("llm response exceeds limit".into()));
+        }
+        let bytes = response.body;
+        let value: Value = crawl4rs_core::run_cpu(move || serde_json::from_slice(&bytes))
             .await
             .map_err(|err| CrawlError::Other(err.to_string()))?;
-        let status = response.status();
-        let bytes = response
-            .into_body()
-            .collect()
-            .await
-            .map_err(|err| CrawlError::Other(err.to_string()))?
-            .to_bytes();
-        if !status.is_success() {
-            return Err(CrawlError::Other(format!(
-                "llm status {status}: {}",
-                String::from_utf8_lossy(&bytes)
-            )));
-        }
-        let value: Value =
-            serde_json::from_slice(&bytes).map_err(|err| CrawlError::Other(err.to_string()))?;
         value["choices"][0]["message"]["content"]
             .as_str()
             .map(|text| text.to_string())
@@ -173,9 +160,9 @@ impl OpenAiLlm {
     }
 }
 
-pub fn llm_from_env() -> ArcDyn {
+pub fn llm_from_env(transport: Arc<dyn Fetcher>) -> ArcDyn {
     match LlmSettings::from_env() {
-        Some(settings) => std::sync::Arc::new(OpenAiLlm::new(settings)),
+        Some(settings) => std::sync::Arc::new(OpenAiLlm::new(settings, transport)),
         None => std::sync::Arc::new(crawl4rs_core::DisabledLlm),
     }
 }
@@ -196,17 +183,24 @@ mod tests {
             tokio::time::sleep(Duration::from_secs(30)).await;
             drop(socket);
         });
-        let llm = OpenAiLlm::new(LlmSettings {
-            provider: "openai/test".into(),
-            api_token: String::new(),
-            base_url: format!("http://{addr}"),
-            model: "test".into(),
-            temperature: 0.0,
-            attempts: 1,
-            base_delay: Duration::from_millis(1),
-            factor: 1.0,
-            request_timeout: Duration::from_millis(150),
-        });
+        let llm = OpenAiLlm::new(
+            LlmSettings {
+                provider: "openai/test".into(),
+                api_token: String::new(),
+                base_url: format!("http://{addr}"),
+                model: "test".into(),
+                temperature: 0.0,
+                attempts: 1,
+                base_delay: Duration::from_millis(1),
+                factor: 1.0,
+                request_timeout: Duration::from_millis(150),
+            },
+            Arc::new(
+                crawl4rs_fetch_uring::UringEngine::start(1, false)
+                    .await
+                    .unwrap(),
+            ),
+        );
         let started = std::time::Instant::now();
         let err = llm.complete("hello").await.unwrap_err();
         assert!(err.to_string().contains("timed out"), "{err}");

@@ -1,22 +1,20 @@
-//! Composition root. Policy-controlled HTTP uses single-round-trip hyper requests.
+//! Composition root. Policy-controlled HTTP uses single-round-trip io_uring requests.
 //! Browser fetches use the Chromium pool. `arun` on the pipeline stays single-page;
 //! deep and adaptive crawls live in the scheduler.
 
 use async_trait::async_trait;
-use crawl4rs_cache::SqliteCache;
 use crawl4rs_extract::StrategyExtractor;
 use crawl4rs_fetch_browser::{BrowserFetcher, BrowserPool, CdpFactory};
-use crawl4rs_fetch_tokio::TokioFetcher;
-use crawl4rs_fetch_uring::UringEngine;
+pub use crawl4rs_fetch_uring::UringEngine;
 use crawl4rs_html::HtmlProcessor;
 use crawl4rs_observe::AdaptiveMemory;
 use crawl4rs_schedule::{RobotsCache, TokenLimiter, adaptive_crawl, deep_crawl};
 
+mod document;
 mod llm;
 pub use llm::{LlmSettings, OpenAiLlm, llm_from_env};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
 use tokio::sync::mpsc::{self, Sender};
 
 pub use crawl4rs_core::*;
@@ -26,6 +24,7 @@ pub use crawl4rs_schedule::seed_sitemaps;
 pub struct Options {
     pub shards: usize,
     pub sqpoll: bool,
+    /// Compatibility field; production does not use local page caching.
     pub cache_dir: PathBuf,
     pub per_host_rps: f64,
     pub max_in_flight: usize,
@@ -64,6 +63,7 @@ impl Default for Options {
 
 pub struct Crawler {
     pipeline: Pipeline,
+    io: Option<Arc<UringEngine>>,
     browser_pool: Option<Arc<BrowserPool>>,
 }
 
@@ -72,6 +72,7 @@ impl Crawler {
         Self {
             pipeline,
             browser_pool: None,
+            io: None,
         }
     }
 
@@ -97,18 +98,24 @@ impl Crawler {
                 host_pace: HostPace::new(),
             },
             browser_pool: None,
+            io: None,
         }
     }
 
     pub fn bootstrap(opts: Options) -> std::io::Result<Self> {
-        let tokio_http = Arc::new(TokioFetcher::new());
-        let uring = UringEngine::spawn(opts.shards, opts.sqpoll)
-            .ok()
-            .map(Arc::new);
-        let http: Arc<dyn Fetcher> = Arc::new(HybridHttp {
-            uring,
-            tokio: tokio_http.clone(),
-        });
+        let mut engine = UringEngine::spawn(opts.shards, opts.sqpoll)?;
+        engine.set_capacity(opts.max_in_flight)?;
+        Self::compose(opts, Arc::new(engine))
+    }
+
+    pub async fn bootstrap_async(opts: Options) -> std::io::Result<Self> {
+        let mut engine = UringEngine::start(opts.shards, opts.sqpoll).await?;
+        engine.set_capacity(opts.max_in_flight)?;
+        Self::compose(opts, Arc::new(engine))
+    }
+
+    fn compose(opts: Options, engine: Arc<UringEngine>) -> std::io::Result<Self> {
+        let http: Arc<dyn Fetcher> = engine.clone();
         let (browser, browser_pool): (Arc<dyn Fetcher>, Option<Arc<BrowserPool>>) =
             if opts.local_browser {
                 let pool = BrowserPool::new(Arc::new(CdpFactory));
@@ -116,7 +123,7 @@ impl Crawler {
             } else {
                 (Arc::new(IdleFetch), None)
             };
-        let cache = SqliteCache::open(&opts.cache_dir)?;
+        let cache = NullCache;
         for name in [
             "OXCRAWL_ROBOTS_AUTHORIZED_URL_PREFIXES",
             "CRAWL4RS_ROBOTS_AUTHORIZED_URL_PREFIXES",
@@ -148,6 +155,8 @@ impl Crawler {
         let host_pace = HostPace::new();
         let robots = RobotsCache::new(http.clone(), opts.browser.user_agent.clone())
             .with_coordinator(host_pace.clone());
+        let llm = llm_from_env(http.clone());
+        let document_parser = document::parser_from_env(http.clone())?;
         let pipeline = Pipeline {
             site_policies: Arc::new(site_policies),
             http,
@@ -155,7 +164,7 @@ impl Crawler {
             cache: Arc::new(cache),
             robots: Arc::new(robots),
             process: Arc::new(HtmlProcessor),
-            extract: Arc::new(StrategyExtractor::new(llm_from_env())),
+            extract: Arc::new(StrategyExtractor::new(llm).with_document_parser(document_parser)),
             limiter: Arc::new(TokenLimiter::new(
                 opts.per_host_rps,
                 opts.per_host_rps.max(1.0),
@@ -171,6 +180,7 @@ impl Crawler {
         Ok(Self {
             pipeline,
             browser_pool,
+            io: Some(engine),
         })
     }
 
@@ -180,6 +190,19 @@ impl Crawler {
             return Err(CrawlError::fetch("browser pool is not configured"));
         };
         pool.warm(&self.pipeline.browser_config).await
+    }
+
+    pub fn io_ready(&self) -> bool {
+        self.io.as_ref().is_none_or(|engine| engine.load().running)
+    }
+
+    pub fn io_report(&self) -> serde_json::Value {
+        match &self.io {
+            Some(engine) => {
+                serde_json::json!({"scope": "fetch transport", "capabilities": engine.capabilities(), "load": engine.load()})
+            }
+            None => serde_json::json!({"scope": "fetch transport", "configured": false}),
+        }
     }
 
     pub fn pipeline(&self) -> &Pipeline {
@@ -195,6 +218,9 @@ impl Crawler {
     /// Detected access challenges are returned as failures rather than retried
     /// through browser rendering or an alternate HTTP fingerprint.
     pub async fn arun(&self, url: &str, cfg: CrawlerRunConfig) -> Vec<crawl4rs_core::CrawlResult> {
+        if let Err(error) = cfg.validate() {
+            return vec![CrawlResult::failure(url, error)];
+        }
         if cfg.adaptive.is_some() {
             return adaptive_crawl(&self.pipeline, url, cfg).await;
         }
@@ -278,43 +304,5 @@ struct IdleProcess;
 impl PageProcessor for IdleProcess {
     fn process(&self, _page: &FetchedPage, _cfg: &CrawlerRunConfig) -> ProcessedPage {
         ProcessedPage::default()
-    }
-}
-
-struct HybridHttp {
-    uring: Option<Arc<UringEngine>>,
-    tokio: Arc<TokioFetcher>,
-}
-
-#[async_trait]
-impl Fetcher for HybridHttp {
-    async fn fetch(&self, req: FetchRequest) -> Result<FetchedPage, crawl4rs_core::CrawlError> {
-        self.fetch_rustls(&req).await
-    }
-}
-
-impl HybridHttp {
-    async fn fetch_rustls(&self, req: &FetchRequest) -> Result<FetchedPage, CrawlError> {
-        // Policy-controlled round trips must not create unpaced protocol fallback attempts.
-        if !req.follow_redirects {
-            return self.tokio.fetch(req.clone()).await;
-        }
-        if let Some(uring) = &self.uring {
-            // A blackholed address or a stalled handshake used to burn the
-            // whole page timeout before hyper could answer. The shard still
-            // owns the job until this await finishes, so the cap is the job
-            // deadline, not a dropped receiver.
-            let mut quick = req.clone();
-            quick.timeout = quick.timeout.min(Duration::from_secs(2));
-            match uring.fetch(quick).await {
-                Ok(page) => Ok(page),
-                Err(err) => {
-                    tracing::debug!(%err, "uring fetch failed, falling back to hyper");
-                    self.tokio.fetch(req.clone()).await
-                }
-            }
-        } else {
-            self.tokio.fetch(req.clone()).await
-        }
     }
 }

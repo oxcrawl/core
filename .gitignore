@@ -3,3 +3,9 @@
 .crawl4rs/
 *.sqlite
 *.sqlite-journal
+
+# Terraform plans can contain secrets; review them outside version control.
+**/.terraform/
+*.tfplan
+*.tfstate
+*.tfstate.*

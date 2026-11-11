@@ -13,11 +13,20 @@ use std::sync::Arc;
 
 pub struct StrategyExtractor {
     pub llm: Arc<dyn LlmClient>,
+    pub document_parser: Arc<dyn crawl4rs_core::DocumentParser>,
 }
 
 impl StrategyExtractor {
     pub fn new(llm: Arc<dyn LlmClient>) -> Self {
-        Self { llm }
+        Self {
+            llm,
+            document_parser: Arc::new(crawl4rs_core::BuiltinDocumentParser),
+        }
+    }
+
+    pub fn with_document_parser(mut self, parser: Arc<dyn crawl4rs_core::DocumentParser>) -> Self {
+        self.document_parser = parser;
+        self
     }
 
     async fn augment(
@@ -34,26 +43,20 @@ impl StrategyExtractor {
         let mut summary = None;
         let mut answer = None;
         if cfg.summary {
-            match self
-                .llm
-                .complete(&format!(
-                    "Summarize the page in three sentences.\n\n{source}"
-                ))
-                .await
-            {
-                Ok(text) => summary = Some(text),
-                Err(err) => summary = Some(err.to_string()),
-            }
+            summary = Some(
+                self.llm
+                    .complete(&format!(
+                        "Summarize the page in three sentences.\n\n{source}"
+                    ))
+                    .await?,
+            );
         }
         if let Some(question) = &cfg.question {
-            match self
-                .llm
-                .complete(&format!("Question: {question}\n\nPage:\n{source}"))
-                .await
-            {
-                Ok(text) => answer = Some(text),
-                Err(err) => answer = Some(err.to_string()),
-            }
+            answer = Some(
+                self.llm
+                    .complete(&format!("Question: {question}\n\nPage:\n{source}"))
+                    .await?,
+            );
         }
         let highlights = if cfg.highlights {
             crawl4rs_core::passages(source, cfg.question.as_deref().unwrap_or(""), 5)
@@ -74,6 +77,14 @@ impl StrategyExtractor {
 
 #[async_trait]
 impl Extractor for StrategyExtractor {
+    async fn parse_document(
+        &self,
+        bytes: Vec<u8>,
+        content_type: String,
+        name: String,
+    ) -> Result<String, CrawlError> {
+        self.document_parser.parse(bytes, content_type, name).await
+    }
     async fn extract(
         &self,
         page: &ProcessedPage,

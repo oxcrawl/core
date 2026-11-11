@@ -1,0 +1,14 @@
+{
+  "schema": 1,
+  "required_backend": "io_uring",
+  "unmigrated_transports": [
+    "server ingress: axum uses tokio::net::TcpListener",
+    "DNS and public URL screening: Tokio UDP and blocking system resolver",
+    "TiKV/PD: tikv-client 0.4 tonic Channel::connect has no injected connector",
+    "S3 and credentials: object_store default HTTP connector",
+    "CDP and subprocess stderr: Tokio sockets, websocket connector and pipe reader",
+    "webhooks: hyper-rustls default HttpConnector",
+    "filesystem: local adapters and memory sampling",
+    "logging: tracing_subscriber writes synchronously to stderr"
+  ]
+}
