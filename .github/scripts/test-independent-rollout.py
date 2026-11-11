@@ -31,6 +31,24 @@ class IndependentRolloutTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             roll.desired_task(task, 'crawl4rs-web', IMAGE)
 
+    def test_migration_policy_is_explicit_and_scoped_to_workers(self):
+        task = self.task()
+        task['family'] = 'crawl4rs-worker'
+        task['containerDefinitions'] = [
+            {'name': name, 'image': IMAGE, 'environment': [
+                {'name': 'KEEP', 'value': 'yes'}, {'name': 'OXCRAWL_IO_POLICY', 'value': 'strict'}]}
+            for name in ['admit', 'fetch-0', 'fetch-1']]
+        desired = roll.desired_task(task, 'crawl4rs-worker', IMAGE, 'migration')
+        for container in desired['containerDefinitions']:
+            self.assertEqual(container['environment'], [
+                {'name': 'KEEP', 'value': 'yes'}, {'name': 'OXCRAWL_IO_POLICY', 'value': 'migration'}])
+        self.assertEqual(task['containerDefinitions'][0]['environment'][1]['value'], 'strict')
+        self.assertEqual(roll.desired_task(task, 'crawl4rs-worker', IMAGE)['containerDefinitions'], task['containerDefinitions'])
+        with self.assertRaises(ValueError):
+            roll.desired_task(self.task(), 'crawl4rs-web', IMAGE, 'migration')
+        with self.assertRaises(ValueError):
+            roll.desired_task(task, 'crawl4rs-worker', IMAGE, 'auto')
+
     def test_unchanged_release_does_not_register_or_restart(self):
         calls = []
         def aws(*args):
