@@ -16,7 +16,6 @@ RUN --mount=type=cache,id=crawl4rs-cargo-registry,target=/usr/local/cargo/regist
     && install -D target/release/oxcrawl-worker /out/oxcrawl-worker
 
 FROM debian:trixie-slim
-LABEL org.opencontainers.image.source="https://github.com/crawl4rs/core"
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/* \
@@ -28,3 +27,4 @@ ENV OXCRAWL_DATA=/var/lib/crawl4rs
 WORKDIR /var/lib/crawl4rs
 EXPOSE 8080
 ENTRYPOINT ["oxcrawl-worker", "serve", "--bind", "0.0.0.0:8080"]
+LABEL org.opencontainers.image.source="https://github.com/crawl4rs/core"
