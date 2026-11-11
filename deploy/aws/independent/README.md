@@ -85,3 +85,14 @@ check all five service tasks are HEALTHY, all worker `/ready` endpoints return
 containers have their expected images and original mounts. Record data task
 ARN, deploy one app and verify the data task ARN does not change. Repeat an
 identical release and verify no revision is registered and no task restarts.
+
+## Release completion criteria
+
+CI uses the AWS CLI `services-stable` count/cardinality condition plus exact
+revision, RUNNING desired status and task HEALTHY checks. The same task must
+pass two observations separated by five seconds. Gateway and web additionally
+verify their public HTTPS health endpoints. This reports when the application
+is serving healthily, not when the ECS control-plane `rolloutState` text finally
+changes to COMPLETED. ECS circuit-breaker rollback remains enabled. The final
+ECS rollout state is printed explicitly, so pending finalization is visible.
+Reference: https://docs.aws.amazon.com/cli/latest/reference/ecs/wait/services-stable.html

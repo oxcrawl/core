@@ -34,7 +34,9 @@
       "Action": [
         "ecs:DescribeServices",
         "ecs:DescribeTaskDefinition",
-        "ecs:RegisterTaskDefinition"
+        "ecs:RegisterTaskDefinition",
+        "ecs:ListTasks",
+        "ecs:DescribeTasks"
       ],
       "Resource": "*"
     },

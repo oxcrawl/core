@@ -61,12 +61,12 @@ class TopologyTest(unittest.TestCase):
 
     def test_ci_cannot_update_data_or_legacy_service(self):
         arn = 'arn:aws:ecs:region:account:service/cluster/crawl4rs'
-        policy = {'Statement': [{'Sid': 'EcsUpdate', 'Resource': arn, 'Action': 'ecs:UpdateService'}]}
+        policy = {'Statement': [{'Sid': 'EcsReadRegister', 'Action': ['ecs:DescribeServices']}, {'Sid': 'EcsUpdate', 'Resource': arn, 'Action': 'ecs:UpdateService'}]}
         result = policy_for_split(policy, arn)
-        resources = result['Statement'][0]['Resource']
+        resources = result['Statement'][1]['Resource']
         self.assertEqual(len(resources), 4)
         self.assertNotIn(arn, resources)
         self.assertFalse(any(r.endswith('-data') for r in resources))
-        self.assertEqual(policy['Statement'][0]['Resource'], arn)
+        self.assertEqual(policy['Statement'][1]['Resource'], arn)
 
 if __name__ == '__main__': unittest.main()

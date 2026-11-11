@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 import time
 import uuid
+import urllib.request
 
 TARGETS = {
     'crawl4rs-worker': {'admit', 'fetch-0', 'fetch-1'},
@@ -51,7 +52,39 @@ def service_state(cluster, name):
 def healthy(state, arn):
     return (state['taskDefinition'] == arn and state['desiredCount'] == state['runningCount'] == 1
             and state['pendingCount'] == 0 and len(state['deployments']) == 1
-            and state['deployments'][0].get('rolloutState') == 'COMPLETED')
+            and state['deployments'][0].get('rolloutState') in {'IN_PROGRESS', 'COMPLETED'})
+
+
+
+def ready_tasks(cluster, name, arn):
+    # AWS services-stable checks counts and deployment cardinality. Additionally
+    # require the correct revision and ECS container health, not only RUNNING.
+    arns = aws('ecs', 'list-tasks', '--cluster', cluster, '--service-name', name)['taskArns']
+    if len(arns) != 1:
+        return ()
+    tasks = aws('ecs', 'describe-tasks', '--cluster', cluster, '--tasks', *arns)['tasks']
+    if len(tasks) != 1:
+        return ()
+    task = tasks[0]
+    if (task['taskDefinitionArn'] != arn or task['lastStatus'] != 'RUNNING'
+            or task['desiredStatus'] != 'RUNNING' or task['healthStatus'] != 'HEALTHY'):
+        return ()
+    return tuple(arns)
+
+
+def smoke_ok():
+    url = os.environ.get('SMOKE_URL')
+    if not url:
+        return True
+    if not url.startswith('https://'):
+        raise ValueError('Public smoke checks must verify HTTPS')
+    request = urllib.request.Request(url, headers={'Cache-Control': 'no-cache',
+                                                  'User-Agent': 'crawl4rs-deployment-health/1.0'})
+    try:
+        with urllib.request.urlopen(request, timeout=5) as response:
+            return response.status == 200
+    except (OSError, TimeoutError):
+        return False
 
 
 def main():
@@ -92,7 +125,8 @@ def main():
         current = aws('ecs', 'describe-task-definition', '--task-definition', state['taskDefinition'])['taskDefinition']
         desired = desired_task(current, name, image)
         previous = {k: v for k, v in current.items() if k not in READ_ONLY}
-        if desired == previous and healthy(state, state['taskDefinition']):
+        if (desired == previous and healthy(state, state['taskDefinition'])
+                and ready_tasks(cluster, name, state['taskDefinition']) and smoke_ok()):
             print('Unchanged image and configuration; skipped deployment:', name)
             return
         with tempfile.TemporaryDirectory(prefix='ecs-deploy-') as directory:
@@ -106,14 +140,24 @@ def main():
         started = time.monotonic()
         last_lease = started
         observed = False
+        previous_tasks = ()
+        confirmations = 0
         while time.monotonic() < deadline:
             if time.monotonic() - last_lease >= 30:
                 lease()
                 last_lease = time.monotonic()
             state = service_state(cluster, name)
-            if healthy(state, arn):
-                print(f'Deployed {name} in {time.monotonic() - started:.0f}s: {arn}')
-                return
+            tasks = ready_tasks(cluster, name, arn) if healthy(state, arn) else ()
+            if tasks and smoke_ok():
+                confirmations = confirmations + 1 if tasks == previous_tasks else 1
+                previous_tasks = tasks
+                if confirmations >= 2:
+                    rollout = state['deployments'][0].get('rolloutState')
+                    print(f'Application ready: {name} in {time.monotonic() - started:.0f}s: {arn}; ECS finalization={rollout}')
+                    return
+            else:
+                confirmations = 0
+                previous_tasks = ()
             primary = next((d for d in state['deployments'] if d['status'] == 'PRIMARY'), {})
             observed = observed or primary.get('taskDefinition') == arn
             if (primary.get('taskDefinition') == arn and primary.get('rolloutState') == 'FAILED') or (observed and primary.get('taskDefinition') != arn):
