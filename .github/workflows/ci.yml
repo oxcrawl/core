@@ -36,6 +36,7 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           git fetch --no-tags --depth=1 origin "$BASE_SHA"
+          python3 scripts/test-io-contract.py
           python3 scripts/check-io-contract.py --baseline-ref "$BASE_SHA"
       - name: Check rollout shutdown configuration
         run: |

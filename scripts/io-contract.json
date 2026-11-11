@@ -1,14 +1,58 @@
 {
-  "schema": 1,
+  "schema": 2,
   "required_backend": "io_uring",
+  "scope": "core_owned_io",
+  "external_services": [
+    "Chromium",
+    "TiKV/PD",
+    "S3"
+  ],
   "unmigrated_transports": [
     "server ingress: axum uses tokio::net::TcpListener",
     "DNS and public URL screening: Tokio UDP and blocking system resolver",
-    "TiKV/PD: tikv-client 0.4 tonic Channel::connect has no injected connector",
-    "S3 and credentials: object_store default HTTP connector",
-    "CDP and subprocess stderr: Tokio sockets, websocket connector and pipe reader",
-    "webhooks: hyper-rustls default HttpConnector",
-    "filesystem: local adapters and memory sampling",
-    "logging: tracing_subscriber writes synchronously to stderr"
+    "browser control: core-owned direct sockets, subprocess pipes and profile-file operations",
+    "filesystem: local adapters and memory sampling"
+  ],
+  "external_dependencies": [
+    {
+      "id": "tikv-client",
+      "library": "tikv-client",
+      "reason": "TiKV/PD gRPC transport is managed by the upstream client; no dependency fork is required.",
+      "source_findings": {
+        "crates/control/src/tikv.rs|default-http|let client = TransactionClient::new(endpoints)": 1
+      }
+    },
+    {
+      "id": "s3-client",
+      "library": "object_store",
+      "reason": "S3 HTTP, credentials and dependency-internal file access remain managed by the upstream client.",
+      "source_findings": {
+        "crates/control/src/s3.rs|default-http|let mut builder = AmazonS3Builder::from_env()": 1,
+        "crates/control/src/s3.rs|default-http|use object_store::aws::AmazonS3Builder;": 1
+      }
+    },
+    {
+      "id": "http-clients",
+      "library": "hyper-rustls / hyper-util",
+      "reason": "Library-managed HTTP transport for internal RPC and webhooks is outside the direct-I/O migration scope.",
+      "source_findings": {
+        "crates/control/src/webhook.rs|default-http|let connector = hyper_rustls::HttpsConnectorBuilder::new()": 1,
+        "crates/wire/src/lib.rs|default-http|let connector = hyper_rustls::HttpsConnectorBuilder::new()": 1
+      }
+    },
+    {
+      "id": "cdp-websocket",
+      "library": "tokio-tungstenite",
+      "reason": "The library-managed CDP WebSocket connection is excluded; direct sockets, pipes and profile files remain owned debt.",
+      "source_findings": {
+        "crates/fetch-browser/src/cdp.rs|tokio-net|let (wire, _) = connect_async(&browser_ws)": 1
+      }
+    },
+    {
+      "id": "logging",
+      "library": "tracing-subscriber",
+      "reason": "Logging library internals are excluded; custom synchronous file or socket sinks remain in scope.",
+      "source_findings": {}
+    }
   ]
 }
