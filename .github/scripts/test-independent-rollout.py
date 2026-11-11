@@ -38,10 +38,15 @@ class IndependentRolloutTest(unittest.TestCase):
             {'name': name, 'image': IMAGE, 'environment': [
                 {'name': 'KEEP', 'value': 'yes'}, {'name': 'OXCRAWL_IO_POLICY', 'value': 'strict'}]}
             for name in ['admit', 'fetch-0', 'fetch-1']]
-        desired = roll.desired_task(task, 'crawl4rs-worker', IMAGE, 'migration')
+        storage = {'bucket': 'results', 'region': 'ap-northeast-1', 'task_role_arn': 'arn:aws:iam::123456789012:role/worker'}
+        with self.assertRaises(ValueError):
+            roll.desired_task(task, 'crawl4rs-worker', IMAGE, 'migration')
+        desired = roll.desired_task(task, 'crawl4rs-worker', IMAGE, 'migration', storage)
+        self.assertEqual(desired['taskRoleArn'], storage['task_role_arn'])
         for container in desired['containerDefinitions']:
             self.assertEqual(container['environment'], [
-                {'name': 'KEEP', 'value': 'yes'}, {'name': 'OXCRAWL_IO_POLICY', 'value': 'migration'}])
+                {'name': 'KEEP', 'value': 'yes'}, {'name': 'OXCRAWL_IO_POLICY', 'value': 'migration'},
+                {'name': 'OXCRAWL_S3_BUCKET', 'value': 'results'}, {'name': 'OXCRAWL_S3_REGION', 'value': 'ap-northeast-1'}])
         self.assertEqual(task['containerDefinitions'][0]['environment'][1]['value'], 'strict')
         self.assertEqual(roll.desired_task(task, 'crawl4rs-worker', IMAGE)['containerDefinitions'], task['containerDefinitions'])
         with self.assertRaises(ValueError):
