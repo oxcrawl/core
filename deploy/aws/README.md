@@ -1,9 +1,10 @@
 # ECS image publishing
 
-Worker tag publication now requires `scripts/check-io-contract.py --strict`.
-That gate currently fails on recorded unmigrated transports; no new strict
-worker should be rolled out yet. See [regional migration](regional/README.md).
-After this gate passes, pushing a tag builds and deploys the worker image. The self-hosted runner needs
+Worker and browser tag publication use the explicitly authorized migration-mode
+release path: regression and production dependency gates run before publishing,
+and tasks explicitly set `OXCRAWL_IO_POLICY=migration`. The strict completion
+audit remains available and must fail while recorded owned I/O debt remains.
+Pushing a tag builds and deploys the worker and browser images. The self-hosted runner needs
 `podman`, `jq`, and the AWS CLI; the workflows also search `$HOME/.local/bin`.
 The image build keeps Cargo's registry, git, and target directories in Podman
 build caches. These caches are local to the runner and can be rebuilt from
@@ -19,7 +20,7 @@ gh workflow run browser-image.yml --ref <tag>
 The AWS deployment role only trusts tag refs, so selecting a branch will fail.
 Both image builds use the tagged source and push an image with that tag. The
 browser workflow updates only its independent ECS service. Worker releases
-update only the worker service. Both retain the strict I/O release gate.
+update only the worker service. Both retain the migration regression and production dependency gates.
 Browser and worker releases therefore need explicit compatibility checks.
 
 Application releases use independent worker, browser, gateway and web services.
