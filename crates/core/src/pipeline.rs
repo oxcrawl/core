@@ -12,6 +12,42 @@ use url::Url;
 
 const RETRY_BACKOFF: Duration = Duration::from_millis(200);
 
+fn deadline_reason(context: &crate::ExecutionContext, budget_ms: u64) -> String {
+    let report = context.report.lock().unwrap();
+    let stage = if report.extraction == "running" {
+        "extraction"
+    } else if report.parsing == "running" {
+        "parsing"
+    } else if report.attempts.is_empty() {
+        "validation_or_policy"
+    } else {
+        "acquisition"
+    };
+    let mut reason = format!(
+        "page deadline expired (budget={budget_ms}ms, stage={stage}, mode={}, attempts={})",
+        report.requested_mode,
+        report.attempts.len()
+    );
+    if let Some(attempt) = report.attempts.last() {
+        reason.push_str(&format!("; last attempt: {} {}", attempt.mode, attempt.url));
+        if let Some(status) = attempt.status {
+            reason.push_str(&format!("; HTTP {status}"));
+        }
+    }
+    if let Some(error) = report
+        .attempts
+        .iter()
+        .rev()
+        .find_map(|a| a.error.as_deref())
+    {
+        reason.push_str("; last completed error: ");
+        reason.extend(error.chars().take(512));
+    } else {
+        reason.push_str("; no completed transport error was recorded before cancellation");
+    }
+    reason
+}
+
 impl Pipeline {
     /// Single page. Deep crawl and adaptive crawl sit above this.
     pub async fn arun(&self, url: &str, cfg: &CrawlerRunConfig) -> CrawlResult {
@@ -43,16 +79,13 @@ impl Pipeline {
             .page_timeout_ms
             .saturating_sub(now_ms().saturating_sub(context.report.lock().unwrap().started_at_ms));
         let mut result = if remaining == 0 {
-            CrawlResult::failure(url, "shared page deadline expired before acquisition")
+            CrawlResult::failure(url, deadline_reason(&context, cfg.page_timeout_ms))
         } else {
             match tokio::time::timeout(Duration::from_millis(remaining), self.arun_inner(url, &cfg))
                 .await
             {
                 Ok(result) => result,
-                Err(_) => CrawlResult::failure(
-                    url,
-                    "task timeout while waiting for policy or response; retry later",
-                ),
+                Err(_) => CrawlResult::failure(url, deadline_reason(&context, cfg.page_timeout_ms)),
             }
         };
         if result.policy.is_none() {
@@ -443,7 +476,15 @@ impl Pipeline {
         tokio::time::timeout(cfg.timeout(), self.fetch_network_inner(url, cfg, proxy))
             .await
             .map_err(|_| {
-                CrawlError::PolicyDenied("network task deadline exceeded; retry later".into())
+                CrawlError::PolicyDenied(cfg.execution.as_ref().map_or_else(
+                    || {
+                        format!(
+                            "network task deadline exceeded (budget={}ms, URL={url})",
+                            cfg.page_timeout_ms
+                        )
+                    },
+                    |context| deadline_reason(context, cfg.page_timeout_ms),
+                ))
             })?
     }
     async fn fetch_network_inner(
@@ -551,8 +592,13 @@ impl Pipeline {
                 }
             }
             return Err(CrawlError::fetch(format!(
-                "browser upgrade returned unusable content after HTTP {} at {}",
-                page.status, page.final_url
+                "browser upgrade returned unusable content (HTTP {}, final URL {}, bytes={}, reason={}) after HTTP {} at {}",
+                next.status,
+                next.final_url,
+                next.body.len(),
+                response_block_reason(&next).unwrap_or("no readable document content"),
+                page.status,
+                page.final_url
             )));
         }
         Ok(page)
@@ -589,8 +635,19 @@ impl Pipeline {
         cache_status: CacheStatus,
     ) -> CrawlResult {
         if let Some(reason) = access_restriction_reason(page.status, &page.headers, &page.body) {
-            let mut result = CrawlResult::failure(url, reason);
+            let mut result = CrawlResult::failure(
+                url,
+                format!(
+                    "access restricted: {reason}; HTTP {}; final URL {}; response bytes={}",
+                    page.status,
+                    page.final_url,
+                    page.body.len()
+                ),
+            );
             result.status_code = Some(page.status);
+            result.final_url = page.final_url;
+            result.response_headers = page.headers;
+            result.fetch_us = started.elapsed().as_micros();
             return result;
         }
         let decision = match self
@@ -756,6 +813,10 @@ impl Pipeline {
                 quality.input_format = format.clone();
             }
         }
+        let content_error = blocked.map(|reason| format!(
+            "response content rejected: {reason}; HTTP {}; final URL {}; decoded response bytes={}",
+            page.status, page.final_url, html.len()
+        )).unwrap_or_default();
         let mut result = CrawlResult {
             execution: None,
             policy: Some(decision.clone()),
@@ -773,9 +834,7 @@ impl Pipeline {
             extracted,
             success: (200..300).contains(&page.status) && (has_pdf || blocked.is_none()),
             status_code: Some(page.status),
-            error_message: blocked
-                .map(|r| format!("Blocked by anti-bot protection: {r}"))
-                .unwrap_or_default(),
+            error_message: content_error,
             response_headers: page.headers,
             cache_status,
             screenshot: page.screenshot,
