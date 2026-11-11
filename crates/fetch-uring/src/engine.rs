@@ -397,6 +397,7 @@ impl Fetcher for UringEngine {
             } else {
                 self.roundtrip(&req, url, addrs).await?
             };
+            if !req.follow_redirects { return Ok(page); }
             if let Some(next) =
                 crawl4rs_core::redirect_location(page.status, &page.headers, &current)
             {

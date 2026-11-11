@@ -177,6 +177,9 @@ impl CrawlService {
         mut cfg: CrawlerRunConfig,
         url: &str,
     ) -> Result<FetchOutcome, String> {
+        if !cfg.check_robots_txt {
+            return Err("check_robots_txt=false is forbidden for network requests".into());
+        }
         prepare_public(&mut cfg, tenant);
         screen_public_url(url).await?;
         if self.frontier.is_distributed() {
@@ -218,6 +221,9 @@ impl CrawlService {
         idempotency_key: Option<String>,
         webhook_url: Option<String>,
     ) -> Result<AdmitOutcome, String> {
+        if !cfg.check_robots_txt {
+            return Err("check_robots_txt=false is forbidden for network requests".into());
+        }
         prepare_public(&mut cfg, tenant);
         if urls.is_empty() {
             return Err("crawl needs a url".into());
@@ -1163,6 +1169,23 @@ impl CrawlService {
         cfg: &CrawlerRunConfig,
         mut result: CrawlResult,
     ) -> CrawlResult {
+        if result
+            .policy
+            .as_ref()
+            .is_some_and(|p| p.saving_mode != crawl4rs_core::SavingMode::Full)
+        {
+            if let Some(change) = &cfg.change {
+                let _ = self
+                    .blobs
+                    .delete(&change_key(
+                        tenant,
+                        &result.url,
+                        &change.tag.clone().unwrap_or_default(),
+                    ))
+                    .await;
+            }
+            return result;
+        }
         if let Some(change) = &cfg.change {
             result.change = self.remember_change(tenant, &result, change).await;
         }
@@ -1225,14 +1248,9 @@ impl CrawlService {
         let Some(origin) = origin_of(page_url) else {
             return;
         };
-        let fetcher = Arc::clone(&self.crawler.pipeline().http);
-        let urls = crawl4rs::seed_sitemaps(
-            fetcher.as_ref(),
-            &origin,
-            &self.crawler.pipeline().default_user_agent,
-        )
-        .await
-        .unwrap_or_default();
+        let urls = crawl4rs::seed_sitemaps(self.crawler.pipeline(), &origin, &spec.config)
+            .await
+            .unwrap_or_default();
         let urls: Vec<String> = urls
             .into_iter()
             .filter_map(|url| canonical_http_url(&url))
@@ -1275,11 +1293,13 @@ impl CrawlService {
         let mut links = Vec::new();
         if sitemap != SitemapMode::Skip {
             if let Some(origin) = origin_of(url) {
-                let fetcher = Arc::clone(&self.crawler.pipeline().http);
                 if let Ok(found) = crawl4rs::seed_sitemaps(
-                    fetcher.as_ref(),
+                    self.crawler.pipeline(),
                     &origin,
-                    &self.crawler.pipeline().default_user_agent,
+                    &CrawlerRunConfig {
+                        public_only: true,
+                        ..Default::default()
+                    },
                 )
                 .await
                 {
@@ -1632,7 +1652,6 @@ fn crawl_page_cap(urls: &[String], cfg: &CrawlerRunConfig) -> Result<u64, String
 
 pub fn prepare_public(cfg: &mut CrawlerRunConfig, tenant: &str) {
     cfg.public_only = true;
-    cfg.check_robots_txt = true;
     cfg.cache_scope = cache_scope_for(tenant, cfg);
 }
 

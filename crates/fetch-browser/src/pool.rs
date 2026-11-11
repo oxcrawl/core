@@ -174,6 +174,13 @@ impl BrowserPool {
             waiter.await;
         };
         let page = session.go(req).await;
+        // Guarded sessions are disposable: no background page, cookies, storage,
+        // or pending authorization survives completion or a failed crawl.
+        if req.network_policy.is_some() {
+            drop(session);
+            self.returned.notify_waiters();
+            return page;
+        }
         let mut inner = self.inner.lock().await;
         inner.slots.insert(
             id,

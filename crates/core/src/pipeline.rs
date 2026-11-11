@@ -16,6 +16,35 @@ const RETRY_BACKOFF: Duration = Duration::from_millis(200);
 impl Pipeline {
     /// Single page. Deep crawl and adaptive crawl sit above this.
     pub async fn arun(&self, url: &str, cfg: &CrawlerRunConfig) -> CrawlResult {
+        let mut result = match tokio::time::timeout(cfg.timeout(), self.arun_inner(url, cfg)).await
+        {
+            Ok(result) => result,
+            Err(_) => CrawlResult::failure(
+                url,
+                "task timeout while waiting for policy or response; retry later",
+            ),
+        };
+        if result.policy.is_none() {
+            result.policy = Some(crate::PolicyDecision {
+                allowed: result.success,
+                reason: if result.error_message.is_empty() {
+                    "local content".into()
+                } else {
+                    result.error_message.clone()
+                },
+                sources: vec![url.into()],
+                checked_at: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs(),
+                purpose: cfg.content_purpose,
+                saving_mode: cfg.saving_mode,
+                signals: crate::ContentSignals::default(),
+            });
+        }
+        result
+    }
+    async fn arun_inner(&self, url: &str, cfg: &CrawlerRunConfig) -> CrawlResult {
         let started = Instant::now();
         if cfg.public_only {
             if let Err(reason) = crate::public::screen_public_url(url).await {
@@ -56,6 +85,7 @@ impl Pipeline {
                 .finish(url, cfg, page, started, CacheStatus::Bypassed)
                 .await;
         }
+        let cache_key = crate::public::cache_key(&cfg.cache_scope, url);
         let parsed = match Url::parse(url) {
             Ok(u) => u,
             Err(err) => return CrawlResult::failure(url, format!("invalid url: {err}")),
@@ -66,66 +96,199 @@ impl Pipeline {
         {
             return CrawlResult::failure(url, "host_rps must be a finite positive number");
         }
-        let publisher_authorized = self.robots.publisher_authorized(url);
-        let ua = cfg.user_agent_or(&self.default_user_agent);
+        if !cfg.check_robots_txt && !cfg.lockdown {
+            return CrawlResult::failure(
+                url,
+                "check_robots_txt=false is forbidden for network requests",
+            );
+        }
+        if cfg
+            .headers
+            .iter()
+            .chain(self.browser_config.headers.iter())
+            .any(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
+        {
+            return CrawlResult::failure(
+                url,
+                "set crawler identity through user_agent, not headers",
+            );
+        }
+        if cfg
+            .user_agent
+            .as_deref()
+            .is_some_and(|ua| ua != self.default_user_agent)
+        {
+            return CrawlResult::failure(
+                url,
+                "per-request identity changes are forbidden; configure a stable crawler user agent",
+            );
+        }
+        if !cfg.lockdown {
+            if let Err(e) = crate::validate_network_config(self, cfg) {
+                return CrawlResult::failure(url, e.to_string());
+            }
+        }
+        for site in self.site_policies.iter().chain(cfg.site_policies.iter()) {
+            if site.prohibited && crate::prefix_matches(&site.url_prefix, url) {
+                return CrawlResult::failure(url, "site policy prohibits automated collection");
+            }
+        }
+        if !cfg.lockdown {
+            match self
+                .robots
+                .allowed_public(url, &self.default_user_agent, cfg.public_only)
+                .await
+            {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.cache.remove(&cache_key).await;
+                    let mut r = CrawlResult::failure(url, "Access denied by robots.txt");
+                    r.status_code = Some(403);
+                    return r;
+                }
+                Err(e) => {
+                    let mut r = CrawlResult::failure(
+                        url,
+                        format!("robots.txt verification unavailable: {e}"),
+                    );
+                    r.status_code = Some(503);
+                    return r;
+                }
+            }
+        }
+        let current_decision = if cfg.lockdown {
+            None
+        } else {
+            match self.content_decision(url, cfg, &[]).await {
+                Ok(d) => Some(d),
+                Err(e) => {
+                    self.cache.remove(&cache_key).await;
+                    return CrawlResult::failure(url, e.to_string());
+                }
+            }
+        };
 
-        let cache_key = crate::public::cache_key(&cfg.cache_scope, url);
         if cfg.lockdown || cfg.cache_mode.reads() {
             if let Some(mut hit) = self.cache.lookup(&cache_key).await {
-                let fresh = crate::content::cache_is_fresh(
-                    cfg.max_age_ms,
-                    hit.fetched_at,
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|elapsed| elapsed.as_secs() as i64)
-                        .unwrap_or(0),
-                );
-                if fresh {
-                    if !cfg.cache_scope.is_empty() {
-                        hit.result.url = url.to_string();
-                    }
-                    if cfg.screenshot && hit.result.screenshot.is_none() && !cfg.lockdown {
-                        debug!(url, "cache miss because screenshot was requested");
-                    } else if cfg.pdf && hit.result.pdf.is_none() && !cfg.lockdown {
-                        debug!(url, "cache miss because pdf was requested");
-                    } else if cfg.check_cache_freshness && !cfg.lockdown {
-                        match self.revalidate(url, cfg, &hit).await {
-                            Revalidate::Fresh(mut result) => {
-                                result.cache_status = CacheStatus::HitValidated;
-                                result.fetch_us = started.elapsed().as_micros();
-                                return result;
-                            }
-                            Revalidate::Stale(page) => {
-                                return self
-                                    .finish(url, cfg, page, started, CacheStatus::Miss)
-                                    .await;
+                if cfg.saving_mode != crate::SavingMode::Full
+                    || hit.result.policy.as_ref().is_none_or(|p| !p.allowed)
+                    || current_decision
+                        .as_ref()
+                        .is_some_and(|d| d.saving_mode != crate::SavingMode::Full)
+                    || hit.result.policy.as_ref().is_some_and(|d| {
+                        d.saving_mode != crate::SavingMode::Full || d.purpose != cfg.content_purpose
+                    })
+                {
+                    self.cache.remove(&cache_key).await;
+                } else {
+                    if !cfg.lockdown {
+                        let target = if hit.result.final_url.is_empty() {
+                            url
+                        } else {
+                            &hit.result.final_url
+                        };
+                        if self
+                            .site_policies
+                            .iter()
+                            .chain(cfg.site_policies.iter())
+                            .any(|s| s.prohibited && crate::prefix_matches(&s.url_prefix, target))
+                        {
+                            self.cache.remove(&cache_key).await;
+                            return CrawlResult::failure(
+                                url,
+                                "cached destination prohibited by site policy",
+                            );
+                        }
+                        match self
+                            .robots
+                            .allowed_public(target, &self.default_user_agent, cfg.public_only)
+                            .await
+                        {
+                            Ok(true) => {}
+                            _ => {
+                                self.cache.remove(&cache_key).await;
+                                return CrawlResult::failure(
+                                    url,
+                                    "cached destination robots policy denied or unavailable",
+                                );
                             }
                         }
-                    } else if matches!(cfg.fetch_mode, FetchMode::Auto)
-                        && (looks_like_shell(hit.result.html.as_bytes())
-                            || (hit.result.html.is_empty()
-                                && hit.result.markdown.raw.chars().count() < 400))
-                    {
-                        // Stale HTTP shells must not short-circuit Auto hydrate.
-                        // Empty html here means the body blob was missing; short
-                        // markdown alone is enough to refetch under Auto.
-                        debug!(url, "cache hit ignored; Auto JS hydrate shell");
-                    } else {
-                        let mut result = hit.result;
-                        result.cache_status = CacheStatus::Hit;
-                        result.fetch_us = started.elapsed().as_micros();
-                        return result;
+                        let decision = match self
+                            .content_decision(target, cfg, &hit.result.response_headers)
+                            .await
+                        {
+                            Ok(d) => d,
+                            Err(e) => {
+                                self.cache.remove(&cache_key).await;
+                                return CrawlResult::failure(url, e.to_string());
+                            }
+                        };
+                        if decision.saving_mode != crate::SavingMode::Full {
+                            self.cache.remove(&cache_key).await;
+                            crate::restrict_result(&mut hit.result, decision);
+                            hit.result.cache_status = CacheStatus::Hit;
+                            return hit.result;
+                        }
+                        hit.result.policy = Some(decision);
+                    }
+                    let fresh = crate::content::cache_is_fresh(
+                        cfg.max_age_ms,
+                        hit.fetched_at,
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|elapsed| elapsed.as_secs() as i64)
+                            .unwrap_or(0),
+                    );
+                    if fresh {
+                        if !cfg.cache_scope.is_empty() {
+                            hit.result.url = url.to_string();
+                        }
+                        if cfg.screenshot && hit.result.screenshot.is_none() && !cfg.lockdown {
+                            debug!(url, "cache miss because screenshot was requested");
+                        } else if cfg.pdf && hit.result.pdf.is_none() && !cfg.lockdown {
+                            debug!(url, "cache miss because pdf was requested");
+                        } else if cfg.check_cache_freshness && !cfg.lockdown {
+                            match self.revalidate(url, cfg, &hit).await {
+                                Revalidate::Fresh(mut result) => {
+                                    result.cache_status = CacheStatus::HitValidated;
+                                    result.fetch_us = started.elapsed().as_micros();
+                                    return result;
+                                }
+                                Revalidate::Stale(page) => {
+                                    return self
+                                        .finish(url, cfg, page, started, CacheStatus::Miss)
+                                        .await;
+                                }
+                            }
+                        } else if matches!(cfg.fetch_mode, FetchMode::Auto)
+                            && (looks_like_shell(hit.result.html.as_bytes())
+                                || (hit.result.html.is_empty()
+                                    && hit.result.markdown.raw.chars().count() < 400))
+                        {
+                            // Stale HTTP shells must not short-circuit Auto hydrate.
+                            // Empty html here means the body blob was missing; short
+                            // markdown alone is enough to refetch under Auto.
+                            debug!(url, "cache hit ignored; Auto JS hydrate shell");
+                        } else {
+                            let mut result = hit.result;
+                            result.cache_status = CacheStatus::Hit;
+                            result.fetch_us = started.elapsed().as_micros();
+                            return result;
+                        }
                     }
                 }
             }
             if cfg.lockdown {
-                return CrawlResult::failure(url, "lockdown cache miss");
+                return CrawlResult::failure(
+                    url,
+                    "lockdown cache miss or cache lacks compliant policy metadata",
+                );
             }
         } else if matches!(cfg.cache_mode, CacheMode::Bypass | CacheMode::Disabled) {
             // Fresh network read. Nothing is written unless the mode says so.
         }
 
-        let host = parsed.host_str().unwrap_or("").to_string();
+        let host = parsed.origin().ascii_serialization();
         if let Some(remaining) = self.host_pace.restriction_wait(&host) {
             let mut result = CrawlResult::failure(
                 url,
@@ -139,42 +302,7 @@ impl Pipeline {
             return result;
         }
 
-        if cfg.check_robots_txt && parsed.scheme().starts_with("http") && !publisher_authorized {
-            match self.robots.allowed(url, ua).await {
-                Ok(false) => {
-                    let mut result = CrawlResult::failure(url, "Access denied by robots.txt");
-                    result.status_code = Some(403);
-                    result.cache_status = CacheStatus::Bypassed;
-                    return result;
-                }
-                Err(err) => {
-                    let mut result = CrawlResult::failure(
-                        url,
-                        format!("robots.txt verification unavailable: {err}"),
-                    );
-                    result.status_code = Some(503);
-                    result.cache_status = CacheStatus::Bypassed;
-                    return result;
-                }
-                Ok(true) => {}
-            }
-            // `allowed` loads robots.txt into the policy cache. Reserve the
-            // host's next slot only after that succeeds, so its Crawl-delay
-            // and Request-rate apply to this and all concurrent requests.
-            let delay = self.robots.pace(url, ua).await;
-            if !delay.is_zero() {
-                tokio::time::sleep(delay).await;
-            }
-        }
-
-        // Politeness waits on the host queue. It must not hold a global
-        // in-flight permit, or a slow host stalls every other origin.
-        let host_rps = if publisher_authorized {
-            Some(cfg.host_rps.unwrap_or(1.0).min(1.0))
-        } else {
-            cfg.host_rps
-        };
-        self.limiter.acquire_at(&host, host_rps).await;
+        // Every actual attempt is authorized and paced in dispatch, including redirects.
         self.memory.enter().await;
         let permit = MemoryPermit(Arc::clone(&self.memory));
         let fetched = self.fetch_with_retries(url, cfg).await;
@@ -182,7 +310,16 @@ impl Pipeline {
             Ok(page) if self.local_browser => self.recover_unusable(url, cfg, page).await,
             Ok(page) if escalate_without_local_browser(cfg, &page) => {
                 drop(permit);
-                return browser_handoff(url, page, started);
+                let decision = match self
+                    .content_decision(&page.final_url, cfg, &page.headers)
+                    .await
+                {
+                    Ok(d) => d,
+                    Err(e) => return CrawlResult::failure(url, e.to_string()),
+                };
+                let mut result = browser_handoff(url, page, started);
+                crate::restrict_result(&mut result, decision);
+                return result;
             }
             other => other,
         };
@@ -317,18 +454,38 @@ impl Pipeline {
         }
         match self.fetch_with_retries(url, &cfg).await {
             Ok(page) if page.status == 304 => {
-                self.cache
-                    .touch(
-                        url,
-                        hit.etag.clone(),
-                        hit.last_modified.clone(),
-                        hit.head_fingerprint,
-                    )
-                    .await;
-                Revalidate::Fresh(hit.result.clone())
+                let mut result = hit.result.clone();
+                let mut headers = result.response_headers.clone();
+                headers.extend(page.headers.clone());
+                let decision = match self.content_decision(&page.final_url, &cfg, &headers).await {
+                    Ok(d) => d,
+                    Err(e) => {
+                        self.cache
+                            .remove(&crate::public::cache_key(&cfg.cache_scope, url))
+                            .await;
+                        return Revalidate::Fresh(CrawlResult::failure(url, e.to_string()));
+                    }
+                };
+                if decision.saving_mode != crate::SavingMode::Full {
+                    self.cache
+                        .remove(&crate::public::cache_key(&cfg.cache_scope, url))
+                        .await;
+                    crate::restrict_result(&mut result, decision);
+                } else {
+                    result.policy = Some(decision);
+                    self.cache
+                        .touch(
+                            &crate::public::cache_key(&cfg.cache_scope, url),
+                            hit.etag.clone(),
+                            hit.last_modified.clone(),
+                            hit.head_fingerprint,
+                        )
+                        .await;
+                }
+                Revalidate::Fresh(result)
             }
             Ok(page) => Revalidate::Stale(page),
-            Err(_) => Revalidate::Fresh(hit.result.clone()),
+            Err(err) => Revalidate::Fresh(CrawlResult::failure(url, err.to_string())),
         }
     }
 
@@ -357,8 +514,12 @@ impl Pipeline {
             if attempt >= cap {
                 break;
             }
-            self.host_pace.wait(&host).await;
-            match self.fetch_once(url, cfg, proxy.clone()).await {
+            if self.host_pace.remaining(&host) > cfg.timeout() {
+                return Err(CrawlError::Other(
+                    "policy wait exceeds task timeout; retry later".into(),
+                ));
+            }
+            match self.fetch_network(url, cfg, proxy.clone()).await {
                 Ok(page) => {
                     let limited = matches!(page.status, 429 | 503);
                     if limited {
@@ -391,6 +552,11 @@ impl Pipeline {
                     }
                     return Ok(page);
                 }
+                Err(
+                    err @ (CrawlError::PolicyDenied(_)
+                    | CrawlError::RobotsDenied(_)
+                    | CrawlError::RobotsUnavailable(_)),
+                ) => return Err(err),
                 Err(err) => {
                     last_err = err;
                     let configured = attempt + 1 < attempts;
@@ -409,7 +575,20 @@ impl Pipeline {
         Err(last_err)
     }
 
-    async fn fetch_once(
+    pub async fn fetch_network(
+        &self,
+        url: &str,
+        cfg: &CrawlerRunConfig,
+        proxy: Option<crate::config::ProxyConfig>,
+    ) -> Result<FetchedPage, CrawlError> {
+        crate::validate_network_config(self, cfg)?;
+        tokio::time::timeout(cfg.timeout(), self.fetch_network_inner(url, cfg, proxy))
+            .await
+            .map_err(|_| {
+                CrawlError::PolicyDenied("network task deadline exceeded; retry later".into())
+            })?
+    }
+    async fn fetch_network_inner(
         &self,
         url: &str,
         cfg: &CrawlerRunConfig,
@@ -417,11 +596,26 @@ impl Pipeline {
     ) -> Result<FetchedPage, CrawlError> {
         let mut req = FetchRequest::from_run(url, cfg, &self.browser_config);
         req.proxy = proxy.or(req.proxy);
+        req.follow_redirects = false;
         req.hooks = Some(crate::config::SharedHooks(self.hooks.clone()));
+        req.network_policy = Some(self.network_policy(cfg));
         let mut current = req.url.clone();
+        let mut signals = crate::ContentSignals::default();
         for _hop in 0..5 {
             req.url = current.clone();
-            let page = self.dispatch(&req, cfg.fetch_mode).await?;
+            let mut page = self.dispatch(&req, cfg.fetch_mode).await?;
+            if access_restriction_reason(page.status, &page.headers, &page.body).is_some() {
+                return Ok(page);
+            }
+            let decision = self.content_decision(&current, cfg, &page.headers).await?;
+            signals.merge(&decision.signals);
+            if !signals.permits(cfg.content_purpose) {
+                return Err(CrawlError::PolicyDenied(
+                    "redirect content purpose denied".into(),
+                ));
+            }
+            page.headers
+                .push(("content-signal".into(), signals.header()));
             let next = crate::model::redirect_location(page.status, &page.headers, &current)
                 .or_else(|| html_redirect_location(page.status, &page.body, &current));
             if let Some(next) = next {
@@ -452,12 +646,24 @@ impl Pipeline {
         let shell = !text_response(&page) && looks_like_shell(&page.body);
         let restricted =
             access_restriction_reason(page.status, &page.headers, &page.body).is_some();
-        if recover && !restricted && page.pdf.is_none() && shell {
+        if recover
+            && (200..300).contains(&page.status)
+            && !restricted
+            && page.pdf.is_none()
+            && shell
+        {
             let mut rendered = FetchRequest::from_run(url, cfg, &self.browser_config);
+            rendered.network_policy = Some(self.network_policy(cfg));
             rendered.url = page.final_url.clone();
             rendered.remove_overlay_elements = true;
             rendered.recovery_scroll = !rendered.scan_full_page;
-            if let Ok(next) = self.browser.fetch(rendered).await {
+            if let Ok(mut next) = self.browser.fetch(rendered).await {
+                next.headers.extend(
+                    page.headers
+                        .iter()
+                        .filter(|(k, _)| k.eq_ignore_ascii_case("content-signal"))
+                        .cloned(),
+                );
                 let usable = next.pdf.as_ref().is_some_and(|bytes| !bytes.is_empty())
                     || block_reason(next.status, &next.body).is_none();
                 if usable {
@@ -473,11 +679,21 @@ impl Pipeline {
         req: &FetchRequest,
         mode: FetchMode,
     ) -> Result<FetchedPage, CrawlError> {
-        match mode {
-            FetchMode::Http => self.http.fetch(req.clone()).await,
-            FetchMode::Browser => self.browser.fetch(req.clone()).await,
-            FetchMode::Auto => self.http.fetch(req.clone()).await,
+        if matches!(mode, FetchMode::Browser) {
+            return self.browser.fetch(req.clone()).await;
         }
+        let policy = req
+            .network_policy
+            .as_ref()
+            .ok_or_else(|| CrawlError::Other("network policy missing".into()))?;
+        let _lease = policy.0.before(&req.url).await?;
+        let result = self.http.fetch(req.clone()).await;
+        if let Ok(page) = &result {
+            policy
+                .0
+                .after(&req.url, page.status, &page.headers, &page.body);
+        }
+        result
     }
 
     async fn finish(
@@ -488,6 +704,18 @@ impl Pipeline {
         started: Instant,
         cache_status: CacheStatus,
     ) -> CrawlResult {
+        if let Some(reason) = access_restriction_reason(page.status, &page.headers, &page.body) {
+            let mut result = CrawlResult::failure(url, reason);
+            result.status_code = Some(page.status);
+            return result;
+        }
+        let decision = match self
+            .content_decision(&page.final_url, cfg, &page.headers)
+            .await
+        {
+            Ok(d) => d,
+            Err(e) => return CrawlResult::failure(url, e.to_string()),
+        };
         let fetch_us = started.elapsed().as_micros();
         let process_started = Instant::now();
         let (decoded_html, mut quality) = decode_page(&page);
@@ -509,6 +737,10 @@ impl Pipeline {
                 result.status_code = Some(page.status);
                 result.final_url = page.final_url.clone();
                 result.response_headers = page.headers.clone();
+                if decision.saving_mode != crate::SavingMode::Full {
+                    result.error_message = "restricted document could not be processed".into();
+                    crate::restrict_result(&mut result, decision);
+                }
                 return result;
             }
         };
@@ -534,14 +766,24 @@ impl Pipeline {
                 result.fetch_us = fetch_us;
                 result.status_code = Some(page.status);
                 result.final_url = page.final_url.clone();
-                result.html = html;
+                if decision.saving_mode == crate::SavingMode::Full {
+                    result.html = html;
+                }
                 result.response_headers = page.headers.clone();
+                if decision.saving_mode != crate::SavingMode::Full {
+                    result.error_message = "restricted document could not be processed".into();
+                    crate::restrict_result(&mut result, decision);
+                }
                 return result;
             }
         };
-        let extracted = match self.extract.extract(&processed, &html, cfg).await {
-            Ok(value) => value,
-            Err(err) => Some(serde_json::json!({"error": err.to_string()})),
+        let extracted = if decision.saving_mode != crate::SavingMode::Full {
+            None
+        } else {
+            match self.extract.extract(&processed, &html, cfg).await {
+                Ok(value) => value,
+                Err(err) => Some(serde_json::json!({"error": err.to_string()})),
+            }
         };
         let process_us = process_started.elapsed().as_micros();
         let etag = page.header("etag").map(|s| s.to_string());
@@ -572,6 +814,7 @@ impl Pipeline {
             }
         }
         let mut result = CrawlResult {
+            policy: Some(decision.clone()),
             content_quality: Some(quality),
             url: url.to_string(),
             final_url: page.final_url,
@@ -646,6 +889,13 @@ impl Pipeline {
                 result.error_message.clear();
             }
         }
+        if decision.saving_mode != crate::SavingMode::Full {
+            self.cache
+                .remove(&crate::public::cache_key(&cfg.cache_scope, url))
+                .await;
+            crate::restrict_result(&mut result, decision);
+            return result;
+        }
         let source_html = result.html.clone();
         crate::content::decorate_result(&mut result, cfg, &source_html);
         crate::content::lift_llm(&mut result);
@@ -687,7 +937,7 @@ enum Revalidate {
 /// HTTP workers have no Chromium. A JavaScript shell is queued for the browser
 /// deployment; access challenges are reported directly. Rate limits stay on HTTP.
 fn escalate_without_local_browser(cfg: &CrawlerRunConfig, page: &FetchedPage) -> bool {
-    if !matches!(cfg.fetch_mode, FetchMode::Auto) || page.status == 429 || text_response(page) {
+    if !matches!(cfg.fetch_mode, FetchMode::Auto) || page.status >= 400 || text_response(page) {
         return false;
     }
     if page.pdf.as_ref().is_some_and(|bytes| !bytes.is_empty()) {
@@ -734,29 +984,69 @@ impl Drop for MemoryPermit {
 fn host_of(url: &str) -> String {
     Url::parse(url)
         .ok()
-        .and_then(|parsed| parsed.host_str().map(|host| host.to_string()))
+        .map(|parsed| parsed.origin().ascii_serialization())
         .unwrap_or_default()
 }
 
 const MAX_STATUS_BACKOFF: Duration = Duration::from_secs(8);
-const MAX_RETRY_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 const BASE_STATUS_BACKOFF: Duration = Duration::from_millis(200);
 const ACCESS_RESTRICTION_COOLDOWN: Duration = Duration::from_secs(30 * 60);
 
 impl HostPace {
-    pub(crate) async fn wait(&self, host: &str) {
-        let until = {
-            let guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
-            guard.get(host).map(|pace| pace.until)
+    /// The sole raw-network exception is retrieval of the robots policy itself.
+    /// It shares the same origin slot, cooldown and minimum interval as content.
+    pub async fn robots_slot(
+        &self,
+        url: &str,
+    ) -> Result<tokio::sync::OwnedMutexGuard<Instant>, CrawlError> {
+        let key = crate::origin(url)?;
+        let gate = {
+            let mut gates = self.gates.lock().await;
+            gates
+                .entry(key.clone())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(Instant::now())))
+                .clone()
         };
-        if let Some(until) = until {
-            let now = Instant::now();
-            if until > now {
-                tokio::time::sleep(until - now).await;
-            }
+        let mut guard = gate.lock_owned().await;
+        if self.restriction_wait(&key).is_some() {
+            return Err(CrawlError::Other(
+                "origin access restriction cooldown".into(),
+            ));
+        }
+        let wait = guard
+            .saturating_duration_since(Instant::now())
+            .max(self.remaining(&key));
+        if wait > Duration::from_secs(10) {
+            return Err(CrawlError::RobotsUnavailable(
+                "policy wait exceeds robots timeout".into(),
+            ));
+        }
+        tokio::time::sleep(wait).await;
+        *guard = Instant::now() + Duration::from_secs(1);
+        Ok(guard)
+    }
+    pub fn robots_response(
+        &self,
+        url: &str,
+        status: u16,
+        headers: &[(String, String)],
+        body: &[u8],
+    ) {
+        let Ok(key) = crate::origin(url) else { return };
+        if access_restriction_reason(status, headers, body).is_some() {
+            self.restrict(&key)
+        } else if matches!(status, 429 | 503) {
+            self.press(&key, headers)
         }
     }
-
+    pub(crate) fn remaining(&self, host: &str) -> Duration {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(host)
+            .map(|p| p.until.saturating_duration_since(Instant::now()))
+            .unwrap_or_default()
+    }
     pub(crate) fn press(&self, host: &str, headers: &[(String, String)]) {
         if host.is_empty() {
             return;
@@ -768,7 +1058,9 @@ impl HostPace {
             host.to_string(),
             HostDelay {
                 delay,
-                until: Instant::now() + delay,
+                until: Instant::now()
+                    .checked_add(delay)
+                    .unwrap_or_else(|| Instant::now() + Duration::from_secs(100 * 365 * 86400)),
                 restricted: false,
             },
         );
@@ -869,14 +1161,10 @@ fn retry_after_delay(headers: &[(String, String)], now: std::time::SystemTime) -
         return None;
     }
     if let Ok(seconds) = value.parse::<u64>() {
-        return Some(Duration::from_secs(seconds).min(MAX_RETRY_AFTER));
+        return Some(Duration::from_secs(seconds));
     }
     let when = http_date(value)?;
-    Some(
-        when.duration_since(now)
-            .unwrap_or(Duration::ZERO)
-            .min(MAX_RETRY_AFTER),
-    )
+    Some(when.duration_since(now).unwrap_or(Duration::ZERO))
 }
 
 /// IMF-fixdate, the form `Retry-After` uses for an absolute time.
@@ -1075,7 +1363,7 @@ mod tests {
     use std::time::UNIX_EPOCH;
 
     #[test]
-    fn retry_after_seconds_and_http_date_are_capped() {
+    fn retry_after_seconds_and_http_date_are_not_shortened() {
         let seconds = vec![("Retry-After".into(), "2".into())];
         assert_eq!(
             retry_after_delay(&seconds, UNIX_EPOCH),
@@ -1085,6 +1373,10 @@ mod tests {
         assert_eq!(
             retry_after_delay(&huge, UNIX_EPOCH),
             Some(Duration::from_secs(120))
+        );
+        assert_eq!(
+            retry_after_delay(&[("Retry-After".into(), "172800".into())], UNIX_EPOCH),
+            Some(Duration::from_secs(172800))
         );
         let date = vec![("Retry-After".into(), "Sun, 06 Nov 1994 08:49:37 GMT".into())];
         let stamp = http_date("Sun, 06 Nov 1994 08:49:37 GMT").unwrap();

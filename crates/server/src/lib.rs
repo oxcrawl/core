@@ -56,6 +56,7 @@ mod tests {
 
     fn pipeline_over(fetch: Arc<dyn Fetcher>) -> Pipeline {
         Pipeline {
+            site_policies: Arc::new(Vec::new()),
             http: fetch.clone(),
             browser: fetch,
             cache: Arc::new(NullCache),
@@ -185,7 +186,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_slow_page_does_not_hold_back_the_rest_of_the_lane() {
+    async fn a_slow_origin_does_not_hold_back_other_origins() {
         let dir = tempfile::tempdir().unwrap();
         let jobs =
             Arc::new(crawl4rs_control::SqliteJobs::open(dir.path().join("jobs.sqlite")).unwrap());
@@ -206,7 +207,7 @@ mod tests {
             None,
         ));
         let mut urls = vec!["https://example.com/slow".to_string()];
-        urls.extend((0..40).map(|n| format!("https://example.com/fast/{n}")));
+        urls.extend((0..40).map(|n| format!("https://example.com:{}/fast/{n}", 5000 + n)));
         let crawl_id = match service
             .admit("acme", urls, CrawlerRunConfig::default(), None, None)
             .await
@@ -226,8 +227,27 @@ mod tests {
             );
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
-        let progress = service.progress(&crawl_id).await.unwrap().unwrap();
-        assert_eq!(progress.remaining, 1, "slow page is still in flight");
+        // Recording precedes sitemap discovery and item acknowledgement.
+        loop {
+            let progress = service.progress(&crawl_id).await.unwrap().unwrap();
+            if progress.remaining <= 1 {
+                assert_eq!(progress.remaining, 1, "slow page is still in flight");
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "fast origins did not finish their metadata requests"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(
+            service
+                .pages(&crawl_id, 0, 100)
+                .await
+                .unwrap()
+                .iter()
+                .all(|p| p.body["card"]["success"].as_bool() == Some(true))
+        );
         stop.send(true).unwrap();
         drain.abort();
     }

@@ -51,7 +51,7 @@ async def live_once(crawler, item):
     kind = item["kind"]
     needle = item["needle"]
     prefix = item.get("final_prefix") or ""
-    robots = bool(item.get("robots", False))
+    robots = True
     try:
         if kind == "batch":
             cfg = run_config(robots=robots, timeout_ms=20000)
@@ -109,10 +109,10 @@ def final_url(page):
     return page.url or ""
 
 
-def run_config(deep=False, expect_pages=1, robots=False, timeout_ms=15000):
+def run_config(deep=False, expect_pages=1, robots=True, timeout_ms=15000):
     kwargs = dict(
         cache_mode=CacheMode.BYPASS,
-        check_robots_txt=robots,
+        check_robots_txt=True,
         verbose=False,
         delay_before_return_html=0,
         mean_delay=0,

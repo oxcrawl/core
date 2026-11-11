@@ -255,7 +255,7 @@ async fn compare() {
 fn run_cfg(ua: &str) -> CrawlerRunConfig {
     CrawlerRunConfig {
         cache_mode: CacheMode::Bypass,
-        check_robots_txt: false,
+        check_robots_txt: true,
         fetch_mode: FetchMode::Http,
         word_count_threshold: 0,
         semaphore_count: CONCURRENCY,

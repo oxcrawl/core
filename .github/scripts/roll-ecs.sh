@@ -109,11 +109,7 @@ aws ecs describe-task-definition \
           then .image = $image
             | .environment = (
                 (.environment // [])
-                | map(select(.name != "CRAWL4RS_ROBOTS_AUTHORIZED_URL_PREFIXES"))
-                + [{
-                    name: "CRAWL4RS_ROBOTS_AUTHORIZED_URL_PREFIXES",
-                    value: "https://9to5linux.com/"
-                  }]
+                | map(select(.name != "CRAWL4RS_ROBOTS_AUTHORIZED_URL_PREFIXES" and .name != "OXCRAWL_ROBOTS_AUTHORIZED_URL_PREFIXES"))
               )
           else .
           end

@@ -22,6 +22,9 @@ const MULTI_SUFFIXES: &[&str] = &[
 /// Short page the agent reads. HTML and binaries stay behind handles.
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct PageCard {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Object)]
+    pub policy: Option<crate::PolicyDecision>,
     pub url: String,
     pub final_url: String,
     pub title: String,
@@ -38,6 +41,9 @@ pub struct PageCard {
 /// Full markdown plus handles for bodies stored outside the JSON response.
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct PageDocument {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Object)]
+    pub policy: Option<crate::PolicyDecision>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content_quality: Option<crate::ContentQuality>,
     pub card: PageCard,
@@ -86,6 +92,7 @@ impl PageCard {
     pub fn from_result(result: &CrawlResult) -> Self {
         let markdown = truncate_chars(&result.markdown.raw, CARD_MARKDOWN_CHARS);
         Self {
+            policy: result.policy.clone(),
             url: result.url.clone(),
             final_url: if result.final_url.is_empty() {
                 result.url.clone()
@@ -133,6 +140,7 @@ impl PageDocument {
             Vec::new()
         };
         Self {
+            policy: result.policy.clone(),
             card: PageCard::from_result(result),
             content_quality: result.content_quality.clone(),
             markdown: result.markdown.raw.clone(),

@@ -1,24 +1,34 @@
-use crawl4rs_core::{CrawlError, FetchRequest, Fetcher};
+use crawl4rs_core::{CrawlError, CrawlerRunConfig, Pipeline};
 use memchr::memmem::find;
-use std::time::Duration;
 
 pub async fn seed_sitemaps(
-    fetcher: &dyn Fetcher,
+    pipeline: &Pipeline,
     origin: &str,
-    user_agent: &str,
+    config: &CrawlerRunConfig,
 ) -> Result<Vec<String>, CrawlError> {
-    let robots = fetch_text(fetcher, &format!("{origin}/robots.txt"), user_agent)
-        .await
-        .unwrap_or_default();
-    let mut maps = Vec::new();
-    for line in robots.lines() {
-        let line = line.trim();
-        if let Some(rest) = line.split_once(':') {
-            if rest.0.trim().eq_ignore_ascii_case("sitemap") {
-                maps.push(rest.1.trim().to_string());
-            }
-        }
+    tokio::time::timeout(
+        config.timeout(),
+        seed_sitemaps_inner(pipeline, origin, config),
+    )
+    .await
+    .map_err(|_| CrawlError::PolicyDenied("sitemap task deadline exceeded; retry later".into()))?
+}
+async fn seed_sitemaps_inner(
+    pipeline: &Pipeline,
+    origin: &str,
+    config: &CrawlerRunConfig,
+) -> Result<Vec<String>, CrawlError> {
+    crawl4rs_core::validate_network_config(pipeline, config)?;
+    if !config.check_robots_txt {
+        return Err(CrawlError::PolicyDenied(
+            "check_robots_txt=false is forbidden for sitemap discovery".into(),
+        ));
     }
+    let user_agent = config.user_agent_or(&pipeline.default_user_agent);
+    let mut maps = pipeline
+        .robots
+        .sitemaps(origin, user_agent, config.public_only)
+        .await?;
     if maps.is_empty() {
         maps.push(format!("{origin}/sitemap.xml"));
     }
@@ -26,12 +36,13 @@ pub async fn seed_sitemaps(
     let mut pending = maps;
     let mut seen = std::collections::HashSet::new();
     while let Some(map) = pending.pop() {
+        if seen.len() >= 100 || pending.len() > 1000 {
+            return Err(CrawlError::Other("sitemap discovery limit exceeded".into()));
+        }
         if !seen.insert(map.clone()) {
             continue;
         }
-        let body = fetch_text(fetcher, &map, user_agent)
-            .await
-            .unwrap_or_default();
+        let body = fetch_text(pipeline, &map, config).await?;
         let locs = extract_locs(&body);
         if body.to_ascii_lowercase().contains("<sitemapindex") {
             pending.extend(locs);
@@ -45,18 +56,23 @@ pub async fn seed_sitemaps(
 }
 
 async fn fetch_text(
-    fetcher: &dyn Fetcher,
+    pipeline: &Pipeline,
     url: &str,
-    user_agent: &str,
+    config: &CrawlerRunConfig,
 ) -> Result<String, CrawlError> {
-    let page = fetcher
-        .fetch(FetchRequest {
-            url: url.to_string(),
-            timeout: Duration::from_secs(15),
-            user_agent: user_agent.to_string(),
-            ..FetchRequest::default()
-        })
-        .await?;
+    if config.user_agent_or(&pipeline.default_user_agent) != pipeline.default_user_agent {
+        return Err(CrawlError::Other(
+            "sitemap identity must match crawler identity".into(),
+        ));
+    }
+    let mut cfg = config.clone();
+    cfg.fetch_mode = crawl4rs_core::FetchMode::Http;
+    cfg.method = "GET".into();
+    cfg.body = None;
+    let page = pipeline.fetch_network(url, &cfg, None).await?;
+    if !(200..300).contains(&page.status) {
+        return Err(CrawlError::fetch(format!("sitemap HTTP {}", page.status)));
+    }
     Ok(String::from_utf8_lossy(&page.body).into_owned())
 }
 

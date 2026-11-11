@@ -197,7 +197,7 @@ async fn books_shallow_https_deep_crawl() {
 }
 
 #[tokio::test]
-#[ignore = "requires publisher authorization and CRAWL4RS_ROBOTS_AUTHORIZED_URL_PREFIXES"]
+#[ignore = "requires publisher to allow this crawler in robots.txt"]
 async fn authorized_9to5linux_feed_over_https() {
     let (crawler, dir) = crawler("9to5linux");
     let mut cfg = http_cfg(None);
