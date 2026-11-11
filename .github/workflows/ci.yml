@@ -38,7 +38,10 @@ jobs:
           git fetch --no-tags --depth=1 origin "$BASE_SHA"
           python3 scripts/check-io-contract.py --baseline-ref "$BASE_SHA"
       - name: Check rollout shutdown configuration
-        run: python3 .github/scripts/test-rollout-optimization.py
+        run: |
+          python3 .github/scripts/test-rollout-optimization.py
+          python3 .github/scripts/test-independent-rollout.py
+          python3 deploy/aws/independent/test_topology.py
       - name: Use the local toolchain and caches
         run: |
           set -euo pipefail

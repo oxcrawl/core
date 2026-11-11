@@ -1,7 +1,10 @@
-name: Publish browser image
+name: Deploy browser
 
 # Select an existing tag as the workflow ref; the deploy role only trusts tags.
 on:
+  push:
+    tags:
+      - "**"
   workflow_dispatch:
 
 concurrency:
@@ -19,8 +22,10 @@ env:
 
 jobs:
   push:
-    runs-on: [self-hosted, crawl4rs]
-    timeout-minutes: 180
+    runs-on: [self-hosted, crawl4rs-release]
+    timeout-minutes: 60
+    outputs:
+      image: ${{ steps.image.outputs.image }}
     steps:
       - uses: actions/checkout@v7
       - name: Require complete io_uring migration before publishing
@@ -44,7 +49,8 @@ jobs:
           set -euo pipefail
           export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
           podman build --layers --format docker -f Dockerfile.browser -t "$ECR_REGISTRY/crawl4rs-browser:$GITHUB_REF_NAME" .
-      - name: Push browser image
+      - id: image
+        name: Push browser image
         run: |
           set -euo pipefail
           export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
@@ -52,3 +58,22 @@ jobs:
           aws ecr get-login-password --region "$AWS_REGION" \
             | podman login --username AWS --password-stdin "$ECR_REGISTRY"
           podman push "$ECR_REGISTRY/crawl4rs-browser:$GITHUB_REF_NAME"
+
+          digest=$(aws ecr describe-images --repository-name crawl4rs-browser --image-ids "imageTag=$GITHUB_REF_NAME" --query 'imageDetails[0].imageDigest' --output text)
+          echo "image=$ECR_REGISTRY/crawl4rs-browser@$digest" >> "$GITHUB_OUTPUT"
+  deploy:
+    needs: push
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      ECS_CLUSTER: crawl4rs
+      ECS_SERVICE: crawl4rs-browser
+      IMAGE: ${{ needs.push.outputs.image }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ env.ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: Update only the browser service
+        run: bash .github/scripts/roll-ecs.sh

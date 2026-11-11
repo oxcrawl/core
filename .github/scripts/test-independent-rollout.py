@@ -1,0 +1,60 @@
+import importlib.util
+from pathlib import Path
+import unittest
+from unittest.mock import patch
+
+spec = importlib.util.spec_from_file_location('roll', Path(__file__).with_name('roll-ecs.py'))
+roll = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(roll)
+IMAGE = 'registry/web@sha256:' + 'a' * 64
+
+class IndependentRolloutTest(unittest.TestCase):
+    def task(self):
+        return {'family': 'crawl4rs-web', 'taskDefinitionArn': 'old', 'revision': 1,
+                'containerDefinitions': [{'name': 'web', 'image': IMAGE,
+                                          'environment': [{'name': 'KEEP', 'value': 'yes'}]}]}
+
+    def state(self, arn='old'):
+        return {'status': 'ACTIVE', 'desiredCount': 1, 'runningCount': 1,
+                'pendingCount': 0, 'taskDefinition': arn,
+                'deployments': [{'status': 'PRIMARY', 'taskDefinition': arn, 'rolloutState': 'COMPLETED'}]}
+
+    def test_cannot_touch_data_or_a_monolithic_task(self):
+        with self.assertRaises(ValueError):
+            roll.desired_task(self.task(), 'crawl4rs-data', IMAGE)
+        task = self.task()
+        task['containerDefinitions'].append({'name': 'postgres', 'image': 'database'})
+        with self.assertRaises(ValueError):
+            roll.desired_task(task, 'crawl4rs-web', IMAGE)
+        task = self.task()
+        task['family'] = 'crawl4rs'
+        with self.assertRaises(ValueError):
+            roll.desired_task(task, 'crawl4rs-web', IMAGE)
+
+    def test_unchanged_release_does_not_register_or_restart(self):
+        calls = []
+        def aws(*args):
+            calls.append(args)
+            if args[:2] == ('ecs', 'describe-services'):
+                return {'services': [self.state()]}
+            if args[:2] == ('ecs', 'describe-task-definition'):
+                return {'taskDefinition': self.task()}
+            if args[0] == 'dynamodb':
+                return {}
+            self.fail('Unexpected mutation: ' + repr(args))
+        with patch.object(roll, 'aws', aws), patch.dict(roll.os.environ, {
+                'ECS_CLUSTER': 'cluster', 'ECS_SERVICE': 'crawl4rs-web',
+                'IMAGE': IMAGE, 'AWS_REGION': 'region'}):
+            roll.main()
+        self.assertIn('ecs:crawl4rs-web', repr(calls))
+        self.assertEqual(sum(c[1] == 'delete-item' for c in calls), 1)
+
+    def test_image_change_preserves_runtime_configuration(self):
+        result = roll.desired_task(self.task(), 'crawl4rs-web', IMAGE.replace('a' * 64, 'b' * 64))
+        self.assertNotIn('revision', result)
+        self.assertEqual(result['containerDefinitions'][0]['environment'], self.task()['containerDefinitions'][0]['environment'])
+        with self.assertRaises(ValueError):
+            roll.desired_task(self.task(), 'crawl4rs-web', 'registry/web:latest')
+
+if __name__ == '__main__':
+    unittest.main()
