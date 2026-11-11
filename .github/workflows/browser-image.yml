@@ -40,7 +40,7 @@ jobs:
         run: |
           set -euo pipefail
           export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
-          podman build --format docker -f Dockerfile.browser -t "$ECR_REGISTRY/crawl4rs-browser:$GITHUB_REF_NAME" .
+          podman build --layers --format docker -f Dockerfile.browser -t "$ECR_REGISTRY/crawl4rs-browser:$GITHUB_REF_NAME" .
       - name: Push browser image
         run: |
           set -euo pipefail
