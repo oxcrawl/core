@@ -54,6 +54,37 @@ class IndependentRolloutTest(unittest.TestCase):
         self.assertIn('ecs:crawl4rs-web', repr(calls))
         self.assertEqual(sum(c[1] == 'delete-item' for c in calls), 1)
 
+    def test_new_revision_requires_repeated_healthy_http_observations(self):
+        updated = []
+        calls = []
+        def aws(*args):
+            calls.append(args)
+            action = args[:2]
+            if action == ('ecs', 'describe-services'):
+                return {'services': [self.state('new' if updated else 'old')]}
+            if action == ('ecs', 'describe-task-definition'):
+                return {'taskDefinition': self.task()}
+            if action == ('ecs', 'register-task-definition'):
+                return {'taskDefinition': {'taskDefinitionArn': 'new'}}
+            if action == ('ecs', 'update-service'):
+                self.assertEqual(args[args.index('--service') + 1], 'crawl4rs-web')
+                updated.append(True)
+                return {}
+            if action == ('ecs', 'list-tasks'):
+                return {'taskArns': ['new-task']}
+            if action == ('ecs', 'describe-tasks'):
+                return {'tasks': [{'taskDefinitionArn': 'new', 'lastStatus': 'RUNNING',
+                                   'desiredStatus': 'RUNNING', 'healthStatus': 'HEALTHY'}]}
+            if args[0] == 'dynamodb': return {}
+            self.fail(repr(args))
+        with patch.object(roll, 'aws', aws), patch.object(roll, 'smoke_ok', side_effect=[False, True, True]) as probe, patch.object(roll.time, 'sleep') as wait, patch.dict(roll.os.environ, {
+                'ECS_CLUSTER': 'cluster', 'ECS_SERVICE': 'crawl4rs-web',
+                'IMAGE': IMAGE.replace('a' * 64, 'b' * 64), 'AWS_REGION': 'region'}):
+            roll.main()
+        self.assertEqual(probe.call_count, 3)
+        self.assertEqual(wait.call_count, 2)
+        self.assertEqual(len(updated), 1)
+
     def test_running_old_or_unhealthy_tasks_do_not_pass_readiness(self):
         task = {'taskDefinitionArn': 'old', 'lastStatus': 'RUNNING',
                 'desiredStatus': 'RUNNING', 'healthStatus': 'HEALTHY'}
