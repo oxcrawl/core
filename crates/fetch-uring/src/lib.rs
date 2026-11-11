@@ -92,6 +92,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn completed_responses_do_not_exhaust_selected_buffers() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            for _ in 0..64 {
+                let (mut sock, _) = listener.accept().unwrap();
+                sock.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                let _ = sock.read(&mut [0; 2048]);
+                // Extra bytes may already have selected kernel buffers when
+                // the first CQE completes this non-reusable response.
+                let mut response =
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx".to_vec();
+                response.extend(vec![b'z'; 128 * 1024]);
+                let _ = sock.write_all(&response);
+            }
+        });
+        let engine = UringEngine::spawn(1, false).unwrap();
+        for i in 0..64 {
+            let page = engine
+                .fetch(req(format!("http://127.0.0.1:{port}/{i}")))
+                .await
+                .unwrap_or_else(|error| panic!("request {i}: {error}"));
+            assert_eq!(page.body, b"x");
+        }
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn rejected_tls_bursts_do_not_poison_later_requests() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            for _ in 0..64 {
+                let (mut sock, _) = listener.accept().unwrap();
+                sock.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                let _ = sock.read(&mut [0; 2048]);
+                let _ = sock.write_all(&vec![b'x'; 256 * 1024]);
+            }
+        });
+        let engine = UringEngine::spawn(1, false).unwrap();
+        for i in 0..64 {
+            let error = engine
+                .fetch(req(format!("https://127.0.0.1:{port}/{i}")))
+                .await
+                .unwrap_err();
+            assert!(
+                !error.to_string().contains("No buffer space"),
+                "request {i}: {error}"
+            );
+        }
+        server.join().unwrap();
+        let healthy = serve(b"healthy", false);
+        let page = engine
+            .fetch(req(format!("http://127.0.0.1:{healthy}/")))
+            .await
+            .unwrap();
+        assert_eq!(page.body, b"healthy");
+    }
+
+    #[tokio::test]
     async fn http1_chunked() {
         let port = serve(b"chunk-body", true);
         let engine = UringEngine::spawn(1, false).unwrap();
