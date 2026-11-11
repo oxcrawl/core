@@ -222,6 +222,50 @@ impl WorkerClient {
         }
     }
 
+    /// Submit a recursive crawl with one seed URL.
+    pub async fn crawl(
+        &self,
+        tenant: &str,
+        url: String,
+        config: CrawlerRunConfig,
+        idempotency_key: Option<String>,
+        webhook_url: Option<String>,
+    ) -> Result<AdmitOutcome, String> {
+        self.post_json(
+            "/internal/crawl",
+            &AdmitRequest {
+                tenant: tenant.into(),
+                urls: vec![url],
+                config,
+                idempotency_key,
+                webhook_url,
+            },
+        )
+        .await
+    }
+
+    /// Submit only the explicit URLs, without discovery.
+    pub async fn batch_scrape(
+        &self,
+        tenant: &str,
+        urls: Vec<String>,
+        config: CrawlerRunConfig,
+        idempotency_key: Option<String>,
+        webhook_url: Option<String>,
+    ) -> Result<AdmitOutcome, String> {
+        self.post_json(
+            "/internal/batch/scrape",
+            &AdmitRequest {
+                tenant: tenant.into(),
+                urls,
+                config,
+                idempotency_key,
+                webhook_url,
+            },
+        )
+        .await
+    }
+
     pub async fn admit(
         &self,
         tenant: &str,

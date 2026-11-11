@@ -234,6 +234,9 @@ pub struct DeepCrawlConfig {
     pub max_depth: u32,
     pub max_pages: usize,
     pub include_external: bool,
+    // JSON has no negative infinity; omitting the sentinel restores the same
+    // default on decode and keeps default crawl options usable over the wire.
+    #[serde(skip_serializing_if = "unbounded_score_threshold")]
     pub score_threshold: f64,
     pub allow_domains: Vec<String>,
     pub block_domains: Vec<String>,
@@ -260,6 +263,10 @@ pub struct DeepCrawlConfig {
     pub ignore_query: bool,
     #[serde(default)]
     pub delay_ms: u64,
+}
+
+fn unbounded_score_threshold(score: &f64) -> bool {
+    *score == f64::NEG_INFINITY
 }
 
 impl Default for DeepCrawlConfig {
@@ -1394,4 +1401,22 @@ fn conditional_header(name: &str) -> bool {
     ]
     .iter()
     .any(|header| name.eq_ignore_ascii_case(header))
+}
+
+#[cfg(test)]
+mod crawl_wire_tests {
+    use super::*;
+
+    #[test]
+    fn default_and_finite_crawl_thresholds_round_trip_json() {
+        for score_threshold in [f64::NEG_INFINITY, 0.5] {
+            let cfg = DeepCrawlConfig {
+                score_threshold,
+                ..Default::default()
+            };
+            let bytes = serde_json::to_vec(&cfg).unwrap();
+            let decoded: DeepCrawlConfig = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(decoded.score_threshold, score_threshold);
+        }
+    }
 }
