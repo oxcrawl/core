@@ -39,15 +39,36 @@ class IndependentRolloutTest(unittest.TestCase):
                 return {'services': [self.state()]}
             if args[:2] == ('ecs', 'describe-task-definition'):
                 return {'taskDefinition': self.task()}
+            if args[:2] == ('ecs', 'list-tasks'):
+                return {'taskArns': ['task']}
+            if args[:2] == ('ecs', 'describe-tasks'):
+                return {'tasks': [{'taskDefinitionArn': 'old', 'lastStatus': 'RUNNING',
+                                   'desiredStatus': 'RUNNING', 'healthStatus': 'HEALTHY'}]}
             if args[0] == 'dynamodb':
                 return {}
             self.fail('Unexpected mutation: ' + repr(args))
         with patch.object(roll, 'aws', aws), patch.dict(roll.os.environ, {
                 'ECS_CLUSTER': 'cluster', 'ECS_SERVICE': 'crawl4rs-web',
-                'IMAGE': IMAGE, 'AWS_REGION': 'region'}):
+                'IMAGE': IMAGE, 'AWS_REGION': 'region', 'SMOKE_URL': ''}):
             roll.main()
         self.assertIn('ecs:crawl4rs-web', repr(calls))
         self.assertEqual(sum(c[1] == 'delete-item' for c in calls), 1)
+
+    def test_running_old_or_unhealthy_tasks_do_not_pass_readiness(self):
+        task = {'taskDefinitionArn': 'old', 'lastStatus': 'RUNNING',
+                'desiredStatus': 'RUNNING', 'healthStatus': 'HEALTHY'}
+        def aws(*args):
+            return {'taskArns': ['task']} if args[1] == 'list-tasks' else {'tasks': [task]}
+        with patch.object(roll, 'aws', aws):
+            self.assertEqual(roll.ready_tasks('cluster', 'service', 'new'), ())
+            task['taskDefinitionArn'] = 'new'
+            task['healthStatus'] = 'UNHEALTHY'
+            self.assertEqual(roll.ready_tasks('cluster', 'service', 'new'), ())
+            task['healthStatus'] = 'HEALTHY'
+            task['desiredStatus'] = 'STOPPED'
+            self.assertEqual(roll.ready_tasks('cluster', 'service', 'new'), ())
+            task['desiredStatus'] = 'RUNNING'
+            self.assertEqual(roll.ready_tasks('cluster', 'service', 'new'), ('task',))
 
     def test_image_change_preserves_runtime_configuration(self):
         result = roll.desired_task(self.task(), 'crawl4rs-web', IMAGE.replace('a' * 64, 'b' * 64))

@@ -79,6 +79,12 @@ def stable(cluster, name, expected=None):
 
 def policy_for_split(policy, service_arn):
     policy = json.loads(json.dumps(policy))
+    readers = [s for s in policy['Statement'] if s.get('Sid') == 'EcsReadRegister']
+    if len(readers) != 1:
+        raise ValueError('Unexpected CI read policy')
+    for action in ['ecs:ListTasks', 'ecs:DescribeTasks']:
+        if action not in readers[0]['Action']:
+            readers[0]['Action'].append(action)
     old = service_arn.rsplit('/', 1)[0] + '/'
     statements = [s for s in policy['Statement'] if s.get('Sid') == 'EcsUpdate']
     if len(statements) != 1 or statements[0]['Resource'] != service_arn:
