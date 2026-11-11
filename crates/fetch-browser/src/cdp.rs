@@ -238,6 +238,7 @@ impl BrowserSession for CdpSession {
         );
         self.socket.identity = req.user_agent.clone();
         self.socket.fatal = None;
+        self.socket.denied.clear();
         self.socket.signals = Default::default();
         self.loaded = false;
         self.status = 0;
@@ -314,7 +315,7 @@ impl BrowserSession for CdpSession {
             self.wait_for_condition(selector, req.timeout).await?;
         }
         if !req.delay_before_return_html.is_zero() {
-            tokio::time::sleep(req.delay_before_return_html).await;
+            self.wait_delay(req.delay_before_return_html).await?;
         }
         if req.scan_full_page {
             self.scroll_document(req.scroll_delay).await;
@@ -412,6 +413,7 @@ impl BrowserSession for CdpSession {
             self.headers.clone()
         };
         headers.push(("content-signal".into(), self.socket.signals.header()));
+        self.network.append(&mut self.socket.denied);
         Ok(FetchedPage {
             url: req.url.clone(),
             final_url,
@@ -499,6 +501,23 @@ impl CdpSession {
         }
     }
 
+    async fn wait_delay(&mut self, delay: Duration) -> Result<(), CrawlError> {
+        let deadline = tokio::time::Instant::now() + delay;
+        loop {
+            let value = tokio::select! {
+                biased;
+                _ = tokio::time::sleep_until(deadline) => return Ok(()),
+                value = read_cdp(&mut self.socket) => value?,
+            };
+            if value["sessionId"]
+                .as_str()
+                .is_none_or(|id| id == self.session_id)
+            {
+                self.note(&value);
+            }
+        }
+    }
+
     async fn wait_load(&mut self, budget: Duration) -> Result<(), CrawlError> {
         self.drain_notes();
         if self.loaded {
@@ -534,6 +553,21 @@ impl CdpSession {
     }
 
     async fn apply_identity(&mut self, req: &FetchRequest) {
+        if !req.mobile {
+            // --window-size includes browser chrome; it does not establish
+            // the CSS viewport promised by BrowserConfig.
+            let _ = self
+                .call(
+                    "Emulation.setDeviceMetricsOverride",
+                    json!({
+                        "width":req.browser.viewport_width,
+                        "height":req.browser.viewport_height,
+                        "deviceScaleFactor":1,
+                        "mobile":false,
+                    }),
+                )
+                .await;
+        }
         if req.mobile {
             let _ = self
                 .call(
@@ -601,7 +635,7 @@ impl CdpSession {
     async fn wait_until(&mut self, req: &FetchRequest) -> Result<(), CrawlError> {
         self.wait_load(req.timeout).await?;
         if matches!(req.wait_until, crawl4rs_core::WaitUntil::NetworkIdle) {
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            self.wait_delay(Duration::from_millis(500)).await?;
         }
         Ok(())
     }
@@ -611,7 +645,7 @@ impl CdpSession {
             match action {
                 crawl4rs_core::PageAction::Wait { milliseconds, selector } => {
                     if let Some(ms) = milliseconds {
-                        tokio::time::sleep(Duration::from_millis(*ms)).await;
+                        self.wait_delay(Duration::from_millis(*ms)).await?;
                     } else if let Some(selector) = selector {
                         self.wait_for_condition(selector, Duration::from_secs(30)).await?;
                     }
@@ -859,6 +893,8 @@ struct AuthorizedRequest {
     session: String,
     request: String,
     network: String,
+    url: String,
+    subresource: bool,
     result: Result<NetworkLease, CrawlError>,
 }
 struct PausedDocument {
@@ -879,7 +915,8 @@ struct PolicySocket {
     tasks: Vec<tokio::task::JoinHandle<()>>,
     leases: HashMap<String, NetworkLease>,
     next_policy_id: i64,
-    fatal: Option<String>,
+    fatal: Option<CrawlError>,
+    denied: Vec<Value>,
 }
 impl PolicySocket {
     fn new(wire: WebSocketStream<MaybeTlsStream<TcpStream>>) -> Self {
@@ -896,6 +933,7 @@ impl PolicySocket {
             leases: HashMap::new(),
             next_policy_id: -1,
             fatal: None,
+            denied: Vec::new(),
         }
     }
     async fn command(
@@ -934,8 +972,8 @@ impl Drop for PolicySocket {
 }
 async fn read_cdp(socket: &mut PolicySocket) -> Result<Value, CrawlError> {
     loop {
-        if let Some(reason) = &socket.fatal {
-            return Err(CrawlError::Other(reason.clone()));
+        if let Some(reason) = socket.fatal.take() {
+            return Err(reason);
         }
         let message = tokio::select! {
             Some(authorized)=socket.rx.recv()=> {
@@ -947,8 +985,23 @@ async fn read_cdp(socket: &mut PolicySocket) -> Result<Value, CrawlError> {
                     }
                     Err(e)=> {
                         socket.command(&authorized.session,"Fetch.failRequest",json!({"requestId":authorized.request,"errorReason":"BlockedByClient"})).await?;
-                        socket.fatal=Some(format!("browser request denied: {e}"));
-                        socket.leases.clear();
+                        // A disallowed optional API/image must remain blocked,
+                        // but does not invalidate an allowed document. Unknown
+                        // resource types and document denials still fail closed.
+                        if authorized.subresource && matches!(e, CrawlError::RobotsDenied(_) | CrawlError::RobotsUnavailable(_)) {
+                            if socket.denied.len() < 128 {
+                                socket.denied.push(json!({"type":"policy_denied_subresource","url":authorized.url,"reason":e.to_string()}));
+                            }
+                        } else {
+                            let resource = format!("browser resource URL: {}", authorized.url);
+                            socket.fatal=Some(match e {
+                                CrawlError::RobotsDenied(reason) => CrawlError::RobotsDenied(format!("{reason}; {resource}")),
+                                CrawlError::RobotsUnavailable(reason) => CrawlError::RobotsUnavailable(format!("{reason}; {resource}")),
+                                CrawlError::PolicyDenied(reason) => CrawlError::PolicyDenied(format!("{reason}; {resource}")),
+                                other => CrawlError::Other(format!("{other}; {resource}")),
+                            });
+                            socket.leases.clear();
+                        }
                     }
                 }
                 continue
@@ -1075,6 +1128,22 @@ async fn read_cdp(socket: &mut PolicySocket) -> Result<Value, CrawlError> {
                     )
                     .await?;
             } else if url.starts_with("http://") || url.starts_with("https://") {
+                let subresource = p["resourceType"].as_str().is_some_and(|kind| {
+                    matches!(
+                        kind,
+                        "Stylesheet"
+                            | "Image"
+                            | "Media"
+                            | "Font"
+                            | "Script"
+                            | "TextTrack"
+                            | "XHR"
+                            | "Fetch"
+                            | "Manifest"
+                            | "Ping"
+                            | "Other"
+                    )
+                });
                 socket.tasks.retain(|task| !task.is_finished());
                 if socket.tasks.len() + socket.leases.len() >= 128 {
                     return Err(CrawlError::fetch(
@@ -1089,6 +1158,8 @@ async fn read_cdp(socket: &mut PolicySocket) -> Result<Value, CrawlError> {
                             session,
                             request,
                             network,
+                            url,
+                            subresource,
                             result,
                         })
                         .await;
@@ -1328,18 +1399,33 @@ mod tests {
     use crate::pool::BrowserPool;
     use std::sync::Arc;
 
+    struct ExamplePolicy(Arc<tokio::sync::Mutex<std::time::Instant>>);
+    #[async_trait]
+    impl crawl4rs_core::NetworkPolicy for ExamplePolicy {
+        async fn before(&self, url: &str) -> Result<NetworkLease, CrawlError> {
+            if !url.starts_with("https://example.com/") {
+                return Err(CrawlError::RobotsDenied(url.into()));
+            }
+            Ok(NetworkLease::new(self.0.clone().lock_owned().await))
+        }
+        fn after(&self, _: &str, _: u16, _: &[(String, String)], _: &[u8]) {}
+    }
+
     fn request(url: &str) -> FetchRequest {
         FetchRequest {
             url: url.to_string(),
             timeout: Duration::from_secs(25),
             user_agent: crawl4rs_core::default_user_agent(),
+            network_policy: Some(SharedNetworkPolicy(Arc::new(ExamplePolicy(Arc::new(
+                tokio::sync::Mutex::new(std::time::Instant::now()),
+            ))))),
             ..FetchRequest::default()
         }
     }
 
     #[tokio::test]
     #[ignore]
-    async fn leaves_about_blank_and_reuses_one_chrome() {
+    async fn guarded_navigation_leaves_about_blank_and_disposes_sessions() {
         if find_browser().is_none() {
             return;
         }
@@ -1361,7 +1447,7 @@ mod tests {
             .await
             .expect("second navigation");
         assert!(String::from_utf8_lossy(&second.body).contains("Example Domain"));
-        assert_eq!(pool.len().await, 1);
+        assert_eq!(pool.len().await, 0, "guarded sessions are disposable");
     }
 }
 
@@ -1372,11 +1458,15 @@ mod policy_tests {
     use std::sync::Arc;
     struct Policy {
         denied: bool,
+        unavailable: bool,
         gate: Arc<tokio::sync::Mutex<std::time::Instant>>,
     }
     #[async_trait]
     impl NetworkPolicy for Policy {
         async fn before(&self, _url: &str) -> Result<NetworkLease, CrawlError> {
+            if self.unavailable {
+                return Err(CrawlError::RobotsUnavailable("fixture".into()));
+            }
             if self.denied {
                 return Err(CrawlError::RobotsDenied("fixture".into()));
             }
@@ -1394,6 +1484,7 @@ mod policy_tests {
         let mut socket = PolicySocket::new(client.unwrap().0);
         socket.policy = Some(SharedNetworkPolicy(Arc::new(Policy {
             denied,
+            unavailable: false,
             gate: Arc::new(tokio::sync::Mutex::new(std::time::Instant::now())),
         })));
         (socket, server)
@@ -1418,7 +1509,62 @@ mod policy_tests {
             .await
             .unwrap();
         assert_eq!(command(&mut server).await["method"], "Fetch.failRequest");
-        assert!(read.await.unwrap().is_err());
+        let error = read.await.unwrap().unwrap_err();
+        assert!(matches!(error, CrawlError::RobotsDenied(_)));
+        assert!(error.to_string().contains("https://example.com/blocked"));
+    }
+    #[tokio::test]
+    async fn robots_denied_subresource_does_not_discard_allowed_document() {
+        let (mut socket, mut server) = fixture(true).await;
+        let read = tokio::spawn(async move {
+            loop {
+                let event = read_cdp(&mut socket).await?;
+                if event["method"] == "done" {
+                    return Ok::<_, CrawlError>(());
+                }
+            }
+        });
+        let mut event = paused("optional-api");
+        event["params"]["resourceType"] = json!("XHR");
+        server
+            .send(Message::Text(event.to_string().into()))
+            .await
+            .unwrap();
+        assert_eq!(command(&mut server).await["method"], "Fetch.failRequest");
+        server
+            .send(Message::Text(json!({"method":"done"}).to_string().into()))
+            .await
+            .unwrap();
+        assert!(read.await.unwrap().is_ok());
+    }
+    #[tokio::test]
+    async fn robots_unavailable_subresource_remains_blocked_without_discarding_document() {
+        let (mut socket, mut server) = fixture(false).await;
+        socket.policy = Some(SharedNetworkPolicy(Arc::new(Policy {
+            denied: false,
+            unavailable: true,
+            gate: Arc::new(tokio::sync::Mutex::new(std::time::Instant::now())),
+        })));
+        let read = tokio::spawn(async move {
+            loop {
+                let event = read_cdp(&mut socket).await?;
+                if event["method"] == "done" {
+                    return Ok::<_, CrawlError>(());
+                }
+            }
+        });
+        let mut event = paused("optional-api");
+        event["params"]["resourceType"] = json!("XHR");
+        server
+            .send(Message::Text(event.to_string().into()))
+            .await
+            .unwrap();
+        assert_eq!(command(&mut server).await["method"], "Fetch.failRequest");
+        server
+            .send(Message::Text(json!({"method":"done"}).to_string().into()))
+            .await
+            .unwrap();
+        assert!(read.await.unwrap().is_ok());
     }
     #[tokio::test]
     async fn challenged_response_is_never_released_to_page_scripts() {

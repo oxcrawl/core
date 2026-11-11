@@ -32,14 +32,40 @@ impl PageProcessor for HtmlProcessor {
             input.to_string()
         };
         let body = protect_pre_literals(body);
+        // Content selection must not change the document's URL context or
+        // discard head metadata. Only retain a second DOM when selection can
+        // remove nodes; ordinary pages still parse once.
+        let source_doc = (cfg.css_selector.is_some() || cfg.excluded_selector.is_some())
+            .then(|| scraper::Html::parse_document(&body));
         let html = prepare_html(body, cfg);
         let doc = scraper::Html::parse_document(&html);
         let toks = dom_tokens(&doc);
         let mut warnings = Vec::new();
-        let base = base_from_tokens(&toks, &page.final_url);
+        let context_doc = source_doc.as_ref().unwrap_or(&doc);
+        if let Some(selector) = cfg.css_selector.as_deref() {
+            match scraper::Selector::parse(selector) {
+                Err(_) => warnings.push("invalid_css_selector".into()),
+                Ok(selector) if context_doc.select(&selector).next().is_none() => {
+                    warnings.push("css_selector_no_match_fallback".into());
+                }
+                Ok(_) => {}
+            }
+        }
+        if cfg
+            .excluded_selector
+            .as_deref()
+            .is_some_and(|selector| scraper::Selector::parse(selector).is_err())
+        {
+            warnings.push("invalid_excluded_selector".into());
+        }
+        let base = if source_doc.is_some() {
+            base_from_tokens(&dom_tokens(context_doc), &page.final_url)
+        } else {
+            base_from_tokens(&toks, &page.final_url)
+        };
         let (filtered, mut meta, mut links, mut media, tables) =
             walk(&toks, &base, cfg, &page.final_url);
-        capture_document_meta(&doc, page, &base, &mut meta);
+        capture_document_meta(context_doc, page, &base, &mut meta);
         enrich_media(&doc, &base, &page.final_url, cfg, &mut media);
         meta.insert(
             "content_quality.input_format".into(),
@@ -1583,6 +1609,17 @@ fn capture_document_meta(
     base: &str,
     meta: &mut BTreeMap<String, String>,
 ) {
+    let selector = scraper::Selector::parse("meta[content]").unwrap();
+    for el in doc.select(&selector) {
+        capture_meta(&el.value().attrs().collect::<Vec<_>>(), meta);
+    }
+    let selector = scraper::Selector::parse("title").unwrap();
+    if let Some(title) = doc.select(&selector).next() {
+        meta.insert(
+            "title".into(),
+            collapse_ws(&title.text().collect::<String>()),
+        );
+    }
     for (selector, attribute, key) in [
         ("html[lang], body[lang]", "lang", "lang"),
         ("html[dir], body[dir]", "dir", "dir"),
@@ -1805,10 +1842,8 @@ fn enrich_media(
         for key in ["srcset", "data-srcset"] {
             if let Some(set) = attrs.attr(key) {
                 let mut normalized = Vec::new();
-                for candidate in set.split(',') {
-                    let mut parts = candidate.split_whitespace();
-                    if let Some(url) = parts.next().and_then(|v| absolute(base, v)) {
-                        let descriptor = parts.collect::<Vec<_>>().join(" ");
+                for (candidate, descriptor) in srcset_candidates(set) {
+                    if let Some(url) = absolute(base, candidate) {
                         normalized.push(format!("{url} {descriptor}").trim().to_owned());
                         candidates.push(url);
                     }
@@ -1867,4 +1902,41 @@ fn enrich_media(
             });
         }
     }
+}
+
+// URLs in srcset may contain commas (including data URLs). A comma only
+// separates candidates after the URL token or within the descriptor list.
+fn srcset_candidates(mut input: &str) -> Vec<(&str, &str)> {
+    let mut out = Vec::new();
+    while !input.is_empty() {
+        input = input.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == ',');
+        if input.is_empty() {
+            break;
+        }
+        let end = input
+            .find(|c: char| c.is_ascii_whitespace())
+            .unwrap_or(input.len());
+        let url = &input[..end];
+        input = &input[end..];
+        if url.ends_with(',') {
+            out.push((url.trim_end_matches(','), ""));
+            continue;
+        }
+        let mut depth = 0usize;
+        let end = input
+            .char_indices()
+            .find_map(|(i, c)| {
+                match c {
+                    '(' => depth += 1,
+                    ')' => depth = depth.saturating_sub(1),
+                    ',' if depth == 0 => return Some(i),
+                    _ => {}
+                }
+                None
+            })
+            .unwrap_or(input.len());
+        out.push((url, input[..end].trim()));
+        input = &input[end..];
+    }
+    out
 }
