@@ -153,7 +153,7 @@ impl BrowserFactory for CdpFactory {
             next_id,
             session_id,
             events,
-            loaded: false,
+            readiness: NavigationReadiness::default(),
             status: 0,
             final_url: String::new(),
             headers: Vec::new(),
@@ -167,13 +167,41 @@ impl BrowserFactory for CdpFactory {
     }
 }
 
+/// Only main-session document events establish navigation readiness. Child-frame
+/// completion must not release a page whose deferred scripts are still loading.
+#[derive(Default)]
+struct NavigationReadiness {
+    dom: bool,
+    load: bool,
+}
+
+impl NavigationReadiness {
+    fn note(&mut self, method: &str) {
+        match method {
+            "Page.domContentEventFired" => self.dom = true,
+            "Page.loadEventFired" => {
+                self.dom = true;
+                self.load = true;
+            }
+            _ => {}
+        }
+    }
+
+    fn ready(&self, until: crawl4rs_core::WaitUntil) -> bool {
+        match until {
+            crawl4rs_core::WaitUntil::DomContentLoaded => self.dom,
+            crawl4rs_core::WaitUntil::Load | crawl4rs_core::WaitUntil::NetworkIdle => self.load,
+        }
+    }
+}
+
 struct CdpSession {
     child: Child,
     socket: PolicySocket,
     next_id: i64,
     session_id: String,
     events: VecDeque<Value>,
-    loaded: bool,
+    readiness: NavigationReadiness,
     status: u16,
     final_url: String,
     headers: Vec<(String, String)>,
@@ -241,7 +269,7 @@ impl BrowserSession for CdpSession {
         self.socket.denied.clear();
         self.socket.frame_denials.clear();
         self.socket.signals = Default::default();
-        self.loaded = false;
+        self.readiness = NavigationReadiness::default();
         self.status = 0;
         self.final_url.clear();
         self.headers.clear();
@@ -459,11 +487,8 @@ impl CdpSession {
 
     fn note(&mut self, value: &Value) {
         let method = value.get("method").and_then(|m| m.as_str()).unwrap_or("");
-        if method == "Page.loadEventFired"
-            || method == "Page.frameStoppedLoading"
-            || method == "Page.domContentEventFired"
-        {
-            self.loaded = true;
+        if value.get("sessionId").and_then(Value::as_str) == Some(self.session_id.as_str()) {
+            self.readiness.note(method);
         }
         if method == "Network.requestWillBeSent"
             || method == "Network.responseReceived"
@@ -519,9 +544,13 @@ impl CdpSession {
         }
     }
 
-    async fn wait_load(&mut self, budget: Duration) -> Result<(), CrawlError> {
+    async fn wait_load(
+        &mut self,
+        budget: Duration,
+        until: crawl4rs_core::WaitUntil,
+    ) -> Result<(), CrawlError> {
         self.drain_notes();
-        if self.loaded {
+        if self.readiness.ready(until) {
             return Ok(());
         }
         let session = self.session_id.clone();
@@ -529,7 +558,7 @@ impl CdpSession {
             loop {
                 if let Some(value) = self.events.pop_front() {
                     self.note(&value);
-                    if self.loaded {
+                    if self.readiness.ready(until) {
                         return Ok(());
                     }
                     continue;
@@ -544,7 +573,7 @@ impl CdpSession {
                     }
                 }
                 self.note(&value);
-                if self.loaded {
+                if self.readiness.ready(until) {
                     return Ok(());
                 }
             }
@@ -554,6 +583,21 @@ impl CdpSession {
     }
 
     async fn apply_identity(&mut self, req: &FetchRequest) {
+        if !req.mobile {
+            // --window-size includes browser chrome; it does not establish
+            // the CSS viewport promised by BrowserConfig.
+            let _ = self
+                .call(
+                    "Emulation.setDeviceMetricsOverride",
+                    json!({
+                        "width":req.browser.viewport_width,
+                        "height":req.browser.viewport_height,
+                        "deviceScaleFactor":1,
+                        "mobile":false,
+                    }),
+                )
+                .await;
+        }
         if req.mobile {
             let _ = self
                 .call(
@@ -619,7 +663,7 @@ impl CdpSession {
     }
 
     async fn wait_until(&mut self, req: &FetchRequest) -> Result<(), CrawlError> {
-        self.wait_load(req.timeout).await?;
+        self.wait_load(req.timeout, req.wait_until).await?;
         if matches!(req.wait_until, crawl4rs_core::WaitUntil::NetworkIdle) {
             self.wait_delay(Duration::from_millis(500)).await?;
         }
@@ -905,6 +949,7 @@ struct PolicySocket {
     fatal: Option<CrawlError>,
     denied: Vec<Value>,
     frame_denials: HashMap<i64, (String, String, CrawlError)>,
+    guard_installs: HashMap<i64, String>,
 }
 impl PolicySocket {
     fn new(wire: WebSocketStream<MaybeTlsStream<TcpStream>>) -> Self {
@@ -923,6 +968,7 @@ impl PolicySocket {
             fatal: None,
             denied: Vec::new(),
             frame_denials: HashMap::new(),
+            guard_installs: HashMap::new(),
         }
     }
     async fn command(
@@ -1021,7 +1067,11 @@ async fn read_cdp(socket: &mut PolicySocket) -> Result<Value, CrawlError> {
         let p = &value["params"];
         if method == "Target.attachedToTarget" {
             // New workers/frames stay paused until the same request guard is installed.
-            let child = p["sessionId"].as_str().unwrap_or("");
+            let child = p["sessionId"].as_str().filter(|id| !id.is_empty())
+                .ok_or_else(|| CrawlError::fetch("missing auxiliary target session"))?;
+            if socket.guard_installs.len() >= 128 {
+                return Err(CrawlError::fetch("browser target guard capacity exhausted"));
+            }
             socket.command(child, "Network.enable", json!({})).await?;
             socket
                 .command(
@@ -1044,8 +1094,9 @@ async fn read_cdp(socket: &mut PolicySocket) -> Result<Value, CrawlError> {
                     json!({"userAgent":socket.identity}),
                 )
                 .await?;
-            socket.command(child,"Fetch.enable",json!({"patterns":[{"urlPattern":"*","requestStage":"Request"},{"urlPattern":"*","requestStage":"Response"}]})).await?;
-            // Fail closed: do not resume auxiliary targets until their guard installation is acknowledged.
+            let guard = socket.command_id(child,"Fetch.enable",json!({"patterns":[{"urlPattern":"*","requestStage":"Request"},{"urlPattern":"*","requestStage":"Response"}]})).await?;
+            socket.guard_installs.insert(guard, child.to_string());
+            // Keep auxiliary targets paused until their request guard is acknowledged.
             continue;
         }
         if method == "Fetch.requestPaused" {
@@ -1188,6 +1239,13 @@ async fn read_cdp(socket: &mut PolicySocket) -> Result<Value, CrawlError> {
         if method == "Network.loadingFinished" || method == "Network.loadingFailed" {
             let id = p["requestId"].as_str().unwrap_or("");
             socket.leases.remove(&format!("{session}:{id}"));
+        }
+        if let Some(child) = value["id"].as_i64().and_then(|id| socket.guard_installs.remove(&id)) {
+            if value.get("error").is_some() {
+                return Err(CrawlError::fetch("cannot install auxiliary target request guard"));
+            }
+            socket.command(&child, "Runtime.runIfWaitingForDebugger", json!({})).await?;
+            continue;
         }
         if let Some((frame,url,error)) = value["id"].as_i64().and_then(|id|socket.frame_denials.remove(&id)) {
             if value.get("error").is_none() && frame_tree_has_child(&value["result"]["frameTree"],&frame) {
@@ -1435,18 +1493,48 @@ mod tests {
     use crate::pool::BrowserPool;
     use std::sync::Arc;
 
+    #[test]
+    fn document_readiness_distinguishes_dom_load_and_frame_events() {
+        use crawl4rs_core::WaitUntil;
+        let mut state = NavigationReadiness::default();
+        state.note("Page.frameStoppedLoading");
+        assert!(!state.ready(WaitUntil::DomContentLoaded));
+        state.note("Page.domContentEventFired");
+        assert!(state.ready(WaitUntil::DomContentLoaded));
+        assert!(!state.ready(WaitUntil::Load));
+        assert!(!state.ready(WaitUntil::NetworkIdle));
+        state.note("Page.loadEventFired");
+        assert!(state.ready(WaitUntil::Load));
+        assert!(state.ready(WaitUntil::NetworkIdle));
+    }
+
+    struct ExamplePolicy(Arc<tokio::sync::Mutex<std::time::Instant>>);
+    #[async_trait]
+    impl crawl4rs_core::NetworkPolicy for ExamplePolicy {
+        async fn before(&self, url: &str) -> Result<NetworkLease, CrawlError> {
+            if !url.starts_with("https://example.com/") {
+                return Err(CrawlError::RobotsDenied(url.into()));
+            }
+            Ok(NetworkLease::new(self.0.clone().lock_owned().await))
+        }
+        fn after(&self, _: &str, _: u16, _: &[(String, String)], _: &[u8]) {}
+    }
+
     fn request(url: &str) -> FetchRequest {
         FetchRequest {
             url: url.to_string(),
             timeout: Duration::from_secs(25),
             user_agent: crawl4rs_core::default_user_agent(),
+            network_policy: Some(SharedNetworkPolicy(Arc::new(ExamplePolicy(Arc::new(
+                tokio::sync::Mutex::new(std::time::Instant::now()),
+            ))))),
             ..FetchRequest::default()
         }
     }
 
     #[tokio::test]
     #[ignore]
-    async fn leaves_about_blank_and_reuses_one_chrome() {
+    async fn guarded_navigation_leaves_about_blank_and_disposes_sessions() {
         if find_browser().is_none() {
             return;
         }
@@ -1468,7 +1556,7 @@ mod tests {
             .await
             .expect("second navigation");
         assert!(String::from_utf8_lossy(&second.body).contains("Example Domain"));
-        assert_eq!(pool.len().await, 1);
+        assert_eq!(pool.len().await, 0, "guarded sessions are disposable");
     }
 }
 
@@ -1557,6 +1645,40 @@ mod policy_tests {
             .await
             .unwrap();
         assert!(read.await.unwrap().is_ok());
+    }
+    #[tokio::test]
+    async fn auxiliary_target_resumes_only_after_guard_acknowledgement() {
+        for denied in [false, true] {
+            let (mut socket, mut server) = fixture(false).await;
+            let read = tokio::spawn(async move {
+                loop {
+                    let value = read_cdp(&mut socket).await?;
+                    if value["method"] == "done" { return Ok::<_, CrawlError>(()); }
+                }
+            });
+            server.send(Message::Text(json!({"method":"Target.attachedToTarget","params":{"sessionId":"child","waitingForDebugger":true}}).to_string().into())).await.unwrap();
+            for expected in ["Network.enable", "Network.setCacheDisabled", "Network.setBypassServiceWorker", "Network.setUserAgentOverride"] {
+                assert_eq!(command(&mut server).await["method"], expected);
+            }
+            let guard = command(&mut server).await;
+            assert_eq!(guard["method"], "Fetch.enable");
+            assert!(timeout(Duration::from_millis(30), server.next()).await.is_err());
+            let reply = if denied {
+                json!({"id":guard["id"],"error":{"message":"guard failed"}})
+            } else {
+                json!({"id":guard["id"],"result":{}})
+            };
+            server.send(Message::Text(reply.to_string().into())).await.unwrap();
+            if denied {
+                assert!(read.await.unwrap().is_err());
+            } else {
+                let resume = command(&mut server).await;
+                assert_eq!(resume["method"], "Runtime.runIfWaitingForDebugger");
+                assert_eq!(resume["sessionId"], "child");
+                server.send(Message::Text(json!({"method":"done"}).to_string().into())).await.unwrap();
+                assert!(read.await.unwrap().is_ok());
+            }
+        }
     }
     #[tokio::test]
     async fn robots_denied_child_document_remains_blocked_without_discarding_parent() {

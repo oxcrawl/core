@@ -486,8 +486,8 @@ fn default_scroll_by() -> String {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum WaitUntil {
-    #[default]
     DomContentLoaded,
+    #[default]
     Load,
     NetworkIdle,
 }
@@ -889,7 +889,7 @@ impl Default for CrawlerRunConfig {
             js_code_before_wait: Vec::new(),
             js_only: false,
             wait_for: None,
-            wait_until: WaitUntil::DomContentLoaded,
+            wait_until: WaitUntil::Load,
             delay_before_return_html_ms: 0,
             scan_full_page: false,
             scroll_delay_ms: default_scroll_delay(),
@@ -1054,7 +1054,7 @@ impl CrawlerRunConfig {
             || self.capture_network_requests
             || self.capture_console_messages
             || self.wait_for.is_some()
-            || !matches!(self.wait_until, WaitUntil::DomContentLoaded)
+            || matches!(self.wait_until, WaitUntil::NetworkIdle)
             || self.scan_full_page
             || self.virtual_scroll.is_some()
             || self.process_iframes
@@ -1208,7 +1208,7 @@ impl Default for FetchRequest {
             js_code_before_wait: Vec::new(),
             js_only: false,
             wait_for: None,
-            wait_until: WaitUntil::DomContentLoaded,
+            wait_until: WaitUntil::Load,
             delay_before_return_html: Duration::ZERO,
             scan_full_page: false,
             scroll_delay: Duration::from_millis(200),

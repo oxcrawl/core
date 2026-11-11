@@ -25,6 +25,8 @@ async fn serve() -> u16 {
                         "/robots.txt" => ("text/plain", b"User-agent: *\nAllow: /\n".to_vec()),
                         "/native.md" => ("text/markdown", "# 原生文档\n\n正文和 [链接](next)\n\n`[code](untouched)`\n".as_bytes().to_vec()),
                         "/plain" => ("text/plain", "a < b 与 C# *literal*".as_bytes().to_vec()),
+                        "/delayed" => ("text/html", br#"<html><body><p id="content">Waiting for the document content.</p><script>setTimeout(()=>fetch('/api').then(r=>r.text()).then(t=>document.getElementById('content').textContent=t),20)</script></body></html>"#.to_vec()),
+                        "/api" => ("text/plain", b"The asynchronously loaded article is now available.".to_vec()),
                         "/feed" => ("application/rss+xml", "<?xml version=\"1.0\"?><rss version=\"2.0\"><channel><title>Feed</title><item><title>订阅正文</title><link>https://example.com/post</link><description>内容摘要</description></item></channel></rss>".as_bytes().to_vec()),
                         "/legacy" => ("text/html; charset=gb18030", b"<html><body><p>".iter().copied().chain([0xd6,0xd0,0xce,0xc4,0xb2,0xe2,0xca,0xd4]).chain(b"</p></body></html>".iter().copied()).collect()),
                         _ => ("text/html; charset=utf-8", html.to_vec()),
@@ -190,10 +192,13 @@ async fn assert_fresh_navigation(mode: FetchMode) {
     })
     .await
     .unwrap();
-    let config = CrawlerRunConfig {
+    let mut config = CrawlerRunConfig {
         fetch_mode: mode,
         ..Default::default()
     };
+    if mode == FetchMode::Browser {
+        config.js_code = vec!["({width:innerWidth,height:innerHeight})".into()];
+    }
     let url = format!("{base}/fresh");
     let first = crawler.arun(&url, config.clone()).await.remove(0);
     let second = crawler.arun(&url, config).await.remove(0);
@@ -202,6 +207,14 @@ async fn assert_fresh_navigation(mode: FetchMode) {
     assert!(second.success, "{}", second.error_message);
     assert_ne!(first.markdown.raw, second.markdown.raw);
     assert_eq!(requests.load(Ordering::SeqCst), 2);
+    if mode == FetchMode::Browser {
+        let measured: serde_json::Value =
+            serde_json::from_str(first.js_result.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            measured["result"]["result"]["value"],
+            serde_json::json!({"width":1280,"height":720})
+        );
+    }
 }
 
 #[tokio::test]
@@ -214,4 +227,38 @@ async fn http_and_auto_fetch_again_despite_cacheable_response() {
 #[ignore = "requires installed Chromium; execute in the browser image"]
 async fn browser_revisits_cacheable_page() {
     assert_fresh_navigation(FetchMode::Browser).await;
+}
+
+#[tokio::test]
+#[ignore = "requires installed Chromium"]
+async fn browser_render_delay_keeps_request_policy_events_moving() {
+    let port = serve().await;
+    let crawler = Crawler::bootstrap_async(Options {
+        shards: 1,
+        sqpoll: false,
+        per_host_rps: 100.0,
+        local_browser: true,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let cfg = CrawlerRunConfig {
+        fetch_mode: FetchMode::Browser,
+        delay_before_return_html_ms: 2000,
+        ..Default::default()
+    };
+    let result = crawler
+        .arun(&format!("http://127.0.0.1:{port}/delayed"), cfg)
+        .await
+        .remove(0);
+    assert!(result.success, "{}", result.error_message);
+    assert!(
+        result
+            .markdown
+            .raw
+            .contains("The asynchronously loaded article is now available."),
+        "{}",
+        result.markdown.raw
+    );
+    assert!(!result.markdown.raw.contains("Waiting for the document"));
 }
