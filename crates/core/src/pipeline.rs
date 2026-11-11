@@ -364,7 +364,7 @@ impl Pipeline {
                     if limited {
                         self.host_pace.press(&host, &page.headers);
                     }
-                    let blocked = block_reason(page.status, &page.body);
+                    let blocked = response_block_reason(&page);
                     let restricted =
                         access_restriction_reason(page.status, &page.headers, &page.body).is_some();
                     if restricted {
@@ -449,7 +449,7 @@ impl Pipeline {
         page: FetchedPage,
     ) -> Result<FetchedPage, CrawlError> {
         let recover = matches!(cfg.fetch_mode, FetchMode::Auto);
-        let shell = looks_like_shell(&page.body);
+        let shell = !text_response(&page) && looks_like_shell(&page.body);
         let restricted =
             access_restriction_reason(page.status, &page.headers, &page.body).is_some();
         if recover && !restricted && page.pdf.is_none() && shell {
@@ -490,10 +490,18 @@ impl Pipeline {
     ) -> CrawlResult {
         let fetch_us = started.elapsed().as_micros();
         let process_started = Instant::now();
-        let decoded_html = decode_body(&page);
+        let (decoded_html, mut quality) = decode_page(&page);
         let content_type = header_value(&page.headers, "content-type").unwrap_or("");
-        let html = match crate::feed::render_if_feed(&decoded_html, content_type) {
-            Ok(Some(feed_html)) => feed_html,
+        let feed = if text_response(&page) {
+            Ok(None)
+        } else {
+            crate::feed::render_if_feed(&decoded_html, content_type)
+        };
+        let html = match feed {
+            Ok(Some(feed_html)) => {
+                quality.input_format = "feed".into();
+                feed_html
+            }
             Ok(None) => decoded_html,
             Err(error) => {
                 let mut result = CrawlResult::failure(url, error);
@@ -543,10 +551,28 @@ impl Pipeline {
         let blocked = if has_pdf {
             None
         } else {
-            access_restriction_reason(page.status, &page.headers, html.as_bytes())
-                .or_else(|| block_reason(page.status, html.as_bytes()))
+            access_restriction_reason(page.status, &page.headers, html.as_bytes()).or_else(|| {
+                if text_response(&page) {
+                    response_block_reason(&page)
+                } else {
+                    block_reason(page.status, html.as_bytes())
+                }
+            })
         };
+        quality.truncated = page.truncated;
+        if let Some(warnings) = processed.metadata.get("content_quality.warnings") {
+            quality
+                .warnings
+                .extend(warnings.split(',').map(str::to_owned));
+            quality.truncated |= warnings.contains("truncated");
+        }
+        if quality.input_format != "feed" {
+            if let Some(format) = processed.metadata.get("content_quality.input_format") {
+                quality.input_format = format.clone();
+            }
+        }
         let mut result = CrawlResult {
+            content_quality: Some(quality),
             url: url.to_string(),
             final_url: page.final_url,
             html,
@@ -661,7 +687,7 @@ enum Revalidate {
 /// HTTP workers have no Chromium. A JavaScript shell is queued for the browser
 /// deployment; access challenges are reported directly. Rate limits stay on HTTP.
 fn escalate_without_local_browser(cfg: &CrawlerRunConfig, page: &FetchedPage) -> bool {
-    if !matches!(cfg.fetch_mode, FetchMode::Auto) || page.status == 429 {
+    if !matches!(cfg.fetch_mode, FetchMode::Auto) || page.status == 429 || text_response(page) {
         return false;
     }
     if page.pdf.as_ref().is_some_and(|bytes| !bytes.is_empty()) {
@@ -948,43 +974,63 @@ fn page_with_text(page: &FetchedPage, html: &str) -> FetchedPage {
     cloned
 }
 
-fn decode_body(page: &FetchedPage) -> String {
-    let charset = page
+/// Decode once at the pipeline boundary. BOM overrides conflicting declarations.
+pub fn decode_page(page: &FetchedPage) -> (String, crate::ContentQuality) {
+    let http = page
         .header("content-type")
-        .and_then(charset_from_content_type)
-        .map(|s| s.to_string())
-        .or_else(|| meta_charset(&page.body));
-    decode_bytes(&page.body, charset.as_deref())
+        .and_then(charset_from_content_type);
+    let meta = meta_charset(&page.body);
+    let (encoding, source) = if let Some((enc, _)) = encoding_rs::Encoding::for_bom(&page.body) {
+        (enc, "bom")
+    } else if let Some(enc) = http.and_then(|v| encoding_rs::Encoding::for_label(v.as_bytes())) {
+        (enc, "http")
+    } else if let Some(enc) = meta
+        .as_deref()
+        .and_then(|v| encoding_rs::Encoding::for_label(v.as_bytes()))
+    {
+        (enc, "meta")
+    } else if std::str::from_utf8(&page.body).is_ok() {
+        (encoding_rs::UTF_8, "utf8")
+    } else {
+        let mut detector = chardetng::EncodingDetector::new(chardetng::Iso2022JpDetection::Deny);
+        detector.feed(&page.body, true);
+        (
+            detector.guess(None, chardetng::Utf8Detection::Allow),
+            "detected",
+        )
+    };
+    let (text, _, errors) = encoding.decode(&page.body);
+    let mut warnings = Vec::new();
+    if http.is_some_and(|v| encoding_rs::Encoding::for_label(v.as_bytes()).is_none()) {
+        warnings.push("unknown_http_charset".into());
+    }
+    if errors {
+        warnings.push("decoding_replacement".into());
+    }
+    let quality = crate::ContentQuality {
+        input_format: "html".into(),
+        encoding: encoding.name().into(),
+        encoding_source: source.into(),
+        decoding_errors: errors,
+        replacement_characters: text.chars().filter(|c| *c == '\u{fffd}').count(),
+        warnings,
+        ..Default::default()
+    };
+    (text.into_owned(), quality)
 }
 
 pub fn decode_bytes(body: &[u8], charset: Option<&str>) -> String {
-    if let Some(label) = charset {
-        if let Some(enc) = encoding_rs::Encoding::for_label(label.as_bytes()) {
-            if enc == encoding_rs::UTF_8 {
-                return utf8_text(body);
-            }
-            let (text, _, _) = enc.decode(body);
-            return text.into_owned();
-        }
+    let mut page = FetchedPage {
+        body: body.to_vec(),
+        ..Default::default()
+    };
+    if let Some(charset) = charset {
+        page.headers.push((
+            "content-type".into(),
+            format!("text/html; charset={charset}"),
+        ));
     }
-    if let Ok(text) = std::str::from_utf8(body) {
-        return text.to_string();
-    }
-    // No charset and the bytes are not UTF-8. chardetng is the Firefox
-    // detector, the same job Crawl4AI gives to chardet.
-    let mut detector = chardetng::EncodingDetector::new(chardetng::Iso2022JpDetection::Deny);
-    detector.feed(body, true);
-    let (text, _, _) = detector
-        .guess(None, chardetng::Utf8Detection::Allow)
-        .decode(body);
-    text.into_owned()
-}
-
-fn utf8_text(body: &[u8]) -> String {
-    match std::str::from_utf8(body) {
-        Ok(text) => text.to_string(),
-        Err(_) => String::from_utf8_lossy(body).into_owned(),
-    }
+    decode_page(&page).0
 }
 
 fn charset_from_content_type(value: &str) -> Option<&str> {
@@ -992,7 +1038,7 @@ fn charset_from_content_type(value: &str) -> Option<&str> {
         let part = part.trim();
         let (k, v) = part.split_once('=')?;
         if k.trim().eq_ignore_ascii_case("charset") {
-            Some(v.trim().trim_matches('"'))
+            Some(v.trim().trim_matches(['"', '\'']))
         } else {
             None
         }
@@ -1087,4 +1133,102 @@ mod tests {
         assert!(custom.iter().all(|(name, _)| *name != "accept"));
         assert!(custom.iter().any(|(name, _)| *name == "accept-language"));
     }
+}
+
+#[cfg(test)]
+mod quality_tests {
+    use super::*;
+    #[test]
+    fn encodings_and_precedence() {
+        for (encoding, text) in [
+            (encoding_rs::GB18030, "中文测试"),
+            (encoding_rs::BIG5, "繁體中文"),
+            (encoding_rs::SHIFT_JIS, "日本語テスト"),
+        ] {
+            let (bytes, _, errors) = encoding.encode(text);
+            assert!(!errors);
+            let page = FetchedPage {
+                body: bytes.into_owned(),
+                headers: vec![(
+                    "content-type".into(),
+                    format!("text/html; charset={}", encoding.name()),
+                )],
+                ..Default::default()
+            };
+            let (decoded, quality) = decode_page(&page);
+            assert_eq!(decoded, text);
+            assert_eq!(quality.encoding_source, "http");
+            assert!(!quality.decoding_errors);
+        }
+        let text = "中文 e\u{301} 👨‍👩‍👧 مرحبا";
+        let mut bytes = vec![0xff, 0xfe];
+        for unit in text.encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        let (decoded, q) = decode_page(&FetchedPage {
+            body: bytes,
+            headers: vec![("content-type".into(), "text/html; charset=gbk".into())],
+            ..Default::default()
+        });
+        assert_eq!(decoded, text);
+        assert_eq!(q.encoding_source, "bom");
+        let (decoded, q) = decode_page(&FetchedPage {
+            body: vec![b'a', 0xff],
+            headers: vec![("content-type".into(), "text/html; charset=utf-8".into())],
+            ..Default::default()
+        });
+        assert_eq!(decoded, "a�");
+        assert!(q.decoding_errors);
+        assert_eq!(q.replacement_characters, 1);
+        assert_eq!(
+            meta_charset(b"<script>charset=gbk</script><meta charset = 'UTF-8'>").as_deref(),
+            Some("UTF-8")
+        );
+    }
+    #[test]
+    fn old_cache_and_public_document_compatibility() {
+        let mut value =
+            serde_json::to_value(CrawlResult::failure("https://e.test", "error")).unwrap();
+        value.as_object_mut().unwrap().remove("content_quality");
+        let mut result: CrawlResult = serde_json::from_value(value).unwrap();
+        assert!(result.content_quality.is_none());
+        result.content_quality = Some(crate::ContentQuality {
+            encoding: "UTF-8".into(),
+            ..Default::default()
+        });
+        let doc = crate::PageDocument::from_result(&result, vec![]);
+        assert_eq!(
+            serde_json::to_value(doc).unwrap()["content_quality"]["encoding"],
+            "UTF-8"
+        );
+    }
+}
+
+/// Text documents have no HTML shell; explicit restrictions still take precedence.
+fn text_response(page: &FetchedPage) -> bool {
+    let content_type = page.header("content-type").unwrap_or("");
+    content_type
+        .split(';')
+        .next()
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("text/plain"))
+        || crate::is_markdown_input(
+            content_type,
+            &page.final_url,
+            &String::from_utf8_lossy(&page.body),
+        )
+}
+fn response_block_reason(page: &FetchedPage) -> Option<&'static str> {
+    if let Some(reason) = access_restriction_reason(page.status, &page.headers, &page.body) {
+        return Some(reason);
+    }
+    if text_response(page) {
+        if !(200..400).contains(&page.status) {
+            return Some("HTTP error response");
+        }
+        if page.body.iter().all(u8::is_ascii_whitespace) {
+            return Some("Near-empty content");
+        }
+        return None;
+    }
+    block_reason(page.status, &page.body)
 }

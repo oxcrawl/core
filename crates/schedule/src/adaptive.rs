@@ -137,7 +137,15 @@ fn commit_page(
     }
     if let Some(last) = results.last() {
         let mut scored = Vec::new();
-        for link in last.links.internal.iter().take(32) {
+        for link in last
+            .links
+            .internal
+            .iter()
+            .filter(|link| {
+                url::Url::parse(&link.href).is_ok_and(|u| matches!(u.scheme(), "http" | "https"))
+            })
+            .take(32)
+        {
             let link_vec = embed(&format!("{} {}", link.href, link.text));
             let score = if adaptive.use_embeddings {
                 dot_f32(query_vec, &link_vec) as f64

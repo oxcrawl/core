@@ -11,7 +11,9 @@ mod feed;
 mod model;
 mod pipeline;
 mod public;
+mod text;
 mod traits;
+pub use text::*;
 
 pub use config::*;
 pub use content::{
@@ -22,7 +24,7 @@ pub use content::{
 pub use cpu::run as run_cpu;
 pub use error::CrawlError;
 pub use model::*;
-pub use pipeline::header_fingerprint;
+pub use pipeline::{decode_bytes, decode_page, header_fingerprint};
 pub use public::*;
 pub use traits::*;
 

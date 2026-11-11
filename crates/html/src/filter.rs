@@ -7,30 +7,120 @@ pub struct Block<'a> {
 }
 
 pub fn split_blocks<'a>(toks: &[Tok<'a>]) -> Vec<Block<'a>> {
-    let mut blocks = Vec::new();
-    let mut cur = Vec::new();
-    let mut text = String::new();
-    for tok in toks {
+    // Index subtree boundaries once, keeping deeply nested filtering linear.
+    let mut ends = vec![toks.len(); toks.len()];
+    let mut stack = Vec::new();
+    for (index, tok) in toks.iter().enumerate() {
         match tok {
-            Tok::Start { name, .. } if is_heading(name) && !cur.is_empty() => {
-                blocks.push(Block {
-                    toks: std::mem::take(&mut cur),
-                    text: std::mem::take(&mut text),
-                });
+            Tok::Start {
+                self_closing: false,
+                ..
+            } => stack.push(index),
+            Tok::End { .. } => {
+                if let Some(start) = stack.pop() {
+                    ends[start] = index + 1;
+                }
             }
-            Tok::Text(t) => text.push_str(t),
             _ => {}
         }
-        cur.push(tok.clone());
     }
-    if !cur.is_empty() {
-        blocks.push(Block { toks: cur, text });
+    let mut next_block = vec![toks.len(); toks.len() + 1];
+    for index in (0..toks.len()).rev() {
+        next_block[index] = if matches!(&toks[index],Tok::Start { name, .. } if is_block(name)) {
+            index
+        } else {
+            next_block[index + 1]
+        };
+    }
+    let mut blocks = Vec::new();
+    let mut ancestors: Vec<Tok<'a>> = Vec::new();
+    let mut index = 0;
+    while index < toks.len() {
+        match &toks[index] {
+            Tok::Start { name: "head", .. } => {
+                while index < toks.len() && !matches!(toks[index], Tok::End { name: "head" }) {
+                    index += 1;
+                }
+            }
+            Tok::Start {
+                name,
+                self_closing: false,
+                ..
+            } if is_block(name) || (is_container(name) && next_block[index + 1] >= ends[index]) => {
+                let end = ends[index];
+                let mut block = ancestors.clone();
+                block.extend_from_slice(&toks[index..end]);
+                close_ancestors(&mut block, &ancestors);
+                let text = toks[index..end]
+                    .iter()
+                    .filter_map(|t| if let Tok::Text(v) = t { Some(*v) } else { None })
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                blocks.push(Block { toks: block, text });
+                index = end;
+                continue;
+            }
+            Tok::Start {
+                name: "html" | "body",
+                ..
+            }
+            | Tok::End {
+                name: "html" | "body",
+            } => {}
+            Tok::Start {
+                self_closing: false,
+                ..
+            } => ancestors.push(toks[index].clone()),
+            Tok::End { .. } => {
+                ancestors.pop();
+            }
+            Tok::Text(text) if !text.trim().is_empty() => {
+                let mut block = ancestors.clone();
+                block.push(toks[index].clone());
+                close_ancestors(&mut block, &ancestors);
+                blocks.push(Block {
+                    toks: block,
+                    text: text.to_string(),
+                });
+            }
+            _ => {}
+        }
+        index += 1;
     }
     blocks
 }
+fn is_container(name: &str) -> bool {
+    matches!(
+        name,
+        "body" | "main" | "article" | "section" | "div" | "aside" | "header" | "footer" | "nav"
+    )
+}
 
-fn is_heading(name: &str) -> bool {
-    matches!(name, "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
+fn close_ancestors<'a>(block: &mut Vec<Tok<'a>>, ancestors: &[Tok<'a>]) {
+    for tok in ancestors.iter().rev() {
+        if let Tok::Start { name, .. } = tok {
+            block.push(Tok::End { name });
+        }
+    }
+}
+fn is_block(name: &str) -> bool {
+    matches!(
+        name,
+        "h1" | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "p"
+            | "ul"
+            | "ol"
+            | "pre"
+            | "table"
+            | "blockquote"
+            | "dl"
+            | "figure"
+            | "details"
+    )
 }
 
 pub fn prune<'a>(blocks: Vec<Block<'a>>, word_threshold: usize) -> Vec<Block<'a>> {
@@ -38,11 +128,13 @@ pub fn prune<'a>(blocks: Vec<Block<'a>>, word_threshold: usize) -> Vec<Block<'a>
         .into_iter()
         .filter(|block| {
             let words = word_count(&block.text);
+            let protected = block.toks.iter().any(|t| matches!(t, Tok::Start { name, .. } if matches!(*name,"h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "pre" | "ul" | "ol" | "table" | "figure" | "dl")));
+            if protected { return true; }
             if words < word_threshold && words < 5 {
                 return false;
             }
             let link_chars = link_char_count(&block.toks);
-            let text_chars = block.text.trim().len().max(1);
+            let text_chars = block.text.trim().chars().count().max(1);
             let density = link_chars as f32 / text_chars as f32;
             !(density > 0.65 && words < 40)
         })
@@ -103,7 +195,7 @@ fn link_char_count(toks: &[Tok<'_>]) -> usize {
         match tok {
             Tok::Start { name, .. } if name.eq_ignore_ascii_case("a") => in_a = true,
             Tok::End { name } if name.eq_ignore_ascii_case("a") => in_a = false,
-            Tok::Text(t) if in_a => n += t.len(),
+            Tok::Text(t) if in_a => n += t.chars().count(),
             _ => {}
         }
     }
@@ -111,12 +203,9 @@ fn link_char_count(toks: &[Tok<'_>]) -> usize {
 }
 
 pub fn word_count(text: &str) -> usize {
-    text.split_whitespace().filter(|w| !w.is_empty()).count()
+    crawl4rs_core::text_word_count(text)
 }
 
 pub fn tokenize_terms(text: &str) -> Vec<String> {
-    text.split(|c: char| !c.is_alphanumeric())
-        .filter(|w| w.len() > 1)
-        .map(|w| w.to_ascii_lowercase())
-        .collect()
+    crawl4rs_core::search_terms(text)
 }

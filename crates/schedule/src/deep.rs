@@ -431,6 +431,9 @@ fn allowed(link: &Link, deep: &crawl4rs_core::DeepCrawlConfig) -> bool {
     let Ok(url) = Url::parse(&link.href) else {
         return false;
     };
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
     let host = url.host_str().unwrap_or("");
     if !deep.allow_domains.is_empty() && !deep.allow_domains.iter().any(|d| host.ends_with(d)) {
         return false;

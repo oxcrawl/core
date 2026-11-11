@@ -227,18 +227,14 @@ fn meta_content(doc: &Html, property: &str) -> Option<String> {
 }
 
 pub fn passages(text: &str, query: &str, limit: usize) -> Vec<String> {
-    let terms: Vec<String> = query
-        .split_whitespace()
-        .map(|term| term.to_ascii_lowercase())
-        .filter(|term| term.len() > 2)
-        .collect();
+    let terms = crate::search_terms(query);
     let mut scored = Vec::new();
-    for sentence in text.split(['.', '\n']) {
+    for sentence in text.split(['.', '!', '?', '\n', '。', '！', '？', '۔']) {
         let sentence = sentence.trim();
-        if sentence.len() < 20 {
+        if crate::text_word_count(sentence) == 0 {
             continue;
         }
-        let lower = sentence.to_ascii_lowercase();
+        let lower = crate::search_terms(sentence).join(" ");
         let score = if terms.is_empty() {
             1
         } else {

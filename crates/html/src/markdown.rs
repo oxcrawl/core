@@ -17,15 +17,16 @@ use markup5ever_rcdom::NodeData;
 use url::Url;
 
 use crate::process::{
-    absolute, decode_entities, escape_markdown_title, is_formula_atom, is_infrastructure_url,
-    map_script, markdown_link, unwrap_citation,
+    absolute, escape_markdown_title, is_formula_atom, is_infrastructure_url, map_script,
+    markdown_link, unwrap_citation,
 };
 use crate::token::is_math_type;
 
-pub(crate) fn convert_markdown(html: &str, base: &str) -> String {
+pub(crate) fn convert_markdown(html: &str, base: &str) -> Result<String, String> {
     let base_link = base.to_string();
     let base_img = base.to_string();
     let base_embed = base.to_string();
+    let base_table = base.to_string();
     let mut options = Options::default();
     options.bullet_list_marker = BulletListMarker::Dash;
     options.ul_bullet_spacing = 1;
@@ -45,7 +46,12 @@ pub(crate) fn convert_markdown(html: &str, base: &str) -> String {
         )
         .add_handler(vec!["sub", "sup"], script_element)
         .add_handler(vec!["hr"], hr_element)
-        .add_handler(vec!["table"], table_element)
+        .add_handler(
+            vec!["table"],
+            move |handlers: &dyn Handlers, element: Element<'_>| {
+                table_element(handlers, element, &base_table)
+            },
+        )
         .add_handler(vec!["pre"], pre_element)
         .add_handler(vec!["script"], tex_script)
         .add_handler(vec!["math"], math_element)
@@ -84,7 +90,10 @@ pub(crate) fn convert_markdown(html: &str, base: &str) -> String {
         .build();
     // htmd writes a literal pipe as `&#124;` so the column is not split.
     // `\|` is the markdown spelling of that same character.
-    unescape_table_pipes(&converter.convert(html).unwrap_or_default())
+    converter
+        .convert(html)
+        .map(|md| unescape_table_pipes(&md))
+        .map_err(|err| err.to_string())
 }
 
 fn unescape_table_pipes(markdown: &str) -> String {
@@ -145,6 +154,11 @@ fn anchor(handlers: &dyn Handlers, element: Element<'_>, base: &str) -> Option<H
         return Some(shortcut.into());
     }
     let quoted = if titled { title.as_str() } else { "" };
+    let text = if rich {
+        text
+    } else {
+        escape_plain_label(&text)
+    };
     Some(markdown_link(&text, &href, quoted).into())
 }
 
@@ -161,11 +175,36 @@ fn image(element: Element<'_>, base: &str) -> Option<HandlerResult> {
         }
         return Some(alt.to_string().into());
     }
-    let src = attr(&element, "src").unwrap_or("");
+    let candidate = attr(&element, "src")
+        .filter(|v| !v.is_empty())
+        .or_else(|| attr(&element, "data-src"))
+        .or_else(|| attr(&element, "data-original"))
+        .or_else(|| attr(&element, "data-lazy-src"));
+    let responsive = attr(&element, "srcset")
+        .or_else(|| attr(&element, "data-srcset"))
+        .and_then(|v| v.split_whitespace().next());
+    let picture = parent_of(element.node)
+        .filter(|parent| tag_name(parent).as_deref() == Some("picture"))
+        .and_then(|parent| {
+            element_children(&parent).iter().find_map(|node| {
+                node_attr(node, "srcset")
+                    .and_then(|set| set.split_whitespace().next().map(str::to_owned))
+            })
+        });
+    let src = candidate
+        .or(responsive)
+        .or(picture.as_deref())
+        .unwrap_or("")
+        .trim_end_matches(',');
     if src.is_empty() {
         return Some(String::new().into());
     }
-    let src = absolute(base, src).unwrap_or_else(|| src.to_string());
+    let Some(src) = absolute(base, src)
+        .filter(|s| Url::parse(s).is_ok_and(|u| matches!(u.scheme(), "http" | "https")))
+    else {
+        return Some(String::new().into());
+    };
+    let src = src.replace('(', "%28").replace(')', "%29");
     let title = attr(&element, "title").unwrap_or("").trim();
     let alt = escape_brackets(alt);
     if title.is_empty() {
@@ -223,7 +262,15 @@ struct Cell {
     align: Option<Align>,
 }
 
-fn table_element(handlers: &dyn Handlers, element: Element<'_>) -> Option<HandlerResult> {
+fn table_element(
+    handlers: &dyn Handlers,
+    element: Element<'_>,
+    base: &str,
+) -> Option<HandlerResult> {
+    if complex_table(element.node) {
+        return Some(format!("\n\n{}\n\n", safe_table_html(element.node, base)).into());
+    }
+
     if inside_cell(element.node) {
         let text = one_line(&handlers.walk_children(element.node).content);
         return Some(text.into());
@@ -720,7 +767,9 @@ fn embed_element(
     let Some(src) = src.filter(|value| !value.is_empty()) else {
         return handlers.fallback(element);
     };
-    let src = absolute(base, &src).unwrap_or(src);
+    let Some(src) = absolute(base, &src) else {
+        return Some(String::new().into());
+    };
     let label = attr(&element, "title")
         .or_else(|| attr(&element, "aria-label"))
         .map(str::trim)
@@ -951,9 +1000,9 @@ fn diagram_language(element: &Element<'_>) -> Option<String> {
 }
 
 fn fenced(lang: impl AsRef<str>, body: &str) -> String {
-    let body = body.trim_matches('\n');
     let fence = fence_for(body);
-    format!("\n\n{fence}{}\n{body}\n{fence}\n", lang.as_ref())
+    let newline = if body.ends_with('\n') { "" } else { "\n" };
+    format!("\n\n{fence}{}\n{body}{newline}{fence}\n", lang.as_ref())
 }
 
 fn spoiler(text: &str) -> String {
@@ -1287,66 +1336,19 @@ fn node_attr(node: &Rc<Node>, name: &str) -> Option<String> {
     })
 }
 
-fn pre_element(handlers: &dyn Handlers, element: Element<'_>) -> Option<HandlerResult> {
-    let pre_lang = attr(&element, "class").and_then(language_of_class);
-    if single_code_child(element.node) && pre_lang.is_none() {
-        return handlers.fallback(element);
-    }
-    let raw = plain_text(element.node);
-    let (mut lang, body) = normalize_pre(&raw);
-    if lang.is_none() {
-        lang = pre_lang;
-    }
-    if body.trim().is_empty() {
+fn pre_element(_handlers: &dyn Handlers, element: Element<'_>) -> Option<HandlerResult> {
+    let lang = attr(&element, "class")
+        .and_then(language_of_class)
+        .or_else(|| {
+            element_children(element.node)
+                .into_iter()
+                .find_map(|node| node_attr(&node, "class").and_then(|v| language_of_class(&v)))
+        });
+    let body = plain_text(element.node);
+    if body.is_empty() {
         return Some(String::new().into());
     }
     Some(fenced(lang.unwrap_or_default(), &body).into())
-}
-
-fn normalize_pre(raw: &str) -> (Option<String>, String) {
-    let (lang, body) = peel_code(raw.trim());
-    let stripped = strip_highlight_tags(body);
-    (lang, decode_entities(&stripped).into_owned())
-}
-
-fn peel_code(trimmed: &str) -> (Option<String>, &str) {
-    let bytes = trimmed.as_bytes();
-    if bytes.len() < 6 || !bytes[..5].eq_ignore_ascii_case(b"<code") {
-        return (None, trimmed);
-    }
-    if bytes.get(5).is_some_and(|b| b.is_ascii_alphanumeric()) {
-        return (None, trimmed);
-    }
-    let Some(gt) = trimmed.find('>') else {
-        return (None, trimmed);
-    };
-    let lang = class_attr(&trimmed[..gt]).and_then(language_of_class);
-    let rest = &trimmed[gt + 1..];
-    let lower = rest.to_ascii_lowercase();
-    let Some(close_at) = lower.rfind("</code>") else {
-        return (None, trimmed);
-    };
-    if !rest[close_at + 7..].trim().is_empty() {
-        return (None, trimmed);
-    }
-    (lang, rest[..close_at].trim_matches('\n'))
-}
-
-fn class_attr(open_tag: &str) -> Option<&str> {
-    let lower = open_tag.to_ascii_lowercase();
-    let idx = lower.find("class=")?;
-    let rest = &open_tag[idx + 6..];
-    let quote = rest.as_bytes().first().copied()?;
-    if quote == b'"' || quote == b'\'' {
-        let inner = &rest[1..];
-        let end = inner.find(quote as char)?;
-        Some(&inner[..end])
-    } else {
-        let end = rest
-            .find(|c: char| c.is_ascii_whitespace() || c == '>')
-            .unwrap_or(rest.len());
-        Some(&rest[..end])
-    }
 }
 
 fn language_of_class(class: &str) -> Option<String> {
@@ -1370,73 +1372,6 @@ fn language_of_class(class: &str) -> Option<String> {
 
 fn is_bare_language(token: &str) -> bool {
     matches!(token, "mermaid" | "geojson" | "topojson" | "stl" | "math")
-}
-
-fn strip_highlight_tags(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = String::with_capacity(input.len());
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'<' {
-            if let Some((end, newline)) = consume_highlight_tag(input, i) {
-                if newline {
-                    out.push('\n');
-                }
-                i = end;
-                continue;
-            }
-        }
-        let ch = input[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
-fn consume_highlight_tag(input: &str, start: usize) -> Option<(usize, bool)> {
-    let rest = &input[start + 1..];
-    let rest = rest.strip_prefix('/').unwrap_or(rest);
-    let name_len = rest
-        .chars()
-        .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '-')
-        .map(char::len_utf8)
-        .sum::<usize>();
-    if name_len == 0 {
-        return None;
-    }
-    let name = &rest[..name_len];
-    let newline = name.eq_ignore_ascii_case("br");
-    if !newline && !is_highlight_tag(name) {
-        return None;
-    }
-    let gt = input[start..].find('>')?;
-    Some((start + gt + 1, newline))
-}
-
-fn is_highlight_tag(name: &str) -> bool {
-    matches!(
-        name.to_ascii_lowercase().as_str(),
-        "span"
-            | "div"
-            | "font"
-            | "mark"
-            | "small"
-            | "nobr"
-            | "wbr"
-            | "em"
-            | "strong"
-            | "b"
-            | "i"
-            | "a"
-            | "p"
-            | "code"
-            | "tt"
-            | "kbd"
-            | "samp"
-            | "var"
-            | "sub"
-            | "sup"
-    )
 }
 
 fn fence_for(body: &str) -> String {
@@ -1560,15 +1495,6 @@ fn neighbor_is_script(node: &Rc<Node>, forward: bool) -> bool {
     }
 }
 
-fn single_code_child(node: &Rc<Node>) -> bool {
-    let children = node.children.borrow();
-    let meaningful: Vec<&Rc<Node>> = children
-        .iter()
-        .filter(|child| !is_blank_text(child))
-        .collect();
-    meaningful.len() == 1 && tag_name(meaningful[0]).as_deref() == Some("code")
-}
-
 fn has_element_child(node: &Rc<Node>) -> bool {
     node.children
         .borrow()
@@ -1623,4 +1549,70 @@ fn tag_name(node: &Rc<Node>) -> Option<String> {
         NodeData::Element { name, .. } => Some(name.local.as_ref().to_ascii_lowercase()),
         _ => None,
     }
+}
+
+fn complex_table(node: &Rc<Node>) -> bool {
+    if node_attr(node, "rowspan").is_some_and(|v| v != "1")
+        || node_attr(node, "colspan").is_some_and(|v| v != "1")
+    {
+        return true;
+    }
+    for child in node.children.borrow().iter() {
+        if tag_name(child).is_some_and(|t| {
+            matches!(
+                t.as_str(),
+                "table" | "pre" | "ul" | "ol" | "blockquote" | "div"
+            )
+        }) || complex_table(child)
+        {
+            return true;
+        }
+    }
+    false
+}
+fn safe_table_html(node: &Rc<Node>, base: &str) -> String {
+    match &node.data {
+        NodeData::Text { contents } => escape_html(&contents.borrow()),
+        NodeData::Element { name, attrs, .. } => {
+            let tag = name.local.as_ref();
+            if matches!(tag, "script" | "style" | "iframe" | "object") {
+                return String::new();
+            }
+            let mut out = format!("<{tag}");
+            for a in attrs.borrow().iter() {
+                let key = a.name.local.as_ref();
+                if matches!(
+                    key,
+                    "rowspan" | "colspan" | "scope" | "align" | "title" | "alt"
+                ) {
+                    out.push_str(&format!(" {key}=\"{}\"", escape_html(&a.value)));
+                }
+                if matches!(key, "href" | "src") {
+                    if let Some(url) = absolute(base, &a.value) {
+                        out.push_str(&format!(" {key}=\"{}\"", escape_html(&url)));
+                    }
+                }
+            }
+            out.push('>');
+            for child in node.children.borrow().iter() {
+                out.push_str(&safe_table_html(child, base));
+            }
+            if !matches!(tag, "br" | "hr" | "img" | "input") {
+                out.push_str(&format!("</{tag}>"));
+            }
+            out
+        }
+        _ => String::new(),
+    }
+}
+
+fn escape_plain_label(text: &str) -> String {
+    let mut out = String::new();
+    for ch in text.chars() {
+        if matches!(ch, '\\' | '[' | ']' | '*' | '_' | '`' | '<' | '>') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
 }
