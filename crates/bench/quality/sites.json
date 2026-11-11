@@ -1,0 +1,104 @@
+[
+  {
+    "id": "mdn",
+    "url": "https://developer.mozilla.org/en-US/docs/Web/JavaScript/Guide",
+    "root": "main",
+    "kind": "docs"
+  },
+  {
+    "id": "rust-book",
+    "url": "https://doc.rust-lang.org/book/ch01-00-getting-started.html",
+    "root": "main",
+    "kind": "docs"
+  },
+  {
+    "id": "github",
+    "url": "https://github.com/rust-lang/rust",
+    "root": "article",
+    "kind": "code"
+  },
+  {
+    "id": "wiki-en",
+    "url": "https://en.wikipedia.org/wiki/Web_scraping",
+    "root": "#mw-content-text .mw-parser-output",
+    "kind": "encyclopedia"
+  },
+  {
+    "id": "wiki-zh",
+    "url": "https://zh.wikipedia.org/wiki/网络爬虫",
+    "root": "#mw-content-text .mw-parser-output",
+    "kind": "encyclopedia"
+  },
+  {
+    "id": "wiki-ja",
+    "url": "https://ja.wikipedia.org/wiki/ウェブスクレイピング",
+    "root": "#mw-content-text .mw-parser-output",
+    "kind": "encyclopedia"
+  },
+  {
+    "id": "python-blog",
+    "url": "https://blog.python.org/",
+    "root": "main",
+    "kind": "blog"
+  },
+  {
+    "id": "nasa",
+    "url": "https://www.nasa.gov/news/all-news/",
+    "root": "main",
+    "kind": "news"
+  },
+  {
+    "id": "unsplash",
+    "url": "https://unsplash.com/",
+    "root": "main",
+    "kind": "images",
+    "dynamic": true
+  },
+  {
+    "id": "books",
+    "url": "https://books.toscrape.com/",
+    "root": ".page .page_inner",
+    "kind": "catalog"
+  },
+  {
+    "id": "quotes",
+    "url": "https://quotes.toscrape.com/",
+    "root": ".container",
+    "kind": "listing"
+  },
+  {
+    "id": "quotes-js",
+    "url": "https://quotes.toscrape.com/js/",
+    "root": ".container",
+    "kind": "dynamic",
+    "dynamic": true
+  },
+  {
+    "id": "python-docs",
+    "url": "https://docs.python.org/3/tutorial/introduction.html",
+    "root": "[role=\"main\"]",
+    "kind": "code",
+    "replaces": "github"
+  },
+  {
+    "id": "rust-blog",
+    "url": "https://blog.rust-lang.org/",
+    "root": "#posts",
+    "kind": "news",
+    "replaces": "nasa"
+  },
+  {
+    "id": "books-travel",
+    "url": "https://books.toscrape.com/catalogue/category/books/travel_2/index.html",
+    "root": ".page .page_inner",
+    "kind": "images",
+    "replaces": "unsplash"
+  },
+  {
+    "id": "books-detail",
+    "url": "https://books.toscrape.com/catalogue/a-light-in-the-attic_1000/index.html",
+    "root": ".product_page",
+    "kind": "catalog",
+    "replaces": "books"
+  }
+]
