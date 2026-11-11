@@ -27,6 +27,7 @@ pub(crate) fn convert_markdown(html: &str, base: &str) -> Result<String, String>
     let base_img = base.to_string();
     let base_embed = base.to_string();
     let base_table = base.to_string();
+    let base_definition = base.to_string();
     let mut options = Options::default();
     options.bullet_list_marker = BulletListMarker::Dash;
     options.ul_bullet_spacing = 1;
@@ -67,7 +68,12 @@ pub(crate) fn convert_markdown(html: &str, base: &str) -> Result<String, String>
         .add_handler(vec!["abbr"], abbr_element)
         .add_handler(vec!["q"], quote_element)
         .add_handler(vec!["time"], time_element)
-        .add_handler(vec!["dl"], dl_element)
+        .add_handler(
+            vec!["dl"],
+            move |handlers: &dyn Handlers, element: Element<'_>| {
+                dl_element(handlers, element, &base_definition)
+            },
+        )
         .add_handler(vec!["dt"], dt_element)
         .add_handler(vec!["dd"], dd_element)
         .add_handler(vec!["ruby"], ruby_element)
@@ -163,6 +169,9 @@ fn anchor(handlers: &dyn Handlers, element: Element<'_>, base: &str) -> Option<H
 }
 
 fn image(element: Element<'_>, base: &str) -> Option<HandlerResult> {
+    if hidden_tracking_pixel(&element) {
+        return Some(String::new().into());
+    }
     if class_tokens(&element)
         .any(|token| token.to_ascii_lowercase().starts_with("mwe-math-fallback"))
     {
@@ -212,6 +221,41 @@ fn image(element: Element<'_>, base: &str) -> Option<HandlerResult> {
     } else {
         Some(format!("![{alt}]({src} \"{}\")", escape_markdown_title(title)).into())
     }
+}
+
+fn hidden_tracking_pixel(element: &Element<'_>) -> bool {
+    let one = |key| attr(element, key).is_some_and(|v| v.trim().parse::<u32>() == Ok(1));
+    if !one("width") || !one("height") || attr(element, "alt").is_some_and(|v| !v.trim().is_empty())
+    {
+        return false;
+    }
+    // Tiny placeholders can stand in for useful lazy/responsive images.
+    if [
+        "srcset",
+        "data-srcset",
+        "data-src",
+        "data-original",
+        "data-lazy-src",
+    ]
+    .iter()
+    .any(|key| attr(element, key).is_some_and(|v| !v.trim().is_empty()))
+        || parent_of(element.node).is_some_and(|p| tag_name(&p).as_deref() == Some("picture"))
+    {
+        return false;
+    }
+    has_flag(element, "hidden")
+        || attr(element, "style").is_some_and(|style| {
+            style.split(';').any(|declaration| {
+                let Some((property, value)) = declaration.split_once(':') else {
+                    return false;
+                };
+                let value = value.trim();
+                (property.trim().eq_ignore_ascii_case("display")
+                    && value.eq_ignore_ascii_case("none"))
+                    || (property.trim().eq_ignore_ascii_case("visibility")
+                        && value.eq_ignore_ascii_case("hidden"))
+            })
+        })
 }
 
 fn script_element(handlers: &dyn Handlers, element: Element<'_>) -> Option<HandlerResult> {
@@ -635,13 +679,14 @@ fn time_element(handlers: &dyn Handlers, element: Element<'_>) -> Option<Handler
     Some(format!("{text} ({stamp})").into())
 }
 
-fn dl_element(handlers: &dyn Handlers, element: Element<'_>) -> Option<HandlerResult> {
-    let inner = handlers.walk_children(element.node).content;
-    let inner = inner.trim();
-    if inner.is_empty() {
+fn dl_element(_handlers: &dyn Handlers, element: Element<'_>, base: &str) -> Option<HandlerResult> {
+    if plain_text(element.node).trim().is_empty() {
         return Some(String::new().into());
     }
-    Some(format!("\n\n<dl>\n{inner}\n</dl>\n\n").into())
+    // GFM does not parse Markdown inside a definition-list HTML block.
+    // Serialize its structure as safe HTML, just as for complex tables, so
+    // nested lists, emphasis, code and resolved links remain renderable.
+    Some(format!("\n\n{}\n\n", safe_table_html(element.node, base)).into())
 }
 
 fn dt_element(handlers: &dyn Handlers, element: Element<'_>) -> Option<HandlerResult> {

@@ -1473,6 +1473,21 @@ fn handle_cqe(shard: &mut Shard, ud: u64, result: i32, flags: u32) {
     if op == OP_PROVIDE || slot == u32::MAX {
         return;
     }
+    // Buffer selection transfers ownership on every CQE, even if cancellation
+    // or an earlier CQE already completed this connection. Return buffers for
+    // discarded completions before any stale/done/error early return.
+    if matches!(op, OP_RECV | OP_RECV_MULTI)
+        && (result < 0
+            || !shard
+                .conns
+                .get(slot as usize)
+                .and_then(|c| c.as_ref())
+                .is_some_and(|conn| conn.generation == generation && conn.phase != Phase::Done))
+    {
+        if let Some(id) = buffer_id(flags) {
+            recycle_provided(shard, id);
+        }
+    }
     let (phase, inflight, alt_ud) = {
         let Some(conn) = shard.conns.get_mut(slot as usize).and_then(|c| c.as_mut()) else {
             if op == OP_SEND_ZC && flags & (1 << 1) == 0 {
@@ -2717,5 +2732,70 @@ fn buffer_id(flags: u32) -> Option<u16> {
         Some((flags >> SHIFT) as u16)
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod selected_buffer_tests {
+    use super::*;
+
+    #[test]
+    fn late_completions_return_all_selected_buffers_to_kernel() {
+        let (_tx, rx) = mpsc::channel(1);
+        let mut shard = Shard {
+            id: 0,
+            rx,
+            wake: -1,
+            ring: IoUring::new(64).unwrap(),
+            conns: Vec::new(),
+            free: Vec::new(),
+            pool: HashMap::new(),
+            pending: VecDeque::new(),
+            host_inflight: HashMap::new(),
+            wake_buf: [0; 8],
+            timeout: types::Timespec::new(),
+            tls: default_tls_config(),
+            provided: true,
+            buffers: vec![0; 32 * 8192],
+            buf_len: 8192,
+            shutting_down: false,
+            wake_armed: false,
+            timeout_armed: false,
+            generations: Vec::new(),
+            seen_tcp: HashSet::new(),
+            zc_send: false,
+            send_slab: Vec::new(),
+            send_len: SEND_LEN,
+            send_free: Vec::new(),
+            zc_pending: HashMap::new(),
+            shutdown_spins: 0,
+        };
+        // Model 32 CQEs whose receive buffers have already been selected by
+        // the kernel but whose owning connection has since been retired.
+        for id in 0..32u32 {
+            handle_cqe(&mut shard, pack(0, 1, OP_RECV_MULTI), 1, 1 | (id << 16));
+        }
+        // Ask the actual kernel how many buffers were returned, not an
+        // application-side counter that could disagree with ownership.
+        let remove = opcode::RemoveBuffers::new(32, 1).build().user_data(999);
+        push_sq(&mut shard.ring, &remove).unwrap();
+        shard.ring.submit_and_wait(1).unwrap();
+        let mut count = None;
+        for _ in 0..100 {
+            for cqe in shard.ring.completion() {
+                if cqe.user_data() == 999 {
+                    count = Some(cqe.result());
+                }
+            }
+            if count.is_some() {
+                break;
+            }
+            shard.ring.submit_and_wait(1).unwrap();
+        }
+        assert_eq!(
+            count,
+            Some(32),
+            "late CQEs must not leak the selected buffer group"
+        );
     }
 }

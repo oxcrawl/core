@@ -9,6 +9,69 @@ fn page(text: &str, content_type: &str, url: &str) -> FetchedPage {
         ..Default::default()
     }
 }
+
+#[test]
+fn definition_lists_preserve_renderable_links_and_nested_structure() {
+    let p = page(
+        include_str!("fixtures/definition-navigation.html"),
+        "text/html",
+        "https://developer.mozilla.org/en-US/docs/Web/JavaScript/Guide",
+    );
+    let out = HtmlProcessor.process(&p, &Default::default());
+    let md = &out.markdown.raw;
+    // GFM treats dl as an HTML block: Markdown links/lists inside it are literal.
+    assert!(md.contains("<dt><code>Array</code> <strong>reference</strong></dt>"), "{md}");
+    assert!(md.contains("<ul>") && md.contains("<li><a href="), "{md}");
+    assert!(md.contains("https://developer.mozilla.org/en-US/docs/Web/Reference/Global_Objects/Array/map"), "{md}");
+    assert!(md.contains("<code>map()</code></a>"), "{md}");
+    assert!(md.contains("a=1&amp;b=2") && md.contains("Other <em>guide</em>"), "{md}");
+    assert_eq!(md.matches("<dl>").count(), 2, "{md}");
+    assert!(!md.contains("[map()]") && !md.contains("&lt;code&gt;"), "{md}");
+    assert!(out.plain_text.contains("A new array."));
+}
+
+#[test]
+fn definition_list_html_keeps_safe_attributes_only() {
+    let out = HtmlProcessor.process(
+        &page(
+            "<dl onclick='bad()'><dt>Term</dt><dd><a href='javascript:bad()' onmouseover='bad()'>label</a><script>bad()</script><img src='/diagram.png' onerror='bad()'><p title='a &amp; b'>Description</p></dd></dl>",
+            "text/html", "https://example.com/guide",
+        ),
+        &Default::default(),
+    );
+    assert!(!out.markdown.raw.contains("javascript:") && !out.markdown.raw.contains("bad()"));
+    assert!(out.markdown.raw.contains("src=\"https://example.com/diagram.png\""));
+    assert!(out.markdown.raw.contains("title=\"a &amp; b\""));
+    assert!(out.plain_text.contains("Description"));
+}
+
+#[test]
+fn hidden_tracking_pixels_do_not_pollute_markdown_or_hide_real_image_candidates() {
+    let out = HtmlProcessor.process(
+        &page(
+            "<main><p>Product description.</p><img width='1' height='1' style='display:none;visibility:hidden' src='/tracking'><img width='1' height='1' src='/visible-dot.png'><img width='1' height='1' hidden src='/placeholder' data-src='/cover.jpg'><img width='1' height='1' hidden src='/responsive-placeholder' srcset='/large.jpg 2x'><img width='1' height='1' hidden alt='Meaningful diagram' src='/diagram.svg'></main>",
+            "text/html", "https://example.com/product",
+        ),
+        &Default::default(),
+    );
+    assert!(!out.markdown.raw.contains("https://example.com/tracking"), "{}", out.markdown.raw);
+    for name in ["visible-dot.png", "placeholder", "responsive-placeholder", "diagram.svg"] {
+        assert!(out.markdown.raw.contains(name), "missing {name}: {}", out.markdown.raw);
+    }
+    // Retain acquisition/media inventory evidence; this only removes presentation noise.
+    assert!(out.media.images.iter().any(|i| i.src == "https://example.com/tracking"));
+    assert!(out.media.images.iter().any(|i| i.src == "https://example.com/cover.jpg"));
+}
+
+#[test]
+fn script_only_documents_report_empty_extracted_content() {
+    let out = HtmlProcessor.process(
+        &page("<html><head><title>Interactive map</title><script>window.data = [1,2,3];</script></head><body><div id='map'></div><script src='/map.js'></script></body></html>", "text/html", "https://example.com/map"),
+        &Default::default(),
+    );
+    assert!(out.plain_text.trim().is_empty() && out.markdown.raw.trim().is_empty());
+    assert!(out.metadata.get("content_quality.warnings").is_some_and(|s|s.contains("empty_extracted_content")));
+}
 #[test]
 fn html5_multilingual_structures_and_media() {
     let page = page(
@@ -286,4 +349,89 @@ fn pruning_does_not_split_inline_text_in_a_leaf_container() {
         "{}",
         out.markdown.fit
     );
+}
+
+#[test]
+fn content_selection_preserves_document_context() {
+    let input = r#"<html lang="zh-Hans"><head>
+        <base href="/assets/">
+        <title> 文档 &amp; 示例 </title>
+        <meta property="og:title" content="分享标题">
+        <link rel="canonical" href="article">
+        <script type="application/ld+json">{"@type":"Article"}</script>
+        </head><body><aside>外部噪声</aside>
+        <main><p>正文 <a href="next">下一页</a></p><img src="photo.png" alt="photo"></main>
+        </body></html>"#;
+    for exclude in [false, true] {
+        let mut cfg = CrawlerRunConfig::default();
+        if exclude {
+            cfg.excluded_selector = Some("head, aside".into());
+        } else {
+            cfg.css_selector = Some("main".into());
+        }
+        let out = HtmlProcessor.process(
+            &page(input, "text/html", "https://example.com/redirected/page"),
+            &cfg,
+        );
+        assert_eq!(out.metadata["title"], "文档 & 示例");
+        assert_eq!(out.metadata["og:title"], "分享标题");
+        assert_eq!(out.metadata["lang"], "zh-Hans");
+        assert_eq!(
+            out.metadata["canonical"],
+            "https://example.com/assets/article"
+        );
+        assert!(out.metadata["json_ld"].contains("Article"));
+        assert!(
+            out.links
+                .internal
+                .iter()
+                .any(|l| l.href == "https://example.com/assets/next")
+        );
+        assert!(
+            out.media
+                .images
+                .iter()
+                .any(|m| m.src == "https://example.com/assets/photo.png")
+        );
+        assert!(out.markdown.raw.contains("https://example.com/assets/next"));
+        assert!(!out.plain_text.contains("外部噪声"));
+        assert!(!out.plain_text.contains("Article"));
+    }
+}
+
+#[test]
+fn responsive_media_urls_keep_embedded_commas() {
+    let out = HtmlProcessor.process(
+        &page(
+            r#"<picture><source srcset="data:image/png;base64,AAAA 1x, /img/large,wide.png 2x"><img src="/fallback.png" srcset="/small.png, /large.png 2x"></picture>"#,
+            "text/html", "https://example.com/page",
+        ), &Default::default(),
+    );
+    let urls: Vec<_> = out.media.images.iter().map(|m| m.src.as_str()).collect();
+    assert!(
+        urls.contains(&"https://example.com/img/large,wide.png"),
+        "{urls:?}"
+    );
+    assert!(urls.contains(&"https://example.com/small.png"));
+    assert!(urls.contains(&"https://example.com/large.png"));
+    assert!(!urls.contains(&"https://example.com/AAAA"), "{urls:?}");
+}
+
+#[test]
+fn selector_fallbacks_are_visible_without_losing_content() {
+    for (selector, warning) in [
+        (".missing", "css_selector_no_match_fallback"),
+        ("[", "invalid_css_selector"),
+    ] {
+        let mut cfg = CrawlerRunConfig::default();
+        cfg.css_selector = Some(selector.into());
+        cfg.excluded_selector = Some("[".into());
+        let out = HtmlProcessor.process(
+            &page("<main>保留正文</main>", "text/html", "https://example.com"),
+            &cfg,
+        );
+        assert!(out.plain_text.contains("保留正文"));
+        assert!(out.metadata["content_quality.warnings"].contains(warning));
+        assert!(out.metadata["content_quality.warnings"].contains("invalid_excluded_selector"));
+    }
 }

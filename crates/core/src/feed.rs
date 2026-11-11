@@ -1,6 +1,6 @@
 use quick_xml::Reader;
-use quick_xml::events::{BytesStart, Event};
 use quick_xml::XmlVersion;
+use quick_xml::events::{BytesStart, Event};
 use scraper::Html;
 
 #[derive(Default)]
@@ -44,12 +44,7 @@ impl Parser {
         }
     }
 
-    fn start(
-        &mut self,
-        tag: &str,
-        depth: usize,
-        element: &BytesStart<'_>,
-    ) -> Result<(), String> {
+    fn start(&mut self, tag: &str, depth: usize, element: &BytesStart<'_>) -> Result<(), String> {
         if depth == 1 {
             self.root = Some(tag.to_ascii_lowercase());
         }

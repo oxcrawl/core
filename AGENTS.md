@@ -2,9 +2,12 @@
 
 These constraints apply to every core-owned process. Chromium, TiKV/PD and
 other independently operated services are outside the process boundary.
+Third-party client/SDK transport internals are outside the migration scope;
+use existing upstream clients without forking them for io_uring. Approved
+integration call sites and their limits are in scripts/io-contract.json.
 
-- Production socket and filesystem payload I/O must use io_uring. Do not add
-  Tokio/Mio sockets, synchronous file/network I/O, blocking DNS, or wrap I/O in
+- Core-owned direct socket and filesystem payload I/O must use io_uring.
+  Do not add Tokio/Mio sockets, synchronous file/network I/O, blocking DNS, or wrap I/O in
   spawn_blocking. Async syntax alone does not establish compliance.
 - CPU work belongs on a bounded CPU executor. Ring creation and thread joining
   may use a blocking worker solely for startup/teardown synchronization; never
@@ -26,8 +29,11 @@ other independently operated services are outside the process boundary.
   inside test modules or the bench crate, never in production implementations.
 - Existing migration debt is recorded in scripts/io-debt.json. Do not add or
   disguise violations, increase an allowance, or declare the project compliant
-  while debt remains. The migration CI gate prevents new debt; the strict gate
-  must fail until all debt and dependency transport gaps have been removed.
+  while owned debt remains. The migration CI gate prevents new debt; the strict
+  gate must fail until owned findings and owned transport gaps are removed.
+  Dependency exclusions must name exact existing call sites; they cannot
+  exempt direct sockets, DNS, files, queues, or payload work in blocking workers.
+  Report third-party I/O as excluded, never as io_uring-certified.
 - Before release, run source/dependency gates, syscall verification, protocol,
   cancellation, fencing and failover tests. Do not equate compilation or a
   small local benchmark with 128-replica capacity verification.
