@@ -38,6 +38,8 @@ pub struct PageCard {
 /// Full markdown plus handles for bodies stored outside the JSON response.
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct PageDocument {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_quality: Option<crate::ContentQuality>,
     pub card: PageCard,
     pub markdown: String,
     #[schema(value_type = Object)]
@@ -132,6 +134,7 @@ impl PageDocument {
         };
         Self {
             card: PageCard::from_result(result),
+            content_quality: result.content_quality.clone(),
             markdown: result.markdown.raw.clone(),
             extracted: result.extracted.clone(),
             artifacts,

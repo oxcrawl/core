@@ -121,7 +121,7 @@ fn blob_view(html: &str, page_url: &str, loc: &CodeUrl) -> Option<RepoView> {
         return Some(render_blob(filename, &path, &lines));
     }
     let readme = rich_text(html).or_else(|| readme_html(html))?;
-    let markdown = convert_markdown(&readme, page_url).trim().to_string();
+    let markdown = convert_markdown(&readme, page_url).ok()?.trim().to_string();
     if markdown.is_empty() {
         return None;
     }
@@ -179,7 +179,7 @@ fn tree_view(html: &str, page_url: &str, loc: &CodeUrl) -> Option<RepoView> {
         links.push((href, item.name.clone()));
     }
     if let Some(readme) = readme_html {
-        let body = convert_markdown(&readme, page_url);
+        let body = convert_markdown(&readme, page_url).ok()?;
         let body = body.trim();
         if !body.is_empty() {
             if !items.is_empty() {

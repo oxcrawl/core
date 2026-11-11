@@ -1,5 +1,5 @@
 use crate::filter::{Block, bm25, prune, split_blocks, word_count};
-use crate::token::{Tok, tokenize};
+use crate::token::Tok;
 use crawl4rs_core::{
     ContentFilterKind, CrawlerRunConfig, FetchedPage, Link, LinkSet, MarkdownBody, MarkdownSource,
     MediaItem, MediaSet, PageProcessor, ProcessedPage, TableData,
@@ -11,10 +11,47 @@ pub struct HtmlProcessor;
 
 impl PageProcessor for HtmlProcessor {
     fn process(&self, page: &FetchedPage, cfg: &CrawlerRunConfig) -> ProcessedPage {
-        let html = prepare_html(&page.body, cfg);
-        let toks = tokenize(&html);
+        let input = String::from_utf8_lossy(&page.body);
+        let native_markdown = crawl4rs_core::is_markdown_input(
+            page.header("content-type").unwrap_or(""),
+            &page.final_url,
+            &input,
+        );
+        let plain_input = !native_markdown
+            && page
+                .header("content-type")
+                .unwrap_or("")
+                .split(';')
+                .next()
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("text/plain"));
+        let body = if native_markdown {
+            crawl4rs_core::markdown_html(&input)
+        } else if plain_input {
+            format!("<pre>{}</pre>", escape_text(&input))
+        } else {
+            input.to_string()
+        };
+        let body = protect_pre_literals(body);
+        let html = prepare_html(body, cfg);
+        let doc = scraper::Html::parse_document(&html);
+        let toks = dom_tokens(&doc);
+        let mut warnings = Vec::new();
         let base = base_from_tokens(&toks, &page.final_url);
-        let (filtered, meta, mut links, media, tables) = walk(&toks, &base, cfg, &page.final_url);
+        let (filtered, mut meta, mut links, mut media, tables) =
+            walk(&toks, &base, cfg, &page.final_url);
+        capture_document_meta(&doc, page, &base, &mut meta);
+        enrich_media(&doc, &base, &page.final_url, cfg, &mut media);
+        meta.insert(
+            "content_quality.input_format".into(),
+            if native_markdown {
+                "markdown"
+            } else if plain_input {
+                "text"
+            } else {
+                "html"
+            }
+            .into(),
+        );
         let mut cleaned_html = serialize(&filtered, cfg.keep_data_attributes);
         let repo = crate::github::repo_view(&html, &page.final_url).map(|mut view| {
             view.markdown = apply_only_text(std::mem::take(&mut view.markdown), cfg);
@@ -36,15 +73,18 @@ impl PageProcessor for HtmlProcessor {
         let markdown_raw = if let Some(view) = &repo {
             view.markdown.clone()
         } else {
-            markdown_for_targets(&html, &filtered, cfg, &base)
+            markdown_for_targets(&html, &filtered, cfg, &base, &mut warnings)
         };
         let filtered_on = !matches!(cfg.content_filter, ContentFilterKind::None);
         let (fit_html, fit_md) = if !filtered_on {
             let mut fit_html = cleaned_html.clone();
+            if fit_html.len() > 300_000 {
+                warnings.push("fit_html_truncated".into());
+            }
             truncate_utf8(&mut fit_html, 300_000);
             (fit_html, markdown_raw.clone())
         } else {
-            let fit_blocks = match cfg.content_filter {
+            let mut fit_blocks = match cfg.content_filter {
                 ContentFilterKind::Bm25 => {
                     let query = cfg.bm25_query.clone().unwrap_or_default();
                     bm25(split_blocks(&filtered), &query)
@@ -54,10 +94,29 @@ impl PageProcessor for HtmlProcessor {
                 }
                 ContentFilterKind::None => Vec::new(),
             };
+            if fit_blocks.is_empty()
+                && (!matches!(cfg.content_filter, ContentFilterKind::Bm25)
+                    || cfg
+                        .bm25_query
+                        .as_deref()
+                        .is_none_or(|q| crawl4rs_core::search_terms(q).is_empty()))
+                && filtered
+                    .iter()
+                    .any(|t| matches!(t, Tok::Text(v) if !v.trim().is_empty()))
+            {
+                fit_blocks = split_blocks(&filtered);
+                warnings.push("filter_empty_fallback".into());
+            }
             let fit_toks = flatten_blocks(&fit_blocks);
             let mut fit_html = serialize(&fit_toks, cfg.keep_data_attributes);
+            if fit_html.len() > 300_000 {
+                warnings.push("fit_html_truncated".into());
+            }
             truncate_utf8(&mut fit_html, 300_000);
-            (fit_html, render_markdown(&fit_toks, cfg, &base))
+            (
+                fit_html,
+                render_markdown(&fit_toks, cfg, &base, &mut warnings),
+            )
         };
         let fit_md = repo
             .as_ref()
@@ -67,7 +126,7 @@ impl PageProcessor for HtmlProcessor {
             view.markdown.clone()
         } else {
             match cfg.markdown_source {
-                MarkdownSource::Raw => render_markdown(&toks, cfg, &base),
+                MarkdownSource::Raw => render_markdown(&toks, cfg, &base, &mut warnings),
                 MarkdownSource::Cleaned => markdown_raw,
                 MarkdownSource::Fit => fit_md.clone(),
             }
@@ -75,18 +134,31 @@ impl PageProcessor for HtmlProcessor {
         let plain_text = if let Some(view) = &repo {
             view.plain.clone()
         } else {
-            filtered
-                .iter()
-                .filter_map(|t| match t {
-                    Tok::Text(text) => Some(*text),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-                .join(" ")
+            plain_from_tokens(&filtered)
         };
         if cfg.prettiify {
             cleaned_html = prettify(&cleaned_html);
         }
+        if !warnings.is_empty() {
+            let joined = warnings.join(",");
+            meta.entry("content_quality.warnings".into())
+                .and_modify(|v| {
+                    v.push(',');
+                    v.push_str(&joined);
+                })
+                .or_insert(joined);
+        }
+        let chosen = if (native_markdown || plain_input)
+            && !matches!(cfg.markdown_source, MarkdownSource::Fit)
+        {
+            if cfg.only_text && native_markdown {
+                crawl4rs_core::markdown_text(&input)
+            } else {
+                input.to_string()
+            }
+        } else {
+            chosen
+        };
         ProcessedPage {
             cleaned_html,
             fit_html: fit_html.clone(),
@@ -100,20 +172,30 @@ impl PageProcessor for HtmlProcessor {
     }
 }
 
-fn render_markdown(toks: &[Tok<'_>], cfg: &CrawlerRunConfig, base: &str) -> String {
-    let thinned =
-        (cfg.word_count_threshold > 0).then(|| thin_tokens(toks, cfg.word_count_threshold));
-    let toks = thinned.as_deref().unwrap_or(toks);
+fn render_markdown(
+    toks: &[Tok<'_>],
+    cfg: &CrawlerRunConfig,
+    base: &str,
+    warnings: &mut Vec<String>,
+) -> String {
     let html = serialize(toks, true);
-    let md = collapse_blank(&crate::markdown::convert_markdown(&html, base));
+    let md = match crate::markdown::convert_markdown(&html, base) {
+        Ok(md) if md.trim().is_empty() && !plain_from_tokens(toks).is_empty() => {
+            warnings.push("markdown_empty_plain_text_fallback".into());
+            plain_from_tokens(toks)
+        }
+        Ok(md) => md.trim_matches('\n').to_owned(),
+        Err(_) => {
+            warnings.push("markdown_conversion_failed_plain_text_fallback".into());
+            plain_from_tokens(toks)
+        }
+    };
     apply_only_text(md, cfg)
 }
 
 fn apply_only_text(md: String, cfg: &CrawlerRunConfig) -> String {
     if cfg.only_text {
-        md.chars()
-            .filter(|ch| *ch != '#' && *ch != '*' && *ch != '`')
-            .collect()
+        crawl4rs_core::markdown_text(&md)
     } else {
         md
     }
@@ -124,25 +206,26 @@ fn markdown_for_targets(
     filtered: &[Tok<'_>],
     cfg: &CrawlerRunConfig,
     base: &str,
+    warnings: &mut Vec<String>,
 ) -> String {
     if cfg.target_elements.is_empty() {
-        return render_markdown(filtered, cfg, base);
+        return render_markdown(filtered, cfg, base, warnings);
     }
     let doc = scraper::Html::parse_document(html);
     let mut combined = String::new();
     for selector in &cfg.target_elements {
         combined.push_str(&region_from(&doc, selector, html));
     }
-    let toks = tokenize(&combined);
-    render_markdown(&toks, cfg, base)
+    let doc = scraper::Html::parse_document(&combined);
+    let toks = dom_tokens(&doc);
+    render_markdown(&toks, cfg, base, warnings)
 }
 
-fn prepare_html(body: &[u8], cfg: &CrawlerRunConfig) -> String {
-    let borrowed = String::from_utf8_lossy(body);
-    let text = if noscript_unbalanced(borrowed.as_ref()) {
-        strip_noscript_tags(borrowed.as_ref())
+fn prepare_html(body: String, cfg: &CrawlerRunConfig) -> String {
+    let text = if noscript_unbalanced(&body) {
+        strip_noscript_tags(&body)
     } else {
-        borrowed.into_owned()
+        body
     };
     match (
         cfg.css_selector.as_deref(),
@@ -259,15 +342,14 @@ fn strip_selector(html: &str, selector: &str) -> String {
     let Ok(sel) = scraper::Selector::parse(selector) else {
         return html.to_string();
     };
-    let doc = scraper::Html::parse_document(html);
-    let mut out = html.to_string();
-    for el in doc.select(&sel) {
-        let snippet = el.html();
-        if let Some(pos) = out.find(&snippet) {
-            out.replace_range(pos..pos + snippet.len(), "");
+    let mut doc = scraper::Html::parse_document(html);
+    let nodes: Vec<_> = doc.select(&sel).map(|el| el.id()).collect();
+    for id in nodes {
+        if let Some(mut node) = doc.tree.get_mut(id) {
+            node.detach();
         }
     }
-    out
+    doc.html()
 }
 
 fn flatten_blocks<'a>(blocks: &[Block<'a>]) -> Vec<Tok<'a>> {
@@ -282,7 +364,9 @@ fn base_from_tokens(toks: &[Tok<'_>], page_url: &str) -> String {
                 {
                     if let Ok(base) = Url::parse(page_url) {
                         if let Ok(joined) = base.join(href) {
-                            return joined.to_string();
+                            if matches!(joined.scheme(), "http" | "https") {
+                                return joined.to_string();
+                            }
                         }
                     }
                 }
@@ -357,26 +441,34 @@ fn walk<'a>(
                     link_text.clear();
                     link_title.clear();
                     if let Some(href) = attr(attrs, "href") {
-                        let href = decode_entities(href);
+                        let href = std::borrow::Cow::Borrowed(href);
                         if let Some(abs) = absolute(base, href.as_ref()) {
                             if !is_infrastructure_url(&abs) {
                                 current_link = Some(abs);
-                                link_title = decode_entities(attr(attrs, "title").unwrap_or(""))
-                                    .trim()
-                                    .to_string();
+                                link_title =
+                                    std::borrow::Cow::Borrowed(attr(attrs, "title").unwrap_or(""))
+                                        .trim()
+                                        .to_string();
                             }
                         }
                     }
                 }
-                if matches!(lname.as_str(), "img" | "video" | "audio" | "source") {
+                if matches!(lname.as_str(), "img" | "video" | "audio") {
                     if let Some(src) = attr(attrs, "src")
-                        .map(decode_entities)
+                        .or_else(|| attr(attrs, "data-src"))
+                        .or_else(|| attr(attrs, "data-original"))
+                        .map(std::borrow::Cow::Borrowed)
                         .as_ref()
                         .and_then(|s| absolute(base, s.as_ref()))
+                        .filter(|s| {
+                            Url::parse(s).is_ok_and(|u| matches!(u.scheme(), "http" | "https"))
+                        })
                     {
-                        let alt = decode_entities(attr(attrs, "alt").unwrap_or("")).into_owned();
+                        let alt = std::borrow::Cow::Borrowed(attr(attrs, "alt").unwrap_or(""))
+                            .into_owned();
                         let srcset =
-                            decode_entities(attr(attrs, "srcset").unwrap_or("")).into_owned();
+                            std::borrow::Cow::Borrowed(attr(attrs, "srcset").unwrap_or(""))
+                                .into_owned();
                         let desc = if word_count(&alt) >= cfg.image_description_min_word_threshold {
                             alt.clone()
                         } else {
@@ -392,7 +484,7 @@ fn walk<'a>(
                         };
                         match lname.as_str() {
                             "img" => media.images.push(item),
-                            "video" | "source" => media.videos.push(item),
+                            "video" => media.videos.push(item),
                             "audio" => media.audios.push(item),
                             _ => {}
                         }
@@ -507,7 +599,7 @@ fn walk<'a>(
                 if !skip.is_empty() {
                     continue;
                 }
-                let decoded = decode_entities(text);
+                let decoded = std::borrow::Cow::Borrowed(*text);
                 if in_title {
                     title_text.push_str(decoded.as_ref());
                 }
@@ -627,16 +719,13 @@ fn capture_meta(attrs: &[(&str, &str)], meta: &mut BTreeMap<String, String>) {
     let name = attr(attrs, "name").or_else(|| attr(attrs, "property"));
     let content = attr(attrs, "content");
     if let (Some(name), Some(content)) = (name, content) {
-        meta.insert(name.to_string(), decode_entities(content).into_owned());
+        meta.insert(name.to_string(), content.to_owned());
     }
 }
 
 pub(crate) fn absolute(base: &str, href: &str) -> Option<String> {
-    if href.starts_with("javascript:") || href.starts_with("data:") {
-        return None;
-    }
-    let base = Url::parse(base).ok()?;
-    base.join(href).ok().map(|u| u.to_string())
+    let joined = Url::parse(base).ok()?.join(href.trim()).ok()?;
+    matches!(joined.scheme(), "http" | "https" | "mailto" | "tel").then(|| joined.to_string())
 }
 
 /// Cloudflare injects hidden `/cdn-cgi/` links. Following them fetches a decoy
@@ -677,7 +766,7 @@ fn image_score(src: &str, alt: &str, desc: &str) -> i32 {
 
 fn serialize(toks: &[Tok<'_>], keep_data: bool) -> String {
     let mut out = String::new();
-    let mut in_pre = 0i32;
+    let mut in_raw = false;
     for tok in toks {
         match tok {
             Tok::Start {
@@ -688,140 +777,54 @@ fn serialize(toks: &[Tok<'_>], keep_data: bool) -> String {
                 out.push('<');
                 out.push_str(name);
                 for (k, v) in attrs {
+                    if k.to_ascii_lowercase().starts_with("on") {
+                        continue;
+                    }
+                    if matches!(*k, "href" | "src" | "action" | "formaction")
+                        && Url::parse(v.trim()).is_ok_and(|u| {
+                            !matches!(u.scheme(), "http" | "https" | "mailto" | "tel")
+                        })
+                    {
+                        continue;
+                    }
                     if !keep_data && k.to_ascii_lowercase().starts_with("data-") {
                         continue;
                     }
                     out.push(' ');
                     out.push_str(k);
                     out.push_str("=\"");
-                    out.push_str(&v.replace('"', "&quot;"));
+                    out.push_str(&escape_text(v).replace('"', "&quot;"));
                     out.push('"');
                 }
                 if *self_closing {
                     out.push_str(" />");
                 } else {
                     out.push('>');
-                    if name.eq_ignore_ascii_case("pre")
-                        || (name.eq_ignore_ascii_case("script")
-                            && crate::token::is_math_script(attrs))
-                    {
-                        in_pre += 1;
-                    }
+                    in_raw = matches!(*name, "script" | "style");
                 }
             }
             Tok::End { name } => {
-                if name.eq_ignore_ascii_case("pre") || name.eq_ignore_ascii_case("script") {
-                    in_pre = (in_pre - 1).max(0);
+                if matches!(*name, "script" | "style") {
+                    in_raw = false;
                 }
                 out.push_str("</");
                 out.push_str(name);
                 out.push('>');
             }
             Tok::Text(text) => {
-                if in_pre > 0 {
-                    push_escaped_pre(&mut out, text);
-                } else {
+                if in_raw {
                     out.push_str(text);
+                } else {
+                    out.push_str(&escape_text(text));
                 }
             }
         }
     }
     out
-}
-
-/// `<pre>` text is raw source. Escape it so the markdown parser sees code,
-/// not a new tag, then decodes `&lt;` back to `<`.
-fn push_escaped_pre(out: &mut String, text: &str) {
-    for ch in text.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            _ => out.push(ch),
-        }
-    }
 }
 
 fn prettify(html: &str) -> String {
     html.replace("><", ">\n<")
-}
-
-fn thin_tokens<'a>(toks: &[Tok<'a>], word_threshold: usize) -> Vec<Tok<'a>> {
-    let mut out = Vec::with_capacity(toks.len());
-    let mut heading = 0i32;
-    let mut in_pre = 0i32;
-    let mut in_code = false;
-    let mut in_link = false;
-    for (index, tok) in toks.iter().enumerate() {
-        match tok {
-            Tok::Start { name, .. } => {
-                match name.to_ascii_lowercase().as_str() {
-                    "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => heading += 1,
-                    "pre" => in_pre += 1,
-                    "code" if in_pre == 0 => in_code = true,
-                    "a" => in_link = true,
-                    _ => {}
-                }
-                out.push(tok.clone());
-            }
-            Tok::End { name } => {
-                match name.to_ascii_lowercase().as_str() {
-                    "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => heading = (heading - 1).max(0),
-                    "pre" => in_pre = (in_pre - 1).max(0),
-                    "code" if in_pre == 0 => in_code = false,
-                    "a" => in_link = false,
-                    _ => {}
-                }
-                out.push(tok.clone());
-            }
-            Tok::Text(text) => {
-                let short = heading == 0
-                    && in_pre == 0
-                    && !in_code
-                    && !in_link
-                    && !adjacent_to_inline(toks, index)
-                    && word_count(text) < word_threshold
-                    && text.trim().len() < 40;
-                if !short {
-                    out.push(tok.clone());
-                }
-            }
-        }
-    }
-    out
-}
-
-/// Short words glued to an inline command, formula, or link, such as 「为」 or
-/// 「（」 before H₂O, belong with that run. Nav crumbs are not next to one.
-fn adjacent_to_inline(toks: &[Tok<'_>], index: usize) -> bool {
-    neighbor_is_inline(toks, index, -1) || neighbor_is_inline(toks, index, 1)
-}
-
-fn neighbor_is_inline(toks: &[Tok<'_>], index: usize, step: isize) -> bool {
-    let mut cursor = index as isize + step;
-    while cursor >= 0 && (cursor as usize) < toks.len() {
-        match &toks[cursor as usize] {
-            Tok::Text(text) if text.trim().is_empty() => {}
-            Tok::Start { name, .. } | Tok::End { name } if is_kept_inline(name) => return true,
-            _ => return false,
-        }
-        cursor += step;
-    }
-    false
-}
-
-fn is_kept_inline(name: &str) -> bool {
-    ["a", "sub", "sup", "strong", "b", "em", "i", "code", "abbr"]
-        .iter()
-        .any(|tag| name.eq_ignore_ascii_case(tag))
-}
-
-pub(crate) fn markdown_link(text: &str, href: &str, title: &str) -> String {
-    if title.is_empty() {
-        format!("[{text}]({href})")
-    } else {
-        format!("[{text}]({href} \"{}\")", escape_markdown_title(title))
-    }
 }
 
 fn truncate_utf8(text: &mut String, max_bytes: usize) {
@@ -971,143 +974,6 @@ pub(crate) fn unwrap_citation(text: &str) -> &str {
     }
 }
 
-pub(crate) fn decode_entities(input: &str) -> std::borrow::Cow<'_, str> {
-    if !input.contains('&') {
-        return std::borrow::Cow::Borrowed(input);
-    }
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(pos) = rest.find('&') {
-        out.push_str(&rest[..pos]);
-        let after = &rest[pos + 1..];
-        if let Some((ch, len)) = entity_at(after) {
-            out.push(ch);
-            rest = &after[len..];
-        } else {
-            out.push('&');
-            rest = after;
-        }
-    }
-    out.push_str(rest);
-    std::borrow::Cow::Owned(out)
-}
-
-fn entity_at(after: &str) -> Option<(char, usize)> {
-    if let Some(rest) = after.strip_prefix('#') {
-        let (digits, hex) = if let Some(hex) = rest.strip_prefix(['x', 'X']) {
-            (hex, true)
-        } else {
-            (rest, false)
-        };
-        let end = digits.find(';')?;
-        if end == 0 || end > 7 {
-            return None;
-        }
-        let num = &digits[..end];
-        let code = if hex {
-            u32::from_str_radix(num, 16).ok()?
-        } else if num.bytes().all(|b| b.is_ascii_digit()) {
-            num.parse().ok()?
-        } else {
-            return None;
-        };
-        if code == 0 {
-            return None;
-        }
-        let ch = char::from_u32(code)?;
-        let consumed = 1 + usize::from(hex) + end + 1;
-        return Some((ch, consumed));
-    }
-    let end = after.find(';')?;
-    if end == 0 || end > 16 {
-        return None;
-    }
-    let ch = named_entity(&after[..end])?;
-    Some((ch, end + 1))
-}
-
-fn named_entity(name: &str) -> Option<char> {
-    Some(match name {
-        "amp" => '&',
-        "lt" => '<',
-        "gt" => '>',
-        "quot" => '"',
-        "apos" => '\'',
-        "nbsp" => '\u{00A0}',
-        "mdash" => '\u{2014}',
-        "ndash" => '\u{2013}',
-        "hellip" => '\u{2026}',
-        "laquo" => '\u{00AB}',
-        "raquo" => '\u{00BB}',
-        "lsquo" => '\u{2018}',
-        "rsquo" => '\u{2019}',
-        "ldquo" => '\u{201C}',
-        "rdquo" => '\u{201D}',
-        "sbquo" => '\u{201A}',
-        "bdquo" => '\u{201E}',
-        "bull" => '\u{2022}',
-        "middot" => '\u{00B7}',
-        "times" => '\u{00D7}',
-        "divide" => '\u{00F7}',
-        "deg" => '\u{00B0}',
-        "plusmn" => '\u{00B1}',
-        "para" => '\u{00B6}',
-        "sect" => '\u{00A7}',
-        "copy" => '\u{00A9}',
-        "reg" => '\u{00AE}',
-        "trade" => '\u{2122}',
-        "dagger" => '\u{2020}',
-        "Dagger" => '\u{2021}',
-        "prime" => '\u{2032}',
-        "Prime" => '\u{2033}',
-        "euro" => '\u{20AC}',
-        "pound" => '\u{00A3}',
-        "yen" => '\u{00A5}',
-        "cent" => '\u{00A2}',
-        "shy" => '\u{00AD}',
-        "ensp" => '\u{2002}',
-        "emsp" => '\u{2003}',
-        "thinsp" => '\u{2009}',
-        "zwnj" => '\u{200C}',
-        "zwj" => '\u{200D}',
-        "lrm" => '\u{200E}',
-        "rlm" => '\u{200F}',
-        _ => return None,
-    })
-}
-
-pub(crate) fn escape_markdown_title(title: &str) -> String {
-    let mut out = String::with_capacity(title.len());
-    for ch in title.chars() {
-        match ch {
-            '\\' | '"' | '(' | ')' => {
-                out.push('\\');
-                out.push(ch);
-            }
-            _ => out.push(ch),
-        }
-    }
-    out
-}
-
-fn collapse_blank(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut blanks = 0;
-    for line in input.lines() {
-        if line.trim().is_empty() {
-            blanks += 1;
-            if blanks <= 2 {
-                out.push('\n');
-            }
-        } else {
-            blanks = 0;
-            out.push_str(line.trim_end());
-            out.push('\n');
-        }
-    }
-    out.trim().to_string()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1228,7 +1094,7 @@ mod tests {
     }
 
     #[test]
-    fn keeps_inline_commands_when_word_threshold_drops_short_text() {
+    fn word_threshold_preserves_inline_commands_and_short_content() {
         let html = r#"<html><body>
             <span>Menu</span>
             <p>然后就可以直接执行<code>go mod tidy</code>。装依赖没有什么问题，大部分情况下都是网络问题，记得全程科学上网。最后就尝试一下<code>go build</code>。</p>
@@ -1261,7 +1127,7 @@ mod tests {
         );
         assert!(md.contains("make test"), "{md}");
         assert!(!md.contains("`make test`"), "{md}");
-        assert!(!md.contains("Menu"), "{md}");
+        assert!(md.contains("Menu"), "{md}");
     }
 
     #[test]
@@ -1674,6 +1540,331 @@ A-->B</code></pre>
             status: 200,
             body: html.as_bytes().to_vec(),
             ..FetchedPage::default()
+        }
+    }
+}
+
+fn escape_text(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// Borrow tokens directly from the HTML5 DOM, including its repaired structure.
+fn dom_tokens(doc: &scraper::Html) -> Vec<Tok<'_>> {
+    use ego_tree::iter::Edge;
+    let mut toks = Vec::new();
+    for edge in doc.tree.root().traverse() {
+        match edge {
+            Edge::Open(node) => match node.value() {
+                scraper::Node::Element(el) => toks.push(Tok::Start {
+                    name: el.name(),
+                    attrs: el.attrs().collect(),
+                    self_closing: is_void(el.name()),
+                }),
+                scraper::Node::Text(text) => toks.push(Tok::Text(text)),
+                _ => {}
+            },
+            Edge::Close(node) => {
+                if let scraper::Node::Element(el) = node.value() {
+                    if !is_void(el.name()) {
+                        toks.push(Tok::End { name: el.name() });
+                    }
+                }
+            }
+        }
+    }
+    toks
+}
+
+fn capture_document_meta(
+    doc: &scraper::Html,
+    page: &FetchedPage,
+    base: &str,
+    meta: &mut BTreeMap<String, String>,
+) {
+    for (selector, attribute, key) in [
+        ("html[lang], body[lang]", "lang", "lang"),
+        ("html[dir], body[dir]", "dir", "dir"),
+        ("link[rel~=canonical]", "href", "canonical"),
+    ] {
+        let selector = scraper::Selector::parse(selector).expect("static selector");
+        if let Some(value) = doc
+            .select(&selector)
+            .next()
+            .and_then(|el| el.value().attr(attribute))
+        {
+            let value = if key == "canonical" {
+                absolute(base, value).unwrap_or_default()
+            } else {
+                value.to_owned()
+            };
+            meta.insert(key.into(), value);
+        }
+    }
+    if let Some(language) = page.header("content-language") {
+        meta.insert("content-language".into(), language.into());
+    }
+    let selector = scraper::Selector::parse("link[hreflang][href]").unwrap();
+    let alternates: Vec<_> = doc.select(&selector).filter_map(|el| Some(serde_json::json!({"lang":el.value().attr("hreflang")?,"href":absolute(base,el.value().attr("href")?)?}))).collect();
+    if !alternates.is_empty() {
+        meta.insert(
+            "hreflang".into(),
+            serde_json::to_string(&alternates).unwrap(),
+        );
+    }
+    let selector = scraper::Selector::parse("script[type='application/ld+json']").unwrap();
+    let mut data = Vec::new();
+    for el in doc.select(&selector) {
+        match serde_json::from_str::<serde_json::Value>(&el.text().collect::<String>()) {
+            Ok(value) => data.push(value),
+            Err(_) => {
+                meta.insert("content_quality.warnings".into(), "invalid_json_ld".into());
+            }
+        }
+    }
+    if !data.is_empty() {
+        meta.insert("json_ld".into(), serde_json::to_string(&data).unwrap());
+    }
+}
+
+pub(crate) fn markdown_link(text: &str, href: &str, title: &str) -> String {
+    let href = href
+        .replace('(', "%28")
+        .replace(')', "%29")
+        .replace(' ', "%20");
+    if title.is_empty() {
+        format!("[{text}]({href})")
+    } else {
+        format!("[{text}]({href} \"{}\")", escape_markdown_title(title))
+    }
+}
+
+/// Preserve legacy literal generic tags in code while letting HTML5 parse formatting.
+fn protect_pre_literals(html: String) -> String {
+    if !html
+        .as_bytes()
+        .windows(4)
+        .any(|v| v.eq_ignore_ascii_case(b"<pre"))
+    {
+        return html;
+    }
+    let toks = crate::token::tokenize(&html);
+    let mut ranges = Vec::new();
+    let mut in_pre = false;
+    for tok in toks {
+        match tok {
+            Tok::Start { name, .. } if name.eq_ignore_ascii_case("pre") => in_pre = true,
+            Tok::End { name } if name.eq_ignore_ascii_case("pre") => in_pre = false,
+            Tok::Text(text) if in_pre => {
+                let start = text.as_ptr() as usize - html.as_ptr() as usize;
+                let mut body = String::new();
+                let mut rest = text;
+                while let Some(pos) = rest.find('<') {
+                    body.push_str(&rest[..pos]);
+                    rest = &rest[pos..];
+                    let tag = rest[1..]
+                        .trim_start_matches('/')
+                        .split(|c: char| !c.is_ascii_alphanumeric())
+                        .next()
+                        .unwrap_or("");
+                    if !tag.is_empty()
+                        && !matches!(
+                            tag.to_ascii_lowercase().as_str(),
+                            "code"
+                                | "span"
+                                | "div"
+                                | "br"
+                                | "font"
+                                | "mark"
+                                | "small"
+                                | "nobr"
+                                | "wbr"
+                                | "em"
+                                | "strong"
+                                | "b"
+                                | "i"
+                                | "a"
+                                | "p"
+                                | "tt"
+                                | "kbd"
+                                | "samp"
+                                | "var"
+                                | "sub"
+                                | "sup"
+                        )
+                    {
+                        body.push_str("&lt;");
+                    } else {
+                        body.push('<');
+                    }
+                    rest = &rest[1..];
+                }
+                body.push_str(rest);
+                ranges.push((start..start + text.len(), body));
+            }
+            _ => {}
+        }
+    }
+    let mut out = html;
+    for (range, value) in ranges.into_iter().rev() {
+        out.replace_range(range, &value);
+    }
+    out
+}
+
+pub(crate) fn escape_markdown_title(title: &str) -> String {
+    let mut out = String::with_capacity(title.len());
+    for ch in title.chars() {
+        match ch {
+            '\\' | '"' | '(' | ')' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn plain_from_tokens(toks: &[Tok<'_>]) -> String {
+    let mut text = String::new();
+    let mut skipped = 0usize;
+    for tok in toks {
+        match tok {
+            Tok::Start {
+                self_closing: false,
+                ..
+            } if skipped > 0 => {
+                skipped += 1;
+                continue;
+            }
+            Tok::End { .. } if skipped > 0 => {
+                skipped -= 1;
+                continue;
+            }
+            _ if skipped > 0 => continue,
+            Tok::Start {
+                name,
+                attrs,
+                self_closing: false,
+            } if matches!(*name, "title" | "style" | "noscript")
+                || (*name == "script" && !crate::token::is_math_script(attrs)) =>
+            {
+                skipped = 1;
+                continue;
+            }
+            _ => {}
+        }
+        match tok {
+            Tok::Text(v) => text.push_str(v),
+            Tok::Start { name: "br", .. } => text.push('\n'),
+            Tok::End { name }
+                if matches!(
+                    *name,
+                    "p" | "div" | "li" | "tr" | "h1" | "h2" | "h3" | "pre" | "section"
+                ) =>
+            {
+                text.push('\n')
+            }
+            Tok::End { name: "td" | "th" } => text.push('\t'),
+            _ => {}
+        }
+    }
+    text.trim().to_owned()
+}
+
+fn enrich_media(
+    doc: &scraper::Html,
+    base: &str,
+    page_url: &str,
+    cfg: &CrawlerRunConfig,
+    media: &mut MediaSet,
+) {
+    let selector =
+        scraper::Selector::parse("img, picture source, video source, audio source").unwrap();
+    for el in doc.select(&selector) {
+        if el
+            .ancestors()
+            .filter_map(scraper::ElementRef::wrap)
+            .any(|parent| {
+                let attrs: Vec<_> = parent.value().attrs().collect();
+                dropped_tag(parent.value().name(), cfg) || is_chrome(parent.value().name(), &attrs)
+            })
+        {
+            continue;
+        }
+        let attrs = el.value();
+        let mut candidates = Vec::new();
+        for key in ["src", "data-src", "data-original", "data-lazy-src"] {
+            if let Some(url) = attrs.attr(key).and_then(|v| absolute(base, v)) {
+                candidates.push(url);
+            }
+        }
+        let mut sets = Vec::new();
+        for key in ["srcset", "data-srcset"] {
+            if let Some(set) = attrs.attr(key) {
+                let mut normalized = Vec::new();
+                for candidate in set.split(',') {
+                    let mut parts = candidate.split_whitespace();
+                    if let Some(url) = parts.next().and_then(|v| absolute(base, v)) {
+                        let descriptor = parts.collect::<Vec<_>>().join(" ");
+                        normalized.push(format!("{url} {descriptor}").trim().to_owned());
+                        candidates.push(url);
+                    }
+                }
+                sets.extend(normalized);
+            }
+        }
+        let parent = el
+            .ancestors()
+            .filter_map(scraper::ElementRef::wrap)
+            .find(|n| matches!(n.value().name(), "picture" | "audio" | "video"));
+        let parent_tag = parent.map(|p| p.value().name());
+        let alt = attrs.attr("alt").unwrap_or("").to_owned();
+        for src in candidates {
+            if !url::Url::parse(&src).is_ok_and(|u| matches!(u.scheme(), "http" | "https")) {
+                continue;
+            }
+            let list = match parent_tag {
+                Some("audio") => &mut media.audios,
+                Some("video") => &mut media.videos,
+                _ => &mut media.images,
+            };
+            if cfg.exclude_external_images
+                && matches!(parent_tag, None | Some("picture"))
+                && Url::parse(&src)
+                    .ok()
+                    .and_then(|u| u.host_str().map(str::to_owned))
+                    != Url::parse(page_url)
+                        .ok()
+                        .and_then(|u| u.host_str().map(str::to_owned))
+            {
+                continue;
+            }
+            let srcset = sets.join(", ");
+            if let Some(existing) = list.iter_mut().find(|i| i.src == src) {
+                if !srcset.is_empty() {
+                    existing.srcset = srcset;
+                }
+                continue;
+            }
+            let desc = if word_count(&alt) >= cfg.image_description_min_word_threshold {
+                alt.clone()
+            } else {
+                String::new()
+            };
+            let score = image_score(&src, &alt, &desc);
+            if matches!(parent_tag, None | Some("picture")) && score < cfg.image_score_threshold {
+                continue;
+            }
+            list.push(MediaItem {
+                src,
+                alt: alt.clone(),
+                desc,
+                srcset,
+                score,
+            });
         }
     }
 }

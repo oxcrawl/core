@@ -93,9 +93,24 @@ pub struct TableData {
     pub rows: Vec<Vec<String>>,
 }
 
+/// Content provenance and recoverable processing anomalies. Missing on older caches.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(default)]
+pub struct ContentQuality {
+    pub input_format: String,
+    pub encoding: String,
+    pub encoding_source: String,
+    pub decoding_errors: bool,
+    pub replacement_characters: usize,
+    pub truncated: bool,
+    pub warnings: Vec<String>,
+}
+
 /// One page after fetch plus HTML processing and optional extraction.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CrawlResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_quality: Option<ContentQuality>,
     pub url: String,
     pub final_url: String,
     pub html: String,
@@ -164,6 +179,7 @@ pub struct CrawlResult {
 impl CrawlResult {
     pub fn failure(url: impl Into<String>, message: impl Into<String>) -> Self {
         Self {
+            content_quality: None,
             url: url.into(),
             final_url: String::new(),
             html: String::new(),
@@ -1022,99 +1038,33 @@ fn visible_text_len(sample: &[u8]) -> usize {
 
 /// Turn inline markdown links into numbered citations plus a reference list.
 pub fn cite_markdown(markdown: &str) -> (String, String) {
-    let mut out = String::with_capacity(markdown.len());
-    let mut refs: Vec<(String, String)> = Vec::new();
-    let mut rest = markdown;
-    while let Some(start) = rest.find('[') {
-        let image = rest[..start].ends_with('!');
-        out.push_str(&rest[..start]);
-        if image {
-            out.push('[');
-            rest = &rest[start + 1..];
-            continue;
-        }
-        let after = &rest[start..];
-        if let Some((text, url, consumed)) = split_md_link(after) {
-            let n = refs.len() + 1;
-            refs.push((text.clone(), url));
-            if text.is_empty() {
-                out.push_str(&format!("[{n}]"));
-            } else {
-                out.push_str(&text);
-                out.push_str(&format!("[{n}]"));
-            }
-            rest = &after[consumed..];
-        } else {
-            out.push('[');
-            rest = &rest[start + 1..];
-        }
-    }
-    out.push_str(rest);
-    let mut references = String::new();
-    for (i, (text, url)) in refs.iter().enumerate() {
-        if text.is_empty() {
-            references.push_str(&format!("[{}]: {url}\n", i + 1));
-        } else {
-            references.push_str(&format!("[{}]: {url} \"{text}\"\n", i + 1));
-        }
-    }
-    (out, references)
-}
-
-fn split_md_link(s: &str) -> Option<(String, String, usize)> {
-    if !s.starts_with('[') {
-        return None;
-    }
-    let close = s.find("](")?;
-    let text = s[1..close].to_string();
-    if text.contains('\n') {
-        return None;
-    }
-    let url_start = close + 2;
-    let tail = &s[url_start..];
-    let end = find_link_end(tail)?;
-    let inside = tail[..end].trim();
-    let url = inside
-        .split_whitespace()
-        .next()?
-        .trim_matches('"')
-        .to_string();
-    if url.is_empty() || url.contains(' ') {
-        return None;
-    }
-    Some((text, url, url_start + end + 1))
-}
-
-fn find_link_end(tail: &str) -> Option<usize> {
-    let bytes = tail.as_bytes();
-    let mut quote = false;
-    for (i, byte) in bytes.iter().enumerate() {
-        match byte {
-            b'"' => quote = !quote,
-            b')' if !quote => return Some(i),
-            _ => {}
-        }
-    }
-    None
+    crate::markdown_citations(markdown)
 }
 
 /// `<meta charset>` when the HTTP header did not name one.
 pub fn meta_charset(body: &[u8]) -> Option<String> {
-    let head = &body[..body.len().min(8 * 1024)];
-    let lower = head.to_ascii_lowercase();
-    let key = b"charset=";
-    let pos = lower.windows(key.len()).position(|w| w == key)?;
-    let rest = &head[pos + key.len()..];
-    let rest = rest
-        .strip_prefix(b"\"")
-        .or_else(|| rest.strip_prefix(b"'"))
-        .unwrap_or(rest);
-    let end = rest
-        .iter()
-        .position(|b| !b.is_ascii_alphanumeric() && *b != b'-' && *b != b'_')
-        .unwrap_or(rest.len());
-    if end == 0 {
-        return None;
+    let head = String::from_utf8_lossy(&body[..body.len().min(1024)]);
+    let doc = scraper::Html::parse_document(&head);
+    let selector = scraper::Selector::parse("meta").expect("static selector");
+    for meta in doc.select(&selector) {
+        if let Some(label) = meta.value().attr("charset") {
+            return Some(label.trim().to_owned());
+        }
+        if meta
+            .value()
+            .attr("http-equiv")
+            .is_some_and(|v| v.eq_ignore_ascii_case("content-type"))
+        {
+            if let Some(content) = meta.value().attr("content") {
+                for part in content.split(';') {
+                    if let Some((key, value)) = part.split_once('=') {
+                        if key.trim().eq_ignore_ascii_case("charset") {
+                            return Some(value.trim().trim_matches(['\"', '\'']).to_owned());
+                        }
+                    }
+                }
+            }
+        }
     }
-    Some(String::from_utf8_lossy(&rest[..end]).into_owned())
+    None
 }

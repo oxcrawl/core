@@ -36,7 +36,9 @@ impl StrategyExtractor {
         if cfg.summary {
             match self
                 .llm
-                .complete(&format!("Summarize the page in three sentences.\n\n{source}"))
+                .complete(&format!(
+                    "Summarize the page in three sentences.\n\n{source}"
+                ))
                 .await
             {
                 Ok(text) => summary = Some(text),
@@ -581,7 +583,7 @@ fn chunk_source(
 
 fn chunk_sentences(text: &str, size: usize) -> Vec<String> {
     let sentences: Vec<&str> = text
-        .split_inclusive(['.', '!', '?'])
+        .split_inclusive(['.', '!', '?', '。', '！', '？', '۔'])
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .collect();
@@ -595,23 +597,7 @@ fn chunk_sentences(text: &str, size: usize) -> Vec<String> {
 }
 
 pub fn chunk_words_overlap(text: &str, size: usize, overlap: usize) -> Vec<String> {
-    let size = size.max(1);
-    let overlap = overlap.min(size.saturating_sub(1));
-    let words: Vec<&str> = text.split_whitespace().collect();
-    if words.is_empty() {
-        return vec![String::new()];
-    }
-    let mut out = Vec::new();
-    let mut start = 0;
-    while start < words.len() {
-        let end = (start + size).min(words.len());
-        out.push(words[start..end].join(" "));
-        if end == words.len() {
-            break;
-        }
-        start = end - overlap;
-    }
-    out
+    crawl4rs_core::unicode_chunks(text, size, overlap)
 }
 
 fn regex_source(page: &ProcessedPage, html: &str, input: crawl4rs_core::RegexInput) -> String {
@@ -680,11 +666,7 @@ fn builtin_pattern(name: &str) -> Option<&'static str> {
 
 pub fn chunk_words_str(text: &str, size: usize) -> Vec<String> {
     let size = size.max(1);
-    let words: Vec<&str> = text.split_whitespace().collect();
-    if words.is_empty() {
-        return vec![String::new()];
-    }
-    words.chunks(size).map(|chunk| chunk.join(" ")).collect()
+    crawl4rs_core::unicode_chunks(text, size, 0)
 }
 
 pub fn parse_llm_json(text: &str) -> Value {
