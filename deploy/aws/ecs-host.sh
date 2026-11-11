@@ -13,6 +13,11 @@ mkdir -p /etc/ecs
 grep -q "^ECS_CLUSTER=" /etc/ecs/ecs.config 2>/dev/null \
   || echo "ECS_CLUSTER=$${CLUSTER}" >> /etc/ecs/ecs.config
 
+# Images use immutable release tags/digests. Reuse images already pulled by
+# this agent, while leaving automatic cleanup enabled for disk space control.
+sed -i '/^ECS_IMAGE_PULL_BEHAVIOR=/d' /etc/ecs/ecs.config
+echo 'ECS_IMAGE_PULL_BEHAVIOR=once' >> /etc/ecs/ecs.config
+
 printf '%s\n' tcp_bbr tls > /etc/modules-load.d/crawl4rs.conf
 modprobe tcp_bbr || true
 modprobe tls || true

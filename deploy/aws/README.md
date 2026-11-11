@@ -27,3 +27,25 @@ connectivity check. `/ready` returns 503 if the job store or distributed
 frontier cannot be read within two seconds. It does not check the blob store,
 fetch partition ownership, gateway, or end-to-end request handling; do not use
 it as the sole gate for production traffic switching.
+
+## Faster task replacement
+
+`ecs-host.sh` configures `ECS_IMAGE_PULL_BEHAVIOR=once`. ECS reuses images
+already pulled on that host and still performs automatic image cleanup. Keep
+all service images pinned by digest or immutable release tag; mutable tags
+must not be used with this cache policy. Existing hosts require updating
+`/etc/ecs/ecs.config` and restarting only the ECS agent, not Docker or the host.
+
+Each repository's rollout applies `optimize-task.jq` before registering the
+new revision. It replaces only the known worker startup retry command with a
+signal-forwarding supervisor, preserving its binary, bind address and retries.
+Custom commands are left untouched. On SIGTERM the supervisor stops retrying,
+forwards SIGTERM to the active worker and waits for it to drain. Known workers
+receive at least 60 seconds of stop timeout to cover their 30-second drain.
+The task changes take effect on the next normal release; they do not require
+rebuilding the existing worker/browser images. The rollout migration and
+signal handling tests run before publishing deployment images.
+
+This does not change the single-task, stop-before-start topology. Databases
+still restart during releases. Cache and signal handling improvements do not
+remove ECS scheduling or service stabilization time.
