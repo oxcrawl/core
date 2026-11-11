@@ -62,6 +62,16 @@ payload syscalls. Four owned transport gaps still block strict release:
 server ingress, DNS/public URL screening, direct browser-control I/O, and
 filesystem operations. This change does not migrate those implementations.
 
+## Explicit migration-mode releases
+
+The operator has authorized publishing while recorded owned-I/O debt remains.
+Worker and browser release workflows run the regression and production
+dependency gates rather than the strict completion audit. Task definitions
+explicitly set `OXCRAWL_IO_POLICY=migration`; the binary still defaults to strict
+when that setting is absent. `--strict` remains available and continues to fail
+until the owned migration is complete. This does not increase the debt baseline,
+select an alternative fetch backend or bypass mandatory ring startup probes.
+
 ## Release evidence
 
 Mandatory capabilities must be checked in the actual deployment container.
