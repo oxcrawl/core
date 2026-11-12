@@ -158,13 +158,14 @@ struct Conn {
     recv_on: bool,
     inflight: u32,
     last_ud: u64,
+    recv_ud: u64,
     proxy_left: bool,
     sock_addr: Option<SockAddr>,
     alt_addr: Option<SockAddr>,
     /// Second address, dialed only if the first connect is still pending.
     second: Option<SocketAddr>,
     started: Instant,
-    /// Keep the socket after the in-flight recv is cancelled.
+    /// Park only after all send, receive and cancel CQEs release ownership.
     pool_on_idle: bool,
     h2c: bool,
     /// Jobs this socket still owes `host_inflight`. Decremented per finished stream.
@@ -1071,6 +1072,7 @@ fn start_job(shard: &mut Shard, job: Job) -> io::Result<()> {
             recv_on: false,
             inflight: 0,
             last_ud: 0,
+            recv_ud: 0,
             proxy_left: false,
             sock_addr: None,
             alt_addr: None,
@@ -1147,6 +1149,7 @@ fn start_job(shard: &mut Shard, job: Job) -> io::Result<()> {
         recv_on: false,
         inflight: 0,
         last_ud: 0,
+        recv_ud: 0,
         proxy_left: job.proxy.is_some(),
         sock_addr: Some(sock_addr),
         alt_addr: None,
@@ -1513,6 +1516,14 @@ fn handle_cqe(shard: &mut Shard, ud: u64, result: i32, flags: u32) {
         (conn.phase, conn.inflight, conn.alt_ud)
     };
     if phase == Phase::Done {
+        // Bytes consumed after HTTP completion were not passed through rustls.
+        // Reusing this socket would skip TLS sequence numbers (or unread HTTP
+        // control data), so close it only after all CQEs release ownership.
+        if matches!(op, OP_RECV | OP_RECV_MULTI) && result >= 0
+            && let Some(conn) = shard.conns[slot as usize].as_mut()
+        {
+            conn.pool_on_idle = false;
+        }
         if op == OP_SEND_ZC && flags & (1 << 1) == 0 {
             release_zc(shard, ud);
         }
@@ -2061,6 +2072,7 @@ fn arm_recv(shard: &mut Shard, slot: u32) {
         if use_multi { OP_RECV_MULTI } else { OP_RECV },
     );
     conn.last_ud = ud;
+    conn.recv_ud = ud;
     conn.recv_on = true;
     conn.inflight += 1;
     quickack(conn.fd);
@@ -2546,21 +2558,21 @@ fn finish_page(shard: &mut Shard, slot: u32, replaced: Option<Vec<u8>>) {
     let reply = conn.reply.take();
     conn.phase = Phase::Done;
     // Cancel the live recv and keep the fd until that completion lands, so the
-    // next connection cannot inherit the error. The cancel CQE retires the
-    // recv; counting it again leaves inflight stuck at 1 when io_uring does
-    // not emit a final recv CQE.
-    let recv_live = conn.inflight > 0 && conn.last_ud != 0;
+    // next connection cannot inherit the error. The cancel operation and the
+    // terminal recv CQE each own one inflight reference, in either CQE order.
+    let recv_live = conn.recv_on && conn.recv_ud != 0;
     if recv_live {
-        let cancel = opcode::AsyncCancel::new(conn.last_ud)
+        let cancel = opcode::AsyncCancel::new(conn.recv_ud)
             .build()
             .user_data(pack(slot, conn.generation, OP_CANCEL));
+        conn.inflight += 1;
         conn.recv_on = false;
         conn.send_on = false;
         let _ = push_sq(&mut shard.ring, &cancel);
     }
     let reusable = protocol_reuse && !conn.saw_eof && conn.alt_fd < 0 && !conn.prefetch;
-    conn.pool_on_idle = reusable && recv_live;
-    if reusable && !recv_live {
+    conn.pool_on_idle = reusable && conn.inflight > 0;
+    if reusable && conn.inflight == 0 {
         let host_key = conn.host_key.clone();
         let fd = conn.fd;
         conn.fd = -1;
@@ -2635,10 +2647,16 @@ fn fail(shard: &mut Shard, slot: u32, err: io::Error) {
         }
         conn.phase = Phase::Done;
         conn.pool_on_idle = false;
-        if conn.inflight > 0 && conn.last_ud != 0 {
-            let cancel = opcode::AsyncCancel::new(conn.last_ud)
+        let cancel_ud = if conn.recv_on {
+            conn.recv_ud
+        } else {
+            conn.last_ud
+        };
+        if conn.inflight > 0 && cancel_ud != 0 {
+            let cancel = opcode::AsyncCancel::new(cancel_ud)
                 .build()
                 .user_data(pack(slot, conn.generation, OP_CANCEL));
+            conn.inflight += 1;
             conn.recv_on = false;
             conn.send_on = false;
             let _ = push_sq(&mut shard.ring, &cancel);
@@ -2799,3 +2817,7 @@ mod selected_buffer_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "completion_tests.rs"]
+mod completion_tests;
