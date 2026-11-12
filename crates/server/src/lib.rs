@@ -3,6 +3,7 @@
 //! A finished page is reported through [`PageObserver`]; quotas stay on that gateway.
 
 mod internal;
+mod lane_wake;
 mod service;
 
 pub use internal::{TenantUsage, WorkerState, router as worker_router, serve, serve_health};
