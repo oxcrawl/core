@@ -551,11 +551,18 @@ impl CrawlService {
                 }
             }
             let idle = Duration::from_millis(if backoff { 500 } else { 2_000 });
-            tokio::select! {
-                _ = shutdown.changed() => {}
-                _ = self.frontier_notify.notified() => {}
-                _ = freed.notified() => {}
-                _ = tokio::time::sleep(idle) => {}
+            if let Some(epoch) = crate::lane_wake::wait_for_lane_work(
+                self.frontier.as_ref(),
+                lane,
+                wake_epoch,
+                [&self.frontier_notify, &freed],
+                &mut shutdown,
+                idle,
+            )
+            .await
+            {
+                wake_epoch = epoch;
+                next_claim_ms = 0;
             }
         }
         // Wait for in-flight pages. Anything left is re-leased once its lease expires.
