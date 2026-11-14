@@ -214,6 +214,44 @@ async fn stale_delivery_cannot_publish_renew_or_ack() {
     assert!(store.renew(&first).await.is_err());
     assert!(store.ack_item(&first).await.is_err());
     let body = serde_json::json!({"text": "current result"});
+    let authorization = serde_json::json!({"request_id":"fresh-request", "signature_base_sha256":"commitment", "origin":"https://example.com", "created":crawl4rs_control::unix_ms()/1000});
+    assert!(
+        with_item_lease(
+            first.clone(),
+            store.append_event(&id, "request_authorized", &authorization)
+        )
+        .await
+        .is_err()
+    );
+    with_item_lease(
+        second.clone(),
+        store.append_event(&id, "request_authorized", &authorization),
+    )
+    .await
+    .unwrap();
+    let events = store.events_after(&id, 0).await.unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.kind == "request_authorized")
+            .count(),
+        1
+    );
+    let origins = store.public_crawl_origins("", 100).await.unwrap();
+    assert!(
+        origins["origins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|origin| origin == "https://example.com")
+    );
+    assert!(
+        store
+            .public_crawl_origins("invalid-cursor", 100)
+            .await
+            .is_err()
+    );
+
     assert!(
         with_item_lease(first.clone(), store.append_page_once(&id, &item.id, &body))
             .await
@@ -271,4 +309,77 @@ async fn regional_contract_rejects_mismatched_region_and_protocol() {
     let mut txn = client.begin_optimistic().await.unwrap();
     txn.delete("c4/config/cluster".to_string()).await.unwrap();
     txn.commit().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires isolated local TiKV; uses OXCRAWL_TEST_TIKV_PD"]
+async fn audit_anchor_claims_fence_publication_and_recover_after_expiry() {
+    let pd = std::env::var("OXCRAWL_TEST_TIKV_PD").expect("isolated PD endpoint");
+    assert!(pd.starts_with("127.0.0.1:"));
+    let store = TikvStore::connect(&pd).await.unwrap();
+    let minute = crawl4rs_control::unix_ms() / 60_000 - 10;
+    let claim = store.claim_audit_anchor(minute).await.unwrap().unwrap();
+    assert!(store.claim_audit_anchor(minute).await.unwrap().is_none());
+    let id = "a".repeat(64);
+    let key = format!("request-audit-v1/links/{id}.json");
+    let next = crawl4rs_control::AuditCursor {
+        minute: claim.cursor.minute + 1,
+        after: String::new(),
+    };
+    let mut wrong = claim.clone();
+    wrong.token = "forged".into();
+    assert!(
+        store
+            .finish_audit_anchor(&wrong, &next, &[(id.clone(), key.clone())])
+            .await
+            .is_err()
+    );
+    assert!(
+        store
+            .audit_proof_link(&id, claim.cursor.minute)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    // Simulate a crashed publisher's expired regional lease without a wall-clock sleep.
+    let client = tikv_client::TransactionClient::new(vec![pd]).await.unwrap();
+    let mut txn = client.begin_optimistic().await.unwrap();
+    let state_key = "c4/audit/anchor-state-v1".to_string();
+    let bytes = txn
+        .get_for_update(state_key.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut state: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    state["claim"]["until_ms"] = serde_json::json!(0);
+    state["next_allowed_ms"] = serde_json::json!(0);
+    txn.put(state_key, serde_json::to_vec(&state).unwrap())
+        .await
+        .unwrap();
+    txn.commit().await.unwrap();
+    let current = store.claim_audit_anchor(minute).await.unwrap().unwrap();
+    assert_ne!(claim.token, current.token);
+    assert!(
+        store
+            .finish_audit_anchor(&claim, &next, &[(id.clone(), key.clone())])
+            .await
+            .is_err()
+    );
+    store
+        .finish_audit_anchor(&current, &next, &[(id.clone(), key.clone())])
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .audit_proof_link(&id, current.cursor.minute)
+            .await
+            .unwrap(),
+        Some(key)
+    );
+    assert!(
+        store
+            .finish_audit_anchor(&current, &next, &[])
+            .await
+            .is_err()
+    );
 }

@@ -1,0 +1,117 @@
+{
+  "root": "1dedac583c14c124b0800b18717797e42739813047cba930e99962ce8e1456db",
+  "public_key": "6kpsY+KcUgq+9VB7Ey7F+ZVHdq6+vnuSQh7qaRRG0iw=",
+  "records": [
+    {
+      "id": "0000000000000000000000000000000000000000000000000000000000000000",
+      "record": "{\"authorization\":{\"content_digest\":\"sha-256=:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=:\",\"content_type\":null,\"created\":1794581511,\"expires\":1794581571,\"key_id\":\"fixture-key\",\"method\":\"GET\",\"origin\":\"https://example.com\",\"request_id\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"signature\":\"crawl=:m57gBXmxwzVLEyN1YLYb1eTYFi2Bko+RVbnVSfMKCHb9XoKJFynZFGbBSbL8m0bQWGRWFfdRpGY2WbJnV6qVDA==:\",\"signature_base_sha256\":\"rdGtqACDsOyE0Dpaxgr+ZFtM5zE5SZsvLawf+7/iYSo=\",\"signature_input\":\"crawl=(\\\"@method\\\" \\\"@target-uri\\\" \\\"content-digest\\\" \\\"oxcrawl-request-id\\\" \\\"oxcrawl-signer\\\" \\\"oxcrawl-signature-version\\\");created=1794581511;expires=1794581571;nonce=\\\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=\\\";keyid=\\\"fixture-key\\\";alg=\\\"ed25519\\\";tag=\\\"oxcrawl-request-v1\\\"\",\"signer\":\"https://crawler.example/\"},\"profile\":\"oxcrawl-audit-v1\"}",
+      "siblings": [
+        "0e486974948f634a67ab1c9b21f2d4a4a5c309e5f6395a86ea6d6586b31537b6",
+        "81dc869f7aec6e9a464b03cd097648fbfab42452725d61347f48ebbc22b650b1"
+      ],
+      "request": {
+        "uri": "https://example.com/fixture/1",
+        "headers": [
+          [
+            "content-digest",
+            "sha-256=:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=:"
+          ],
+          [
+            "oxcrawl-request-id",
+            "0000000000000000000000000000000000000000000000000000000000000000"
+          ],
+          [
+            "oxcrawl-signer",
+            "https://crawler.example/"
+          ],
+          [
+            "oxcrawl-signature-version",
+            "1"
+          ],
+          [
+            "signature-input",
+            "crawl=(\"@method\" \"@target-uri\" \"content-digest\" \"oxcrawl-request-id\" \"oxcrawl-signer\" \"oxcrawl-signature-version\");created=1794581511;expires=1794581571;nonce=\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=\";keyid=\"fixture-key\";alg=\"ed25519\";tag=\"oxcrawl-request-v1\""
+          ],
+          [
+            "signature",
+            "crawl=:m57gBXmxwzVLEyN1YLYb1eTYFi2Bko+RVbnVSfMKCHb9XoKJFynZFGbBSbL8m0bQWGRWFfdRpGY2WbJnV6qVDA==:"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "1111111111111111111111111111111111111111111111111111111111111111",
+      "record": "{\"authorization\":{\"content_digest\":\"sha-256=:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=:\",\"content_type\":null,\"created\":1794581511,\"expires\":1794581571,\"key_id\":\"fixture-key\",\"method\":\"GET\",\"origin\":\"https://example.com\",\"request_id\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"signature\":\"crawl=:jEYWIpJ0eufuZuYXJTokNtWyHY+PQO5DR79b/nnlH7cS95hA0tCsHe66FMyIAo7SOB4mIJNWqEf4J5S92U2xDw==:\",\"signature_base_sha256\":\"hvXh2Hfv8GM2PQz/+ZLBneL7G9BhkACORVXH33XsYZY=\",\"signature_input\":\"crawl=(\\\"@method\\\" \\\"@target-uri\\\" \\\"content-digest\\\" \\\"oxcrawl-request-id\\\" \\\"oxcrawl-signer\\\" \\\"oxcrawl-signature-version\\\");created=1794581511;expires=1794581571;nonce=\\\"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=\\\";keyid=\\\"fixture-key\\\";alg=\\\"ed25519\\\";tag=\\\"oxcrawl-request-v1\\\"\",\"signer\":\"https://crawler.example/\"},\"profile\":\"oxcrawl-audit-v1\"}",
+      "siblings": [
+        "e54321621eb299a4896c57024cc5c4f80a855e1ab237e4936066e234b1178b84",
+        "81dc869f7aec6e9a464b03cd097648fbfab42452725d61347f48ebbc22b650b1"
+      ],
+      "request": {
+        "uri": "https://example.com/fixture/2",
+        "headers": [
+          [
+            "content-digest",
+            "sha-256=:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=:"
+          ],
+          [
+            "oxcrawl-request-id",
+            "1111111111111111111111111111111111111111111111111111111111111111"
+          ],
+          [
+            "oxcrawl-signer",
+            "https://crawler.example/"
+          ],
+          [
+            "oxcrawl-signature-version",
+            "1"
+          ],
+          [
+            "signature-input",
+            "crawl=(\"@method\" \"@target-uri\" \"content-digest\" \"oxcrawl-request-id\" \"oxcrawl-signer\" \"oxcrawl-signature-version\");created=1794581511;expires=1794581571;nonce=\"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=\";keyid=\"fixture-key\";alg=\"ed25519\";tag=\"oxcrawl-request-v1\""
+          ],
+          [
+            "signature",
+            "crawl=:jEYWIpJ0eufuZuYXJTokNtWyHY+PQO5DR79b/nnlH7cS95hA0tCsHe66FMyIAo7SOB4mIJNWqEf4J5S92U2xDw==:"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "2222222222222222222222222222222222222222222222222222222222222222",
+      "record": "{\"authorization\":{\"content_digest\":\"sha-256=:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=:\",\"content_type\":null,\"created\":1794581511,\"expires\":1794581571,\"key_id\":\"fixture-key\",\"method\":\"GET\",\"origin\":\"https://example.com\",\"request_id\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"signature\":\"crawl=:7IFk/aYGw8HSYyObrsVtoV9d8k0HIliVzkeD/naUXHWNWRt4rPED9Q/DwyBlkQ9C4vh7voo9NMVPs3HdvjEyDA==:\",\"signature_base_sha256\":\"XGKcf1q8k7lrW5vXwEl22PWVAQIFCkFZKxig1k+Uflo=\",\"signature_input\":\"crawl=(\\\"@method\\\" \\\"@target-uri\\\" \\\"content-digest\\\" \\\"oxcrawl-request-id\\\" \\\"oxcrawl-signer\\\" \\\"oxcrawl-signature-version\\\");created=1794581511;expires=1794581571;nonce=\\\"AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=\\\";keyid=\\\"fixture-key\\\";alg=\\\"ed25519\\\";tag=\\\"oxcrawl-request-v1\\\"\",\"signer\":\"https://crawler.example/\"},\"profile\":\"oxcrawl-audit-v1\"}",
+      "siblings": [
+        "b537fa6bf207baf22cf788f147657b5078f010697c03eeef3523e8c8c2bb304e",
+        "205a34f520f87655943b7b14af669c30feac065311656074c3e36d0980798988"
+      ],
+      "request": {
+        "uri": "https://example.com/fixture/3",
+        "headers": [
+          [
+            "content-digest",
+            "sha-256=:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=:"
+          ],
+          [
+            "oxcrawl-request-id",
+            "2222222222222222222222222222222222222222222222222222222222222222"
+          ],
+          [
+            "oxcrawl-signer",
+            "https://crawler.example/"
+          ],
+          [
+            "oxcrawl-signature-version",
+            "1"
+          ],
+          [
+            "signature-input",
+            "crawl=(\"@method\" \"@target-uri\" \"content-digest\" \"oxcrawl-request-id\" \"oxcrawl-signer\" \"oxcrawl-signature-version\");created=1794581511;expires=1794581571;nonce=\"AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=\";keyid=\"fixture-key\";alg=\"ed25519\";tag=\"oxcrawl-request-v1\""
+          ],
+          [
+            "signature",
+            "crawl=:7IFk/aYGw8HSYyObrsVtoV9d8k0HIliVzkeD/naUXHWNWRt4rPED9Q/DwyBlkQ9C4vh7voo9NMVPs3HdvjEyDA==:"
+          ]
+        ]
+      }
+    }
+  ]
+}

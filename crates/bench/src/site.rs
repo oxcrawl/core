@@ -48,6 +48,8 @@ async fn main() {
         max_in_flight: 5,
         browser,
         local_browser: true,
+        request_signer: None,
+        require_request_signing: false,
     })
     .expect("bootstrap");
 

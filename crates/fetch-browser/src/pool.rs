@@ -72,14 +72,15 @@ impl BrowserPool {
 
     pub fn signature(cfg: &BrowserConfig) -> u64 {
         let key = format!(
-            "{}:{}:{}:{}:{:?}:{:?}:{}",
+            "{}:{}:{}:{}:{:?}:{:?}:{}:{}",
             cfg.headless,
             cfg.viewport_width,
             cfg.viewport_height,
             cfg.user_agent,
             cfg.proxy.as_ref().map(|p| &p.server),
             cfg.user_data_dir,
-            cfg.text_mode
+            cfg.text_mode,
+            cfg.signed_transport
         );
         xxh3_64(key.as_bytes())
     }
@@ -121,6 +122,18 @@ impl BrowserPool {
     }
 
     pub async fn run(&self, req: &FetchRequest) -> Result<FetchedPage, CrawlError> {
+        if req.signing.is_some()
+            && (!req.browser.signed_transport
+                || req.browser.ignore_https_errors
+                || req.browser.user_data_dir.is_some()
+                || !req.browser.extra_args.is_empty()
+                || req.browser.proxy.is_some()
+                || req.proxy.is_some())
+        {
+            return Err(CrawlError::fetch(
+                "signed browser transport requires hardened settings without TLS bypass or custom flags",
+            ));
+        }
         let sig = Self::signature(&req.browser);
         let (id, mut session, hits, tier, session_id) = loop {
             let mut inner = self.inner.lock().await;

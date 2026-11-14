@@ -56,6 +56,7 @@ pub struct CrawlService {
     pub crawler: Arc<Crawler>,
     pub jobs: Arc<dyn JobStore>,
     pub blobs: Arc<dyn BlobStore>,
+    request_archive: Arc<dyn BlobStore>,
     pub frontier: Arc<dyn Frontier>,
     pub role: WorkerRole,
     pub webhook_secret: Option<String>,
@@ -143,6 +144,7 @@ impl CrawlService {
         Self {
             crawler,
             jobs,
+            request_archive: blobs.clone(),
             blobs,
             frontier,
             role,
@@ -152,6 +154,35 @@ impl CrawlService {
             frontier_notify: Arc::new(Notify::new()),
             max_age: Duration::ZERO,
         }
+    }
+
+    pub async fn search_request_audits(
+        &self,
+        url: String,
+        from: u64,
+        to: u64,
+        after: String,
+    ) -> Result<serde_json::Value, crawl4rs_core::CrawlError> {
+        crate::audit_anchor::search_audits(self.request_archive.as_ref(), url, from, to, after)
+            .await
+    }
+
+    pub async fn public_request_proof(
+        &self,
+        id: &str,
+        created: u64,
+    ) -> Result<serde_json::Value, crawl4rs_core::CrawlError> {
+        crate::audit_anchor::public_request_proof(
+            self.jobs.as_ref(),
+            self.request_archive.as_ref(),
+            id,
+            created,
+        )
+        .await
+    }
+
+    pub fn set_request_archive(&mut self, archive: Arc<dyn BlobStore>) {
+        self.request_archive = archive;
     }
 
     pub fn set_max_age(&mut self, max_age: Duration) {
@@ -660,9 +691,17 @@ impl CrawlService {
     /// Runs one item while renewing its lease and watching for cancellation. A page can take
     /// longer than the lease, and a cancelled crawl should not keep fetching.
     async fn run_guarded(&self, item: &FrontierItem) -> Result<(), String> {
-        crawl4rs_control::with_item_lease(
-            item.clone(),
-            self.run_watched(item, WATCH_EVERY, Duration::from_millis(LEASE_RENEW_MS)),
+        let audit = Arc::new(ExecutionRequestAudit {
+            jobs: self.jobs.clone(),
+            blobs: self.request_archive.clone(),
+            item: item.clone(),
+        });
+        crawl4rs_core::request_signing::with_request_audit(
+            audit,
+            crawl4rs_control::with_item_lease(
+                item.clone(),
+                self.run_watched(item, WATCH_EVERY, Duration::from_millis(LEASE_RENEW_MS)),
+            ),
         )
         .await
     }
@@ -937,7 +976,9 @@ impl CrawlService {
         mut document: PageDocument,
     ) -> Result<bool, String> {
         self.offload_page_bodies(tenant, &mut document).await?;
-        if let Some(execution) = &mut document.execution { execution.delivery = "succeeded".into(); }
+        if let Some(execution) = &mut document.execution {
+            execution.delivery = "succeeded".into();
+        }
         let body = serde_json::to_value(&document).unwrap_or(Value::Null);
         let (page_seq, created) = match item_id {
             Some(item_id) => {
@@ -1219,7 +1260,10 @@ impl CrawlService {
         bytes: &[u8],
     ) -> Result<(), String> {
         let key = artifact_key(tenant, bytes);
-        self.blobs.put(&key, bytes).await.map_err(|error| format!("delivery failed for {kind}: {error}"))?;
+        self.blobs
+            .put(&key, bytes)
+            .await
+            .map_err(|error| format!("delivery failed for {kind}: {error}"))?;
         {
             refs.push(ArtifactRef {
                 kind: kind.to_string(),
@@ -1356,6 +1400,9 @@ impl CrawlService {
         sitemap: SitemapMode,
         include_subdomains: bool,
     ) -> Result<Vec<String>, String> {
+        if self.crawler.signing_key_document().is_some() {
+            return Err("signed map discovery requires a regional leased execution; direct map is unavailable".into());
+        }
         screen_public_url(url).await?;
         let limit = limit.clamp(1, 5_000);
         let mut links = Vec::new();
@@ -1378,7 +1425,7 @@ impl CrawlService {
         if sitemap != SitemapMode::Only {
             let mut cfg = CrawlerRunConfig::default();
             cfg.validate()?;
-        prepare_public(&mut cfg, tenant);
+            prepare_public(&mut cfg, tenant);
             cfg.cache_mode = crawl4rs_core::CacheMode::Disabled;
             cfg.include_links = true;
             if let Some(page) = self.crawler.arun(url, cfg).await.into_iter().next() {
@@ -1434,7 +1481,12 @@ impl CrawlService {
         let bytes = bytes.to_vec();
         let content_type = content_type.to_owned();
         let name = name.to_owned();
-        self.crawler.pipeline().extract.parse_document(bytes, content_type, name).await.map_err(|error| error.to_string())
+        self.crawler
+            .pipeline()
+            .extract
+            .parse_document(bytes, content_type, name)
+            .await
+            .map_err(|error| error.to_string())
     }
 
     pub fn preview(&self, prompt: &str) -> serde_json::Value {
@@ -1766,7 +1818,10 @@ mod tests {
         assert!(children.is_empty(), "subdomains require explicit opt-in");
         let mut extended = spec.clone();
         extended.allow_subdomains = true;
-        assert_eq!(child_urls("https://example.com/a", &links, &extended, 0), vec!["https://www.example.com/next".to_string()]);
+        assert_eq!(
+            child_urls("https://example.com/a", &links, &extended, 0),
+            vec!["https://www.example.com/next".to_string()]
+        );
         assert!(child_urls("https://example.com/a", &links, &spec, 1).is_empty());
     }
 }
@@ -1844,5 +1899,57 @@ impl WorkerRole {
             WorkerRole::Browser if browser => Ok(()),
             WorkerRole::Browser => Err("this worker only runs the browser lane".into()),
         }
+    }
+}
+
+/// Capture the delivery token explicitly: browser authorization uses child Tokio tasks.
+struct ExecutionRequestAudit {
+    jobs: Arc<dyn JobStore>,
+    blobs: Arc<dyn BlobStore>,
+    item: FrontierItem,
+}
+#[async_trait::async_trait]
+impl crawl4rs_core::request_signing::RequestAudit for ExecutionRequestAudit {
+    async fn authorize(
+        &self,
+        record: crawl4rs_core::request_signing::RequestAuthorization,
+    ) -> Result<(), crawl4rs_core::CrawlError> {
+        let key = format!(
+            "request-audit-v1/records/{:012}/{}.json",
+            record.created / 60,
+            record.request_id
+        );
+        let envelope = json!({"profile":"oxcrawl-audit-v1", "authorization":record});
+        let bytes = serde_json::to_vec(&envelope)
+            .map_err(|_| crawl4rs_core::CrawlError::fetch("request audit serialization failed"))?;
+        // Validate ownership before creating an archive object; publish its index only under
+        // the same delivery token afterwards. A lease lost during S3 upload leaves an orphan,
+        // never an authorized send. Prefix-scoped retention cleans up such orphans.
+        crawl4rs_control::with_item_lease(
+            self.item.clone(),
+            self.jobs.append_event(
+                &self.item.crawl_id,
+                "request_authorizing",
+                &json!({"request_id":record.request_id,"created":record.created}),
+            ),
+        )
+        .await
+        .map_err(|_| crawl4rs_core::CrawlError::fetch("request audit lease validation failed"))?;
+        self.blobs.put(&key, &bytes).await.map_err(|_| {
+            crawl4rs_core::CrawlError::fetch("request audit archive failed; send blocked")
+        })?;
+        let mut body = serde_json::to_value(record)
+            .map_err(|_| crawl4rs_core::CrawlError::fetch("request audit serialization failed"))?;
+        body["archive_key"] = json!(key);
+        crawl4rs_control::with_item_lease(
+            self.item.clone(),
+            self.jobs
+                .append_event(&self.item.crawl_id, "request_authorized", &body),
+        )
+        .await
+        .map_err(|_| {
+            crawl4rs_core::CrawlError::fetch("durable fenced request authorization failed")
+        })?;
+        Ok(())
     }
 }

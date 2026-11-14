@@ -130,6 +130,8 @@ async fn main() {
         max_in_flight: 8,
         browser: Default::default(),
         local_browser: true,
+        request_signer: None,
+        require_request_signing: false,
     })
     .expect("bootstrap");
 

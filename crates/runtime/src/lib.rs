@@ -11,7 +11,9 @@ use crawl4rs_observe::AdaptiveMemory;
 use crawl4rs_schedule::{RobotsCache, TokenLimiter, adaptive_crawl, deep_crawl};
 
 mod document;
+mod kms_signing;
 mod llm;
+mod signing;
 pub use llm::{LlmSettings, OpenAiLlm, llm_from_env};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -22,6 +24,10 @@ pub use crawl4rs_observe::{memory_pressure, try_load_probe};
 pub use crawl4rs_schedule::seed_sitemaps;
 
 pub struct Options {
+    /// Trusted signer provider; signed requests additionally require a durable audit scope.
+    pub request_signer: Option<Arc<dyn request_signing::RequestSigner>>,
+    /// Production regional workers require signing; local library users can opt out.
+    pub require_request_signing: bool,
     pub shards: usize,
     pub sqpoll: bool,
     /// Compatibility field; production does not use local page caching.
@@ -39,6 +45,8 @@ impl Default for Options {
             .map(|n| n.get().min(8))
             .unwrap_or(2);
         Self {
+            request_signer: None,
+            require_request_signing: false,
             shards,
             sqpoll: std::env::var("CRAWL4RS_SQPOLL").ok().as_deref() == Some("1"),
             cache_dir: PathBuf::from(".crawl4rs"),
@@ -62,6 +70,7 @@ impl Default for Options {
 }
 
 pub struct Crawler {
+    request_signer: Option<Arc<dyn request_signing::RequestSigner>>,
     pipeline: Pipeline,
     io: Option<Arc<UringEngine>>,
     browser_pool: Option<Arc<BrowserPool>>,
@@ -70,6 +79,7 @@ pub struct Crawler {
 impl Crawler {
     pub fn from_pipeline(pipeline: Pipeline) -> Self {
         Self {
+            request_signer: None,
             pipeline,
             browser_pool: None,
             io: None,
@@ -80,6 +90,7 @@ impl Crawler {
     pub fn idle() -> Self {
         let fetch: Arc<dyn Fetcher> = Arc::new(IdleFetch);
         Self {
+            request_signer: None,
             pipeline: Pipeline {
                 site_policies: Arc::new(Vec::new()),
                 http: fetch.clone(),
@@ -114,8 +125,39 @@ impl Crawler {
         Self::compose(opts, Arc::new(engine))
     }
 
-    fn compose(opts: Options, engine: Arc<UringEngine>) -> std::io::Result<Self> {
-        let http: Arc<dyn Fetcher> = engine.clone();
+    fn compose(mut opts: Options, engine: Arc<UringEngine>) -> std::io::Result<Self> {
+        if opts.request_signer.is_none() {
+            opts.request_signer = kms_signing::from_env(engine.clone())?;
+            if opts.request_signer.is_none() {
+                opts.request_signer = signing::from_env(engine.clone())?;
+            }
+        }
+        let signing_required = match std::env::var("OXCRAWL_REQUEST_SIGNING_REQUIRED") {
+            Ok(value) if value == "1" => true,
+            Ok(value) if value == "0" => false,
+            Err(std::env::VarError::NotPresent) => false,
+            _ => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "OXCRAWL_REQUEST_SIGNING_REQUIRED must be 0 or 1",
+                ));
+            }
+        };
+        if (signing_required || opts.require_request_signing) && opts.request_signer.is_none() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "request signing is required but no trusted signer provider was configured",
+            ));
+        }
+        opts.browser.signed_transport = opts.request_signer.is_some();
+        let internal_http: Arc<dyn Fetcher> = engine.clone();
+        let http: Arc<dyn Fetcher> = match &opts.request_signer {
+            Some(signer) => Arc::new(SigningFetch {
+                inner: engine.clone(),
+                signer: signer.clone(),
+            }),
+            None => engine.clone(),
+        };
         let (browser, browser_pool): (Arc<dyn Fetcher>, Option<Arc<BrowserPool>>) =
             if opts.local_browser {
                 let pool = BrowserPool::new(Arc::new(CdpFactory));
@@ -123,6 +165,13 @@ impl Crawler {
             } else {
                 (Arc::new(IdleFetch), None)
             };
+        let browser: Arc<dyn Fetcher> = match &opts.request_signer {
+            Some(signer) => Arc::new(SigningFetch {
+                inner: browser,
+                signer: signer.clone(),
+            }),
+            None => browser,
+        };
         let cache = NullCache;
         for name in [
             "OXCRAWL_ROBOTS_AUTHORIZED_URL_PREFIXES",
@@ -155,8 +204,8 @@ impl Crawler {
         let host_pace = HostPace::new();
         let robots = RobotsCache::new(http.clone(), opts.browser.user_agent.clone())
             .with_coordinator(host_pace.clone());
-        let llm = llm_from_env(http.clone());
-        let document_parser = document::parser_from_env(http.clone())?;
+        let llm = llm_from_env(internal_http.clone());
+        let document_parser = document::parser_from_env(internal_http)?;
         let pipeline = Pipeline {
             site_policies: Arc::new(site_policies),
             http,
@@ -178,6 +227,7 @@ impl Crawler {
             host_pace,
         };
         Ok(Self {
+            request_signer: opts.request_signer,
             pipeline,
             browser_pool,
             io: Some(engine),
@@ -199,9 +249,28 @@ impl Crawler {
     pub fn io_report(&self) -> serde_json::Value {
         match &self.io {
             Some(engine) => {
-                serde_json::json!({"scope": "fetch transport", "capabilities": engine.capabilities(), "load": engine.load()})
+                serde_json::json!({"scope": "fetch transport", "capabilities": engine.capabilities(), "load": engine.load(), "request_signing": self.signing_key_document()})
             }
             None => serde_json::json!({"scope": "fetch transport", "configured": false}),
+        }
+    }
+
+    /// Current public key only. Operators must retain historical versions independently.
+    pub fn signing_key_document(&self) -> Option<serde_json::Value> {
+        use base64::Engine;
+        self.request_signer.as_ref().map(|signer| serde_json::json!({
+            "profile": "oxcrawl-request-v1", "identity": signer.identity(),
+            "http_signature_algorithm": "ed25519",
+            "keys": [{"kty":"OKP", "crv":"Ed25519", "kid":signer.key_id(), "use":"sig",
+                "x":base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(signer.public_key())}]
+        }))
+    }
+
+    /// Internal parser/LLM RPCs are not crawl traffic and must not consume crawl signatures.
+    pub fn auxiliary_fetcher(&self) -> Arc<dyn Fetcher> {
+        match &self.io {
+            Some(engine) => engine.clone(),
+            None => self.pipeline.http.clone(),
         }
     }
 
@@ -305,4 +374,40 @@ impl PageProcessor for IdleProcess {
     fn process(&self, _page: &FetchedPage, _cfg: &CrawlerRunConfig) -> ProcessedPage {
         ProcessedPage::default()
     }
+}
+
+/// Install context here, sign only at the final transport boundary (including redirects).
+struct SigningFetch {
+    inner: Arc<dyn Fetcher>,
+    signer: Arc<dyn request_signing::RequestSigner>,
+}
+#[async_trait]
+impl Fetcher for SigningFetch {
+    async fn fetch(&self, mut req: FetchRequest) -> Result<FetchedPage, CrawlError> {
+        if req.proxy.is_some() || req.browser.proxy.is_some() {
+            return Err(CrawlError::fetch(
+                "signed fixed-egress crawling forbids caller-selected proxies",
+            ));
+        }
+        req.signing = Some(request_signing::SigningContext::current(
+            self.signer.clone(),
+        )?);
+        req.browser.signed_transport = true;
+        self.inner.fetch(req).await
+    }
+}
+
+/// An isolated deployment canary: no frontier, page request or local task state is opened.
+pub async fn probe_configured_signer(
+    engine: Arc<UringEngine>,
+) -> Result<serde_json::Value, CrawlError> {
+    let signer = kms_signing::from_env(engine.clone())
+        .map_err(|_| CrawlError::fetch("invalid KMS probe configuration"))?
+        .or(signing::from_env(engine)
+            .map_err(|_| CrawlError::fetch("invalid signer probe configuration"))?)
+        .ok_or_else(|| CrawlError::fetch("signer probe requires a configured backend"))?;
+    request_signing::verify_signer_key(signer.clone()).await?;
+    Ok(
+        serde_json::json!({"scope":"signing key availability and public-key pin only","algorithm":"ed25519","key_id":signer.key_id(),"identity":signer.identity(),"verified":true}),
+    )
 }

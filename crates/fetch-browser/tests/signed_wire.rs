@@ -1,0 +1,274 @@
+//! Actual Chromium/TLS wire test, including a deliberately disconnected GET.
+use async_trait::async_trait;
+use base64::{Engine, engine::general_purpose::STANDARD};
+use crawl4rs_core::{request_signing::*, *};
+use crawl4rs_fetch_browser::{BrowserPool, CdpFactory, find_browser};
+use http_body_util::BodyExt;
+use sha2::{Digest, Sha256};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+struct Audit;
+#[async_trait]
+impl RequestAudit for Audit {
+    async fn authorize(&self, _: RequestAuthorization) -> Result<(), CrawlError> {
+        Ok(())
+    }
+}
+struct Policy {
+    origin: String,
+    gate: Arc<tokio::sync::Mutex<std::time::Instant>>,
+}
+#[async_trait]
+impl NetworkPolicy for Policy {
+    async fn before(&self, url: &str) -> Result<NetworkLease, CrawlError> {
+        if !url.starts_with(&format!("{}/", self.origin)) {
+            return Err(CrawlError::fetch("fixture origin required"));
+        }
+        Ok(NetworkLease::new(self.gate.clone().lock_owned().await))
+    }
+    fn after(&self, _: &str, _: u16, _: &[(String, String)], _: &[u8]) {}
+}
+
+#[tokio::test]
+#[ignore = "requires actual Chromium in PATH and fixture wrapper supporting OXCRAWL_SIGNED_TEST_SPKI"]
+async fn chromium_wire_signs_redirect_resources_binary_post_and_reconnects_without_identity_reuse()
+{
+    assert!(
+        find_browser().is_some(),
+        "install/use the isolated Chromium fixture wrapper"
+    );
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let tls_key = rcgen::KeyPair::generate().unwrap();
+    let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+    params
+        .subject_alt_names
+        .push(rcgen::SanType::IpAddress("127.0.0.1".parse().unwrap()));
+    let cert = params.self_signed(&tls_key).unwrap();
+    let spki = STANDARD
+        .decode(
+            tls_key
+                .public_key_pem()
+                .lines()
+                .filter(|line| !line.starts_with("---"))
+                .collect::<String>(),
+        )
+        .unwrap();
+    let pin = STANDARD.encode(Sha256::digest(spki));
+    // This is a single explicitly selected test process, never production configuration.
+    unsafe {
+        std::env::set_var("OXCRAWL_SIGNED_TEST_SPKI", pin);
+    }
+    let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
+        rustls::pki_types::PrivatePkcs8KeyDer::from(tls_key.serialize_der()),
+    );
+    let mut tls = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.der().clone()], key_der)
+        .unwrap();
+    tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let origin = format!("https://127.0.0.1:{port}");
+    let signing = Arc::new(
+        Ed25519Signer::from_seed(
+            &[19; 32],
+            "chromium-wire-key".into(),
+            "https://crawler.example/".into(),
+        )
+        .unwrap(),
+    );
+    let requests = Arc::new(Mutex::new(Vec::<(String, VerifiedRequest)>::new()));
+    let failures = Arc::new(Mutex::new(Vec::<String>::new()));
+    let wire = requests.clone();
+    let errors = failures.clone();
+    let server_key = signing.clone();
+    let accepts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = accepts.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let (socket, _) = listener.accept().await.unwrap();
+            let acceptor = acceptor.clone();
+            let key = server_key.clone();
+            let wire = wire.clone();
+            let errors = errors.clone();
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            tokio::spawn(async move {
+                let Ok(tls) = acceptor.accept(socket).await else {
+                    return;
+                };
+                let service = hyper::service::service_fn(
+                    move |req: hyper::Request<hyper::body::Incoming>| {
+                        let key = key.clone();
+                        let wire = wire.clone();
+                        let errors = errors.clone();
+                        async move {
+                            let (parts, body) = req.into_parts();
+                            let body = body.collect().await.unwrap().to_bytes();
+                            let headers = parts
+                                .headers
+                                .iter()
+                                .map(|(k, v)| (k.to_string(), v.to_str().unwrap().to_string()))
+                                .collect::<Vec<_>>();
+                            let path = parts.uri.path().to_string();
+                            let uri = format!(
+                                "https://127.0.0.1:{port}{}",
+                                parts.uri.path_and_query().unwrap()
+                            );
+                            match verify_request(
+                                parts.method.as_str(),
+                                &uri,
+                                &headers,
+                                &body,
+                                key.identity(),
+                                key.key_id(),
+                                key.public_key(),
+                                None,
+                            ) {
+                                Ok(verified) => wire.lock().unwrap().push((path.clone(), verified)),
+                                Err(error) => {
+                                    errors.lock().unwrap().push(format!("{path}: {error}"))
+                                }
+                            }
+                            if !headers.iter().any(|(k, v)| {
+                                k.eq_ignore_ascii_case("connection")
+                                    && v.eq_ignore_ascii_case("close")
+                            }) {
+                                errors
+                                    .lock()
+                                    .unwrap()
+                                    .push(format!("{path}: missing Connection close"));
+                            }
+                            if path == "/api" && body.as_ref() != [0u8, 1, 128, 255] {
+                                errors.lock().unwrap().push("binary POST changed".into());
+                            }
+                            if path == "/flaky" {
+                                return Err(std::io::Error::other(
+                                    "deliberate pre-response disconnect",
+                                ));
+                            }
+                            let mut response = hyper::Response::builder();
+                            let content = match path.as_str() {
+                                "/start" => {
+                                    response = response.status(302).header("location", "/page");
+                                    "redirect"
+                                }
+                                "/page" => {
+                                    response = response.header("content-type", "text/html");
+                                    "<html><body>signed fixture<iframe src='/frame'></iframe><img src='/image'><script src='/script.js'></script></body></html>"
+                                }
+                                "/script.js" => {
+                                    response =
+                                        response.header("content-type", "application/javascript");
+                                    "Promise.allSettled([fetch('/api',{method:'POST',body:new Uint8Array([0,1,128,255])}),fetch('/flaky'),new Promise(resolve=>{const worker=new Worker('/worker.js');worker.onmessage=event=>{window.__worker_blocked=event.data.blocked;resolve();};worker.onerror=resolve;})]).then(()=>{document.body.setAttribute('data-worker-blocked',String(window.__worker_blocked));window.__signed_done=true;});"
+                                }
+                                "/worker.js" => {
+                                    response =
+                                        response.header("content-type", "application/javascript");
+                                    "let nestedBlocked=false;try{new Worker('/nested.js')}catch(e){nestedBlocked=true}let blocked=false;try{new WebSocket('wss://'+location.host+'/forbidden')}catch(e){blocked=true}fetch('/worker-api').then(()=>postMessage({blocked:blocked&&nestedBlocked}));"
+                                }
+                                "/frame" => {
+                                    response = response.header("content-type", "text/html");
+                                    "<html><body>frame</body></html>"
+                                }
+                                _ => "ok",
+                            };
+                            Ok::<_, std::io::Error>(
+                                response
+                                    .body(http_body_util::Full::new(
+                                        hyper::body::Bytes::from_static(content.as_bytes()),
+                                    ))
+                                    .unwrap(),
+                            )
+                        }
+                    },
+                );
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(hyper_util::rt::TokioIo::new(tls), service)
+                    .await;
+            });
+        }
+    });
+    let pool = BrowserPool::new(Arc::new(CdpFactory));
+    let req = FetchRequest {
+        url: format!("{origin}/start"),
+        timeout: Duration::from_secs(40),
+        network_policy: Some(SharedNetworkPolicy(Arc::new(Policy {
+            origin,
+            gate: Arc::new(tokio::sync::Mutex::new(std::time::Instant::now())),
+        }))),
+        capture_network_requests: true,
+        capture_console_messages: true,
+        signing: Some(SigningContext {
+            signer: signing,
+            audit: Arc::new(Audit),
+        }),
+        browser: BrowserConfig {
+            signed_transport: true,
+            ..Default::default()
+        },
+        wait_until: WaitUntil::Load,
+        delay_before_return_html: Duration::from_secs(2),
+        ..Default::default()
+    };
+    let result = pool.run(&req).await;
+    server.abort();
+    assert!(
+        result.is_ok(),
+        "browser failed: {result:?}; wire errors: {:?}; paths: {:?}",
+        failures.lock().unwrap(),
+        requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(p, _)| p)
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        String::from_utf8_lossy(&result.as_ref().unwrap().body)
+            .contains("data-worker-blocked=\"true\""),
+        "worker streaming API was not blocked before its script ran: {}",
+        String::from_utf8_lossy(&result.as_ref().unwrap().body)
+    );
+    let rows = requests.lock().unwrap();
+    let errors = failures.lock().unwrap().clone();
+    assert!(errors.is_empty(), "{errors:?}");
+    for path in [
+        "/start",
+        "/page",
+        "/frame",
+        "/image",
+        "/script.js",
+        "/api",
+        "/flaky",
+        "/worker.js",
+        "/worker-api",
+    ] {
+        assert!(
+            rows.iter().any(|(p, _)| p == path),
+            "missing {path}; saw {:?}",
+            rows.iter().map(|(p, _)| p).collect::<Vec<_>>()
+        );
+    }
+    let ids = rows
+        .iter()
+        .map(|(_, r)| r.request_id.clone())
+        .collect::<std::collections::HashSet<_>>();
+    let nonces = rows
+        .iter()
+        .map(|(_, r)| r.nonce.clone())
+        .collect::<std::collections::HashSet<_>>();
+    assert_eq!(
+        ids.len(),
+        rows.len(),
+        "Chromium reused a signed request after disconnect"
+    );
+    assert_eq!(nonces.len(), rows.len());
+    assert!(
+        accepts.load(std::sync::atomic::Ordering::SeqCst) >= rows.len(),
+        "signed requests reused transport connections"
+    );
+}

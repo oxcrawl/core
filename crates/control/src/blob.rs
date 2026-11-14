@@ -8,6 +8,15 @@ pub trait BlobStore: Send + Sync {
     async fn put(&self, key: &str, bytes: &[u8]) -> Result<(), ControlError>;
     async fn get(&self, key: &str) -> Result<Option<Vec<u8>>, ControlError>;
     async fn delete(&self, key: &str) -> Result<(), ControlError>;
+    /// Bounded, lexically ordered object inventory for derived audit evidence, never task truth.
+    async fn list_after(
+        &self,
+        _prefix: &str,
+        _after: &str,
+        _limit: usize,
+    ) -> Result<Vec<String>, ControlError> {
+        Err(ControlError::msg("object inventory unavailable"))
+    }
 }
 
 #[cfg(any(test, feature = "local"))]

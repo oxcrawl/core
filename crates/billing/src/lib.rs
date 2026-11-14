@@ -153,12 +153,15 @@ impl UsageReporter {
         let Ok(mut pending) = self.pending.lock() else {
             return;
         };
-        pending.entry(tenant.to_string()).or_default().merge(Totals {
-            pages: 1,
-            browser_pages: i64::from(browser),
-            artifact_bytes: artifact_bytes as i64,
-            llm_calls: i64::from(llm),
-        });
+        pending
+            .entry(tenant.to_string())
+            .or_default()
+            .merge(Totals {
+                pages: 1,
+                browser_pages: i64::from(browser),
+                artifact_bytes: artifact_bytes as i64,
+                llm_calls: i64::from(llm),
+            });
     }
 
     /// Writes what has accumulated. Call it on shutdown too, or the last interval is lost.
@@ -307,7 +310,11 @@ mod tests {
             ]
         );
         usage.flush().await;
-        assert_eq!(ledger.writes.lock().unwrap().len(), 2, "nothing is written twice");
+        assert_eq!(
+            ledger.writes.lock().unwrap().len(),
+            2,
+            "nothing is written twice"
+        );
     }
 
     #[tokio::test]

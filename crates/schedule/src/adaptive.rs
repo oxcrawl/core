@@ -97,7 +97,10 @@ fn spawn_page(pipeline: &Pipeline, cfg: &CrawlerRunConfig, url: &str) -> JoinHan
     one.adaptive = None;
     one.deep = None;
     let url = url.to_string();
-    tokio::spawn(async move { pipeline.arun(&url, &one).await })
+    tokio::spawn(crawl4rs_core::request_signing::inherit_request_audit(
+        crawl4rs_core::request_signing::current_request_audit(),
+        async move { pipeline.arun(&url, &one).await },
+    ))
 }
 
 /// Returns true when the crawl should stop. Pages already in flight are dropped by the caller.

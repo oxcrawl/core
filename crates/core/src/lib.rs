@@ -15,7 +15,9 @@ mod feed;
 mod model;
 mod pipeline;
 mod public;
+pub mod request_signing;
 mod text;
+pub mod timestamp;
 mod traits;
 pub use text::*;
 

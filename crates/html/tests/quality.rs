@@ -20,13 +20,27 @@ fn definition_lists_preserve_renderable_links_and_nested_structure() {
     let out = HtmlProcessor.process(&p, &Default::default());
     let md = &out.markdown.raw;
     // GFM treats dl as an HTML block: Markdown links/lists inside it are literal.
-    assert!(md.contains("<dt><code>Array</code> <strong>reference</strong></dt>"), "{md}");
+    assert!(
+        md.contains("<dt><code>Array</code> <strong>reference</strong></dt>"),
+        "{md}"
+    );
     assert!(md.contains("<ul>") && md.contains("<li><a href="), "{md}");
-    assert!(md.contains("https://developer.mozilla.org/en-US/docs/Web/Reference/Global_Objects/Array/map"), "{md}");
+    assert!(
+        md.contains(
+            "https://developer.mozilla.org/en-US/docs/Web/Reference/Global_Objects/Array/map"
+        ),
+        "{md}"
+    );
     assert!(md.contains("<code>map()</code></a>"), "{md}");
-    assert!(md.contains("a=1&amp;b=2") && md.contains("Other <em>guide</em>"), "{md}");
+    assert!(
+        md.contains("a=1&amp;b=2") && md.contains("Other <em>guide</em>"),
+        "{md}"
+    );
     assert_eq!(md.matches("<dl>").count(), 2, "{md}");
-    assert!(!md.contains("[map()]") && !md.contains("&lt;code&gt;"), "{md}");
+    assert!(
+        !md.contains("[map()]") && !md.contains("&lt;code&gt;"),
+        "{md}"
+    );
     assert!(out.plain_text.contains("A new array."));
 }
 
@@ -40,7 +54,11 @@ fn definition_list_html_keeps_safe_attributes_only() {
         &Default::default(),
     );
     assert!(!out.markdown.raw.contains("javascript:") && !out.markdown.raw.contains("bad()"));
-    assert!(out.markdown.raw.contains("src=\"https://example.com/diagram.png\""));
+    assert!(
+        out.markdown
+            .raw
+            .contains("src=\"https://example.com/diagram.png\"")
+    );
     assert!(out.markdown.raw.contains("title=\"a &amp; b\""));
     assert!(out.plain_text.contains("Description"));
 }
@@ -54,13 +72,36 @@ fn hidden_tracking_pixels_do_not_pollute_markdown_or_hide_real_image_candidates(
         ),
         &Default::default(),
     );
-    assert!(!out.markdown.raw.contains("https://example.com/tracking"), "{}", out.markdown.raw);
-    for name in ["visible-dot.png", "placeholder", "responsive-placeholder", "diagram.svg"] {
-        assert!(out.markdown.raw.contains(name), "missing {name}: {}", out.markdown.raw);
+    assert!(
+        !out.markdown.raw.contains("https://example.com/tracking"),
+        "{}",
+        out.markdown.raw
+    );
+    for name in [
+        "visible-dot.png",
+        "placeholder",
+        "responsive-placeholder",
+        "diagram.svg",
+    ] {
+        assert!(
+            out.markdown.raw.contains(name),
+            "missing {name}: {}",
+            out.markdown.raw
+        );
     }
     // Retain acquisition/media inventory evidence; this only removes presentation noise.
-    assert!(out.media.images.iter().any(|i| i.src == "https://example.com/tracking"));
-    assert!(out.media.images.iter().any(|i| i.src == "https://example.com/cover.jpg"));
+    assert!(
+        out.media
+            .images
+            .iter()
+            .any(|i| i.src == "https://example.com/tracking")
+    );
+    assert!(
+        out.media
+            .images
+            .iter()
+            .any(|i| i.src == "https://example.com/cover.jpg")
+    );
 }
 
 #[test]
@@ -70,7 +111,11 @@ fn script_only_documents_report_empty_extracted_content() {
         &Default::default(),
     );
     assert!(out.plain_text.trim().is_empty() && out.markdown.raw.trim().is_empty());
-    assert!(out.metadata.get("content_quality.warnings").is_some_and(|s|s.contains("empty_extracted_content")));
+    assert!(
+        out.metadata
+            .get("content_quality.warnings")
+            .is_some_and(|s| s.contains("empty_extracted_content"))
+    );
 }
 #[test]
 fn html5_multilingual_structures_and_media() {

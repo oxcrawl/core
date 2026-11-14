@@ -3,7 +3,7 @@
 use crate::service::{AdmitOutcome, CrawlService, FetchOutcome};
 use async_trait::async_trait;
 use axum::body::Body;
-use axum::extract::{Path, Query, State};
+use axum::extract::{FromRef, Path, Query, State};
 use axum::http::{Request, StatusCode};
 use axum::middleware::{Next, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
@@ -40,6 +40,13 @@ pub fn router(state: WorkerState) -> Router {
         .route("/health", get(health))
         .route("/ready", get(ready))
         .route("/internal/io", get(io_report))
+        .route("/internal/signing", get(signing_key_document))
+        .route(
+            "/internal/signing/audits/search",
+            post(search_request_audits),
+        )
+        .route("/public/signing/origins", get(public_signing_origins))
+        .route("/public/signing/proof/{id}", get(public_signing_proof))
         .route("/internal/pages", post(pages))
         .route("/internal/crawls", get(list_crawls).post(admit))
         .route("/internal/crawl", post(crawl))
@@ -75,7 +82,20 @@ pub async fn serve(
         .await
 }
 
-/// Fetch replicas expose health checks but not crawl routes.
+#[derive(Clone)]
+struct PublicSigningService(Arc<CrawlService>);
+impl FromRef<Arc<WorkerState>> for PublicSigningService {
+    fn from_ref(state: &Arc<WorkerState>) -> Self {
+        Self(Arc::clone(&state.service))
+    }
+}
+impl FromRef<Arc<CrawlService>> for PublicSigningService {
+    fn from_ref(service: &Arc<CrawlService>) -> Self {
+        Self(Arc::clone(service))
+    }
+}
+
+/// Fetch replicas expose health and bounded public evidence reads, never crawl routes.
 pub async fn serve_health(
     addr: &str,
     service: Arc<CrawlService>,
@@ -95,6 +115,8 @@ fn fetch_router(service: Arc<CrawlService>) -> Router {
         .route("/health", get(health))
         .route("/ready", get(fetch_ready))
         .route("/health/io", get(fetch_io_report))
+        .route("/public/signing/origins", get(public_signing_origins))
+        .route("/public/signing/proof/{id}", get(public_signing_proof))
         .with_state(service)
 }
 
@@ -112,6 +134,103 @@ async fn ready(State(state): State<Arc<WorkerState>>) -> StatusCode {
 
 async fn fetch_ready(State(service): State<Arc<CrawlService>>) -> StatusCode {
     control_ready(&service).await
+}
+
+#[derive(Deserialize)]
+struct PublicOriginsQuery {
+    #[serde(default)]
+    after: String,
+    limit: Option<u32>,
+}
+async fn public_signing_origins(
+    State(state): State<PublicSigningService>,
+    Query(query): Query<PublicOriginsQuery>,
+) -> Response {
+    static SLOTS: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    let Ok(_permit) = SLOTS
+        .get_or_init(|| tokio::sync::Semaphore::new(16))
+        .try_acquire()
+    else {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    };
+    match state
+        .0
+        .jobs
+        .public_crawl_origins(&query.after, query.limit.unwrap_or(100))
+        .await
+    {
+        Ok(page) => Json(page).into_response(),
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct AuditSearch {
+    url: String,
+    from: u64,
+    to: u64,
+    #[serde(default)]
+    after: String,
+}
+async fn search_request_audits(
+    State(state): State<Arc<WorkerState>>,
+    Json(query): Json<AuditSearch>,
+) -> Response {
+    static SLOTS: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    let Ok(_permit) = SLOTS
+        .get_or_init(|| tokio::sync::Semaphore::new(4))
+        .try_acquire()
+    else {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    };
+    match tokio::time::timeout(
+        Duration::from_secs(10),
+        state
+            .service
+            .search_request_audits(query.url, query.from, query.to, query.after),
+    )
+    .await
+    {
+        Ok(Ok(result)) => Json(result).into_response(),
+        _ => StatusCode::BAD_REQUEST.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct PublicProofQuery {
+    created: u64,
+}
+async fn public_signing_proof(
+    State(state): State<PublicSigningService>,
+    Path(id): Path<String>,
+    Query(query): Query<PublicProofQuery>,
+) -> Response {
+    static SLOTS: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    let Ok(_permit) = SLOTS
+        .get_or_init(|| tokio::sync::Semaphore::new(16))
+        .try_acquire()
+    else {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    };
+    match tokio::time::timeout(
+        Duration::from_secs(5),
+        state.0.public_request_proof(&id, query.created),
+    )
+    .await
+    {
+        Ok(Ok(proof)) => Json(proof).into_response(),
+        _ => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn signing_key_document(State(state): State<Arc<WorkerState>>) -> Json<serde_json::Value> {
+    Json(
+        state
+            .service
+            .crawler
+            .signing_key_document()
+            .unwrap_or_else(|| serde_json::json!({"configured":false})),
+    )
 }
 
 async fn io_report(State(state): State<Arc<WorkerState>>) -> Json<serde_json::Value> {
@@ -209,6 +328,23 @@ mod readiness_tests {
                 .await
                 .starts_with("HTTP/1.1 401")
         );
+        // The edge can reach this existing health listener, but cannot reach
+        // the management listener. Expose only the safe evidence read surface.
+        assert!(
+            request(fetch_addr, "/public/signing/origins")
+                .await
+                .starts_with("HTTP/1.1 503")
+        );
+        assert!(
+            request(fetch_addr, "/internal/signing/audits/search")
+                .await
+                .starts_with("HTTP/1.1 404")
+        );
+        assert!(
+            request(fetch_addr, "/internal/pages")
+                .await
+                .starts_with("HTTP/1.1 404")
+        );
         rusqlite::Connection::open(database)
             .unwrap()
             .execute("DROP TABLE crawls", [])
@@ -230,7 +366,15 @@ async fn authorize(
     request: Request<Body>,
     next: Next,
 ) -> Result<Response, StatusCode> {
-    if matches!(request.uri().path(), "/health" | "/ready") {
+    if matches!(
+        request.uri().path(),
+        "/health" | "/ready" | "/public/signing/origins"
+    ) || request
+        .uri()
+        .path()
+        .strip_prefix("/public/signing/proof/")
+        .is_some_and(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
         return Ok(next.run(request).await);
     }
     if let Some(token) = &state.token {
@@ -621,7 +765,8 @@ async fn parse_document(
     };
     match state
         .service
-        .parse_document(&body.content_type, &body.name, &bytes).await
+        .parse_document(&body.content_type, &body.name, &bytes)
+        .await
     {
         Ok(markdown) => Json(ParseResponse { markdown }).into_response(),
         Err(err) => (StatusCode::BAD_REQUEST, err).into_response(),

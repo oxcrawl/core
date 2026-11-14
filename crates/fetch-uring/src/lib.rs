@@ -814,6 +814,174 @@ mod tests {
         }
         drop(engine);
     }
+    #[tokio::test]
+    async fn signed_https_redirects_and_repeated_fetches_have_fresh_wire_identities() {
+        use crawl4rs_core::request_signing::*;
+        use http_body_util::BodyExt;
+        use std::sync::{Arc, Mutex};
+        #[derive(Default)]
+        struct Audit(Mutex<Vec<RequestAuthorization>>);
+        #[async_trait::async_trait]
+        impl RequestAudit for Audit {
+            async fn authorize(
+                &self,
+                record: RequestAuthorization,
+            ) -> Result<(), crawl4rs_core::CrawlError> {
+                self.0.lock().unwrap().push(record);
+                Ok(())
+            }
+        }
+        struct NestedSigner {
+            engine: Arc<UringEngine>,
+            key: Arc<Ed25519Signer>,
+            probe: String,
+        }
+        #[async_trait::async_trait]
+        impl RequestSigner for NestedSigner {
+            fn key_id(&self) -> &str {
+                self.key.key_id()
+            }
+            fn identity(&self) -> &str {
+                self.key.identity()
+            }
+            fn public_key(&self) -> &[u8] {
+                self.key.public_key()
+            }
+            async fn sign(&self, bytes: Vec<u8>) -> Result<Vec<u8>, crawl4rs_core::CrawlError> {
+                self.engine.fetch(req(self.probe.clone())).await?;
+                self.key.sign(bytes).await
+            }
+        }
+        for h2 in [false, true] {
+            let protocols = vec![if h2 {
+                b"h2".to_vec()
+            } else {
+                b"http/1.1".to_vec()
+            }];
+            let (client, server) = local_tls(protocols);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let acceptor = tokio_rustls::TlsAcceptor::from(server);
+            let key = Arc::new(
+                Ed25519Signer::from_seed(
+                    &[9; 32],
+                    "wire-key".into(),
+                    "https://crawler.example/".into(),
+                )
+                .unwrap(),
+            );
+            let server_key = key.clone();
+            let received = Arc::new(Mutex::new(Vec::new()));
+            let wire = received.clone();
+            let server = tokio::spawn(async move {
+                loop {
+                    let (socket, _) = listener.accept().await.unwrap();
+                    let acceptor = acceptor.clone();
+                    let key = server_key.clone();
+                    let wire = wire.clone();
+                    tokio::spawn(async move {
+                        let tls = acceptor.accept(socket).await.unwrap();
+                        let service = hyper::service::service_fn(
+                            move |request: hyper::Request<hyper::body::Incoming>| {
+                                let key = key.clone();
+                                let wire = wire.clone();
+                                async move {
+                                    let (parts, body) = request.into_parts();
+                                    let headers = parts
+                                        .headers
+                                        .iter()
+                                        .map(|(k, v)| {
+                                            (k.to_string(), v.to_str().unwrap().to_string())
+                                        })
+                                        .collect::<Vec<_>>();
+                                    let body = body.collect().await.unwrap().to_bytes();
+                                    let path = parts.uri.path_and_query().unwrap().as_str();
+                                    let uri = format!("https://127.0.0.1:{port}{path}");
+                                    if path != "/signer-probe" {
+                                        let verified = verify_request(
+                                            parts.method.as_str(),
+                                            &uri,
+                                            &headers,
+                                            &body,
+                                            key.identity(),
+                                            key.key_id(),
+                                            key.public_key(),
+                                            None,
+                                        )
+                                        .unwrap();
+                                        wire.lock().unwrap().push(verified);
+                                    }
+                                    let mut response = hyper::Response::builder();
+                                    if path == "/start" {
+                                        response =
+                                            response.status(307).header("location", "/finish");
+                                    }
+                                    Ok::<_, std::convert::Infallible>(
+                                        response
+                                            .body(http_body_util::Full::new(
+                                                hyper::body::Bytes::from_static(b"ok"),
+                                            ))
+                                            .unwrap(),
+                                    )
+                                }
+                            },
+                        );
+                        let io = hyper_util::rt::TokioIo::new(tls);
+                        if h2 {
+                            let _ = hyper::server::conn::http2::Builder::new(
+                                hyper_util::rt::TokioExecutor::new(),
+                            )
+                            .serve_connection(io, service)
+                            .await;
+                        } else {
+                            let _ = hyper::server::conn::http1::Builder::new()
+                                .serve_connection(io, service)
+                                .await;
+                        }
+                    });
+                }
+            });
+            let mut engine = UringEngine::spawn_with_tls(1, false, client).unwrap();
+            engine.set_capacity(1).unwrap();
+            let engine = Arc::new(engine);
+            let signer = Arc::new(NestedSigner {
+                engine: engine.clone(),
+                key: key.clone(),
+                probe: format!("https://127.0.0.1:{port}/signer-probe"),
+            });
+            let audit = Arc::new(Audit::default());
+            for _ in 0..2 {
+                let mut request = req(format!("https://127.0.0.1:{port}/start"));
+                request.signing = Some(SigningContext {
+                    signer: signer.clone(),
+                    audit: audit.clone(),
+                });
+                assert_eq!(engine.fetch(request).await.unwrap().status, 200);
+            }
+            let rows = received.lock().unwrap();
+            assert_eq!(rows.len(), 4);
+            let ids = rows
+                .iter()
+                .map(|r| r.request_id.clone())
+                .collect::<std::collections::HashSet<_>>();
+            let nonces = rows
+                .iter()
+                .map(|r| r.nonce.clone())
+                .collect::<std::collections::HashSet<_>>();
+            assert_eq!(ids.len(), 4);
+            assert_eq!(nonces.len(), 4);
+            assert_eq!(audit.0.lock().unwrap().len(), 4);
+            drop(rows);
+            drop(signer);
+            Arc::try_unwrap(engine)
+                .ok()
+                .unwrap()
+                .shutdown()
+                .await
+                .unwrap();
+            server.abort();
+        }
+    }
 }
 
 #[cfg(test)]

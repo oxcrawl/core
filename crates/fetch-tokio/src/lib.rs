@@ -49,6 +49,11 @@ fn rustls_provider() {
 #[async_trait]
 impl Fetcher for TokioFetcher {
     async fn fetch(&self, mut req: FetchRequest) -> Result<FetchedPage, CrawlError> {
+        if req.signing.is_some() {
+            return Err(CrawlError::fetch(
+                "signed crawling requires the io_uring transport",
+            ));
+        }
         let mut current = req.url.clone();
         for _ in 0..5 {
             if req.public_only {
@@ -59,7 +64,9 @@ impl Fetcher for TokioFetcher {
             let page = tokio::time::timeout(req.timeout, self.once(&req, &current))
                 .await
                 .map_err(|_| CrawlError::fetch("timeout"))??;
-            if !req.follow_redirects { return Ok(page); }
+            if !req.follow_redirects {
+                return Ok(page);
+            }
             if let Some(next) = redirect_location(page.status, &page.headers, &current) {
                 if same_host(&current, &next) {
                     for (name, value) in &page.set_cookies {

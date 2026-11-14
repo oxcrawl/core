@@ -168,7 +168,11 @@ impl PageProcessor for HtmlProcessor {
         // A successful HTTP response can still be an unrendered application
         // shell. Keep acquisition success compatible, but expose the absence
         // of extracted content instead of silently presenting it as usable.
-        if !native_markdown && !plain_input && plain_text.trim().is_empty() && chosen.trim().is_empty() {
+        if !native_markdown
+            && !plain_input
+            && plain_text.trim().is_empty()
+            && chosen.trim().is_empty()
+        {
             warnings.push("empty_extracted_content".into());
         }
         if !warnings.is_empty() {

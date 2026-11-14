@@ -67,6 +67,8 @@ async fn main() {
         max_in_flight: 1,
         browser,
         local_browser: true,
+        request_signer: None,
+        require_request_signing: false,
     })
     .expect("bootstrap");
     let cfg = CrawlerRunConfig {
@@ -95,10 +97,7 @@ async fn main() {
     }
     let _ = std::fs::remove_dir_all(&cache_dir);
 
-    println!(
-        "crawl4rs {} vs DeepSeek Fetch",
-        env!("CARGO_PKG_VERSION")
-    );
+    println!("crawl4rs {} vs DeepSeek Fetch", env!("CARGO_PKG_VERSION"));
     println!("public HTTPS, cache bypass, robots on, serial, same URL list");
     println!("speedup = deepseek time / crawl4rs time");
     println!();
@@ -174,7 +173,11 @@ async fn main() {
     println!("content  crawl4rs markdown {rs_chars}  deepseek markdown {ds_chars}");
     let rs_ok = rs_sides.iter().filter(|side| side.ok).count();
     let ds_ok = ds_sides.iter().filter(|side| side.ok).count();
-    println!("success  crawl4rs {rs_ok}/{}  deepseek {ds_ok}/{}", URLS.len(), URLS.len());
+    println!(
+        "success  crawl4rs {rs_ok}/{}  deepseek {ds_ok}/{}",
+        URLS.len(),
+        URLS.len()
+    );
 
     if rs_total_ms >= ds_total_ms {
         eprintln!("crawl4rs total wall time is not faster than DeepSeek");
@@ -365,15 +368,13 @@ where
     let mid = times[times.len() / 2];
     let mut best = samples
         .into_iter()
-        .min_by(|a, b| {
-            match (a.ok, b.ok) {
-                (true, false) => std::cmp::Ordering::Less,
-                (false, true) => std::cmp::Ordering::Greater,
-                _ => {
-                    let da = (a.ms - mid).abs();
-                    let db = (b.ms - mid).abs();
-                    da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
-                }
+        .min_by(|a, b| match (a.ok, b.ok) {
+            (true, false) => std::cmp::Ordering::Less,
+            (false, true) => std::cmp::Ordering::Greater,
+            _ => {
+                let da = (a.ms - mid).abs();
+                let db = (b.ms - mid).abs();
+                da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
             }
         })
         .expect("samples");
