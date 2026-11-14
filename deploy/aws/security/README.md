@@ -1,5 +1,129 @@
 # Signing-key isolation and AWS hardening
 
+## Client-certificate hardening (deployed 2026-11-14)
+
+The user requires the business host's existing SSH access to remain available.
+Do not remove its port 51222 ingress rule or change its allowed sources as part
+of this hardening. The signer retains its current public AWS egress and private
+signing ingress; no PrivateLink endpoints are proposed in this change.
+
+The regional signer client now supports mutual TLS on its dedicated ring engine.
+Set `OXCRAWL_SIGNER_MTLS_REQUIRED=1` together with the existing pinned
+`OXCRAWL_SIGNER_CA_DER` and two secret-backed settings:
+
+- `OXCRAWL_SIGNER_CLIENT_CERT_DER`: base64 DER leaf certificate, issued directly
+  by the private transport CA with clientAuth EKU and the approved DNS identity.
+- `OXCRAWL_SIGNER_CLIENT_KEY_DER`: base64 DER private key matching that leaf.
+
+Both values are bounded to 8192 encoded bytes. Missing, malformed or mismatched
+material fails startup when mTLS is required; it never retries anonymously.
+Without the new settings the existing pinned-server TLS deployment remains
+compatible. Client credentials and the private CA remain confined to the broker
+engine and must never be added to crawl-target, browser or KMS TLS configuration.
+Bearer-token authentication, public-key pinning, lease fencing, regional budgets
+and evidence persistence remain required after the TLS handshake.
+
+### Approval and activation sequence
+
+The activation sequence below was completed for this rollout. Future changes
+require fresh approval and evidence. Before activation, review the exact diff,
+pin new worker/browser image digests,
+capture live task definitions/counts, execution-role policies and the signer's
+stunnel configuration, and hash the private rollback capture. Obtain approval
+for the worker/browser update, certificate secrets and stunnel change. Preserve
+the existing KMS key policy, public identity, EIPs, security groups, SSH and data.
+
+After approval, issue separate worker and browser leaf/key pairs with DNS SANs
+`core-worker` and `core-browser`. Keep validity within the issuing CA lifetime;
+monitor and renew them before expiry. Put each pair in a dedicated Secrets
+Manager JSON secret with `cert_der` and `key_der` fields; inject those fields
+through ECS `secrets` references, never plaintext task JSON, command arguments,
+images or logs. Grant the existing client execution role only GetSecretValue on
+the exact new secret ARNs. The runtime task roles need no secret-read grant.
+
+Stage new client revisions with the required flag, their own secret references,
+and the existing private signer URL and CA. Before switching production, use a
+temporary, loopback-bound stunnel fixture with the captured server identity and
+the following checks to test the actual pinned image's ring/signing probes.
+Require a valid client certificate on the signer's `[signer-https]` section:
+
+```ini
+verifyChain = yes
+requireCert = yes
+checkHost = core-worker
+checkHost = core-browser
+```
+
+The existing private CAfile and private-address:443 listener remain in place.
+Other stunnel sections, including the mutually authenticated PD/TiKV tunnels,
+must remain byte-for-byte unchanged. Check the installed stunnel syntax and
+prove missing certificates, an unrelated CA and the wrong client DNS identity
+are rejected. Verify successful worker/browser client handshakes, mandatory ring
+capabilities and signing canaries before enforcing the live listener.
+
+Pause admission during the bounded enforcement window. Drain live leases, replace
+worker/browser tasks with the reviewed revisions, enforce the listener checks,
+and terminate old TLS sessions so an authenticated connection cannot outlive the
+policy change. Verify source/dependency gates, owned ring syscall traces,
+cancellation/fencing and signer-unavailable behavior, then run an owned crawl
+through actual KMS signing, S3 evidence and receipt verification before resuming.
+Do not treat the in-memory TLS unit tests as these deployment checks or as a
+128-replica capacity result. Existing I/O migration debt still applies.
+
+On failure keep admission paused. Restore the captured stunnel configuration and
+reload/restart it before restoring the original client definitions and counts;
+verify signatures, evidence and service health before resuming. Retain the key,
+historical evidence, old task/image digests and new secrets for diagnosis. A
+rollback explicitly returns to the captured server-auth TLS plus token baseline,
+not an enforced mTLS state; report that fact. No data migration or SSH change is
+part of activation or rollback.
+
+## Completed mTLS verification
+
+Worker `crawl4rs-worker:12` and browser `crawl4rs-browser:11` use separate
+client certificates with required mTLS and immutable image digests. The broker
+remains `oxcrawl-request-signer:3`; only its independently operated stunnel
+listener was hardened. Gateway `:6`, web `:8`, data `:1`, both host identities,
+EIPs, KMS key policy and all security-group rules are unchanged, including the
+business host's existing SSH access on 51222.
+
+Both pinned images passed `probe-io`, `probe-signing-io` and `probe-signing` in
+actual containers on the dedicated AWS host. The temporary local-only preflight
+listener used the host's private IP on 8443 to match its existing certificate IP
+SAN; the unchanged signer SG did not allow remote 8443 access. That listener is
+removed and all three disposable task definitions are inactive. Missing client
+certificates, an unrelated CA and a same-CA certificate with the wrong client
+identity were rejected on both the fixture and the actual production listener.
+The actual client also failed closed when its signer endpoint was unavailable.
+
+Two owned HTTP crawls and one owned browser crawl completed successfully. All
+three distinct production wire signatures, fixed crawl egress, S3 evidence and
+independent RFC3161 timestamp chains passed offline verification. The bounded
+syscall check observed 553 ring-enter calls on nine owned broker/KMS ring threads
+and no owned non-ring payload calls within that scope. Third-party transports
+remain excluded, not certified. Disposable TiKV reconnect/fencing tests (3),
+broker archive-failure/lease-loss checks (1), ingress cancellation/disconnect/
+shutdown tests (3), the runtime tests (8), and source/dependency gates passed.
+Strict I/O remains blocked by the existing 60 owned findings and four transport
+gaps; this is the approved migration-mode release, not fleet-capacity proof.
+
+The new private client leaf certificates expire with the existing transport
+server leaf on **2027-02-12 14:22:34 Asia/Singapore**. The existing transport
+certificate-expiry alarm therefore covers the same deadline; renew both client
+identities as well as the existing transport leaves before that deadline.
+Certificate/key pairs are version-pinned Secrets Manager references with an exact
+execution-role GetSecretValue grant; no private material is embedded in images
+or plaintext task definitions. The original source data snapshots are retained,
+and encrypted signer-root snapshot `snap-005a8e3c8401341f3` completed before live
+configuration enforcement. This is a configuration rollout, not a data migration.
+
+Private, checksummed deployment evidence and rollback configuration references:
+`/home/emt/.local/state/core-mtls/approved-20261114`. The completion record binds
+service/task revisions, immutable image digests, source/binary hashes, actual
+probe results, restored admission configuration and final network comparisons.
+
+## Baseline before the mTLS rollout
+
 Status: approved deployment on 2026-11-14, using the dedicated-host TLS variant.
 The operator journal, configuration backups, four initial completed crash-consistent EBS
 snapshots plus four completed snapshots of stopped EBS volumes and captured verification results are private at
