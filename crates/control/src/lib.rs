@@ -29,8 +29,8 @@ pub use frontier::{
 #[cfg(any(test, feature = "local"))]
 pub use job::SqliteJobs;
 pub use job::{
-    CrawlEvent, CrawlHeader, CrawlProgress, CrawlSummary, ItemFinish, JobStore, PageWrite,
-    StoredPage,
+    AuditAnchorClaim, AuditCursor, CrawlEvent, CrawlHeader, CrawlProgress, CrawlSummary,
+    ItemFinish, JobStore, PageWrite, StoredPage,
 };
 #[cfg(any(test, feature = "local"))]
 pub use ledger::SqliteLedger;

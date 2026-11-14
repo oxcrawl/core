@@ -120,8 +120,54 @@ CREATE TABLE IF NOT EXISTS finished (
 );
 ";
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AuditCursor {
+    pub minute: u64,
+    pub after: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditAnchorClaim {
+    pub cursor: AuditCursor,
+    pub token: String,
+    pub until_ms: u64,
+}
+
 #[async_trait]
 pub trait JobStore: Send + Sync {
+    async fn public_crawl_origins(
+        &self,
+        _after: &str,
+        _limit: u32,
+    ) -> Result<serde_json::Value, ControlError> {
+        Err(ControlError::msg("public origin registry unavailable"))
+    }
+
+    async fn claim_audit_anchor(
+        &self,
+        _seed_minute: u64,
+    ) -> Result<Option<AuditAnchorClaim>, ControlError> {
+        Err(ControlError::msg(
+            "regional audit anchor claims unavailable",
+        ))
+    }
+    async fn audit_proof_link(
+        &self,
+        _id: &str,
+        _minute: u64,
+    ) -> Result<Option<String>, ControlError> {
+        Err(ControlError::msg("audit receipts unavailable"))
+    }
+    async fn finish_audit_anchor(
+        &self,
+        _claim: &AuditAnchorClaim,
+        _next: &AuditCursor,
+        _links: &[(String, String)],
+    ) -> Result<(), ControlError> {
+        Err(ControlError::msg(
+            "regional audit anchor claims unavailable",
+        ))
+    }
+
     async fn insert(&self, header: &CrawlHeader) -> Result<(), ControlError>;
     async fn get(&self, id: &str) -> Result<Option<CrawlHeader>, ControlError>;
     async fn find_idempotency(

@@ -1,0 +1,5 @@
+# Preserve the reviewed live Chromium/OS image. Only replace the worker binary.
+ARG WORKER_IMAGE=localhost/oxcrawl-signing-review:2026-11-13
+FROM ${WORKER_IMAGE} AS worker
+FROM 123456789012.dkr.ecr.ap-northeast-1.amazonaws.com/crawl4rs-browser@sha256:6daaad4c88570c4588f2134127dede034a3bf4f4bbb6b70f90a99a26e6abaa20
+COPY --from=worker /usr/local/bin/oxcrawl-worker /usr/local/bin/oxcrawl-worker

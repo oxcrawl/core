@@ -238,6 +238,7 @@ pub struct UringEngine {
     shards: Vec<ShardHandle>,
     dns: DnsCache,
     admission: Arc<Semaphore>,
+    signing_admission: Arc<Semaphore>,
     capabilities: Vec<RingCapabilities>,
     capacity: usize,
 }
@@ -342,6 +343,7 @@ pub fn default_tls_config() -> Arc<ClientConfig> {
     // Offer h2 first. A server that only speaks HTTP/1.1 selects that protocol,
     // or omits ALPN, and the connection stays on the keep-alive path.
     config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    config.enable_early_data = false;
     config.resumption = rustls::client::Resumption::store(std::sync::Arc::new(
         rustls::client::ClientSessionMemoryCache::new(256),
     ));
@@ -404,6 +406,7 @@ impl UringEngine {
                         shards: handles,
                         dns: DnsCache::new(),
                         admission: Arc::new(Semaphore::new(1)),
+                        signing_admission: Arc::new(Semaphore::new(1)),
                         capabilities,
                         capacity: 1,
                     });
@@ -415,6 +418,7 @@ impl UringEngine {
             shards: handles,
             dns: DnsCache::new(),
             admission: Arc::new(Semaphore::new(256)),
+            signing_admission: Arc::new(Semaphore::new(256)),
             capabilities,
             capacity: 256,
         })
@@ -432,6 +436,7 @@ impl UringEngine {
         }
         self.capacity = capacity;
         self.admission = Arc::new(Semaphore::new(capacity));
+        self.signing_admission = Arc::new(Semaphore::new(capacity));
         Ok(())
     }
 
@@ -466,6 +471,7 @@ impl UringEngine {
 
     pub async fn shutdown(mut self) -> io::Result<()> {
         self.admission.close();
+        self.signing_admission.close();
         let mut shards = std::mem::take(&mut self.shards);
         for shard in &mut shards {
             shard.tx.take();
@@ -499,6 +505,7 @@ impl Drop for ShardHandle {
 impl Drop for UringEngine {
     fn drop(&mut self) {
         self.admission.close();
+        self.signing_admission.close();
         // Dropping the last Arc may run on an executor. Teardown joins belong
         // on a reaper, never on that executor. Explicit shutdown awaits them.
         let mut shards = std::mem::take(&mut self.shards);
@@ -600,6 +607,26 @@ impl UringEngine {
         addrs: Vec<SocketAddr>,
     ) -> Result<FetchedPage, CrawlError> {
         let deadline = tokio::time::Instant::now() + req.timeout;
+        // Signer RPCs use the same ring. Never hold a ring permit while awaiting a signer:
+        // otherwise a full set of signed requests would deadlock its own signer RPCs.
+        let _signing_permit = if req.signing.is_some() {
+            Some(
+                tokio::time::timeout_at(deadline, self.signing_admission.clone().acquire_owned())
+                    .await
+                    .map_err(|_| CrawlError::fetch("signing admission timed out"))?
+                    .map_err(|_| CrawlError::fetch("signing admission closed"))?,
+            )
+        } else {
+            None
+        };
+        // Sign a fresh copy per round trip; redirect state never carries old signature headers.
+        let prepared;
+        let req = if let Some(context) = &req.signing {
+            prepared = context.prepare(req.clone()).await?;
+            &prepared
+        } else {
+            req
+        };
         let permit = tokio::time::timeout_at(deadline, self.admission.clone().acquire_owned())
             .await
             .map_err(|_| CrawlError::fetch("uring admission timed out"))?
@@ -607,6 +634,11 @@ impl UringEngine {
         let host = url.host_str().unwrap_or("").to_string();
         let idx = Self::shard_for(&host, self.shards.len());
         let (tx, rx) = oneshot::channel();
+        let deadline = if req.signing.is_some() {
+            deadline.min(tokio::time::Instant::now() + Duration::from_secs(30))
+        } else {
+            deadline
+        };
         let job = Job {
             url,
             addrs,
@@ -1116,7 +1148,13 @@ fn start_job(shard: &mut Shard, job: Job) -> io::Result<()> {
             return Ok(());
         }
     };
-    let tfo = job.proxy.is_none() && shard.seen_tcp.contains(&dkey) && enable_fastopen(fd);
+    // Avoid sending signed request bytes in TCP Fast Open, which has replay caveats.
+    let signed = job
+        .headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("signature-input"));
+    let tfo =
+        !signed && job.proxy.is_none() && shard.seen_tcp.contains(&dkey) && enable_fastopen(fd);
     // The second family waits 200ms. Dialing it immediately leaves its fd
     // attached for the whole response, and that blocks keep-alive reuse.
     let second = job.addrs.get(1).copied();
@@ -1519,7 +1557,8 @@ fn handle_cqe(shard: &mut Shard, ud: u64, result: i32, flags: u32) {
         // Bytes consumed after HTTP completion were not passed through rustls.
         // Reusing this socket would skip TLS sequence numbers (or unread HTTP
         // control data), so close it only after all CQEs release ownership.
-        if matches!(op, OP_RECV | OP_RECV_MULTI) && result >= 0
+        if matches!(op, OP_RECV | OP_RECV_MULTI)
+            && result >= 0
             && let Some(conn) = shard.conns[slot as usize].as_mut()
         {
             conn.pool_on_idle = false;
@@ -1792,6 +1831,7 @@ fn open_h2_stream(
     extra: Vec<(String, String)>,
     reply: Option<Reply>,
 ) -> Result<(), String> {
+    crawl4rs_core::request_signing::check_send_window(&extra).map_err(|e| e.to_string())?;
     if conn.h2.is_none() {
         conn.h2 = Some(H2Machine::new());
     }
@@ -1879,6 +1919,7 @@ fn flush_h2_queue(shard: &mut Shard, slot: u32) {
 }
 
 fn begin_request(conn: &mut Conn) -> Result<(), String> {
+    crawl4rs_core::request_signing::check_send_window(&conn.extra).map_err(|e| e.to_string())?;
     let alpn_h2 = conn.tls.as_ref().and_then(|t| t.alpn_protocol()) == Some(b"h2");
     let has_body = !conn.body.is_empty()
         || !(conn.method.eq_ignore_ascii_case("GET")
@@ -2653,9 +2694,11 @@ fn fail(shard: &mut Shard, slot: u32, err: io::Error) {
             conn.last_ud
         };
         if conn.inflight > 0 && cancel_ud != 0 {
-            let cancel = opcode::AsyncCancel::new(cancel_ud)
-                .build()
-                .user_data(pack(slot, conn.generation, OP_CANCEL));
+            let cancel = opcode::AsyncCancel::new(cancel_ud).build().user_data(pack(
+                slot,
+                conn.generation,
+                OP_CANCEL,
+            ));
             conn.inflight += 1;
             conn.recv_on = false;
             conn.send_on = false;

@@ -13,8 +13,8 @@ use crate::frontier::{
     item_lane, partitions, take_token, unix_ms,
 };
 use crate::job::{
-    CrawlEvent, CrawlHeader, CrawlProgress, CrawlSummary, ItemFinish, JobStore, PageWrite,
-    StoredPage,
+    AuditAnchorClaim, AuditCursor, CrawlEvent, CrawlHeader, CrawlProgress, CrawlSummary,
+    ItemFinish, JobStore, PageWrite, StoredPage,
 };
 use crate::ledger::{UsageLedger, today};
 use async_trait::async_trait;
@@ -268,8 +268,172 @@ fn rps_milli_from_env() -> i64 {
     (rps * 1_000.0) as i64
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct AuditAnchorState {
+    claim: AuditAnchorClaim,
+    next_allowed_ms: u64,
+}
+const AUDIT_ANCHOR_STATE: &str = "c4/audit/anchor-state-v1";
+
 #[async_trait]
 impl JobStore for TikvStore {
+    async fn public_crawl_origins(
+        &self,
+        after: &str,
+        limit: u32,
+    ) -> Result<serde_json::Value, ControlError> {
+        if limit == 0
+            || limit > 100
+            || (!after.is_empty()
+                && (after.len() != 64 || !after.bytes().all(|b| b.is_ascii_hexdigit())))
+        {
+            return Err(ControlError::msg("invalid public registry cursor"));
+        }
+        let start = if after.is_empty() {
+            PUBLIC_ORIGINS.into()
+        } else {
+            format!("{PUBLIC_ORIGINS}{after}\0")
+        };
+        state_txn!(self, txn, {
+            let pairs = txn
+                .scan(start.clone()..prefix_end(PUBLIC_ORIGINS), limit + 1)
+                .await
+                .map_err(|_| ControlError::msg("public origin registry unavailable"))?;
+            let pairs = pairs.collect::<Vec<_>>();
+            let more = pairs.len() > limit as usize;
+            let mut origins = Vec::new();
+            let mut cursor = None;
+            for pair in pairs.into_iter().take(limit as usize) {
+                let value: serde_json::Value = serde_json::from_slice(pair.value())
+                    .map_err(|_| ControlError::msg("invalid public origin record"))?;
+                cursor = Some(
+                    key_text(pair.key())
+                        .trim_start_matches(PUBLIC_ORIGINS)
+                        .to_string(),
+                );
+                if value["last_authorized_at"]
+                    .as_u64()
+                    .unwrap_or(0)
+                    .saturating_add(90 * 86400)
+                    >= unix_ms() / 1000
+                {
+                    origins.push(value["origin"].clone());
+                }
+            }
+            Ok(
+                serde_json::json!({"profile":"oxcrawl-public-origins-v1","evidence":"request_authorized_not_delivery","origins":origins,"next_after":if more {cursor} else {None}}),
+            )
+        })
+    }
+    async fn claim_audit_anchor(
+        &self,
+        seed_minute: u64,
+    ) -> Result<Option<AuditAnchorClaim>, ControlError> {
+        state_txn!(self, txn, {
+            let now = unix_ms();
+            gc_public_origins(&mut txn, now / 1000).await?;
+            let prior = txn
+                .get_for_update(AUDIT_ANCHOR_STATE.to_string())
+                .await
+                .map_err(|_| ControlError::msg("audit anchor state read failed"))?;
+            let mut state = if let Some(prior) = prior {
+                serde_json::from_slice::<AuditAnchorState>(&prior)
+                    .map_err(|_| ControlError::msg("invalid audit anchor state"))?
+            } else {
+                AuditAnchorState {
+                    claim: AuditAnchorClaim {
+                        cursor: AuditCursor {
+                            minute: seed_minute,
+                            after: String::new(),
+                        },
+                        token: String::new(),
+                        until_ms: 0,
+                    },
+                    next_allowed_ms: 0,
+                }
+            };
+            if now < state.claim.until_ms || now < state.next_allowed_ms {
+                return Ok(None);
+            }
+            state.claim.token = uuid::Uuid::new_v4().to_string();
+            state.claim.until_ms = now.saturating_add(75_000);
+            state.next_allowed_ms = now.saturating_add(60_000);
+            let bytes = serde_json::to_vec(&state)
+                .map_err(|_| ControlError::msg("invalid audit anchor state"))?;
+            txn_put(&mut txn, AUDIT_ANCHOR_STATE, &bytes).await?;
+            Ok(Some(state.claim.clone()))
+        })
+    }
+    async fn audit_proof_link(
+        &self,
+        id: &str,
+        minute: u64,
+    ) -> Result<Option<String>, ControlError> {
+        if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(ControlError::msg("invalid audit request ID"));
+        }
+        let key = format!("c4/audit/receipts/{minute:012}/{id}");
+        state_txn!(self, txn, {
+            Ok(txn_get(&mut txn, &key)
+                .await?
+                .map(|v| String::from_utf8_lossy(&v).into_owned()))
+        })
+    }
+    async fn finish_audit_anchor(
+        &self,
+        claim: &AuditAnchorClaim,
+        next: &AuditCursor,
+        links: &[(String, String)],
+    ) -> Result<(), ControlError> {
+        let claim = claim.clone();
+        let next = next.clone();
+        let links = links.to_vec();
+        if links.len() > 1024
+            || links.iter().any(|(id, key)| {
+                id.len() != 64
+                    || !id.bytes().all(|b| b.is_ascii_hexdigit())
+                    || key != &format!("request-audit-v1/links/{id}.json")
+            })
+        {
+            return Err(ControlError::msg("invalid audit receipt publication"));
+        }
+        state_txn!(self, txn, {
+            let prior = txn
+                .get_for_update(AUDIT_ANCHOR_STATE.to_string())
+                .await
+                .map_err(|_| ControlError::msg("audit anchor state read failed"))?
+                .ok_or_else(|| ControlError::msg("audit anchor lease missing"))?;
+            let mut state: AuditAnchorState = serde_json::from_slice(&prior)
+                .map_err(|_| ControlError::msg("invalid audit anchor state"))?;
+            if claim.token.is_empty()
+                || state.claim.token != claim.token
+                || state.claim.until_ms <= unix_ms()
+                || state.claim.cursor != claim.cursor
+                || next.minute < claim.cursor.minute
+                || (next.minute == claim.cursor.minute && next.after < claim.cursor.after)
+                || next.after.len() > 512
+            {
+                return Err(ControlError::msg(
+                    "audit anchor lease expired, superseded or invalid cursor",
+                ));
+            }
+            for (id, key) in &links {
+                txn_put(
+                    &mut txn,
+                    &format!("c4/audit/receipts/{:012}/{id}", claim.cursor.minute),
+                    key.as_bytes(),
+                )
+                .await?;
+            }
+            state.claim.cursor = next.clone();
+            state.claim.until_ms = 0;
+            let bytes = serde_json::to_vec(&state)
+                .map_err(|_| ControlError::msg("invalid audit anchor state"))?;
+            txn_put(&mut txn, AUDIT_ANCHOR_STATE, &bytes).await?;
+            Ok(())
+        })
+    }
+
     async fn insert(&self, header: &CrawlHeader) -> Result<(), ControlError> {
         let header = header.clone();
         state_txn!(self, txn, {
@@ -459,13 +623,72 @@ impl JobStore for TikvStore {
         if let Some(map) = stored.as_object_mut() {
             map.insert("kind".into(), serde_json::Value::String(kind.clone()));
         }
+        if matches!(kind.as_str(), "request_authorizing" | "request_authorized") {
+            let created = stored["created"]
+                .as_u64()
+                .ok_or_else(|| ControlError::msg("audit event missing creation time"))?;
+            stored["expires_at"] = serde_json::json!(created.saturating_add(90 * 86400));
+        }
         let json = stored.to_string();
+        let public_origin = if kind == "request_authorized" {
+            let origin = stored["origin"]
+                .as_str()
+                .ok_or_else(|| ControlError::msg("request authorization missing origin"))?
+                .to_string();
+            if origin.len() > 512
+                || url::Url::parse(&origin)
+                    .ok()
+                    .filter(|u| u.scheme() == "https" && u.origin().ascii_serialization() == origin)
+                    .is_none()
+            {
+                return Err(ControlError::msg("invalid request authorization origin"));
+            }
+            let created = stored["created"]
+                .as_u64()
+                .ok_or_else(|| ControlError::msg("request authorization missing time"))?;
+            let value = serde_json::json!({"origin":origin,"last_authorized_at":created});
+            let key = crawl4rs_core::run_cpu(move || {
+                use sha2::{Digest, Sha256};
+                format!(
+                    "{PUBLIC_ORIGINS}{}",
+                    Sha256::digest(origin.as_bytes())
+                        .iter()
+                        .map(|byte| format!("{byte:02x}"))
+                        .collect::<String>()
+                )
+            })
+            .await;
+            Some((key, value))
+        } else {
+            None
+        };
         state_txn!(self, txn, {
             if get_row(&mut txn, &crawl_id).await?.is_none() {
                 return Err(ControlError::msg("missing crawl"));
             }
+            if kind == "request_authorizing" || kind == "request_authorized" {
+                if let Some(bytes) = txn_get(&mut txn, AUDIT_ANCHOR_STATE).await? {
+                    let state: AuditAnchorState = serde_json::from_slice(&bytes)
+                        .map_err(|_| ControlError::msg("invalid audit checkpoint"))?;
+                    if stored["created"].as_u64().unwrap_or(0) / 60 < state.claim.cursor.minute {
+                        return Err(ControlError::msg(
+                            "signing clock predates the closed audit checkpoint",
+                        ));
+                    }
+                }
+            }
+            if let Some((key, value)) = &public_origin {
+                register_public_origin(&mut txn, key, value).await?;
+            }
             let seq = bump_seq(&mut txn, &event_seq_key(&crawl_id), |row| row.event_seq).await?;
             txn_put(&mut txn, &event_key(&crawl_id, seq), json.as_bytes()).await?;
+            if let Some(expires) = stored["expires_at"].as_u64() {
+                let marker = format!(
+                    "c4/audit/event-expiry/{:012}/{crawl_id}/{seq:020}",
+                    expires / 60
+                );
+                txn_put(&mut txn, &marker, event_key(&crawl_id, seq).as_bytes()).await?;
+            }
             let body = serde_json::from_str(&json).unwrap_or(serde_json::Value::Null);
             Ok(CrawlEvent {
                 seq,
@@ -497,6 +720,13 @@ impl JobStore for TikvStore {
                     .and_then(|value| value.as_str())
                     .unwrap_or("event")
                     .to_string();
+                if matches!(kind.as_str(), "request_authorizing" | "request_authorized")
+                    && body["expires_at"]
+                        .as_u64()
+                        .is_some_and(|expires| expires < unix_ms() / 1000)
+                {
+                    continue;
+                }
                 events.push(CrawlEvent { seq, kind, body });
             }
             Ok(events)
@@ -1745,4 +1975,143 @@ mod tests {
         assert!(!item.id.is_empty());
         assert_eq!(item.lane, "http");
     }
+}
+
+const PUBLIC_ORIGINS: &str = "c4/audit/public-origins/";
+const PUBLIC_COUNT: &str = "c4/audit/public-count";
+const PUBLIC_GC_CURSOR: &str = "c4/audit/public-gc-cursor";
+async fn public_count(txn: &mut Transaction) -> Result<u64, ControlError> {
+    let value = txn
+        .get_for_update(PUBLIC_COUNT.to_string())
+        .await
+        .map_err(|_| ControlError::msg("public registry count unavailable"))?;
+    value
+        .map(|v| {
+            serde_json::from_slice(&v)
+                .map_err(|_| ControlError::msg("invalid public registry count"))
+        })
+        .transpose()
+        .map(|v| v.unwrap_or(0))
+}
+async fn register_public_origin(
+    txn: &mut Transaction,
+    key: &str,
+    value: &serde_json::Value,
+) -> Result<(), ControlError> {
+    let prior = txn
+        .get_for_update(key.to_string())
+        .await
+        .map_err(|_| ControlError::msg("public registry unavailable"))?;
+    if prior.is_none() {
+        let count = public_count(txn).await?;
+        if count >= 100_000 {
+            return Err(ControlError::msg(
+                "public registry capacity reached; request blocked until expired entries are reclaimed",
+            ));
+        }
+        txn_put(
+            txn,
+            PUBLIC_COUNT,
+            &serde_json::to_vec(&(count + 1))
+                .map_err(|_| ControlError::msg("public registry encoding failed"))?,
+        )
+        .await?;
+    }
+    if let Some(prior) = prior {
+        let prior: serde_json::Value = serde_json::from_slice(&prior)
+            .map_err(|_| ControlError::msg("invalid public registry entry"))?;
+        if prior["last_authorized_at"].as_u64() > value["last_authorized_at"].as_u64() {
+            return Ok(());
+        }
+    }
+    txn_put(
+        txn,
+        key,
+        &serde_json::to_vec(value)
+            .map_err(|_| ControlError::msg("public registry encoding failed"))?,
+    )
+    .await
+}
+async fn gc_public_origins(txn: &mut Transaction, now: u64) -> Result<(), ControlError> {
+    let expired_events = txn
+        .scan(
+            "c4/audit/event-expiry/".to_string()
+                ..format!("c4/audit/event-expiry/{:012}/", now / 60),
+            4096,
+        )
+        .await
+        .map_err(|_| ControlError::msg("audit event GC unavailable"))?;
+    for pair in expired_events {
+        let event = String::from_utf8_lossy(pair.value()).into_owned();
+        if !event.starts_with("c4/e/") || event.len() > 512 {
+            return Err(ControlError::msg("invalid audit event expiry pointer"));
+        }
+        txn.delete(event)
+            .await
+            .map_err(|_| ControlError::msg("audit event GC delete failed"))?;
+        txn.delete(pair.key().clone())
+            .await
+            .map_err(|_| ControlError::msg("audit event expiry GC failed"))?;
+    }
+    let cutoff = now.saturating_sub(90 * 86400) / 60;
+    let expired = txn
+        .scan(
+            "c4/audit/receipts/".to_string()..format!("c4/audit/receipts/{cutoff:012}/"),
+            4096,
+        )
+        .await
+        .map_err(|_| ControlError::msg("audit receipt GC unavailable"))?;
+    for pair in expired {
+        txn.delete(pair.key().clone())
+            .await
+            .map_err(|_| ControlError::msg("audit receipt GC delete failed"))?;
+    }
+    let after = txn_get(txn, PUBLIC_GC_CURSOR)
+        .await?
+        .map(|v| String::from_utf8_lossy(&v).into_owned())
+        .unwrap_or_default();
+    let start = if after.is_empty() {
+        PUBLIC_ORIGINS.into()
+    } else {
+        format!("{after}\0")
+    };
+    let rows = txn
+        .scan(start..prefix_end(PUBLIC_ORIGINS), 512)
+        .await
+        .map_err(|_| ControlError::msg("public registry GC unavailable"))?;
+    let mut removed = 0u64;
+    let mut last = String::new();
+    for row in rows {
+        last = key_text(row.key());
+        if let Some(bytes) = txn
+            .get_for_update(last.clone())
+            .await
+            .map_err(|_| ControlError::msg("public registry GC read failed"))?
+        {
+            let value: serde_json::Value = serde_json::from_slice(&bytes)
+                .map_err(|_| ControlError::msg("invalid public registry entry"))?;
+            if value["last_authorized_at"]
+                .as_u64()
+                .unwrap_or(0)
+                .saturating_add(90 * 86400)
+                < now
+            {
+                txn.delete(last.clone())
+                    .await
+                    .map_err(|_| ControlError::msg("public registry GC delete failed"))?;
+                removed += 1;
+            }
+        }
+    }
+    if removed > 0 {
+        let count = public_count(txn).await?;
+        txn_put(
+            txn,
+            PUBLIC_COUNT,
+            &serde_json::to_vec(&count.saturating_sub(removed))
+                .map_err(|_| ControlError::msg("public registry count encoding failed"))?,
+        )
+        .await?;
+    }
+    txn_put(txn, PUBLIC_GC_CURSOR, last.as_bytes()).await
 }

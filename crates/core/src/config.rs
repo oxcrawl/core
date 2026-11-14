@@ -30,6 +30,9 @@ fn default_true() -> bool {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BrowserConfig {
+    /// Internal transport policy, never configurable through request JSON.
+    #[serde(skip)]
+    pub signed_transport: bool,
     pub browser_type: BrowserKind,
     pub headless: bool,
     pub viewport_width: u32,
@@ -54,6 +57,7 @@ pub struct BrowserConfig {
 impl Default for BrowserConfig {
     fn default() -> Self {
         Self {
+            signed_transport: false,
             browser_type: BrowserKind::Chromium,
             headless: true,
             viewport_width: 1280,
@@ -1140,6 +1144,8 @@ impl CrawlerRunConfig {
 /// One HTTP round trip. Redirect following lives above the ring.
 #[derive(Debug, Clone)]
 pub struct FetchRequest {
+    /// Internal signing context; never accepted from crawl API JSON.
+    pub signing: Option<crate::request_signing::SigningContext>,
     /// Raw transports may follow redirects; policy-controlled callers handle each hop themselves.
     pub follow_redirects: bool,
     pub network_policy: Option<crate::SharedNetworkPolicy>,
@@ -1188,6 +1194,7 @@ pub struct FetchRequest {
 impl Default for FetchRequest {
     fn default() -> Self {
         Self {
+            signing: None,
             follow_redirects: true,
             network_policy: None,
             url: String::new(),
@@ -1257,6 +1264,7 @@ impl FetchRequest {
             headers.push(("Cookie".into(), cookie));
         }
         Self {
+            signing: None,
             follow_redirects: true,
             network_policy: None,
             url: url.to_string(),

@@ -350,6 +350,7 @@ impl Pipeline {
         let jobs: Vec<(usize, String)> = urls.iter().cloned().enumerate().collect();
         let configs = configs.to_vec();
         let pipeline = self.clone();
+        let audit = crate::request_signing::current_request_audit();
         tokio::spawn(async move {
             if workers == 0 {
                 return;
@@ -361,30 +362,34 @@ impl Pipeline {
                 let pipeline = pipeline.clone();
                 let configs = configs.clone();
                 let out_tx = out_tx.clone();
-                set.spawn(async move {
-                    loop {
-                        let next = queue.lock().await.next();
-                        let Some((idx, url)) = next else {
-                            break;
-                        };
-                        let cfg = crate::config::match_config(&url, &configs).clone();
-                        if cfg.mean_delay_ms > 0 {
-                            let jitter = if cfg.max_range_ms == 0 {
-                                0
-                            } else {
-                                (idx as u64).wrapping_mul(17) % cfg.max_range_ms
+                let audit = audit.clone();
+                set.spawn(crate::request_signing::inherit_request_audit(
+                    audit,
+                    async move {
+                        loop {
+                            let next = queue.lock().await.next();
+                            let Some((idx, url)) = next else {
+                                break;
                             };
-                            tokio::time::sleep(std::time::Duration::from_millis(
-                                cfg.mean_delay_ms + jitter,
-                            ))
-                            .await;
+                            let cfg = crate::config::match_config(&url, &configs).clone();
+                            if cfg.mean_delay_ms > 0 {
+                                let jitter = if cfg.max_range_ms == 0 {
+                                    0
+                                } else {
+                                    (idx as u64).wrapping_mul(17) % cfg.max_range_ms
+                                };
+                                tokio::time::sleep(std::time::Duration::from_millis(
+                                    cfg.mean_delay_ms + jitter,
+                                ))
+                                .await;
+                            }
+                            let result = pipeline.arun(&url, &cfg).await;
+                            if out_tx.send((idx, result)).await.is_err() {
+                                break;
+                            }
                         }
-                        let result = pipeline.arun(&url, &cfg).await;
-                        if out_tx.send((idx, result)).await.is_err() {
-                            break;
-                        }
-                    }
-                });
+                    },
+                ));
             }
             drop(out_tx);
             while set.join_next().await.is_some() {}

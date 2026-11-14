@@ -24,6 +24,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Test KMS signing and public-key pinning without crawling or opening the frontier.
+    ProbeSigning,
     /// Probe mandatory ring capabilities inside this container without starting a worker.
     ProbeIo {
         #[arg(long)]
@@ -72,6 +74,28 @@ async fn main() {
         engine.shutdown().await.expect("ring shutdown");
         return;
     }
+    if let Cmd::ProbeSigning = &command {
+        let engine = Arc::new(
+            crawl4rs::UringEngine::start(1, false)
+                .await
+                .expect("signer probe ring"),
+        );
+        let result = crawl4rs::probe_configured_signer(engine.clone()).await;
+        Arc::try_unwrap(engine)
+            .ok()
+            .expect("probe released transport")
+            .shutdown()
+            .await
+            .expect("signer probe shutdown");
+        match result {
+            Ok(report) => println!("{report}"),
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     let io_policy = std::env::var("OXCRAWL_IO_POLICY").unwrap_or_else(|_| "strict".into());
     if let Err(error) = crawl4rs::validate_io_policy(&io_policy) {
         eprintln!("{error}");
@@ -103,7 +127,7 @@ async fn main() {
                 1
             });
         }
-        Cmd::ProbeIo { .. } => unreachable!(),
+        Cmd::ProbeIo { .. } | Cmd::ProbeSigning => unreachable!(),
     };
     let token = env("INTERNAL_TOKEN").ok().filter(|value| !value.is_empty());
     if token.is_none() && !is_loopback(&bind) {
@@ -143,6 +167,7 @@ async fn main() {
         Crawler::idle()
     } else {
         let mut opts = Options::default();
+        opts.require_request_signing = distributed;
         opts.local_browser = worker_role != WorkerRole::Http;
         Crawler::bootstrap_async(opts).await.expect("bootstrap")
     };
@@ -152,7 +177,16 @@ async fn main() {
             std::process::exit(1);
         }
     }
-    let llm = llm_from_env(crawler.pipeline().http.clone());
+    let request_archive = match env("REQUEST_AUDIT_BUCKET") {
+        Ok(bucket) => Some(Arc::new(
+            crawl4rs_control::S3Blob::from_env(&bucket).expect("regional request audit archive"),
+        ) as Arc<dyn crawl4rs_control::BlobStore>),
+        Err(_) if crawler.signing_key_document().is_some() => {
+            panic!("signed workers require OXCRAWL_REQUEST_AUDIT_BUCKET")
+        }
+        Err(_) => None,
+    };
+    let llm = llm_from_env(crawler.auxiliary_fetcher());
     let frontier = Arc::clone(&plane.frontier);
     let mut service = CrawlService::new(
         Arc::new(crawler),
@@ -162,6 +196,9 @@ async fn main() {
         worker_role,
         env("WEBHOOK_SECRET").ok(),
     );
+    if let Some(archive) = &request_archive {
+        service.set_request_archive(archive.clone());
+    }
     let usage = UsageReporter::new(plane.ledger);
     let usage_flusher = usage.spawn_flusher(std::time::Duration::from_secs(5));
     let usage_final = usage.clone();
@@ -178,6 +215,16 @@ async fn main() {
     }
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     tokio::spawn(watch_shutdown(shutdown_tx));
+    let anchor = match env("AUDIT_ANCHOR").as_deref() {
+        Ok("1") => Some(crawl4rs_server::spawn_audit_anchor(
+            service.jobs.clone(),
+            request_archive.expect("audit anchor requires regional request archive"),
+            service.crawler.auxiliary_fetcher(),
+            shutdown_rx.clone(),
+        )),
+        Ok("0") | Err(std::env::VarError::NotPresent) => None,
+        _ => panic!("OXCRAWL_AUDIT_ANCHOR must be 0 or 1"),
+    };
     let drain = if role != ProcessRole::Admit && distributed {
         let replica = replica_id_from_env();
         let worker = Arc::clone(&service);
@@ -203,6 +250,9 @@ async fn main() {
     };
     if let Some(drain) = drain {
         let _ = drain.await;
+    }
+    if let Some(anchor) = anchor {
+        let _ = anchor.await;
     }
     usage_flusher.abort();
     usage_final.flush().await;

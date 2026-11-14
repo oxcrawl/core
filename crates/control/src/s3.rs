@@ -2,9 +2,10 @@ use crate::blob::BlobStore;
 use crate::error::ControlError;
 use async_trait::async_trait;
 use bytes::Bytes;
+use futures_util::{StreamExt, TryStreamExt};
 use object_store::aws::AmazonS3Builder;
 use object_store::path::Path;
-use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
+use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload};
 use std::sync::Arc;
 
 pub struct S3Blob {
@@ -38,11 +39,47 @@ impl S3Blob {
 impl BlobStore for S3Blob {
     async fn put(&self, key: &str, bytes: &[u8]) -> Result<(), ControlError> {
         let path = Path::from(key);
+        let options = PutOptions {
+            mode: if key.starts_with("request-audit-v1/") {
+                PutMode::Create
+            } else {
+                PutMode::Overwrite
+            },
+            ..Default::default()
+        };
         self.store
-            .put(&path, PutPayload::from(Bytes::copy_from_slice(bytes)))
+            .put_opts(
+                &path,
+                PutPayload::from(Bytes::copy_from_slice(bytes)),
+                options,
+            )
             .await
             .map_err(|err| ControlError::msg(err.to_string()))?;
         Ok(())
+    }
+
+    async fn list_after(
+        &self,
+        prefix: &str,
+        after: &str,
+        limit: usize,
+    ) -> Result<Vec<String>, ControlError> {
+        if limit == 0 || limit > 1024 || !prefix.starts_with("request-audit-v1/") {
+            return Err(ControlError::msg("invalid audit inventory bounds"));
+        }
+        let prefix = Path::from(prefix);
+        let stream = if after.is_empty() {
+            self.store.list(Some(&prefix))
+        } else {
+            self.store
+                .list_with_offset(Some(&prefix), &Path::from(after))
+        };
+        stream
+            .take(limit)
+            .map_ok(|meta| meta.location.to_string())
+            .try_collect()
+            .await
+            .map_err(|_| ControlError::msg("audit inventory failed"))
     }
 
     async fn get(&self, key: &str) -> Result<Option<Vec<u8>>, ControlError> {

@@ -22,6 +22,12 @@ use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 
+const BLOCK_STREAMING_TRANSPORTS: &str = "for (const key of ['WebSocket','WebTransport','RTCPeerConnection','EventSource']) { Object.defineProperty(globalThis,key,{value:class { constructor() { throw new Error('Streaming transports are disabled by crawler policy'); } },writable:false,configurable:false}); }";
+
+// Persistent or nested workers cannot inherit a separately verified Fetch guard.
+const BLOCK_PERSISTENT_WORKERS: &str = "for(const key of ['SharedWorker']){Object.defineProperty(globalThis,key,{value:class{constructor(){throw new Error('Persistent workers disabled by crawler policy')}},writable:false,configurable:false});} if(typeof ServiceWorkerContainer!=='undefined'){Object.defineProperty(ServiceWorkerContainer.prototype,'register',{value:function(){return Promise.reject(new Error('Service workers disabled by crawler policy'))},writable:false,configurable:false});}";
+const BLOCK_NESTED_WORKERS: &str = "Object.defineProperty(globalThis,'Worker',{value:class{constructor(){throw new Error('Nested workers disabled by crawler policy')}},writable:false,configurable:false});";
+
 pub fn find_browser() -> Option<PathBuf> {
     let names = [
         "chromium",
@@ -49,6 +55,15 @@ impl BrowserFactory for CdpFactory {
         if cfg.browser_type != BrowserKind::Chromium {
             return Err(CrawlError::fetch(
                 "only browser_type=chromium is available; firefox and webkit are not bundled",
+            ));
+        }
+        if cfg.signed_transport
+            && (cfg.ignore_https_errors
+                || !cfg.extra_args.is_empty()
+                || cfg.user_data_dir.is_some())
+        {
+            return Err(CrawlError::fetch(
+                "signed browser transport forbids TLS bypass and custom browser flags",
             ));
         }
         let binary = find_browser()
@@ -88,6 +103,12 @@ impl BrowserFactory for CdpFactory {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
+        if cfg.signed_transport {
+            // Use fresh HTTP/1 connections instead of HTTP/2 refused-stream/stale-pool retries.
+            cmd.arg("--disable-http2")
+                .arg("--disable-quic")
+                .arg("--no-proxy-server");
+        }
         if cfg.headless {
             cmd.arg("--headless=new");
         }
@@ -148,6 +169,7 @@ impl BrowserFactory for CdpFactory {
             .ok_or_else(|| CrawlError::fetch("cdp attachToTarget missing sessionId"))?
             .to_string();
         Ok(Box::new(CdpSession {
+            signed_transport: cfg.signed_transport,
             child,
             socket,
             next_id,
@@ -196,6 +218,7 @@ impl NavigationReadiness {
 }
 
 struct CdpSession {
+    signed_transport: bool,
     child: Child,
     socket: PolicySocket,
     next_id: i64,
@@ -259,12 +282,18 @@ impl Drop for CdpSession {
 #[async_trait]
 impl BrowserSession for CdpSession {
     async fn go(&mut self, req: &FetchRequest) -> Result<FetchedPage, CrawlError> {
+        if req.signing.is_some() && !self.signed_transport {
+            return Err(CrawlError::fetch(
+                "signed request requires a hardened browser session",
+            ));
+        }
         self.socket.policy = Some(
             req.network_policy
                 .clone()
                 .ok_or_else(|| CrawlError::Other("browser requires network policy".into()))?,
         );
         self.socket.identity = req.user_agent.clone();
+        self.socket.signing = req.signing.clone();
         self.socket.fatal = None;
         self.socket.denied.clear();
         self.socket.frame_denials.clear();
@@ -292,7 +321,23 @@ impl BrowserSession for CdpSession {
         )
         .await?;
         self.call("Fetch.enable",json!({"patterns":[{"urlPattern":"*","requestStage":"Request"},{"urlPattern":"*","requestStage":"Response"}]})).await?;
-        self.call("Page.addScriptToEvaluateOnNewDocument",json!({"source":"for (const key of ['WebSocket','WebTransport','RTCPeerConnection','EventSource']) { Object.defineProperty(globalThis,key,{value:class { constructor() { throw new Error('Streaming transports are disabled by crawler policy'); } },writable:false,configurable:false}); }"})).await?;
+        self.call(
+            "Page.addScriptToEvaluateOnNewDocument",
+            json!({"source":BLOCK_STREAMING_TRANSPORTS}),
+        )
+        .await?;
+        if req.signing.is_some() {
+            self.call(
+                "Page.addScriptToEvaluateOnNewDocument",
+                json!({"source":BLOCK_PERSISTENT_WORKERS}),
+            )
+            .await?;
+            self.call(
+                "Network.setBlockedURLs",
+                json!({"urls":["ws://*","wss://*"]}),
+            )
+            .await?;
+        }
         self.call(
             "Target.setAutoAttach",
             json!({"autoAttach":true,"waitForDebuggerOnStart":true,"flatten":true}),
@@ -311,7 +356,7 @@ impl BrowserSession for CdpSession {
             let _ = self
                 .call(
                     "Network.setBlockedURLs",
-                    json!({"urls": ["*.png", "*.jpg", "*.jpeg", "*.gif", "*.webp", "*.svg", "*.avif", "*.mp4", "*.webm"]}),
+                    json!({"urls": ["*.png", "*.jpg", "*.jpeg", "*.gif", "*.webp", "*.svg", "*.avif", "*.mp4", "*.webm", "ws://*", "wss://*"]}),
                 )
                 .await;
         }
@@ -919,6 +964,10 @@ async fn cdp_call(
     .map_err(|_| CrawlError::fetch("cdp timeout"))?
 }
 
+struct SignedBrowserRequest {
+    headers: Vec<(String, String)>,
+    body: Option<String>,
+}
 struct AuthorizedRequest {
     session: String,
     request: String,
@@ -926,7 +975,7 @@ struct AuthorizedRequest {
     url: String,
     subresource: bool,
     document_frame: Option<String>,
-    result: Result<NetworkLease, CrawlError>,
+    result: Result<(NetworkLease, Option<SignedBrowserRequest>), CrawlError>,
 }
 struct PausedDocument {
     session: String,
@@ -936,6 +985,7 @@ struct PausedDocument {
     headers: Vec<(String, String)>,
 }
 struct PolicySocket {
+    signing: Option<crawl4rs_core::request_signing::SigningContext>,
     signals: crawl4rs_core::ContentSignals,
     bodies: HashMap<i64, PausedDocument>,
     wire: WebSocketStream<MaybeTlsStream<TcpStream>>,
@@ -950,11 +1000,15 @@ struct PolicySocket {
     denied: Vec<Value>,
     frame_denials: HashMap<i64, (String, String, CrawlError)>,
     guard_installs: HashMap<i64, String>,
+    auxiliary_pending: HashMap<String, usize>,
+    guard_methods: HashMap<i64, &'static str>,
+    session_parents: HashMap<String, String>,
 }
 impl PolicySocket {
     fn new(wire: WebSocketStream<MaybeTlsStream<TcpStream>>) -> Self {
         let (tx, rx) = mpsc::channel(128);
         Self {
+            signing: None,
             signals: Default::default(),
             bodies: HashMap::new(),
             wire,
@@ -969,6 +1023,9 @@ impl PolicySocket {
             denied: Vec::new(),
             frame_denials: HashMap::new(),
             guard_installs: HashMap::new(),
+            auxiliary_pending: HashMap::new(),
+            guard_methods: HashMap::new(),
+            session_parents: HashMap::new(),
         }
     }
     async fn command(
@@ -1013,10 +1070,20 @@ async fn read_cdp(socket: &mut PolicySocket) -> Result<Value, CrawlError> {
         let message = tokio::select! {
             Some(authorized)=socket.rx.recv()=> {
                 match authorized.result {
-                    Ok(lease)=> {
+                    Ok((lease, headers))=> {
                         socket.signals.merge(&lease.signals);
                         socket.leases.insert(format!("{}:{}",authorized.session,authorized.network),lease);
-                        socket.command(&authorized.session,"Fetch.continueRequest",json!({"requestId":authorized.request})).await?;
+                        let mut params = json!({"requestId":authorized.request});
+                        if let Some(signed) = headers {
+                            let headers = signed.headers;
+                            if let Err(error) = crawl4rs_core::request_signing::check_send_window(&headers) {
+                                socket.command(&authorized.session,"Fetch.failRequest",json!({"requestId":authorized.request,"errorReason":"BlockedByClient"})).await?;
+                                return Err(error);
+                            }
+                            params["headers"] = json!(headers.into_iter().map(|(name,value)| json!({"name":name,"value":value})).collect::<Vec<_>>());
+                            if let Some(body) = signed.body { params["postData"] = json!(body); }
+                        }
+                        socket.command(&authorized.session,"Fetch.continueRequest",params).await?;
                     }
                     Err(e)=> {
                         socket.command(&authorized.session,"Fetch.failRequest",json!({"requestId":authorized.request,"errorReason":"BlockedByClient"})).await?;
@@ -1067,8 +1134,89 @@ async fn read_cdp(socket: &mut PolicySocket) -> Result<Value, CrawlError> {
         let p = &value["params"];
         if method == "Target.attachedToTarget" {
             // New workers/frames stay paused until the same request guard is installed.
-            let child = p["sessionId"].as_str().filter(|id| !id.is_empty())
+            let child = p["sessionId"]
+                .as_str()
+                .filter(|id| !id.is_empty())
                 .ok_or_else(|| CrawlError::fetch("missing auxiliary target session"))?;
+            if socket.signing.is_some() {
+                if socket.auxiliary_pending.len() >= 16
+                    || socket.guard_installs.len() >= 256
+                    || socket.auxiliary_pending.contains_key(child)
+                {
+                    return Err(CrawlError::fetch(
+                        "signed browser auxiliary guard capacity exhausted",
+                    ));
+                }
+                let kind = p["targetInfo"]["type"]
+                    .as_str()
+                    .ok_or_else(|| CrawlError::fetch("missing signed auxiliary target type"))?;
+                if !matches!(kind, "page" | "iframe" | "worker") {
+                    return Err(CrawlError::fetch("unsupported signed auxiliary target"));
+                }
+                if socket.session_parents.len() >= 128 {
+                    return Err(CrawlError::fetch(
+                        "signed browser target capacity exhausted",
+                    ));
+                }
+                socket
+                    .session_parents
+                    .insert(child.to_string(), session.clone());
+                let mut commands = vec![
+                    ("Network.enable", json!({})),
+                    ("Network.setCacheDisabled", json!({"cacheDisabled":true})),
+                    ("Network.setBypassServiceWorker", json!({"bypass":true})),
+                    (
+                        "Network.setUserAgentOverride",
+                        json!({"userAgent":socket.identity}),
+                    ),
+                    (
+                        "Network.setBlockedURLs",
+                        json!({"urls":["ws://*","wss://*"]}),
+                    ),
+                    ("Runtime.enable", json!({})),
+                ];
+                if matches!(kind, "page" | "iframe") {
+                    commands.push(("Page.enable", json!({})));
+                    commands.push((
+                        "Target.setAutoAttach",
+                        json!({"autoAttach":true,"waitForDebuggerOnStart":true,"flatten":true}),
+                    ));
+                    commands.push((
+                        "Page.addScriptToEvaluateOnNewDocument",
+                        json!({"source":BLOCK_PERSISTENT_WORKERS}),
+                    ));
+                    commands.push((
+                        "Page.addScriptToEvaluateOnNewDocument",
+                        json!({"source":BLOCK_STREAMING_TRANSPORTS}),
+                    ));
+                }
+                commands.push((
+                    "Runtime.evaluate",
+                    json!({"expression":BLOCK_STREAMING_TRANSPORTS}),
+                ));
+                commands.push((
+                    "Runtime.evaluate",
+                    json!({"expression":BLOCK_PERSISTENT_WORKERS}),
+                ));
+                if kind == "worker" {
+                    commands.push((
+                        "Runtime.evaluate",
+                        json!({"expression":BLOCK_NESTED_WORKERS}),
+                    ));
+                }
+                if matches!(kind, "page" | "iframe") {
+                    commands.push(("Fetch.enable",json!({"patterns":[{"urlPattern":"*","requestStage":"Request"},{"urlPattern":"*","requestStage":"Response"}]})));
+                }
+                socket
+                    .auxiliary_pending
+                    .insert(child.to_string(), commands.len());
+                for (method, params) in commands {
+                    let id = socket.command_id(child, method, params).await?;
+                    socket.guard_installs.insert(id, child.to_string());
+                    socket.guard_methods.insert(id, method);
+                }
+                continue;
+            }
             if socket.guard_installs.len() >= 128 {
                 return Err(CrawlError::fetch("browser target guard capacity exhausted"));
             }
@@ -1106,6 +1254,20 @@ async fn read_cdp(socket: &mut PolicySocket) -> Result<Value, CrawlError> {
             let Some(policy) = socket.policy.clone() else {
                 return Err(CrawlError::Other("unguarded browser request".into()));
             };
+            if p.get("responseErrorReason").is_some() {
+                // This is a failed response notification, not another send attempt. Release
+                // its host lease before failing the paused request, otherwise a later worker
+                // request waits forever behind the failed round trip.
+                socket.leases.remove(&format!("{session}:{network}"));
+                socket
+                    .command(
+                        &session,
+                        "Fetch.failRequest",
+                        json!({"requestId":request,"errorReason":"Failed"}),
+                    )
+                    .await?;
+                continue;
+            }
             if let Some(status) = p["responseStatusCode"].as_u64() {
                 let headers: Vec<(String, String)> = p["responseHeaders"]
                     .as_array()
@@ -1179,22 +1341,28 @@ async fn read_cdp(socket: &mut PolicySocket) -> Result<Value, CrawlError> {
                     .await?;
             } else if url.starts_with("http://") || url.starts_with("https://") {
                 let document_frame = (p["resourceType"].as_str() == Some("Document"))
-                    .then(|| p["frameId"].as_str().filter(|f| !f.is_empty()).map(str::to_string)).flatten();
+                    .then(|| {
+                        p["frameId"]
+                            .as_str()
+                            .filter(|f| !f.is_empty())
+                            .map(str::to_string)
+                    })
+                    .flatten();
                 let subresource = p["resourceType"].as_str().is_some_and(|kind| {
                     matches!(
-                            kind,
-                            "Stylesheet"
-                                | "Image"
-                                | "Media"
-                                | "Font"
-                                | "Script"
-                                | "TextTrack"
-                                | "XHR"
-                                | "Fetch"
-                                | "Manifest"
-                                | "Ping"
-                                | "Other"
-                        )
+                        kind,
+                        "Stylesheet"
+                            | "Image"
+                            | "Media"
+                            | "Font"
+                            | "Script"
+                            | "TextTrack"
+                            | "XHR"
+                            | "Fetch"
+                            | "Manifest"
+                            | "Ping"
+                            | "Other"
+                    )
                 });
                 socket.tasks.retain(|task| !task.is_finished());
                 if socket.tasks.len() + socket.leases.len() >= 128 {
@@ -1203,8 +1371,41 @@ async fn read_cdp(socket: &mut PolicySocket) -> Result<Value, CrawlError> {
                     ));
                 }
                 let tx = socket.tx.clone();
+                let signing = socket.signing.clone();
+                let wire_request = p["request"].clone();
                 socket.tasks.push(tokio::spawn(async move {
-                    let result = policy.0.before(&url).await;
+                    let result = async {
+                        let lease = policy.0.before(&url).await?;
+                        let headers = if let Some(signing) = signing {
+                            let has_body = wire_request["hasPostData"].as_bool() == Some(true)
+                                || wire_request.get("postDataEntries").is_some();
+                            let wire_url = url.clone();
+                            let request = crawl4rs_core::run_cpu(move || {
+                                browser_signing_request(&wire_url, &wire_request)
+                            })
+                            .await?;
+                            let prepared = signing.prepare(request).await?;
+                            let body = if has_body {
+                                Some(
+                                    crawl4rs_core::run_cpu(move || {
+                                        base64::engine::general_purpose::STANDARD
+                                            .encode(prepared.body)
+                                    })
+                                    .await,
+                                )
+                            } else {
+                                None
+                            };
+                            Some(SignedBrowserRequest {
+                                headers: prepared.headers,
+                                body,
+                            })
+                        } else {
+                            None
+                        };
+                        Ok((lease, headers))
+                    }
+                    .await;
                     let _ = tx
                         .send(AuthorizedRequest {
                             session,
@@ -1238,25 +1439,70 @@ async fn read_cdp(socket: &mut PolicySocket) -> Result<Value, CrawlError> {
         }
         if method == "Network.loadingFinished" || method == "Network.loadingFailed" {
             let id = p["requestId"].as_str().unwrap_or("");
-            socket.leases.remove(&format!("{session}:{id}"));
-        }
-        if let Some(child) = value["id"].as_i64().and_then(|id| socket.guard_installs.remove(&id)) {
-            if value.get("error").is_some() {
-                return Err(CrawlError::fetch("cannot install auxiliary target request guard"));
+            // Chromium reports worker requests through the ancestor Fetch domain,
+            // but completes them on the worker Network session. Release only the
+            // matching request along that explicit target ancestry.
+            let mut owner = session.as_str();
+            for _ in 0..=128 {
+                socket.leases.remove(&format!("{owner}:{id}"));
+                match socket.session_parents.get(owner) {
+                    Some(parent) if !parent.is_empty() => owner = parent,
+                    _ => break,
+                }
             }
-            socket.command(&child, "Runtime.runIfWaitingForDebugger", json!({})).await?;
+        }
+        if let Some(child) = value["id"]
+            .as_i64()
+            .and_then(|id| socket.guard_installs.remove(&id))
+        {
+            let guard_method = value["id"]
+                .as_i64()
+                .and_then(|id| socket.guard_methods.remove(&id))
+                .unwrap_or("Fetch.enable");
+            if value.get("error").is_some() || value["result"].get("exceptionDetails").is_some() {
+                let reason = value["error"]["message"]
+                    .as_str()
+                    .or_else(|| value["result"]["exceptionDetails"]["text"].as_str())
+                    .unwrap_or("guard rejected")
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(128)
+                    .collect::<String>();
+                return Err(CrawlError::fetch(format!(
+                    "cannot install auxiliary target request guard ({guard_method}): {reason}"
+                )));
+            }
+            if let Some(pending) = socket.auxiliary_pending.get_mut(&child) {
+                *pending = pending.saturating_sub(1);
+                if *pending > 0 {
+                    continue;
+                }
+                socket.auxiliary_pending.remove(&child);
+            }
+            socket
+                .command(&child, "Runtime.runIfWaitingForDebugger", json!({}))
+                .await?;
             continue;
         }
-        if let Some((frame,url,error)) = value["id"].as_i64().and_then(|id|socket.frame_denials.remove(&id)) {
-            if value.get("error").is_none() && frame_tree_has_child(&value["result"]["frameTree"],&frame) {
+        if let Some((frame, url, error)) = value["id"]
+            .as_i64()
+            .and_then(|id| socket.frame_denials.remove(&id))
+        {
+            if value.get("error").is_none()
+                && frame_tree_has_child(&value["result"]["frameTree"], &frame)
+            {
                 if socket.denied.len() < 128 {
                     socket.denied.push(json!({"type":"policy_denied_subresource","url":url,"reason":error.to_string()}));
                 }
             } else {
                 socket.leases.clear();
                 return Err(match error {
-                    CrawlError::RobotsDenied(reason) => CrawlError::RobotsDenied(format!("{reason}; browser resource URL: {url}")),
-                    CrawlError::RobotsUnavailable(reason) => CrawlError::RobotsUnavailable(format!("{reason}; browser resource URL: {url}")),
+                    CrawlError::RobotsDenied(reason) => {
+                        CrawlError::RobotsDenied(format!("{reason}; browser resource URL: {url}"))
+                    }
+                    CrawlError::RobotsUnavailable(reason) => CrawlError::RobotsUnavailable(
+                        format!("{reason}; browser resource URL: {url}"),
+                    ),
                     other => other,
                 });
             }
@@ -1321,16 +1567,24 @@ async fn read_cdp(socket: &mut PolicySocket) -> Result<Value, CrawlError> {
 fn frame_tree_has_child(tree: &Value, frame: &str) -> bool {
     let mut pending = Vec::new();
     if let Some(children) = tree["childFrames"].as_array() {
-        if children.len() > 128 { return false; }
+        if children.len() > 128 {
+            return false;
+        }
         pending.extend(children);
     }
     let mut visited = 0;
     while let Some(child) = pending.pop() {
         visited += 1;
-        if visited > 128 { return false; }
-        if child["frame"]["id"].as_str() == Some(frame) { return true; }
+        if visited > 128 {
+            return false;
+        }
+        if child["frame"]["id"].as_str() == Some(frame) {
+            return true;
+        }
         if let Some(children) = child["childFrames"].as_array() {
-            if visited + pending.len() + children.len() > 128 { return false; }
+            if visited + pending.len() + children.len() > 128 {
+                return false;
+            }
             pending.extend(children);
         }
     }
@@ -1609,6 +1863,92 @@ mod policy_tests {
     fn paused(id: &str) -> Value {
         json!({"sessionId":"main","method":"Fetch.requestPaused","params":{"requestId":id,"networkId":id,"request":{"url":"https://example.com/blocked"}}})
     }
+
+    #[tokio::test]
+    async fn signed_browser_requests_replace_old_headers_and_body_requests_fail_closed() {
+        use crawl4rs_core::request_signing::*;
+        struct Audit;
+        #[async_trait]
+        impl RequestAudit for Audit {
+            async fn authorize(&self, _: RequestAuthorization) -> Result<(), CrawlError> {
+                Ok(())
+            }
+        }
+        for with_body in [false, true] {
+            let key = Arc::new(
+                Ed25519Signer::from_seed(
+                    &[7; 32],
+                    "browser-key".into(),
+                    "https://crawler.example/".into(),
+                )
+                .unwrap(),
+            );
+            let (mut socket, mut server) = fixture(false).await;
+            socket.signing = Some(SigningContext {
+                signer: key.clone(),
+                audit: Arc::new(Audit),
+            });
+            let read = tokio::spawn(async move {
+                loop {
+                    let value = read_cdp(&mut socket).await?;
+                    if value["method"] == "done" {
+                        return Ok::<_, CrawlError>(());
+                    }
+                }
+            });
+            let mut event = paused("signed");
+            event["params"]["request"]["method"] = json!(if with_body { "POST" } else { "GET" });
+            event["params"]["request"]["headers"] = json!({"Accept":"text/html","Signature":"old-signature","oxcrawl-request-id":"old-id"});
+            if with_body {
+                event["params"]["request"]["hasPostData"] = json!(true);
+            }
+            server
+                .send(Message::Text(event.to_string().into()))
+                .await
+                .unwrap();
+            let message = command(&mut server).await;
+            if with_body {
+                assert_eq!(message["method"], "Fetch.failRequest");
+                assert!(
+                    read.await
+                        .unwrap()
+                        .unwrap_err()
+                        .to_string()
+                        .contains("byte-exact")
+                );
+            } else {
+                assert_eq!(message["method"], "Fetch.continueRequest");
+                let headers = message["params"]["headers"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|h| {
+                        (
+                            h["name"].as_str().unwrap().to_string(),
+                            h["value"].as_str().unwrap().to_string(),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                let verified = verify_request(
+                    "GET",
+                    "https://example.com/blocked",
+                    &headers,
+                    &[],
+                    key.identity(),
+                    key.key_id(),
+                    key.public_key(),
+                    None,
+                )
+                .unwrap();
+                assert_ne!(verified.request_id, "old-id");
+                server
+                    .send(Message::Text(json!({"method":"done"}).to_string().into()))
+                    .await
+                    .unwrap();
+                read.await.unwrap().unwrap();
+            }
+        }
+    }
     #[tokio::test]
     async fn denied_browser_request_is_failed_without_continuation() {
         let (mut socket, mut server) = fixture(true).await;
@@ -1653,29 +1993,46 @@ mod policy_tests {
             let read = tokio::spawn(async move {
                 loop {
                     let value = read_cdp(&mut socket).await?;
-                    if value["method"] == "done" { return Ok::<_, CrawlError>(()); }
+                    if value["method"] == "done" {
+                        return Ok::<_, CrawlError>(());
+                    }
                 }
             });
             server.send(Message::Text(json!({"method":"Target.attachedToTarget","params":{"sessionId":"child","waitingForDebugger":true}}).to_string().into())).await.unwrap();
-            for expected in ["Network.enable", "Network.setCacheDisabled", "Network.setBypassServiceWorker", "Network.setUserAgentOverride"] {
+            for expected in [
+                "Network.enable",
+                "Network.setCacheDisabled",
+                "Network.setBypassServiceWorker",
+                "Network.setUserAgentOverride",
+            ] {
                 assert_eq!(command(&mut server).await["method"], expected);
             }
             let guard = command(&mut server).await;
             assert_eq!(guard["method"], "Fetch.enable");
-            assert!(timeout(Duration::from_millis(30), server.next()).await.is_err());
+            assert!(
+                timeout(Duration::from_millis(30), server.next())
+                    .await
+                    .is_err()
+            );
             let reply = if denied {
                 json!({"id":guard["id"],"error":{"message":"guard failed"}})
             } else {
                 json!({"id":guard["id"],"result":{}})
             };
-            server.send(Message::Text(reply.to_string().into())).await.unwrap();
+            server
+                .send(Message::Text(reply.to_string().into()))
+                .await
+                .unwrap();
             if denied {
                 assert!(read.await.unwrap().is_err());
             } else {
                 let resume = command(&mut server).await;
                 assert_eq!(resume["method"], "Runtime.runIfWaitingForDebugger");
                 assert_eq!(resume["sessionId"], "child");
-                server.send(Message::Text(json!({"method":"done"}).to_string().into())).await.unwrap();
+                server
+                    .send(Message::Text(json!({"method":"done"}).to_string().into()))
+                    .await
+                    .unwrap();
                 assert!(read.await.unwrap().is_ok());
             }
         }
@@ -1762,19 +2119,27 @@ mod policy_tests {
         let read = tokio::spawn(async move {
             loop {
                 let event = read_cdp(&mut socket).await?;
-                if event["method"] == "done" { return Ok::<_,CrawlError>(socket.denied.len()); }
+                if event["method"] == "done" {
+                    return Ok::<_, CrawlError>(socket.denied.len());
+                }
             }
         });
         let mut event = paused("child-document");
         event["params"]["resourceType"] = json!("Document");
         event["params"]["frameId"] = json!("late-child");
-        server.send(Message::Text(event.to_string().into())).await.unwrap();
+        server
+            .send(Message::Text(event.to_string().into()))
+            .await
+            .unwrap();
         assert_eq!(command(&mut server).await["method"], "Fetch.failRequest");
         let query = command(&mut server).await;
         assert_eq!(query["method"], "Page.getFrameTree");
         server.send(Message::Text(json!({"id":query["id"],"result":{"frameTree":{"frame":{"id":"root"},"childFrames":[{"frame":{"id":"late-child","parentId":"root"}}]}}}).to_string().into())).await.unwrap();
-        server.send(Message::Text(json!({"method":"done"}).to_string().into())).await.unwrap();
-        assert_eq!(read.await.unwrap().unwrap(),1);
+        server
+            .send(Message::Text(json!({"method":"done"}).to_string().into()))
+            .await
+            .unwrap();
+        assert_eq!(read.await.unwrap().unwrap(), 1);
     }
     #[tokio::test]
     async fn robots_unavailable_subresource_remains_blocked_without_discarding_document() {
@@ -1837,6 +2202,46 @@ mod policy_tests {
         assert!(read.await.unwrap().is_err());
     }
     #[tokio::test]
+    async fn failed_response_releases_host_lease_without_authorizing_a_second_send() {
+        let (mut socket, mut server) = fixture(false).await;
+        let read = tokio::spawn(async move {
+            loop {
+                let event = read_cdp(&mut socket).await?;
+                if event["method"] == "done" {
+                    return Ok::<_, CrawlError>(());
+                }
+            }
+        });
+        server
+            .send(Message::Text(paused("first").to_string().into()))
+            .await
+            .unwrap();
+        assert_eq!(
+            command(&mut server).await["method"],
+            "Fetch.continueRequest"
+        );
+        server
+            .send(Message::Text(paused("second").to_string().into()))
+            .await
+            .unwrap();
+        let mut failure = paused("first");
+        failure["params"]["responseErrorReason"] = json!("ConnectionClosed");
+        server
+            .send(Message::Text(failure.to_string().into()))
+            .await
+            .unwrap();
+        assert_eq!(command(&mut server).await["method"], "Fetch.failRequest");
+        let next = command(&mut server).await;
+        assert_eq!(next["method"], "Fetch.continueRequest");
+        assert_eq!(next["params"]["requestId"], "second");
+        server
+            .send(Message::Text(json!({"method":"done"}).to_string().into()))
+            .await
+            .unwrap();
+        read.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
     async fn queued_authorization_does_not_block_response_events() {
         let (mut socket, mut server) = fixture(false).await;
         let read = tokio::spawn(async move {
@@ -1866,4 +2271,76 @@ mod policy_tests {
             .unwrap();
         assert!(read.await.unwrap().is_ok());
     }
+}
+
+/// Only complete byte entries are accepted; override the actual payload with the signed bytes.
+fn browser_signing_request(url: &str, request: &Value) -> Result<FetchRequest, CrawlError> {
+    let has_body = request["hasPostData"].as_bool() == Some(true)
+        || request.get("postData").is_some()
+        || request.get("postDataEntries").is_some();
+    let mut body = Vec::new();
+    if has_body {
+        let entries = request["postDataEntries"]
+            .as_array()
+            .filter(|e| !e.is_empty())
+            .ok_or_else(|| {
+                CrawlError::fetch(
+                    "signed browser bodies require byte-exact entries; request blocked",
+                )
+            })?;
+        if entries.len() > 128 {
+            return Err(CrawlError::fetch("too many browser body entries"));
+        }
+        for entry in entries {
+            let encoded = entry["bytes"]
+                .as_str()
+                .filter(|s| s.len() <= 1_400_000)
+                .ok_or_else(|| {
+                    CrawlError::fetch("signed browser upload omitted file bytes; request blocked")
+                })?;
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .map_err(|_| CrawlError::fetch("invalid browser body bytes"))?;
+            if body.len() + bytes.len() > 1_048_576 {
+                return Err(CrawlError::fetch("signed browser body exceeds 1 MiB"));
+            }
+            body.extend_from_slice(&bytes);
+        }
+    }
+    let headers = request["headers"]
+        .as_object()
+        .ok_or_else(|| CrawlError::fetch("missing browser request headers"))?;
+    if headers.len() > 120 {
+        return Err(CrawlError::fetch("too many browser request headers"));
+    }
+    let mut headers = headers
+        .iter()
+        .filter(|(name, _)| {
+            !crawl4rs_core::request_signing::reserved_header(name)
+                && !name.eq_ignore_ascii_case("content-length")
+                && !name.eq_ignore_ascii_case("connection")
+                && !name.eq_ignore_ascii_case("host")
+                && !name.eq_ignore_ascii_case("transfer-encoding")
+        })
+        .map(|(name, value)| {
+            let value = value
+                .as_str()
+                .ok_or_else(|| CrawlError::fetch("invalid browser request header"))?;
+            if name.len() + value.len() > 8192 || value.contains(['\r', '\n']) {
+                return Err(CrawlError::fetch("invalid browser request header"));
+            }
+            Ok((name.clone(), value.to_string()))
+        })
+        .collect::<Result<Vec<_>, CrawlError>>()?;
+    headers.push(("connection".into(), "close".into()));
+    Ok(FetchRequest {
+        url: url.into(),
+        method: request["method"]
+            .as_str()
+            .ok_or_else(|| CrawlError::fetch("missing browser request method"))?
+            .into(),
+        headers,
+        body,
+        ..Default::default()
+    })
 }

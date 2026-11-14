@@ -66,6 +66,8 @@ fn crawler(tag: &str) -> (Crawler, std::path::PathBuf) {
         max_in_flight: 4,
         browser: Default::default(),
         local_browser: true,
+        request_signer: None,
+        require_request_signing: false,
     })
     .unwrap();
     (c, dir)

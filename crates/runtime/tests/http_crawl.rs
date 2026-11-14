@@ -58,6 +58,8 @@ async fn crawls_a_local_page_over_http() {
         max_in_flight: 4,
         browser: Default::default(),
         local_browser: true,
+        request_signer: None,
+        require_request_signing: false,
     })
     .expect("bootstrap");
     let cfg = CrawlerRunConfig {
@@ -90,6 +92,8 @@ async fn routes_content_formats_and_exposes_provenance() {
         max_in_flight: 4,
         browser: Default::default(),
         local_browser: true,
+        request_signer: None,
+        require_request_signing: false,
     })
     .unwrap();
     let cfg = CrawlerRunConfig {
