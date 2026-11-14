@@ -26,6 +26,7 @@ struct Settings {
     region: String,
     role: String,
     credential_path: String,
+    endpoint: Option<String>,
 }
 struct KmsSigner {
     transport: Arc<UringEngine>,
@@ -89,6 +90,7 @@ fn settings(values: &[String; 4], credential_path: String) -> io::Result<Setting
         region: parts[3].into(),
         role: values[3].clone(),
         credential_path,
+        endpoint: None,
     })
 }
 
@@ -119,11 +121,43 @@ pub(crate) fn from_env(transport: Arc<UringEngine>) -> io::Result<Option<Arc<dyn
             "KMS signing requires an ECS task credential endpoint",
         )
     })?;
+    let mut config = settings(&values, path)?;
+    config.endpoint = match std::env::var("OXCRAWL_KMS_VPCE_DNS") {
+        Ok(host) => Some(vpce_endpoint(&config.region, &host)?),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid KMS endpoint",
+            ));
+        }
+    };
     Ok(Some(Arc::new(KmsSigner {
         transport,
-        settings: settings(&values, path)?,
+        settings: config,
         credentials: Mutex::new(None),
     })))
+}
+
+fn vpce_endpoint(region: &str, host: &str) -> io::Result<String> {
+    let suffix = format!(".kms.{region}.vpce.amazonaws.com");
+    let prefix = host
+        .strip_suffix(&suffix)
+        .filter(|prefix| {
+            prefix.starts_with("vpce-")
+                && prefix.len() <= 128
+                && prefix.len() > 10
+                && prefix
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid regional KMS VPC endpoint",
+            )
+        })?;
+    Ok(format!("https://{prefix}{suffix}/"))
 }
 
 impl KmsSigner {
@@ -196,6 +230,7 @@ fn kms_request(
     region: String,
     credentials: Credentials,
     message: Vec<u8>,
+    endpoint: Option<String>,
 ) -> Result<FetchRequest, CrawlError> {
     if message.len() > 4096 {
         return Err(failure(
@@ -203,7 +238,7 @@ fn kms_request(
         ));
     }
     let body=serde_json::to_vec(&serde_json::json!({"KeyId":arn,"Message":STANDARD.encode(message),"MessageType":"RAW","SigningAlgorithm":"ED25519_SHA_512"})).map_err(|_|failure("KMS request encoding failed"))?;
-    let endpoint = format!("https://kms.{region}.amazonaws.com/");
+    let endpoint = endpoint.unwrap_or_else(|| format!("https://kms.{region}.amazonaws.com/"));
     let identity = credentials.into();
     let parameters = v4::SigningParams::builder()
         .identity(&identity)
@@ -262,8 +297,11 @@ impl RequestSigner for KmsSigner {
         let credentials = self.credentials().await?;
         let arn = self.settings.arn.clone();
         let region = self.settings.region.clone();
-        let request =
-            crawl4rs_core::run_cpu(move || kms_request(arn, region, credentials, message)).await?;
+        let endpoint = self.settings.endpoint.clone();
+        let request = crawl4rs_core::run_cpu(move || {
+            kms_request(arn, region, credentials, message, endpoint)
+        })
+        .await?;
         let response = self
             .transport
             .fetch(request)
@@ -333,6 +371,7 @@ mod tests {
             "ap-northeast-1".into(),
             credentials.clone(),
             b"signature base".to_vec(),
+            None,
         )
         .unwrap();
         assert_eq!(req.url, "https://kms.ap-northeast-1.amazonaws.com/");
@@ -361,10 +400,30 @@ mod tests {
                 values()[0].clone(),
                 "ap-northeast-1".into(),
                 credentials,
-                vec![0; 4097]
+                vec![0; 4097],
+                None,
             )
             .is_err()
         );
+    }
+    #[test]
+    fn kms_vpce_endpoint_cannot_redirect_credentials_to_another_service() {
+        assert!(
+            vpce_endpoint(
+                "ap-northeast-1",
+                "vpce-0123456789abcdef0-abc.kms.ap-northeast-1.vpce.amazonaws.com"
+            )
+            .is_ok()
+        );
+        for host in [
+            "169.254.169.254",
+            "https://kms.ap-northeast-1.amazonaws.com/",
+            "vpce-abcde.kms.ap-southeast-1.vpce.amazonaws.com",
+            "evil.kms.ap-northeast-1.vpce.amazonaws.com",
+            "vpce-0123456789/evil.kms.ap-northeast-1.vpce.amazonaws.com",
+        ] {
+            assert!(vpce_endpoint("ap-northeast-1", host).is_err());
+        }
     }
     #[test]
     fn credential_cache_requires_pinned_role_and_future_expiry() {

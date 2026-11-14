@@ -134,6 +134,16 @@ pub struct AuditAnchorClaim {
 
 #[async_trait]
 pub trait JobStore: Send + Sync {
+    /// Broker admission must consume an identity and budget in the same transaction as fencing.
+    /// Non-regional stores cannot be used as a production signer authority.
+    async fn reserve_request_signature(
+        &self,
+        _request_id: &str,
+        _created: u64,
+        _regional_rps: u32,
+    ) -> Result<(), ControlError> {
+        Err(ControlError::msg("durable signing admission unavailable"))
+    }
     async fn public_crawl_origins(
         &self,
         _after: &str,

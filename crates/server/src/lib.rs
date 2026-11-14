@@ -7,6 +7,8 @@ mod internal;
 pub use audit_anchor::spawn_audit_anchor;
 mod lane_wake;
 mod service;
+mod signing_broker;
+pub use signing_broker::{probe_signing_ingress, serve_signing_broker};
 
 pub use internal::{TenantUsage, WorkerState, router as worker_router, serve, serve_health};
 pub use service::{

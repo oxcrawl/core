@@ -277,6 +277,98 @@ const AUDIT_ANCHOR_STATE: &str = "c4/audit/anchor-state-v1";
 
 #[async_trait]
 impl JobStore for TikvStore {
+    async fn reserve_request_signature(
+        &self,
+        request_id: &str,
+        created: u64,
+        regional_rps: u32,
+    ) -> Result<(), ControlError> {
+        let item = crate::lease::active_item()
+            .ok_or_else(|| ControlError::msg("signing requires a delivery lease"))?;
+        if request_id.len() != 64
+            || !request_id
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            || !(1..=128).contains(&regional_rps)
+        {
+            return Err(ControlError::msg("invalid signing admission"));
+        }
+        let unique = format!("c4/audit/signing-id/{request_id}");
+        let expiry = format!("c4/audit/signing-expiry/{created:020}/{request_id}");
+        let budget = "c4/audit/signing-budget-v1";
+        state_txn!(self, txn, {
+            let now = unix_ms() / 1000;
+            if created > now.saturating_add(5) || now.saturating_sub(created) > 30 {
+                return Err(ControlError::msg("signing authorization expired in queue"));
+            }
+            let row = get_row(&mut txn, &item.crawl_id)
+                .await?
+                .ok_or_else(|| ControlError::msg("missing signing crawl"))?;
+            if row.status != "running" {
+                return Err(ControlError::msg("crawl no longer running"));
+            }
+            if txn
+                .get_for_update(unique.clone())
+                .await
+                .map_err(|_| ControlError::msg("signing identity read failed"))?
+                .is_some()
+            {
+                return Err(ControlError::msg("signing identity already consumed"));
+            }
+            let prior = txn
+                .get_for_update(budget.to_string())
+                .await
+                .map_err(|_| ControlError::msg("signing budget read failed"))?;
+            let (second, count): (u64, u32) = match prior {
+                Some(raw) => serde_json::from_slice(&raw)
+                    .map_err(|_| ControlError::msg("invalid signing budget"))?,
+                None => (now, 0),
+            };
+            // A clock moving backwards cannot refill admission.
+            if now < second {
+                return Err(ControlError::msg("signing clock moved backwards"));
+            }
+            let count = if now == second { count } else { 0 };
+            if count >= regional_rps {
+                return Err(ControlError::msg("regional signing budget exhausted"));
+            }
+            txn_put(
+                &mut txn,
+                budget,
+                &serde_json::to_vec(&(now, count + 1))
+                    .map_err(|_| ControlError::msg("signing budget encoding failed"))?,
+            )
+            .await?;
+            txn_put(&mut txn, &unique, &created.to_be_bytes()).await?;
+            txn_put(&mut txn, &expiry, unique.as_bytes()).await?;
+            // Bounded reclamation is safe: signatures older than this range cannot be admitted.
+            let expired = txn
+                .scan(
+                    "c4/audit/signing-expiry/".to_string()
+                        ..format!("c4/audit/signing-expiry/{:020}/", now.saturating_sub(120)),
+                    128,
+                )
+                .await
+                .map_err(|_| ControlError::msg("signing identity GC failed"))?
+                .collect::<Vec<_>>();
+            for pair in expired {
+                let identity = String::from_utf8(pair.value().clone())
+                    .map_err(|_| ControlError::msg("invalid signing expiry pointer"))?;
+                if !identity.starts_with("c4/audit/signing-id/")
+                    || identity.len() != "c4/audit/signing-id/".len() + 64
+                {
+                    return Err(ControlError::msg("invalid signing expiry pointer"));
+                }
+                txn.delete(identity)
+                    .await
+                    .map_err(|_| ControlError::msg("signing identity GC failed"))?;
+                txn.delete(pair.key().clone())
+                    .await
+                    .map_err(|_| ControlError::msg("signing identity GC failed"))?;
+            }
+            Ok(())
+        })
+    }
     async fn public_crawl_origins(
         &self,
         after: &str,

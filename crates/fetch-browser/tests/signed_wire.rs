@@ -33,13 +33,10 @@ impl NetworkPolicy for Policy {
 }
 
 #[tokio::test]
-#[ignore = "requires actual Chromium in PATH and fixture wrapper supporting OXCRAWL_SIGNED_TEST_SPKI"]
+#[ignore = "requires actual Chromium in PATH; creates an isolated pinned-TLS fixture wrapper"]
 async fn chromium_wire_signs_redirect_resources_binary_post_and_reconnects_without_identity_reuse()
 {
-    assert!(
-        find_browser().is_some(),
-        "install/use the isolated Chromium fixture wrapper"
-    );
+    let browser_binary = find_browser().expect("install actual Chromium for the isolated fixture");
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let tls_key = rcgen::KeyPair::generate().unwrap();
     let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
@@ -57,9 +54,29 @@ async fn chromium_wire_signs_redirect_resources_binary_post_and_reconnects_witho
         )
         .unwrap();
     let pin = STANDARD.encode(Sha256::digest(spki));
+    // Pin fixture TLS in a test-only executable, not a secret-like environment variable
+    // inherited by Chromium. Production launches deliberately clear such variables.
+    let wrapper_dir = tempfile::tempdir().unwrap();
+    let wrapper = wrapper_dir.path().join("chromium");
+    let executable = browser_binary.to_string_lossy().replace('\'', "'\\''");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nexec '{executable}' --ignore-certificate-errors-spki-list='{pin}' \"$@\"\n"
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let original_path = std::env::var_os("PATH").unwrap();
+    let fixture_path = std::env::join_paths(
+        std::iter::once(wrapper_dir.path().to_path_buf())
+            .chain(std::env::split_paths(&original_path)),
+    )
+    .unwrap();
     // This is a single explicitly selected test process, never production configuration.
     unsafe {
-        std::env::set_var("OXCRAWL_SIGNED_TEST_SPKI", pin);
+        std::env::set_var("PATH", fixture_path);
     }
     let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
         rustls::pki_types::PrivatePkcs8KeyDer::from(tls_key.serialize_der()),

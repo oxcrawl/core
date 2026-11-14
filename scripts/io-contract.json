@@ -5,7 +5,8 @@
   "external_services": [
     "Chromium",
     "TiKV/PD",
-    "S3"
+    "S3",
+    "stunnel (independently operated TLS termination and data tunnels)"
   ],
   "unmigrated_transports": [
     "server ingress: axum uses tokio::net::TcpListener",

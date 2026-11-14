@@ -1903,13 +1903,21 @@ impl WorkerRole {
 }
 
 /// Capture the delivery token explicitly: browser authorization uses child Tokio tasks.
-struct ExecutionRequestAudit {
-    jobs: Arc<dyn JobStore>,
-    blobs: Arc<dyn BlobStore>,
-    item: FrontierItem,
+pub(crate) struct ExecutionRequestAudit {
+    pub(crate) jobs: Arc<dyn JobStore>,
+    pub(crate) blobs: Arc<dyn BlobStore>,
+    pub(crate) item: FrontierItem,
 }
 #[async_trait::async_trait]
 impl crawl4rs_core::request_signing::RequestAudit for ExecutionRequestAudit {
+    fn signing_lease(&self) -> Option<crawl4rs_core::request_signing::SigningLease> {
+        Some(crawl4rs_core::request_signing::SigningLease {
+            crawl_id: self.item.crawl_id.clone(),
+            item_id: self.item.id.clone(),
+            partition: self.item.shard,
+            token: self.item.lease_token.clone(),
+        })
+    }
     async fn authorize(
         &self,
         record: crawl4rs_core::request_signing::RequestAuthorization,

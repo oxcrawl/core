@@ -43,3 +43,5 @@ if [[ "$fixture_ready" != 1 ]]; then
 fi
 OXCRAWL_TEST_TIKV_PD="127.0.0.1:$pd_port" \
   cargo test --locked -p crawl4rs-control --test tikv_live -- --ignored --test-threads=1
+OXCRAWL_TEST_TIKV_PD="127.0.0.1:$pd_port" \
+  cargo test --locked -p crawl4rs-server --lib signing_broker::tests::broker_persists_before_release_and_fences_stale_and_failed_archives -- --ignored --exact

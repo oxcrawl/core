@@ -53,11 +53,19 @@ key from configuration, never follows an arbitrary key URL supplied by a request
 
 ## Worker integration
 
+The deployed dedicated-host signing broker and rollback runbook are in
+`deploy/aws/security/README.md`. Workers use its pinned private TLS endpoint; only
+the isolated broker role can invoke the unchanged regional KMS key, from its fixed
+egress address. The broker uses a leased JSON private API at
+`/v1/sign`; the previous raw-byte/shared-token remote adapter protocol is no
+longer accepted by that adapter. Public crawl signatures remain version 1.
+
 `Options.request_signer` accepts an `Arc<dyn RequestSigner>`. Software
 `Ed25519Signer::from_seed` is available for tests and explicitly trusted hosts;
-it is not automatically loaded into production workers. Production ECS workers use AWS KMS `ECC_NIST_EDWARDS25519`,
+it is not automatically loaded into production workers. The isolated production
+broker uses AWS KMS `ECC_NIST_EDWARDS25519`,
 `ED25519_SHA_512` with `MessageType=RAW`. This is standard Ed25519; do not
-substitute the prehash variant. The private key remains in KMS. Configure:
+substitute the prehash variant. The private key remains in KMS. Broker KMS configuration:
 
 - `OXCRAWL_KMS_KEY_ARN`: immutable regional key ARN, never an alias.
 - `OXCRAWL_KMS_SIGNER_IDENTITY`: trusted HTTPS identity origin.
@@ -76,8 +84,14 @@ retries. Every returned signature is verified against the pinned public key.
 opening the frontier. Distributed fetch workers require signing; an environment
 flag cannot disable this. Local library consumers must opt into signing.
 
-The optional existing `OXCRAWL_SIGNER_*` remote adapter is an alternative backend,
-not combined with KMS. Partial or conflicting configuration fails startup.
+Production workers configure `OXCRAWL_SIGNER_URL`, `OXCRAWL_SIGNER_KEY_ID`,
+`OXCRAWL_SIGNER_IDENTITY`, `OXCRAWL_SIGNER_PUBLIC_KEY` and the dedicated
+`OXCRAWL_SIGNER_CA_DER`. `OXCRAWL_SIGNER_TOKEN` is injected from Secrets Manager;
+workers have no direct KMS configuration or Sign permission. The CA is scoped to
+a separate signer engine. The remote adapter requires a captured delivery lease,
+verifies the returned signature, and relies on the broker's durable fenced audit
+instead of writing a duplicate object. It is an alternative backend, not combined
+with KMS. Partial or conflicting configuration fails startup.
 
 Every signed crawl requires a `RequestAudit` scope. Regional frontier executions
 install one automatically. Before send, the callback appends a fenced `request_authorizing` event, writes
