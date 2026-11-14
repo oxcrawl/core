@@ -211,6 +211,65 @@ async fn stale_delivery_cannot_publish_renew_or_ack() {
         .unwrap()
         .remove(0);
     assert_ne!(first.lease_token, second.lease_token);
+    let created = crawl4rs_control::unix_ms() / 1000;
+    let request_id = "a".repeat(64);
+    assert!(
+        with_item_lease(
+            first.clone(),
+            store.reserve_request_signature(&request_id, created, 32)
+        )
+        .await
+        .is_err()
+    );
+    let (one, two) = tokio::join!(
+        with_item_lease(
+            second.clone(),
+            store.reserve_request_signature(&request_id, created, 32)
+        ),
+        with_item_lease(
+            second.clone(),
+            store.reserve_request_signature(&request_id, created, 32)
+        ),
+    );
+    assert_eq!(
+        usize::from(one.is_ok()) + usize::from(two.is_ok()),
+        1,
+        "concurrent brokers consume an identity once"
+    );
+    assert!(
+        with_item_lease(
+            second.clone(),
+            store.reserve_request_signature(&request_id, created + 1, 32)
+        )
+        .await
+        .is_err(),
+        "changing the claimed time cannot reuse a live request identity"
+    );
+    // Restarting/reconnecting a broker cannot clear durable replay admission.
+    let reconnected = TikvStore::connect(&pd).await.unwrap();
+    assert!(
+        with_item_lease(
+            second.clone(),
+            reconnected.reserve_request_signature(&request_id, created, 32)
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        store
+            .reserve_request_signature(&"b".repeat(64), created, 32)
+            .await
+            .is_err(),
+        "unscoped signing is forbidden"
+    );
+    assert!(
+        with_item_lease(
+            second.clone(),
+            store.reserve_request_signature(&"b".repeat(64), created.saturating_sub(31), 32)
+        )
+        .await
+        .is_err()
+    );
     assert!(store.renew(&first).await.is_err());
     assert!(store.ack_item(&first).await.is_err());
     let body = serde_json::json!({"text": "current result"});

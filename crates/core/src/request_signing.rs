@@ -26,6 +26,12 @@ fn error(message: &str) -> CrawlError {
 fn hash(bytes: &[u8]) -> String {
     STANDARD.encode(digest::digest(&digest::SHA256, bytes).as_ref())
 }
+/// CPU-only pinned Ed25519 verification shared by the broker and request client.
+pub fn verify_raw_signature(public_key: &[u8], bytes: &[u8], sig: &[u8]) -> Result<(), CrawlError> {
+    signature::UnparsedPublicKey::new(&signature::ED25519, public_key)
+        .verify(bytes, sig)
+        .map_err(|_| error("signer returned an invalid signature"))
+}
 fn quoted_safe(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 512
@@ -123,6 +129,28 @@ pub trait RequestSigner: Send + Sync {
     fn identity(&self) -> &str;
     fn public_key(&self) -> &[u8];
     async fn sign(&self, signature_base: Vec<u8>) -> Result<Vec<u8>, CrawlError>;
+    /// Regional brokers require a fenced delivery; local providers retain their existing API.
+    async fn sign_for_request(
+        &self,
+        signature_base: Vec<u8>,
+        _lease: Option<SigningLease>,
+    ) -> Result<Vec<u8>, CrawlError> {
+        self.sign(signature_base).await
+    }
+    /// A broker commits evidence before returning the signature.
+    fn persists_audit(&self) -> bool {
+        false
+    }
+}
+
+/// Opaque delivery authority. Never log this value or place it in public evidence.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SigningLease {
+    pub crawl_id: String,
+    pub item_id: String,
+    pub partition: u32,
+    pub token: String,
 }
 
 /// Prove availability and public-key pinning without issuing any crawl request.
@@ -204,6 +232,9 @@ pub struct RequestAuthorization {
 }
 #[async_trait]
 pub trait RequestAudit: Send + Sync {
+    fn signing_lease(&self) -> Option<SigningLease> {
+        None
+    }
     /// Must commit durably with the execution lease fenced atomically; errors prevent sending.
     async fn authorize(&self, record: RequestAuthorization) -> Result<(), CrawlError>;
 }
@@ -310,7 +341,10 @@ impl SigningContext {
             .ok_or_else(|| error("invalid signing clock"))?;
         let params = parameters(created, expires, &nonce, &keyid, content_type);
         let bytes = base(&req.method, &req.url, &req.headers, &params, content_type)?.into_bytes();
-        let sig = self.signer.sign(bytes.clone()).await?;
+        let sig = self
+            .signer
+            .sign_for_request(bytes.clone(), self.audit.signing_lease())
+            .await?;
         let key = self.signer.public_key().to_vec();
         let evidence_hash = crate::run_cpu(move || {
             signature::UnparsedPublicKey::new(&signature::ED25519, key)
@@ -321,26 +355,28 @@ impl SigningContext {
         .await?;
         let signature_input = format!("crawl={params}");
         let signature = format!("crawl=:{}:", evidence_hash.1);
-        self.audit
-            .authorize(RequestAuthorization {
-                request_id,
-                origin: url.origin().ascii_serialization(),
-                method: req.method.clone(),
-                created,
-                expires,
-                key_id: keyid,
-                signer: identity,
-                signature_input: signature_input.clone(),
-                signature: signature.clone(),
-                signature_base_sha256: evidence_hash.0,
-                content_digest: header(&req.headers, "content-digest")?.to_string(),
-                content_type: if content_type {
-                    Some(header(&req.headers, "content-type")?.to_string())
-                } else {
-                    None
-                },
-            })
-            .await?;
+        if !self.signer.persists_audit() {
+            self.audit
+                .authorize(RequestAuthorization {
+                    request_id,
+                    origin: url.origin().ascii_serialization(),
+                    method: req.method.clone(),
+                    created,
+                    expires,
+                    key_id: keyid,
+                    signer: identity,
+                    signature_input: signature_input.clone(),
+                    signature: signature.clone(),
+                    signature_base_sha256: evidence_hash.0,
+                    content_digest: header(&req.headers, "content-digest")?.to_string(),
+                    content_type: if content_type {
+                        Some(header(&req.headers, "content-type")?.to_string())
+                    } else {
+                        None
+                    },
+                })
+                .await?;
+        }
         // A queued/slow signer must not cause an already-expired authorization to be sent.
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -388,6 +424,157 @@ pub fn authorization_matches_target(
         )?
         .as_bytes(),
     ) == record.signature_base_sha256)
+}
+
+/// Validate the exact constrained wire profile before a broker invokes KMS. CPU-only.
+/// The full URL is used transiently, and must never be logged or archived by the broker.
+pub fn inspect_signature_base(
+    bytes: &[u8],
+    identity: &str,
+    key_id: &str,
+    now: u64,
+) -> Result<RequestAuthorization, CrawlError> {
+    if bytes.len() > 4096 || !quoted_safe(key_id) {
+        return Err(error("invalid broker signing input"));
+    }
+    let input = std::str::from_utf8(bytes).map_err(|_| error("invalid signature base"))?;
+    let lines: Vec<_> = input.split('\n').collect();
+    if !matches!(lines.len(), 7 | 8) || input.contains('\r') {
+        return Err(error("invalid signature base fields"));
+    }
+    let field = |index: usize, name: &str| -> Result<&str, CrawlError> {
+        lines[index]
+            .strip_prefix(&format!("\"{name}\": "))
+            .ok_or_else(|| error("invalid signature base field order"))
+    };
+    let method = field(0, "@method")?;
+    let uri = field(1, "@target-uri")?;
+    let url = target(uri)?;
+    if url.as_str() != uri || url.origin().ascii_serialization() + "/" == "https://localhost/" {
+        return Err(error("invalid signing target"));
+    }
+    // Signature issuance never authorizes credentials/metadata or loopback IP targets.
+    if let Some(host) = url.host() {
+        let public = match host {
+            url::Host::Ipv4(ip) => {
+                !(ip.is_private()
+                    || ip.is_loopback()
+                    || ip.is_link_local()
+                    || ip.is_unspecified()
+                    || ip.is_multicast()
+                    || ip.is_broadcast()
+                    || ip.octets()[0] == 0
+                    || ip.octets()[0] >= 240
+                    || (ip.octets()[0] == 100 && (64..=127).contains(&ip.octets()[1])))
+            }
+            url::Host::Ipv6(ip) => {
+                ip.to_ipv4_mapped().is_none()
+                    && !ip.is_loopback()
+                    && !ip.is_unspecified()
+                    && !ip.is_multicast()
+                    && ip.segments()[0] & 0xe000 == 0x2000
+            }
+            url::Host::Domain(name) => {
+                let name = name.trim_end_matches('.');
+                name.contains('.')
+                    && !["localhost", "local", "internal"]
+                        .iter()
+                        .any(|suffix| name == *suffix || name.ends_with(&format!(".{suffix}")))
+            }
+        };
+        if !public {
+            return Err(error("non-public signing target"));
+        }
+    }
+    let digest = field(2, "content-digest")?;
+    let encoded = digest
+        .strip_prefix("sha-256=:")
+        .and_then(|v| v.strip_suffix(':'))
+        .ok_or_else(|| error("invalid signing digest"))?;
+    if STANDARD
+        .decode(encoded)
+        .ok()
+        .filter(|v| v.len() == 32 && STANDARD.encode(v) == encoded)
+        .is_none()
+    {
+        return Err(error("invalid signing digest"));
+    }
+    let request_id = field(3, "oxcrawl-request-id")?;
+    if request_id.len() != 64
+        || !request_id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        || field(4, "oxcrawl-signer")? != identity
+        || field(5, "oxcrawl-signature-version")? != "1"
+    {
+        return Err(error("invalid signing identity"));
+    }
+    let content_type = if lines.len() == 8 {
+        Some(field(6, "content-type")?)
+    } else {
+        None
+    };
+    let params = field(lines.len() - 1, "@signature-params")?;
+    let prefix = format!(
+        "({FIELDS}{});created=",
+        if content_type.is_some() {
+            " \"content-type\""
+        } else {
+            ""
+        }
+    );
+    let rest = params
+        .strip_prefix(&prefix)
+        .ok_or_else(|| error("invalid signing parameters"))?;
+    let (created, rest) = rest
+        .split_once(";expires=")
+        .ok_or_else(|| error("invalid signing time"))?;
+    let (expires, rest) = rest
+        .split_once(";nonce=\"")
+        .ok_or_else(|| error("invalid signing time"))?;
+    let (nonce, _) = rest
+        .split_once('"')
+        .ok_or_else(|| error("invalid signing nonce"))?;
+    let created: u64 = created.parse().map_err(|_| error("invalid signing time"))?;
+    let expires: u64 = expires.parse().map_err(|_| error("invalid signing time"))?;
+    if created > now.saturating_add(5)
+        || now.saturating_sub(created) > 30
+        || expires.checked_sub(created) != Some(MAX_LIFETIME)
+        || STANDARD
+            .decode(nonce)
+            .ok()
+            .filter(|v| v.len() == 32 && STANDARD.encode(v) == nonce)
+            .is_none()
+        || params != parameters(created, expires, nonce, key_id, content_type.is_some())
+    {
+        return Err(error("invalid signing parameters or freshness"));
+    }
+    let mut headers = vec![
+        ("content-digest".into(), digest.into()),
+        ("oxcrawl-request-id".into(), request_id.into()),
+        ("oxcrawl-signer".into(), identity.into()),
+        ("oxcrawl-signature-version".into(), "1".into()),
+    ];
+    if let Some(value) = content_type {
+        headers.push(("content-type".into(), value.into()));
+    }
+    if base(method, uri, &headers, params, content_type.is_some())? != input {
+        return Err(error("non-canonical signing input"));
+    }
+    Ok(RequestAuthorization {
+        request_id: request_id.into(),
+        origin: url.origin().ascii_serialization(),
+        method: method.into(),
+        created,
+        expires,
+        key_id: key_id.into(),
+        signer: identity.into(),
+        signature_input: format!("crawl={params}"),
+        signature: String::new(),
+        signature_base_sha256: hash(bytes),
+        content_digest: digest.into(),
+        content_type: content_type.map(str::to_string),
+    })
 }
 
 /// Recheck immediately before serialization/continuation, after any transport queue wait.
@@ -575,6 +762,52 @@ mod tests {
             body: vec![0, 128, 255, 1],
             headers: vec![("Content-Type".into(), "application/octet-stream".into())],
             ..Default::default()
+        }
+    }
+    #[tokio::test]
+    async fn broker_inspection_accepts_canonical_requests_and_rejects_oracle_inputs() {
+        let key = signer();
+        let ctx = SigningContext {
+            signer: key.clone(),
+            audit: Arc::new(Audit::default()),
+        };
+        let req = ctx.prepare(request()).await.unwrap();
+        let params = header(&req.headers, "signature-input")
+            .unwrap()
+            .strip_prefix("crawl=")
+            .unwrap();
+        let bytes = base(&req.method, &req.url, &req.headers, params, true).unwrap();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let inspect =
+            |s: &str, now| inspect_signature_base(s.as_bytes(), key.identity(), key.key_id(), now);
+        let record = inspect(&bytes, now).unwrap();
+        assert_eq!(record.origin, "https://example.com");
+        assert!(record.signature.is_empty());
+        assert!(authorization_matches_target(&record, &req.url).unwrap());
+        assert!(!serde_json::to_string(&record).unwrap().contains("b=%2F"));
+        assert!(inspect(&bytes, now + 31).is_err());
+        assert!(inspect(&bytes, now - 6).is_err());
+        for changed in [
+            bytes.replace("https://example.com/a?b=%2F", "http://example.com/"),
+            bytes.replace(
+                "https://example.com/a?b=%2F",
+                "https://169.254.170.2/v2/credentials/x",
+            ),
+            bytes.replace("https://example.com/a?b=%2F", "https://127.0.0.1/admin"),
+            bytes.replace("https://example.com/a?b=%2F", "https://[::ffff:127.0.0.1]/"),
+            bytes.replace("https://example.com/a?b=%2F", "https://localhost./"),
+            bytes.replace("https://example.com/a?b=%2F", "https://host.internal/"),
+            bytes.replace("https://crawler.example/", "https://other.example/"),
+            bytes.replace(";tag=\"oxcrawl-request-v1\"", ";tag=\"other\""),
+            bytes.replace(";alg=\"ed25519\"", ";alg=\"rsa\""),
+            bytes.replace("keyid=\"region-a-key-1\"", "keyid=\"other-key\""),
+            format!("{bytes}\n"),
+            "arbitrary bytes to sign".into(),
+        ] {
+            assert!(inspect(&changed, now).is_err());
         }
     }
     fn verify(

@@ -1,0 +1,5 @@
+# Build context contains ONLY the reviewed Debian-built binary.
+# Supply the exact captured worker/browser digest; preserve its OS and Chromium.
+ARG BASE_IMAGE
+FROM ${BASE_IMAGE}
+COPY --chmod=0755 oxcrawl-worker /usr/local/bin/oxcrawl-worker

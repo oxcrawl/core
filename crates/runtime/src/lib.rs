@@ -15,6 +15,17 @@ mod kms_signing;
 mod llm;
 mod signing;
 pub use llm::{LlmSettings, OpenAiLlm, llm_from_env};
+/// Dedicated broker entrypoint. Credentials and KMS transport remain owned by the ring engine.
+pub fn configured_kms_signer(
+    engine: Arc<UringEngine>,
+) -> std::io::Result<Arc<dyn request_signing::RequestSigner>> {
+    kms_signing::from_env(engine)?.ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "broker requires KMS signing configuration",
+        )
+    })
+}
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::mpsc::{self, Sender};

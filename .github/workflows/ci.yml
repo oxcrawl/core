@@ -44,6 +44,7 @@ jobs:
           python3 .github/scripts/test-independent-rollout.py
           python3 deploy/aws/independent/test_topology.py
           python3 deploy/aws/independent/test_web_assets.py
+          python3 -m unittest discover -s deploy/aws/security -p 'test_*.py'
       - name: Use the local toolchain and caches
         run: |
           set -euo pipefail
@@ -84,6 +85,8 @@ jobs:
         run: bash scripts/test-regional-tikv.sh
       - name: Trace io_uring fetch payload syscalls
         run: bash scripts/trace-fetch-io.sh
+      - name: Trace isolated signer ingress payload syscalls
+        run: bash scripts/trace-signing-io.sh
       - name: Run integration tests
         run: cargo test --workspace --locked --test '*'
       - name: Build the compare binaries

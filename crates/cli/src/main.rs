@@ -24,6 +24,13 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Probe the isolated broker ingress opcodes without credentials, KMS or regional state.
+    ProbeSigningIo,
+    /// Private isolated KMS broker; run only on dedicated signer capacity behind TLS.
+    SigningBroker {
+        #[arg(long, default_value = "0.0.0.0:8090")]
+        bind: std::net::SocketAddr,
+    },
     /// Test KMS signing and public-key pinning without crawling or opening the frontier.
     ProbeSigning,
     /// Probe mandatory ring capabilities inside this container without starting a worker.
@@ -63,6 +70,19 @@ impl TenantUsage for ForgetUsage {
 #[tokio::main]
 async fn main() {
     let command = Cli::parse().cmd;
+    if let Cmd::ProbeSigningIo = &command {
+        match crawl4rs_server::probe_signing_ingress().await {
+            Ok(()) => println!(
+                "{}",
+                serde_json::json!({"scope":"signing ingress io_uring capabilities only", "verified":true, "third_party_io_certified":false})
+            ),
+            Err(error) => {
+                eprintln!("signing ingress mandatory capability failure: {error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     if let Cmd::ProbeIo { sqpoll } = &command {
         let engine = crawl4rs::UringEngine::start(1, *sqpoll)
             .await
@@ -105,6 +125,13 @@ async fn main() {
         .with_writer(std::io::stderr)
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
+    if let Cmd::SigningBroker { bind } = command {
+        if let Err(error) = crawl4rs_server::serve_signing_broker(bind).await {
+            eprintln!("signing broker startup/service failure: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let bind = match command {
         Cmd::Serve { bind } => bind,
         Cmd::Health { url } => {
@@ -127,7 +154,10 @@ async fn main() {
                 1
             });
         }
-        Cmd::ProbeIo { .. } | Cmd::ProbeSigning => unreachable!(),
+        Cmd::ProbeIo { .. }
+        | Cmd::ProbeSigning
+        | Cmd::SigningBroker { .. }
+        | Cmd::ProbeSigningIo => unreachable!(),
     };
     let token = env("INTERNAL_TOKEN").ok().filter(|value| !value.is_empty());
     if token.is_none() && !is_loopback(&bind) {

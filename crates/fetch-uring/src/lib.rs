@@ -10,7 +10,9 @@ mod engine;
 mod h2;
 
 mod http1;
+mod ingress;
 mod ktls;
+pub use ingress::{RingHttpIngress, RingHttpRequest};
 
 pub use engine::{DnsCache, EngineLoad, UringEngine, default_tls_config};
 pub use ktls::{probe as ktls_probe, splice_to_file};

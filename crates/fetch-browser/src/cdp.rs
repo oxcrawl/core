@@ -80,6 +80,10 @@ impl BrowserFactory for CdpFactory {
             .map_err(|err| CrawlError::fetch(format!("chrome profile: {err}")))?
             .map_err(|err| CrawlError::fetch(format!("chrome profile: {err}")))?;
         let mut cmd = Command::new(&binary);
+        // Chromium executes untrusted website content. Never inherit AWS credentials,
+        // signer bearer tokens, database credentials, or loader/proxy overrides.
+        cmd.env_clear()
+            .envs(browser_environment(std::env::vars_os()));
         cmd.arg(format!("--remote-debugging-port={port}"))
             .arg("--remote-allow-origins=*")
             .arg("--disable-gpu")
@@ -187,6 +191,29 @@ impl BrowserFactory for CdpFactory {
             action_pdf: None,
         }))
     }
+}
+
+fn browser_environment(
+    variables: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    const ALLOWED: &[&str] = &[
+        "PATH",
+        "HOME",
+        "TMPDIR",
+        "TMP",
+        "TEMP",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "DISPLAY",
+        "XAUTHORITY",
+        "XDG_RUNTIME_DIR",
+        "FONTCONFIG_PATH",
+        "FONTCONFIG_FILE",
+    ];
+    variables
+        .filter(|(name, _)| ALLOWED.iter().any(|allowed| name == allowed))
+        .collect()
 }
 
 /// Only main-session document events establish navigation readiness. Child-frame
@@ -1743,6 +1770,34 @@ async fn read_devtools(port: u16, path: &str) -> Result<String, CrawlError> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn chromium_inherits_only_noncredential_environment() {
+        let names = [
+            "PATH",
+            "HOME",
+            "LANG",
+            "AWS_ACCESS_KEY_ID",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_SESSION_TOKEN",
+            "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+            "OXCRAWL_SIGNER_TOKEN",
+            "OXCRAWL_INTERNAL_TOKEN",
+            "DATABASE_URL",
+            "LD_PRELOAD",
+            "HTTPS_PROXY",
+            "UNRECOGNIZED_SECRET",
+        ];
+        let output = super::browser_environment(
+            names
+                .into_iter()
+                .map(|name| (name.into(), "fixture".into())),
+        );
+        let output: Vec<_> = output
+            .iter()
+            .map(|(name, _)| name.to_str().unwrap())
+            .collect();
+        assert_eq!(output, ["PATH", "HOME", "LANG"]);
+    }
     use super::*;
     use crate::pool::BrowserPool;
     use std::sync::Arc;

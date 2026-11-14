@@ -1,0 +1,594 @@
+//! Private signing service. Run on dedicated EC2 capacity, never beside Chromium/workers.
+use crate::service::ExecutionRequestAudit;
+use base64::{Engine, engine::general_purpose::STANDARD};
+use crawl4rs_control::{BlobStore, FrontierItem, JobStore, Plane, crawl_owner, with_item_lease};
+use crawl4rs_core::request_signing::{
+    RequestAudit, RequestSigner, SigningLease, inspect_signature_base,
+};
+use crawl4rs_fetch_uring::{RingHttpIngress, RingHttpRequest};
+use serde::Deserialize;
+use std::{
+    io,
+    net::SocketAddr,
+    path::Path,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use subtle::ConstantTimeEq;
+use tokio::{sync::Mutex, task::JoinSet};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Envelope {
+    signature_base: String,
+    lease: Option<SigningLease>,
+}
+
+/// Probe ingress opcodes without opening regional state or signing any message.
+pub async fn probe_signing_ingress() -> io::Result<()> {
+    RingHttpIngress::start("127.0.0.1:0".parse().unwrap())?
+        .shutdown()
+        .await;
+    Ok(())
+}
+
+struct Broker {
+    signer: Arc<dyn RequestSigner>,
+    jobs: Arc<dyn JobStore>,
+    blobs: Arc<dyn BlobStore>,
+    token: String,
+    region: String,
+    migration: bool,
+    regional_rps: u32,
+    probes: Mutex<(Instant, u32)>,
+}
+
+fn response(status: u16, body: &[u8]) -> Vec<u8> {
+    let mut wire = format!("HTTP/1.1 {status} {}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n",
+        match status { 200 => "OK", 400 => "Bad Request", 401 => "Unauthorized", 404 => "Not Found", 429 => "Too Many Requests", _ => "Service Unavailable" }, body.len()).into_bytes();
+    wire.extend_from_slice(body);
+    wire
+}
+
+enum Input {
+    Health,
+    Sign(Envelope),
+    Probe(Envelope),
+}
+
+/// Payload and credential errors are deliberately indistinguishable in public logs/responses.
+fn decode(wire: &[u8], token: &str, key_id: &str) -> Result<Input, u16> {
+    let end = wire
+        .windows(4)
+        .position(|v| v == b"\r\n\r\n")
+        .ok_or(400u16)?;
+    let head = std::str::from_utf8(&wire[..end]).map_err(|_| 400u16)?;
+    let mut lines = head.split("\r\n");
+    let route = lines.next().ok_or(400u16)?;
+    if route == "GET /health HTTP/1.1" && wire.len() == end + 4 {
+        return Ok(Input::Health);
+    }
+    if !matches!(route, "POST /v1/sign HTTP/1.1" | "POST /v1/probe HTTP/1.1") {
+        return Err(404);
+    }
+    let mut authorization = None;
+    let mut key = None;
+    let mut content_type = None;
+    for line in lines {
+        let (name, value) = line.split_once(':').ok_or(400u16)?;
+        let slot = if name.eq_ignore_ascii_case("authorization") {
+            &mut authorization
+        } else if name.eq_ignore_ascii_case("oxcrawl-signing-key") {
+            &mut key
+        } else if name.eq_ignore_ascii_case("content-type") {
+            &mut content_type
+        } else {
+            continue;
+        };
+        if slot.replace(value.trim()).is_some() {
+            return Err(400);
+        }
+    }
+    let candidate = authorization
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .ok_or(401u16)?;
+    if !bool::from(candidate.as_bytes().ct_eq(token.as_bytes())) {
+        return Err(401);
+    }
+    if key != Some(key_id) || content_type != Some("application/json") {
+        return Err(400);
+    }
+    let envelope: Envelope = serde_json::from_slice(&wire[end + 4..]).map_err(|_| 400u16)?;
+    if envelope.signature_base.len() > 5464 {
+        return Err(400);
+    }
+    Ok(if route == "POST /v1/sign HTTP/1.1" {
+        Input::Sign(envelope)
+    } else {
+        Input::Probe(envelope)
+    })
+}
+
+fn lease_item(lease: SigningLease, region: &str, migration: bool) -> Result<FrontierItem, u16> {
+    if lease.partition >= 256
+        || uuid::Uuid::parse_str(&lease.item_id).is_err()
+        || uuid::Uuid::parse_str(&lease.token).is_err()
+        || !(crawl_owner(&lease.crawl_id) == Some(region)
+            || (migration && uuid::Uuid::parse_str(&lease.crawl_id).is_ok()))
+    {
+        return Err(400);
+    }
+    Ok(FrontierItem {
+        id: lease.item_id,
+        crawl_id: lease.crawl_id,
+        shard: lease.partition,
+        lease_token: lease.token,
+        tenant: String::new(),
+        url: String::new(),
+        host: String::new(),
+        lane: String::new(),
+        attempt: 0,
+        redelivered: 0,
+        depth: 0,
+        page_execution: None,
+    })
+}
+
+impl Broker {
+    async fn handle(&self, wire: Vec<u8>) -> Result<Vec<u8>, u16> {
+        let (token, key_id) = (self.token.clone(), self.signer.key_id().to_string());
+        let input = crawl4rs_core::run_cpu(move || decode(&wire, &token, &key_id)).await?;
+        let (envelope, probe) = match input {
+            Input::Health => return Ok(b"ok".to_vec()),
+            Input::Sign(envelope) => (envelope, false),
+            Input::Probe(envelope) => (envelope, true),
+        };
+        let bytes = crawl4rs_core::run_cpu(move || {
+            STANDARD
+                .decode(envelope.signature_base)
+                .map(|b| (b, envelope.lease))
+        })
+        .await
+        .map_err(|_| 400u16)?;
+        let (bytes, lease) = bytes;
+        if probe {
+            if lease.is_some()
+                || bytes.len() != b"oxcrawl-key-probe-v1\0".len() + 32
+                || !bytes.starts_with(b"oxcrawl-key-probe-v1\0")
+            {
+                return Err(400);
+            }
+            let mut budget = self.probes.lock().await;
+            if budget.0.elapsed() >= Duration::from_secs(60) {
+                *budget = (Instant::now(), 0);
+            }
+            if budget.1 >= 4 {
+                return Err(429);
+            }
+            budget.1 += 1;
+            drop(budget);
+            return self.signer.sign(bytes).await.map_err(|_| 503);
+        }
+        let item = lease_item(lease.ok_or(400u16)?, &self.region, self.migration)?;
+        let (identity, key_id, copy) = (
+            self.signer.identity().to_string(),
+            self.signer.key_id().to_string(),
+            bytes.clone(),
+        );
+        let now = crawl4rs_control::unix_ms() / 1000;
+        let mut record =
+            crawl4rs_core::run_cpu(move || inspect_signature_base(&copy, &identity, &key_id, now))
+                .await
+                .map_err(|_| 400u16)?;
+        with_item_lease(
+            item.clone(),
+            self.jobs.reserve_request_signature(
+                &record.request_id,
+                record.created,
+                self.regional_rps,
+            ),
+        )
+        .await
+        .map_err(|_| 503u16)?;
+        let signature = self.signer.sign(bytes.clone()).await.map_err(|_| 503u16)?;
+        let mut headers = vec![
+            ("signature-input".into(), record.signature_input.clone()),
+            (
+                "signature".into(),
+                format!("crawl=:{}:", STANDARD.encode(&signature)),
+            ),
+        ];
+        crawl4rs_core::request_signing::check_send_window(&headers).map_err(|_| 503u16)?;
+        // Verify the pinned public key before persisting or exposing a KMS response.
+        let (public, sig) = (self.signer.public_key().to_vec(), signature.clone());
+        crawl4rs_core::run_cpu(move || {
+            crawl4rs_core::request_signing::verify_raw_signature(&public, &bytes, &sig)
+        })
+        .await
+        .map_err(|_| 503u16)?;
+        record.signature = headers.pop().unwrap().1;
+        ExecutionRequestAudit {
+            jobs: self.jobs.clone(),
+            blobs: self.blobs.clone(),
+            item,
+        }
+        .authorize(record)
+        .await
+        .map_err(|_| 503u16)?;
+        Ok(signature)
+    }
+}
+
+/// Private authenticated TLS termination is required. No public listener or URL-controlled backend.
+pub async fn serve_signing_broker(bind: SocketAddr) -> io::Result<()> {
+    let required = |name| {
+        std::env::var(name).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "missing signing broker configuration",
+            )
+        })
+    };
+    let token = required("OXCRAWL_SIGNING_BROKER_TOKEN")?;
+    let region = required("OXCRAWL_SIGNING_REGION")?;
+    let migration = required("OXCRAWL_IO_POLICY")? == "migration";
+    if !(43..=4096).contains(&token.len())
+        || !token.bytes().all(|b| (0x21..=0x7e).contains(&b))
+        || !matches!(region.as_str(), "ap-northeast-1" | "ap-southeast-1")
+        || !["OXCRAWL_TIKV_PD", "CRAWL4RS_TIKV_PD"]
+            .iter()
+            .any(|n| std::env::var(n).is_ok_and(|v| !v.is_empty()))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid signing broker configuration",
+        ));
+    }
+    let regional_rps = std::env::var("OXCRAWL_SIGNING_RPS")
+        .unwrap_or_else(|_| "32".into())
+        .parse::<u32>()
+        .ok()
+        .filter(|v| (1..=128).contains(v))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid signing budget"))?;
+    let engine = Arc::new(crawl4rs::UringEngine::start(1, false).await?);
+    let signer = crawl4rs::configured_kms_signer(engine.clone())?;
+    if !signer
+        .key_id()
+        .starts_with(&format!("arn:aws:kms:{region}:"))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "signer key region mismatch",
+        ));
+    }
+    crawl4rs_core::request_signing::verify_signer_key(signer.clone())
+        .await
+        .map_err(|_| io::Error::other("signer startup key probe failed"))?;
+    let plane = Plane::open(Path::new("/unused-signing-state")).await?;
+    if !plane.frontier.is_distributed() {
+        return Err(io::Error::other("broker requires regional TiKV"));
+    }
+    let broker = Arc::new(Broker {
+        signer,
+        jobs: plane.jobs,
+        blobs: plane.blobs,
+        token,
+        region,
+        migration,
+        regional_rps,
+        probes: Mutex::new((Instant::now(), 0)),
+    });
+    let mut ingress = RingHttpIngress::start(bind)?;
+    let mut handlers = JoinSet::new();
+    let mut termination =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let interrupt = tokio::signal::ctrl_c();
+    tokio::pin!(interrupt);
+    loop {
+        tokio::select! {
+            _ = &mut interrupt => break,
+            _ = termination.recv() => break,
+            Some(_) = handlers.join_next(), if !handlers.is_empty() => {},
+            Some(RingHttpRequest { wire, reply }) = ingress.requests.recv(), if handlers.len() < 8 => {
+                let broker = broker.clone();
+                handlers.spawn(async move {
+                    let result = tokio::time::timeout(Duration::from_secs(8), broker.handle(wire)).await;
+                    let wire = match result {
+                        Ok(Ok(body)) => response(200, &body),
+                        Ok(Err(status)) => response(status, b"request rejected"),
+                        Err(_) => response(503, b"request rejected"),
+                    };
+                    let _ = reply.try_send(wire);
+                });
+            }
+        }
+    }
+    ingress.requests.close();
+    // Finite request deadlines drain work; dropping a caller never frees ring-visible memory.
+    while handlers.join_next().await.is_some() {}
+    ingress.shutdown().await;
+    drop(broker);
+    Arc::try_unwrap(engine)
+        .map_err(|_| io::Error::other("signer engine still referenced"))?
+        .shutdown()
+        .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn authentication_and_routes_fail_closed() {
+        let token = "a".repeat(43);
+        let request = |extra: &str, body: &str| {
+            format!("POST /v1/sign HTTP/1.1\r\nHost: signer\r\nAuthorization: Bearer {token}\r\noxcrawl-signing-key: key\r\nContent-Type: application/json\r\n{extra}\r\n{body}").into_bytes()
+        };
+        let body = r#"{"signature_base":"AA==","lease":null}"#;
+        assert!(decode(&request("", body), &token, "key").is_ok());
+        assert!(matches!(
+            decode(&request("", body), "wrong", "key"),
+            Err(401)
+        ));
+        assert!(matches!(
+            decode(&request("", body), &token, "other"),
+            Err(400)
+        ));
+        assert!(matches!(
+            decode(
+                &request("Authorization: Bearer other\r\n", body),
+                &token,
+                "key"
+            ),
+            Err(400)
+        ));
+        assert!(matches!(
+            decode(
+                &request("", r#"{"signature_base":"AA==","extra":true}"#),
+                &token,
+                "key"
+            ),
+            Err(400)
+        ));
+        assert!(matches!(
+            decode(b"GET /internal/signing HTTP/1.1\r\n\r\n", &token, "key"),
+            Err(404)
+        ));
+    }
+    #[test]
+    fn lease_identity_preserves_region_and_partition() {
+        let make = |region: &str| SigningLease {
+            crawl_id: format!("{region}~{}", uuid::Uuid::new_v4()),
+            item_id: uuid::Uuid::new_v4().to_string(),
+            token: uuid::Uuid::new_v4().to_string(),
+            partition: 255,
+        };
+        assert!(lease_item(make("ap-northeast-1"), "ap-northeast-1", false).is_ok());
+        assert!(lease_item(make("ap-southeast-1"), "ap-northeast-1", true).is_err());
+        let mut lease = make("ap-northeast-1");
+        lease.partition = 256;
+        assert!(lease_item(lease, "ap-northeast-1", true).is_err());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable loopback TiKV; OXCRAWL_TEST_TIKV_PD"]
+    async fn broker_persists_before_release_and_fences_stale_and_failed_archives() {
+        use crawl4rs_control::{ControlError, CrawlHeader, Frontier, TikvStore};
+        use crawl4rs_core::{CrawlError, FetchRequest, request_signing::*};
+        use std::sync::{
+            Mutex as StdMutex,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+        struct Signer {
+            key: Ed25519Signer,
+            bases: StdMutex<Vec<Vec<u8>>>,
+            calls: AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl RequestSigner for Signer {
+            fn key_id(&self) -> &str {
+                self.key.key_id()
+            }
+            fn identity(&self) -> &str {
+                self.key.identity()
+            }
+            fn public_key(&self) -> &[u8] {
+                self.key.public_key()
+            }
+            async fn sign(&self, bytes: Vec<u8>) -> Result<Vec<u8>, CrawlError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                self.bases.lock().unwrap().push(bytes.clone());
+                self.key.sign(bytes).await
+            }
+        }
+        struct NoAudit;
+        #[async_trait::async_trait]
+        impl RequestAudit for NoAudit {
+            async fn authorize(&self, _: RequestAuthorization) -> Result<(), CrawlError> {
+                Ok(())
+            }
+        }
+        #[derive(Default)]
+        struct Blobs {
+            fail: AtomicBool,
+            pause: AtomicBool,
+            reached: tokio::sync::Notify,
+            resume: tokio::sync::Notify,
+            records: StdMutex<Vec<Vec<u8>>>,
+        }
+        #[async_trait::async_trait]
+        impl BlobStore for Blobs {
+            async fn put(&self, _: &str, bytes: &[u8]) -> Result<(), ControlError> {
+                if self.fail.load(Ordering::SeqCst) {
+                    return Err(ControlError::msg("fixture archive failure"));
+                }
+                if self.pause.load(Ordering::SeqCst) {
+                    self.reached.notify_one();
+                    self.resume.notified().await;
+                }
+                self.records.lock().unwrap().push(bytes.to_vec());
+                Ok(())
+            }
+            async fn get(&self, _: &str) -> Result<Option<Vec<u8>>, ControlError> {
+                Ok(None)
+            }
+            async fn delete(&self, _: &str) -> Result<(), ControlError> {
+                unreachable!()
+            }
+        }
+        let pd = std::env::var("OXCRAWL_TEST_TIKV_PD").expect("isolated fixture PD");
+        assert!(pd.starts_with("127.0.0.1:"));
+        let store = Arc::new(TikvStore::connect(&pd).await.unwrap());
+        let crawl_id = uuid::Uuid::new_v4().to_string();
+        store
+            .insert(&CrawlHeader {
+                id: crawl_id.clone(),
+                tenant: "broker-test".into(),
+                status: "running".into(),
+                idempotency_key: None,
+                webhook_url: None,
+                payload_json: "{}".into(),
+                created_at: 0,
+                webhook_result: None,
+            })
+            .await
+            .unwrap();
+        let item = FrontierItem {
+            id: uuid::Uuid::new_v4().to_string(),
+            crawl_id: crawl_id.clone(),
+            shard: crawl4rs_control::partition_of("broker-fixture.test"),
+            host: "broker-fixture.test".into(),
+            url: "https://broker-fixture.test/".into(),
+            tenant: "broker-test".into(),
+            lease_token: String::new(),
+            attempt: 0,
+            depth: 0,
+            redelivered: 0,
+            lane: "http".into(),
+            page_execution: None,
+        };
+        store.enqueue(item.clone()).await.unwrap();
+        let first = store
+            .pull(&[item.shard], "http", 1)
+            .await
+            .unwrap()
+            .remove(0);
+        let signer = Arc::new(Signer {
+            key: Ed25519Signer::from_seed(
+                &[37; 32],
+                "broker-fixture-key".into(),
+                "https://crawler.example/".into(),
+            )
+            .unwrap(),
+            bases: StdMutex::new(Vec::new()),
+            calls: AtomicUsize::new(0),
+        });
+        let blobs = Arc::new(Blobs::default());
+        let broker = Broker {
+            signer: signer.clone(),
+            jobs: store.clone(),
+            blobs: blobs.clone(),
+            token: "t".repeat(43),
+            region: "ap-northeast-1".into(),
+            migration: true,
+            regional_rps: 32,
+            probes: Mutex::new((Instant::now(), 0)),
+        };
+        let context = SigningContext {
+            signer: signer.clone(),
+            audit: Arc::new(NoAudit),
+        };
+        let request = FetchRequest {
+            url: "https://example.com/private?token=must-not-persist".into(),
+            ..Default::default()
+        };
+        let wire = |bytes: Vec<u8>, item: &FrontierItem| {
+            let payload = serde_json::to_vec(&serde_json::json!({"signature_base":STANDARD.encode(bytes), "lease":SigningLease {
+                crawl_id:item.crawl_id.clone(), item_id:item.id.clone(), partition:item.shard, token:item.lease_token.clone(),
+            }})).unwrap();
+            let mut wire = format!("POST /v1/sign HTTP/1.1\r\nHost: broker\r\nContent-Type: application/json\r\nAuthorization: Bearer {}\r\noxcrawl-signing-key: {}\r\nContent-Length: {}\r\n\r\n",broker.token,signer.key_id(),payload.len()).into_bytes();
+            wire.extend(payload);
+            wire
+        };
+        context.prepare(request.clone()).await.unwrap();
+        let bytes = signer.bases.lock().unwrap().last().unwrap().clone();
+        let signature = broker.handle(wire(bytes.clone(), &first)).await.unwrap();
+        verify_raw_signature(signer.public_key(), &bytes, &signature).unwrap();
+        let stored = blobs.records.lock().unwrap();
+        assert_eq!(stored.len(), 1);
+        assert!(!String::from_utf8_lossy(&stored[0]).contains("must-not-persist"));
+        drop(stored);
+        let before = signer.calls.load(Ordering::SeqCst);
+        assert!(broker.handle(wire(bytes.clone(), &first)).await.is_err());
+        assert_eq!(
+            signer.calls.load(Ordering::SeqCst),
+            before,
+            "replay rejected before KMS"
+        );
+        let mut retry = first.clone();
+        retry.attempt += 1;
+        store.enqueue(retry).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let second = store
+            .pull(&[item.shard], "http", 1)
+            .await
+            .unwrap()
+            .remove(0);
+        context.prepare(request.clone()).await.unwrap();
+        let bytes = signer.bases.lock().unwrap().last().unwrap().clone();
+        let before = signer.calls.load(Ordering::SeqCst);
+        assert!(broker.handle(wire(bytes.clone(), &first)).await.is_err());
+        assert_eq!(
+            signer.calls.load(Ordering::SeqCst),
+            before,
+            "stale token rejected before KMS"
+        );
+        blobs.fail.store(true, Ordering::SeqCst);
+        assert!(
+            broker.handle(wire(bytes, &second)).await.is_err(),
+            "archive failure must not return signature"
+        );
+        let events = store.events_after(&crawl_id, 0).await.unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.kind == "request_authorized")
+                .count(),
+            1
+        );
+        // Lose ownership after KMS and during archive upload: no signature or event escapes.
+        blobs.fail.store(false, Ordering::SeqCst);
+        blobs.pause.store(true, Ordering::SeqCst);
+        context.prepare(request).await.unwrap();
+        let bytes = signer.bases.lock().unwrap().last().unwrap().clone();
+        let issuing = broker.handle(wire(bytes, &second));
+        let replace_delivery = async {
+            blobs.reached.notified().await;
+            let mut retry = second.clone();
+            retry.attempt += 1;
+            store.enqueue(retry).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(1100)).await;
+            let third = store
+                .pull(&[item.shard], "http", 1)
+                .await
+                .unwrap()
+                .remove(0);
+            blobs.resume.notify_one();
+            third
+        };
+        let (result, third) = tokio::join!(issuing, replace_delivery);
+        assert!(
+            result.is_err(),
+            "lease lost during archive must block signature release"
+        );
+        let events = store.events_after(&crawl_id, 0).await.unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.kind == "request_authorized")
+                .count(),
+            1
+        );
+        store.ack_item(&third).await.unwrap();
+        store.delete_crawl(&crawl_id).await.unwrap();
+    }
+}
