@@ -678,6 +678,9 @@ where
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CrawlerRunConfig {
+    /// Trusted gateway metadata; never copied from public page options.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub billing: Option<crate::publisher_billing::BillingBudget>,
     #[serde(skip)]
     pub execution: Option<std::sync::Arc<crate::ExecutionContext>>,
     pub content_purpose: crate::ContentPurpose,
@@ -849,6 +852,7 @@ pub struct CrawlerRunConfig {
 impl Default for CrawlerRunConfig {
     fn default() -> Self {
         Self {
+            billing: None,
             execution: None,
             cache_mode: CacheMode::Disabled,
             check_cache_freshness: false,
@@ -971,6 +975,9 @@ impl CrawlerRunConfig {
 impl CrawlerRunConfig {
     /// Shared by API admission, scheduling and direct SDK calls.
     pub fn validate(&self) -> Result<(), String> {
+        if let Some(budget) = &self.billing {
+            budget.validate().map_err(|e| e.to_string())?;
+        }
         if !matches!(self.cache_mode, CacheMode::Disabled | CacheMode::Bypass) {
             return Err(
                 "cache_mode: cached responses are forbidden; use disabled or bypass".into(),
@@ -1144,6 +1151,8 @@ impl CrawlerRunConfig {
 /// One HTTP round trip. Redirect following lives above the ring.
 #[derive(Debug, Clone)]
 pub struct FetchRequest {
+    /// Set only by browser interception for child requests.
+    pub signing_resource: bool,
     /// Internal signing context; never accepted from crawl API JSON.
     pub signing: Option<crate::request_signing::SigningContext>,
     /// Raw transports may follow redirects; policy-controlled callers handle each hop themselves.
@@ -1194,6 +1203,7 @@ pub struct FetchRequest {
 impl Default for FetchRequest {
     fn default() -> Self {
         Self {
+            signing_resource: false,
             signing: None,
             follow_redirects: true,
             network_policy: None,
@@ -1264,6 +1274,7 @@ impl FetchRequest {
             headers.push(("Cookie".into(), cookie));
         }
         Self {
+            signing_resource: false,
             signing: None,
             follow_redirects: true,
             network_policy: None,

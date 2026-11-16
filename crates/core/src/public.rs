@@ -42,6 +42,9 @@ pub struct PageCard {
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct PageDocument {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Object)]
+    pub billing: Option<crate::publisher_billing::PageBilling>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution: Option<crate::ExecutionReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(value_type = Object)]
@@ -143,6 +146,7 @@ impl PageDocument {
         };
         Self {
             policy: result.policy.clone(),
+            billing: None,
             execution: result.execution.clone(),
             card: PageCard::from_result(result),
             content_quality: result.content_quality.clone(),
