@@ -148,6 +148,17 @@ pub trait JobStore: Send + Sync {
         Err(ControlError::msg("regional billing validation unavailable"))
     }
 
+    async fn defer_origin_budget(&self, _origin: &str, _duration_ms: u64) -> Result<(), ControlError> {
+        Err(ControlError::msg("regional origin cooldown unavailable"))
+    }
+    async fn validate_origin_budget(&self, _rps_milli: u32) -> Result<(), ControlError> {
+        Err(ControlError::msg("regional origin budget configuration unavailable"))
+    }
+    /// Every wire attempt shares this fenced regional origin budget. A positive
+    /// return value is a wait hint and consumes no token.
+    async fn reserve_origin_budget(&self, _origin: &str, _rps_milli: u32, _min_spacing_ms: u64) -> Result<u64, ControlError> {
+        Err(ControlError::msg("regional origin budget unavailable"))
+    }
     /// Broker admission must consume an identity and budget in the same transaction as fencing.
     /// Non-regional stores cannot be used as a production signer authority.
     async fn reserve_request_signature(

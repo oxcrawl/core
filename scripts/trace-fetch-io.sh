@@ -10,7 +10,7 @@ strace -ff -yy -o "$trace_dir/trace" \
   cargo test --locked -p crawl4rs-fetch-uring --lib tests::http1_content_length -- --exact
 python3 - "$trace_dir" <<'PY'
 import pathlib, re, sys
-files = [p for p in pathlib.Path(sys.argv[1]).glob('trace.*') if 'PR_SET_NAME, "crawl4rs-uring-' in p.read_text()]
+files = [p for p in pathlib.Path(sys.argv[1]).glob('trace.*') if any(name in p.read_text() for name in ['PR_SET_NAME, "crawl4rs-uring-', 'PR_SET_NAME, "crawl4rs-dns-'])]
 if not files:
     raise SystemExit('no named io_uring shard trace found')
 for path in files:

@@ -1,159 +1,111 @@
-//! Resolve names with a UDP query to the system resolver.
-//!
-//! `getaddrinfo` walks nsswitch (`mdns4_minimal`, `resolve`, then `dns`) and
-//! can sit for hundreds of milliseconds, or several seconds, on a name that
-//! a recursive resolver answers immediately. Queries go to the system
-//! resolver and to public resolvers at once; the first answer is used.
-
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::OnceLock;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-
+//! One bounded system-resolver authority shared by URL validation and dialling.
+use std::{
+    collections::HashMap,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    sync::{Arc, Mutex, OnceLock},
+    time::{Duration, Instant},
+};
 const A: u16 = 1;
 const AAAA: u16 = 28;
-
+type Cached = Option<(Instant, Result<Vec<IpAddr>, String>)>;
+type Cell = Arc<tokio::sync::Mutex<Cached>>;
+struct Authority {
+    transport: Arc<crate::dns_ring::Resolver>,
+    cache: Mutex<HashMap<String, (Instant, Cell)>>,
+    admission: tokio::sync::Semaphore,
+}
+static AUTHORITY: OnceLock<Arc<Authority>> = OnceLock::new();
+static START: Mutex<()> = Mutex::new(());
+pub(crate) fn initialize() -> std::io::Result<()> {
+    let _lock = START.lock().unwrap();
+    if AUTHORITY.get().is_none() {
+        let authority = Arc::new(Authority {
+            transport: crate::dns_ring::Resolver::start()?,
+            cache: Mutex::new(HashMap::new()),
+            admission: tokio::sync::Semaphore::new(64),
+        });
+        let _ = AUTHORITY.set(authority.clone());
+        crawl4rs_core::install_name_resolver(authority);
+    }
+    Ok(())
+}
+pub(crate) fn rand_id() -> u16 {
+    let mut bytes = [0u8; 2];
+    rustls::crypto::aws_lc_rs::default_provider()
+        .secure_random
+        .fill(&mut bytes)
+        .expect("DNS random source");
+    u16::from_ne_bytes(bytes)
+}
+#[async_trait::async_trait]
+impl crawl4rs_core::NameResolver for Authority {
+    async fn resolve(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            return Ok(vec![SocketAddr::new(ip, port)]);
+        }
+        if host.len() > 253 {
+            return Err("DNS name exceeds bound".into());
+        }
+        let _permit = self
+            .admission
+            .try_acquire()
+            .map_err(|_| "DNS admission full")?;
+        let key = host.trim_end_matches('.').to_ascii_lowercase();
+        let cell = {
+            let mut cache = self.cache.lock().unwrap();
+            if !cache.contains_key(&key) && cache.len() >= 4096 {
+                let oldest = cache
+                    .iter()
+                    .filter(|(_, (_, c))| Arc::strong_count(c) == 1)
+                    .min_by_key(|(_, (at, _))| *at)
+                    .map(|(k, _)| k.clone())
+                    .ok_or("DNS cache admission full")?;
+                cache.remove(&oldest);
+            }
+            let entry = cache
+                .entry(key.clone())
+                .or_insert_with(|| (Instant::now(), Arc::new(tokio::sync::Mutex::new(None))));
+            entry.0 = Instant::now();
+            entry.1.clone()
+        };
+        let mut cached = cell.lock().await;
+        if let Some((expires, result)) = &*cached {
+            if *expires > Instant::now() {
+                return result.clone().map(|ips| {
+                    ips.into_iter()
+                        .map(|ip| SocketAddr::new(ip, port))
+                        .collect()
+                });
+            }
+        }
+        let (result, ttl) = match self.transport.lookup(&key).await {
+            Ok((ips, ttl)) if !ips.is_empty() => (Ok(ips), ttl.min(60)),
+            _ => (Err("system DNS resolution failed".to_string()), 1),
+        };
+        *cached = Some((
+            Instant::now() + Duration::from_secs(u64::from(ttl)),
+            result.clone(),
+        ));
+        result.map(|ips| {
+            ips.into_iter()
+                .map(|ip| SocketAddr::new(ip, port))
+                .collect()
+        })
+    }
+}
 pub async fn lookup(host: &str, port: u16) -> Option<Vec<SocketAddr>> {
     lookup_with(host, port, true).await
 }
-
-/// `public_resolvers` races 8.8.8.8, 1.1.1.1, and 223.5.5.5. Public fetches leave it
-/// off and drop any answer that is not a public address.
-pub async fn lookup_with(host: &str, port: u16, public_resolvers: bool) -> Option<Vec<SocketAddr>> {
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        let addr = SocketAddr::new(ip, port);
-        if !public_resolvers && !crawl4rs_core::socket_is_public(addr) {
-            return None;
-        }
-        return Some(vec![addr]);
-    }
-    let servers = nameservers(public_resolvers);
-    if servers.is_empty() {
+pub async fn lookup_with(host: &str, port: u16, allow_private: bool) -> Option<Vec<SocketAddr>> {
+    use crawl4rs_core::NameResolver;
+    let addrs = AUTHORITY.get()?.resolve(host, port).await.ok()?;
+    if !allow_private && addrs.iter().any(|a| !crawl4rs_core::socket_is_public(*a)) {
         return None;
     }
-    let sock = tokio::net::UdpSocket::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)))
-        .await
-        .ok()?;
-    let id_a = rand_id();
-    let id_aaaa = id_a ^ 0x00ff;
-    let query_a = message(id_a, host, A)?;
-    let query_aaaa = message(id_aaaa, host, AAAA)?;
-    for ns in &servers {
-        if ns.is_ipv4() {
-            let _ = sock.send_to(&query_a, *ns).await;
-            let _ = sock.send_to(&query_aaaa, *ns).await;
-        }
-    }
-
-    let mut addrs = Vec::new();
-    let mut saw_v4 = false;
-    let started = Instant::now();
-    let mut buf = [0u8; 1500];
-    while started.elapsed() < Duration::from_millis(400) {
-        let left = Duration::from_millis(400).saturating_sub(started.elapsed());
-        let wait = if saw_v4 {
-            left.min(Duration::from_millis(10))
-        } else {
-            left
-        };
-        if wait.is_zero() {
-            break;
-        }
-        let n = match tokio::time::timeout(wait, sock.recv_from(&mut buf)).await {
-            Ok(Ok((n, _))) => n,
-            _ => break,
-        };
-        let Some(ips) = parse_answers(&buf[..n], &[id_a, id_aaaa]) else {
-            continue;
-        };
-        for ip in ips {
-            if ip.is_ipv4() {
-                saw_v4 = true;
-            }
-            let addr = SocketAddr::new(ip, port);
-            if !addrs.contains(&addr) {
-                addrs.push(addr);
-            }
-        }
-        if saw_v4 && addrs.iter().any(|addr| addr.is_ipv6()) {
-            break;
-        }
-    }
-    // A v6-only answer blackholes on hosts where IPv6 is routed nowhere.
-    // The system resolver usually still has the A record.
-    if !addrs.iter().any(|addr| addr.is_ipv4()) {
-        let host_name = host.to_string();
-        let looked = tokio::time::timeout(
-            Duration::from_millis(800),
-            tokio::task::spawn_blocking(move || {
-                use std::net::ToSocketAddrs;
-                (host_name.as_str(), port).to_socket_addrs()
-            }),
-        )
-        .await;
-        if let Ok(Ok(Ok(found))) = looked {
-            for addr in found {
-                if !addrs.contains(&addr) {
-                    addrs.push(addr);
-                }
-            }
-        }
-    }
-    if !public_resolvers {
-        addrs.retain(|addr| crawl4rs_core::socket_is_public(*addr));
-    }
-    if addrs.is_empty() { None } else { Some(addrs) }
+    Some(addrs)
 }
 
-/// System resolver, then public resolvers when `public_resolvers` is set.
-/// The first answer wins. The local stub on this host often takes hundreds of
-/// milliseconds for a name `dig` would cache; 8.8.8.8 and 1.1.1.1 answer in a
-/// few milliseconds. Public crawls do not use those answers.
-fn nameservers(public_resolvers: bool) -> Vec<SocketAddr> {
-    let mut out = system_nameservers();
-    if public_resolvers {
-        for ip in ["8.8.8.8", "1.1.1.1", "223.5.5.5"] {
-            if let Ok(ip) = ip.parse::<IpAddr>() {
-                let addr = SocketAddr::new(ip, 53);
-                if !out.contains(&addr) {
-                    out.push(addr);
-                }
-            }
-        }
-    }
-    out
-}
-
-fn system_nameservers() -> Vec<SocketAddr> {
-    static NS: OnceLock<Vec<SocketAddr>> = OnceLock::new();
-    NS.get_or_init(|| {
-        let mut out = Vec::new();
-        if let Ok(text) = std::fs::read_to_string("/etc/resolv.conf") {
-            for line in text.lines() {
-                let Some(rest) = line.trim().strip_prefix("nameserver") else {
-                    continue;
-                };
-                if let Ok(ip) = rest.trim().parse::<IpAddr>() {
-                    let addr = SocketAddr::new(ip, 53);
-                    if !out.contains(&addr) {
-                        out.push(addr);
-                    }
-                }
-            }
-        }
-        out
-    })
-    .clone()
-}
-
-fn rand_id() -> u16 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.subsec_nanos() as u16)
-        .unwrap_or(1)
-        .max(1)
-}
-
-fn message(id: u16, host: &str, qtype: u16) -> Option<Vec<u8>> {
+pub(crate) fn message(id: u16, host: &str, qtype: u16) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(host.len() + 18);
     out.extend_from_slice(&id.to_be_bytes());
     out.extend_from_slice(&0x0100u16.to_be_bytes());
@@ -172,7 +124,11 @@ fn message(id: u16, host: &str, qtype: u16) -> Option<Vec<u8>> {
     Some(out)
 }
 
+#[cfg(test)]
 fn parse_answers(buf: &[u8], ids: &[u16]) -> Option<Vec<IpAddr>> {
+    answers_with_ttl(buf, ids).map(|(ips, _)| ips)
+}
+pub(crate) fn answers_with_ttl(buf: &[u8], ids: &[u16]) -> Option<(Vec<IpAddr>, u32)> {
     if buf.len() < 12 {
         return None;
     }
@@ -192,12 +148,14 @@ fn parse_answers(buf: &[u8], ids: &[u16]) -> Option<Vec<IpAddr>> {
         off = off.checked_add(4)?;
     }
     let mut out = Vec::new();
+    let mut ttl = 60u32;
     for _ in 0..answers {
         off = skip_name(buf, off)?;
         if off + 10 > buf.len() {
             return None;
         }
         let typ = u16::from_be_bytes([buf[off], buf[off + 1]]);
+        ttl = ttl.min(u32::from_be_bytes(buf[off + 4..off + 8].try_into().ok()?));
         let rdlen = u16::from_be_bytes([buf[off + 8], buf[off + 9]]) as usize;
         off += 10;
         if off + rdlen > buf.len() {
@@ -217,7 +175,7 @@ fn parse_answers(buf: &[u8], ids: &[u16]) -> Option<Vec<IpAddr>> {
         }
         off += rdlen;
     }
-    Some(out)
+    Some((out, ttl))
 }
 
 fn skip_name(buf: &[u8], mut off: usize) -> Option<usize> {

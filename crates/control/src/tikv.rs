@@ -365,6 +365,49 @@ impl JobStore for TikvStore {
             }
         })
     }
+    async fn defer_origin_budget(&self, origin: &str, duration_ms: u64) -> Result<(), ControlError> {
+        if crate::lease::active_item().is_none() {return Err(ControlError::msg("origin cooldown requires execution lease"));}
+        if origin.len()>512 || crawl4rs_core::origin(origin).map_err(|e|ControlError::msg(e.to_string()))? != origin {return Err(ControlError::msg("invalid origin"));}
+        let key = format!("c4/origin-budget-v1/{origin}");
+        state_txn!(self, txn, {
+            let bytes = txn.get_for_update(key.clone()).await.map_err(|e|ControlError::msg(e.to_string()))?.ok_or_else(||ControlError::msg("missing regional origin budget"))?;
+            let mut row: crawl4rs_core::OriginBudgetState = serde_json::from_slice(&bytes).map_err(|e|ControlError::msg(e.to_string()))?;
+            row.next_start_ms = row.next_start_ms.max(unix_ms().checked_add(duration_ms).ok_or_else(||ControlError::msg("origin cooldown overflow"))?);
+            row.tokens_milli=0;
+            txn_put(&mut txn,&key,&serde_json::to_vec(&row).map_err(|e|ControlError::msg(e.to_string()))?).await
+        })
+    }
+    async fn validate_origin_budget(&self, rps_milli: u32) -> Result<(), ControlError> {
+        if !(1..=1000).contains(&rps_milli) {return Err(ControlError::msg("invalid regional origin allocation"));}
+        state_txn!(self, txn, {
+            let key = "c4/origin-budget-config-v1";
+            if let Some(bytes) = txn.get_for_update(key.to_string()).await.map_err(|e|ControlError::msg(e.to_string()))? {
+                let actual: u32 = serde_json::from_slice(&bytes).map_err(|e|ControlError::msg(e.to_string()))?;
+                if actual != rps_milli {return Err(ControlError::msg("immutable regional origin allocation mismatch"));}
+            } else {
+                txn_put(&mut txn,key,&serde_json::to_vec(&rps_milli).map_err(|e|ControlError::msg(e.to_string()))?).await?;
+            }
+            Ok(())
+        })
+    }
+    async fn reserve_origin_budget(&self, origin: &str, rps_milli: u32, min_spacing_ms: u64) -> Result<u64, ControlError> {
+        let item = crate::lease::active_item().ok_or_else(|| ControlError::msg("origin budget requires an execution lease"))?;
+        if origin.len()>512 || crawl4rs_core::origin(origin).map_err(|e|ControlError::msg(e.to_string()))? != origin {
+            return Err(ControlError::msg("invalid budget origin"));
+        }
+        let key = format!("c4/origin-budget-v1/{origin}");
+        state_txn!(self, txn, {
+            let row = get_row(&mut txn, &item.crawl_id).await?.ok_or_else(||ControlError::msg("missing budget crawl"))?;
+            if row.status != "running" {return Err(ControlError::msg("crawl no longer running"));}
+            let configured = txn_get(&mut txn,"c4/origin-budget-config-v1").await?.ok_or_else(||ControlError::msg("regional origin budget not configured"))?;
+            if serde_json::from_slice::<u32>(&configured).map_err(|e|ControlError::msg(e.to_string()))? != rps_milli {return Err(ControlError::msg("regional origin allocation mismatch"));}
+            let prior = txn.get_for_update(key.clone()).await.map_err(|e|ControlError::msg(e.to_string()))?
+                .map(|bytes|serde_json::from_slice::<crawl4rs_core::OriginBudgetState>(&bytes)).transpose().map_err(|e|ControlError::msg(e.to_string()))?;
+            let (next,wait) = crawl4rs_core::OriginBudgetState::reserve(prior, unix_ms(), rps_milli, min_spacing_ms).map_err(ControlError::msg)?;
+            if wait == 0 {txn_put(&mut txn, &key, &serde_json::to_vec(&next).map_err(|e|ControlError::msg(e.to_string()))?).await?;}
+            Ok(wait)
+        })
+    }
     async fn reserve_request_signature(
         &self,
         request_id: &str,

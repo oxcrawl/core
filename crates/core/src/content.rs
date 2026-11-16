@@ -1145,3 +1145,54 @@ mod document_tests {
         assert!(error.contains("OCR unavailable"));
     }
 }
+
+/// Best-effort prefix decompression over in-memory slices, only on the CPU executor.
+/// Missing trailers are expected for a download prefix; final transport validation
+/// remains mandatory before any candidate can be published.
+pub(crate) fn decode_body_prefix(bytes: &[u8], coding: &str) -> Option<Vec<u8>> {
+    if bytes.len() > 65536 {
+        return None;
+    }
+    let mut decoded = Vec::new();
+    match coding.trim() {
+        "gzip" => {
+            let _ = flate2::read::GzDecoder::new(bytes)
+                .take(65536)
+                .read_to_end(&mut decoded);
+        }
+        "deflate" => {
+            let _ = flate2::read::ZlibDecoder::new(bytes)
+                .take(65536)
+                .read_to_end(&mut decoded);
+        }
+        "br" => {
+            let _ = brotli::Decompressor::new(bytes, 4096)
+                .take(65536)
+                .read_to_end(&mut decoded);
+        }
+        "zstd" => {
+            let _ = ruzstd::decoding::StreamingDecoder::new(bytes)
+                .ok()?
+                .take(65536)
+                .read_to_end(&mut decoded);
+        }
+        "" | "identity" => decoded.extend_from_slice(bytes),
+        _ => return None,
+    }
+    (!decoded.is_empty()).then_some(decoded)
+}
+
+#[cfg(test)]
+mod preview_decode_tests {
+    use super::*;
+    use std::io::Write;
+    #[test]
+    fn prefix_inflation_is_bounded_and_unknown_codings_are_skipped() {
+        let mut encoder=flate2::write::GzEncoder::new(Vec::new(),flate2::Compression::default());
+        encoder.write_all(&vec![b'x';256*1024]).unwrap();
+        let bytes=encoder.finish().unwrap();
+        assert_eq!(decode_body_prefix(&bytes,"gzip").unwrap().len(),65536);
+        assert!(decode_body_prefix(&bytes,"unknown").is_none());
+        assert!(decode_body_prefix(&vec![0;65537],"identity").is_none());
+    }
+}

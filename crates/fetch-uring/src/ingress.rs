@@ -82,7 +82,7 @@ fn complete(ring: &mut IoUring, entries: &[squeue::Entry]) -> i32 {
     result
 }
 
-fn operation(ring: &mut IoUring, entry: squeue::Entry) -> io::Result<i32> {
+pub(crate) fn operation(ring: &mut IoUring, entry: squeue::Entry) -> io::Result<i32> {
     let result = complete(ring, &[entry.user_data(1)]);
     if result < 0 {
         Err(io::Error::from_raw_os_error(-result))
@@ -91,7 +91,11 @@ fn operation(ring: &mut IoUring, entry: squeue::Entry) -> io::Result<i32> {
     }
 }
 
-fn timed(ring: &mut IoUring, entry: squeue::Entry, duration: Duration) -> io::Result<usize> {
+pub(crate) fn timed(
+    ring: &mut IoUring,
+    entry: squeue::Entry,
+    duration: Duration,
+) -> io::Result<usize> {
     let timeout = types::Timespec::from(duration.max(Duration::from_millis(1)));
     let result = complete(
         ring,

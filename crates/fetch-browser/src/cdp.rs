@@ -1342,7 +1342,7 @@ async fn read_cdp(socket: &mut PolicySocket) -> Result<Value, CrawlError> {
                             .merge(&crawl4rs_core::ContentSignals::parse(v));
                     }
                 }
-                policy.0.after(&url, status as u16, &headers, &[]);
+                policy.0.after_network(&url, status as u16, &headers, &[]).await?;
                 if crawl4rs_core::access_restriction_reason(status as u16, &headers, &[]).is_some()
                     || !policy.0.response_allowed(&headers)
                 {
@@ -1443,6 +1443,7 @@ async fn read_cdp(socket: &mut PolicySocket) -> Result<Value, CrawlError> {
                             })
                             .await?;
                             request.signing_resource = billing_resource;
+                            policy.0.acquire_origin(&url).await?;
                             let prepared = signing.prepare(request).await?;
                             let body = if has_body {
                                 Some(
@@ -1587,7 +1588,7 @@ async fn read_cdp(socket: &mut PolicySocket) -> Result<Value, CrawlError> {
             if let Some(policy) = &socket.policy {
                 policy
                     .0
-                    .after(&document.url, document.status, &document.headers, &bytes);
+                    .after_network(&document.url, document.status, &document.headers, &bytes).await?;
             }
             if crawl4rs_core::access_restriction_reason(document.status, &document.headers, &bytes)
                 .is_some()
