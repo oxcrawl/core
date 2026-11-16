@@ -119,6 +119,7 @@ fn lease_item(lease: SigningLease, region: &str, migration: bool) -> Result<Fron
         return Err(400);
     }
     Ok(FrontierItem {
+        logical_page_id: String::new(),
         id: lease.item_id,
         crawl_id: lease.crawl_id,
         shard: lease.partition,
@@ -180,6 +181,13 @@ impl Broker {
             crawl4rs_core::run_cpu(move || inspect_signature_base(&copy, &identity, &key_id, now))
                 .await
                 .map_err(|_| 400u16)?;
+        // The broker independently checks the signed billing against regional state.
+        if record.billing.is_none() {
+            return Err(403);
+        }
+        with_item_lease(item.clone(), self.jobs.validate_billing(&record))
+            .await
+            .map_err(|_| 403u16)?;
         with_item_lease(
             item.clone(),
             self.jobs.reserve_request_signature(
@@ -400,9 +408,20 @@ mod tests {
                 self.key.sign(bytes).await
             }
         }
-        struct NoAudit;
+        struct NoAudit(
+            crawl4rs_core::publisher_billing::BillingBudget,
+            crawl4rs_core::publisher_billing::PageBilling,
+        );
         #[async_trait::async_trait]
         impl RequestAudit for NoAudit {
+            async fn billing_for(
+                &self,
+                url: &str,
+                resource: bool,
+            ) -> Result<Option<crawl4rs_core::publisher_billing::BillingAuthorization>, CrawlError>
+            {
+                self.0.authorize(&self.1, url, resource).map(Some)
+            }
             async fn authorize(&self, _: RequestAuthorization) -> Result<(), CrawlError> {
                 Ok(())
             }
@@ -438,7 +457,15 @@ mod tests {
         let pd = std::env::var("OXCRAWL_TEST_TIKV_PD").expect("isolated fixture PD");
         assert!(pd.starts_with("127.0.0.1:"));
         let store = Arc::new(TikvStore::connect(&pd).await.unwrap());
-        let crawl_id = uuid::Uuid::new_v4().to_string();
+        let crawl_id = format!("ap-northeast-1~{}", uuid::Uuid::new_v4());
+        let budget = crawl4rs_core::publisher_billing::BillingBudget {
+            reservation: uuid::Uuid::new_v4().to_string(),
+            entrypoint: "fetch".into(),
+            monthly: 0,
+            purchased: 0,
+            bonus: 1,
+            prices: vec![],
+        };
         store
             .insert(&CrawlHeader {
                 id: crawl_id.clone(),
@@ -446,13 +473,14 @@ mod tests {
                 status: "running".into(),
                 idempotency_key: None,
                 webhook_url: None,
-                payload_json: "{}".into(),
+                payload_json: serde_json::json!({"config":{"billing":budget}}).to_string(),
                 created_at: 0,
                 webhook_result: None,
             })
             .await
             .unwrap();
         let item = FrontierItem {
+            logical_page_id: String::new(),
             id: uuid::Uuid::new_v4().to_string(),
             crawl_id: crawl_id.clone(),
             shard: crawl4rs_control::partition_of("broker-fixture.test"),
@@ -495,7 +523,13 @@ mod tests {
         };
         let context = SigningContext {
             signer: signer.clone(),
-            audit: Arc::new(NoAudit),
+            audit: Arc::new(NoAudit(
+                budget,
+                crawl4rs_control::with_item_lease(first.clone(), store.page_billing(&first.id))
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            )),
         };
         let request = FetchRequest {
             url: "https://example.com/private?token=must-not-persist".into(),
@@ -517,6 +551,31 @@ mod tests {
         assert_eq!(stored.len(), 1);
         assert!(!String::from_utf8_lossy(&stored[0]).contains("must-not-persist"));
         drop(stored);
+        struct IdentityOnly;
+        #[async_trait::async_trait]
+        impl RequestAudit for IdentityOnly {
+            async fn authorize(&self, _: RequestAuthorization) -> Result<(), CrawlError> {
+                Ok(())
+            }
+        }
+        SigningContext {
+            signer: signer.clone(),
+            audit: Arc::new(IdentityOnly),
+        }
+        .prepare(request.clone())
+        .await
+        .unwrap();
+        let old_base = signer.bases.lock().unwrap().last().unwrap().clone();
+        let old_calls = signer.calls.load(Ordering::SeqCst);
+        assert_eq!(
+            broker.handle(wire(old_base, &first)).await.unwrap_err(),
+            403
+        );
+        assert_eq!(
+            signer.calls.load(Ordering::SeqCst),
+            old_calls,
+            "v1 identity evidence cannot issue a new authorization"
+        );
         let before = signer.calls.load(Ordering::SeqCst);
         assert!(broker.handle(wire(bytes.clone(), &first)).await.is_err());
         assert_eq!(

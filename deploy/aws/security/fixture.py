@@ -27,7 +27,7 @@ for port in [8081,8082,8083,8084]:
  with urllib.request.urlopen(f'http://127.0.0.1:{port}/ready',timeout=5) as response:assert response.status==200
 for mode,label in [('http','http-one'),('http','http-two'),('browser','browser-one')]:
  body={'tenant':'security-isolation-canary-20261114','urls':['https://oxcrawl.com/health?security_fixture=MARKER&attempt='+label],
- 'config':{'fetch_mode':mode,'cache_mode':'bypass','page_timeout_ms':20000,'word_count_threshold':0,'check_robots_txt':True},
+ 'config':{'fetch_mode':mode,'cache_mode':'bypass','page_timeout_ms':20000,'word_count_threshold':0,'check_robots_txt':True,'billing':{'reservation':'security-MARKER-'+label,'entrypoint':'fetch','monthly':0,'purchased':0,'bonus':1,'prices':[]}},
  'idempotency_key':'security-isolation-MARKER-'+label,'webhook_url':None}
  result=request('/internal/crawl',body)
  rows.append({'mode':mode,'label':label,'crawl_id':result['crawl_id']})
@@ -42,14 +42,15 @@ PYHOST
 
 def collect():
     rows=load('owned-fixture-rows.json')
-    script=PREFIX+'\nrows='+repr(rows)+r'''
+    marker=load('fixture-marker.json')['marker']
+    script=PREFIX+'\nrows='+repr(rows)+'\nmarker='+repr(marker)+r'''
 out=[]
 for row in rows:
  path='/internal/crawls/'+row['crawl_id']
  out.append({**row,'status':request(path),'pages':request(path+'/pages'),'events':request(path+'/events')})
 web=subprocess.check_output(['docker','ps','-q','--filter','label=com.amazonaws.ecs.container-name=web'],text=True).split();assert len(web)==1
 raw=subprocess.check_output(['docker','exec',web[0],'cat','/var/log/nginx/core-security-fixture.log'],text=True)
-wire=[json.loads(line) for line in raw.splitlines() if line]
+wire=[row for line in raw.splitlines() if line for row in [json.loads(line)] if 'security_fixture='+marker in row.get('uri','')]
 assert len(wire)<=32
 import base64,zlib
 encoded=base64.b64encode(zlib.compress(json.dumps({'jobs':out,'wire':wire}).encode())).decode()

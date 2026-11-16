@@ -174,7 +174,8 @@ pub fn verify_request_receipt(
             .map(|(_, value)| value.trim_matches([' ', '\t']))
             .ok_or_else(error)
     };
-    if authorization.request_id != original.request_id
+    if authorization.billing != original.billing
+        || authorization.request_id != original.request_id
         || link.request_id != original.request_id
         || authorization.created != original.created
         || authorization.expires != original.expires
