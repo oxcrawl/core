@@ -1105,3 +1105,10 @@ pub fn meta_charset(body: &[u8]) -> Option<String> {
     }
     None
 }
+
+/// Internal bounded download snapshot; never an externally trusted page result.
+#[derive(Debug)]
+pub struct BodyPrefix {
+    pub page: FetchedPage,
+    pub encoded: bool,
+}

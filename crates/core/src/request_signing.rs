@@ -275,6 +275,8 @@ pub struct RequestAuthorization {
 }
 #[async_trait]
 pub trait RequestAudit: Send + Sync {
+    async fn preview(&self, _markdown: String, _title: String) -> Result<(), CrawlError> {Ok(())}
+
     async fn billing_for(
         &self,
         _url: &str,

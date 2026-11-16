@@ -10,7 +10,6 @@
   ],
   "unmigrated_transports": [
     "server ingress: axum uses tokio::net::TcpListener",
-    "DNS and public URL screening: Tokio UDP and blocking system resolver",
     "browser control: core-owned direct sockets, subprocess pipes and profile-file operations",
     "filesystem: local adapters and memory sampling"
   ],

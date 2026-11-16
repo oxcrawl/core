@@ -678,6 +678,13 @@ where
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CrawlerRunConfig {
+    #[serde(skip)]
+    pub body_prefix: Option<tokio::sync::mpsc::Sender<crate::BodyPrefix>>,
+
+    /// Emit bounded provisional text for an explicitly requested page stream.
+    #[serde(default)]
+    pub emit_preview: bool,
+
     /// Trusted gateway metadata; never copied from public page options.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub billing: Option<crate::publisher_billing::BillingBudget>,
@@ -852,6 +859,8 @@ pub struct CrawlerRunConfig {
 impl Default for CrawlerRunConfig {
     fn default() -> Self {
         Self {
+            body_prefix: None,
+            emit_preview: false,
             billing: None,
             execution: None,
             cache_mode: CacheMode::Disabled,
@@ -1151,6 +1160,10 @@ impl CrawlerRunConfig {
 /// One HTTP round trip. Redirect following lives above the ring.
 #[derive(Debug, Clone)]
 pub struct FetchRequest {
+    pub body_prefix: Option<tokio::sync::mpsc::Sender<crate::BodyPrefix>>,
+    /// Internal regional wire admission, never accepted from request JSON.
+    pub origin_budget: Option<crate::SharedOriginBudget>,
+    pub origin_spacing: Duration,
     /// Set only by browser interception for child requests.
     pub signing_resource: bool,
     /// Internal signing context; never accepted from crawl API JSON.
@@ -1204,6 +1217,9 @@ impl Default for FetchRequest {
     fn default() -> Self {
         Self {
             signing_resource: false,
+            body_prefix: None,
+            origin_budget: None,
+            origin_spacing: Duration::ZERO,
             signing: None,
             follow_redirects: true,
             network_policy: None,
@@ -1275,6 +1291,9 @@ impl FetchRequest {
         }
         Self {
             signing_resource: false,
+            body_prefix: cfg.body_prefix.clone(),
+            origin_budget: None,
+            origin_spacing: Duration::ZERO,
             signing: None,
             follow_redirects: true,
             network_policy: None,

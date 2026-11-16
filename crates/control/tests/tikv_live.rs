@@ -663,3 +663,32 @@ async fn publisher_billing_survives_handoff_and_fences_completion() {
     );
     store.delete_crawl(&crawl).await.unwrap();
 }
+
+#[tokio::test]
+#[ignore = "requires isolated local TiKV; uses OXCRAWL_TEST_TIKV_PD"]
+async fn regional_wire_budget_shares_burst_cooldown_and_fences_stale_workers() {
+    use crawl4rs_control::with_item_lease;
+    let pd = std::env::var("OXCRAWL_TEST_TIKV_PD").unwrap();
+    assert!(pd.starts_with("127.0.0.1:"));
+    let store=TikvStore::connect(&pd).await.unwrap();
+    let other=TikvStore::connect(&pd).await.unwrap();
+    store.validate_origin_budget(1000).await.unwrap();
+    assert!(other.validate_origin_budget(500).await.is_err());
+    let id=format!("budget-{}",uuid::Uuid::new_v4());
+    store.insert(&CrawlHeader {id:id.clone(),tenant:"budget-fixture".into(),status:"running".into(),idempotency_key:None,webhook_url:None,payload_json:"{}".into(),created_at:0,webhook_result:None}).await.unwrap();
+    let host=format!("{}.test",uuid::Uuid::new_v4());
+    let origin=format!("https://{host}");
+    let queued=FrontierItem {logical_page_id:String::new(),page_execution:None,id:uuid::Uuid::new_v4().to_string(),crawl_id:id.clone(),tenant:"budget-fixture".into(),url:origin.clone(),host:host.clone(),shard:partition_of(&host),attempt:0,depth:0,lane:"http".into(),redelivered:0,lease_token:String::new()};
+    store.enqueue(queued.clone()).await.unwrap();
+    let leased=store.pull(&[queued.shard],"http",1).await.unwrap().remove(0);
+    assert_eq!(with_item_lease(leased.clone(),store.reserve_origin_budget(&origin,1000,0)).await.unwrap(),0);
+    assert_eq!(with_item_lease(leased.clone(),other.reserve_origin_budget(&origin,1000,0)).await.unwrap(),0);
+    assert!(with_item_lease(leased.clone(),store.reserve_origin_budget(&origin,1000,0)).await.unwrap()>0);
+    with_item_lease(leased.clone(),other.defer_origin_budget(&origin,5000)).await.unwrap();
+    assert!(with_item_lease(leased.clone(),store.reserve_origin_budget(&origin,1000,0)).await.unwrap()>4000);
+    let mut stale=leased.clone();stale.lease_token=uuid::Uuid::new_v4().to_string();
+    assert!(with_item_lease(stale.clone(),other.reserve_origin_budget(&origin,1000,0)).await.is_err());
+    assert!(with_item_lease(stale,other.defer_origin_budget(&origin,60_000)).await.is_err());
+    store.ack_item(&leased).await.unwrap();
+    store.delete_crawl(&id).await.unwrap();
+}

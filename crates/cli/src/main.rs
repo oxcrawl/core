@@ -194,6 +194,11 @@ async fn main() {
         worker_role_from_env()
     };
     let crawler = if role == ProcessRole::Admit && distributed {
+        // Admission validates names through the same mandatory DNS ring authority.
+        let probe = crawl4rs::UringEngine::start(1, false)
+            .await
+            .expect("admission DNS ring capabilities");
+        probe.shutdown().await.expect("admission probe shutdown");
         Crawler::idle()
     } else {
         let mut opts = Options::default();
@@ -201,6 +206,35 @@ async fn main() {
         opts.local_browser = worker_role != WorkerRole::Http;
         Crawler::bootstrap_async(opts).await.expect("bootstrap")
     };
+    match env("ORIGIN_BURST").as_deref() {
+        Ok("2") if role != ProcessRole::Admit => {
+            if !distributed || crawler.signing_key_document().is_none() {
+                panic!("regional origin burst requires distributed signed execution");
+            }
+            let rate: u32 = env("ORIGIN_RPS_MILLI")
+                .expect("explicit regional origin allocation required")
+                .parse()
+                .expect("origin milli-rps integer");
+            let ceiling = Options::default().per_host_rps.min(1.0);
+            if !ceiling.is_finite() || ceiling <= 0.0 || f64::from(rate) > ceiling * 1000.0 {
+                panic!("regional origin allocation exceeds operator rate");
+            }
+            plane
+                .jobs
+                .validate_origin_budget(rate)
+                .await
+                .expect("regional origin allocation");
+            let limiter = crawl4rs_server::RegionalOriginLimiter::new(plane.jobs.clone(), rate)
+                .expect("origin allocation bound");
+            crawler
+                .pipeline()
+                .host_pace
+                .set_regional_limiter(Arc::new(limiter))
+                .expect("origin limiter installation");
+        }
+        Ok("0" | "2") | Err(std::env::VarError::NotPresent) => {}
+        _ => panic!("OXCRAWL_ORIGIN_BURST must be 0 or 2"),
+    }
     if worker_role == WorkerRole::Browser && role != ProcessRole::Admit {
         if let Err(err) = crawler.warm_browser().await {
             eprintln!("browser warmup failed: {err}");

@@ -75,6 +75,9 @@ pub trait CacheStore: Send + Sync {
 
 #[async_trait]
 pub trait RobotsPolicy: Send + Sync {
+    async fn min_interval(&self, _url: &str, _ua: &str) -> Duration {
+        Duration::ZERO
+    }
     async fn sitemaps(
         &self,
         _url: &str,
@@ -180,6 +183,7 @@ pub struct Pipeline {
 
 /// Per-host pause after HTTP 429 or 503. Normal requests do not wait.
 pub struct HostPace {
+    pub(crate) regional: std::sync::OnceLock<Arc<dyn crate::OriginLimiter>>,
     pub(crate) gates: tokio::sync::Mutex<
         std::collections::HashMap<String, Arc<tokio::sync::Mutex<std::time::Instant>>>,
     >,
@@ -194,8 +198,48 @@ pub(crate) struct HostDelay {
 }
 
 impl HostPace {
+    pub fn set_regional_limiter(
+        &self,
+        limiter: Arc<dyn crate::OriginLimiter>,
+    ) -> Result<(), &'static str> {
+        self.regional
+            .set(limiter)
+            .map_err(|_| "origin limiter already initialized")
+    }
+    pub async fn defer_regional(&self, url: &str) -> Result<(), crate::CrawlError> {
+        self.defer_regional_lease(
+            url,
+            crate::request_signing::current_request_audit().and_then(|a| a.signing_lease()),
+        )
+        .await
+    }
+    pub async fn defer_regional_lease(
+        &self,
+        url: &str,
+        lease: Option<crate::request_signing::SigningLease>,
+    ) -> Result<(), crate::CrawlError> {
+        let origin = crate::origin(url)?;
+        let remaining = self.remaining(&origin);
+        if !remaining.is_zero() {
+            if let Some(limiter) = self.regional.get() {
+                limiter.defer(&origin, remaining, lease).await?;
+            }
+        }
+        Ok(())
+    }
+    pub fn wire_budget(&self, min_spacing: Duration) -> Option<crate::SharedOriginBudget> {
+        self.regional
+            .get()
+            .map(|limiter| crate::SharedOriginBudget {
+                limiter: limiter.clone(),
+                lease: crate::request_signing::current_request_audit()
+                    .and_then(|a| a.signing_lease()),
+                min_spacing,
+            })
+    }
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
+            regional: std::sync::OnceLock::new(),
             gates: tokio::sync::Mutex::new(std::collections::HashMap::new()),
             inner: std::sync::Mutex::new(std::collections::HashMap::new()),
         })

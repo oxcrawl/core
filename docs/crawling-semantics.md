@@ -29,7 +29,9 @@ three per page) run concurrently within existing lane admission bounds. Writes
 finish before the page is published; a failed write never publishes success.
 Markdown-only requests do not download HTML. A complete bounded card can supply
 markdown directly from TiKV only when its length and content hash match the S3
-artifact reference; truncated cards still load the full object. S3 remains the
+artifact reference; truncated cards still load the full object. Markdown up to
+64KiB also retains an inline TiKV copy after its S3 write succeeds; larger
+bodies continue to use object references. S3 remains the
 durable artifact store, and no local result cache or alternate task truth is used.
 
 Page availability is checked every 50ms after each completed read; terminal
@@ -109,3 +111,79 @@ unavailable. Restore the previous gateway first if rolling back; retaining the
 new core is compatible with the previous gateway. Rolling back the gateway
 also restores its previous public input semantics. No state migration or
 production deployment is part of this change.
+
+## Provisional single-page previews
+
+`POST /v1/pages/stream` accepts the existing page request and returns SSE:
+`preview` contains `{ "markdown": "...", "title": "..." }` (up to 8000 Unicode
+characters); `complete` contains the existing public page response; `error`
+contains a safe error message. Preview text is provisional, not a successful
+page delivery. An optional bounded prefix is parsed on the CPU executor while HTTP/1 or HTTP/2
+is still downloading. Candidates are not exposed until the complete response
+passes access and content-use checks. Candidate work uses only immediately
+available CPU slots, at most 64KiB of encoded/decoded prefix and one queued
+snapshot per request; otherwise it is skipped. A later processed preview can
+replace the candidate before artifact persistence. Only full-retention, successful results emit previews.
+
+The stream reserves one page using the same single-page quota and credit hold
+as `/v1/pages`. Although its internal execution uses the explicit-URL frontier,
+it does not reserve a batch/crawl quota. Completion is emitted only after the
+page is durably published and the credit hold settles. A disconnected stream
+must not be transparently retried. Existing leased work may still finish, as
+with a disconnected synchronous page request. Existing cancellation fencing
+remains in force.
+
+The homepage uses the stream for Markdown requests, labels previews as still
+processing, and treats a missing completion frame as an error. HTML responses
+use the existing JSON endpoint. Missing stream endpoints (404/405) allow a
+single pre-admission compatibility fallback to JSON; errors after a stream
+starts never replay the crawl. Roll out core, then gateway, then frontend.
+
+Cross-process event availability is rechecked after at most 100ms of local
+notification waiting instead of waiting 15 seconds on a process-local notify.
+This trades more empty-event reads for earlier cross-replica delivery; verify
+TiKV load and first-preview/completion latency before production enablement.
+
+## Regional burst mode and DNS
+
+`OXCRAWL_ORIGIN_BURST=2` enables shared wire admission on distributed signed
+workers only. `OXCRAWL_ORIGIN_RPS_MILLI` is mandatory (1–1000, and no larger
+than the operator's configured rate). Every region must receive an explicit
+allocation; e.g. one active region may receive 1000, or two regions may receive
+500 each. Never assign the full global budget independently to both regions.
+The regional allocation is stored in TiKV and incompatible worker settings fail
+closed. Altering an existing allocation requires a separate drained migration.
+The default, unset or `0`, retains the legacy strict spacing policy.
+
+Wire admission uses a two-token regional bucket shared by robots, HTTP,
+redirects, retries and browser resources. Each mutation validates the current
+delivery lease and running crawl. Explicit publisher spacing is applied to the
+prior request, including a robots request that disclosed the rule. Access
+restriction and Retry-After cooldowns are persisted before proceeding, so they
+also constrain other replicas. Admission waits are bounded by the request's
+existing deadline and a 64-attempt contention cap. Signatures are prepared after
+budget waits so a long wait does not reuse an expired authorization.
+
+DNS validation and dialling share the runtime's process-lifetime ring authority:
+four ring workers, 64 admitted jobs, 4096 cache cells, 16 addresses per answer,
+and a 1.5-second query deadline. Only configured system resolvers are used;
+there is no system/blocking/Tokio fallback. UDP truncation uses bounded TCP DNS.
+Positive entries honor the smallest returned TTL, capped at 60 seconds; failures
+are cached for one second. Mixed public/private answers are rejected as a set.
+Caller cancellation cannot release worker-owned query buffers or job admission
+until the kernel operations drain. Missing DNS ring capabilities/configuration
+fail startup, including the admit process. The workers are bounded and retained
+for the process lifetime rather than recreated for individual requests.
+
+Frontend Performance entries `oxcrawl:first-preview` and
+`oxcrawl:complete-page` separately record the streamed request to each milestone;
+entries are replaced rather than accumulated and contain no URL or credentials.
+
+Deploy core/gateway compatibility first with burst mode disabled. Probe the
+actual deployment containers (including `probe-io` and DNS syscall fixtures),
+drain older network workers, then enable the same reviewed regional allocation
+on all network workers. Do not update the signer, data service, host, secret
+policy or cluster protocol for this feature. Roll back applications with burst
+mode disabled; retain the regional budget rows and prior task/image captures.
+Local tests and the one-second-vs-zero synthetic spacing check are not a fleet
+capacity claim or an Internet-site latency guarantee.
