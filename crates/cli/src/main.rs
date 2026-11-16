@@ -84,12 +84,13 @@ async fn main() {
         return;
     }
     if let Cmd::ProbeIo { sqpoll } = &command {
+        crawl4rs::initialize_memory_monitor().await.expect("memory sampler io_uring probe");
         let engine = crawl4rs::UringEngine::start(1, *sqpoll)
             .await
             .expect("io_uring probe");
         println!(
             "{}",
-            serde_json::json!({"scope": "ring capability probe only", "io_policy_scope": "core_owned_io", "third_party_io_certified": false, "capabilities": engine.capabilities(), "strict_process_ready": crawl4rs::validate_io_policy("strict").is_ok()})
+            serde_json::json!({"scope": "ring capability probe only", "memory_sampler_ready": true, "memory_sampling_backend": "io_uring", "io_policy_scope": "core_owned_io", "third_party_io_certified": false, "capabilities": engine.capabilities(), "strict_process_ready": crawl4rs::validate_io_policy("strict").is_ok()})
         );
         engine.shutdown().await.expect("ring shutdown");
         return;
@@ -126,6 +127,7 @@ async fn main() {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
     if let Cmd::SigningBroker { bind } = command {
+        crawl4rs::initialize_cpu().expect("signer CPU executor startup");
         if let Err(error) = crawl4rs_server::serve_signing_broker(bind).await {
             eprintln!("signing broker startup/service failure: {error}");
             std::process::exit(1);
@@ -159,6 +161,7 @@ async fn main() {
         | Cmd::SigningBroker { .. }
         | Cmd::ProbeSigningIo => unreachable!(),
     };
+    crawl4rs::initialize_cpu().expect("worker CPU executor startup");
     let token = env("INTERNAL_TOKEN").ok().filter(|value| !value.is_empty());
     if token.is_none() && !is_loopback(&bind) {
         eprintln!("set OXCRAWL_INTERNAL_TOKEN before binding the worker outside localhost");
