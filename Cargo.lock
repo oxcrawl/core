@@ -1021,6 +1021,7 @@ dependencies = [
  "der",
  "encoding_rs",
  "flate2",
+ "libc",
  "memchr",
  "pdf-extract",
  "pulldown-cmark",
@@ -1159,7 +1160,9 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "crawl4rs-core",
+ "io-uring",
  "libc",
+ "tempfile",
  "tokio",
  "tracing",
 ]
