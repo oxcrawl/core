@@ -10,7 +10,8 @@ python3 - <<'PYHOST'
 import hashlib,json,pathlib,subprocess
 _PATCH_FUNCTION_
 pause=PAUSE
-root=pathlib.Path('/var/lib/oxcrawl-security-backup/20261114')
+root=pathlib.Path(HOST_BACKUP_ROOT)
+if pause: root.mkdir(parents=True,exist_ok=False,mode=0o700)
 live=pathlib.Path('/etc/crawl4rs/nginx/default.conf.template')
 backup=root/'admission-template-before'
 container_backup=root/'admission-nginx-before'
@@ -47,7 +48,7 @@ if __name__=="__main__":
         save('fixture-marker.json',{'marker':secrets.token_hex(16)})
     marker=load('fixture-marker.json')['marker']
     name="admission-"+sys.argv[1]
-    script=SCRIPT.replace("PAUSE",str(pause)).replace("FIXTURE_MARKER",repr(marker)).replace("_PATCH_FUNCTION_",inspect.getsource(pause_template))
+    script=SCRIPT.replace("HOST_BACKUP_ROOT",repr("/var/lib/oxcrawl-security-backup/"+ROOT.name)).replace("PAUSE",str(pause)).replace("FIXTURE_MARKER",repr(marker)).replace("_PATCH_FUNCTION_",inspect.getsource(pause_template))
     c=ssm_start(SOURCE_INSTANCE,script,name)
     r=ssm_wait(SOURCE_INSTANCE,c,name,60)
     print(r['StandardOutputContent'].strip())
