@@ -4,6 +4,8 @@
 
 mod ebpf;
 mod memory;
+mod ring_sampler;
+pub use ring_sampler::{initialize as initialize_memory_monitor, prepare as start_memory_monitor};
 
 pub use ebpf::{EbpfProbe, try_load_probe};
 pub use memory::{AdaptiveMemory, MemorySnapshot, memory_pressure};

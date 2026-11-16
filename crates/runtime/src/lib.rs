@@ -31,7 +31,7 @@ use std::sync::Arc;
 use tokio::sync::mpsc::{self, Sender};
 
 pub use crawl4rs_core::*;
-pub use crawl4rs_observe::{memory_pressure, try_load_probe};
+pub use crawl4rs_observe::{initialize_memory_monitor, memory_pressure, try_load_probe};
 pub use crawl4rs_schedule::seed_sitemaps;
 
 pub struct Options {
@@ -131,12 +131,15 @@ impl Crawler {
     }
 
     pub async fn bootstrap_async(opts: Options) -> std::io::Result<Self> {
+        initialize_memory_monitor().await?;
         let mut engine = UringEngine::start(opts.shards, opts.sqpoll).await?;
         engine.set_capacity(opts.max_in_flight)?;
         Self::compose(opts, Arc::new(engine))
     }
 
     fn compose(mut opts: Options, engine: Arc<UringEngine>) -> std::io::Result<Self> {
+        crawl4rs_core::initialize_cpu()?;
+        crawl4rs_observe::start_memory_monitor()?;
         if opts.request_signer.is_none() {
             opts.request_signer = kms_signing::from_env(engine.clone())?;
             if opts.request_signer.is_none() {
