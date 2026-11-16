@@ -214,8 +214,11 @@ impl CrawlService {
         }
         cfg.validate()?;
         prepare_public(&mut cfg, tenant);
-        screen_public_url(url).await?;
         if self.frontier.is_distributed() {
+            // Admission screens the URL before enqueueing; do not resolve DNS twice
+            // on the synchronous page request path. Workers screen again at execution.
+            let started = Instant::now();
+            let include_html = cfg.include_raw_html;
             let timeout = Duration::from_millis(cfg.page_timeout_ms.saturating_add(15_000));
             let admitted = self
                 .admit(tenant, vec![url.to_string()], cfg, None, None)
@@ -225,9 +228,17 @@ impl CrawlService {
                     crawl_id
                 }
             };
-            let document = self.wait_page(&crawl_id, timeout).await?;
+            let admit_ms = started.elapsed().as_millis() as u64;
+            let waiting = Instant::now();
+            let outcome = self.wait_page(&crawl_id, timeout, include_html).await;
+            tracing::info!(%crawl_id, admit_ms,
+                wait_ms = waiting.elapsed().as_millis() as u64,
+                total_ms = started.elapsed().as_millis() as u64,
+                success = outcome.is_ok(), "synchronous page latency");
+            let document = outcome?;
             return Ok(FetchOutcome::Page(document));
         }
+        screen_public_url(url).await?;
         self.role.allows(&cfg, lane_of(&cfg))?;
         let browser = wants_browser(&cfg);
         let llm = matches!(cfg.extraction, crawl4rs_core::ExtractionMode::Llm { .. });
@@ -390,13 +401,23 @@ impl CrawlService {
     }
 
     pub async fn pages(&self, id: &str, after: i64, limit: i64) -> Result<Vec<StoredPage>, String> {
+        self.page_bodies(id, after, limit, true).await
+    }
+
+    async fn page_bodies(
+        &self,
+        id: &str,
+        after: i64,
+        limit: i64,
+        include_html: bool,
+    ) -> Result<Vec<StoredPage>, String> {
         let mut pages = self
             .jobs
             .list_pages(id, after, limit)
             .await
             .map_err(|err| err.to_string())?;
         for page in &mut pages {
-            self.hydrate_page_body(&mut page.body).await;
+            self.hydrate_page_body(&mut page.body, include_html).await;
         }
         Ok(pages)
     }
@@ -775,9 +796,6 @@ impl CrawlService {
         let Ok(spec) = serde_json::from_str::<CrawlSpec>(&header.payload_json) else {
             return self.fail_item(item, "crawl spec missing".to_string()).await;
         };
-        if let Err(err) = screen_public_url(&item.url).await {
-            return self.fail_item(item, err).await;
-        }
         let mut cfg = spec.config.clone();
         if let Some(report) = &item.page_execution {
             cfg.execution = Some(Arc::new(crawl4rs_core::ExecutionContext {
@@ -795,7 +813,13 @@ impl CrawlService {
         }
         let browser = wants_browser(&cfg);
         let llm = matches!(cfg.extraction, crawl4rs_core::ExtractionMode::Llm { .. });
+        // The public pipeline screens before any network access (including
+        // robots); repeating that DNS lookup here adds no safety.
+        let acquisition = Instant::now();
         let results = self.crawler.arun(&item.url, cfg.clone()).await;
+        tracing::info!(crawl_id = %item.crawl_id, item_id = %item.id,
+            lane = %item.lane, elapsed_ms = acquisition.elapsed().as_millis() as u64,
+            "page acquisition and processing latency");
         let result = results
             .into_iter()
             .next()
@@ -845,10 +869,6 @@ impl CrawlService {
             &result,
         )
         .await?;
-        if item.depth == 0 {
-            self.seed_sitemap(&item.crawl_id, &item.tenant, &item.url, &spec)
-                .await;
-        }
         if spec.delay_ms > 0 {
             tokio::time::sleep(Duration::from_millis(spec.delay_ms)).await;
         }
@@ -877,6 +897,13 @@ impl CrawlService {
                     }
                 }
             }
+        }
+        // Dispatch already-known links before potentially slow sitemap discovery.
+        // Keep the seed outstanding until discovery finishes so the crawl cannot
+        // complete early, and keep discovery inside this item's fenced lease.
+        if item.depth == 0 {
+            self.seed_sitemap(&item.crawl_id, &item.tenant, &item.url, &spec)
+                .await;
         }
         self.complete_item(&item.crawl_id, &item.id).await
     }
@@ -925,22 +952,40 @@ impl CrawlService {
             .collect()
     }
 
-    async fn wait_page(&self, crawl_id: &str, timeout: Duration) -> Result<PageDocument, String> {
-        let started = Instant::now();
-        loop {
-            if let Some(page) = self.pages(crawl_id, 0, 1).await?.into_iter().next() {
-                return serde_json::from_value(page.body).map_err(|err| err.to_string());
-            }
-            if let Some(header) = self.header(crawl_id).await? {
-                if header.status != "running" {
-                    return Err(format!("crawl {} produced no page", header.status));
+    async fn wait_page(
+        &self,
+        crawl_id: &str,
+        timeout: Duration,
+        include_html: bool,
+    ) -> Result<PageDocument, String> {
+        // Page visibility is latency-sensitive; terminal-state checks are not.
+        // Avoid an extra TiKV round trip on every 50ms page probe. The outer
+        // deadline also covers slow storage reads and body hydration.
+        let waiting = async {
+            let mut next_status = tokio::time::Instant::now();
+            loop {
+                if let Some(page) = self
+                    .page_bodies(crawl_id, 0, 1, include_html)
+                    .await?
+                    .into_iter()
+                    .next()
+                {
+                    return serde_json::from_value(page.body).map_err(|err| err.to_string());
                 }
+                if tokio::time::Instant::now() >= next_status {
+                    if let Some(header) = self.header(crawl_id).await? {
+                        if header.status != "running" {
+                            return Err(format!("crawl {} produced no page", header.status));
+                        }
+                    }
+                    next_status = tokio::time::Instant::now() + Duration::from_millis(500);
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            if started.elapsed() >= timeout {
-                return Err("timed out waiting for a fetch replica".into());
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        };
+        tokio::time::timeout(timeout, waiting)
+            .await
+            .map_err(|_| "timed out waiting for a fetch replica".to_string())?
     }
 
     /// Stores the page of one frontier item. Usage is counted once, even when the item runs twice.
@@ -953,6 +998,7 @@ impl CrawlService {
         llm: bool,
         result: &CrawlResult,
     ) -> Result<(), String> {
+        let started = Instant::now();
         let artifacts = self.store_artifacts(tenant, result).await?;
         let bytes: u64 = artifacts.iter().map(|artifact| artifact.bytes).sum();
         let document = PageDocument::from_result(result, artifacts);
@@ -962,6 +1008,9 @@ impl CrawlService {
         {
             self.observer.on_page(tenant, browser, llm, bytes);
         }
+        tracing::info!(%crawl_id, %item_id,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "page durable publication latency");
         Ok(())
     }
 
@@ -1020,17 +1069,12 @@ impl CrawlService {
         tenant: &str,
         document: &mut PageDocument,
     ) -> Result<(), String> {
+        let mut objects = Vec::with_capacity(3);
         if !document.markdown.is_empty() {
-            let bytes = document.markdown.as_bytes();
-            self.put_artifact(&mut document.artifacts, tenant, "markdown", bytes)
-                .await?;
-            document.markdown.clear();
+            objects.push(("markdown", document.markdown.as_bytes()));
         }
         if !document.html.is_empty() {
-            let bytes = document.html.as_bytes();
-            self.put_artifact(&mut document.artifacts, tenant, "cleaned", bytes)
-                .await?;
-            document.html.clear();
+            objects.push(("cleaned", document.html.as_bytes()));
         }
         if !document.raw_html.is_empty() {
             if !document
@@ -1038,16 +1082,18 @@ impl CrawlService {
                 .iter()
                 .any(|artifact| artifact.kind == "html")
             {
-                let bytes = document.raw_html.as_bytes();
-                self.put_artifact(&mut document.artifacts, tenant, "html", bytes)
-                    .await?;
+                objects.push(("html", document.raw_html.as_bytes()));
             }
-            document.raw_html.clear();
         }
+        let refs = self.store_artifact_set(tenant, objects).await?;
+        document.artifacts.extend(refs);
+        document.markdown.clear();
+        document.html.clear();
+        document.raw_html.clear();
         Ok(())
     }
 
-    async fn hydrate_page_body(&self, body: &mut Value) {
+    async fn hydrate_page_body(&self, body: &mut Value, include_html: bool) {
         let Some(map) = body.as_object_mut() else {
             return;
         };
@@ -1056,6 +1102,40 @@ impl CrawlService {
             .and_then(|value| value.as_array())
             .cloned()
             .unwrap_or_default();
+        // The bounded card often already contains the complete markdown in
+        // TiKV. Reuse it only when its byte length AND content hash match the
+        // durable object reference; a truncated preview is never a full body.
+        if map
+            .get("markdown")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .is_empty()
+        {
+            if let Some(preview) = map
+                .get("card")
+                .and_then(|card| card.get("markdown"))
+                .and_then(Value::as_str)
+            {
+                if !preview.is_empty() && preview.len() <= crawl4rs_core::CARD_MARKDOWN_CHARS * 4 {
+                    if let Some(key) = artifacts.iter().find_map(|artifact| {
+                        (artifact.get("kind")?.as_str()? == "markdown"
+                            && artifact.get("bytes")?.as_u64()? == preview.len() as u64)
+                            .then(|| artifact.get("key")?.as_str().map(str::to_string))?
+                    }) {
+                        let preview = preview.to_string();
+                        let verified = crawl4rs_core::run_cpu(move || {
+                            let digest = crawl4rs_core::object_key(preview.as_bytes());
+                            (key.rsplit_once('.').map(|(_, hash)| hash) == Some(digest.as_str()))
+                                .then_some(preview)
+                        })
+                        .await;
+                        if let Some(markdown) = verified {
+                            map.insert("markdown".into(), Value::String(markdown));
+                        }
+                    }
+                }
+            }
+        }
         let load = |kind: &str| -> Option<String> {
             artifacts.iter().find_map(|artifact| {
                 let artifact_kind = artifact.get("kind")?.as_str()?;
@@ -1065,46 +1145,38 @@ impl CrawlService {
                 artifact.get("key")?.as_str().map(str::to_string)
             })
         };
-        if map
-            .get("markdown")
-            .and_then(|value| value.as_str())
-            .unwrap_or("")
-            .is_empty()
-        {
-            if let Some(key) = load("markdown") {
-                if let Ok(Some(bytes)) = self.blobs.get(&key).await {
-                    if let Ok(text) = String::from_utf8(bytes) {
-                        map.insert("markdown".into(), Value::String(text));
-                    }
-                }
-            }
+        let objects: Vec<_> = [
+            ("markdown", "markdown"),
+            ("html", "cleaned"),
+            ("raw_html", "html"),
+        ]
+        .into_iter()
+        .filter(|(field, _)| include_html || *field == "markdown")
+        .filter(|(field, _)| {
+            map.get(*field)
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .is_empty()
+        })
+        .filter_map(|(field, kind)| load(kind).map(|key| (field, key)))
+        .collect();
+        let mut reads = Vec::with_capacity(objects.len());
+        for (field, key) in objects {
+            reads.push(async move {
+                let text = self
+                    .blobs
+                    .get(&key)
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|bytes| String::from_utf8(bytes).ok());
+                (field, text)
+            });
         }
-        if map
-            .get("html")
-            .and_then(|value| value.as_str())
-            .unwrap_or("")
-            .is_empty()
-        {
-            if let Some(key) = load("cleaned") {
-                if let Ok(Some(bytes)) = self.blobs.get(&key).await {
-                    if let Ok(text) = String::from_utf8(bytes) {
-                        map.insert("html".into(), Value::String(text));
-                    }
-                }
-            }
-        }
-        if map
-            .get("raw_html")
-            .and_then(|value| value.as_str())
-            .unwrap_or("")
-            .is_empty()
-        {
-            if let Some(key) = load("html") {
-                if let Ok(Some(bytes)) = self.blobs.get(&key).await {
-                    if let Ok(text) = String::from_utf8(bytes) {
-                        map.insert("raw_html".into(), Value::String(text));
-                    }
-                }
+        let loaded = futures_util::future::join_all(reads).await;
+        for (field, text) in loaded {
+            if let Some(text) = text {
+                map.insert(field.into(), Value::String(text));
             }
         }
     }
@@ -1233,23 +1305,40 @@ impl CrawlService {
         tenant: &str,
         result: &crawl4rs_core::CrawlResult,
     ) -> Result<Vec<ArtifactRef>, String> {
-        let mut refs = Vec::new();
+        let mut objects = Vec::with_capacity(4);
         if !result.html.is_empty() {
-            self.put_artifact(&mut refs, tenant, "html", result.html.as_bytes())
-                .await?;
+            objects.push(("html", result.html.as_bytes()));
         }
         if let Some(bytes) = &result.screenshot {
-            self.put_artifact(&mut refs, tenant, "screenshot", bytes)
-                .await?;
+            objects.push(("screenshot", bytes.as_slice()));
         }
         if let Some(bytes) = &result.pdf {
-            self.put_artifact(&mut refs, tenant, "pdf", bytes).await?;
+            objects.push(("pdf", bytes.as_slice()));
         }
         if let Some(mhtml) = &result.mhtml {
-            self.put_artifact(&mut refs, tenant, "mhtml", mhtml.as_bytes())
-                .await?;
+            objects.push(("mhtml", mhtml.as_bytes()));
         }
-        Ok(refs)
+        self.store_artifact_set(tenant, objects).await
+    }
+
+    /// Fixed fan-out per page, under the lane's existing admission bound. Drain
+    /// every started write even on failure; publish only after all writes succeed.
+    async fn store_artifact_set(
+        &self,
+        tenant: &str,
+        objects: Vec<(&'static str, &[u8])>,
+    ) -> Result<Vec<ArtifactRef>, String> {
+        assert!(objects.len() <= 4, "per-page artifact fan-out");
+        let mut pending = Vec::with_capacity(objects.len());
+        for (kind, bytes) in objects {
+            pending.push(async move {
+                let mut refs = Vec::with_capacity(1);
+                self.put_artifact(&mut refs, tenant, kind, bytes).await?;
+                Ok::<_, String>(refs.pop().expect("one artifact"))
+            });
+        }
+        let writes = futures_util::future::join_all(pending).await;
+        writes.into_iter().collect()
     }
 
     async fn put_artifact(
@@ -1673,7 +1762,161 @@ fn retryable(result: &CrawlResult, attempt: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use async_trait::async_trait;
     use crawl4rs_core::Link;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct DelayedBlobs {
+        objects: Mutex<HashMap<String, Vec<u8>>>,
+        completed: AtomicUsize,
+        reads: AtomicUsize,
+        fail: bool,
+    }
+
+    #[async_trait]
+    impl BlobStore for DelayedBlobs {
+        async fn put(&self, key: &str, bytes: &[u8]) -> Result<(), ControlError> {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            self.completed.fetch_add(1, Ordering::Relaxed);
+            if self.fail && bytes == b"fail" {
+                return Err(ControlError::msg("injected object failure"));
+            }
+            self.objects
+                .lock()
+                .unwrap()
+                .insert(key.into(), bytes.to_vec());
+            Ok(())
+        }
+
+        async fn get(&self, key: &str) -> Result<Option<Vec<u8>>, ControlError> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            Ok(self.objects.lock().unwrap().get(key).cloned())
+        }
+
+        async fn delete(&self, key: &str) -> Result<(), ControlError> {
+            self.objects.lock().unwrap().remove(key);
+            Ok(())
+        }
+    }
+
+    fn object_service(blobs: Arc<dyn BlobStore>) -> (tempfile::TempDir, CrawlService) {
+        let dir = tempfile::tempdir().unwrap();
+        let jobs = crawl4rs_control::SqliteJobs::open(dir.path().join("jobs.sqlite")).unwrap();
+        let service = CrawlService::new(
+            Arc::new(Crawler::from_pipeline(crate::tests::pipeline())),
+            Arc::new(jobs),
+            blobs,
+            Arc::new(crawl4rs_control::MemoryFrontier::new()),
+            WorkerRole::All,
+            None,
+        );
+        (dir, service)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn page_bodies_upload_and_hydrate_in_one_object_round_trip_each() {
+        let blobs = Arc::new(DelayedBlobs::default());
+        let (_dir, service) = object_service(blobs.clone());
+        let mut document = PageDocument::from_result(
+            &CrawlResult::failure("https://example.com/", "fixture"),
+            vec![],
+        );
+        document.markdown = "markdown body".into();
+        document.html = "cleaned body".into();
+        document.raw_html = "raw body".into();
+        let expected = serde_json::to_value(&document).unwrap();
+        let started = tokio::time::Instant::now();
+        service
+            .offload_page_bodies("tenant", &mut document)
+            .await
+            .unwrap();
+        assert_eq!(started.elapsed(), Duration::from_millis(100));
+        assert_eq!(blobs.completed.load(Ordering::Relaxed), 3);
+        assert!(
+            document.markdown.is_empty()
+                && document.html.is_empty()
+                && document.raw_html.is_empty()
+        );
+        let mut body = serde_json::to_value(document).unwrap();
+        let started = tokio::time::Instant::now();
+        service.hydrate_page_body(&mut body, true).await;
+        assert_eq!(started.elapsed(), Duration::from_millis(100));
+        for field in ["markdown", "html", "raw_html"] {
+            assert_eq!(body[field], expected[field]);
+        }
+        let mut markdown_only = body.clone();
+        for field in ["markdown", "html", "raw_html"] {
+            markdown_only[field] = json!("");
+        }
+        let reads = blobs.reads.load(Ordering::Relaxed);
+        service.hydrate_page_body(&mut markdown_only, false).await;
+        assert_eq!(blobs.reads.load(Ordering::Relaxed) - reads, 1);
+        assert_eq!(markdown_only["markdown"], expected["markdown"]);
+        assert_eq!(markdown_only["html"], "");
+        assert_eq!(markdown_only["raw_html"], "");
+        // Existing inline fields must not be replaced by an object read.
+        body["markdown"] = json!("inline");
+        service.hydrate_page_body(&mut body, true).await;
+        assert_eq!(body["markdown"], "inline");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_parallel_upload_drains_writes_and_does_not_clear_bodies() {
+        let blobs = Arc::new(DelayedBlobs {
+            fail: true,
+            ..Default::default()
+        });
+        let (_dir, service) = object_service(blobs.clone());
+        let mut document = PageDocument::from_result(
+            &CrawlResult::failure("https://example.com/", "fixture"),
+            vec![],
+        );
+        document.markdown = "fail".into();
+        document.html = "cleaned".into();
+        document.raw_html = "raw".into();
+        assert!(
+            service
+                .offload_page_bodies("tenant", &mut document)
+                .await
+                .is_err()
+        );
+        assert_eq!(blobs.completed.load(Ordering::Relaxed), 3);
+        assert_eq!(document.markdown, "fail");
+        assert_eq!(document.html, "cleaned");
+        assert_eq!(document.raw_html, "raw");
+        assert!(document.artifacts.is_empty());
+    }
+
+    #[tokio::test]
+    async fn verified_complete_card_avoids_object_read_but_truncated_card_does_not() {
+        let blobs = Arc::new(DelayedBlobs::default());
+        let (_dir, service) = object_service(blobs.clone());
+        let text = "完整正文 · complete body";
+        let refs = service
+            .store_artifact_set("tenant", vec![("markdown", text.as_bytes())])
+            .await
+            .unwrap();
+        let mut body = json!({"markdown": "", "card": {"markdown": text}, "artifacts": refs});
+        service.hydrate_page_body(&mut body, false).await;
+        assert_eq!(body["markdown"], text);
+        assert_eq!(blobs.reads.load(Ordering::Relaxed), 0);
+
+        // Truncation adds a three-byte ellipsis: a preview can have exactly
+        // the original byte length. Length alone must never authorize reuse.
+        let full = "x".repeat(crawl4rs_core::CARD_MARKDOWN_CHARS + 3);
+        let preview = format!("{}…", "x".repeat(crawl4rs_core::CARD_MARKDOWN_CHARS));
+        assert_eq!(full.len(), preview.len());
+        let refs = service
+            .store_artifact_set("tenant", vec![("markdown", full.as_bytes())])
+            .await
+            .unwrap();
+        let mut body = json!({"markdown": "", "card": {"markdown": preview}, "artifacts": refs});
+        service.hydrate_page_body(&mut body, false).await;
+        assert_eq!(body["markdown"], full);
+        assert_eq!(blobs.reads.load(Ordering::Relaxed), 1);
+    }
 
     #[test]
     fn scrape_cannot_expand_even_with_traversal_options() {
