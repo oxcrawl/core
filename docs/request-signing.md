@@ -252,3 +252,58 @@ backup, final evidence and rollback details. Maximum public-origin inventory is
 are bounded to 1,024 records and one regional attempt per minute, so sustained
 higher authorization rates can create an asynchronous proof backlog. This is not
 a 128-replica capacity certification.
+
+## Publisher billing profile (v2)
+
+New regional signed requests require gateway-created `config.billing`. Missing or
+conflicting context blocks signing. Offline v1 verification remains supported;
+v1 never authorizes a publisher payment. Unsigned local library use is unchanged,
+but the billing interface requires regional TiKV execution.
+
+V2 uses `oxcrawl-signature-version: 2`, tag `oxcrawl-request-v2`, and covers
+`oxcrawl-billing` immediately after `oxcrawl-signature-version`, before optional
+`content-type`. All other v1 fields, times, nonce and replay rules remain in force.
+The billing header is canonical standard-base64 encoded UTF-8 JSON, emitted in
+this order: `page`, `payment`, `price`, `resource`. `payment` explicitly declares
+`free` or `paid` and must agree with the funding source. The page object contains `page_id`, optional `crawl_id`,
+`reservation`, `entrypoint`, `funding`. Regional allocations always include the
+owning crawl ID, allowing synchronous clients to read its events/results. Funding is `monthly`, `purchased`, `bonus`
+or `free`; only monthly and purchased authorize publisher fees. `price` is null
+for free/bonus requests and resources. Otherwise it contains canonical HTTPS
+`origin`, `agreement`, `version`, three-letter `currency`, and integer minor-unit
+`amount`. `resource` is a boolean. Unknown fields and noncanonical encoding are
+rejected. The decoder caps encoded billing at 2048 bytes. No user identity, URL
+path, credentials or lease token is included.
+
+The trusted budget includes reserved monthly, purchased and bonus quantities and
+at most 128 distinct publisher prices. TiKV assigns a stable funding slot to each
+logical page under its delivery lease. HTTP retries and browser handoff retain
+that page and funding; each network authorization still gets a new request ID.
+The broker independently reads the allocation and budget and rejects changed
+funding, reservation, origin, agreement, version or amount before invoking KMS.
+An unknown paid main-request origin is rejected; resources have no independent
+publisher fee. Cross-origin main redirects need their own configured agreement.
+
+`PageDocument.billing` joins a result to its reservation and signed requests.
+`page_billing_completed` crawl events contain region, page, optional authorized
+price and the archived main-request reference. The event, persistent completion
+record (`c4/billing/completed/{crawl}/{page}`), and page are written atomically in
+one fenced TiKV transaction. A completion with a price requires a committed
+`request_authorized` for that main-request origin. Retrying publication does not
+create another completion. A page without an HTTP response has no publisher
+payable, even if a failed result is returned. An HTTP error response still counts
+as a returned result. Authorization is intent; only a matching completion creates
+a payable. This is an accrual ledger, not a wallet transfer or x402 integration.
+
+Completion records are retained when crawl result data is deleted. Do not delete
+financial records until they are reconciled and archived according to the
+operator's retention policy. Existing crawl events/results APIs expose joins;
+there is no public tenant-wide or publisher-wide financial lookup endpoint.
+
+Roll out only after preparing gateway schema backups and rollback: pause new
+admission, drain/reconcile old gateway holds and worker jobs, apply the gateway
+migration, install v2 gateway/worker/broker/verifiers, validate fixtures, then
+resume. A v2 budget must not be sent to an old worker (unknown config fields could
+be ignored). Rollback requires paused admission and draining v2 work before
+restoring old binaries; retain the additive financial columns and receipts.
+Neither this change nor tests apply production migrations or transfer funds.
