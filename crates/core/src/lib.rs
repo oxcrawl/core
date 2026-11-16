@@ -27,7 +27,7 @@ pub use content::{
     json_diff, line_diff, origin_of, passages, path_allowed, pdf_text, preview_crawl, similar_key,
     sniff_document,
 };
-pub use cpu::run as run_cpu;
+pub use cpu::{run as run_cpu, try_run as try_run_cpu};
 pub use error::CrawlError;
 pub use model::*;
 pub use pipeline::{decode_bytes, decode_page, header_fingerprint};
@@ -1333,3 +1333,6 @@ mod tests {
 }
 
 pub mod publisher_billing;
+
+mod origin_budget;
+pub use origin_budget::{OriginBudgetState, OriginLimiter, SharedOriginBudget};

@@ -6,6 +6,7 @@
 mod capabilities;
 pub use capabilities::RingCapabilities;
 mod dns;
+mod dns_ring;
 mod engine;
 mod h2;
 

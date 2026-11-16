@@ -159,7 +159,7 @@ impl Pipeline {
         }
         if let Some(page) = inline_page(url) {
             return self
-                .finish(url, cfg, page, started, CacheStatus::Bypassed)
+                .finish(url, cfg, page, started, CacheStatus::Bypassed, None)
                 .await;
         }
         let cache_key = crate::public::cache_key(&cfg.cache_scope, url);
@@ -257,7 +257,48 @@ impl Pipeline {
         if let Some(context) = &cfg.execution {
             context.report.lock().unwrap().acquisition = "running".into();
         }
-        let fetched = self.fetch_with_retries(url, cfg).await;
+        let (fetched, candidate) = if cfg.emit_preview
+            && cfg.effective_fetch_mode() == FetchMode::Http
+            && !cfg.redact_pii
+            && !cfg.check_prompt_injection
+            && !cfg.zero_data_retention
+        {
+            let (tx, mut rx) = mpsc::channel(1);
+            let mut options = cfg.clone();
+            options.body_prefix = Some(tx);
+            let fetch = self.fetch_with_retries(url, &options);
+            tokio::pin!(fetch);
+            tokio::select! {
+                result = &mut fetch => (result, None),
+                prefix = rx.recv() => {
+                    let processor = self.process.clone();
+                    let config = cfg.clone();
+                    let parse = async move {
+                        let prefix = prefix?;
+                        let policy = self.content_decision(&prefix.page.final_url,cfg,&prefix.page.headers).await.ok()?;
+                        if policy.saving_mode != crate::SavingMode::Full {return None;}
+                        crate::try_run_cpu(move || {
+                            let mut page = prefix.page;
+                            if prefix.encoded {
+                                page.body = crate::content::decode_body_prefix(&page.body,page.header("content-encoding").unwrap_or(""))?;
+                            }
+                            let prefix = page;
+                            let name = prefix.final_url.clone();
+                            let proof = prefix.body.clone();
+                            let (html, _) = decode_page(&prefix);
+                            let processed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(||processor.process(&page_with_text(&prefix,&html), &config))).ok()?;
+                            let markdown: String = processed.markdown.raw.chars().take(8000).collect();
+                            let title: String = processed.metadata.get("title").cloned().unwrap_or_default().chars().take(1024).collect();
+                            (!markdown.trim().is_empty()).then_some((name,markdown,title,proof))
+                        }).await.flatten()
+                    };
+                    let (result, preview) = tokio::join!(&mut fetch, parse);
+                    (result,preview)
+                }
+            }
+        } else {
+            (self.fetch_with_retries(url, cfg).await, None)
+        };
         let fetched = match fetched {
             Ok(page) if self.local_browser => self.recover_unusable(url, cfg, page).await,
             Ok(page) if escalate_without_local_browser(cfg, &page) => {
@@ -282,7 +323,7 @@ impl Pipeline {
 
         match fetched {
             Ok(page) => {
-                self.finish(url, cfg, page, started, CacheStatus::Miss)
+                self.finish(url, cfg, page, started, CacheStatus::Miss, candidate)
                     .await
             }
             Err(err) => {
@@ -621,12 +662,15 @@ impl Pipeline {
             .network_policy
             .as_ref()
             .ok_or_else(|| CrawlError::Other("network policy missing".into()))?;
-        let _lease = policy.0.before(&req.url).await?;
-        let result = self.http.fetch(req.clone()).await;
+        let lease = policy.0.before(&req.url).await?;
+        let mut request = req.clone();
+        request.origin_spacing = lease.min_spacing;
+        let result = self.http.fetch(request).await;
         if let Ok(page) = &result {
             policy
                 .0
-                .after(&req.url, page.status, &page.headers, &page.body);
+                .after_network(&req.url, page.status, &page.headers, &page.body)
+                .await?;
         }
         result
     }
@@ -638,6 +682,7 @@ impl Pipeline {
         page: FetchedPage,
         started: Instant,
         cache_status: CacheStatus,
+        candidate: Option<(String, String, String, Vec<u8>)>,
     ) -> CrawlResult {
         if let Some(reason) = access_restriction_reason(page.status, &page.headers, &page.body) {
             let mut result = CrawlResult::failure(
@@ -739,6 +784,21 @@ impl Pipeline {
                 return result;
             }
         };
+        if decision.saving_mode == crate::SavingMode::Full
+            && (200..300).contains(&page.status)
+            && block_reason(page.status, html.as_bytes()).is_none()
+            && access_restriction_reason(page.status, &page.headers, html.as_bytes()).is_none()
+        {
+            if let Some((name, markdown, title, proof)) = candidate {
+                if name == page.final_url && page.body.starts_with(&proof) {
+                    if let Some(audit) = crate::request_signing::current_request_audit() {
+                        if audit.preview(markdown, title).await.is_err() {
+                            return CrawlResult::failure(url, "preview publication failed");
+                        }
+                    }
+                }
+            }
+        }
         let process = Arc::clone(&self.process);
         let cfg_cpu = cfg.clone();
         let (html, processed, page) = crate::run_cpu(move || {
@@ -999,7 +1059,11 @@ impl HostPace {
             ));
         }
         tokio::time::sleep(wait).await;
-        *guard = Instant::now() + Duration::from_secs(1);
+        *guard = if self.regional.get().is_some() {
+            Instant::now()
+        } else {
+            Instant::now() + Duration::from_secs(1)
+        };
         Ok(guard)
     }
     pub fn robots_response(
@@ -1329,6 +1393,41 @@ fn xxhash_fallback(data: &[u8]) -> u64 {
 mod tests {
     use super::*;
     use std::time::UNIX_EPOCH;
+
+    #[tokio::test(start_paused = true)]
+    async fn regional_mode_removes_only_the_legacy_fixed_gap() {
+        struct Budget;
+        #[async_trait::async_trait]
+        impl crate::OriginLimiter for Budget {
+            async fn acquire(
+                &self,
+                _: &str,
+                _: Duration,
+                _: Option<crate::request_signing::SigningLease>,
+            ) -> Result<(), CrawlError> {
+                Ok(())
+            }
+            async fn defer(
+                &self,
+                _: &str,
+                _: Duration,
+                _: Option<crate::request_signing::SigningLease>,
+            ) -> Result<(), CrawlError> {
+                Ok(())
+            }
+        }
+        let legacy = HostPace::new();
+        drop(legacy.robots_slot("https://example.test/").await.unwrap());
+        let before = tokio::time::Instant::now();
+        drop(legacy.robots_slot("https://example.test/").await.unwrap());
+        assert!(before.elapsed() >= Duration::from_secs(1));
+        let regional = HostPace::new();
+        regional.set_regional_limiter(Arc::new(Budget)).unwrap();
+        let before = tokio::time::Instant::now();
+        drop(regional.robots_slot("https://example.test/").await.unwrap());
+        drop(regional.robots_slot("https://example.test/").await.unwrap());
+        assert_eq!(before.elapsed(), Duration::ZERO);
+    }
 
     #[test]
     fn retry_after_seconds_and_http_date_are_not_shortened() {
