@@ -70,9 +70,20 @@ mod tests {
 /// Region is embedded in the identifier; ingress must route existing work to it.
 pub fn regional_crawl_id() -> String {
     let uuid = uuid::Uuid::new_v4();
-    match std::env::var("OXCRAWL_CLUSTER_REGION") {
+    // ECS provides AWS_REGION even on explicitly retained migration-mode clusters.
+    // Preserve ownership for new work without rewriting the existing cluster contract.
+    let region = std::env::var("OXCRAWL_CLUSTER_REGION").or_else(|_| {
+        std::env::var("AWS_REGION").and_then(|region| {
+            if matches!(region.as_str(), "ap-northeast-1" | "ap-southeast-1") {
+                Ok(region)
+            } else {
+                Err(std::env::VarError::NotPresent)
+            }
+        })
+    });
+    match region {
         Ok(region) => format!("{region}~{uuid}"),
-        Err(_) => uuid.to_string(), // Only the explicitly selected migration mode uses legacy IDs.
+        Err(_) => uuid.to_string(), // Explicit local fixtures retain legacy IDs.
     }
 }
 

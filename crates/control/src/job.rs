@@ -134,6 +134,20 @@ pub struct AuditAnchorClaim {
 
 #[async_trait]
 pub trait JobStore: Send + Sync {
+    /// Allocate once under a delivery lease; unsupported stores fail closed.
+    async fn page_billing(
+        &self,
+        _page_id: &str,
+    ) -> Result<Option<crawl4rs_core::publisher_billing::PageBilling>, ControlError> {
+        Err(ControlError::msg("regional page billing unavailable"))
+    }
+    async fn validate_billing(
+        &self,
+        _record: &crawl4rs_core::request_signing::RequestAuthorization,
+    ) -> Result<(), ControlError> {
+        Err(ControlError::msg("regional billing validation unavailable"))
+    }
+
     /// Broker admission must consume an identity and budget in the same transaction as fencing.
     /// Non-regional stores cannot be used as a production signer authority.
     async fn reserve_request_signature(

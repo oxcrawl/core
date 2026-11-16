@@ -42,7 +42,7 @@ fn deployed_wire_signatures_and_timestamp_receipts_verify_offline() {
                 .starts_with("https://oxcrawl.com/health")
         );
         assert_eq!(row["cf_client"], "192.0.2.10");
-        let headers = [
+        let mut headers = [
             "signature",
             "signature-input",
             "content-digest",
@@ -53,6 +53,15 @@ fn deployed_wire_signatures_and_timestamp_receipts_verify_offline() {
         .into_iter()
         .map(|k| (k.to_string(), row[k].as_str().unwrap().to_string()))
         .collect::<Vec<_>>();
+        if row["oxcrawl-signature-version"] == "2" {
+            headers.push((
+                "oxcrawl-billing".into(),
+                row["oxcrawl-billing"]
+                    .as_str()
+                    .expect("v2 billing capture")
+                    .into(),
+            ));
+        }
         let method = row["method"].as_str().unwrap();
         let uri = row["uri"].as_str().unwrap();
         let identity = keys["identity"].as_str().unwrap();
