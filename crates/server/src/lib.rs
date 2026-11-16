@@ -349,7 +349,7 @@ mod tests {
         let _ = server.await;
     }
 
-    fn pipeline() -> Pipeline {
+    pub(super) fn pipeline() -> Pipeline {
         pipeline_over(Arc::new(EchoFetch))
     }
 
@@ -460,6 +460,80 @@ mod tests {
             FetchOutcome::Page(document) => assert!(document.card.success),
             FetchOutcome::Remote { peer } => panic!("page was redirected to {peer}"),
         }
+    }
+
+    #[tokio::test]
+    async fn discovered_links_are_queued_while_seed_sitemap_is_still_loading() {
+        struct GatedSite {
+            entered: tokio::sync::Notify,
+            release: tokio::sync::Notify,
+        }
+        #[async_trait]
+        impl Fetcher for GatedSite {
+            async fn fetch(&self, req: FetchRequest) -> Result<FetchedPage, CrawlError> {
+                let body = if req.url.ends_with("/sitemap.xml") {
+                    self.entered.notify_one();
+                    self.release.notified().await;
+                    "<urlset></urlset>"
+                } else {
+                    "<html><body><p>Readable article body.</p><a href='/linked'>Next</a></body></html>"
+                };
+                Ok(FetchedPage {
+                    final_url: req.url.clone(),
+                    url: req.url,
+                    status: 200,
+                    body: body.as_bytes().to_vec(),
+                    ..Default::default()
+                })
+            }
+        }
+        let site = Arc::new(GatedSite {
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let frontier = Arc::new(crawl4rs_control::MemoryFrontier::cluster());
+        let service = Arc::new(CrawlService::new(
+            Arc::new(Crawler::from_pipeline(pipeline_over(site.clone()))),
+            Arc::new(crawl4rs_control::SqliteJobs::open(dir.path().join("jobs.sqlite")).unwrap()),
+            Arc::new(crawl4rs_control::DirBlob::open(dir.path().join("objects")).unwrap()),
+            frontier.clone(),
+            WorkerRole::Http,
+            None,
+        ));
+        let outcome = service
+            .crawl(
+                "tenant",
+                "https://93.184.216.34/".into(),
+                CrawlerRunConfig::default(),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let id = match outcome {
+            crate::service::AdmitOutcome::Created { crawl_id } => crawl_id,
+            other => panic!("unexpected admission: {other:?}"),
+        };
+        let parts = service.frontier.claim("fetch", "http").await.unwrap();
+        let draining = {
+            let service = service.clone();
+            let parts = parts.clone();
+            tokio::spawn(async move { service.drain_once(&parts, "http").await })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), site.entered.notified())
+            .await
+            .unwrap();
+        let children = service.frontier.pull(&parts, "http", 8).await.unwrap();
+        assert_eq!(children.len(), 1);
+        assert_eq!(children[0].url, "https://93.184.216.34/linked");
+        assert_eq!(
+            service.header(&id).await.unwrap().unwrap().status,
+            "running"
+        );
+        site.release.notify_one();
+        assert!(draining.await.unwrap());
+        assert_eq!(service.progress(&id).await.unwrap().unwrap().remaining, 1);
     }
 
     /// Answers at once, except `/slow`, which takes `slow` to respond.

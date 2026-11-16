@@ -20,6 +20,30 @@ and returning links do not by themselves make an operation a crawl.
   implementation is limited to those sources; it does not promise a complete
   site inventory or Firecrawl's search index coverage.
 
+## Synchronous page latency
+
+Single-page requests return the document, not an admission receipt. Distributed
+requests retain the regional frontier and fenced durable publication path.
+Independent artifact uploads (at most four per group) and body reads (at most
+three per page) run concurrently within existing lane admission bounds. Writes
+finish before the page is published; a failed write never publishes success.
+Markdown-only requests do not download HTML. A complete bounded card can supply
+markdown directly from TiKV only when its length and content hash match the S3
+artifact reference; truncated cards still load the full object. S3 remains the
+durable artifact store, and no local result cache or alternate task truth is used.
+
+Page availability is checked every 50ms after each completed read; terminal
+status is checked at most every 500ms after each completed status read. The wait
+deadline includes storage reads and body hydration. Structured logs correlate
+`synchronous page latency` (admission, wait, total), `page acquisition and
+processing latency`, and `page durable publication latency` by crawl ID.
+These timings must be measured in the deployment environment before claiming
+an end-to-end latency or replica-capacity improvement.
+
+Recursive workers enqueue links from a completed page before waiting for seed
+sitemap discovery. The seed stays outstanding and lease-fenced until discovery
+finishes, so parallel child execution cannot finish the crawl prematurely.
+
 ## Compatibility
 
 `admit` and `/internal/crawls` retain legacy config-driven dispatch: `batch=true`
