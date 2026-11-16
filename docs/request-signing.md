@@ -307,3 +307,8 @@ resume. A v2 budget must not be sent to an old worker (unknown config fields cou
 be ignored). Rollback requires paused admission and draining v2 work before
 restoring old binaries; retain the additive financial columns and receipts.
 Neither this change nor tests apply production migrations or transfer funds.
+
+Regional page billing rejects unowned legacy UUID crawl IDs. New ECS work uses
+the configured cluster region or supported container `AWS_REGION` for owning IDs;
+this does not rewrite the existing TiKV cluster contract. Drain existing legacy
+work before enabling v2; never relabel or replay it across regions.
