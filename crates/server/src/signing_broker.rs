@@ -457,7 +457,7 @@ mod tests {
         let pd = std::env::var("OXCRAWL_TEST_TIKV_PD").expect("isolated fixture PD");
         assert!(pd.starts_with("127.0.0.1:"));
         let store = Arc::new(TikvStore::connect(&pd).await.unwrap());
-        let crawl_id = uuid::Uuid::new_v4().to_string();
+        let crawl_id = format!("ap-northeast-1~{}", uuid::Uuid::new_v4());
         let budget = crawl4rs_core::publisher_billing::BillingBudget {
             reservation: uuid::Uuid::new_v4().to_string(),
             entrypoint: "fetch".into(),
