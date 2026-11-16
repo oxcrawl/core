@@ -394,7 +394,7 @@ async fn authorize(
         .and_then(|path| path.split('/').next())
     {
         if let Some(owner) = crawl4rs_control::crawl_owner(id) {
-            if std::env::var("OXCRAWL_CLUSTER_REGION").ok().as_deref() != Some(owner) {
+            if crawl4rs_control::configured_region().as_deref() != Some(owner) {
                 let mut response = (
                     StatusCode::CONFLICT,
                     Json(serde_json::json!({"error": "wrong_region", "region": owner})),
@@ -598,8 +598,10 @@ async fn events(
             .is_some_and(|header| header.status == "running");
         if running {
             let _ = tokio::time::timeout(
-                std::time::Duration::from_millis(100), state.service.wait(&id),
-            ).await;
+                std::time::Duration::from_millis(100),
+                state.service.wait(&id),
+            )
+            .await;
             events = state
                 .service
                 .events_after(&id, query.after)
