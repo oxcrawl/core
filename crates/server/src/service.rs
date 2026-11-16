@@ -873,7 +873,7 @@ impl CrawlService {
         if cfg.emit_preview && result.success && result.policy.as_ref().is_some_and(|p| p.saving_mode == crawl4rs_core::SavingMode::Full) {
             let card = crawl4rs_core::PageCard::from_result(&result);
             if !card.markdown.is_empty() {
-                self.jobs.append_event(&item.crawl_id, "preview", &json!({"markdown": card.markdown, "title": card.title})).await.map_err(|e| e.to_string())?;
+                self.jobs.append_event(&item.crawl_id, "preview", &json!({"markdown": card.markdown, "title": card.title.chars().take(1024).collect::<String>()})).await.map_err(|e| e.to_string())?;
                 self.kick(&item.crawl_id);
             }
         }
