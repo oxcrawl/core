@@ -28,6 +28,18 @@ pub async fn run<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -
         .acquire_owned()
         .await
         .expect("parse semaphore is open");
+    execute(permit, work).await
+}
+
+/// Optional preview work never queues ahead of required parsing.
+pub async fn try_run<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    let permit = slots().clone().try_acquire_owned().ok()?;
+    Some(execute(permit, work).await)
+}
+async fn execute<T: Send + 'static>(
+    permit: tokio::sync::OwnedSemaphorePermit,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> T {
     let joined = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         work()

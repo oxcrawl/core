@@ -19,7 +19,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::SocketAddr;
 use std::os::fd::{AsRawFd, IntoRawFd, RawFd};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{self, Receiver, Sender};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
@@ -94,6 +94,7 @@ impl Reply {
 }
 
 struct Job {
+    body_prefix: Option<mpsc::Sender<crawl4rs_core::BodyPrefix>>,
     url: Url,
     addrs: Vec<SocketAddr>,
     ua: String,
@@ -113,6 +114,7 @@ struct Job {
 }
 
 struct H2Live {
+    body_prefix: Option<mpsc::Sender<crawl4rs_core::BodyPrefix>>,
     id: u32,
     url: Url,
     reply: Reply,
@@ -131,6 +133,7 @@ struct Pooled {
 }
 
 struct Conn {
+    body_prefix: Option<mpsc::Sender<crawl4rs_core::BodyPrefix>>,
     generation: u16,
     fd: RawFd,
     alt_fd: RawFd,
@@ -249,47 +252,22 @@ struct ShardHandle {
     join: Option<std::thread::JoinHandle<()>>,
 }
 
-pub struct DnsCache {
-    inner: Mutex<HashMap<String, (Instant, Vec<SocketAddr>)>>,
-}
+pub struct DnsCache;
 
 impl DnsCache {
     pub fn new() -> Self {
-        Self {
-            inner: Mutex::new(HashMap::new()),
-        }
+        Self
     }
 
     pub async fn resolve(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>, CrawlError> {
-        let key = format!("{host}:{port}");
-        if let Some((at, addrs)) = self.inner.lock().unwrap().get(&key) {
-            if at.elapsed() < Duration::from_secs(300) && !addrs.is_empty() {
-                return Ok(addrs.clone());
-            }
-        }
-        let addrs = if let Some(addrs) = crate::dns::lookup(host, port).await {
-            addrs
-        } else {
-            tokio::net::lookup_host((host, port))
-                .await
-                .map_err(|err| CrawlError::fetch(err.to_string()))?
-                .collect()
-        };
+        let addrs = crate::dns::lookup(host, port)
+            .await
+            .ok_or_else(|| CrawlError::fetch("system DNS resolution failed"))?;
         if addrs.is_empty() {
             return Err(CrawlError::fetch(format!(
                 "dns returned no addresses for {host}"
             )));
         }
-        let mut cache = self.inner.lock().unwrap();
-        if cache.len() >= 4096 {
-            cache.retain(|_, (at, _)| at.elapsed() < Duration::from_secs(300));
-            if cache.len() >= 4096 {
-                if let Some(key) = cache.keys().next().cloned() {
-                    cache.remove(&key);
-                }
-            }
-        }
-        cache.insert(key, (Instant::now(), addrs.clone()));
         Ok(addrs)
     }
 
@@ -307,17 +285,9 @@ impl DnsCache {
             }
             return Ok(vec![addr]);
         }
-        let mut addrs = crate::dns::lookup_with(host, port, false)
+        let addrs = crate::dns::lookup_with(host, port, false)
             .await
             .unwrap_or_default();
-        if addrs.is_empty() {
-            let looked = tokio::net::lookup_host((host, port))
-                .await
-                .map_err(|err| CrawlError::fetch(err.to_string()))?;
-            addrs = looked
-                .filter(|addr| crawl4rs_core::socket_is_public(*addr))
-                .collect();
-        }
         if addrs.is_empty() {
             return Err(CrawlError::fetch(format!(
                 "dns returned no public addresses for {host}"
@@ -356,6 +326,7 @@ impl UringEngine {
     }
 
     pub fn spawn_with_tls(shards: usize, sqpoll: bool, tls: Arc<ClientConfig>) -> io::Result<Self> {
+        crate::dns::initialize()?;
         if shards == 0 || shards > 64 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -607,6 +578,18 @@ impl UringEngine {
         addrs: Vec<SocketAddr>,
     ) -> Result<FetchedPage, CrawlError> {
         let deadline = tokio::time::Instant::now() + req.timeout;
+        if let Some(budget) = &req.origin_budget {
+            tokio::time::timeout_at(
+                deadline,
+                budget.limiter.acquire(
+                    &url.origin().ascii_serialization(),
+                    budget.min_spacing,
+                    budget.lease.clone(),
+                ),
+            )
+            .await
+            .map_err(|_| CrawlError::PolicyDenied("regional origin budget deadline".into()))??;
+        }
         // Signer RPCs use the same ring. Never hold a ring permit while awaiting a signer:
         // otherwise a full set of signed requests would deadlock its own signer RPCs.
         let _signing_permit = if req.signing.is_some() {
@@ -640,6 +623,7 @@ impl UringEngine {
             deadline
         };
         let job = Job {
+            body_prefix: req.body_prefix.clone(),
             url,
             addrs,
             ua: req.user_agent.clone(),
@@ -1077,6 +1061,7 @@ fn start_job(shard: &mut Shard, job: Job) -> io::Result<()> {
     if let Some(mut pooled) = shard.pool.get_mut(&host_key).and_then(|v| v.pop()) {
         let slot = alloc_slot(shard);
         let conn = Conn {
+            body_prefix: job.body_prefix.clone(),
             generation: bump_generation(shard, slot),
             fd: pooled.fd,
             alt_fd: -1,
@@ -1160,6 +1145,7 @@ fn start_job(shard: &mut Shard, job: Job) -> io::Result<()> {
     let second = job.addrs.get(1).copied();
     let slot = alloc_slot(shard);
     let mut conn = Conn {
+        body_prefix: job.body_prefix.clone(),
         generation: bump_generation(shard, slot),
         fd,
         alt_fd: -1,
@@ -1800,7 +1786,14 @@ fn attach_h2(shard: &mut Shard, slot: u32, job: Job) {
     *shard.host_inflight.entry(host_key).or_insert(0) += 1;
     let opened = if open_now {
         let conn = shard.conns[slot as usize].as_mut().unwrap();
-        open_h2_stream(conn, job.url, job.ua, job.headers, Some(job.reply))
+        open_h2_stream(
+            conn,
+            job.url,
+            job.ua,
+            job.headers,
+            Some(job.reply),
+            job.body_prefix,
+        )
     } else {
         shard.conns[slot as usize]
             .as_mut()
@@ -1830,6 +1823,7 @@ fn open_h2_stream(
     ua: String,
     extra: Vec<(String, String)>,
     reply: Option<Reply>,
+    body_prefix: Option<mpsc::Sender<crawl4rs_core::BodyPrefix>>,
 ) -> Result<(), String> {
     crawl4rs_core::request_signing::check_send_window(&extra).map_err(|e| e.to_string())?;
     if conn.h2.is_none() {
@@ -1845,7 +1839,12 @@ fn open_h2_stream(
     }
     let id = conn.h2.as_ref().unwrap().opened_stream();
     if let Some(reply) = reply {
-        conn.h2_live.push(H2Live { id, url, reply });
+        conn.h2_live.push(H2Live {
+            id,
+            url,
+            reply,
+            body_prefix,
+        });
     }
     queue_app(conn, &bytes)
 }
@@ -1909,7 +1908,14 @@ fn flush_h2_queue(shard: &mut Shard, slot: u32) {
             let Some(job) = conn.h2_queue.pop() else {
                 return;
             };
-            open_h2_stream(conn, job.url, job.ua, job.headers, Some(job.reply))
+            open_h2_stream(
+                conn,
+                job.url,
+                job.ua,
+                job.headers,
+                Some(job.reply),
+                job.body_prefix,
+            )
         };
         if let Err(err) = opened {
             fail(shard, slot, io::Error::other(err));
@@ -1930,7 +1936,8 @@ fn begin_request(conn: &mut Conn) -> Result<(), String> {
         let url = conn.url.clone();
         let ua = conn.ua.clone();
         let extra = conn.extra.clone();
-        return open_h2_stream(conn, url, ua, extra, reply);
+        let prefix = conn.body_prefix.take();
+        return open_h2_stream(conn, url, ua, extra, reply, prefix);
     }
     let bytes = build_request(&conn.url, &conn.ua, &conn.extra, &conn.method, &conn.body);
     queue_app(conn, &bytes)
@@ -2403,6 +2410,29 @@ fn accept_plain(shard: &mut Shard, slot: u32, plain: &[u8]) {
     }
     let conn = shard.conns[slot as usize].as_mut().unwrap();
     conn.http.push(plain);
+    if conn.http.parsed && (conn.http.decoded.len() >= 4096 || conn.http.done) {
+        if let Some(sender) = conn.body_prefix.take() {
+            if (200..300).contains(&conn.http.status)
+                && conn.http.headers.iter().any(|(k, v)| {
+                    k.eq_ignore_ascii_case("content-type")
+                        && v.to_ascii_lowercase().contains("text/html")
+                })
+            {
+                let _ = sender.try_send(crawl4rs_core::BodyPrefix {
+                    encoded: false,
+                    page: FetchedPage {
+                        url: conn.url.to_string(),
+                        final_url: conn.url.to_string(),
+                        status: conn.http.status,
+                        headers: conn.http.headers.clone(),
+                        body: conn.http.decoded[..conn.http.decoded.len().min(65536)].to_vec(),
+                        ..FetchedPage::default()
+                    },
+                });
+            }
+        }
+    }
+
     let done = conn.http.done;
     if done {
         let pending = shard.conns[slot as usize].as_ref().is_some_and(|conn| {
@@ -2430,6 +2460,16 @@ fn settle_h2(shard: &mut Shard, slot: u32, plain: &[u8]) {
         let conn = shard.conns[slot as usize].as_mut().unwrap();
         let h2 = conn.h2.as_mut().unwrap();
         let control = h2.push(plain);
+        for live in &mut conn.h2_live {
+            if live.body_prefix.is_some() {
+                if let Some(mut prefix) = h2.body_prefix(live.id) {
+                    prefix.page.url = live.url.to_string();
+                    prefix.page.final_url = live.url.to_string();
+                    let _ = live.body_prefix.take().unwrap().try_send(prefix);
+                }
+            }
+        }
+
         let fatal = h2.fatal().map(|err| err.to_string());
         let finished = h2.drain_finished();
         (control, fatal, finished)

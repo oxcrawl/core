@@ -869,6 +869,15 @@ impl CrawlService {
             }
         }
         let result = self.decorate(&item.tenant, &cfg, result).await;
+        // A preview is provisional: never attach a successful delivery status.
+        if cfg.emit_preview && result.success && result.policy.as_ref().is_some_and(|p| p.saving_mode == crawl4rs_core::SavingMode::Full) {
+            let card = crawl4rs_core::PageCard::from_result(&result);
+            if !card.markdown.is_empty() {
+                self.jobs.append_event(&item.crawl_id, "preview", &json!({"markdown": card.markdown, "title": card.title})).await.map_err(|e| e.to_string())?;
+                self.kick(&item.crawl_id);
+            }
+        }
+
         self.record_page(
             &item.crawl_id,
             &item.tenant,
@@ -2191,6 +2200,12 @@ pub(crate) struct ExecutionRequestAudit {
 }
 #[async_trait::async_trait]
 impl crawl4rs_core::request_signing::RequestAudit for ExecutionRequestAudit {
+    async fn preview(&self, markdown: String, title: String) -> Result<(), crawl4rs_core::CrawlError> {
+        if markdown.chars().count()>8000 || title.len()>4096 {return Err(crawl4rs_core::CrawlError::fetch("preview bound exceeded"));}
+        crawl4rs_control::with_item_lease(self.item.clone(), self.jobs.append_event(&self.item.crawl_id,"preview",&json!({"markdown":markdown,"title":title}))).await
+            .map_err(|e|crawl4rs_core::CrawlError::fetch(e.to_string()))?;
+        Ok(())
+    }
     async fn billing_for(
         &self,
         url: &str,

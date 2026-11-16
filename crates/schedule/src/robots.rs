@@ -300,6 +300,7 @@ impl RobotsCache {
                     .await?;
                 self.coordinator
                     .robots_response(&url, page.status, &page.headers, &page.body);
+                self.coordinator.defer_regional(&url).await?;
                 if let Some(reason) =
                     access_restriction_reason(page.status, &page.headers, &page.body)
                 {
@@ -433,6 +434,20 @@ impl RobotsPolicy for RobotsCache {
     }
     async fn signals(&self, url: &str, ua: &str) -> Result<ContentSignals, CrawlError> {
         Ok(self.load(&origin(url)?).await?.signals(ua))
+    }
+    async fn min_interval(&self, url: &str, ua: &str) -> Duration {
+        let Ok(key) = origin(url) else {
+            return Duration::ZERO;
+        };
+        let cell = self.cache.lock().await.get(&key).cloned();
+        let Some(cell) = cell else {
+            return Duration::ZERO;
+        };
+        let entry = cell.lock().await;
+        let Some(robots) = entry.as_ref().and_then(|e| e.robots.as_ref()) else {
+            return Duration::ZERO;
+        };
+        Duration::try_from_secs_f64(robots.delay_secs(ua)).unwrap_or(Duration::MAX)
     }
     async fn pace(&self, url: &str, ua: &str) -> Duration {
         let Ok(key) = origin(url) else {

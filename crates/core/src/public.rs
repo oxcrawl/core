@@ -7,7 +7,7 @@
 use crate::config::{CrawlerRunConfig, FetchMode};
 use crate::model::{CacheStatus, CrawlResult, Link};
 use serde::{Deserialize, Serialize};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use url::Url;
 use xxhash_rust::xxh3::xxh3_64;
 
@@ -290,6 +290,29 @@ pub fn canonical_http_url(raw: &str) -> Option<String> {
     Some(url.to_string())
 }
 
+/// The configured runtime owns resolver I/O and its bounded cache.
+#[async_trait::async_trait]
+pub trait NameResolver: Send + Sync {
+    async fn resolve(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>, String>;
+}
+static NAME_RESOLVER: std::sync::OnceLock<std::sync::Arc<dyn NameResolver>> = std::sync::OnceLock::new();
+pub fn install_name_resolver(resolver: std::sync::Arc<dyn NameResolver>) {
+    let _ = NAME_RESOLVER.set(resolver);
+}
+async fn resolve_name(host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
+    if let Some(resolver) = NAME_RESOLVER.get() { return resolver.resolve(host, port).await; }
+    #[cfg(test)]
+    { return dns_test_fixture::resolve(host, port).await; }
+    #[cfg(not(test))]
+    Err("mandatory io_uring name resolver is not initialized".into())
+}
+#[cfg(test)]
+mod dns_test_fixture {
+    pub async fn resolve(host: &str, port: u16) -> Result<Vec<std::net::SocketAddr>, String> {
+        tokio::net::lookup_host((host, port)).await.map(|a| a.collect()).map_err(|e| e.to_string())
+    }
+}
+
 /// Scheme and literal-address checks, then DNS. Any private answer rejects the URL.
 pub async fn screen_public_url(url: &str) -> Result<(), String> {
     let parsed = parse_public_http(url)?;
@@ -305,12 +328,8 @@ pub async fn screen_public_url(url: &str) -> Result<(), String> {
         }
         return Ok(());
     }
-    let host_name = host.to_string();
     let port = parsed.port_or_known_default().unwrap_or(80);
-    let looked = tokio::task::spawn_blocking(move || (host_name.as_str(), port).to_socket_addrs())
-        .await
-        .map_err(|_| "dns failed".to_string())?;
-    let addrs = looked.map_err(|err| format!("dns failed: {err}"))?;
+    let addrs = resolve_name(host, port).await?;
     let mut any = false;
     for addr in addrs {
         any = true;
@@ -546,6 +565,21 @@ mod tests {
         assert!(canonical_http_url("file:///tmp/x").is_none());
     }
 
+    #[tokio::test]
+    async fn shared_resolver_rejects_mixed_public_and_private_answers() {
+        struct Fixture;
+        #[async_trait::async_trait]
+        impl NameResolver for Fixture {
+            async fn resolve(&self, host: &str, port:u16) -> Result<Vec<SocketAddr>,String> {
+                let mut addresses=vec![SocketAddr::new("93.184.216.34".parse().unwrap(),port)];
+                if host=="mixed-dns.test" {addresses.push(SocketAddr::new("127.0.0.1".parse().unwrap(),port));}
+                Ok(addresses)
+            }
+        }
+        install_name_resolver(std::sync::Arc::new(Fixture));
+        assert!(screen_public_url("https://mixed-dns.test/").await.unwrap_err().contains("blocked"));
+        assert!(screen_public_url("https://public-dns.test/").await.is_ok());
+    }
     #[tokio::test]
     async fn literal_metadata_address_never_fetches() {
         let err = screen_public_url("http://169.254.169.254/latest/meta-data")

@@ -597,7 +597,9 @@ async fn events(
             .flatten()
             .is_some_and(|header| header.status == "running");
         if running {
-            state.service.wait(&id).await;
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_millis(100), state.service.wait(&id),
+            ).await;
             events = state
                 .service
                 .events_after(&id, query.after)
