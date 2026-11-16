@@ -32,7 +32,6 @@
   "crates/control/src/tikv.rs|default-http|let client = TransactionClient::new(endpoints)": 1,
   "crates/control/src/webhook.rs|default-http|let connector = hyper_rustls::HttpsConnectorBuilder::new()": 1,
   "crates/core/src/content.rs|sync-fs|use std::io::Read;": 1,
-  "crates/core/src/cpu.rs|blocking-io-adapter|let joined = tokio::task::spawn_blocking(move || {": 1,
   "crates/fetch-browser/src/cdp.rs|blocking-io-adapter|tokio::task::spawn_blocking(move || std::fs::create_dir_all(profile_dir))": 1,
   "crates/fetch-browser/src/cdp.rs|sync-fs|tokio::task::spawn_blocking(move || std::fs::create_dir_all(profile_dir))": 1,
   "crates/fetch-browser/src/cdp.rs|tokio-net|let (wire, _) = connect_async(&browser_ws)": 1,
@@ -46,9 +45,6 @@
   "crates/fetch-uring/src/engine.rs|sync-fs|use std::io::{self, Read, Write};": 1,
   "crates/fetch-uring/src/http1.rs|sync-fs|use std::io::Write;": 1,
   "crates/html/src/coding.rs|sync-fs|use std::io::{self, Read, Write};": 1,
-  "crates/observe/src/memory.rs|sync-fs|let current = std::fs::read_to_string(\"/sys/fs/cgroup/memory.current\").ok()?;": 1,
-  "crates/observe/src/memory.rs|sync-fs|let max = std::fs::read_to_string(\"/sys/fs/cgroup/memory.max\").ok()?;": 1,
-  "crates/observe/src/memory.rs|sync-fs|let text = std::fs::read_to_string(\"/proc/meminfo\").unwrap_or_default();": 1,
   "crates/server/src/internal.rs|tokio-net|let listener = tokio::net::TcpListener::bind(addr).await?;": 2,
   "crates/wire/src/lib.rs|default-http|let connector = hyper_rustls::HttpsConnectorBuilder::new()": 1
 }

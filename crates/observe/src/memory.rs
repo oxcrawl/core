@@ -12,32 +12,25 @@ pub struct MemorySnapshot {
     pub source: &'static str,
 }
 
+/// A cached, coherent snapshot; this call never reads files on the request thread.
 pub fn memory_pressure() -> MemorySnapshot {
-    if let Some(snap) = cgroup_pressure() {
-        return snap;
-    }
-    proc_pressure()
+    crate::ring_sampler::snapshot()
 }
 
-fn cgroup_pressure() -> Option<MemorySnapshot> {
-    let current = std::fs::read_to_string("/sys/fs/cgroup/memory.current").ok()?;
-    let max = std::fs::read_to_string("/sys/fs/cgroup/memory.max").ok()?;
+pub(crate) fn cgroup_pressure(current: &str, max: &str) -> Option<MemorySnapshot> {
     let current: u64 = current.trim().parse().ok()?;
     let max: u64 = max.trim().parse().ok()?;
     if max == 0 {
         return None;
     }
-    let pressure = (current as f64 / max as f64).clamp(0.0, 1.0);
     Some(MemorySnapshot {
-        pressure,
+        pressure: (current as f64 / max as f64).clamp(0.0, 1.0),
         available_bytes: max.saturating_sub(current),
         total_bytes: max,
         source: "cgroup",
     })
 }
-
-fn proc_pressure() -> MemorySnapshot {
-    let text = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+pub(crate) fn proc_pressure(text: &str) -> Option<MemorySnapshot> {
     let mut total = 0u64;
     let mut available = 0u64;
     for line in text.lines() {
@@ -47,38 +40,23 @@ fn proc_pressure() -> MemorySnapshot {
             available = parse_kb(rest);
         }
     }
-    let pressure = if total == 0 {
-        0.0
-    } else {
-        1.0 - (available as f64 / total as f64)
-    };
-    MemorySnapshot {
-        pressure: pressure.clamp(0.0, 1.0),
+    if total == 0 || available > total {
+        return None;
+    }
+    Some(MemorySnapshot {
+        pressure: (1.0 - available as f64 / total as f64).clamp(0.0, 1.0),
         available_bytes: available,
         total_bytes: total,
         source: "proc",
-    }
-}
-
-fn cached_pressure() -> f64 {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static TICK: AtomicU64 = AtomicU64::new(0);
-    static CACHED: AtomicU64 = AtomicU64::new(0);
-    let tick = TICK.fetch_add(1, Ordering::Relaxed);
-    if tick % 32 != 0 {
-        return f64::from_bits(CACHED.load(Ordering::Relaxed));
-    }
-    let pressure = memory_pressure().pressure;
-    CACHED.store(pressure.to_bits(), Ordering::Relaxed);
-    pressure
+    })
 }
 
 fn parse_kb(text: &str) -> u64 {
     text.split_whitespace()
         .next()
-        .and_then(|n| n.parse().ok())
+        .and_then(|n| n.parse::<u64>().ok())
         .unwrap_or(0)
-        * 1024
+        .saturating_mul(1024)
 }
 
 pub struct AdaptiveMemory {
@@ -99,7 +77,7 @@ impl AdaptiveMemory {
     }
 
     pub fn limit(&self) -> usize {
-        let pressure = cached_pressure();
+        let pressure = memory_pressure().pressure;
         if pressure > 0.90 {
             self.min
         } else if pressure > 0.75 {
@@ -117,6 +95,8 @@ impl MemoryGate for AdaptiveMemory {
     }
 
     async fn enter(&self) {
+        let mut samples = crate::ring_sampler::subscribe().expect("mandatory memory sampler");
+        let mut monitoring = true;
         loop {
             let notified = self.notify.notified();
             let limit = self.limit();
@@ -129,7 +109,10 @@ impl MemoryGate for AdaptiveMemory {
             {
                 return;
             }
-            notified.await;
+            tokio::select! {
+                _ = notified => {},
+                changed = samples.changed(), if monitoring => { if changed.is_err() {monitoring=false;} }
+            }
         }
     }
 
@@ -144,7 +127,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pressure_is_in_range() {
+    fn accounting_sources_are_validated_and_unlimited_cgroups_use_proc() {
+        assert!(cgroup_pressure("12", "max").is_none());
+        assert!(cgroup_pressure("12", "0").is_none());
+        assert_eq!(cgroup_pressure("150", "100").unwrap().pressure, 1.0);
+        let snapshot = proc_pressure("MemTotal: 100 kB\nMemAvailable: 40 kB\n").unwrap();
+        assert_eq!(snapshot.available_bytes, 40960);
+        assert_eq!(snapshot.pressure, 0.6);
+        assert!(proc_pressure("MemAvailable: 40 kB").is_none());
+        assert!(proc_pressure("MemTotal: 1 kB\nMemAvailable: 40 kB").is_none());
+    }
+    #[tokio::test]
+    async fn pressure_is_in_range() {
+        crate::ring_sampler::initialize().await.unwrap();
         let snap = memory_pressure();
         assert!((0.0..=1.0).contains(&snap.pressure), "{snap:?}");
         assert!(snap.total_bytes > 0);
