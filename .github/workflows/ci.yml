@@ -83,6 +83,10 @@ jobs:
         run: cargo test --workspace --locked --lib --bins
       - name: Verify regional contract and stale-delivery fencing on isolated TiKV
         run: bash scripts/test-regional-tikv.sh
+      - name: Trace io_uring memory sampling syscalls
+        run: bash scripts/trace-memory-io.sh
+      - name: Trace io_uring DNS payload syscalls
+        run: bash scripts/trace-dns-io.sh
       - name: Trace io_uring fetch payload syscalls
         run: bash scripts/trace-fetch-io.sh
       - name: Trace isolated signer ingress payload syscalls

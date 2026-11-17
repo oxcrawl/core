@@ -906,7 +906,7 @@ impl CrawlService {
                     .append_event(
                         &item.crawl_id,
                         "preview",
-                        &json!({"markdown": card.markdown, "title": card.title}),
+                        &json!({"markdown": card.markdown, "title": card.title.chars().take(1024).collect::<String>()}),
                     )
                     .await
                     .map_err(|e| e.to_string())?;

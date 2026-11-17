@@ -295,6 +295,11 @@ impl JobStore for TikvStore {
             let Some(budget) = billing_budget(&row.payload_json)? else {
                 return Ok(None);
             };
+            if crate::crawl_owner(&item.crawl_id).is_none() {
+                return Err(ControlError::msg(
+                    "billing requires a region-owned crawl identifier",
+                ));
+            }
             let key = billing_page_key(&item.crawl_id, &page_id);
             if let Some(raw) = txn_get(&mut txn, &key).await? {
                 return serde_json::from_slice(&raw)
