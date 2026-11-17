@@ -236,11 +236,14 @@ fn tcp(r: &mut IoUring, ns: SocketAddr, packet: &[u8], deadline: Instant) -> io:
 }
 fn query(r: &mut IoUring, servers: &[SocketAddr], host: &str) -> io::Result<(Vec<IpAddr>, u32)> {
     let deadline = Instant::now() + Duration::from_millis(1500);
-    for ns in servers {
+    for (index, ns) in servers.iter().enumerate() {
         if remaining(deadline).is_err() {
             break;
         }
-        let attempt = (Instant::now() + Duration::from_millis(500)).min(deadline);
+        // Share the fixed total budget across the remaining configured servers.
+        // A single system stub must retain the whole cold-lookup budget.
+        let attempt =
+            (Instant::now() + remaining(deadline)? / (servers.len() - index) as u32).min(deadline);
         let fd = match socket(r, *ns, false, attempt) {
             Ok(fd) => fd,
             Err(_) => continue,
@@ -326,12 +329,20 @@ mod tests {
     use std::net::{Ipv4Addr, UdpSocket};
     #[test]
     fn ring_dns_collects_both_families_and_respects_ttl() {
+        fixture_lookup(Duration::ZERO);
+    }
+    #[test]
+    fn single_resolver_receives_the_full_cold_lookup_budget() {
+        fixture_lookup(Duration::from_millis(650));
+    }
+    fn fixture_lookup(delay: Duration) {
         let server = UdpSocket::bind("127.0.0.1:0").unwrap();
         server
             .set_read_timeout(Some(Duration::from_secs(3)))
             .unwrap();
         let address = server.local_addr().unwrap();
         let fixture = std::thread::spawn(move || {
+            std::thread::sleep(delay);
             for _ in 0..2 {
                 let mut bytes = [0u8; 512];
                 let (n, peer) = server.recv_from(&mut bytes).unwrap();

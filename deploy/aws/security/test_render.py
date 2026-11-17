@@ -17,6 +17,11 @@ class SecurityRenderTests(unittest.TestCase):
                   'server {\n    server_name crawl4rs.ffgan.com;\n    location = /health { return 200; }\n}\n'*2).encode()
         paused=pause_template(original)
         self.assertEqual(paused.count(b'if ($core_security_pause) { return 503; }'),4)
+        import re
+        pattern=re.search(r"~([^ ]+) 1;",paused.decode()).group(1)
+        for route in ["/api/v1/pages","/api/v1/pages/stream","/api/v1/fetch","/api/v1/batch","/api/mcp"]:
+            self.assertIsNotNone(re.search(pattern,"POST:"+route),route)
+            self.assertIsNone(re.search(pattern,"GET:"+route),route)
         self.assertEqual(paused.count(b'location = /health { return 200; }'),4)
         self.assertNotIn(b'\\n',paused)
         with self.assertRaises(ValueError):pause_template(paused)
@@ -120,6 +125,7 @@ class SecurityRenderTests(unittest.TestCase):
         result=pause_template(original.encode(),'a'*32)
         self.assertEqual(result.count(b'if=$core_security_log'),2)
         self.assertIn(b'map $arg_security_fixture $core_security_log { default 0;',result)
+        self.assertIn(b'$http_oxcrawl_billing',result)
         self.assertNotIn(b'$http_authorization',result)
         self.assertNotIn(b'$http_cookie',result)
         self.assertNotIn(b'\\n',result)

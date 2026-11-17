@@ -4,7 +4,9 @@
 
 mod blob;
 mod cluster;
-pub use cluster::{CLUSTER_PROTOCOL, ClusterContract, crawl_owner, regional_crawl_id};
+pub use cluster::{
+    CLUSTER_PROTOCOL, ClusterContract, configured_region, crawl_owner, regional_crawl_id,
+};
 mod error;
 mod frontier;
 mod job;

@@ -59,6 +59,19 @@ mod tests {
     }
 
     #[test]
+    fn identifier_and_router_region_selection_preserves_explicit_contract() {
+        assert_eq!(
+            select_region(None, Some("ap-northeast-1".into())).as_deref(),
+            Some("ap-northeast-1")
+        );
+        assert_eq!(
+            select_region(Some("ap-southeast-1".into()), Some("ap-northeast-1".into())).as_deref(),
+            Some("ap-southeast-1")
+        );
+        assert_eq!(select_region(None, Some("us-east-1".into())), None);
+        assert_eq!(select_region(None, None), None);
+    }
+    #[test]
     fn reject_mismatched_regional_layouts() {
         assert!(ClusterContract::new("ap-northeast-1".into(), 256).is_ok());
         assert!(ClusterContract::new("ap-southeast-1".into(), 256).is_ok());
@@ -70,10 +83,21 @@ mod tests {
 /// Region is embedded in the identifier; ingress must route existing work to it.
 pub fn regional_crawl_id() -> String {
     let uuid = uuid::Uuid::new_v4();
-    match std::env::var("OXCRAWL_CLUSTER_REGION") {
-        Ok(region) => format!("{region}~{uuid}"),
-        Err(_) => uuid.to_string(), // Only the explicitly selected migration mode uses legacy IDs.
+    match configured_region() {
+        Some(region) => format!("{region}~{uuid}"),
+        None => uuid.to_string(),
     }
+}
+
+/// Shared by identifier creation and ingress routing; does not register a cluster contract.
+pub fn configured_region() -> Option<String> {
+    select_region(
+        std::env::var("OXCRAWL_CLUSTER_REGION").ok(),
+        std::env::var("AWS_REGION").ok(),
+    )
+}
+fn select_region(explicit: Option<String>, aws: Option<String>) -> Option<String> {
+    explicit.or_else(|| aws.filter(|r| matches!(r.as_str(), "ap-northeast-1" | "ap-southeast-1")))
 }
 
 pub fn crawl_owner(id: &str) -> Option<&str> {

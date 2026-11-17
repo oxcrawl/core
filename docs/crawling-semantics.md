@@ -198,3 +198,22 @@ budget rather than presenting an empty or truncated body as complete. Page event
 are notifications; readers must also check durable pages when notifications are
 missing. Neither a disconnected reader nor its local timeout proves cancellation
 of accepted work.
+
+## Request-thread isolation
+
+CPU parsing/signing work uses a fixed native worker set and a bounded queue; it
+no longer shares Tokio's blocking pool with runtime startup and legacy adapters.
+`CRAWL4RS_PARSE` must be in 1..=32; absent configuration uses CPU affinity
+capped at 32 (or two workers if affinity is unavailable). Required CPU work waits for admission. Optional prefix work is
+skipped when every slot is occupied. A cancelled waiter retains its occupied
+slot until the owned CPU job finishes. Parser panics propagate to the caller
+without retiring the worker. These workers accept CPU work only.
+
+The adaptive memory gate reads a coherent cached snapshot. One process-lifetime
+io_uring worker samples the cgroup/proc virtual files every 250ms, with a 32KiB
+per-file bound. Open/read/close capabilities are mandatory at startup, with no
+filesystem backend fallback. Async bootstrap awaits the initial sample; sync
+bootstrap admits conservatively until it arrives. Unavailable or older-than-two-
+second snapshots reduce concurrency instead of assuming zero pressure. Sample
+changes also wake blocked admission checks. These changes remove memory sampling
+and CPU-adapter source debt, not the remaining ingress/browser/local-adapter debt.
