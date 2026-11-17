@@ -207,6 +207,7 @@ Public endpoints:
 - https://oxcrawl.com/.well-known/oxcrawl-signing-keys.json
 - https://oxcrawl.com/.well-known/oxcrawl-egress.json
 - https://oxcrawl.com/.well-known/oxcrawl-crawl-origins.json
+- https://oxcrawl.com/.well-known/oxcrawl-crawl-records.json
 - https://oxcrawl.com/crawler-auth.txt
 
 Offline verification fixture runner:

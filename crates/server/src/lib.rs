@@ -3,6 +3,7 @@
 //! A finished page is reported through [`PageObserver`]; quotas stay on that gateway.
 
 mod audit_anchor;
+mod departure_board;
 mod internal;
 pub use audit_anchor::spawn_audit_anchor;
 mod lane_wake;
