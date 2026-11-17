@@ -14,6 +14,8 @@ pub struct PublisherPrice {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct BillingBudget {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credit_contract: Option<crate::credit_billing::CreditContract>,
     pub reservation: String,
     pub entrypoint: String,
     pub monthly: u64,
@@ -37,6 +39,8 @@ impl Funding {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct PageBilling {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credit: Option<crate::credit_billing::CreditAllocation>,
     pub page_id: String,
     /// Regional execution ID makes synchronous results and signatures queryable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -55,6 +59,8 @@ pub enum PaymentClass {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct BillingAuthorization {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revenue: Option<crate::credit_billing::RevenueAuthorization>,
     pub page: PageBilling,
     pub payment: PaymentClass,
     /// None means zero publisher fee, including resources of a paid page.
@@ -99,6 +105,14 @@ impl BillingBudget {
         {
             return Err(invalid());
         }
+        if let Some(contract) = &self.credit_contract {
+            contract.validate(self.monthly, self.purchased, self.bonus)?;
+            if (self.entrypoint == "crawl")
+                != (contract.operation == crate::credit_billing::Operation::Crawl)
+            {
+                return Err(invalid());
+            }
+        }
         let mut origins = std::collections::HashSet::new();
         for p in &self.prices {
             if p.origin.len() > 512
@@ -128,6 +142,12 @@ impl BillingBudget {
             Funding::Bonus
         };
         Ok(PageBilling {
+            credit: self
+                .credit_contract
+                .as_ref()
+                .map(|c| c.allocation(slot))
+                .transpose()?
+                .flatten(),
             page_id,
             crawl_id: None,
             reservation: self.reservation.clone(),
@@ -146,6 +166,40 @@ impl BillingBudget {
             return Err(invalid());
         }
         let target = origin(url)?;
+        if let Some(contract) = &self.credit_contract {
+            let payable = contract.mode == crate::credit_billing::BillingMode::Paid && !resource;
+            if page.funding.paid() != (contract.mode == crate::credit_billing::BillingMode::Paid) {
+                return Err(invalid());
+            }
+            let (rate, agreement) = contract.rate(&target);
+            let revenue = crate::credit_billing::RevenueAuthorization {
+                authorization: page.page_id.clone(),
+                operation: contract.operation,
+                billing_mode: contract.mode,
+                origin: target,
+                resource,
+                policy: "credit-revenue-v3".into(),
+                agreement,
+                share_bps: if payable { rate } else { 0 },
+                value: if payable {
+                    Some(page.credit.as_ref().ok_or_else(invalid)?.value.clone())
+                } else {
+                    None
+                },
+            };
+            revenue.validate()?;
+            return Ok(BillingAuthorization {
+                revenue: Some(revenue),
+                page: page.clone(),
+                payment: if page.funding.paid() {
+                    PaymentClass::Paid
+                } else {
+                    PaymentClass::Free
+                },
+                price: None,
+                resource,
+            });
+        }
         let price = if page.funding.paid() && !resource {
             Some(
                 self.prices
@@ -158,6 +212,7 @@ impl BillingBudget {
             None
         };
         Ok(BillingAuthorization {
+            revenue: None,
             page: page.clone(),
             payment: if page.funding.paid() {
                 PaymentClass::Paid
@@ -171,6 +226,19 @@ impl BillingBudget {
 }
 impl BillingAuthorization {
     pub fn validate(&self) -> Result<(), CrawlError> {
+        if let Some(revenue) = &self.revenue {
+            revenue.validate()?;
+            if revenue.authorization != self.page.page_id
+                || revenue.resource != self.resource
+                || (revenue.billing_mode == crate::credit_billing::BillingMode::Paid)
+                    != (self.payment == PaymentClass::Paid)
+                || (self.payment == PaymentClass::Paid) != self.page.funding.paid()
+                || self.price.is_some()
+            {
+                return Err(invalid());
+            }
+            return Ok(());
+        }
         if self.page.crawl_id.as_ref().is_some_and(|id| {
             id.is_empty()
                 || id.len() > 128
@@ -190,6 +258,7 @@ impl BillingAuthorization {
         }
         if let Some(price) = &self.price {
             BillingBudget {
+                credit_contract: None,
                 reservation: self.page.reservation.clone(),
                 entrypoint: self.page.entrypoint.clone(),
                 monthly: 1,
@@ -207,6 +276,7 @@ mod tests {
     use super::*;
     fn budget() -> BillingBudget {
         BillingBudget {
+            credit_contract: None,
             reservation: "hold-1".into(),
             entrypoint: "crawl".into(),
             monthly: 1,

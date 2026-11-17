@@ -41,6 +41,7 @@ struct Broker {
     migration: bool,
     regional_rps: u32,
     probes: Mutex<(Instant, u32)>,
+    directories: Mutex<(Instant, u32)>,
 }
 
 fn response(status: u16, body: &[u8]) -> Vec<u8> {
@@ -54,6 +55,8 @@ enum Input {
     Health,
     Sign(Envelope),
     Probe(Envelope),
+    Bundle(Envelope),
+    Directory(Envelope),
 }
 
 /// Payload and credential errors are deliberately indistinguishable in public logs/responses.
@@ -68,7 +71,13 @@ fn decode(wire: &[u8], token: &str, key_id: &str) -> Result<Input, u16> {
     if route == "GET /health HTTP/1.1" && wire.len() == end + 4 {
         return Ok(Input::Health);
     }
-    if !matches!(route, "POST /v1/sign HTTP/1.1" | "POST /v1/probe HTTP/1.1") {
+    if !matches!(
+        route,
+        "POST /v1/sign HTTP/1.1"
+            | "POST /v1/probe HTTP/1.1"
+            | "POST /v1/sign-v3 HTTP/1.1"
+            | "POST /v1/directory HTTP/1.1"
+    ) {
         return Err(404);
     }
     let mut authorization = None;
@@ -102,10 +111,11 @@ fn decode(wire: &[u8], token: &str, key_id: &str) -> Result<Input, u16> {
     if envelope.signature_base.len() > 5464 {
         return Err(400);
     }
-    Ok(if route == "POST /v1/sign HTTP/1.1" {
-        Input::Sign(envelope)
-    } else {
-        Input::Probe(envelope)
+    Ok(match route {
+        "POST /v1/sign HTTP/1.1" => Input::Sign(envelope),
+        "POST /v1/sign-v3 HTTP/1.1" => Input::Bundle(envelope),
+        "POST /v1/directory HTTP/1.1" => Input::Directory(envelope),
+        _ => Input::Probe(envelope),
     })
 }
 
@@ -139,10 +149,12 @@ impl Broker {
     async fn handle(&self, wire: Vec<u8>) -> Result<Vec<u8>, u16> {
         let (token, key_id) = (self.token.clone(), self.signer.key_id().to_string());
         let input = crawl4rs_core::run_cpu(move || decode(&wire, &token, &key_id)).await?;
-        let (envelope, probe) = match input {
+        let (envelope, probe, bundled, directory) = match input {
             Input::Health => return Ok(b"ok".to_vec()),
-            Input::Sign(envelope) => (envelope, false),
-            Input::Probe(envelope) => (envelope, true),
+            Input::Sign(e) => (e, false, false, false),
+            Input::Probe(e) => (e, true, false, false),
+            Input::Bundle(e) => (e, false, true, false),
+            Input::Directory(e) => (e, false, false, true),
         };
         let bytes = crawl4rs_core::run_cpu(move || {
             STANDARD
@@ -152,6 +164,38 @@ impl Broker {
         .await
         .map_err(|_| 400u16)?;
         let (bytes, lease) = bytes;
+        if directory {
+            let text = std::str::from_utf8(&bytes).map_err(|_| 400u16)?;
+            let created = text
+                .rsplit_once(";created=")
+                .and_then(|(_, s)| s.split_once(';'))
+                .and_then(|(s, _)| s.parse::<u64>().ok())
+                .ok_or(400u16)?;
+            let now = crawl4rs_control::unix_ms() / 1000;
+            let (expected, _) = crawl4rs_core::web_bot_auth::directory_base(
+                self.signer.identity(),
+                self.signer.public_key(),
+                created,
+            )
+            .map_err(|_| 400u16)?;
+            if lease.is_some()
+                || created > now.saturating_add(5)
+                || now.saturating_sub(created) > 30
+                || expected.as_bytes() != bytes
+            {
+                return Err(400);
+            }
+            let mut budget = self.directories.lock().await;
+            if budget.0.elapsed() >= Duration::from_secs(60) {
+                *budget = (Instant::now(), 0);
+            }
+            if budget.1 >= 4 {
+                return Err(429);
+            }
+            budget.1 += 1;
+            drop(budget);
+            return self.signer.sign(bytes).await.map_err(|_| 503);
+        }
         if probe {
             if lease.is_some()
                 || bytes.len() != b"oxcrawl-key-probe-v1\0".len() + 32
@@ -181,6 +225,9 @@ impl Broker {
             crawl4rs_core::run_cpu(move || inspect_signature_base(&copy, &identity, &key_id, now))
                 .await
                 .map_err(|_| 400u16)?;
+        if record.billing.as_ref().is_some_and(|b| b.revenue.is_some()) != bundled {
+            return Err(403);
+        }
         // The broker independently checks the signed billing against regional state.
         if record.billing.is_none() {
             return Err(403);
@@ -209,21 +256,59 @@ impl Broker {
         crawl4rs_core::request_signing::check_send_window(&headers).map_err(|_| 503u16)?;
         // Verify the pinned public key before persisting or exposing a KMS response.
         let (public, sig) = (self.signer.public_key().to_vec(), signature.clone());
+        let verification_base = bytes.clone();
         crawl4rs_core::run_cpu(move || {
-            crawl4rs_core::request_signing::verify_raw_signature(&public, &bytes, &sig)
+            crawl4rs_core::request_signing::verify_raw_signature(&public, &verification_base, &sig)
         })
         .await
         .map_err(|_| 503u16)?;
-        record.signature = headers.pop().unwrap().1;
+        let mut bundle = crawl4rs_core::web_bot_auth::SignatureBundle {
+            crawl: signature.clone(),
+            bot: None,
+        };
+        if bundled {
+            let (copy, identity, key) = (
+                bytes.clone(),
+                self.signer.identity().to_string(),
+                self.signer.public_key().to_vec(),
+            );
+            let (bot_base, _) = crawl4rs_core::run_cpu(move || {
+                crawl4rs_core::web_bot_auth::companion(&copy, &identity, &key)
+            })
+            .await
+            .map_err(|_| 400u16)?;
+            bundle.bot = Some(self.signer.sign(bot_base).await.map_err(|_| 503u16)?);
+            let (copy, identity, key, sigs) = (
+                bytes.clone(),
+                self.signer.identity().to_string(),
+                self.signer.public_key().to_vec(),
+                bundle.clone(),
+            );
+            let (input, sig) = crawl4rs_core::run_cpu(move || {
+                crawl4rs_core::web_bot_auth::headers(&copy, &identity, &key, &sigs)
+            })
+            .await
+            .map_err(|_| 503u16)?;
+            record.signature_input = input;
+            record.signature = sig;
+        } else {
+            record.signature = headers.pop().unwrap().1;
+        }
+
         ExecutionRequestAudit {
             jobs: self.jobs.clone(),
             blobs: self.blobs.clone(),
             item,
+            board: None,
         }
         .authorize(record)
         .await
         .map_err(|_| 503u16)?;
-        Ok(signature)
+        if bundled {
+            serde_json::to_vec(&bundle).map_err(|_| 503)
+        } else {
+            Ok(signature)
+        }
     }
 }
 
@@ -285,6 +370,7 @@ pub async fn serve_signing_broker(bind: SocketAddr) -> io::Result<()> {
         migration,
         regional_rps,
         probes: Mutex::new((Instant::now(), 0)),
+        directories: Mutex::new((Instant::now(), 0)),
     });
     let mut ingress = RingHttpIngress::start(bind)?;
     let mut handlers = JoinSet::new();
@@ -459,6 +545,7 @@ mod tests {
         let store = Arc::new(TikvStore::connect(&pd).await.unwrap());
         let crawl_id = format!("ap-northeast-1~{}", uuid::Uuid::new_v4());
         let budget = crawl4rs_core::publisher_billing::BillingBudget {
+            credit_contract: None,
             reservation: uuid::Uuid::new_v4().to_string(),
             entrypoint: "fetch".into(),
             monthly: 0,
@@ -520,6 +607,7 @@ mod tests {
             migration: true,
             regional_rps: 32,
             probes: Mutex::new((Instant::now(), 0)),
+            directories: Mutex::new((Instant::now(), 0)),
         };
         let context = SigningContext {
             signer: signer.clone(),

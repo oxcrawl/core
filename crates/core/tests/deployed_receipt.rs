@@ -53,7 +53,7 @@ fn deployed_wire_signatures_and_timestamp_receipts_verify_offline() {
         .into_iter()
         .map(|k| (k.to_string(), row[k].as_str().unwrap().to_string()))
         .collect::<Vec<_>>();
-        if row["oxcrawl-signature-version"] == "2" {
+        if matches!(row["oxcrawl-signature-version"].as_str(),Some("2"|"3")) {
             headers.push((
                 "oxcrawl-billing".into(),
                 row["oxcrawl-billing"]
@@ -66,6 +66,7 @@ fn deployed_wire_signatures_and_timestamp_receipts_verify_offline() {
         let uri = row["uri"].as_str().unwrap();
         let identity = keys["identity"].as_str().unwrap();
         let kid = trusted["kid"].as_str().unwrap();
+        if row["oxcrawl-signature-version"]=="3" {headers.push(("signature-agent".into(),row["signature-agent"].as_str().expect("v3 identity capture").into()));}
         let verified =
             verify_request(method, uri, &headers, &[], identity, kid, &key, None).unwrap();
         assert!(
@@ -76,29 +77,48 @@ fn deployed_wire_signatures_and_timestamp_receipts_verify_offline() {
         let path = root.join(format!("receipt-{}.json", verified.request_id));
         let value: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
         assert_eq!(value["state"], "timestamp_verified");
-        let record = STANDARD
-            .decode(value["record_base64"].as_str().unwrap())
-            .unwrap();
         let link: ProofLink = serde_json::from_value(value["inclusion"].clone()).unwrap();
         let proof: BatchProof = serde_json::from_value(value["timestamp"].clone()).unwrap();
-        let evidence = verify_request_receipt(
-            HistoricalRequest {
-                method,
-                uri,
-                headers: &headers,
-                body: &[],
-            },
-            TrustedSigner {
-                identity,
-                key_id: kid,
-                public_key: &key,
-            },
-            &record,
-            &link,
-            &proof,
-        )
-        .unwrap();
-        assert!(evidence.generated_at >= verified.created.saturating_sub(30));
+        assert_eq!(link.request_id, verified.request_id);
+        assert_eq!(proof.root, link.root);
+        if let Some(encoded) = value["record_base64"].as_str() {
+            let record = STANDARD.decode(encoded).unwrap();
+            let evidence = verify_request_receipt(
+                HistoricalRequest {
+                    method,
+                    uri,
+                    headers: &headers,
+                    body: &[],
+                },
+                TrustedSigner {
+                    identity,
+                    key_id: kid,
+                    public_key: &key,
+                },
+                &record,
+                &link,
+                &proof,
+            )
+            .unwrap();
+            assert!(evidence.generated_at >= verified.created.saturating_sub(30));
+        } else {
+            let record = &value["record"];
+            assert_eq!(record["request_id"], verified.request_id);
+            assert_eq!(record["origin"], "https://oxcrawl.com");
+            assert_eq!(record["signature"], row["signature"]);
+            for forbidden in [
+                "billing", "tenant", "page_id", "crawl_id", "markdown", "html",
+            ] {
+                assert!(record.get(forbidden).is_none(), "{forbidden}");
+            }
+            assert!(!record["origin"].as_str().unwrap().contains("/health"));
+            let request = STANDARD.decode(&proof.request_der).unwrap();
+            let response = STANDARD.decode(&proof.response_der).unwrap();
+            let evidence =
+                crawl4rs_core::timestamp::verify_response(&request, &response, None).unwrap();
+            assert!(evidence.generated_at >= verified.created.saturating_sub(30));
+            assert_eq!(evidence.root_sha256, proof.evidence.root_sha256);
+        }
         receipts += 1;
     }
     assert!(

@@ -7,6 +7,199 @@ use crawl4rs_control::{
 use std::collections::HashSet;
 
 #[tokio::test]
+#[ignore = "requires explicitly configured isolated TiKV; OXCRAWL_TEST_TIKV_PD"]
+async fn credit_v3_completion_is_once_and_manual_payout_retains_fractional_atoms() {
+    use crawl4rs_control::{PublisherCommand, with_item_lease};
+    use crawl4rs_core::{credit_billing::*, publisher_billing::*};
+    let pd = std::env::var("OXCRAWL_TEST_TIKV_PD").expect("isolated TiKV required");
+    let store = TikvStore::connect(&pd).await.unwrap();
+    let crawl = format!("ap-southeast-1~{}", uuid::Uuid::new_v4());
+    let origin = format!("https://{}.example", uuid::Uuid::new_v4());
+    let host = origin.trim_start_matches("https://").to_string();
+    let budget = BillingBudget {
+        reservation: uuid::Uuid::new_v4().to_string(),
+        entrypoint: "crawl".into(),
+        monthly: 1,
+        purchased: 0,
+        bonus: 0,
+        prices: vec![],
+        credit_contract: Some(CreditContract {
+            version: 3,
+            mode: BillingMode::Paid,
+            operation: Operation::Crawl,
+            scrape_share_bps: 7000,
+            crawl_share_bps: 7000,
+            agreements: vec![],
+            lots: vec![CreditLot {
+                id: uuid::Uuid::new_v4().to_string(),
+                funding: Funding::Monthly,
+                quantity: 1,
+                value: CreditValue {
+                    asset: "USDC".into(),
+                    decimals: 6,
+                    received_atoms: 59_400_000,
+                    purchased_credits: 100_000,
+                },
+            }],
+        }),
+    };
+    store
+        .insert(&CrawlHeader {
+            id: crawl.clone(),
+            tenant: "v3-fixture".into(),
+            status: "running".into(),
+            idempotency_key: None,
+            webhook_url: None,
+            payload_json: serde_json::json!({"config":{"billing":budget}}).to_string(),
+            created_at: 0,
+            webhook_result: None,
+        })
+        .await
+        .unwrap();
+    let item = FrontierItem {
+        logical_page_id: String::new(),
+        page_execution: None,
+        id: uuid::Uuid::new_v4().to_string(),
+        crawl_id: crawl.clone(),
+        tenant: "v3-fixture".into(),
+        url: format!("{origin}/page"),
+        host: host.clone(),
+        shard: partition_of(&host),
+        attempt: 0,
+        depth: 0,
+        lane: "http".into(),
+        redelivered: 0,
+        lease_token: String::new(),
+    };
+    store.enqueue(item.clone()).await.unwrap();
+    let delivery = store
+        .pull(&[item.shard], "http", 1)
+        .await
+        .unwrap()
+        .remove(0);
+    let page = with_item_lease(delivery.clone(), store.page_billing(&delivery.id))
+        .await
+        .unwrap()
+        .unwrap();
+    let body = serde_json::json!({"billing":page,"card":{"success":true,"status_code":200,"final_url":format!("{origin}/page")},"markdown":"effective content"});
+    assert!(
+        with_item_lease(
+            delivery.clone(),
+            store.append_page_once(&crawl, &delivery.id, &body)
+        )
+        .await
+        .is_err()
+    );
+    let record = crawl4rs_core::request_signing::RequestAuthorization {
+        request_id: "ab".repeat(32),
+        origin: origin.clone(),
+        method: "GET".into(),
+        created: crawl4rs_control::unix_ms() / 1000,
+        expires: crawl4rs_control::unix_ms() / 1000 + 60,
+        key_id: "fixture".into(),
+        signer: "https://crawler.example/".into(),
+        signature_input: "fixture".into(),
+        signature: "fixture".into(),
+        signature_base_sha256: "fixture".into(),
+        content_digest: "fixture".into(),
+        content_type: None,
+        billing: Some(
+            budget
+                .authorize(&page, &format!("{origin}/page"), false)
+                .unwrap(),
+        ),
+    };
+    let mut evidence = serde_json::to_value(record).unwrap();
+    evidence["archive_key"] = serde_json::json!("test-only-evidence");
+    with_item_lease(
+        delivery.clone(),
+        store.append_event(&crawl, "request_authorized", &evidence),
+    )
+    .await
+    .unwrap();
+    assert!(
+        with_item_lease(
+            delivery.clone(),
+            store.append_page_once(&crawl, &delivery.id, &body)
+        )
+        .await
+        .unwrap()
+        .created
+    );
+    assert!(
+        !with_item_lease(
+            delivery.clone(),
+            store.append_page_once(&crawl, &delivery.id, &body)
+        )
+        .await
+        .unwrap()
+        .created
+    );
+    let ledger = store
+        .publisher_ledger(PublisherCommand::List {
+            origin: origin.clone(),
+            after: String::new(),
+            limit: 100,
+        })
+        .await
+        .unwrap();
+    let rows = ledger["entries"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["numerator"], "415800000000");
+    assert_eq!(rows[0]["denominator"], "1000000000");
+    let owner = uuid::Uuid::new_v4().to_string();
+    store
+        .publisher_ledger(PublisherCommand::Claim {
+            origin: origin.clone(),
+            owner: owner.clone(),
+        })
+        .await
+        .unwrap();
+    assert!(
+        store
+            .publisher_ledger(PublisherCommand::Claim {
+                origin: origin.clone(),
+                owner: uuid::Uuid::new_v4().to_string()
+            })
+            .await
+            .is_err()
+    );
+    let batch = uuid::Uuid::new_v4().to_string();
+    let command = PublisherCommand::Prepare {
+        origin: origin.clone(),
+        owner: owner.clone(),
+        id: batch.clone(),
+        asset: "USDC".into(),
+        entries: vec![rows[0]["cursor"].as_str().unwrap().into()],
+    };
+    let first = store.publisher_ledger(command.clone()).await.unwrap();
+    assert_eq!(first["amount_atoms"], "415");
+    assert_eq!(store.publisher_ledger(command).await.unwrap(), first);
+    let confirm = PublisherCommand::Confirm {
+        id: batch.clone(),
+        transaction: format!("fixture{}", uuid::Uuid::new_v4().simple()),
+        actor: owner,
+    };
+    let paid = store.publisher_ledger(confirm.clone()).await.unwrap();
+    assert_eq!(paid["state"], "confirmed");
+    assert_eq!(store.publisher_ledger(confirm).await.unwrap(), paid);
+    assert!(
+        store
+            .publisher_ledger(PublisherCommand::Prepare {
+                origin,
+                owner: uuid::Uuid::new_v4().to_string(),
+                id: uuid::Uuid::new_v4().to_string(),
+                asset: "USDC".into(),
+                entries: vec![rows[0]["cursor"].as_str().unwrap().into()]
+            })
+            .await
+            .is_err()
+    );
+    store.ack_item(&delivery).await.unwrap();
+    store.delete_crawl(&crawl).await.unwrap();
+}
+
+#[tokio::test]
 async fn claim_splits_and_one_host_budget_is_shared() {
     let Ok(pd) = std::env::var("CRAWL4RS_TIKV_PD") else {
         eprintln!("skip tikv live test: CRAWL4RS_TIKV_PD is unset");
@@ -312,6 +505,11 @@ async fn stale_delivery_cannot_publish_renew_or_ack() {
             .await
             .is_err()
     );
+    let records = store.public_crawl_records("", "", 100).await.unwrap();
+    assert!(
+        !records.to_string().contains("fresh-request"),
+        "an authorization without a signature is not a public crawl record"
+    );
 
     assert!(
         with_item_lease(first.clone(), store.append_page_once(&id, &item.id, &body))
@@ -459,6 +657,7 @@ async fn publisher_billing_survives_handoff_and_fences_completion() {
     let store = TikvStore::connect(&pd).await.unwrap();
     let crawl = format!("ap-southeast-1~{}", uuid::Uuid::new_v4());
     let budget = BillingBudget {
+        credit_contract: None,
         reservation: uuid::Uuid::new_v4().to_string(),
         entrypoint: "crawl".into(),
         monthly: 1,
@@ -596,6 +795,11 @@ async fn publisher_billing_survives_handoff_and_fences_completion() {
     )
     .await
     .unwrap();
+    let by_id = store
+        .public_crawl_records(&record.request_id, "", 100)
+        .await
+        .unwrap();
+    assert!(by_id["records"].as_array().unwrap().is_empty());
     assert!(
         with_item_lease(
             browser.clone(),

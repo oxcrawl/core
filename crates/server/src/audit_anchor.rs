@@ -365,8 +365,8 @@ async fn pending_record(
     ))
 }
 
-/// The 256-bit random request ID is a receipt capability. Never return tenant/job IDs,
-/// plaintext paths/queries, credentials or request bodies in this public response.
+/// The 256-bit request ID selects one receipt. The public body is the website,
+/// signature and request ID. Billing, tenant identity and page content stay out.
 pub(crate) async fn public_request_proof(
     jobs: &dyn JobStore,
     archive: &dyn BlobStore,
@@ -404,6 +404,10 @@ pub(crate) async fn public_request_proof(
     {
         return Err(error());
     }
+    let public_record = crawl4rs_core::request_signing::public_audit_view(&record)?;
+    if public_record["request_id"] != id || public_record["created"] != created {
+        return Err(error());
+    }
     let published = jobs
         .audit_proof_link(id, created / 60)
         .await
@@ -418,7 +422,7 @@ pub(crate) async fn public_request_proof(
     };
     let Some(link) = link else {
         return Ok(
-            serde_json::json!({"state":"timestamp_pending","evidence":"prepared_authorization_not_delivery","record":record,"record_base64":STANDARD.encode(bytes)}),
+            serde_json::json!({"state":"timestamp_pending","evidence":"prepared_authorization_not_delivery","record":public_record}),
         );
     };
     if link.len() > 4096 {
@@ -445,7 +449,7 @@ pub(crate) async fn public_request_proof(
     let check_proof = proof.clone();
     crawl4rs_core::run_cpu(move || verify_link(&check, &check_link, &check_proof)).await?;
     Ok(
-        serde_json::json!({"state":"timestamp_verified","evidence":"prepared_authorization_not_delivery","record":record,"record_base64":STANDARD.encode(bytes),"inclusion":link,"timestamp":proof}),
+        serde_json::json!({"state":"timestamp_verified","evidence":"prepared_authorization_not_delivery","record":public_record,"inclusion":link,"timestamp":proof}),
     )
 }
 

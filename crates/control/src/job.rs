@@ -134,6 +134,13 @@ pub struct AuditAnchorClaim {
 
 #[async_trait]
 pub trait JobStore: Send + Sync {
+    async fn publisher_ledger(
+        &self,
+        _command: crate::PublisherCommand,
+    ) -> Result<serde_json::Value, ControlError> {
+        Err(ControlError::msg("regional publisher ledger unavailable"))
+    }
+
     /// Allocate once under a delivery lease; unsupported stores fail closed.
     async fn page_billing(
         &self,
@@ -186,6 +193,34 @@ pub trait JobStore: Send + Sync {
         _limit: u32,
     ) -> Result<serde_json::Value, ControlError> {
         Err(ControlError::msg("public origin registry unavailable"))
+    }
+    /// Paginated anonymous log. `query` is empty, a website origin, or a request ID.
+    async fn public_crawl_records(
+        &self,
+        _query: &str,
+        _after: &str,
+        _limit: u32,
+    ) -> Result<serde_json::Value, ControlError> {
+        Err(ControlError::msg("public crawl records unavailable"))
+    }
+
+    /// Durable recent departures written by the display consumer, never by a crawl task.
+    /// Each row is origin, full URL, unix seconds, unix milliseconds, and a unique suffix.
+    async fn record_public_departures(
+        &self,
+        _rows: &[(String, String, u64, u64, String)],
+    ) -> Result<(), ControlError> {
+        Ok(())
+    }
+
+    /// Newest-first recent archive. `query` is empty or a website. No request ID, no signature.
+    async fn public_recent_archive(
+        &self,
+        _query: &str,
+        _after: &str,
+        _limit: u32,
+    ) -> Result<serde_json::Value, ControlError> {
+        Err(ControlError::msg("public crawl records unavailable"))
     }
 
     async fn claim_audit_anchor(
