@@ -52,6 +52,9 @@ pub fn live_needs_refresh(now: u64, at_ms: u64) -> bool {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FrontierItem {
+    /// Stable across retries and HTTP-to-browser handoff.
+    #[serde(default)]
+    pub logical_page_id: String,
     /// Carries the logical page deadline and attempt history across worker lanes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub page_execution: Option<crawl4rs_core::ExecutionReport>,
@@ -491,6 +494,7 @@ mod tests {
 
     fn item(id: &str, shard: u32, lane: &str) -> FrontierItem {
         FrontierItem {
+            logical_page_id: String::new(),
             page_execution: None,
             id: id.into(),
             crawl_id: "c".into(),

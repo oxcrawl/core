@@ -22,15 +22,21 @@ reuse challenge clearance, or treat Cloudflare verification as publisher consent
 - Only unchallenged 404/410 responses mean a missing robots file. Other errors
   fail closed and are cached for 60 seconds to avoid repeatedly probing an
   unavailable policy. Stale allow rules are not used after a failed refresh.
-- Each origin has one in-flight request and at least one second between starts
-  in a crawler process. Robots downloads share this slot with content requests.
+- Each origin has one in-flight request in a crawler process. The default
+  policy has at least one second between starts; robots share that slot.
+  Explicit regional burst mode instead uses a TiKV wire-request bucket with
+  capacity two and an explicitly divided regional refill allocation. It covers
+  robots, content, redirects, retries and browser resources without multiplying
+  allowance per worker. Publisher spacing and response cooldowns remain binding.
   Slower operator limits, Crawl-delay and Request-rate remain binding.
 - 401/403, challenge bodies and `cf-mitigated: challenge` stop the request and
   cause a 30-minute origin cooldown. 429/503 honor the complete Retry-After,
   including waits over 24 hours. A wait exceeding the task deadline ends the
   task with a retry-later error; it never causes an early retry.
 
-These gates are process-local. Distributed queue admission already has a shared
+The single-in-flight slots are process-local. In regional burst mode, wire
+budgets, publisher spacing and response cooldowns are also fenced in TiKV.
+Distributed queue admission already has a shared
 host token budget, but it is not a distributed lease for every browser resource,
 redirect and robots request. Until that lease exists, run only one network
 crawler process for an origin; multiple independent replicas cannot claim the

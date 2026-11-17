@@ -238,6 +238,9 @@ impl CrawlService {
             let document = outcome?;
             return Ok(FetchOutcome::Page(document));
         }
+        if cfg.billing.is_some() {
+            return Err("publisher billing requires regional TiKV execution".into());
+        }
         screen_public_url(url).await?;
         self.role.allows(&cfg, lane_of(&cfg))?;
         let browser = wants_browser(&cfg);
@@ -331,6 +334,9 @@ impl CrawlService {
         }
         let id = crawl4rs_control::regional_crawl_id();
         let distributed = self.frontier.is_distributed();
+        if cfg.billing.is_some() && !distributed {
+            return Err("publisher billing requires regional TiKV execution".into());
+        }
         let (spec, page_limit) = if distributed {
             let (spec, deep_limit) = spec_from(&mut cfg);
             let page_limit = if deep_limit > 0 {
@@ -404,7 +410,7 @@ impl CrawlService {
         self.page_bodies(id, after, limit, true).await
     }
 
-    async fn page_bodies(
+    pub(crate) async fn page_bodies(
         &self,
         id: &str,
         after: i64,
@@ -418,6 +424,29 @@ impl CrawlService {
             .map_err(|err| err.to_string())?;
         for page in &mut pages {
             self.hydrate_page_body(&mut page.body, include_html).await;
+            // A published reference is not a completed response until its body
+            // can be read. Never silently serve a truncated card as the full page.
+            let missing_markdown = page
+                .body
+                .get("markdown")
+                .and_then(Value::as_str)
+                .is_none_or(str::is_empty)
+                && page
+                    .body
+                    .get("artifacts")
+                    .and_then(Value::as_array)
+                    .is_some_and(|refs| {
+                        refs.iter().any(|artifact| {
+                            artifact.get("kind").and_then(Value::as_str) == Some("markdown")
+                                && artifact
+                                    .get("bytes")
+                                    .and_then(Value::as_u64)
+                                    .is_some_and(|n| n > 0)
+                        })
+                    });
+            if missing_markdown {
+                return Err("page markdown temporarily unavailable".into());
+            }
         }
         Ok(pages)
     }
@@ -826,6 +855,9 @@ impl CrawlService {
             .unwrap_or_else(|| CrawlResult::failure(&item.url, "no page"));
         if result.needs_browser && item.lane != "browser" {
             let mut next = item.clone();
+            if next.logical_page_id.is_empty() {
+                next.logical_page_id = item.id.clone();
+            }
             next.id = Uuid::new_v4().to_string();
             next.lane = "browser".to_string();
             next.redelivered = 0;
@@ -860,6 +892,28 @@ impl CrawlService {
             }
         }
         let result = self.decorate(&item.tenant, &cfg, result).await;
+        // A preview is provisional: never attach a successful delivery status.
+        if cfg.emit_preview
+            && result.success
+            && result
+                .policy
+                .as_ref()
+                .is_some_and(|p| p.saving_mode == crawl4rs_core::SavingMode::Full)
+        {
+            let card = crawl4rs_core::PageCard::from_result(&result);
+            if !card.markdown.is_empty() {
+                self.jobs
+                    .append_event(
+                        &item.crawl_id,
+                        "preview",
+                        &json!({"markdown": card.markdown, "title": card.title}),
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                self.kick(&item.crawl_id);
+            }
+        }
+
         self.record_page(
             &item.crawl_id,
             &item.tenant,
@@ -935,6 +989,7 @@ impl CrawlService {
             .map(|url| {
                 let host = host_of_url(url).unwrap_or_default();
                 FrontierItem {
+                    logical_page_id: String::new(),
                     page_execution: None,
                     id: Uuid::new_v4().to_string(),
                     crawl_id: crawl_id.to_string(),
@@ -1024,6 +1079,31 @@ impl CrawlService {
         item_id: Option<&str>,
         mut document: PageDocument,
     ) -> Result<bool, String> {
+        if item_id.is_some() {
+            let header = self
+                .jobs
+                .get(crawl_id)
+                .await
+                .map_err(|e| e.to_string())?
+                .ok_or("missing crawl")?;
+            let payload: Value =
+                serde_json::from_str(&header.payload_json).map_err(|_| "invalid crawl payload")?;
+            if payload
+                .pointer("/config/billing")
+                .is_some_and(|v| !v.is_null())
+            {
+                let audit = crawl4rs_core::request_signing::current_request_audit()
+                    .ok_or("missing page audit")?;
+                document.billing = Some(
+                    audit
+                        .billing_for(&document.card.final_url, true)
+                        .await
+                        .map_err(|e| e.to_string())?
+                        .ok_or("missing page billing")?
+                        .page,
+                );
+            }
+        }
         self.offload_page_bodies(tenant, &mut document).await?;
         if let Some(execution) = &mut document.execution {
             execution.delivery = "succeeded".into();
@@ -1087,7 +1167,10 @@ impl CrawlService {
         }
         let refs = self.store_artifact_set(tenant, objects).await?;
         document.artifacts.extend(refs);
-        document.markdown.clear();
+        // S3 remains durable; a bounded inline copy avoids a read on delivery.
+        if document.markdown.len() > 64 * 1024 {
+            document.markdown.clear();
+        }
         document.html.clear();
         document.raw_html.clear();
         Ok(())
@@ -1835,7 +1918,7 @@ mod tests {
         assert_eq!(started.elapsed(), Duration::from_millis(100));
         assert_eq!(blobs.completed.load(Ordering::Relaxed), 3);
         assert!(
-            document.markdown.is_empty()
+            !document.markdown.is_empty()
                 && document.html.is_empty()
                 && document.raw_html.is_empty()
         );
@@ -1860,6 +1943,54 @@ mod tests {
         body["markdown"] = json!("inline");
         service.hydrate_page_body(&mut body, true).await;
         assert_eq!(body["markdown"], "inline");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn page_read_requires_full_markdown_and_can_omit_html_objects() {
+        let blobs = Arc::new(DelayedBlobs::default());
+        let (_dir, service) = object_service(blobs.clone());
+        let header = crawl4rs_control::CrawlHeader {
+            id: "read-fixture".into(),
+            tenant: "tenant".into(),
+            status: "done".into(),
+            idempotency_key: None,
+            webhook_url: None,
+            payload_json: "{}".into(),
+            created_at: 0,
+            webhook_result: None,
+        };
+        service.jobs.insert(&header).await.unwrap();
+        blobs
+            .objects
+            .lock()
+            .unwrap()
+            .insert("markdown-object".into(), b"full markdown".to_vec());
+        blobs
+            .objects
+            .lock()
+            .unwrap()
+            .insert("html-object".into(), b"raw html".to_vec());
+        service
+            .jobs
+            .append_page(
+                &header.id,
+                &json!({
+                    "card":{"success":true,"markdown":"truncated"}, "markdown":"",
+                    "artifacts":[{"kind":"markdown","key":"markdown-object","bytes":13},
+                                 {"kind":"html","key":"html-object","bytes":8}]
+                }),
+            )
+            .await
+            .unwrap();
+        let pages = service.page_bodies(&header.id, 0, 1, false).await.unwrap();
+        assert_eq!(pages[0].body["markdown"], "full markdown");
+        assert!(pages[0].body.get("raw_html").is_none());
+        assert_eq!(blobs.reads.load(Ordering::Relaxed), 1);
+        let pages = service.pages(&header.id, 0, 1).await.unwrap();
+        assert_eq!(pages[0].body["raw_html"], "raw html");
+        assert_eq!(blobs.reads.load(Ordering::Relaxed), 3);
+        blobs.objects.lock().unwrap().remove("markdown-object");
+        assert!(service.page_bodies(&header.id, 0, 1, false).await.is_err());
     }
 
     #[tokio::test(start_paused = true)]
@@ -2153,6 +2284,58 @@ pub(crate) struct ExecutionRequestAudit {
 }
 #[async_trait::async_trait]
 impl crawl4rs_core::request_signing::RequestAudit for ExecutionRequestAudit {
+    async fn preview(
+        &self,
+        markdown: String,
+        title: String,
+    ) -> Result<(), crawl4rs_core::CrawlError> {
+        if markdown.chars().count() > 8000 || title.len() > 4096 {
+            return Err(crawl4rs_core::CrawlError::fetch("preview bound exceeded"));
+        }
+        crawl4rs_control::with_item_lease(
+            self.item.clone(),
+            self.jobs.append_event(
+                &self.item.crawl_id,
+                "preview",
+                &json!({"markdown":markdown,"title":title}),
+            ),
+        )
+        .await
+        .map_err(|e| crawl4rs_core::CrawlError::fetch(e.to_string()))?;
+        Ok(())
+    }
+    async fn billing_for(
+        &self,
+        url: &str,
+        resource: bool,
+    ) -> Result<
+        Option<crawl4rs_core::publisher_billing::BillingAuthorization>,
+        crawl4rs_core::CrawlError,
+    > {
+        let header = self
+            .jobs
+            .get(&self.item.crawl_id)
+            .await
+            .map_err(|e| crawl4rs_core::CrawlError::fetch(e.to_string()))?
+            .ok_or_else(|| crawl4rs_core::CrawlError::fetch("missing billing crawl"))?;
+        let spec: CrawlSpec = serde_json::from_str(&header.payload_json)
+            .map_err(|_| crawl4rs_core::CrawlError::fetch("invalid billing crawl"))?;
+        let budget = spec
+            .config
+            .billing
+            .ok_or_else(|| crawl4rs_core::CrawlError::fetch("missing trusted billing context"))?;
+        let id = if self.item.logical_page_id.is_empty() {
+            &self.item.id
+        } else {
+            &self.item.logical_page_id
+        };
+        let page = crawl4rs_control::with_item_lease(self.item.clone(), self.jobs.page_billing(id))
+            .await
+            .map_err(|e| crawl4rs_core::CrawlError::fetch(e.to_string()))?
+            .ok_or_else(|| crawl4rs_core::CrawlError::fetch("missing page billing"))?;
+        budget.authorize(&page, url, resource).map(Some)
+    }
+
     fn signing_lease(&self) -> Option<crawl4rs_core::request_signing::SigningLease> {
         Some(crawl4rs_core::request_signing::SigningLease {
             crawl_id: self.item.crawl_id.clone(),
@@ -2165,6 +2348,14 @@ impl crawl4rs_core::request_signing::RequestAudit for ExecutionRequestAudit {
         &self,
         record: crawl4rs_core::request_signing::RequestAuthorization,
     ) -> Result<(), crawl4rs_core::CrawlError> {
+        if record.billing.is_some() {
+            crawl4rs_control::with_item_lease(
+                self.item.clone(),
+                self.jobs.validate_billing(&record),
+            )
+            .await
+            .map_err(|e| crawl4rs_core::CrawlError::fetch(e.to_string()))?;
+        }
         let key = format!(
             "request-audit-v1/records/{:012}/{}.json",
             record.created / 60,

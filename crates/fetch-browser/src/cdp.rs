@@ -324,6 +324,7 @@ impl BrowserSession for CdpSession {
         self.socket.fatal = None;
         self.socket.denied.clear();
         self.socket.frame_denials.clear();
+        self.socket.billing_child_frames.clear();
         self.socket.signals = Default::default();
         self.readiness = NavigationReadiness::default();
         self.status = 0;
@@ -1026,6 +1027,7 @@ struct PolicySocket {
     fatal: Option<CrawlError>,
     denied: Vec<Value>,
     frame_denials: HashMap<i64, (String, String, CrawlError)>,
+    billing_child_frames: std::collections::HashSet<String>,
     guard_installs: HashMap<i64, String>,
     auxiliary_pending: HashMap<String, usize>,
     guard_methods: HashMap<i64, &'static str>,
@@ -1049,6 +1051,7 @@ impl PolicySocket {
             fatal: None,
             denied: Vec::new(),
             frame_denials: HashMap::new(),
+            billing_child_frames: Default::default(),
             guard_installs: HashMap::new(),
             auxiliary_pending: HashMap::new(),
             guard_methods: HashMap::new(),
@@ -1159,6 +1162,29 @@ async fn read_cdp(socket: &mut PolicySocket) -> Result<Value, CrawlError> {
         let method = value["method"].as_str().unwrap_or("");
         let session = value["sessionId"].as_str().unwrap_or("").to_string();
         let p = &value["params"];
+        if method == "Page.frameAttached" {
+            if let Some(frame) = p["frameId"].as_str() {
+                if socket.billing_child_frames.len() >= 128 {
+                    return Err(CrawlError::fetch("browser frame capacity exhausted"));
+                }
+                socket.billing_child_frames.insert(frame.to_string());
+            }
+        } else if method == "Page.frameDetached" {
+            if let Some(frame) = p["frameId"].as_str() {
+                socket.billing_child_frames.remove(frame);
+            }
+        } else if method == "Page.frameNavigated"
+            && let Some(frame) = p["frame"]["id"].as_str()
+        {
+            if p["frame"]["parentId"].as_str().is_some() {
+                if socket.billing_child_frames.len() >= 128 {
+                    return Err(CrawlError::fetch("browser frame capacity exhausted"));
+                }
+                socket.billing_child_frames.insert(frame.to_string());
+            } else {
+                socket.billing_child_frames.remove(frame);
+            }
+        }
         if method == "Target.attachedToTarget" {
             // New workers/frames stay paused until the same request guard is installed.
             let child = p["sessionId"]
@@ -1316,7 +1342,10 @@ async fn read_cdp(socket: &mut PolicySocket) -> Result<Value, CrawlError> {
                             .merge(&crawl4rs_core::ContentSignals::parse(v));
                     }
                 }
-                policy.0.after(&url, status as u16, &headers, &[]);
+                policy
+                    .0
+                    .after_network(&url, status as u16, &headers, &[])
+                    .await?;
                 if crawl4rs_core::access_restriction_reason(status as u16, &headers, &[]).is_some()
                     || !policy.0.response_allowed(&headers)
                 {
@@ -1391,6 +1420,11 @@ async fn read_cdp(socket: &mut PolicySocket) -> Result<Value, CrawlError> {
                             | "Other"
                     )
                 });
+                let billing_resource = subresource
+                    || socket.session_parents.contains_key(&session)
+                    || p["frameId"]
+                        .as_str()
+                        .is_some_and(|frame| socket.billing_child_frames.contains(frame));
                 socket.tasks.retain(|task| !task.is_finished());
                 if socket.tasks.len() + socket.leases.len() >= 128 {
                     return Err(CrawlError::fetch(
@@ -1407,10 +1441,12 @@ async fn read_cdp(socket: &mut PolicySocket) -> Result<Value, CrawlError> {
                             let has_body = wire_request["hasPostData"].as_bool() == Some(true)
                                 || wire_request.get("postDataEntries").is_some();
                             let wire_url = url.clone();
-                            let request = crawl4rs_core::run_cpu(move || {
+                            let mut request = crawl4rs_core::run_cpu(move || {
                                 browser_signing_request(&wire_url, &wire_request)
                             })
                             .await?;
+                            request.signing_resource = billing_resource;
+                            policy.0.acquire_origin(&url).await?;
                             let prepared = signing.prepare(request).await?;
                             let body = if has_body {
                                 Some(
@@ -1555,7 +1591,8 @@ async fn read_cdp(socket: &mut PolicySocket) -> Result<Value, CrawlError> {
             if let Some(policy) = &socket.policy {
                 policy
                     .0
-                    .after(&document.url, document.status, &document.headers, &bytes);
+                    .after_network(&document.url, document.status, &document.headers, &bytes)
+                    .await?;
             }
             if crawl4rs_core::access_restriction_reason(document.status, &document.headers, &bytes)
                 .is_some()

@@ -353,7 +353,22 @@ mod tests {
         pipeline_over(Arc::new(EchoFetch))
     }
 
+    struct TestNameResolver;
+    #[async_trait]
+    impl NameResolver for TestNameResolver {
+        async fn resolve(
+            &self,
+            host: &str,
+            port: u16,
+        ) -> Result<Vec<std::net::SocketAddr>, String> {
+            tokio::net::lookup_host((host, port))
+                .await
+                .map(|a| a.collect())
+                .map_err(|e| e.to_string())
+        }
+    }
     fn pipeline_over(fetch: Arc<dyn Fetcher>) -> Pipeline {
+        install_name_resolver(Arc::new(TestNameResolver));
         Pipeline {
             site_policies: Arc::new(Vec::new()),
             http: fetch.clone(),
@@ -764,6 +779,184 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn provisional_preview_precedes_durable_page_and_is_opt_in() {
+        let (service, _, id, item) = one_item(
+            Arc::new(EchoFetch),
+            Arc::new(crawl4rs_control::MemoryFrontier::cluster()),
+        )
+        .await;
+        let header = service.header(&id).await.unwrap().unwrap();
+        let mut spec: serde_json::Value = serde_json::from_str(&header.payload_json).unwrap();
+        spec["config"]["emit_preview"] = serde_json::json!(true);
+        service
+            .jobs
+            .set_payload(&id, &spec.to_string())
+            .await
+            .unwrap();
+        service
+            .run_watched(
+                &item,
+                std::time::Duration::from_secs(15),
+                std::time::Duration::from_secs(60),
+            )
+            .await
+            .unwrap();
+        let events = service.events_after(&id, 0).await.unwrap();
+        let preview = events.iter().find(|e| e.kind == "preview").unwrap();
+        let page = events.iter().find(|e| e.kind == "page").unwrap();
+        assert!(preview.seq < page.seq);
+        assert!(!preview.body["markdown"].as_str().unwrap().is_empty());
+        assert!(preview.body.get("success").is_none());
+        assert!(!CrawlerRunConfig::default().emit_preview);
+    }
+
+    #[tokio::test]
+    async fn prefix_parsing_overlaps_download_but_publication_waits_for_full_policy_check() {
+        struct Download {
+            release: tokio::sync::Notify,
+            restricted: bool,
+        }
+        #[async_trait]
+        impl Fetcher for Download {
+            async fn fetch(&self, req: FetchRequest) -> Result<FetchedPage, CrawlError> {
+                let prefix = format!("<html><body><p>{}</p>", "Early readable text. ".repeat(400));
+                if let Some(tx) = &req.body_prefix {
+                    tx.send(BodyPrefix {
+                        encoded: false,
+                        page: FetchedPage {
+                            url: req.url.clone(),
+                            final_url: req.url.clone(),
+                            status: 200,
+                            headers: vec![("content-type".into(), "text/html".into())],
+                            body: prefix.clone().into_bytes(),
+                            ..Default::default()
+                        },
+                    })
+                    .await
+                    .unwrap();
+                }
+                self.release.notified().await;
+                Ok(FetchedPage {
+                    url: req.url.clone(),
+                    final_url: req.url,
+                    status: 200,
+                    headers: if self.restricted {
+                        vec![
+                            ("content-type".into(), "text/html".into()),
+                            ("content-signal".into(), "use=reference".into()),
+                        ]
+                    } else {
+                        vec![("content-type".into(), "text/html".into())]
+                    },
+                    body: format!("{prefix}<p>Complete tail.</p></body></html>").into_bytes(),
+                    ..Default::default()
+                })
+            }
+        }
+        struct Processor {
+            parsed: Arc<tokio::sync::Notify>,
+        }
+        impl PageProcessor for Processor {
+            fn process(&self, page: &FetchedPage, cfg: &CrawlerRunConfig) -> ProcessedPage {
+                let result = crawl4rs_html::HtmlProcessor.process(page, cfg);
+                self.parsed.notify_one();
+                result
+            }
+        }
+        for restricted in [false, true] {
+            let fetch = Arc::new(Download {
+                release: tokio::sync::Notify::new(),
+                restricted,
+            });
+            let parsed = Arc::new(tokio::sync::Notify::new());
+            let mut pipeline = pipeline_over(fetch.clone());
+            pipeline.process = Arc::new(Processor {
+                parsed: parsed.clone(),
+            });
+            let dir = tempfile::tempdir().unwrap();
+            let service = Arc::new(CrawlService::new(
+                Arc::new(Crawler::from_pipeline(pipeline)),
+                Arc::new(
+                    crawl4rs_control::SqliteJobs::open(dir.path().join("jobs.sqlite")).unwrap(),
+                ),
+                Arc::new(crawl4rs_control::DirBlob::open(dir.path().join("objects")).unwrap()),
+                Arc::new(crawl4rs_control::MemoryFrontier::cluster()),
+                WorkerRole::Http,
+                None,
+            ));
+            let cfg = CrawlerRunConfig {
+                emit_preview: true,
+                allow_policy_downgrade: true,
+                fetch_mode: FetchMode::Http,
+                ..Default::default()
+            };
+            let id = match service
+                .batch_scrape(
+                    "fixture",
+                    vec!["https://93.184.216.34/".into()],
+                    cfg,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap()
+            {
+                crate::service::AdmitOutcome::Created { crawl_id } => crawl_id,
+                _ => unreachable!(),
+            };
+            let parts = service
+                .frontier
+                .claim("preview-worker", "http")
+                .await
+                .unwrap();
+            let draining = {
+                let service = service.clone();
+                tokio::spawn(async move { service.drain_once(&parts, "http").await })
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(5), parsed.notified())
+                .await
+                .unwrap();
+            assert!(
+                !draining.is_finished(),
+                "prefix parsed while source still downloading"
+            );
+            assert!(
+                !service
+                    .events_after(&id, 0)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|e| e.kind == "preview")
+            );
+            fetch.release.notify_one();
+            assert!(draining.await.unwrap());
+            let events = service.events_after(&id, 0).await.unwrap();
+            if restricted {
+                assert!(
+                    !events.iter().any(|e| e.kind == "preview"),
+                    "late retention restriction must suppress parsed candidates"
+                );
+                let pages = service.pages(&id, 0, 1).await.unwrap();
+                let text = pages[0].body["markdown"].as_str().unwrap();
+                assert!(
+                    text.chars().count() <= 200,
+                    "reference mode permits only the existing bounded excerpt"
+                );
+                assert!(!text.contains("Complete tail"));
+                assert_eq!(pages[0].body["policy"]["saving_mode"], "reference");
+            } else {
+                assert!(events.iter().filter(|e| e.kind == "preview").count() >= 2);
+                assert!(
+                    service.pages(&id, 0, 1).await.unwrap()[0].body["markdown"]
+                        .as_str()
+                        .unwrap()
+                        .contains("Complete tail")
+                );
+            }
+        }
+    }
+
     /// Answers like [`EchoFetch`] after a delay, so a test can overlap or interrupt a page.
     struct SlowFetch(std::time::Duration);
 
@@ -1037,3 +1230,6 @@ mod tests {
         assert!(result.err().unwrap().contains("delivery failed"));
     }
 }
+
+mod origin_limiter;
+pub use origin_limiter::RegionalOriginLimiter;
