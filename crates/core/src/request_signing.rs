@@ -353,6 +353,84 @@ pub struct RequestAuthorization {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub billing: Option<BillingAuthorization>,
 }
+
+/// Anonymous crawl log: authorized website, signature and request id.
+/// Customer billing and page content never appear in this object.
+pub fn public_crawl_record(record: &RequestAuthorization) -> Result<serde_json::Value, CrawlError> {
+    let origin =
+        url::Url::parse(&record.origin).map_err(|_| error("invalid public crawl record"))?;
+    if record.request_id.len() != 64
+        || !record.request_id.bytes().all(|b| b.is_ascii_hexdigit())
+        || origin.scheme() != "https"
+        || origin.origin().ascii_serialization() != record.origin
+        || record.method.is_empty()
+        || record.method.len() > 32
+        || !record
+            .method
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b == b'-')
+        || record.signature.is_empty()
+        || record.signature.len() > 4096
+        || record.signature_input.is_empty()
+        || record.signature_input.len() > 8192
+        || record.signer.is_empty()
+        || record.signer.len() > 512
+        || record.key_id.is_empty()
+        || record.key_id.len() > 128
+        || record.signature_base_sha256.is_empty()
+        || record.signature_base_sha256.len() > 128
+        || record.content_digest.len() > 256
+        || record.created == 0
+        || record.expires < record.created
+    {
+        return Err(error("invalid public crawl record"));
+    }
+    let mut public = serde_json::json!({
+        "request_id": record.request_id,
+        "origin": record.origin,
+        "method": record.method,
+        "created": record.created,
+        "expires": record.expires,
+        "key_id": record.key_id,
+        "signer": record.signer,
+        "signature": record.signature,
+        "signature_input": record.signature_input,
+        "signature_base_sha256": record.signature_base_sha256,
+        "content_digest": record.content_digest,
+    });
+    if let Some(content_type) = &record.content_type {
+        if content_type.is_empty()
+            || content_type.len() > 128
+            || content_type.contains(['\r', '\n'])
+        {
+            return Err(error("invalid public crawl record"));
+        }
+        public["content_type"] = serde_json::Value::String(content_type.clone());
+    }
+    Ok(public)
+}
+
+/// Rebuild a stored or archived authorization into the anonymous crawl log.
+/// Unknown fields, billing and result bodies are dropped.
+pub fn parse_public_crawl_record(
+    value: &serde_json::Value,
+) -> Result<serde_json::Value, CrawlError> {
+    let record: RequestAuthorization =
+        serde_json::from_value(value.clone()).map_err(|_| error("invalid public crawl record"))?;
+    public_crawl_record(&record)
+}
+
+pub fn public_audit_view(envelope: &serde_json::Value) -> Result<serde_json::Value, CrawlError> {
+    if envelope.get("profile").and_then(|value| value.as_str()) != Some("oxcrawl-audit-v1") {
+        return Err(error("invalid public crawl record"));
+    }
+    parse_public_crawl_record(
+        envelope
+            .get("authorization")
+            .unwrap_or(&serde_json::Value::Null),
+    )
+}
+
 #[async_trait]
 pub trait RequestAudit: Send + Sync {
     async fn preview(&self, _markdown: String, _title: String) -> Result<(), CrawlError> {
@@ -1719,6 +1797,80 @@ mod replay_tests {
             )
             .await
             .is_ok()
+        );
+    }
+
+    #[test]
+    fn public_crawl_record_keeps_website_signature_and_id() {
+        use crate::publisher_billing::{BillingBudget, PublisherPrice};
+        let budget = BillingBudget {
+            credit_contract: None,
+            reservation: "customer-hold".into(),
+            entrypoint: "crawl".into(),
+            monthly: 1,
+            purchased: 0,
+            bonus: 0,
+            prices: vec![PublisherPrice {
+                origin: "https://example.com".into(),
+                agreement: "customer-agreement".into(),
+                version: "v1".into(),
+                currency: "USD".into(),
+                amount: 2,
+            }],
+        };
+        let page = budget.allocate("customer-page".into(), 0).unwrap();
+        let billing = budget
+            .authorize(&page, "https://example.com/secret-path", false)
+            .unwrap();
+        let record = RequestAuthorization {
+            request_id: "ab".repeat(32),
+            origin: "https://example.com".into(),
+            method: "GET".into(),
+            created: 1_700_000_000,
+            expires: 1_700_000_060,
+            key_id: "region-a-key-1".into(),
+            signer: "https://oxcrawl.com/".into(),
+            signature_input: "crawl=(\"@method\");created=1700000000".into(),
+            signature: "c2ln".into(),
+            signature_base_sha256: "cd".repeat(32),
+            content_digest: "sha-256=:YQ==:".into(),
+            content_type: None,
+            billing: Some(billing),
+        };
+        let public = public_crawl_record(&record).unwrap();
+        assert_eq!(public["request_id"], record.request_id);
+        assert_eq!(public["origin"], "https://example.com");
+        assert_eq!(public["signature"], "c2ln");
+        let text = public.to_string();
+        for secret in [
+            "customer-hold",
+            "customer-page",
+            "customer-agreement",
+            "secret-path",
+            "markdown",
+            "billing",
+        ] {
+            assert!(!text.contains(secret), "{secret} leaked into {text}");
+        }
+        let mut envelope = serde_json::json!({
+            "profile": "oxcrawl-audit-v1",
+            "authorization": record.clone(),
+            "result": {"markdown": "crawled page body", "html": "<p>crawled page body</p>"}
+        });
+        envelope["authorization"]["markdown"] = serde_json::json!("crawled page body");
+        envelope["authorization"]["tenant"] = serde_json::json!("acme");
+        let view = public_audit_view(&envelope).unwrap();
+        let view_text = view.to_string();
+        assert_eq!(view["request_id"], public["request_id"]);
+        assert!(view.get("billing").is_none());
+        assert!(!view_text.contains("crawled page body"));
+        assert!(!view_text.contains("acme"));
+        assert!(
+            public_crawl_record(&RequestAuthorization {
+                origin: "https://example.com/secret-path".into(),
+                ..record
+            })
+            .is_err()
         );
     }
 }

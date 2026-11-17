@@ -273,6 +273,7 @@ async fn main() {
     let usage_final = usage.clone();
     service.set_observer(Arc::new(LedgerObserver(usage.clone())));
     service.set_max_age(crawl_max_age());
+    service.set_board_token(token.clone());
     let service = Arc::new(service);
     if !distributed {
         // The frontier is in memory, so a crawl the last process left running cannot resume.

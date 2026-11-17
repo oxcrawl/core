@@ -219,10 +219,17 @@ Public publication routes prepared by the nginx template:
 - `/.well-known/oxcrawl-egress.json`: reserved regional egress address.
 - `/crawler-auth.txt`: deployment status and public policy.
 - `/.well-known/oxcrawl-crawl-origins.json`: paginated observed authorized origins.
-- `/crawler-auth/proof/REQUEST_ID?created=UNIX_SECONDS`: safe receipt or pending status.
+- `/.well-known/oxcrawl-crawl-records.json`: the live departure board. Each entry is a successful crawl's full URL and UTC time in milliseconds. Signatures and request IDs are not in this response.
+- `/.well-known/oxcrawl-crawl-records.json?archive=1`: the recent archive of those same successes, newest first, searchable by website or full URL. Empty `q` lists recent crawls. A request ID is not a search. Each entry is the full crawled URL and the UTC time in milliseconds. The archive is written by the display consumer, not by the crawl transaction.
+- `GET /v1/crawl-board`: the live board for a signed-in account, including the signature and request ID when the crawl had one.
+- `/records.html`: the public board and the anonymous recent search. Watching it does not read or wait on crawl tasks.
+- `/crawler-auth/proof/REQUEST_ID?created=UNIX_SECONDS`: the same public record, plus timestamp status when a receipt exists.
 
-A random 256-bit request ID is the capability for a receipt. Public endpoints do
-not provide arbitrary URL/task searches. The authenticated operator endpoint
+Public crawl records contain the authorized HTTPS origin, method, times, signer,
+key id, signature, signature input and content digest. They do not contain
+customer or tenant identity, billing, URL paths or queries, or any crawl result.
+The request ID selects one receipt; it is not a search key for customers or page
+bodies. The authenticated operator endpoint
 `/internal/signing/audits/search` matches a supplied candidate URL against stored
 commitments within a maximum five-minute window, 128 records/page. Public origins
 are authorization observations, not delivery proof; records age out logically

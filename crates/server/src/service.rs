@@ -64,6 +64,11 @@ pub struct CrawlService {
     wakes: Arc<Mutex<HashMap<String, Arc<Notify>>>>,
     /// Same-process admit→fetch wake. Cross-replica uses TiKV `c4/wake/{lane}`.
     frontier_notify: Arc<Notify>,
+    /// Display queue. Crawl tasks only enqueue; they do not read or wait on it.
+    pub board: Arc<crate::departure_board::DepartureBoard>,
+    /// Shared with the fetch listener so a signed-in board read can reach the
+    /// process that actually crawled. Empty on a loopback worker with no token.
+    board_token: Arc<std::sync::RwLock<Option<String>>>,
     /// A crawl still `running` this long after it was created is failed. Zero turns it off.
     max_age: Duration,
 }
@@ -141,6 +146,8 @@ impl CrawlService {
         role: WorkerRole,
         webhook_secret: Option<String>,
     ) -> Self {
+        let board = crate::departure_board::DepartureBoard::start();
+        board.attach_archive(jobs.clone());
         Self {
             crawler,
             jobs,
@@ -152,6 +159,8 @@ impl CrawlService {
             observer: Arc::new(NopObserver),
             wakes: Arc::new(Mutex::new(HashMap::new())),
             frontier_notify: Arc::new(Notify::new()),
+            board,
+            board_token: Arc::new(std::sync::RwLock::new(None)),
             max_age: Duration::ZERO,
         }
     }
@@ -183,6 +192,25 @@ impl CrawlService {
 
     pub fn set_request_archive(&mut self, archive: Arc<dyn BlobStore>) {
         self.request_archive = archive;
+    }
+
+    pub fn set_board_token(&self, token: Option<String>) {
+        *self
+            .board_token
+            .write()
+            .unwrap_or_else(|err| err.into_inner()) = token;
+    }
+
+    pub fn board_token_matches(&self, presented: Option<&str>) -> bool {
+        match self
+            .board_token
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+            .as_deref()
+        {
+            Some(expected) => presented == Some(expected),
+            None => true,
+        }
     }
 
     pub fn set_max_age(&mut self, max_age: Duration) {
@@ -745,6 +773,7 @@ impl CrawlService {
             jobs: self.jobs.clone(),
             blobs: self.request_archive.clone(),
             item: item.clone(),
+            board: Some(self.board.clone()),
         });
         crawl4rs_core::request_signing::with_request_audit(
             audit,
@@ -1125,6 +1154,14 @@ impl CrawlService {
         };
         if !created {
             return Ok(false);
+        }
+        if document.card.success {
+            let page_url = if document.card.final_url.is_empty() {
+                document.card.url.as_str()
+            } else {
+                document.card.final_url.as_str()
+            };
+            self.board.arrive(item_id, page_url);
         }
         // Events stay tiny: pages + hydrate carry the document.
         self.emit(
@@ -2281,6 +2318,7 @@ pub(crate) struct ExecutionRequestAudit {
     pub(crate) jobs: Arc<dyn JobStore>,
     pub(crate) blobs: Arc<dyn BlobStore>,
     pub(crate) item: FrontierItem,
+    pub(crate) board: Option<Arc<crate::departure_board::DepartureBoard>>,
 }
 #[async_trait::async_trait]
 impl crawl4rs_core::request_signing::RequestAudit for ExecutionRequestAudit {
@@ -2380,6 +2418,11 @@ impl crawl4rs_core::request_signing::RequestAudit for ExecutionRequestAudit {
         self.blobs.put(&key, &bytes).await.map_err(|_| {
             crawl4rs_core::CrawlError::fetch("request audit archive failed; send blocked")
         })?;
+        let board_note = (
+            record.request_id.clone(),
+            record.signature.clone(),
+            record.signature_input.clone(),
+        );
         let mut body = serde_json::to_value(record)
             .map_err(|_| crawl4rs_core::CrawlError::fetch("request audit serialization failed"))?;
         body["archive_key"] = json!(key);
@@ -2392,6 +2435,9 @@ impl crawl4rs_core::request_signing::RequestAudit for ExecutionRequestAudit {
         .map_err(|_| {
             crawl4rs_core::CrawlError::fetch("durable fenced request authorization failed")
         })?;
+        if let Some(board) = &self.board {
+            board.remember(&self.item.id, &board_note.0, &board_note.1, &board_note.2);
+        }
         Ok(())
     }
 }
