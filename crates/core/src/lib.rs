@@ -1332,7 +1332,9 @@ mod tests {
     }
 }
 
+pub mod credit_billing;
 pub mod publisher_billing;
+pub mod web_bot_auth;
 
 mod origin_budget;
 pub use origin_budget::{OriginBudgetState, OriginLimiter, SharedOriginBudget};

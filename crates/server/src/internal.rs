@@ -41,11 +41,13 @@ pub fn router(state: WorkerState) -> Router {
         .route("/ready", get(ready))
         .route("/internal/io", get(io_report))
         .route("/internal/signing", get(signing_key_document))
+        .route("/internal/publishers", post(publisher_command))
         .route(
             "/internal/signing/audits/search",
             post(search_request_audits),
         )
         .route("/public/signing/origins", get(public_signing_origins))
+        .route("/public/signing/directory", get(public_signing_directory))
         .route("/public/signing/proof/{id}", get(public_signing_proof))
         .route("/internal/pages", post(pages))
         .route("/internal/crawls", get(list_crawls).post(admit))
@@ -116,6 +118,7 @@ fn fetch_router(service: Arc<CrawlService>) -> Router {
         .route("/ready", get(fetch_ready))
         .route("/health/io", get(fetch_io_report))
         .route("/public/signing/origins", get(public_signing_origins))
+        .route("/public/signing/directory", get(public_signing_directory))
         .route("/public/signing/proof/{id}", get(public_signing_proof))
         .with_state(service)
 }
@@ -368,7 +371,7 @@ async fn authorize(
 ) -> Result<Response, StatusCode> {
     if matches!(
         request.uri().path(),
-        "/health" | "/ready" | "/public/signing/origins"
+        "/health" | "/ready" | "/public/signing/origins" | "/public/signing/directory"
     ) || request
         .uri()
         .path()
@@ -819,5 +822,80 @@ mod page_query_tests {
         let markdown: PageQuery =
             serde_json::from_value(serde_json::json!({"include_html":false})).unwrap();
         assert!(!markdown.include_html);
+    }
+}
+
+async fn publisher_command(
+    State(state): State<Arc<WorkerState>>,
+    Json(command): Json<crawl4rs_control::PublisherCommand>,
+) -> Response {
+    static SLOTS: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    let Ok(_permit) = SLOTS
+        .get_or_init(|| tokio::sync::Semaphore::new(4))
+        .try_acquire()
+    else {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    };
+    match tokio::time::timeout(
+        Duration::from_secs(15),
+        state.service.jobs.publisher_ledger(command),
+    )
+    .await
+    {
+        Ok(Ok(v)) => Json(v).into_response(),
+        _ => StatusCode::BAD_REQUEST.into_response(),
+    }
+}
+
+async fn public_signing_directory(
+    State(state): State<PublicSigningService>,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    let Some(document) = state.0.crawler.signing_key_document() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let Some(authority) = document["identity"]
+        .as_str()
+        .and_then(|s| s.strip_prefix("https://"))
+        .and_then(|s| s.strip_suffix('/'))
+    else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    if headers.get("host").and_then(|s| s.to_str().ok()) != Some(authority) {
+        return StatusCode::MISDIRECTED_REQUEST.into_response();
+    }
+    static SLOTS: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    let Ok(_permit) = SLOTS
+        .get_or_init(|| tokio::sync::Semaphore::new(2))
+        .try_acquire()
+    else {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    };
+    match state.0.crawler.signing_directory().await {
+        Ok((body, headers)) => {
+            let mut response = body.into_response();
+            response.headers_mut().insert(
+                "content-type",
+                axum::http::HeaderValue::from_static(
+                    "application/http-message-signatures-directory+json",
+                ),
+            );
+            response.headers_mut().insert(
+                "cache-control",
+                axum::http::HeaderValue::from_static("public, max-age=30"),
+            );
+            for (name, value) in headers {
+                if let (Ok(name), Ok(value)) = (
+                    axum::http::HeaderName::try_from(name),
+                    axum::http::HeaderValue::try_from(value),
+                ) {
+                    response.headers_mut().insert(name, value);
+                } else {
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
+            }
+            response
+        }
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
 }

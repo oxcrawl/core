@@ -7,6 +7,7 @@
 //! replica heartbeats, `c4/rate` per-host tokens. `c4/u` is the usage ledger.
 //! Crawl execution does not read the ledger.
 
+mod publisher;
 use crate::error::ControlError;
 use crate::frontier::{
     Frontier, FrontierItem, HeldClaim, LEASE_MS, RateRow, claim_needs_refresh, classify_claims,
@@ -277,6 +278,14 @@ const AUDIT_ANCHOR_STATE: &str = "c4/audit/anchor-state-v1";
 
 #[async_trait]
 impl JobStore for TikvStore {
+    async fn publisher_ledger(
+        &self,
+        command: crate::PublisherCommand,
+    ) -> Result<serde_json::Value, ControlError> {
+        command.validate()?;
+        state_txn!(self, txn, { publisher::apply(&mut txn, &command).await })
+    }
+
     async fn page_billing(
         &self,
         page_id: &str,
@@ -300,6 +309,7 @@ impl JobStore for TikvStore {
                     "billing requires a region-owned crawl identifier",
                 ));
             }
+            ensure_credit_running(&mut txn,&item.crawl_id).await?;
             let key = billing_page_key(&item.crawl_id, &page_id);
             if let Some(raw) = txn_get(&mut txn, &key).await? {
                 return serde_json::from_slice(&raw)
@@ -341,6 +351,7 @@ impl JobStore for TikvStore {
             match (billing_budget(&row.payload_json)?, &record.billing) {
                 (None, None) => Ok(()), // v1 is identity evidence only; never payable.
                 (Some(budget), Some(auth)) => {
+                    ensure_credit_running(&mut txn,&item.crawl_id).await?;
                     let raw_lease = txn_get(&mut txn, &lease_key(item.shard, &item.id))
                         .await?
                         .ok_or_else(|| ControlError::msg("missing billing lease"))?;
@@ -356,7 +367,11 @@ impl JobStore for TikvStore {
                     let expected = budget
                         .authorize(&page, &record.origin, auth.resource)
                         .map_err(|e| ControlError::msg(e.to_string()))?;
-                    if &expected != auth {
+                    if crawl4rs_core::request_signing::encode_billing(&expected)
+                        .map_err(|e| ControlError::msg(e.to_string()))?
+                        != crawl4rs_core::request_signing::encode_billing(auth)
+                            .map_err(|e| ControlError::msg(e.to_string()))?
+                    {
                         return Err(ControlError::msg("untrusted billing authorization"));
                     }
                     Ok(())
@@ -911,6 +926,7 @@ impl JobStore for TikvStore {
                     .ok_or_else(|| ControlError::msg("missing crawl"))?;
                 let budget = billing_budget(&row.payload_json)?
                     .ok_or_else(|| ControlError::msg("missing billing budget"))?;
+                ensure_credit_running(&mut txn,&crawl_id).await?;
                 let status = value
                     .pointer("/card/status_code")
                     .and_then(serde_json::Value::as_u64)
@@ -920,7 +936,12 @@ impl JobStore for TikvStore {
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or("");
                 // A transport failure has no HTTP response and creates no publisher payable.
-                let authorization = if status > 0 && page.funding.paid() {
+                let chargeable = if budget.credit_contract.is_some() {
+                    crawl4rs_core::credit_billing::effective_page(&value)
+                } else {
+                    status > 0
+                };
+                let authorization = if chargeable && page.funding.paid() {
                     Some(
                         budget
                             .authorize(&page, url, false)
@@ -930,11 +951,13 @@ impl JobStore for TikvStore {
                     None
                 };
                 let evidence = if let Some(auth) = &authorization {
-                    let price = auth
-                        .price
+                    let authorized_origin = auth
+                        .revenue
                         .as_ref()
-                        .ok_or_else(|| ControlError::msg("missing publisher price"))?;
-                    let key = billing_authorized_key(&crawl_id, &page.page_id, &price.origin);
+                        .map(|r| r.origin.as_str())
+                        .or_else(|| auth.price.as_ref().map(|p| p.origin.as_str()))
+                        .ok_or_else(|| ControlError::msg("missing publisher authorization"))?;
+                    let key = billing_authorized_key(&crawl_id, &page.page_id, authorized_origin);
                     Some(
                         serde_json::from_slice::<serde_json::Value>(
                             &txn_get(&mut txn, &key).await?.ok_or_else(|| {
@@ -946,7 +969,7 @@ impl JobStore for TikvStore {
                 } else {
                     None
                 };
-                let receipt = serde_json::json!({"region":crate::crawl_owner(&crawl_id),"page":page,"authorization":authorization,"request_evidence":evidence,"state":"completed"});
+                let receipt = serde_json::json!({"region":crate::crawl_owner(&crawl_id),"page":page,"authorization":authorization,"request_evidence":evidence,"state":"completed","chargeable":chargeable});
                 let key = format!("c4/billing/completed/{crawl_id}/{}", page.page_id);
                 if txn_get(&mut txn, &key).await?.is_some() {
                     return Err(ControlError::msg("logical page already completed"));
@@ -958,6 +981,36 @@ impl JobStore for TikvStore {
                         .map_err(|_| ControlError::msg("invalid billing receipt"))?,
                 )
                 .await?;
+                if let Some(revenue) = authorization.as_ref().and_then(|a| a.revenue.as_ref()) {
+                    let amount = revenue
+                        .value
+                        .as_ref()
+                        .ok_or_else(|| ControlError::msg("missing credit value"))?;
+                    let (numerator, denominator) = amount
+                        .share(1, revenue.share_bps)
+                        .map_err(|e| ControlError::msg(e.to_string()))?;
+                    let host_key = revenue
+                        .origin
+                        .as_bytes()
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect::<String>();
+                    let key = format!(
+                        "c4/publisher/v3/accrual/{host_key}/{crawl_id}/{}",
+                        page.page_id
+                    );
+                    let accrual = serde_json::json!({"version":3,"region":crate::crawl_owner(&crawl_id),"origin":revenue.origin,
+                        "page_id":page.page_id,"crawl_id":crawl_id,"operation":revenue.operation,"asset":amount.asset,"decimals":amount.decimals,
+                        "numerator":numerator.to_string(),"denominator":denominator.to_string(),"share_bps":revenue.share_bps,
+                        "lot":page.credit.as_ref().map(|c| &c.lot),"state":"unclaimed","request_evidence":evidence});
+                    txn_put(
+                        &mut txn,
+                        &key,
+                        &serde_json::to_vec(&accrual)
+                            .map_err(|_| ControlError::msg("invalid accrual"))?,
+                    )
+                    .await?;
+                }
                 let event_seq =
                     bump_seq(&mut txn, &event_seq_key(&crawl_id), |row| row.event_seq).await?;
                 let mut event = receipt;
@@ -1066,6 +1119,7 @@ impl JobStore for TikvStore {
                 return Err(ControlError::msg("missing crawl"));
             }
             if kind == "request_authorizing" || kind == "request_authorized" {
+                ensure_credit_running(&mut txn,&crawl_id).await?;
                 if let Some(bytes) = txn_get(&mut txn, AUDIT_ANCHOR_STATE).await? {
                     let state: AuditAnchorState = serde_json::from_slice(&bytes)
                         .map_err(|_| ControlError::msg("invalid audit checkpoint"))?;
@@ -1084,7 +1138,10 @@ impl JobStore for TikvStore {
                     .billing
                     .as_ref()
                     .ok_or_else(|| ControlError::msg("missing billing audit"))?;
-                if !auth.resource && auth.price.is_some() {
+                if !auth.resource
+                    && (auth.price.is_some()
+                        || auth.revenue.as_ref().is_some_and(|r| r.value.is_some()))
+                {
                     let key = billing_authorized_key(&crawl_id, &auth.page.page_id, &record.origin);
                     txn_put(&mut txn, &key, json.as_bytes()).await?;
                 }
@@ -1892,6 +1949,17 @@ async fn get_row(txn: &mut Transaction, id: &str) -> Result<Option<CrawlRow>, Co
     serde_json::from_slice(&bytes)
         .map(Some)
         .map_err(|err| ControlError::msg(err.to_string()))
+}
+
+/// Join cancellation to the same conflict set as v3 authorization/completion.
+async fn ensure_credit_running(txn:&mut Transaction,id:&str)->Result<(),ControlError> {
+    let row=get_row(txn,id).await?.ok_or_else(||ControlError::msg("missing billing crawl"))?;
+    if billing_budget(&row.payload_json)?.is_some_and(|b|b.credit_contract.is_some()) {
+        let bytes=txn.get_for_update(format!("c4/c/{id}")).await.map_err(|e|ControlError::msg(e.to_string()))?.ok_or_else(||ControlError::msg("missing billing crawl"))?;
+        let row:CrawlRow=serde_json::from_slice(&bytes).map_err(|_|ControlError::msg("invalid billing crawl"))?;
+        if row.status!="running" {return Err(ControlError::msg("credit execution is terminal"));}
+    }
+    Ok(())
 }
 
 async fn put_row(txn: &mut Transaction, row: &CrawlRow) -> Result<(), ControlError> {

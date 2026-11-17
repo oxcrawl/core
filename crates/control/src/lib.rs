@@ -12,7 +12,9 @@ mod frontier;
 mod job;
 mod lease;
 mod ledger;
+mod publisher;
 pub use lease::with_item_lease;
+pub use publisher::PublisherCommand;
 #[cfg(feature = "s3")]
 mod s3;
 #[cfg(feature = "tikv")]

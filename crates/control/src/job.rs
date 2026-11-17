@@ -134,6 +134,13 @@ pub struct AuditAnchorClaim {
 
 #[async_trait]
 pub trait JobStore: Send + Sync {
+    async fn publisher_ledger(
+        &self,
+        _command: crate::PublisherCommand,
+    ) -> Result<serde_json::Value, ControlError> {
+        Err(ControlError::msg("regional publisher ledger unavailable"))
+    }
+
     /// Allocate once under a delivery lease; unsupported stores fail closed.
     async fn page_billing(
         &self,

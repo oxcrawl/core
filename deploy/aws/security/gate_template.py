@@ -12,7 +12,7 @@ def pause_template(original, fixture_marker=None):
     if fixture_marker is not None:
         if not re.fullmatch('[0-9a-f]{32}',fixture_marker):raise ValueError('invalid controlled fixture marker')
         fields={'method':'$request_method','uri':'$scheme://$host$request_uri','cf_client':'$http_cf_connecting_ip',
-            'signature':'$http_signature','signature-input':'$http_signature_input','content-digest':'$http_content_digest',
+            'signature':'$http_signature','signature-input':'$http_signature_input','signature-agent':'$http_signature_agent','content-digest':'$http_content_digest',
             'oxcrawl-request-id':'$http_oxcrawl_request_id','oxcrawl-signer':'$http_oxcrawl_signer','oxcrawl-signature-version':'$http_oxcrawl_signature_version','oxcrawl-billing':'$http_oxcrawl_billing'}
         import json
         fmt="log_format core_security_fixture escape=json '"+json.dumps(fields,separators=(',',':'))+"';\n"

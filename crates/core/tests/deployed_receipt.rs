@@ -53,7 +53,7 @@ fn deployed_wire_signatures_and_timestamp_receipts_verify_offline() {
         .into_iter()
         .map(|k| (k.to_string(), row[k].as_str().unwrap().to_string()))
         .collect::<Vec<_>>();
-        if row["oxcrawl-signature-version"] == "2" {
+        if matches!(row["oxcrawl-signature-version"].as_str(),Some("2"|"3")) {
             headers.push((
                 "oxcrawl-billing".into(),
                 row["oxcrawl-billing"]
@@ -66,6 +66,7 @@ fn deployed_wire_signatures_and_timestamp_receipts_verify_offline() {
         let uri = row["uri"].as_str().unwrap();
         let identity = keys["identity"].as_str().unwrap();
         let kid = trusted["kid"].as_str().unwrap();
+        if row["oxcrawl-signature-version"]=="3" {headers.push(("signature-agent".into(),row["signature-agent"].as_str().expect("v3 identity capture").into()));}
         let verified =
             verify_request(method, uri, &headers, &[], identity, kid, &key, None).unwrap();
         assert!(

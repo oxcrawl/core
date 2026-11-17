@@ -17,6 +17,14 @@ use std::{
 
 use crate::publisher_billing::BillingAuthorization;
 
+fn billing_version(billing: &Option<BillingAuthorization>) -> u8 {
+    match billing {
+        Some(b) if b.revenue.is_some() => 3,
+        Some(_) => 2,
+        None => 1,
+    }
+}
+
 const BILLING_FIELD: &str = "oxcrawl-billing";
 const TAG: &str = "oxcrawl-request-v1";
 const MAX_LIFETIME: u64 = 60;
@@ -35,9 +43,14 @@ pub fn verify_raw_signature(public_key: &[u8], bytes: &[u8], sig: &[u8]) -> Resu
         .verify(bytes, sig)
         .map_err(|_| error("signer returned an invalid signature"))
 }
-fn encode_billing(billing: &BillingAuthorization) -> Result<String, CrawlError> {
+pub fn encode_billing(billing: &BillingAuthorization) -> Result<String, CrawlError> {
     billing.validate()?;
-    let bytes = serde_json::to_vec(billing).map_err(|_| error("invalid billing"))?;
+    let bytes = if let Some(revenue) = &billing.revenue {
+        serde_json::to_vec(revenue)
+    } else {
+        serde_json::to_vec(billing)
+    }
+    .map_err(|_| error("invalid billing"))?;
     if bytes.len() > 1536 {
         return Err(error("billing header too large"));
     }
@@ -50,8 +63,42 @@ fn decode_billing(value: &str) -> Result<BillingAuthorization, CrawlError> {
     let bytes = STANDARD
         .decode(value)
         .map_err(|_| error("invalid billing encoding"))?;
-    let billing: BillingAuthorization =
+    let json: serde_json::Value =
         serde_json::from_slice(&bytes).map_err(|_| error("invalid billing"))?;
+    let billing: BillingAuthorization = if json.get("policy").is_some() {
+        let revenue: crate::credit_billing::RevenueAuthorization =
+            serde_json::from_value(json).map_err(|_| error("invalid v3 billing"))?;
+        revenue.validate()?;
+        let paid = revenue.billing_mode == crate::credit_billing::BillingMode::Paid;
+        BillingAuthorization {
+            page: crate::publisher_billing::PageBilling {
+                credit: None,
+                page_id: revenue.authorization.clone(),
+                crawl_id: None,
+                reservation: "redacted".into(),
+                entrypoint: match revenue.operation {
+                    crate::credit_billing::Operation::Scrape => "fetch",
+                    crate::credit_billing::Operation::Crawl => "crawl",
+                }
+                .into(),
+                funding: if paid {
+                    crate::publisher_billing::Funding::Monthly
+                } else {
+                    crate::publisher_billing::Funding::Free
+                },
+            },
+            payment: if paid {
+                crate::publisher_billing::PaymentClass::Paid
+            } else {
+                crate::publisher_billing::PaymentClass::Free
+            },
+            price: None,
+            resource: revenue.resource,
+            revenue: Some(revenue),
+        }
+    } else {
+        serde_json::from_value(json).map_err(|_| error("invalid billing"))?
+    };
     if encode_billing(&billing)? != value {
         return Err(error("noncanonical billing"));
     }
@@ -81,6 +128,7 @@ pub fn reserved_header(name: &str) -> bool {
         "oxcrawl-billing",
         "signature",
         "signature-input",
+        "signature-agent",
         "content-digest",
         "oxcrawl-request-id",
         "oxcrawl-signer",
@@ -112,15 +160,23 @@ fn parameters(
     nonce: &str,
     keyid: &str,
     content_type: bool,
-    billing: bool,
+    version: u8,
 ) -> String {
     let extra = if content_type {
         " \"content-type\""
     } else {
         ""
     };
-    let billing_field = if billing { " \"oxcrawl-billing\"" } else { "" };
-    let tag = if billing { "oxcrawl-request-v2" } else { TAG };
+    let billing_field = if version >= 2 {
+        " \"oxcrawl-billing\""
+    } else {
+        ""
+    };
+    let tag = match version {
+        3 => "oxcrawl-request-v3",
+        2 => "oxcrawl-request-v2",
+        _ => TAG,
+    };
     format!(
         "({FIELDS}{billing_field}{extra});created={created};expires={expires};nonce=\"{nonce}\";keyid=\"{keyid}\";alg=\"ed25519\";tag=\"{tag}\""
     )
@@ -147,7 +203,7 @@ fn base(
     ] {
         result.push_str(&format!("\n\"{name}\": {}", header(headers, name)?));
     }
-    if header(headers, "oxcrawl-signature-version")? == "2" {
+    if matches!(header(headers, "oxcrawl-signature-version")?, "2" | "3") {
         result.push_str(&format!(
             "\n\"oxcrawl-billing\": {}",
             header(headers, BILLING_FIELD)?
@@ -177,6 +233,30 @@ pub trait RequestSigner: Send + Sync {
         _lease: Option<SigningLease>,
     ) -> Result<Vec<u8>, CrawlError> {
         self.sign(signature_base).await
+    }
+    async fn sign_bundle(
+        &self,
+        base: Vec<u8>,
+        lease: Option<SigningLease>,
+    ) -> Result<crate::web_bot_auth::SignatureBundle, CrawlError> {
+        let crawl = self.sign_for_request(base.clone(), lease.clone()).await?;
+        let bot = if std::str::from_utf8(&base)
+            .is_ok_and(|s| s.contains("\"oxcrawl-signature-version\": 3\n"))
+        {
+            let copy = base.clone();
+            let identity = self.identity().to_string();
+            let key = self.public_key().to_vec();
+            let (bytes, _) =
+                crate::run_cpu(move || crate::web_bot_auth::companion(&copy, &identity, &key))
+                    .await?;
+            Some(self.sign_for_request(bytes, lease).await?)
+        } else {
+            None
+        };
+        Ok(crate::web_bot_auth::SignatureBundle { crawl, bot })
+    }
+    async fn sign_directory(&self, base: Vec<u8>) -> Result<Vec<u8>, CrawlError> {
+        self.sign(base).await
     }
     /// A broker commits evidence before returning the signature.
     fn persists_audit(&self) -> bool {
@@ -395,7 +475,7 @@ impl SigningContext {
             ("oxcrawl-signer".into(), identity.clone()),
             (
                 "oxcrawl-signature-version".into(),
-                if billing.is_some() { "2" } else { "1" }.into(),
+                billing_version(&billing).to_string(),
             ),
         ]);
         let content_type = req
@@ -411,13 +491,34 @@ impl SigningContext {
             &nonce,
             &keyid,
             content_type,
-            billing.is_some(),
+            billing_version(&billing),
         );
         let bytes = base(&req.method, &req.url, &req.headers, &params, content_type)?.into_bytes();
-        let sig = self
+        let bundle = self
             .signer
-            .sign_for_request(bytes.clone(), self.audit.signing_lease())
+            .sign_bundle(bytes.clone(), self.audit.signing_lease())
             .await?;
+        let (copy, who, key, sigs) = (
+            bytes.clone(),
+            identity.clone(),
+            self.signer.public_key().to_vec(),
+            bundle.clone(),
+        );
+        let (signature_input, signature) =
+            crate::run_cpu(move || crate::web_bot_auth::headers(&copy, &who, &key, &sigs)).await?;
+        let sig = bundle.crawl;
+        if billing_version(&billing) == 3 {
+            req.headers.push((
+                "signature-agent".into(),
+                format!(
+                    "\"{}\"",
+                    url::Url::parse(&identity)
+                        .map_err(|_| error("invalid signing identity"))?
+                        .origin()
+                        .ascii_serialization()
+                ),
+            ));
+        }
         let key = self.signer.public_key().to_vec();
         let evidence_hash = crate::run_cpu(move || {
             signature::UnparsedPublicKey::new(&signature::ED25519, key)
@@ -426,8 +527,7 @@ impl SigningContext {
             Ok::<_, CrawlError>((hash(&bytes), STANDARD.encode(sig)))
         })
         .await?;
-        let signature_input = format!("crawl={params}");
-        let signature = format!("crawl=:{}:", evidence_hash.1);
+        let _primary_signature = evidence_hash.1;
         if !self.signer.persists_audit() {
             self.audit
                 .authorize(RequestAuthorization {
@@ -441,7 +541,10 @@ impl SigningContext {
                     signature_input: signature_input.clone(),
                     signature: signature.clone(),
                     signature_base_sha256: evidence_hash.0,
-                    billing: billing.clone(),
+                    billing: billing
+                        .as_ref()
+                        .map(|b| encode_billing(b).and_then(|s| decode_billing(&s)))
+                        .transpose()?,
                     content_digest: header(&req.headers, "content-digest")?.to_string(),
                     content_type: if content_type {
                         Some(header(&req.headers, "content-type")?.to_string())
@@ -481,7 +584,7 @@ pub fn authorization_matches_target(
         ("oxcrawl-signer".into(), record.signer.clone()),
         (
             "oxcrawl-signature-version".into(),
-            if record.billing.is_some() { "2" } else { "1" }.into(),
+            billing_version(&record.billing).to_string(),
         ),
     ];
     if let Some(billing) = &record.billing {
@@ -490,8 +593,11 @@ pub fn authorization_matches_target(
     if let Some(content_type) = &record.content_type {
         headers.push(("content-type".into(), content_type.clone()));
     }
-    let params = record
+    let primary_input = record
         .signature_input
+        .split_once(", bot=")
+        .map_or(record.signature_input.as_str(), |v| v.0);
+    let params = primary_input
         .strip_prefix("crawl=")
         .ok_or_else(|| error("invalid authorization profile"))?;
     Ok(hash(
@@ -581,18 +687,21 @@ pub fn inspect_signature_base(
     }
     let request_id = field(3, "oxcrawl-request-id")?;
     let version = field(5, "oxcrawl-signature-version")?;
-    let billing = if version == "2" {
+    let billing = if matches!(version, "2" | "3") {
         Some(decode_billing(field(6, BILLING_FIELD)?)?)
     } else {
         None
     };
+    if version != billing_version(&billing).to_string() {
+        return Err(error("billing version mismatch"));
+    }
     let offset = usize::from(billing.is_some());
     if request_id.len() != 64
         || !request_id
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         || field(4, "oxcrawl-signer")? != identity
-        || !matches!(version, "1" | "2")
+        || !matches!(version, "1" | "2" | "3")
     {
         return Err(error("invalid signing identity"));
     }
@@ -644,7 +753,7 @@ pub fn inspect_signature_base(
                 nonce,
                 key_id,
                 content_type.is_some(),
-                billing.is_some(),
+                billing_version(&billing),
             )
     {
         return Err(error("invalid signing parameters or freshness"));
@@ -689,7 +798,8 @@ pub fn check_send_window(headers: &[(String, String)]) -> Result<(), CrawlError>
     {
         return Ok(());
     }
-    let input = header(headers, "signature-input")?;
+    let full_input = header(headers, "signature-input")?;
+    let input = full_input.split_once(", bot=").map_or(full_input, |v| v.0);
     let created = input
         .split_once(";created=")
         .and_then(|(_, rest)| rest.split_once(';'))
@@ -743,11 +853,14 @@ pub fn verify_request(
     }
     if !quoted_safe(trusted_key_id)
         || header(headers, "oxcrawl-signer")? != trusted_identity
-        || !matches!(header(headers, "oxcrawl-signature-version")?, "1" | "2")
+        || !matches!(
+            header(headers, "oxcrawl-signature-version")?,
+            "1" | "2" | "3"
+        )
     {
         return Err(error("untrusted signer or profile"));
     }
-    let billing = if header(headers, "oxcrawl-signature-version")? == "2" {
+    let billing = if matches!(header(headers, "oxcrawl-signature-version")?, "2" | "3") {
         Some(decode_billing(header(headers, BILLING_FIELD)?)?)
     } else {
         if headers
@@ -758,12 +871,16 @@ pub fn verify_request(
         }
         None
     };
+    if header(headers, "oxcrawl-signature-version")? != billing_version(&billing).to_string() {
+        return Err(error("billing version mismatch"));
+    }
     let billing_fields = if billing.is_some() {
         " \"oxcrawl-billing\""
     } else {
         ""
     };
-    let input = header(headers, "signature-input")?;
+    let full_input = header(headers, "signature-input")?;
+    let input = full_input.split_once(", bot=").map_or(full_input, |v| v.0);
     let fields = if headers
         .iter()
         .any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
@@ -808,7 +925,7 @@ pub fn verify_request(
         nonce,
         trusted_key_id,
         fields.contains("\"content-type\""),
-        billing.is_some(),
+        billing_version(&billing),
     );
     if input != format!("crawl={params}") {
         return Err(error("unexpected signature parameters"));
@@ -821,7 +938,10 @@ pub fn verify_request(
     if header(headers, "content-digest")? != format!("sha-256=:{}:", hash(body)) {
         return Err(error("content digest mismatch"));
     }
-    let signature = header(headers, "signature")?
+    let full_signature = header(headers, "signature")?;
+    let signature = full_signature
+        .split_once(", bot=:")
+        .map_or(full_signature, |v| v.0)
         .strip_prefix("crawl=:")
         .and_then(|s| s.strip_suffix(':'))
         .ok_or_else(|| error("invalid signature encoding"))?;
@@ -844,6 +964,40 @@ pub fn verify_request(
     signature::UnparsedPublicKey::new(&signature::ED25519, public_key)
         .verify(bytes.as_bytes(), &signature)
         .map_err(|_| error("signature verification failed"))?;
+    if billing_version(&billing) == 3 {
+        if let Some(revenue) = billing.as_ref().and_then(|b| b.revenue.as_ref())
+            && revenue.origin != uri.origin().ascii_serialization()
+        {
+            return Err(error("revenue origin mismatch"));
+        }
+        if full_input.contains(", bot=") || full_signature.contains(", bot=:") {
+            let agent = format!(
+                "\"{}\"",
+                url::Url::parse(trusted_identity)
+                    .map_err(|_| error("invalid signer identity"))?
+                    .origin()
+                    .ascii_serialization()
+            );
+            if header(headers, "signature-agent")? != agent {
+                return Err(error("untrusted signature agent"));
+            }
+            let (bot_base, bot_params) =
+                crate::web_bot_auth::companion(bytes.as_bytes(), trusted_identity, public_key)?;
+            if full_input != format!("{input}, bot={bot_params}") {
+                return Err(error("invalid companion parameters"));
+            }
+            let sig = full_signature
+                .split_once(", bot=:")
+                .and_then(|(_, s)| s.strip_suffix(':'))
+                .ok_or_else(|| error("missing companion signature"))?;
+            let sig = STANDARD
+                .decode(sig)
+                .map_err(|_| error("invalid companion signature"))?;
+            verify_raw_signature(public_key, &bot_base, &sig)?;
+        }
+    } else if full_input != input || full_signature.contains(", bot=:") {
+        return Err(error("unexpected companion signature"));
+    }
     Ok(VerifiedRequest {
         billing,
         request_id: request_id.into(),
@@ -910,10 +1064,150 @@ mod tests {
         }
     }
     #[tokio::test]
+    async fn credit_v3_separates_modes_operations_and_has_verifiable_bot_companion() {
+        use crate::credit_billing::*;
+        use crate::publisher_billing::*;
+        for mode in [BillingMode::Free, BillingMode::Paid] {
+            for operation in [Operation::Scrape, Operation::Crawl] {
+                let paid = mode == BillingMode::Paid;
+                let budget = BillingBudget {
+                    credit_contract: Some(CreditContract {
+                        version: 3,
+                        mode,
+                        operation,
+                        scrape_share_bps: 7000,
+                        crawl_share_bps: 8000,
+                        agreements: vec![],
+                        lots: if paid {
+                            vec![CreditLot {
+                                id: "private-order".into(),
+                                funding: Funding::Purchased,
+                                quantity: 1,
+                                value: CreditValue {
+                                    asset: "USDC".into(),
+                                    decimals: 6,
+                                    received_atoms: 59_400_000,
+                                    purchased_credits: 100_000,
+                                },
+                            }]
+                        } else {
+                            vec![]
+                        },
+                    }),
+                    reservation: "private-reservation".into(),
+                    entrypoint: if operation == Operation::Scrape {
+                        "fetch"
+                    } else {
+                        "crawl"
+                    }
+                    .into(),
+                    monthly: 0,
+                    purchased: u64::from(paid),
+                    bonus: u64::from(!paid),
+                    prices: vec![],
+                };
+                let page = budget.allocate("opaque-page".into(), 0).unwrap();
+                let key = signer();
+                let ctx = SigningContext {
+                    signer: key.clone(),
+                    audit: Arc::new(BilledAudit { budget, page }),
+                };
+                let req = ctx.prepare(request()).await.unwrap();
+                assert_eq!(
+                    header(&req.headers, "oxcrawl-signature-version").unwrap(),
+                    "3"
+                );
+                assert!(
+                    header(&req.headers, "signature-input")
+                        .unwrap()
+                        .contains("tag=\"web-bot-auth\"")
+                );
+                let verified = verify(&req, &key, None).unwrap();
+                let revenue = verified.billing.unwrap().revenue.unwrap();
+                assert_eq!(revenue.billing_mode, mode);
+                assert_eq!(revenue.operation, operation);
+                assert_eq!(revenue.value.is_some(), paid);
+                assert_eq!(
+                    revenue.share_bps,
+                    if paid {
+                        if operation == Operation::Scrape {
+                            7000
+                        } else {
+                            8000
+                        }
+                    } else {
+                        0
+                    }
+                );
+                let public = String::from_utf8(
+                    STANDARD
+                        .decode(header(&req.headers, BILLING_FIELD).unwrap())
+                        .unwrap(),
+                )
+                .unwrap();
+                for secret in [
+                    "private-order",
+                    "private-reservation",
+                    "crawl_id",
+                    "funding",
+                ] {
+                    assert!(!public.contains(secret));
+                }
+                let mut changed = req.clone();
+                changed
+                    .headers
+                    .iter_mut()
+                    .find(|(n, _)| n == "signature-agent")
+                    .unwrap()
+                    .1 = "\"https://attacker.example\"".into();
+                assert!(verify(&changed, &key, None).is_err());
+                let mut changed = req.clone();
+                changed
+                    .headers
+                    .iter_mut()
+                    .find(|(n, _)| n == "signature")
+                    .unwrap()
+                    .1
+                    .push('A');
+                assert!(verify(&changed, &key, None).is_err());
+                let mut resource = request();
+                resource.url = "https://assets.example/x.js".into();
+                resource.signing_resource = true;
+                let resource = verify(&ctx.prepare(resource).await.unwrap(), &key, None)
+                    .unwrap()
+                    .billing
+                    .unwrap()
+                    .revenue
+                    .unwrap();
+                assert_eq!(resource.share_bps, 0);
+                assert!(resource.value.is_none());
+                let again = verify(&ctx.prepare(request()).await.unwrap(), &key, None).unwrap();
+                assert_ne!(verified.request_id, again.request_id);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn web_bot_directory_binds_body_key_and_authority() {
+        let key = signer();
+        let (base, params) =
+            crate::web_bot_auth::directory_base(key.identity(), key.public_key(), 100).unwrap();
+        assert!(params.contains("tag=\"http-message-signatures-directory\""));
+        let signature = key.sign_directory(base.as_bytes().to_vec()).await.unwrap();
+        verify_raw_signature(key.public_key(), base.as_bytes(), &signature).unwrap();
+        let wrong = base.replace("sha-256=:", "sha-512=:");
+        assert!(verify_raw_signature(key.public_key(), wrong.as_bytes(), &signature).is_err());
+        let body = crate::web_bot_auth::directory_body(key.public_key()).unwrap();
+        assert!(!body.contains("\"d\""));
+        assert!(body.contains(&crate::web_bot_auth::thumbprint(key.public_key()).unwrap()));
+    }
+
+    #[tokio::test]
     async fn billing_v2_binds_page_funding_price_and_preserves_identity_across_attempts() {
         use crate::publisher_billing::*;
         for paid in [false, true] {
             let budget = BillingBudget {
+                credit_contract: None,
                 reservation: "reservation-1".into(),
                 entrypoint: "fetch".into(),
                 monthly: u64::from(paid),
@@ -1214,7 +1508,7 @@ mod tests {
             .iter_mut()
             .find(|(name, _)| name == "signature-input")
             .unwrap();
-        let past = parameters(1, 61, &STANDARD.encode([0; 32]), "key", true, false);
+        let past = parameters(1, 61, &STANDARD.encode([0; 32]), "key", true, 1);
         input.1 = format!("crawl={past}");
         assert!(check_send_window(&req.headers).is_err());
     }
