@@ -410,7 +410,7 @@ impl CrawlService {
         self.page_bodies(id, after, limit, true).await
     }
 
-    async fn page_bodies(
+    pub(crate) async fn page_bodies(
         &self,
         id: &str,
         after: i64,
@@ -424,6 +424,29 @@ impl CrawlService {
             .map_err(|err| err.to_string())?;
         for page in &mut pages {
             self.hydrate_page_body(&mut page.body, include_html).await;
+            // A published reference is not a completed response until its body
+            // can be read. Never silently serve a truncated card as the full page.
+            let missing_markdown = page
+                .body
+                .get("markdown")
+                .and_then(Value::as_str)
+                .is_none_or(str::is_empty)
+                && page
+                    .body
+                    .get("artifacts")
+                    .and_then(Value::as_array)
+                    .is_some_and(|refs| {
+                        refs.iter().any(|artifact| {
+                            artifact.get("kind").and_then(Value::as_str) == Some("markdown")
+                                && artifact
+                                    .get("bytes")
+                                    .and_then(Value::as_u64)
+                                    .is_some_and(|n| n > 0)
+                        })
+                    });
+            if missing_markdown {
+                return Err("page markdown temporarily unavailable".into());
+            }
         }
         Ok(pages)
     }
@@ -1907,6 +1930,54 @@ mod tests {
         body["markdown"] = json!("inline");
         service.hydrate_page_body(&mut body, true).await;
         assert_eq!(body["markdown"], "inline");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn page_read_requires_full_markdown_and_can_omit_html_objects() {
+        let blobs = Arc::new(DelayedBlobs::default());
+        let (_dir, service) = object_service(blobs.clone());
+        let header = crawl4rs_control::CrawlHeader {
+            id: "read-fixture".into(),
+            tenant: "tenant".into(),
+            status: "done".into(),
+            idempotency_key: None,
+            webhook_url: None,
+            payload_json: "{}".into(),
+            created_at: 0,
+            webhook_result: None,
+        };
+        service.jobs.insert(&header).await.unwrap();
+        blobs
+            .objects
+            .lock()
+            .unwrap()
+            .insert("markdown-object".into(), b"full markdown".to_vec());
+        blobs
+            .objects
+            .lock()
+            .unwrap()
+            .insert("html-object".into(), b"raw html".to_vec());
+        service
+            .jobs
+            .append_page(
+                &header.id,
+                &json!({
+                    "card":{"success":true,"markdown":"truncated"}, "markdown":"",
+                    "artifacts":[{"kind":"markdown","key":"markdown-object","bytes":13},
+                                 {"kind":"html","key":"html-object","bytes":8}]
+                }),
+            )
+            .await
+            .unwrap();
+        let pages = service.page_bodies(&header.id, 0, 1, false).await.unwrap();
+        assert_eq!(pages[0].body["markdown"], "full markdown");
+        assert!(pages[0].body.get("raw_html").is_none());
+        assert_eq!(blobs.reads.load(Ordering::Relaxed), 1);
+        let pages = service.pages(&header.id, 0, 1).await.unwrap();
+        assert_eq!(pages[0].body["raw_html"], "raw html");
+        assert_eq!(blobs.reads.load(Ordering::Relaxed), 3);
+        blobs.objects.lock().unwrap().remove("markdown-object");
+        assert!(service.page_bodies(&header.id, 0, 1, false).await.is_err());
     }
 
     #[tokio::test(start_paused = true)]

@@ -206,3 +206,14 @@ bootstrap admits conservatively until it arrives. Unavailable or older-than-two-
 second snapshots reduce concurrency instead of assuming zero pressure. Sample
 changes also wake blocked admission checks. These changes remove memory sampling
 and CPU-adapter source debt, not the remaining ingress/browser/local-adapter debt.
+
+### Single-page result reads
+
+The internal `/internal/crawls/{id}/pages` query accepts `include_html=false` to
+hydrate Markdown without fetching cleaned/raw HTML objects. Omission preserves
+existing HTML reads. A nonempty Markdown artifact reference whose full content
+cannot be loaded returns an error, so callers may retry within their operation
+budget rather than presenting an empty or truncated body as complete. Page events
+are notifications; readers must also check durable pages when notifications are
+missing. Neither a disconnected reader nor its local timeout proves cancellation
+of accepted work.
