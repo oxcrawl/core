@@ -36,6 +36,7 @@ fn completed_fixture() -> (Shard, std::os::unix::net::UnixStream) {
     let mut http = Http1::new(false);
     http.push(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
     shard.conns.push(Some(Box::new(Conn {
+        body_prefix: None,
         generation: 1,
         fd,
         alt_fd: -1,

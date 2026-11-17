@@ -277,6 +277,214 @@ const AUDIT_ANCHOR_STATE: &str = "c4/audit/anchor-state-v1";
 
 #[async_trait]
 impl JobStore for TikvStore {
+    async fn page_billing(
+        &self,
+        page_id: &str,
+    ) -> Result<Option<crawl4rs_core::publisher_billing::PageBilling>, ControlError> {
+        let item = crate::lease::active_item()
+            .ok_or_else(|| ControlError::msg("billing requires lease"))?;
+        let page_id = page_id.to_string();
+        state_txn!(self, txn, {
+            let lease = check_item_lease(&mut txn, &item).await?;
+            if page_id != logical_page_id(&lease.item) {
+                return Err(ControlError::msg("billing page identity mismatch"));
+            }
+            let row = get_row(&mut txn, &item.crawl_id)
+                .await?
+                .ok_or_else(|| ControlError::msg("missing billing crawl"))?;
+            let Some(budget) = billing_budget(&row.payload_json)? else {
+                return Ok(None);
+            };
+            let key = billing_page_key(&item.crawl_id, &page_id);
+            if let Some(raw) = txn_get(&mut txn, &key).await? {
+                return serde_json::from_slice(&raw)
+                    .map(Some)
+                    .map_err(|_| ControlError::msg("invalid page billing"));
+            }
+            let counter = format!("c4/billing/slots/{}", item.crawl_id);
+            let slot: u64 = match txn_get(&mut txn, &counter).await? {
+                Some(raw) => serde_json::from_slice(&raw)
+                    .map_err(|_| ControlError::msg("invalid billing slot"))?,
+                None => 0,
+            };
+            let mut page = budget
+                .allocate(page_id.clone(), slot)
+                .map_err(|e| ControlError::msg(e.to_string()))?;
+            page.crawl_id = Some(item.crawl_id.clone());
+            txn_put(
+                &mut txn,
+                &key,
+                &serde_json::to_vec(&page)
+                    .map_err(|_| ControlError::msg("invalid billing page"))?,
+            )
+            .await?;
+            txn_put(&mut txn, &counter, &(slot + 1).to_string().into_bytes()).await?;
+            Ok(Some(page))
+        })
+    }
+    async fn validate_billing(
+        &self,
+        record: &crawl4rs_core::request_signing::RequestAuthorization,
+    ) -> Result<(), ControlError> {
+        let item = crate::lease::active_item()
+            .ok_or_else(|| ControlError::msg("billing requires lease"))?;
+        let record = record.clone();
+        state_txn!(self, txn, {
+            let row = get_row(&mut txn, &item.crawl_id)
+                .await?
+                .ok_or_else(|| ControlError::msg("missing billing crawl"))?;
+            match (billing_budget(&row.payload_json)?, &record.billing) {
+                (None, None) => Ok(()), // v1 is identity evidence only; never payable.
+                (Some(budget), Some(auth)) => {
+                    let raw_lease = txn_get(&mut txn, &lease_key(item.shard, &item.id))
+                        .await?
+                        .ok_or_else(|| ControlError::msg("missing billing lease"))?;
+                    let lease: Lease = serde_json::from_slice(&raw_lease)
+                        .map_err(|_| ControlError::msg("invalid billing lease"))?;
+                    let id = logical_page_id(&lease.item);
+                    let raw = txn_get(&mut txn, &billing_page_key(&item.crawl_id, &id))
+                        .await?
+                        .ok_or_else(|| ControlError::msg("page billing not allocated"))?;
+                    let page: crawl4rs_core::publisher_billing::PageBilling =
+                        serde_json::from_slice(&raw)
+                            .map_err(|_| ControlError::msg("invalid page billing"))?;
+                    let expected = budget
+                        .authorize(&page, &record.origin, auth.resource)
+                        .map_err(|e| ControlError::msg(e.to_string()))?;
+                    if &expected != auth {
+                        return Err(ControlError::msg("untrusted billing authorization"));
+                    }
+                    Ok(())
+                }
+                _ => Err(ControlError::msg("missing or unexpected billing context")),
+            }
+        })
+    }
+    async fn defer_origin_budget(
+        &self,
+        origin: &str,
+        duration_ms: u64,
+    ) -> Result<(), ControlError> {
+        if crate::lease::active_item().is_none() {
+            return Err(ControlError::msg(
+                "origin cooldown requires execution lease",
+            ));
+        }
+        if origin.len() > 512
+            || crawl4rs_core::origin(origin).map_err(|e| ControlError::msg(e.to_string()))?
+                != origin
+        {
+            return Err(ControlError::msg("invalid origin"));
+        }
+        let key = format!("c4/origin-budget-v1/{origin}");
+        state_txn!(self, txn, {
+            let bytes = txn
+                .get_for_update(key.clone())
+                .await
+                .map_err(|e| ControlError::msg(e.to_string()))?
+                .ok_or_else(|| ControlError::msg("missing regional origin budget"))?;
+            let mut row: crawl4rs_core::OriginBudgetState =
+                serde_json::from_slice(&bytes).map_err(|e| ControlError::msg(e.to_string()))?;
+            row.next_start_ms = row.next_start_ms.max(
+                unix_ms()
+                    .checked_add(duration_ms)
+                    .ok_or_else(|| ControlError::msg("origin cooldown overflow"))?,
+            );
+            row.tokens_milli = 0;
+            txn_put(
+                &mut txn,
+                &key,
+                &serde_json::to_vec(&row).map_err(|e| ControlError::msg(e.to_string()))?,
+            )
+            .await
+        })
+    }
+    async fn validate_origin_budget(&self, rps_milli: u32) -> Result<(), ControlError> {
+        if !(1..=1000).contains(&rps_milli) {
+            return Err(ControlError::msg("invalid regional origin allocation"));
+        }
+        state_txn!(self, txn, {
+            let key = "c4/origin-budget-config-v1";
+            if let Some(bytes) = txn
+                .get_for_update(key.to_string())
+                .await
+                .map_err(|e| ControlError::msg(e.to_string()))?
+            {
+                let actual: u32 =
+                    serde_json::from_slice(&bytes).map_err(|e| ControlError::msg(e.to_string()))?;
+                if actual != rps_milli {
+                    return Err(ControlError::msg(
+                        "immutable regional origin allocation mismatch",
+                    ));
+                }
+            } else {
+                txn_put(
+                    &mut txn,
+                    key,
+                    &serde_json::to_vec(&rps_milli)
+                        .map_err(|e| ControlError::msg(e.to_string()))?,
+                )
+                .await?;
+            }
+            Ok(())
+        })
+    }
+    async fn reserve_origin_budget(
+        &self,
+        origin: &str,
+        rps_milli: u32,
+        min_spacing_ms: u64,
+    ) -> Result<u64, ControlError> {
+        let item = crate::lease::active_item()
+            .ok_or_else(|| ControlError::msg("origin budget requires an execution lease"))?;
+        if origin.len() > 512
+            || crawl4rs_core::origin(origin).map_err(|e| ControlError::msg(e.to_string()))?
+                != origin
+        {
+            return Err(ControlError::msg("invalid budget origin"));
+        }
+        let key = format!("c4/origin-budget-v1/{origin}");
+        state_txn!(self, txn, {
+            let row = get_row(&mut txn, &item.crawl_id)
+                .await?
+                .ok_or_else(|| ControlError::msg("missing budget crawl"))?;
+            if row.status != "running" {
+                return Err(ControlError::msg("crawl no longer running"));
+            }
+            let configured = txn_get(&mut txn, "c4/origin-budget-config-v1")
+                .await?
+                .ok_or_else(|| ControlError::msg("regional origin budget not configured"))?;
+            if serde_json::from_slice::<u32>(&configured)
+                .map_err(|e| ControlError::msg(e.to_string()))?
+                != rps_milli
+            {
+                return Err(ControlError::msg("regional origin allocation mismatch"));
+            }
+            let prior = txn
+                .get_for_update(key.clone())
+                .await
+                .map_err(|e| ControlError::msg(e.to_string()))?
+                .map(|bytes| serde_json::from_slice::<crawl4rs_core::OriginBudgetState>(&bytes))
+                .transpose()
+                .map_err(|e| ControlError::msg(e.to_string()))?;
+            let (next, wait) = crawl4rs_core::OriginBudgetState::reserve(
+                prior,
+                unix_ms(),
+                rps_milli,
+                min_spacing_ms,
+            )
+            .map_err(ControlError::msg)?;
+            if wait == 0 {
+                txn_put(
+                    &mut txn,
+                    &key,
+                    &serde_json::to_vec(&next).map_err(|e| ControlError::msg(e.to_string()))?,
+                )
+                .await?;
+            }
+            Ok(wait)
+        })
+    }
     async fn reserve_request_signature(
         &self,
         request_id: &str,
@@ -618,6 +826,9 @@ impl JobStore for TikvStore {
         let payload_json = payload_json.to_string();
         state_txn!(self, txn, {
             if let Some(mut row) = get_row(&mut txn, &id).await? {
+                if billing_budget(&row.payload_json)? != billing_budget(&payload_json)? {
+                    return Err(ControlError::msg("billing budget is immutable"));
+                }
                 row.payload_json = payload_json.clone();
                 put_row(&mut txn, &row).await?;
             }
@@ -662,6 +873,97 @@ impl JobStore for TikvStore {
                     seq,
                     created: false,
                 });
+            }
+            let row = get_row(&mut txn, &crawl_id)
+                .await?
+                .ok_or_else(|| ControlError::msg("missing crawl"))?;
+            let requires_billing = billing_budget(&row.payload_json)?.is_some();
+            let value: serde_json::Value =
+                serde_json::from_str(&body).map_err(|_| ControlError::msg("invalid result"))?;
+            if requires_billing && value.get("billing").is_none_or(|v| v.is_null()) {
+                return Err(ControlError::msg("missing page billing evidence"));
+            }
+            if let Some(billing) = value.get("billing").filter(|v| !v.is_null()) {
+                let page: crawl4rs_core::publisher_billing::PageBilling =
+                    serde_json::from_value(billing.clone())
+                        .map_err(|_| ControlError::msg("invalid result billing"))?;
+                let item = crate::lease::active_item()
+                    .ok_or_else(|| ControlError::msg("billing publication requires lease"))?;
+                if page.page_id != logical_page_id(&check_item_lease(&mut txn, &item).await?.item) {
+                    return Err(ControlError::msg("result billing identity mismatch"));
+                }
+                let raw = txn_get(&mut txn, &billing_page_key(&crawl_id, &page.page_id))
+                    .await?
+                    .ok_or_else(|| ControlError::msg("missing result billing"))?;
+                let stored: crawl4rs_core::publisher_billing::PageBilling =
+                    serde_json::from_slice(&raw)
+                        .map_err(|_| ControlError::msg("invalid stored billing"))?;
+                if stored != page {
+                    return Err(ControlError::msg("result billing mismatch"));
+                }
+                let row = get_row(&mut txn, &crawl_id)
+                    .await?
+                    .ok_or_else(|| ControlError::msg("missing crawl"))?;
+                let budget = billing_budget(&row.payload_json)?
+                    .ok_or_else(|| ControlError::msg("missing billing budget"))?;
+                let status = value
+                    .pointer("/card/status_code")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0);
+                let url = value
+                    .pointer("/card/final_url")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                // A transport failure has no HTTP response and creates no publisher payable.
+                let authorization = if status > 0 && page.funding.paid() {
+                    Some(
+                        budget
+                            .authorize(&page, url, false)
+                            .map_err(|e| ControlError::msg(e.to_string()))?,
+                    )
+                } else {
+                    None
+                };
+                let evidence = if let Some(auth) = &authorization {
+                    let price = auth
+                        .price
+                        .as_ref()
+                        .ok_or_else(|| ControlError::msg("missing publisher price"))?;
+                    let key = billing_authorized_key(&crawl_id, &page.page_id, &price.origin);
+                    Some(
+                        serde_json::from_slice::<serde_json::Value>(
+                            &txn_get(&mut txn, &key).await?.ok_or_else(|| {
+                                ControlError::msg("no signed main request for payable")
+                            })?,
+                        )
+                        .map_err(|_| ControlError::msg("invalid authorization evidence"))?,
+                    )
+                } else {
+                    None
+                };
+                let receipt = serde_json::json!({"region":crate::crawl_owner(&crawl_id),"page":page,"authorization":authorization,"request_evidence":evidence,"state":"completed"});
+                let key = format!("c4/billing/completed/{crawl_id}/{}", page.page_id);
+                if txn_get(&mut txn, &key).await?.is_some() {
+                    return Err(ControlError::msg("logical page already completed"));
+                }
+                txn_put(
+                    &mut txn,
+                    &key,
+                    &serde_json::to_vec(&receipt)
+                        .map_err(|_| ControlError::msg("invalid billing receipt"))?,
+                )
+                .await?;
+                let event_seq =
+                    bump_seq(&mut txn, &event_seq_key(&crawl_id), |row| row.event_seq).await?;
+                let mut event = receipt;
+                event["kind"] = serde_json::json!("page_billing_completed");
+                txn_put(
+                    &mut txn,
+                    &event_key(&crawl_id, event_seq),
+                    &serde_json::to_vec(&event)
+                        .map_err(|_| ControlError::msg("invalid completion event"))?,
+                )
+                .await?;
             }
             let seq = bump_seq(&mut txn, &page_seq_key(&crawl_id), |row| row.page_seq).await?;
             txn_put(&mut txn, &page_key(&crawl_id, seq), body.as_bytes()).await?;
@@ -767,6 +1069,19 @@ impl JobStore for TikvStore {
                             "signing clock predates the closed audit checkpoint",
                         ));
                     }
+                }
+            }
+            if kind == "request_authorized" && stored.get("billing").is_some_and(|v| !v.is_null()) {
+                let record: crawl4rs_core::request_signing::RequestAuthorization =
+                    serde_json::from_value(stored.clone())
+                        .map_err(|_| ControlError::msg("invalid billing audit"))?;
+                let auth = record
+                    .billing
+                    .as_ref()
+                    .ok_or_else(|| ControlError::msg("missing billing audit"))?;
+                if !auth.resource && auth.price.is_some() {
+                    let key = billing_authorized_key(&crawl_id, &auth.page.page_id, &record.origin);
+                    txn_put(&mut txn, &key, json.as_bytes()).await?;
                 }
             }
             if let Some((key, value)) = &public_origin {
@@ -958,6 +1273,7 @@ impl JobStore for TikvStore {
         // prefixes go in batches. The header goes last: a failed delete can be retried.
         for prefix in [
             format!("c4/p/{id}/"),
+            format!("c4/billing/page/{id}/"),
             format!("c4/pi/{id}/"),
             format!("c4/e/{id}/"),
             format!("c4/s/{id}/"),
@@ -1972,6 +2288,41 @@ fn conflicted(err: &tikv_client::Error) -> bool {
     text.contains("conflict") || text.contains("locked")
 }
 
+fn logical_page_id(item: &FrontierItem) -> String {
+    if item.logical_page_id.is_empty() {
+        item.id.clone()
+    } else {
+        item.logical_page_id.clone()
+    }
+}
+fn billing_page_key(crawl: &str, page: &str) -> String {
+    format!("c4/billing/page/{crawl}/{page}")
+}
+fn billing_budget(
+    payload: &str,
+) -> Result<Option<crawl4rs_core::publisher_billing::BillingBudget>, ControlError> {
+    let value: serde_json::Value = serde_json::from_str(payload)
+        .map_err(|_| ControlError::msg("invalid crawl billing payload"))?;
+    value
+        .pointer("/config/billing")
+        .filter(|v| !v.is_null())
+        .map(|v| {
+            let budget: crawl4rs_core::publisher_billing::BillingBudget =
+                serde_json::from_value(v.clone())
+                    .map_err(|_| ControlError::msg("invalid billing budget"))?;
+            budget
+                .validate()
+                .map_err(|e| ControlError::msg(e.to_string()))?;
+            Ok(budget)
+        })
+        .transpose()
+}
+
+fn billing_authorized_key(crawl: &str, page: &str, origin: &str) -> String {
+    // Origin is canonical HTTPS without a path; bounded by the price validator.
+    format!("c4/billing/authorized/{crawl}/{page}/{origin}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2016,6 +2367,7 @@ mod tests {
 
     fn queued(host: &str, id: &str) -> FrontierItem {
         FrontierItem {
+            logical_page_id: String::new(),
             page_execution: None,
             id: id.into(),
             crawl_id: "c1".into(),

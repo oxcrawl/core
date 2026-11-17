@@ -188,6 +188,29 @@ impl H2Machine {
         out
     }
 
+    pub fn body_prefix(&self, id: u32) -> Option<crawl4rs_core::BodyPrefix> {
+        let stream = self.streams.get(&id)?;
+        if !stream.headers_done
+            || stream.stream_done
+            || stream.body.len() < 4096
+            || !(200..300).contains(&stream.status)
+            || !stream.headers.iter().any(|(k, v)| {
+                k.eq_ignore_ascii_case("content-type")
+                    && v.to_ascii_lowercase().contains("text/html")
+            })
+        {
+            return None;
+        }
+        Some(crawl4rs_core::BodyPrefix {
+            encoded: true,
+            page: crawl4rs_core::FetchedPage {
+                status: stream.status,
+                headers: stream.headers.clone(),
+                body: stream.body[..stream.body.len().min(65536)].to_vec(),
+                ..Default::default()
+            },
+        })
+    }
     /// Finished streams, removed so the connection can carry more.
     pub fn drain_finished(&mut self) -> Vec<FinishedStream> {
         let ids: Vec<u32> = self
@@ -619,6 +642,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn per_stream_prefixes_are_bounded_and_exclude_completed_streams() {
+        let mut h2 = H2Machine::new();
+        let mut state = StreamState::new();
+        state.status = 200;
+        state.headers_done = true;
+        state.headers = vec![("content-type".into(), "text/html".into())];
+        state.body = vec![b'x'; 100000];
+        h2.streams.insert(1, state);
+        let prefix = h2.body_prefix(1).unwrap();
+        assert_eq!(prefix.page.body.len(), 65536);
+        h2.streams.get_mut(&1).unwrap().stream_done = true;
+        assert!(h2.body_prefix(1).is_none());
+        assert!(h2.body_prefix(3).is_none());
+    }
     #[test]
     fn preface_has_no_stream_window_update_before_headers() {
         let url = url::Url::parse("https://example.com/a").unwrap();

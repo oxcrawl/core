@@ -108,6 +108,7 @@ async fn claim_splits_and_one_host_budget_is_shared() {
     for name in ["one", "two"] {
         store
             .enqueue(FrontierItem {
+                logical_page_id: String::new(),
                 page_execution: None,
                 id: format!("{crawl_id}-{name}"),
                 crawl_id: crawl_id.clone(),
@@ -181,6 +182,7 @@ async fn stale_delivery_cannot_publish_renew_or_ack() {
         .await
         .unwrap();
     let item = FrontierItem {
+        logical_page_id: String::new(),
         page_execution: None,
         id: format!("{id}-item"),
         crawl_id: id.clone(),
@@ -441,4 +443,325 @@ async fn audit_anchor_claims_fence_publication_and_recover_after_expiry() {
             .await
             .is_err()
     );
+}
+
+/// Billing allocation and completion must share the same fencing guarantees as pages.
+#[tokio::test]
+#[ignore = "requires isolated local TiKV; uses OXCRAWL_TEST_TIKV_PD"]
+async fn publisher_billing_survives_handoff_and_fences_completion() {
+    // The fixture runner executes these environment-configured tests serially.
+    unsafe { std::env::set_var("OXCRAWL_RPS", "1000") };
+    use crawl4rs_control::with_item_lease;
+    use crawl4rs_core::publisher_billing::*;
+    use crawl4rs_core::request_signing::RequestAuthorization;
+    let pd = std::env::var("OXCRAWL_TEST_TIKV_PD").expect("isolated PD endpoint");
+    assert!(pd.starts_with("127.0.0.1:"));
+    let store = TikvStore::connect(&pd).await.unwrap();
+    let crawl = format!("ap-southeast-1~{}", uuid::Uuid::new_v4());
+    let budget = BillingBudget {
+        reservation: uuid::Uuid::new_v4().to_string(),
+        entrypoint: "crawl".into(),
+        monthly: 1,
+        purchased: 0,
+        bonus: 1,
+        prices: vec![PublisherPrice {
+            origin: "https://billing-fixture.example".into(),
+            agreement: "fixture".into(),
+            version: "v1".into(),
+            currency: "USD".into(),
+            amount: 5,
+        }],
+    };
+    store
+        .insert(&CrawlHeader {
+            id: crawl.clone(),
+            tenant: "billing-fixture".into(),
+            status: "running".into(),
+            idempotency_key: None,
+            webhook_url: None,
+            payload_json: serde_json::json!({"config":{"billing":budget}}).to_string(),
+            created_at: 0,
+            webhook_result: None,
+        })
+        .await
+        .unwrap();
+    let item = FrontierItem {
+        logical_page_id: String::new(),
+        page_execution: None,
+        id: uuid::Uuid::new_v4().to_string(),
+        crawl_id: crawl.clone(),
+        tenant: "billing-fixture".into(),
+        url: "https://billing-fixture.example/".into(),
+        host: "billing-fixture.example".into(),
+        shard: partition_of("billing-fixture.example"),
+        attempt: 0,
+        depth: 0,
+        lane: "http".into(),
+        redelivered: 0,
+        lease_token: String::new(),
+    };
+    store.enqueue(item.clone()).await.unwrap();
+    let first = store
+        .pull(&[item.shard], "http", 1)
+        .await
+        .unwrap()
+        .remove(0);
+    let page = with_item_lease(first.clone(), store.page_billing(&first.id))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(page.funding, Funding::Monthly);
+    assert_eq!(
+        Some(page.clone()),
+        with_item_lease(first.clone(), store.page_billing(&first.id))
+            .await
+            .unwrap()
+    );
+    let mut changed = budget.clone();
+    changed.prices[0].amount = 99;
+    assert!(
+        store
+            .set_payload(
+                &crawl,
+                &serde_json::json!({"config":{"billing":changed}}).to_string()
+            )
+            .await
+            .is_err()
+    );
+    let mut handoff = first.clone();
+    handoff.logical_page_id = first.id.clone();
+    handoff.id = uuid::Uuid::new_v4().to_string();
+    handoff.lane = "browser".into();
+    store.enqueue(handoff).await.unwrap();
+    let browser = store
+        .pull(&[item.shard], "browser", 1)
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(
+        Some(page.clone()),
+        with_item_lease(browser.clone(), store.page_billing(&first.id))
+            .await
+            .unwrap()
+    );
+    let mut record = RequestAuthorization {
+        request_id: "a".repeat(64),
+        origin: "https://billing-fixture.example".into(),
+        method: "GET".into(),
+        created: crawl4rs_control::unix_ms() / 1000,
+        expires: crawl4rs_control::unix_ms() / 1000 + 60,
+        key_id: "fixture".into(),
+        signer: "https://crawler.example/".into(),
+        signature_input: "fixture".into(),
+        signature: "fixture".into(),
+        signature_base_sha256: "fixture".into(),
+        content_digest: "fixture".into(),
+        content_type: None,
+        billing: Some(budget.authorize(&page, &item.url, false).unwrap()),
+    };
+    with_item_lease(browser.clone(), store.validate_billing(&record))
+        .await
+        .unwrap();
+    record
+        .billing
+        .as_mut()
+        .unwrap()
+        .price
+        .as_mut()
+        .unwrap()
+        .amount = 99;
+    assert!(
+        with_item_lease(browser.clone(), store.validate_billing(&record))
+            .await
+            .is_err()
+    );
+    record.billing = Some(budget.authorize(&page, &item.url, false).unwrap());
+    let body = serde_json::json!({"billing":page,"card":{"status_code":200,"final_url":item.url}});
+    // Even a successful-looking page is insufficient without a committed main authorization.
+    assert!(
+        with_item_lease(
+            browser.clone(),
+            store.append_page_once(&crawl, &browser.id, &body)
+        )
+        .await
+        .is_err()
+    );
+    with_item_lease(
+        browser.clone(),
+        store.append_event(
+            &crawl,
+            "request_authorized",
+            &serde_json::to_value(&record).unwrap(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(
+        with_item_lease(
+            browser.clone(),
+            store.append_page_once(&crawl, &browser.id, &body)
+        )
+        .await
+        .unwrap()
+        .created
+    );
+    assert!(
+        !with_item_lease(
+            browser.clone(),
+            store.append_page_once(&crawl, &browser.id, &body)
+        )
+        .await
+        .unwrap()
+        .created
+    );
+    assert_eq!(
+        store
+            .events_after(&crawl, 0)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|e| e.kind == "page_billing_completed")
+            .count(),
+        1
+    );
+    let mut stale = browser.clone();
+    stale.lease_token = uuid::Uuid::new_v4().to_string();
+    assert!(
+        with_item_lease(stale, store.append_page_once(&crawl, &browser.id, &body))
+            .await
+            .is_err()
+    );
+    let mut free = first.clone();
+    free.id = uuid::Uuid::new_v4().to_string();
+    free.logical_page_id.clear();
+    free.host = "free-fixture.example".into();
+    free.shard = partition_of(&free.host);
+    store.enqueue(free.clone()).await.unwrap();
+    let free = store
+        .pull(&[free.shard], "http", 1)
+        .await
+        .unwrap()
+        .remove(0);
+    let bonus = with_item_lease(free.clone(), store.page_billing(&free.id))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(bonus.funding, Funding::Bonus);
+    assert!(
+        budget
+            .authorize(&bonus, "https://no-agreement.example", false)
+            .unwrap()
+            .price
+            .is_none()
+    );
+    let reconnected = TikvStore::connect(&pd).await.unwrap();
+    assert_eq!(
+        Some(page),
+        with_item_lease(browser.clone(), reconnected.page_billing(&first.id))
+            .await
+            .unwrap()
+    );
+    store.delete_crawl(&crawl).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires isolated local TiKV; uses OXCRAWL_TEST_TIKV_PD"]
+async fn regional_wire_budget_shares_burst_cooldown_and_fences_stale_workers() {
+    use crawl4rs_control::with_item_lease;
+    let pd = std::env::var("OXCRAWL_TEST_TIKV_PD").unwrap();
+    assert!(pd.starts_with("127.0.0.1:"));
+    let store = TikvStore::connect(&pd).await.unwrap();
+    let other = TikvStore::connect(&pd).await.unwrap();
+    store.validate_origin_budget(1000).await.unwrap();
+    assert!(other.validate_origin_budget(500).await.is_err());
+    let id = format!("budget-{}", uuid::Uuid::new_v4());
+    store
+        .insert(&CrawlHeader {
+            id: id.clone(),
+            tenant: "budget-fixture".into(),
+            status: "running".into(),
+            idempotency_key: None,
+            webhook_url: None,
+            payload_json: "{}".into(),
+            created_at: 0,
+            webhook_result: None,
+        })
+        .await
+        .unwrap();
+    let host = format!("{}.test", uuid::Uuid::new_v4());
+    let origin = format!("https://{host}");
+    let queued = FrontierItem {
+        logical_page_id: String::new(),
+        page_execution: None,
+        id: uuid::Uuid::new_v4().to_string(),
+        crawl_id: id.clone(),
+        tenant: "budget-fixture".into(),
+        url: origin.clone(),
+        host: host.clone(),
+        shard: partition_of(&host),
+        attempt: 0,
+        depth: 0,
+        lane: "http".into(),
+        redelivered: 0,
+        lease_token: String::new(),
+    };
+    store.enqueue(queued.clone()).await.unwrap();
+    let leased = store
+        .pull(&[queued.shard], "http", 1)
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(
+        with_item_lease(
+            leased.clone(),
+            store.reserve_origin_budget(&origin, 1000, 0)
+        )
+        .await
+        .unwrap(),
+        0
+    );
+    assert_eq!(
+        with_item_lease(
+            leased.clone(),
+            other.reserve_origin_budget(&origin, 1000, 0)
+        )
+        .await
+        .unwrap(),
+        0
+    );
+    assert!(
+        with_item_lease(
+            leased.clone(),
+            store.reserve_origin_budget(&origin, 1000, 0)
+        )
+        .await
+        .unwrap()
+            > 0
+    );
+    with_item_lease(leased.clone(), other.defer_origin_budget(&origin, 5000))
+        .await
+        .unwrap();
+    assert!(
+        with_item_lease(
+            leased.clone(),
+            store.reserve_origin_budget(&origin, 1000, 0)
+        )
+        .await
+        .unwrap()
+            > 4000
+    );
+    let mut stale = leased.clone();
+    stale.lease_token = uuid::Uuid::new_v4().to_string();
+    assert!(
+        with_item_lease(stale.clone(), other.reserve_origin_budget(&origin, 1000, 0))
+            .await
+            .is_err()
+    );
+    assert!(
+        with_item_lease(stale, other.defer_origin_budget(&origin, 60_000))
+            .await
+            .is_err()
+    );
+    store.ack_item(&leased).await.unwrap();
+    store.delete_crawl(&id).await.unwrap();
 }

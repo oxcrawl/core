@@ -151,12 +151,14 @@ pub fn prefix_matches(prefix: &str, url: &str) -> bool {
 
 /// A lease holds the origin's single in-flight slot until the response completes.
 pub struct NetworkLease {
+    pub min_spacing: Duration,
     _guard: OwnedMutexGuard<Instant>,
     pub signals: ContentSignals,
 }
 impl NetworkLease {
     pub fn new(guard: OwnedMutexGuard<Instant>) -> Self {
         Self {
+            min_spacing: Duration::ZERO,
             _guard: guard,
             signals: ContentSignals::default(),
         }
@@ -165,7 +167,20 @@ impl NetworkLease {
 #[async_trait]
 pub trait NetworkPolicy: Send + Sync {
     async fn before(&self, url: &str) -> Result<NetworkLease, CrawlError>;
+    async fn acquire_origin(&self, _url: &str) -> Result<(), CrawlError> {
+        Ok(())
+    }
     fn after(&self, url: &str, status: u16, headers: &[(String, String)], body: &[u8]);
+    async fn after_network(
+        &self,
+        url: &str,
+        status: u16,
+        headers: &[(String, String)],
+        body: &[u8],
+    ) -> Result<(), CrawlError> {
+        self.after(url, status, headers, body);
+        Ok(())
+    }
     fn response_allowed(&self, _headers: &[(String, String)]) -> bool {
         true
     }
@@ -179,6 +194,7 @@ impl std::fmt::Debug for SharedNetworkPolicy {
 }
 #[derive(Clone)]
 pub struct CrawlNetworkPolicy {
+    lease: Option<crate::request_signing::SigningLease>,
     pub pipeline: Pipeline,
     pub config: CrawlerRunConfig,
 }
@@ -269,18 +285,55 @@ impl NetworkPolicy for CrawlNetworkPolicy {
                 "origin access restriction cooldown".into(),
             ));
         }
+        let shared = self.pipeline.host_pace.regional.get().is_some();
         let rps = self.config.host_rps.unwrap_or(1.0).min(1.0);
-        self.pipeline.limiter.acquire_at(&key, Some(rps)).await;
-        let interval = Duration::try_from_secs_f64(1.0 / rps).map_err(|_| {
-            CrawlError::PolicyDenied("request interval exceeds supported duration".into())
-        })?;
+        if !shared || self.config.host_rps.is_some() {
+            self.pipeline.limiter.acquire_at(&key, Some(rps)).await;
+        }
+        let interval = if shared && self.config.host_rps.is_none() {
+            Duration::ZERO
+        } else {
+            Duration::try_from_secs_f64(1.0 / rps).map_err(|_| {
+                CrawlError::PolicyDenied("request interval exceeds supported duration".into())
+            })?
+        };
         *guard = Instant::now().checked_add(interval).ok_or_else(|| {
             CrawlError::PolicyDenied("request interval exceeds supported clock range".into())
         })?;
         Ok(NetworkLease {
+            min_spacing: self.pipeline.robots.min_interval(url, ua).await,
             _guard: guard,
             signals,
         })
+    }
+    async fn acquire_origin(&self, url: &str) -> Result<(), CrawlError> {
+        if let Some(limiter) = self.pipeline.host_pace.regional.get() {
+            let spacing = self
+                .pipeline
+                .robots
+                .min_interval(
+                    url,
+                    self.config.user_agent_or(&self.pipeline.default_user_agent),
+                )
+                .await;
+            limiter
+                .acquire(&origin(url)?, spacing, self.lease.clone())
+                .await?;
+        }
+        Ok(())
+    }
+    async fn after_network(
+        &self,
+        url: &str,
+        status: u16,
+        headers: &[(String, String)],
+        body: &[u8],
+    ) -> Result<(), CrawlError> {
+        self.after(url, status, headers, body);
+        self.pipeline
+            .host_pace
+            .defer_regional_lease(url, self.lease.clone())
+            .await
     }
     fn response_allowed(&self, headers: &[(String, String)]) -> bool {
         let mut signals = ContentSignals::default();
@@ -305,6 +358,7 @@ impl NetworkPolicy for CrawlNetworkPolicy {
 impl Pipeline {
     pub fn network_policy(&self, cfg: &CrawlerRunConfig) -> SharedNetworkPolicy {
         SharedNetworkPolicy(Arc::new(CrawlNetworkPolicy {
+            lease: crate::request_signing::current_request_audit().and_then(|a| a.signing_lease()),
             pipeline: self.clone(),
             config: cfg.clone(),
         }))

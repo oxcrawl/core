@@ -162,8 +162,10 @@ impl Crawler {
         }
         opts.browser.signed_transport = opts.request_signer.is_some();
         let internal_http: Arc<dyn Fetcher> = engine.clone();
+        let host_pace = HostPace::new();
         let http: Arc<dyn Fetcher> = match &opts.request_signer {
             Some(signer) => Arc::new(SigningFetch {
+                host_pace: host_pace.clone(),
                 inner: engine.clone(),
                 signer: signer.clone(),
             }),
@@ -178,6 +180,7 @@ impl Crawler {
             };
         let browser: Arc<dyn Fetcher> = match &opts.request_signer {
             Some(signer) => Arc::new(SigningFetch {
+                host_pace: host_pace.clone(),
                 inner: browser,
                 signer: signer.clone(),
             }),
@@ -212,7 +215,6 @@ impl Crawler {
             crawl4rs_core::origin(&site.url_prefix)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
         }
-        let host_pace = HostPace::new();
         let robots = RobotsCache::new(http.clone(), opts.browser.user_agent.clone())
             .with_coordinator(host_pace.clone());
         let llm = llm_from_env(internal_http.clone());
@@ -389,6 +391,7 @@ impl PageProcessor for IdleProcess {
 
 /// Install context here, sign only at the final transport boundary (including redirects).
 struct SigningFetch {
+    host_pace: Arc<HostPace>,
     inner: Arc<dyn Fetcher>,
     signer: Arc<dyn request_signing::RequestSigner>,
 }
@@ -400,6 +403,7 @@ impl Fetcher for SigningFetch {
                 "signed fixed-egress crawling forbids caller-selected proxies",
             ));
         }
+        req.origin_budget = self.host_pace.wire_budget(req.origin_spacing);
         req.signing = Some(request_signing::SigningContext::current(
             self.signer.clone(),
         )?);

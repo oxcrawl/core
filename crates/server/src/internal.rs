@@ -557,6 +557,12 @@ struct PageQuery {
     after: i64,
     #[serde(default = "default_limit")]
     limit: i64,
+    #[serde(default = "default_include_html")]
+    include_html: bool,
+}
+
+fn default_include_html() -> bool {
+    true
 }
 
 fn default_limit() -> i64 {
@@ -568,7 +574,11 @@ async fn list_pages(
     Path(id): Path<String>,
     Query(query): Query<PageQuery>,
 ) -> Response {
-    match state.service.pages(&id, query.after, query.limit).await {
+    match state
+        .service
+        .page_bodies(&id, query.after, query.limit, query.include_html)
+        .await
+    {
         Ok(pages) => Json(PageList { pages }).into_response(),
         Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err).into_response(),
     }
@@ -597,7 +607,11 @@ async fn events(
             .flatten()
             .is_some_and(|header| header.status == "running");
         if running {
-            state.service.wait(&id).await;
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_millis(100),
+                state.service.wait(&id),
+            )
+            .await;
             events = state
                 .service
                 .events_after(&id, query.after)
@@ -791,5 +805,19 @@ async fn run_results(
         service.crawler.arun(&urls[0], config).await
     } else {
         service.crawler.arun_many(&urls, config).await
+    }
+}
+
+#[cfg(test)]
+mod page_query_tests {
+    use super::PageQuery;
+
+    #[test]
+    fn html_reads_are_opt_out_for_existing_internal_clients() {
+        let default: PageQuery = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert!(default.include_html);
+        let markdown: PageQuery =
+            serde_json::from_value(serde_json::json!({"include_html":false})).unwrap();
+        assert!(!markdown.include_html);
     }
 }

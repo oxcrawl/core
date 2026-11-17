@@ -421,3 +421,41 @@ AWS references: [KMS key policies](https://docs.aws.amazon.com/kms/latest/develo
 [asymmetric-key rotation](https://docs.aws.amazon.com/kms/latest/developerguide/rotate-keys.html),
 [ECS task-role isolation limits](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/task-iam-roles.html),
 and [CloudTrail recording of KMS calls](https://docs.aws.amazon.com/kms/latest/developerguide/logging-using-cloudtrail.html).
+
+## Signer right-sizing (2026-11-14)
+
+The approved cost adjustment changes signer instance `i-01263fd58d651d1c8`
+from `c7i-flex.large` to `t3.small` (2 vCPU, 2 GiB). Signer task revision
+`oxcrawl-request-signer:4` changes only its container memory reservation/hard
+limit from 2048 to 1024 MiB; its immutable image, roles, environment, secrets,
+network mode and security settings remain unchanged. The business host remains
+`m7i-flex.large` with 8 GiB, and worker `:12`, browser `:11`, data, web and
+gateway retain their definitions. Business SSH on 51222, both EIPs, disks,
+private IPs, KMS source-IP policy and enforced mTLS are preserved.
+
+A fresh root-volume snapshot and root-only transport/agent/firewall backups
+precede the stop/change/start operation. Admission is paused and workers are
+drained before the signer is stopped. ECS is re-registered with its actual
+smaller memory capacity before placing tasks. Rollback restores the original
+instance type and signer revision `:3`, retains mTLS, and restores the captured
+worker/browser definitions before validating and resuming admission.
+
+A live 1 GiB broker canary completed four concurrent KMS probes before the
+resize. The unchanged image then passed `probe-io`, `probe-signing-io` and
+`probe-signing` on the actual t3.small container. Two HTTP crawls and one browser crawl completed after the resize; all three
+production signatures and independent timestamp chains passed offline verification.
+The production listener rejected missing, unrelated-CA and wrong-identity client
+certificates. Nine owned signer/KMS ring threads showed io_uring entry calls
+and no non-ring payload calls in the bounded syscall fixture; third-party I/O
+remains excluded. The private operator journal
+is `/home/emt/.local/state/core-signer-resize/approved-20261114`; its completion
+record and signed-crawl receipts determine whether admission was restored.
+These bounded checks do not establish peak-load or 128-replica capacity.
+
+At the captured Tokyo on-demand prices and 730 hours/month, signer EC2 base
+cost falls from $77.91 to $19.86, saving about $58.06/month before tax and
+credits. This leaves the earlier low-traffic account estimate around $140/month
+with a $160 planning budget. T3 uses Unlimited credit mode; sustained CPU above
+its baseline can incur additional charges, excluded from these figures. Inspect
+CPU credit balances and surplus-credit charges when usage changes. The AWS
+account remains on its existing Free plan; no Paid-plan upgrade is authorized.
