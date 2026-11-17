@@ -347,7 +347,15 @@ impl RequestSigner for RegionalSigner {
                 "regional signing requires a delivery lease",
             ));
         }
-        self.request(signature_base, None, true).await
+        self.request(signature_base, None, "probe").await
+    }
+    async fn sign_directory(&self,base:Vec<u8>)->Result<Vec<u8>,CrawlError>{self.request(base,None,"directory").await}
+    async fn sign_bundle(&self,base:Vec<u8>,lease:Option<SigningLease>)->Result<crawl4rs_core::web_bot_auth::SignatureBundle,CrawlError>{
+        let lease=lease.ok_or_else(||CrawlError::fetch("regional signing requires delivery lease"))?;
+        if std::str::from_utf8(&base).is_ok_and(|s|s.contains("\"oxcrawl-signature-version\": 3\n")) {
+            let raw=self.request(base,Some(lease),"sign-v3").await?;
+            serde_json::from_slice(&raw).map_err(|_|CrawlError::fetch("invalid regional signature bundle"))
+        }else{Ok(crawl4rs_core::web_bot_auth::SignatureBundle{crawl:self.request(base,Some(lease),"sign").await?,bot:None})}
     }
     fn persists_audit(&self) -> bool {
         true
@@ -359,7 +367,7 @@ impl RequestSigner for RegionalSigner {
     ) -> Result<Vec<u8>, CrawlError> {
         let lease =
             lease.ok_or_else(|| CrawlError::fetch("regional signing requires a delivery lease"))?;
-        self.request(signature_base, Some(lease), false).await
+        self.request(signature_base, Some(lease), "sign").await
     }
 }
 
@@ -368,7 +376,7 @@ impl RegionalSigner {
         &self,
         signature_base: Vec<u8>,
         lease: Option<SigningLease>,
-        probe: bool,
+        profile: &str,
     ) -> Result<Vec<u8>, CrawlError> {
         if signature_base.len() > 4096 {
             return Err(CrawlError::fetch("signature base too large"));
@@ -380,11 +388,7 @@ impl RegionalSigner {
         })
         .await
         .map_err(|_| CrawlError::fetch("signer request encoding failed"))?;
-        let endpoint = if probe {
-            self.endpoint.strip_suffix("/v1/sign").unwrap().to_string() + "/v1/probe"
-        } else {
-            self.endpoint.clone()
-        };
+        let endpoint=format!("{}/v1/{profile}",self.endpoint.strip_suffix("/v1/sign").ok_or_else(||CrawlError::fetch("invalid signing endpoint"))?);
         let page = self
             .transport
             .fetch(FetchRequest {
@@ -402,7 +406,7 @@ impl RegionalSigner {
             })
             .await
             .map_err(|_| CrawlError::fetch("regional signer unavailable"))?;
-        if page.status != 200 || page.truncated || page.body.len() != 64 {
+        if page.status != 200 || page.truncated || (if profile=="sign-v3" {page.body.len()>2048}else{page.body.len()!=64}) {
             return Err(CrawlError::fetch(
                 "regional signer rejected request or returned invalid signature size",
             ));
