@@ -14,7 +14,13 @@ oxcrawl 实时爬取请求身份协议 v1
 公钥目录：/.well-known/oxcrawl-signing-keys.json
 出口目录：/.well-known/oxcrawl-egress.json
 授权站点：/.well-known/oxcrawl-crawl-origins.json
+公开记录：/.well-known/oxcrawl-crawl-records.json
 审计证据：/crawler-auth/proof/{request_id}?created={unix_seconds}
+
+公开看板列出成功爬取的完整 URL，以及精确到毫秒的 UTC 时间。未登录也可以
+检索最近全部记录，每一行仍然是完整 URL 和时间。未登录不能查看签名或请求 ID，
+也不能用请求 ID 检索。登录后的实时看板可以打开该次爬取的签名和请求 ID。
+看板上没有客户身份、账单、任务编号，也没有页面正文或抽取结果。
 
 独立 RFC 3161 时间戳异步生成，只证明审计承诺最晚在其签名时间已经存在，
 不等于精确爬取时间。尚未生成、验证失败或已过保留期限的证据不会宣称已获

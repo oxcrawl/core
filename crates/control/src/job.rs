@@ -194,6 +194,34 @@ pub trait JobStore: Send + Sync {
     ) -> Result<serde_json::Value, ControlError> {
         Err(ControlError::msg("public origin registry unavailable"))
     }
+    /// Paginated anonymous log. `query` is empty, a website origin, or a request ID.
+    async fn public_crawl_records(
+        &self,
+        _query: &str,
+        _after: &str,
+        _limit: u32,
+    ) -> Result<serde_json::Value, ControlError> {
+        Err(ControlError::msg("public crawl records unavailable"))
+    }
+
+    /// Durable recent departures written by the display consumer, never by a crawl task.
+    /// Each row is origin, full URL, unix seconds, unix milliseconds, and a unique suffix.
+    async fn record_public_departures(
+        &self,
+        _rows: &[(String, String, u64, u64, String)],
+    ) -> Result<(), ControlError> {
+        Ok(())
+    }
+
+    /// Newest-first recent archive. `query` is empty or a website. No request ID, no signature.
+    async fn public_recent_archive(
+        &self,
+        _query: &str,
+        _after: &str,
+        _limit: u32,
+    ) -> Result<serde_json::Value, ControlError> {
+        Err(ControlError::msg("public crawl records unavailable"))
+    }
 
     async fn claim_audit_anchor(
         &self,

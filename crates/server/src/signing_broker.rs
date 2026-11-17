@@ -299,6 +299,7 @@ impl Broker {
             jobs: self.jobs.clone(),
             blobs: self.blobs.clone(),
             item,
+            board: None,
         }
         .authorize(record)
         .await

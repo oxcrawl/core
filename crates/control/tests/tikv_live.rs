@@ -505,6 +505,11 @@ async fn stale_delivery_cannot_publish_renew_or_ack() {
             .await
             .is_err()
     );
+    let records = store.public_crawl_records("", "", 100).await.unwrap();
+    assert!(
+        !records.to_string().contains("fresh-request"),
+        "an authorization without a signature is not a public crawl record"
+    );
 
     assert!(
         with_item_lease(first.clone(), store.append_page_once(&id, &item.id, &body))
@@ -790,6 +795,11 @@ async fn publisher_billing_survives_handoff_and_fences_completion() {
     )
     .await
     .unwrap();
+    let by_id = store
+        .public_crawl_records(&record.request_id, "", 100)
+        .await
+        .unwrap();
+    assert!(by_id["records"].as_array().unwrap().is_empty());
     assert!(
         with_item_lease(
             browser.clone(),

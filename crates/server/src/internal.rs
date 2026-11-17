@@ -46,7 +46,9 @@ pub fn router(state: WorkerState) -> Router {
             "/internal/signing/audits/search",
             post(search_request_audits),
         )
+        .route("/internal/signing/board", get(signing_board))
         .route("/public/signing/origins", get(public_signing_origins))
+        .route("/public/signing/records", get(public_signing_records))
         .route("/public/signing/directory", get(public_signing_directory))
         .route("/public/signing/proof/{id}", get(public_signing_proof))
         .route("/internal/pages", post(pages))
@@ -118,6 +120,8 @@ fn fetch_router(service: Arc<CrawlService>) -> Router {
         .route("/ready", get(fetch_ready))
         .route("/health/io", get(fetch_io_report))
         .route("/public/signing/origins", get(public_signing_origins))
+        .route("/public/signing/records", get(public_signing_records))
+        .route("/internal/signing/board", get(fetch_signing_board))
         .route("/public/signing/directory", get(public_signing_directory))
         .route("/public/signing/proof/{id}", get(public_signing_proof))
         .with_state(service)
@@ -145,6 +149,17 @@ struct PublicOriginsQuery {
     after: String,
     limit: Option<u32>,
 }
+
+#[derive(Deserialize)]
+struct BoardQuery {
+    #[serde(default)]
+    archive: String,
+    #[serde(default)]
+    q: String,
+    #[serde(default)]
+    after: String,
+    limit: Option<u32>,
+}
 async fn public_signing_origins(
     State(state): State<PublicSigningService>,
     Query(query): Query<PublicOriginsQuery>,
@@ -165,6 +180,119 @@ async fn public_signing_origins(
         Ok(page) => Json(page).into_response(),
         Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
+}
+
+fn archive_query_rejected(raw: &str) -> bool {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return false;
+    }
+    if raw.len() > 2048 || (raw.len() == 64 && raw.bytes().all(|byte| byte.is_ascii_hexdigit())) {
+        return true;
+    }
+    if raw.contains('@') || raw.contains("://") && !raw.starts_with("https://") {
+        return true;
+    }
+    let host = raw
+        .strip_prefix("https://")
+        .unwrap_or(raw)
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('/');
+    host.is_empty() || (!host.contains('.') && host.parse::<std::net::IpAddr>().is_err())
+}
+
+async fn public_signing_records(
+    State(state): State<PublicSigningService>,
+    Query(query): Query<BoardQuery>,
+) -> Response {
+    if matches!(query.archive.as_str(), "1" | "true") {
+        static ARCHIVE_SLOTS: std::sync::OnceLock<tokio::sync::Semaphore> =
+            std::sync::OnceLock::new();
+        let Ok(_archive) = ARCHIVE_SLOTS
+            .get_or_init(|| tokio::sync::Semaphore::new(8))
+            .try_acquire()
+        else {
+            return StatusCode::TOO_MANY_REQUESTS.into_response();
+        };
+        if archive_query_rejected(&query.q) {
+            return (
+                StatusCode::BAD_REQUEST,
+                "Enter a website, or leave the search empty to list recent crawls",
+            )
+                .into_response();
+        }
+        return match state
+            .0
+            .jobs
+            .public_recent_archive(&query.q, &query.after, query.limit.unwrap_or(24))
+            .await
+        {
+            Ok(page) => (
+                [(axum::http::header::CACHE_CONTROL, "public, max-age=1")],
+                Json(page),
+            )
+                .into_response(),
+            Err(err) if err.to_string().contains("invalid public crawl query") => (
+                StatusCode::BAD_REQUEST,
+                "Enter a website, or leave the search empty to list recent crawls",
+            )
+                .into_response(),
+            Err(err)
+                if err
+                    .to_string()
+                    .contains("invalid public crawl record cursor") =>
+            {
+                StatusCode::BAD_REQUEST.into_response()
+            }
+            Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        };
+    }
+    static SLOTS: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    let Ok(_permit) = SLOTS
+        .get_or_init(|| tokio::sync::Semaphore::new(16))
+        .try_acquire()
+    else {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    };
+    (
+        [(axum::http::header::CACHE_CONTROL, "public, max-age=1")],
+        Json(state.0.board.public_json()),
+    )
+        .into_response()
+}
+
+async fn fetch_signing_board(
+    State(service): State<Arc<CrawlService>>,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    let presented = headers
+        .get("x-internal-token")
+        .and_then(|value| value.to_str().ok());
+    if !service.board_token_matches(presented) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    (
+        [(axum::http::header::CACHE_CONTROL, "private, no-store")],
+        Json(service.board.signed_json()),
+    )
+        .into_response()
+}
+
+async fn signing_board(State(state): State<Arc<WorkerState>>) -> Response {
+    static SLOTS: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    let Ok(_permit) = SLOTS
+        .get_or_init(|| tokio::sync::Semaphore::new(8))
+        .try_acquire()
+    else {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    };
+    (
+        [(axum::http::header::CACHE_CONTROL, "private, no-store")],
+        Json(state.service.board.signed_json()),
+    )
+        .into_response()
 }
 
 #[derive(Deserialize)]
@@ -301,6 +429,7 @@ mod readiness_tests {
             WorkerRole::Http,
             None,
         ));
+        service.set_board_token(Some("test-token".into()));
         let state = WorkerState {
             service: Arc::clone(&service),
             llm: Arc::new(crawl4rs_core::DisabledLlm),
@@ -338,6 +467,41 @@ mod readiness_tests {
                 .await
                 .starts_with("HTTP/1.1 503")
         );
+        let public_board = request(fetch_addr, "/public/signing/records").await;
+        assert!(public_board.starts_with("HTTP/1.1 200"));
+        assert!(public_board.contains("oxcrawl-crawl-board-v1"));
+        assert!(!public_board.contains("signature"));
+        let archive = request(fetch_addr, "/public/signing/records?archive=1").await;
+        assert!(archive.starts_with("HTTP/1.1 503"));
+        assert!(
+            request(
+                fetch_addr,
+                "/public/signing/records?archive=1&q=example.com"
+            )
+            .await
+            .starts_with("HTTP/1.1 503")
+        );
+        assert!(
+            request(
+                fetch_addr,
+                "/public/signing/records?archive=1&q=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            )
+            .await
+            .starts_with("HTTP/1.1 400")
+        );
+        let management_board = request(addr, "/public/signing/records").await;
+        assert!(management_board.starts_with("HTTP/1.1 200"));
+        assert!(!management_board.contains("signature"));
+        assert!(
+            request(fetch_addr, "/internal/signing/board")
+                .await
+                .starts_with("HTTP/1.1 401")
+        );
+        assert!(
+            request(addr, "/internal/signing/board")
+                .await
+                .starts_with("HTTP/1.1 401")
+        );
         assert!(
             request(fetch_addr, "/internal/signing/audits/search")
                 .await
@@ -371,7 +535,11 @@ async fn authorize(
 ) -> Result<Response, StatusCode> {
     if matches!(
         request.uri().path(),
-        "/health" | "/ready" | "/public/signing/origins" | "/public/signing/directory"
+        "/health"
+            | "/ready"
+            | "/public/signing/origins"
+            | "/public/signing/records"
+            | "/public/signing/directory"
     ) || request
         .uri()
         .path()
