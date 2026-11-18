@@ -277,6 +277,11 @@ queue is bounded at 4096 entries.
 
 DNS transaction IDs use bounded nonblocking kernel entropy, probed at startup;
 there is no entropy fallback or lazy crypto-provider filesystem read on a ring worker.
+The DNS syscall audit distinguishes glibc's pthread allocator CPU-topology read
+before the first ring setup, measured with `strace -k` through
+`thread_start`/`arena_get2`/`get_nprocs`. This upstream runtime startup metadata
+read is excluded, like the existing signer-thread startup check; reads after
+ring setup and all core-owned socket/filesystem payload syscalls remain checked.
 
 Frontend Performance entries `oxcrawl:first-preview` and
 `oxcrawl:complete-page` separately record the streamed request to each milestone;
