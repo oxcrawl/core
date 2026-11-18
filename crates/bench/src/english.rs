@@ -80,6 +80,12 @@ struct Budget {
 #[async_trait]
 impl NetworkPolicy for Budget {
     async fn before(&self, url: &str) -> Result<NetworkLease, CrawlError> {
+        let lease = self.inner.0.before(url).await;
+        if lease.is_err() {
+            self.audit.push(json!({"type":"browser_authorization","id":self.id,"url":url,"allowed":false,"error":lease.as_ref().err().map(ToString::to_string)}));
+            return lease;
+        }
+        // Bound granted requests, rather than proposals still waiting on publisher pacing.
         let n = self.count.fetch_add(1, Ordering::Relaxed);
         if n >= MAX_REQUESTS {
             self.audit
@@ -88,7 +94,6 @@ impl NetworkPolicy for Budget {
                 "benchmark browser request budget exhausted".into(),
             ));
         }
-        let lease = self.inner.0.before(url).await;
         self.audit.push(json!({"type":"browser_authorization","id":self.id,"url":url,"allowed":lease.is_ok(),"error":lease.as_ref().err().map(ToString::to_string)}));
         lease
     }
@@ -191,7 +196,11 @@ async fn page(
         (FetchMode::Browser, "browser"),
         (FetchMode::Auto, "auto"),
     ] {
-        if mode == FetchMode::Auto && site["dynamic"] != true {
+        let explicit_modes = environment["modes"].as_str();
+        if explicit_modes.is_some_and(|modes| !modes.split(',').any(|m| m == lane)) {
+            continue;
+        }
+        if explicit_modes.is_none() && mode == FetchMode::Auto && site["dynamic"] != true {
             continue;
         }
         let dir = out.join(id).join(lane);
@@ -229,7 +238,15 @@ async fn page(
             audit: audit.clone(),
         });
         let crawler = Crawler::from_pipeline(p);
-        let cfg = capture_config(mode, environment["ua"].as_str().unwrap(), &site["root"]);
+        let mut cfg = capture_config(mode, environment["ua"].as_str().unwrap(), &site["root"]);
+        cfg.page_timeout_ms = site["page_timeout_ms"].as_u64().unwrap_or(30_000);
+        cfg.validate().expect("bounded manifest page configuration");
+        write_json(
+            &dir.join("run-config.json"),
+            &json!({"mode":lane,
+            "page_timeout_ms":cfg.page_timeout_ms,"max_retries":cfg.max_retries,
+            "text_mode":FetchRequest::from_run(site["url"].as_str().unwrap(),&cfg,&crawler.pipeline().browser_config).text_mode}),
+        );
         let start = Instant::now();
         eprintln!("capture {id}/{lane} {}", site["url"]);
         let mut result = crawler
@@ -290,8 +307,18 @@ async fn main() {
     }
     assert!(
         args.len() >= 3,
-        "usage: crawl4rs-english MANIFEST OUT [SITE]"
+        "usage: crawl4rs-english MANIFEST OUT [SITE|all] [http,auto|http|auto|browser]"
     );
+    let modes = args.get(4).map(String::as_str);
+    if let Some(modes) = modes {
+        assert!(
+            !modes.is_empty()
+                && modes
+                    .split(',')
+                    .all(|m| matches!(m, "http" | "auto" | "browser")),
+            "invalid modes"
+        );
+    }
     let sites: Vec<Value> = serde_json::from_slice(&std::fs::read(&args[1]).unwrap()).unwrap();
     assert!(sites.len() <= 150);
     let mut ids = std::collections::HashSet::new();
@@ -335,11 +362,13 @@ async fn main() {
         RobotsCache::new(pipeline.http.clone(), default_user_agent())
             .with_coordinator(pipeline.host_pace.clone()),
     );
-    let environment = json!({"run":run,"ua":default_user_agent(),"io":owner.io_report(),"page_concurrency":2,"per_host_rps":1,"timeout_ms":30000,"max_retries":1,"browser_authorizations_per_attempt":MAX_REQUESTS,"max_body_bytes":MAX_BODY_BYTES,"browser_artifact_limit_bytes":16*1024*1024,"browser_wire_body_limit":"Chromium transport; artifact limit does not bound aggregate subresource bytes","viewport":[1280,720],"language":"en-US,en;q=0.8","source_hashes":{"markdown":crawl4rs_simd::xxh3(include_bytes!("../../html/src/markdown.rs")),"harness":crawl4rs_simd::xxh3(include_bytes!("english.rs")),"html":crawl4rs_simd::xxh3(include_bytes!("../../html/src/process.rs")),"pipeline":crawl4rs_simd::xxh3(include_bytes!("../../core/src/pipeline.rs")),"engine":crawl4rs_simd::xxh3(include_bytes!("../../fetch-uring/src/engine.rs")),"browser":crawl4rs_simd::xxh3(include_bytes!("../../fetch-browser/src/cdp.rs")),"reference":crawl4rs_simd::xxh3(include_bytes!("../quality/reference.js"))}});
+    let environment = json!({"browser_protocol":"http1","modes":modes,"run":run,"ua":default_user_agent(),"io":owner.io_report(),"page_concurrency":2,"per_host_rps":1,"timeout_ms":30000,"max_retries":1,"browser_authorizations_per_attempt":MAX_REQUESTS,"max_body_bytes":MAX_BODY_BYTES,"browser_artifact_limit_bytes":16*1024*1024,"browser_wire_body_limit":"Chromium transport; artifact limit does not bound aggregate subresource bytes","viewport":[1280,720],"language":"en-US,en;q=0.8","source_hashes":{"markdown":crawl4rs_simd::xxh3(include_bytes!("../../html/src/markdown.rs")),"harness":crawl4rs_simd::xxh3(include_bytes!("english.rs")),"html":crawl4rs_simd::xxh3(include_bytes!("../../html/src/process.rs")),"pipeline":crawl4rs_simd::xxh3(include_bytes!("../../core/src/pipeline.rs")),"engine":crawl4rs_simd::xxh3(include_bytes!("../../fetch-uring/src/engine.rs")),"browser":crawl4rs_simd::xxh3(include_bytes!("../../fetch-browser/src/cdp.rs")),"reference":crawl4rs_simd::xxh3(include_bytes!("../quality/reference.js"))}});
     write_json(&out.join(format!("environment-{run}.json")), &environment);
     let selected = sites.into_iter().filter(|s| {
         args.get(3).is_none_or(|filter| {
-            s["site"].as_str() == Some(filter.as_str()) || s["id"].as_str() == Some(filter.as_str())
+            filter == "all"
+                || s["site"].as_str() == Some(filter.as_str())
+                || s["id"].as_str() == Some(filter.as_str())
         })
     });
     stream::iter(selected.map(|site| {
@@ -420,6 +449,48 @@ async fn replay(root: &Path, label: &str, iterations: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct BudgetFixture;
+    #[async_trait]
+    impl NetworkPolicy for BudgetFixture {
+        async fn before(&self, url: &str) -> Result<NetworkLease, CrawlError> {
+            if url.ends_with("/denied") {
+                return Err(CrawlError::PolicyDenied("fixture denial".into()));
+            }
+            Ok(NetworkLease::new(
+                Arc::new(tokio::sync::Mutex::new(Instant::now()))
+                    .lock_owned()
+                    .await,
+            ))
+        }
+        fn after(&self, _: &str, _: u16, _: &[(String, String)], _: &[u8]) {}
+    }
+
+    #[tokio::test]
+    async fn request_budget_counts_grants_and_still_caps_them() {
+        let journal = std::env::temp_dir().join(format!(
+            "core-budget-{}-{}.jsonl",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let budget = Budget {
+            inner: SharedNetworkPolicy(Arc::new(BudgetFixture)),
+            count: AtomicUsize::new(MAX_REQUESTS - 1),
+            audit: Arc::new(Audit {
+                events: Mutex::new(Vec::new()),
+                journal: journal.clone(),
+            }),
+            id: "fixture".into(),
+        };
+        assert!(budget.before("https://fixture.test/denied").await.is_err());
+        assert_eq!(budget.count.load(Ordering::Relaxed), MAX_REQUESTS - 1);
+        assert!(budget.before("https://fixture.test/allowed").await.is_ok());
+        assert!(budget.before("https://fixture.test/excess").await.is_err());
+        std::fs::remove_file(journal).unwrap();
+    }
 
     #[test]
     fn measurement_config_preserves_auto_dispatch_and_all_modes_validate() {

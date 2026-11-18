@@ -1,5 +1,6 @@
 use crate::config::{CrawlerRunConfig, FetchMode, FetchRequest};
 use crate::error::CrawlError;
+use crate::latency::Phase;
 use crate::model::{
     CacheStatus, CrawlResult, FetchedPage, access_restriction_reason, block_reason, header_value,
     html_redirect_location, looks_like_shell, meta_charset, response_set_cookies,
@@ -132,6 +133,7 @@ impl Pipeline {
     }
     async fn arun_inner(&self, url: &str, cfg: &CrawlerRunConfig) -> CrawlResult {
         let started = Instant::now();
+        let validation_phase = Phase::start("validation_and_robots");
         if url.len() > 8192 {
             return CrawlResult::failure(url, "URL exceeds 8192 bytes");
         }
@@ -252,7 +254,10 @@ impl Pipeline {
         }
 
         // Every actual attempt is authorized and paced in dispatch, including redirects.
+        validation_phase.complete(true);
+        let admission_phase = Phase::start("memory_admission");
         self.memory.enter().await;
+        admission_phase.complete(true);
         let permit = MemoryPermit(Arc::clone(&self.memory));
         if let Some(context) = &cfg.execution {
             context.report.lock().unwrap().acquisition = "running".into();
@@ -300,22 +305,29 @@ impl Pipeline {
             (self.fetch_with_retries(url, cfg).await, None)
         };
         let fetched = match fetched {
-            Ok(page) if self.local_browser => self.recover_unusable(url, cfg, page).await,
-            Ok(page) if escalate_without_local_browser(cfg, &page) => {
-                if let Some(context) = &cfg.execution {
-                    context.report.lock().unwrap().upgrade_reason = Some("javascript_shell".into());
+            Ok(page) => {
+                let (page, upgrade) = self.browser_upgrade(cfg, page).await;
+                if self.local_browser {
+                    self.recover_unusable(url, cfg, page, upgrade).await
+                } else if upgrade {
+                    if let Some(context) = &cfg.execution {
+                        context.report.lock().unwrap().upgrade_reason =
+                            Some("javascript_shell".into());
+                    }
+                    drop(permit);
+                    let decision = match self
+                        .content_decision(&page.final_url, cfg, &page.headers)
+                        .await
+                    {
+                        Ok(d) => d,
+                        Err(e) => return CrawlResult::failure(url, e.to_string()),
+                    };
+                    let mut result = browser_handoff(url, page, started);
+                    crate::restrict_result(&mut result, decision);
+                    return result;
+                } else {
+                    Ok(page)
                 }
-                drop(permit);
-                let decision = match self
-                    .content_decision(&page.final_url, cfg, &page.headers)
-                    .await
-                {
-                    Ok(d) => d,
-                    Err(e) => return CrawlResult::failure(url, e.to_string()),
-                };
-                let mut result = browser_handoff(url, page, started);
-                crate::restrict_result(&mut result, decision);
-                return result;
             }
             other => other,
         };
@@ -456,12 +468,14 @@ impl Pipeline {
         let cap = attempts;
         let mut last_err = CrawlError::fetch("no attempt");
         let host = host_of(url);
+        let deadline = tokio::time::Instant::now() + cfg.remaining_timeout();
         let mut attempt = 0usize;
         loop {
             if attempt >= cap {
                 break;
             }
-            if self.host_pace.remaining(&host) > cfg.timeout() {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() || self.host_pace.remaining(&host) >= remaining {
                 return Err(CrawlError::Other(
                     "policy wait exceeds task timeout; retry later".into(),
                 ));
@@ -479,7 +493,15 @@ impl Pipeline {
                         return Ok(page);
                     }
                     let transient = matches!(page.status, 408 | 425 | 429 | 500 | 502 | 503 | 504);
-                    if transient && attempt + 1 < cap {
+                    let wait = if limited {
+                        self.host_pace.remaining(&host)
+                    } else {
+                        RETRY_BACKOFF
+                    };
+                    if transient
+                        && attempt + 1 < cap
+                        && wait < deadline.saturating_duration_since(tokio::time::Instant::now())
+                    {
                         if !limited {
                             tokio::time::sleep(RETRY_BACKOFF).await;
                         }
@@ -492,14 +514,15 @@ impl Pipeline {
                     }
                     return Ok(page);
                 }
-                Err(
-                    err @ (CrawlError::PolicyDenied(_)
-                    | CrawlError::RobotsDenied(_)
-                    | CrawlError::RobotsUnavailable(_)),
-                ) => return Err(err),
                 Err(err) => {
+                    if err.retry_class() == crate::RetryClass::Terminal {
+                        return Err(err);
+                    }
                     last_err = err;
-                    if attempt + 1 < cap {
+                    if attempt + 1 < cap
+                        && RETRY_BACKOFF.max(self.host_pace.remaining(&host))
+                            < deadline.saturating_duration_since(tokio::time::Instant::now())
+                    {
                         tokio::time::sleep(RETRY_BACKOFF).await;
                         attempt += 1;
                         continue;
@@ -519,19 +542,22 @@ impl Pipeline {
     ) -> Result<FetchedPage, CrawlError> {
         cfg.validate().map_err(CrawlError::Other)?;
         crate::validate_network_config(self, cfg)?;
-        tokio::time::timeout(cfg.timeout(), self.fetch_network_inner(url, cfg, proxy))
-            .await
-            .map_err(|_| {
-                CrawlError::PolicyDenied(cfg.execution.as_ref().map_or_else(
-                    || {
-                        format!(
-                            "network task deadline exceeded (budget={}ms, URL={url})",
-                            cfg.page_timeout_ms
-                        )
-                    },
-                    |context| deadline_reason(context, cfg.page_timeout_ms),
-                ))
-            })?
+        tokio::time::timeout(
+            cfg.remaining_timeout(),
+            self.fetch_network_inner(url, cfg, proxy),
+        )
+        .await
+        .map_err(|_| {
+            CrawlError::PolicyDenied(cfg.execution.as_ref().map_or_else(
+                || {
+                    format!(
+                        "network task deadline exceeded (budget={}ms, URL={url})",
+                        cfg.page_timeout_ms
+                    )
+                },
+                |context| deadline_reason(context, cfg.page_timeout_ms),
+            ))
+        })?
     }
     async fn fetch_network_inner(
         &self,
@@ -540,6 +566,7 @@ impl Pipeline {
         proxy: Option<crate::config::ProxyConfig>,
     ) -> Result<FetchedPage, CrawlError> {
         let mut req = FetchRequest::from_run(url, cfg, &self.browser_config);
+        req.timeout = cfg.remaining_timeout();
         req.proxy = proxy.or(req.proxy);
         req.follow_redirects = false;
         req.hooks = Some(crate::config::SharedHooks(self.hooks.clone()));
@@ -548,6 +575,7 @@ impl Pipeline {
         let mut signals = crate::ContentSignals::default();
         for _hop in 0..5 {
             req.url = current.clone();
+            req.timeout = cfg.remaining_timeout();
             let mode = cfg.effective_fetch_mode();
             let index = cfg.begin_attempt(&current, mode)?;
             let response = self.dispatch(&req, mode).await;
@@ -589,6 +617,37 @@ impl Pipeline {
         Err(CrawlError::fetch("too many redirects"))
     }
 
+    /// Both local recovery and distributed handoff use the same CPU-bound decision.
+    async fn browser_upgrade(
+        &self,
+        cfg: &CrawlerRunConfig,
+        page: FetchedPage,
+    ) -> (FetchedPage, bool) {
+        if cfg.effective_fetch_mode() != FetchMode::Auto {
+            return (page, false);
+        }
+        let phase = Phase::start("browser_classification");
+        let result = crate::run_cpu(move || {
+            let content_type = page.header("content-type").unwrap_or("");
+            let mime = content_type.split(';').next().unwrap_or("").trim();
+            let kind = crate::content::sniff_document(&page.body, content_type, &page.final_url);
+            let upgrade = (200..300).contains(&page.status)
+                && kind == "html"
+                && (mime.is_empty()
+                    || mime.eq_ignore_ascii_case("text/html")
+                    || mime.eq_ignore_ascii_case("application/xhtml+xml"))
+                && !page.truncated
+                && page.pdf.is_none()
+                && !text_response(&page)
+                && access_restriction_reason(page.status, &page.headers, &page.body).is_none()
+                && looks_like_shell(decode_page(&page).0.as_bytes());
+            (page, upgrade)
+        })
+        .await;
+        phase.complete(true);
+        result
+    }
+
     /// JavaScript shells get one browser try. Access challenges are terminal.
     /// Browser mode already rendered, so it is not fetched again.
     async fn recover_unusable(
@@ -596,27 +655,22 @@ impl Pipeline {
         url: &str,
         cfg: &CrawlerRunConfig,
         page: FetchedPage,
+        upgrade: bool,
     ) -> Result<FetchedPage, CrawlError> {
-        let recover = matches!(cfg.effective_fetch_mode(), FetchMode::Auto);
-        let shell = !text_response(&page) && looks_like_shell(&page.body);
-        let restricted =
-            access_restriction_reason(page.status, &page.headers, &page.body).is_some();
-        if recover
-            && (200..300).contains(&page.status)
-            && !restricted
-            && page.pdf.is_none()
-            && shell
-        {
+        if upgrade {
             let mut rendered = FetchRequest::from_run(url, cfg, &self.browser_config);
             rendered.network_policy = Some(self.network_policy(cfg));
             rendered.url = page.final_url.clone();
             rendered.remove_overlay_elements = true;
             rendered.recovery_scroll = !rendered.scan_full_page;
+            rendered.timeout = cfg.remaining_timeout();
             if let Some(context) = &cfg.execution {
                 context.report.lock().unwrap().upgrade_reason = Some("javascript_shell".into());
             }
             let index = cfg.begin_attempt(&rendered.url, FetchMode::Browser)?;
+            let phase = Phase::start("browser_fetch");
             let response = self.browser.fetch(rendered).await;
+            phase.complete(response.is_ok());
             cfg.end_attempt(index, &response);
             let mut next = response.map_err(|error| {
                 CrawlError::fetch(format!(
@@ -656,16 +710,31 @@ impl Pipeline {
         mode: FetchMode,
     ) -> Result<FetchedPage, CrawlError> {
         if matches!(mode, FetchMode::Browser) {
-            return self.browser.fetch(req.clone()).await;
+            let phase = Phase::start("browser_fetch");
+            let response = self.browser.fetch(req.clone()).await;
+            phase.complete(response.is_ok());
+            return response;
         }
         let policy = req
             .network_policy
             .as_ref()
             .ok_or_else(|| CrawlError::Other("network policy missing".into()))?;
-        let lease = policy.0.before(&req.url).await?;
+        let policy_started = Instant::now();
+        let phase = Phase::start("policy_admission");
+        let lease = policy.0.before(&req.url).await;
+        phase.complete(lease.is_ok());
+        let lease = lease?;
         let mut request = req.clone();
+        request.timeout = request.timeout.saturating_sub(policy_started.elapsed());
+        if request.timeout.is_zero() {
+            return Err(CrawlError::PolicyDenied(
+                "page deadline exhausted during policy admission".into(),
+            ));
+        }
         request.origin_spacing = lease.min_spacing;
+        let phase = Phase::start("http_fetch");
         let result = self.http.fetch(request).await;
+        phase.complete(result.is_ok());
         if let Ok(page) = &result {
             policy
                 .0
@@ -714,6 +783,7 @@ impl Pipeline {
         }
         let fetch_us = started.elapsed().as_micros();
         let process_started = Instant::now();
+        let parsing_phase = Phase::start("parsing");
         let mut page = page;
         let document_kind = crate::content::sniff_document(
             &page.body,
@@ -835,10 +905,12 @@ impl Pipeline {
         if let Some(context) = &cfg.execution {
             context.report.lock().unwrap().parsing = "succeeded".into();
         }
+        parsing_phase.complete(true);
         if let Some(context) = &cfg.execution {
             context.report.lock().unwrap().extraction = "running".into();
         }
         let mut extraction_error = None;
+        let extraction_phase = Phase::start("extraction");
         let extracted = if decision.saving_mode != crate::SavingMode::Full {
             None
         } else {
@@ -850,6 +922,7 @@ impl Pipeline {
                 }
             }
         };
+        extraction_phase.complete(extraction_error.is_none());
         let process_us = process_started.elapsed().as_micros();
         let etag = page.header("etag").map(|s| s.to_string());
         let last_modified = page.header("last-modified").map(|s| s.to_string());
@@ -966,22 +1039,6 @@ impl Pipeline {
         }
         result
     }
-}
-
-/// HTTP workers have no Chromium. A JavaScript shell is queued for the browser
-/// deployment; access challenges are reported directly. Rate limits stay on HTTP.
-fn escalate_without_local_browser(cfg: &CrawlerRunConfig, page: &FetchedPage) -> bool {
-    if !matches!(cfg.effective_fetch_mode(), FetchMode::Auto)
-        || page.status >= 400
-        || text_response(page)
-    {
-        return false;
-    }
-    if page.pdf.as_ref().is_some_and(|bytes| !bytes.is_empty()) {
-        return false;
-    }
-    access_restriction_reason(page.status, &page.headers, &page.body).is_none()
-        && looks_like_shell(&page.body)
 }
 
 fn browser_handoff(url: &str, page: FetchedPage, started: Instant) -> CrawlResult {

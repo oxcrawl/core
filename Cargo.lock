@@ -1021,6 +1021,7 @@ dependencies = [
  "der",
  "encoding_rs",
  "flate2",
+ "html5ever 0.40.1",
  "libc",
  "memchr",
  "pdf-extract",
@@ -1079,6 +1080,7 @@ dependencies = [
  "tokio",
  "tokio-rustls 0.26.6",
  "tokio-tungstenite",
+ "url",
  "xxhash-rust",
 ]
 

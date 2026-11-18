@@ -615,6 +615,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn certificate_rejection_is_a_terminal_typed_transport_error() {
+        let (_trusted_client, server) = local_tls(vec![b"http/1.1".to_vec()]);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let acceptor = tokio_rustls::TlsAcceptor::from(server);
+        let serving = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let _ = acceptor.accept(socket).await;
+        });
+        let engine = UringEngine::spawn(1, false).unwrap();
+        let error = engine
+            .fetch(req(format!("https://127.0.0.1:{port}/")))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, crawl4rs_core::CrawlError::Io(ref error) if error.kind() == std::io::ErrorKind::InvalidData),
+            "{error}"
+        );
+        assert_eq!(error.retry_class(), crawl4rs_core::RetryClass::Terminal);
+        serving.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn https_http11_only_stays_on_keep_alive() {
         let (client, server) = local_tls(vec![b"http/1.1".to_vec()]);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

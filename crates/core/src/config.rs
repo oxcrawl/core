@@ -769,6 +769,10 @@ pub struct CrawlerRunConfig {
     pub flatten_shadow_dom: bool,
     #[serde(default)]
     pub remove_overlay_elements: bool,
+    /// Skip media downloads for text acquisition. Visual/custom browser work
+    /// retains full loading; Some(false) explicitly requests full resources.
+    #[serde(default)]
+    pub text_mode: Option<bool>,
     #[serde(default)]
     pub virtual_scroll: Option<VirtualScrollConfig>,
     #[serde(default)]
@@ -913,6 +917,7 @@ impl Default for CrawlerRunConfig {
             process_iframes: false,
             flatten_shadow_dom: false,
             remove_overlay_elements: false,
+            text_mode: None,
             virtual_scroll: None,
             locale: None,
             timezone_id: None,
@@ -1152,6 +1157,26 @@ impl CrawlerRunConfig {
         Duration::from_millis(self.page_timeout_ms)
     }
 
+    /// Includes time spent on a previous worker lane. Never resets the page budget.
+    pub fn remaining_timeout(&self) -> Duration {
+        let Some(context) = &self.execution else {
+            return self.timeout();
+        };
+        let started = context.report.lock().unwrap().started_at_ms;
+        if started == 0 {
+            return self.timeout();
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis()
+            .min(u64::MAX as u128) as u64;
+        Duration::from_millis(
+            self.page_timeout_ms
+                .saturating_sub(now.saturating_sub(started)),
+        )
+    }
+
     pub fn user_agent_or<'a>(&'a self, fallback: &'a str) -> &'a str {
         self.user_agent.as_deref().unwrap_or(fallback)
     }
@@ -1335,7 +1360,21 @@ impl FetchRequest {
             locale: cfg.locale.clone(),
             timezone_id: cfg.timezone_id.clone(),
             geolocation: cfg.geolocation.clone(),
-            text_mode: browser.text_mode,
+            text_mode: {
+                let visual = cfg.screenshot
+                    || cfg.pdf
+                    || cfg.capture_mhtml
+                    || cfg.branding
+                    || cfg.capture_network_requests
+                    || cfg.capture_console_messages
+                    || !cfg.actions.is_empty()
+                    || !cfg.js_code.is_empty()
+                    || !cfg.js_code_before_wait.is_empty()
+                    || cfg.wait_for.is_some()
+                    || cfg.scan_full_page
+                    || cfg.virtual_scroll.is_some();
+                !visual && cfg.text_mode.unwrap_or(true)
+            },
             session_id: cfg
                 .session_id
                 .as_ref()

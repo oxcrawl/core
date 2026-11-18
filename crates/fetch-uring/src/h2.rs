@@ -27,6 +27,7 @@ struct StreamState {
     body_decoded: bool,
     stream_taken: usize,
     error: Option<String>,
+    retryable: bool,
     truncated: bool,
 }
 
@@ -42,6 +43,7 @@ impl StreamState {
             body_decoded: false,
             stream_taken: 0,
             error: None,
+            retryable: false,
             truncated: false,
         }
     }
@@ -53,6 +55,7 @@ pub struct FinishedStream {
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
     pub error: Option<String>,
+    pub retryable: bool,
     pub truncated: bool,
 }
 
@@ -230,6 +233,7 @@ impl H2Machine {
                 headers: stream.headers,
                 body: stream.body,
                 error: stream.error,
+                retryable: stream.retryable,
                 truncated: stream.truncated,
             });
         }
@@ -323,6 +327,12 @@ impl H2Machine {
                 }
                 0x3 => {
                     self.fail_stream(stream, "http2 stream reset");
+                    // REFUSED_STREAM explicitly says the request was not processed.
+                    if payload.as_slice() == 7u32.to_be_bytes() {
+                        if let Some(state) = self.streams.get_mut(&stream) {
+                            state.retryable = true;
+                        }
+                    }
                 }
                 0x4 => {
                     if flags & ACK == 0 {
@@ -342,6 +352,7 @@ impl H2Machine {
                         if !state.stream_done {
                             pending = true;
                             state.error = Some("http2 goaway before the response finished".into());
+                            state.retryable = true;
                             state.stream_done = true;
                         }
                     }
@@ -808,6 +819,19 @@ mod tests {
         assert!(live.error.is_none());
         assert!(machine.fatal().is_none());
         assert!(machine.can_reuse());
+    }
+
+    #[test]
+    fn refused_stream_is_retryable_but_protocol_reset_is_terminal() {
+        for (code, retryable) in [(7u32, true), (1, false)] {
+            let mut machine = H2Machine::new();
+            machine.request_bytes(&url::Url::parse("https://example.com/").unwrap(), "ua", &[]);
+            machine.push(&frame(0x3, 0, 1, &code.to_be_bytes()));
+            let done = machine.drain_finished();
+            assert_eq!(done.len(), 1);
+            assert!(done[0].error.is_some());
+            assert_eq!(done[0].retryable, retryable);
+        }
     }
 
     #[test]

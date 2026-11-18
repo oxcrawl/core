@@ -81,6 +81,8 @@ jobs:
         run: cargo build --workspace --locked --all-targets
       - name: Run unit tests
         run: cargo test --workspace --locked --lib --bins
+      - name: Verify quality benchmark accounting
+        run: python3 -m unittest discover -s crates/bench/quality -p 'test_*.py'
       - name: Verify regional contract and stale-delivery fencing on isolated TiKV
         run: bash scripts/test-regional-tikv.sh
       - name: Trace io_uring memory sampling syscalls
@@ -125,12 +127,21 @@ jobs:
           CRAWL4AI_PYTHON: ${{ runner.tool_cache }}/ci-cache/c4ai-venv/bin/python
         run: |
           set -o pipefail
+          set +e
           "$CARGO_TARGET_DIR/release/crawl4rs-site" | tee "$RUNNER_TEMP/site.txt"
+          statuses=("${PIPESTATUS[@]}")
+          set -e
           {
             echo '```'
             cat "$RUNNER_TEMP/site.txt"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+          if [[ "${statuses[1]}" != 0 ]]; then exit "${statuses[1]}"; fi
+          if [[ "${statuses[0]}" == 78 ]]; then
+            echo '::notice::Full-site comparison unavailable: publisher retention rules prohibit full-body comparison. This is not a benchmark pass.'
+            exit 0
+          fi
+          exit "${statuses[0]}"
       - name: Show compiler cache stats
         if: always()
         run: |

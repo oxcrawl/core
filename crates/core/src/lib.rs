@@ -4,6 +4,7 @@
 //! The HTTP data plane and the browser pool implement [`Fetcher`] and stay outside this crate.
 
 mod io_contract;
+mod latency;
 pub use io_contract::validate_io_policy;
 mod compliance;
 pub use compliance::*;
@@ -28,7 +29,7 @@ pub use content::{
     sniff_document,
 };
 pub use cpu::{initialize as initialize_cpu, run as run_cpu, try_run as try_run_cpu};
-pub use error::CrawlError;
+pub use error::{CrawlError, RetryClass};
 pub use model::*;
 pub use pipeline::{decode_bytes, decode_page, header_fingerprint};
 pub use public::*;
@@ -812,7 +813,9 @@ mod tests {
             let n = self.hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.seen.lock().unwrap().push(req.url.clone());
             if self.fail_first && n == 0 {
-                return Err(CrawlError::fetch("connection reset"));
+                return Err(CrawlError::Io(std::io::Error::from(
+                    std::io::ErrorKind::ConnectionReset,
+                )));
             }
             if n == 0 {
                 if let Some(status) = self.first_status {
@@ -961,6 +964,242 @@ mod tests {
         assert!(result.success, "{}", result.error_message);
         assert!(result.html.contains("recovered after reset"));
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    struct ErrorFetch {
+        calls: std::sync::Arc<AtomicUsize>,
+        error: fn() -> CrawlError,
+    }
+    #[async_trait]
+    impl Fetcher for ErrorFetch {
+        async fn fetch(&self, _req: FetchRequest) -> Result<FetchedPage, CrawlError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Err((self.error)())
+        }
+    }
+
+    #[tokio::test]
+    async fn permanent_acquisition_errors_do_not_spend_retry_budget() {
+        for error in [
+            (|| CrawlError::InvalidUrl("invalid target".into())) as fn() -> CrawlError,
+            || CrawlError::Tls("invalid certificate".into()),
+            || CrawlError::fetch("unsupported protocol"),
+            || {
+                CrawlError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "bad TLS certificate",
+                ))
+            },
+        ] {
+            let calls = std::sync::Arc::new(AtomicUsize::new(0));
+            let mut p = pipeline(200, "unused", vec![]);
+            p.http = std::sync::Arc::new(ErrorFetch {
+                calls: calls.clone(),
+                error,
+            });
+            let cfg = CrawlerRunConfig {
+                fetch_mode: FetchMode::Http,
+                max_retries: 5,
+                ..Default::default()
+            };
+            let result = p.arun("https://example.com/", &cfg).await;
+            assert!(!result.success);
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert_eq!(result.execution.unwrap().attempts.len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn insufficient_retry_budget_preserves_last_error_without_another_attempt() {
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let mut p = pipeline(200, "unused", vec![]);
+        p.http = std::sync::Arc::new(ErrorFetch {
+            calls: calls.clone(),
+            error: || CrawlError::Io(std::io::Error::from(std::io::ErrorKind::ConnectionReset)),
+        });
+        let cfg = CrawlerRunConfig {
+            fetch_mode: FetchMode::Http,
+            max_retries: 5,
+            page_timeout_ms: 150,
+            ..Default::default()
+        };
+        let result = p.arun("https://example.com/", &cfg).await;
+        assert!(!result.success);
+        assert!(
+            result.error_message.contains("connection reset"),
+            "{}",
+            result.error_message
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(result.execution.unwrap().attempts.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn origin_queue_time_consumes_the_publisher_wait_instead_of_restarting_it() {
+        struct DelayedPolicy(std::sync::Arc<tokio::sync::Notify>);
+        #[async_trait]
+        impl RobotsPolicy for DelayedPolicy {
+            async fn allowed(&self, _: &str, _: &str) -> Result<bool, CrawlError> {
+                Ok(true)
+            }
+            async fn pace(&self, _: &str, _: &str) -> std::time::Duration {
+                self.0.notify_one();
+                std::time::Duration::from_secs(2)
+            }
+        }
+        let ready = std::sync::Arc::new(tokio::sync::Notify::new());
+        let mut p = pipeline(200, &article("publisher content"), vec![]);
+        p.robots = std::sync::Arc::new(DelayedPolicy(ready.clone()));
+        let gate = std::sync::Arc::new(tokio::sync::Mutex::new(std::time::Instant::now()));
+        p.host_pace
+            .gates
+            .lock()
+            .await
+            .insert("https://example.com".into(), gate.clone());
+        let held = gate.lock_owned().await;
+        let cfg = CrawlerRunConfig {
+            fetch_mode: FetchMode::Http,
+            page_timeout_ms: 3000,
+            ..Default::default()
+        };
+        let release = async move {
+            ready.notified().await;
+            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+            drop(held);
+        };
+        let started = std::time::Instant::now();
+        let (result, _) = tokio::join!(p.arun("https://example.com/", &cfg), release);
+        assert!(result.success, "{}", result.error_message);
+        assert!(started.elapsed() >= std::time::Duration::from_secs(2));
+        assert_eq!(result.execution.unwrap().attempts.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn retry_after_exceeding_page_budget_returns_observed_response() {
+        let p = pipeline(
+            429,
+            "Rate limited",
+            vec![("retry-after".into(), "300".into())],
+        );
+        let cfg = CrawlerRunConfig {
+            fetch_mode: FetchMode::Http,
+            max_retries: 5,
+            page_timeout_ms: 500,
+            ..Default::default()
+        };
+        let result = p.arun("https://example.com/", &cfg).await;
+        assert!(!result.success);
+        assert_eq!(result.status_code, Some(429));
+        assert_eq!(result.execution.unwrap().attempts.len(), 1);
+        assert!(p.host_pace.remaining("https://example.com") > std::time::Duration::from_secs(290));
+    }
+
+    #[test]
+    fn shell_detection_checks_body_after_large_hydration_data() {
+        let head = format!(
+            "<html><head><script>{}</script></head><body>",
+            "const x=1;".repeat(10_000)
+        );
+        assert!(looks_like_shell(
+            format!("{head}<div id='root'></div><SCRIPT SRC='/app.js'></SCRIPT></body></html>")
+                .as_bytes()
+        ));
+        assert!(!looks_like_shell(
+            format!(
+                "{head}<script src='/analytics.js'></script><article>{}</article></body></html>",
+                "Readable article paragraph. ".repeat(100)
+            )
+            .as_bytes()
+        ));
+        assert!(!looks_like_shell(
+            b"<html><body><p>Empty page without scripts</p></body></html>"
+        ));
+        assert!(!looks_like_shell(b"<html><body><script type='application/ld+json' src='/data.json'></script></body></html>"));
+    }
+
+    #[test]
+    fn short_semantic_articles_are_not_shells_and_script_markup_is_not_body_text() {
+        let paragraph = "This chapter introduces installation and the first program. It covers the supported operating systems, basic setup and how to run the compiler successfully.";
+        for tag in ["main", "article", "div role='main'"] {
+            let close = tag.split_whitespace().next().unwrap();
+            let html = format!(
+                "<html><head><script src='/navigation.js'></script></head><body><{tag}><p>{paragraph}</p></{close}></body></html>"
+            );
+            assert!(!looks_like_shell(html.as_bytes()), "{tag}");
+        }
+        let html = format!(
+            "<html><head><script>const sample = '{}';</script></head><body><main>Loading…</main><script src='/app.js'></script></body></html>",
+            "<article>fake text</article>".repeat(4000)
+        );
+        assert!(looks_like_shell(html.as_bytes()));
+    }
+
+    #[test]
+    fn text_acquisition_does_not_force_browser_and_visual_requests_keep_media() {
+        let mut cfg = CrawlerRunConfig::default();
+        let browser = BrowserConfig::default();
+        assert_eq!(cfg.effective_fetch_mode(), FetchMode::Auto);
+        assert!(FetchRequest::from_run("https://example.com/", &cfg, &browser).text_mode);
+        cfg.text_mode = Some(false);
+        assert!(!FetchRequest::from_run("https://example.com/", &cfg, &browser).text_mode);
+        cfg.text_mode = Some(true);
+        cfg.screenshot = true;
+        assert!(!FetchRequest::from_run("https://example.com/", &cfg, &browser).text_mode);
+        cfg.screenshot = false;
+        cfg.js_code.push("document.title".into());
+        assert!(!FetchRequest::from_run("https://example.com/", &cfg, &browser).text_mode);
+    }
+
+    #[tokio::test]
+    async fn large_shell_upgrades_once_in_both_worker_topologies() {
+        let body = format!(
+            "<html><head><script>{}</script></head><body><div id='root'></div><script src='/app.js'></script></body></html>",
+            "const x=1;".repeat(10_000)
+        );
+        for local in [true, false] {
+            let calls = std::sync::Arc::new(AtomicUsize::new(0));
+            let mut p = pipeline(200, &body, vec![]);
+            p.local_browser = local;
+            p.browser = std::sync::Arc::new(CountingFetch {
+                hits: calls.clone(),
+                status: 200,
+                body: article("rendered").into_bytes(),
+            });
+            let result = p.arun("https://example.com/", &Default::default()).await;
+            assert_eq!(result.needs_browser, !local);
+            assert_eq!(result.success, local);
+            assert_eq!(calls.load(Ordering::SeqCst), usize::from(local));
+            let report = result.execution.unwrap();
+            assert_eq!(report.upgrade_reason.as_deref(), Some("javascript_shell"));
+            assert_eq!(report.attempts.len(), if local { 2 } else { 1 });
+        }
+    }
+
+    #[tokio::test]
+    async fn non_html_or_restricted_content_never_hands_off() {
+        for (status, kind, body) in [
+            (
+                200,
+                "application/json",
+                "{\"html\":\"<html><script src='/app.js'></script></html>\"}",
+            ),
+            (
+                200,
+                "application/pdf",
+                "%PDF-<html><script src='/app.js'></script>",
+            ),
+            (
+                403,
+                "text/html",
+                "<html><body>Access denied<script src='/app.js'></script></body></html>",
+            ),
+        ] {
+            let mut p = pipeline(status, body, vec![("content-type".into(), kind.into())]);
+            p.local_browser = false;
+            let result = p.arun("https://example.com/", &Default::default()).await;
+            assert!(!result.needs_browser, "{kind}");
+            assert_eq!(result.execution.unwrap().attempts.len(), 1);
+        }
     }
 
     #[tokio::test]
