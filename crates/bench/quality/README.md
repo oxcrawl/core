@@ -115,6 +115,14 @@ pixel match.
 
 # English website quality investigation
 
+The separate CI full-site comparison (`crawl4rs-site`) requires publisher
+permission to retain full bodies. A successful policy decision restricting
+retention to reference/immediate mode exits with status 78 and an explicit
+`result: unavailable`; CI records a notice, not a benchmark pass. It does not
+run crawl4ai on that site. Acquisition errors, missing policy decisions and
+ordinary empty sitemaps still fail. This does not change the English corpus's
+failure accounting or remove any URLs from it.
+
 `english-sites.json` fixes three public URLs for each of 30 English-language
 sites, plus three Books/Quotes to Scrape controls. It is a representative corpus,
 not a traffic ranking or a guarantee that these publishers permit collection.
@@ -138,7 +146,8 @@ intentionally reused when resuming the same directory.
 
 The harness admits two page tasks, paces each host at one request per second,
 uses a 30-second page deadline and at most one retry, and retains upstream
-robots/cooldown rules. Browser attempts authorize at most 96 proposed requests;
+robots/cooldown rules. Browser attempts allow at most 96 policy grants (pending
+proposals do not spend this budget; the core's 128 outstanding-guard cap still applies);
 each lane admits at most 16 transport invocations. Auto is measured without
 browser-requiring options, so measurement does not change its dispatch.
 HTTP policy denials skip subsequent modes with explicit `skipped.json` records.
@@ -203,3 +212,73 @@ HTML yields neither text nor Markdown. Acquisition success remains compatible;
 the report treats such responses as empty content, not usable acquisitions.
 Large script-heavy Google Maps shells remain a known Auto-detection limitation;
 this diagnostic does not assert that browser recovery succeeded.
+
+## Paired single-page acquisition regression
+
+The current Auto classifier inspects full bounded HTML on the CPU executor;
+large hydration data no longer prevents shell detection. That repair does not
+guarantee browser recovery for Google Maps or any other publisher.
+
+Freeze the baseline executable before production edits. Both executable versions
+must include the same measurement-only `english.rs` mode-selection change. The
+two source trees must use **separate Cargo target directories**; shared output
+paths can reuse the wrong executable. The runner rejects identical binary hashes.
+The optional fourth capture argument (`SITE` may be `all`) selects modes explicitly;
+`http,auto` measures Auto for **every** manifest page without browser-only options.
+Without this argument the original capture behavior is retained.
+
+```sh
+python3 crates/bench/quality/paired_acquisition.py \
+  crates/bench/quality/english-sites.json \
+  /absolute/path/to/baseline-english /absolute/path/to/candidate-english \
+  target/single-page-paired
+```
+
+The runner processes one site at a time and alternates which version runs first.
+Each process keeps the existing two-page admission, one request/second per origin,
+30-second deadline and one retry. Each site/version invocation has a ten-minute
+runner cap. Runs remain resumable with identical manifest/binary hashes; a changed
+binary requires a new directory. Publisher policy skips and pending entries stay
+in the denominators, with no invented latency. Controls remain separate.
+
+`summary.json` includes per-URL evidence, nonempty-Markdown acquisition rates,
+success-only and all-completed-request nearest-rank percentiles, plus P95 on the
+subset that succeeded in **both** versions. This avoids calling faster failures a
+latency improvement. These are observational local acquisition measurements;
+they do not test independent body correctness, gateway/queue latency, durable
+TiKV/S3 publication or regional capacity. Use same-input replays for processing
+quality and deployment logs for durable single-page latency.
+
+## Technical failure target
+
+The reliability target is **below 3% technical failures among pages without a
+positively confirmed refusal**. Full-corpus success/failure remains available.
+Explicit robots denial and core-confirmed access restriction/cooldown are listed
+separately. DNS failure, unavailable robots, 404, empty Markdown and deadlines
+remain technical failures; unknown permission never removes a failed page from
+the denominator. An unfinished capture cannot pass the target. Mainstream pages
+and controls retain separate results.
+
+HTTP 418 by itself is not a confirmed refusal. The runtime can enforce a bounded,
+complete canonical robots document that unconditionally disallows this crawler,
+even on an error status; an opaque 418 remains a technical failure. The report
+uses explicit core denial reasons, including the originating HTTP result for a
+skipped Auto mode, rather than interpreting every robots error as refusal.
+
+The approved budget profile is 30 seconds normally and an explicit 90 seconds
+for the three Hacker News URLs (published Crawl-delay: 30 seconds). The manifest
+and each page's `run-config.json` retain this difference; the environment's
+30-second value describes the default. All 93 URLs remain in the manifest.
+
+```sh
+python3 crates/bench/quality/capture_reliability.py \
+  crates/bench/quality/english-sites.json /absolute/path/to/frozen-english \
+  target/reliability-run
+```
+
+This single-binary capture keeps one resident runtime, two page jobs, existing
+origin pacing and bounded retries, with a 30-minute outer harness cap. It makes
+an absolute reliability measurement, not a causal before/after claim. Identical
+manifest/binary hashes are required to resume. The report includes every refusal
+and technical failure with its error evidence, as well as the stricter full-corpus
+acquisition rate. Ordinary I/O remains confined to this bench tooling.

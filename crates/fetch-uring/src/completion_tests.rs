@@ -138,6 +138,44 @@ fn terminal_receive_before_cancel_ack_still_waits_for_both() {
 }
 
 #[test]
+fn multiplexed_failure_keeps_io_retry_class_and_drains_before_reply() {
+    for kind in [io::ErrorKind::ConnectionReset, io::ErrorKind::InvalidData] {
+        let (mut shard, _peer) = completed_fixture();
+        let (sender, mut receive) = oneshot::channel();
+        let admission = Arc::new(Semaphore::new(1));
+        let reply = Reply {
+            sender,
+            _permit: admission.clone().try_acquire_owned().unwrap(),
+        };
+        shard.conns[0].as_mut().unwrap().h2_live.push(H2Live {
+            id: 1,
+            url: Url::parse("https://example.com/").unwrap(),
+            reply,
+            body_prefix: None,
+        });
+        fail(&mut shard, 0, io::Error::new(kind, "transport failure"));
+        assert_eq!(admission.available_permits(), 0);
+        assert!(
+            receive.try_recv().is_err(),
+            "live receive still owns buffers"
+        );
+        handle_cqe(&mut shard, pack(0, 1, OP_RECV_MULTI), -libc::ECANCELED, 0);
+        handle_cqe(&mut shard, pack(0, 1, OP_CANCEL), 0, 0);
+        let error = receive.try_recv().unwrap().unwrap_err();
+        assert_eq!(admission.available_permits(), 1);
+        assert!(matches!(error, CrawlError::Io(ref err) if err.kind() == kind));
+        assert_eq!(
+            error.retry_class(),
+            if kind == io::ErrorKind::ConnectionReset {
+                crawl4rs_core::RetryClass::Transient
+            } else {
+                crawl4rs_core::RetryClass::Terminal
+            }
+        );
+    }
+}
+
+#[test]
 fn a_pending_send_without_a_live_receive_delays_pooling() {
     let (mut shard, _peer) = completed_fixture();
     let conn = shard.conns[0].as_mut().unwrap();

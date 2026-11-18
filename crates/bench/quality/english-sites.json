@@ -438,7 +438,8 @@
     "url": "https://news.ycombinator.com/",
     "root": "#hnmain",
     "dynamic": false,
-    "role": "entry"
+    "role": "entry",
+    "page_timeout_ms": 90000
   },
   {
     "id": "hackernews-2",
@@ -447,7 +448,8 @@
     "url": "https://news.ycombinator.com/newest",
     "root": "#hnmain",
     "dynamic": false,
-    "role": "listing"
+    "role": "listing",
+    "page_timeout_ms": 90000
   },
   {
     "id": "hackernews-3",
@@ -456,7 +458,8 @@
     "url": "https://news.ycombinator.com/item?id=8863",
     "root": "#hnmain",
     "dynamic": false,
-    "role": "representative"
+    "role": "representative",
+    "page_timeout_ms": 90000
   },
   {
     "id": "reddit-1",

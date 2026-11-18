@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use crawl4rs_core::{
-    ContentSignals, CrawlError, FetchRequest, Fetcher, RobotsPolicy, access_restriction_reason,
-    origin, redirect_location,
+    ContentSignals, CrawlError, FetchRequest, Fetcher, RetryClass, RobotsPolicy,
+    access_restriction_reason, origin, redirect_location,
 };
 use std::{
     collections::HashMap,
@@ -91,7 +91,40 @@ fn product(ua: &str) -> String {
         .trim()
         .to_ascii_lowercase()
 }
+fn canonical_denial_document(body: &str) -> bool {
+    body.trim_start_matches('\u{feff}').lines().all(|line| {
+        let line = line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            return true;
+        }
+        let Some((key, _)) = line.split_once(':') else {
+            return false;
+        };
+        [
+            "user-agent",
+            "disallow",
+            "allow",
+            "crawl-delay",
+            "sitemap",
+            "content-signal",
+            "license",
+        ]
+        .iter()
+        .any(|known| key.trim().eq_ignore_ascii_case(known))
+    })
+}
 impl RobotsTxt {
+    fn denies_every_path(&self, ua: &str) -> bool {
+        let selected = self.selected(ua);
+        selected
+            .iter()
+            .flat_map(|g| &g.rules)
+            .any(|r| !r.allow && r.path == "/")
+            && !selected
+                .iter()
+                .flat_map(|g| &g.rules)
+                .any(|r| r.allow && !r.path.is_empty())
+    }
     fn selected(&self, ua: &str) -> Vec<&Group> {
         let token = product(ua);
         let exact: Vec<_> = self
@@ -284,20 +317,39 @@ impl RobotsCache {
         }
         let fetched = async {
             let mut url = format!("{key}/robots.txt");
-            for hop in 0..=5 {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            let mut hop = 0;
+            let mut retried = false;
+            loop {
                 let _slot = self.coordinator.robots_slot(&url).await?;
-                let page = self
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(CrawlError::Transient(
+                        "robots acquisition deadline exceeded".into(),
+                    ));
+                }
+                let response = self
                     .fetcher
                     .fetch(FetchRequest {
                         public_only,
                         follow_redirects: false,
                         url: url.clone(),
-                        timeout: Duration::from_secs(10),
+                        timeout: remaining,
                         user_agent: self.ua.clone(),
                         headers: headers.clone(),
                         ..FetchRequest::default()
                     })
-                    .await?;
+                    .await;
+                let page = match response {
+                    Ok(page) => page,
+                    Err(error) if !retried && error.retry_class() == RetryClass::Transient => {
+                        retried = true;
+                        // The next attempt acquires its own policy slot, keeps the
+                        // same identity and consumes the original ten-second budget.
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
                 self.coordinator
                     .robots_response(&url, page.status, &page.headers, &page.body);
                 self.coordinator.defer_regional(&url).await?;
@@ -310,6 +362,7 @@ impl RobotsCache {
                     if hop == 5 {
                         break;
                     }
+                    hop += 1;
                     url = next;
                     headers.clear();
                     continue;
@@ -319,15 +372,26 @@ impl RobotsCache {
             Err(CrawlError::RobotsUnavailable(
                 "robots redirect limit exceeded".into(),
             ))
-        }
-        .await;
+        };
+        let fetched = tokio::time::timeout(Duration::from_secs(10), fetched)
+            .await
+            .unwrap_or_else(|_| {
+                Err(CrawlError::Transient(
+                    "robots acquisition deadline exceeded (10s total budget)".into(),
+                ))
+            });
         let page = match fetched {
             Ok(page) => page,
             Err(e) => {
+                let negative_ttl = if e.retry_class() == RetryClass::Transient {
+                    Duration::from_secs(5)
+                } else {
+                    Duration::from_secs(60)
+                };
                 let msg = e.to_string();
                 *entry = Some(Entry {
                     robots: None,
-                    expires: Instant::now() + Duration::from_secs(60),
+                    expires: Instant::now() + negative_ttl,
                     etag: None,
                     modified: None,
                     error: Some(msg.clone()),
@@ -335,15 +399,45 @@ impl RobotsCache {
                 return Err(CrawlError::RobotsUnavailable(msg));
             }
         };
+        // Error-status text can only restrict access, never grant it. Some
+        // publishers serve a canonical Disallow-all robots document with 418.
+        let restrictive_error = page.status >= 400
+            && page.header("content-type").is_some_and(|v| {
+                v.split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .eq_ignore_ascii_case("text/plain")
+            });
+        let parsed = if ((200..300).contains(&page.status) || restrictive_error)
+            && page.body.len() <= 512_000
+            && !page.truncated
+        {
+            let body = page.body.clone();
+            let ua = self.ua.clone();
+            crawl4rs_core::run_cpu(move || {
+                if restrictive_error {
+                    let text = std::str::from_utf8(&body).ok()?;
+                    if !canonical_denial_document(text) {
+                        return None;
+                    }
+                }
+                let robots = parse_robots(&String::from_utf8_lossy(&body));
+                (!restrictive_error || robots.denies_every_path(&ua)).then_some(robots)
+            })
+            .await
+        } else {
+            None
+        };
         let robots = if page.status == 304 {
             entry
                 .as_ref()
                 .filter(|e| e.error.is_none())
                 .and_then(|e| e.robots.clone())
+        } else if parsed.is_some() {
+            parsed
         } else if matches!(page.status, 404 | 410) {
             Some(RobotsTxt::default())
-        } else if (200..300).contains(&page.status) && page.body.len() <= 512_000 {
-            Some(parse_robots(&String::from_utf8_lossy(&page.body)))
         } else {
             None
         };
@@ -596,6 +690,115 @@ mod tests {
         }
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
+
+    #[tokio::test]
+    async fn transient_failure_recovers_once_and_concurrent_callers_keep_the_rules() {
+        struct ResetOnce(AtomicUsize);
+        #[async_trait]
+        impl Fetcher for ResetOnce {
+            async fn fetch(&self, req: FetchRequest) -> Result<FetchedPage, CrawlError> {
+                assert_eq!(req.user_agent, "oxcrawl/1");
+                assert!(req.timeout <= Duration::from_secs(10));
+                if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return Err(CrawlError::Io(std::io::ErrorKind::UnexpectedEof.into()));
+                }
+                Ok(FetchedPage {
+                    url: req.url.clone(),
+                    final_url: req.url,
+                    status: 200,
+                    body: b"User-agent: *\nDisallow: /private\n".to_vec(),
+                    ..Default::default()
+                })
+            }
+        }
+        let fetcher = Arc::new(ResetOnce(AtomicUsize::new(0)));
+        let r = RobotsCache::new(fetcher.clone(), "oxcrawl/1");
+        let (allowed, denied) = tokio::join!(
+            r.allowed("https://example.com/public", "oxcrawl/1"),
+            r.allowed("https://example.com/private", "oxcrawl/1")
+        );
+        assert!(allowed.unwrap());
+        assert!(!denied.unwrap());
+        assert_eq!(fetcher.0.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn only_transient_errors_retry_and_get_short_negative_cache() {
+        struct Errors {
+            calls: AtomicUsize,
+            transient: bool,
+        }
+        #[async_trait]
+        impl Fetcher for Errors {
+            async fn fetch(&self, _: FetchRequest) -> Result<FetchedPage, CrawlError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Err(CrawlError::Io(std::io::Error::from(if self.transient {
+                    std::io::ErrorKind::ConnectionReset
+                } else {
+                    std::io::ErrorKind::InvalidData
+                })))
+            }
+        }
+        for transient in [true, false] {
+            let fetcher = Arc::new(Errors {
+                calls: AtomicUsize::new(0),
+                transient,
+            });
+            let r = RobotsCache::new(fetcher.clone(), "oxcrawl/1");
+            for _ in 0..2 {
+                assert!(
+                    r.allowed("https://example.com/", "oxcrawl/1")
+                        .await
+                        .is_err()
+                );
+            }
+            assert_eq!(
+                fetcher.calls.load(Ordering::SeqCst),
+                if transient { 2 } else { 1 }
+            );
+            let cell = r
+                .cache
+                .lock()
+                .await
+                .get("https://example.com")
+                .unwrap()
+                .clone();
+            let negative = cell.lock().await;
+            let ttl = negative
+                .as_ref()
+                .unwrap()
+                .expires
+                .saturating_duration_since(Instant::now());
+            if transient {
+                assert!(ttl <= Duration::from_secs(5));
+            } else {
+                assert!(ttl > Duration::from_secs(30));
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn robots_retry_consumes_one_total_deadline() {
+        struct SlowReset(AtomicUsize);
+        #[async_trait]
+        impl Fetcher for SlowReset {
+            async fn fetch(&self, _: FetchRequest) -> Result<FetchedPage, CrawlError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_secs(6)).await;
+                Err(CrawlError::Io(std::io::ErrorKind::ConnectionReset.into()))
+            }
+        }
+        let fetcher = Arc::new(SlowReset(AtomicUsize::new(0)));
+        let r = RobotsCache::new(fetcher.clone(), "oxcrawl/1");
+        let started = tokio::time::Instant::now();
+        let error = r
+            .allowed("https://example.com/", "oxcrawl/1")
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("10s total budget"), "{error}");
+        assert_eq!(started.elapsed(), Duration::from_secs(10));
+        assert_eq!(fetcher.0.load(Ordering::SeqCst), 2);
+    }
     #[tokio::test]
     async fn challenged_missing_files_never_allow_content() {
         for status in [200, 404, 410] {
@@ -612,6 +815,79 @@ mod tests {
                 .await
                 .unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn error_status_can_only_apply_a_canonical_unconditional_denial() {
+        struct Response {
+            body: &'static str,
+            mime: &'static str,
+            truncated: bool,
+            calls: AtomicUsize,
+        }
+        #[async_trait]
+        impl Fetcher for Response {
+            async fn fetch(&self, req: FetchRequest) -> Result<FetchedPage, CrawlError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                assert!(req.url.ends_with("/robots.txt"));
+                Ok(FetchedPage {
+                    url: req.url.clone(),
+                    final_url: req.url,
+                    status: 418,
+                    headers: vec![("content-type".into(), self.mime.into())],
+                    body: self.body.as_bytes().to_vec(),
+                    truncated: self.truncated,
+                    ..Default::default()
+                })
+            }
+        }
+        for (body, mime, truncated, denied) in [
+            (
+                "License: https://example.com/license.xml\nUser-agent: *\nContent-signal: search=no, ai-train=no\nDisallow: /\n",
+                "text/plain",
+                false,
+                true,
+            ),
+            (
+                "User-agent: *\nDisallow: /\nAllow: /public\n",
+                "text/plain",
+                false,
+                false,
+            ),
+            (
+                "User-agent: otherbot\nDisallow: /\n",
+                "text/plain",
+                false,
+                false,
+            ),
+            ("User-agent: *\nAllow: /\n", "text/plain", false, false),
+            ("User-agent: *\nDisallow: /\n", "text/html", false, false),
+            ("User-agent: *\nDisallow: /\n", "text/plain", true, false),
+            (
+                "<html><pre>\nUser-agent: *\nDisallow: /\n</pre></html>",
+                "text/plain",
+                false,
+                false,
+            ),
+            ("I'm a teapot", "text/plain", false, false),
+        ] {
+            let fetcher = Arc::new(Response {
+                body,
+                mime,
+                truncated,
+                calls: AtomicUsize::new(0),
+            });
+            let r = RobotsCache::new(fetcher.clone(), "oxcrawl/1");
+            for _ in 0..2 {
+                let result = r.allowed("https://example.com/public", "oxcrawl/1").await;
+                if denied {
+                    assert!(!result.unwrap());
+                } else {
+                    assert!(result.is_err(), "{body}");
+                }
+            }
+            assert_eq!(fetcher.calls.load(Ordering::SeqCst), 1);
+        }
     }
     #[tokio::test]
     async fn concurrent_loads_share_one_fetch_and_expired_entries_refresh() {

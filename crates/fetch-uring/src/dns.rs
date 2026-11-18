@@ -13,29 +13,51 @@ struct Authority {
     transport: Arc<crate::dns_ring::Resolver>,
     cache: Mutex<HashMap<String, (Instant, Cell)>>,
     admission: tokio::sync::Semaphore,
+    waiters: tokio::sync::Semaphore,
 }
 static AUTHORITY: OnceLock<Arc<Authority>> = OnceLock::new();
 static START: Mutex<()> = Mutex::new(());
 pub(crate) fn initialize() -> std::io::Result<()> {
     let _lock = START.lock().unwrap();
     if AUTHORITY.get().is_none() {
+        rand_id()?; // Probe nonblocking kernel entropy before accepting DNS jobs.
         let authority = Arc::new(Authority {
             transport: crate::dns_ring::Resolver::start()?,
             cache: Mutex::new(HashMap::new()),
             admission: tokio::sync::Semaphore::new(64),
+            waiters: tokio::sync::Semaphore::new(256),
         });
         let _ = AUTHORITY.set(authority.clone());
         crawl4rs_core::install_name_resolver(authority);
     }
     Ok(())
 }
-pub(crate) fn rand_id() -> u16 {
+pub(crate) fn rand_id() -> std::io::Result<u16> {
     let mut bytes = [0u8; 2];
-    rustls::crypto::aws_lc_rs::default_provider()
-        .secure_random
-        .fill(&mut bytes)
-        .expect("DNS random source");
-    u16::from_ne_bytes(bytes)
+    // Avoid lazy TLS-provider CPU discovery/file reads on a DNS ring thread.
+    // This is kernel entropy, not file/socket payload I/O; never block or fall back.
+    for _ in 0..4 {
+        let count =
+            unsafe { libc::getrandom(bytes.as_mut_ptr().cast(), bytes.len(), libc::GRND_NONBLOCK) };
+        if count == bytes.len() as isize {
+            return Ok(u16::from_ne_bytes(bytes));
+        }
+        let error = if count < 0 {
+            std::io::Error::last_os_error()
+        } else {
+            std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "short kernel entropy response",
+            )
+        };
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Interrupted,
+        "kernel entropy repeatedly interrupted",
+    ))
 }
 #[async_trait::async_trait]
 impl crawl4rs_core::NameResolver for Authority {
@@ -46,10 +68,7 @@ impl crawl4rs_core::NameResolver for Authority {
         if host.len() > 253 {
             return Err("DNS name exceeds bound".into());
         }
-        let _permit = self
-            .admission
-            .try_acquire()
-            .map_err(|_| "DNS admission full")?;
+        let deadline = Instant::now() + Duration::from_millis(1500);
         let key = host.trim_end_matches('.').to_ascii_lowercase();
         let cell = {
             let mut cache = self.cache.lock().unwrap();
@@ -68,19 +87,34 @@ impl crawl4rs_core::NameResolver for Authority {
             entry.0 = Instant::now();
             entry.1.clone()
         };
-        let mut cached = cell.lock().await;
-        if let Some((expires, result)) = &*cached {
-            if *expires > Instant::now() {
-                return result.clone().map(|ips| {
-                    ips.into_iter()
-                        .map(|ip| SocketAddr::new(ip, port))
-                        .collect()
-                });
+        if let Ok(cached) = cell.try_lock() {
+            if let Some(result) = cached_result(&cached, port) {
+                return result;
             }
         }
-        let (result, ttl) = match self.transport.lookup(&key).await {
+        // Cache readers/coalesced callers must not consume ring-job admission.
+        // Their separate, bounded queue still includes its wait in the deadline.
+        let _waiter = self
+            .waiters
+            .try_acquire()
+            .map_err(|_| "DNS cache wait admission full")?;
+        let mut cached = tokio::time::timeout(
+            deadline.saturating_duration_since(Instant::now()),
+            cell.lock(),
+        )
+        .await
+        .map_err(|_| "DNS cache coalescing deadline exceeded")?;
+        if let Some(result) = cached_result(&cached, port) {
+            return result;
+        }
+        let _permit = self
+            .admission
+            .try_acquire()
+            .map_err(|_| "DNS ring-job admission full")?;
+        let (result, ttl) = match self.transport.lookup(&key, deadline).await {
             Ok((ips, ttl)) if !ips.is_empty() => (Ok(ips), ttl.min(60)),
-            _ => (Err("system DNS resolution failed".to_string()), 1),
+            Ok(_) => (Err("system DNS returned no addresses".to_string()), 1),
+            Err(error) => (Err(format!("system DNS resolution failed: {error}")), 1),
         };
         *cached = Some((
             Instant::now() + Duration::from_secs(u64::from(ttl)),
@@ -93,16 +127,36 @@ impl crawl4rs_core::NameResolver for Authority {
         })
     }
 }
-pub async fn lookup(host: &str, port: u16) -> Option<Vec<SocketAddr>> {
+fn cached_result(cached: &Cached, port: u16) -> Option<Result<Vec<SocketAddr>, String>> {
+    cached
+        .as_ref()
+        .filter(|(expires, _)| *expires > Instant::now())
+        .map(|(_, result)| {
+            result.clone().map(|ips| {
+                ips.into_iter()
+                    .map(|ip| SocketAddr::new(ip, port))
+                    .collect()
+            })
+        })
+}
+pub async fn lookup(host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
     lookup_with(host, port, true).await
 }
-pub async fn lookup_with(host: &str, port: u16, allow_private: bool) -> Option<Vec<SocketAddr>> {
+pub async fn lookup_with(
+    host: &str,
+    port: u16,
+    allow_private: bool,
+) -> Result<Vec<SocketAddr>, String> {
     use crawl4rs_core::NameResolver;
-    let addrs = AUTHORITY.get()?.resolve(host, port).await.ok()?;
+    let addrs = AUTHORITY
+        .get()
+        .ok_or("mandatory DNS authority unavailable")?
+        .resolve(host, port)
+        .await?;
     if !allow_private && addrs.iter().any(|a| !crawl4rs_core::socket_is_public(*a)) {
-        return None;
+        return Err("DNS answer contains nonpublic addresses".into());
     }
-    Some(addrs)
+    Ok(addrs)
 }
 
 pub(crate) fn message(id: u16, host: &str, qtype: u16) -> Option<Vec<u8>> {
@@ -201,6 +255,85 @@ fn skip_name(buf: &[u8], mut off: usize) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crawl4rs_core::NameResolver;
+
+    #[tokio::test]
+    async fn cached_answers_do_not_require_ring_or_cache_wait_admission() {
+        let cell = Arc::new(tokio::sync::Mutex::new(Some((
+            Instant::now() + Duration::from_secs(60),
+            Ok(vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]),
+        ))));
+        let authority = Authority {
+            transport: crate::dns_ring::Resolver::start().unwrap(),
+            cache: Mutex::new(HashMap::from([(
+                "fixture.test".into(),
+                (Instant::now(), cell.clone()),
+            )])),
+            admission: tokio::sync::Semaphore::new(0),
+            waiters: tokio::sync::Semaphore::new(0),
+        };
+        assert_eq!(
+            authority.resolve("fixture.test", 443).await.unwrap().len(),
+            1
+        );
+        *cell.lock().await = Some((
+            Instant::now() + Duration::from_secs(1),
+            Err("recorded DNS failure".into()),
+        ));
+        assert_eq!(
+            authority.resolve("fixture.test", 443).await.unwrap_err(),
+            "recorded DNS failure"
+        );
+        *cell.lock().await = Some((Instant::now() - Duration::from_secs(1), Ok(vec![])));
+        assert!(
+            authority
+                .resolve("fixture.test", 443)
+                .await
+                .unwrap_err()
+                .contains("cache wait admission full")
+        );
+    }
+
+    #[tokio::test]
+    async fn coalesced_waiters_are_bounded_and_reuse_one_completed_answer() {
+        let cell = Arc::new(tokio::sync::Mutex::new(None));
+        let authority = Authority {
+            transport: crate::dns_ring::Resolver::start().unwrap(),
+            cache: Mutex::new(HashMap::from([(
+                "fixture.test".into(),
+                (Instant::now(), cell.clone()),
+            )])),
+            admission: tokio::sync::Semaphore::new(0),
+            waiters: tokio::sync::Semaphore::new(2),
+        };
+        let mut held = cell.lock().await;
+        let calls = async {
+            tokio::join!(
+                authority.resolve("fixture.test", 443),
+                authority.resolve("fixture.test", 443)
+            )
+        };
+        let finish = async {
+            while authority.waiters.available_permits() != 0 {
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                authority
+                    .resolve("fixture.test", 443)
+                    .await
+                    .unwrap_err()
+                    .contains("cache wait admission full")
+            );
+            *held = Some((
+                Instant::now() + Duration::from_secs(60),
+                Ok(vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]),
+            ));
+            drop(held);
+        };
+        let ((left, right), _) = tokio::join!(calls, finish);
+        assert_eq!(left.unwrap(), right.unwrap());
+        assert_eq!(authority.waiters.available_permits(), 2);
+    }
 
     #[test]
     fn parses_a_and_aaaa_answers() {

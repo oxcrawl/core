@@ -12,6 +12,7 @@ use tokio::sync::{Semaphore, oneshot};
 
 struct Job {
     host: String,
+    deadline: Instant,
     reply: oneshot::Sender<io::Result<(Vec<IpAddr>, u32)>>,
     _permit: tokio::sync::OwnedSemaphorePermit,
 }
@@ -109,7 +110,7 @@ impl Resolver {
                         if job.reply.is_closed() {
                             continue;
                         }
-                        let result = query(&mut ring, &servers, &job.host);
+                        let result = query_until(&mut ring, &servers, &job.host, job.deadline);
                         let _ = job.reply.send(result);
                     }
                 })?;
@@ -123,7 +124,11 @@ impl Resolver {
             slots: Arc::new(Semaphore::new(64)),
         }))
     }
-    pub(crate) async fn lookup(&self, host: &str) -> io::Result<(Vec<IpAddr>, u32)> {
+    pub(crate) async fn lookup(
+        &self,
+        host: &str,
+        deadline: Instant,
+    ) -> io::Result<(Vec<IpAddr>, u32)> {
         let permit = self
             .slots
             .clone()
@@ -133,6 +138,7 @@ impl Resolver {
         self.sender
             .try_send(Job {
                 host: host.into(),
+                deadline: deadline.min(Instant::now() + Duration::from_millis(1500)),
                 reply,
                 _permit: permit,
             })
@@ -234,8 +240,16 @@ fn tcp(r: &mut IoUring, ns: SocketAddr, packet: &[u8], deadline: Instant) -> io:
     operation(r, opcode::Close::new(types::Fd(fd)).build())?;
     result
 }
-fn query(r: &mut IoUring, servers: &[SocketAddr], host: &str) -> io::Result<(Vec<IpAddr>, u32)> {
-    let deadline = Instant::now() + Duration::from_millis(1500);
+fn query_until(
+    r: &mut IoUring,
+    servers: &[SocketAddr],
+    host: &str,
+    deadline: Instant,
+) -> io::Result<(Vec<IpAddr>, u32)> {
+    let mut last_error = io::Error::new(
+        io::ErrorKind::TimedOut,
+        "DNS job expired before resolver admission",
+    );
     for (index, ns) in servers.iter().enumerate() {
         if remaining(deadline).is_err() {
             break;
@@ -246,15 +260,20 @@ fn query(r: &mut IoUring, servers: &[SocketAddr], host: &str) -> io::Result<(Vec
             (Instant::now() + remaining(deadline)? / (servers.len() - index) as u32).min(deadline);
         let fd = match socket(r, *ns, false, attempt) {
             Ok(fd) => fd,
-            Err(_) => continue,
+            Err(error) => {
+                last_error = error;
+                continue;
+            }
         };
         let result = (|| {
-            let id = crate::dns::rand_id();
+            let id = crate::dns::rand_id()?;
             let packets = [
                 crate::dns::message(id, host, 1),
                 crate::dns::message(id ^ 0xff, host, 28),
             ];
             let mut seen = [false; 2];
+            let mut retransmitted = false;
+            let retry_at = Instant::now() + remaining(attempt)? / 2;
             let mut addresses = Vec::new();
             let mut ttl = 60;
             for packet in &packets {
@@ -269,12 +288,41 @@ fn query(r: &mut IoUring, servers: &[SocketAddr], host: &str) -> io::Result<(Vec
             }
             for _ in 0..8 {
                 let mut bytes = vec![0u8; 4096];
-                let n = timed(
+                let receive_deadline = if retransmitted { attempt } else { retry_at };
+                let received_bytes = timed(
                     r,
                     opcode::Recv::new(types::Fd(fd), bytes.as_mut_ptr(), bytes.len() as u32)
                         .build(),
-                    remaining(attempt)?,
-                )?;
+                    remaining(receive_deadline)?,
+                );
+                let n = match received_bytes {
+                    Ok(n) => n,
+                    Err(error)
+                        if !retransmitted
+                            && (error.kind() == io::ErrorKind::TimedOut
+                                || error.raw_os_error() == Some(libc::ECANCELED))
+                            && remaining(attempt).is_ok() =>
+                    {
+                        // A/AAAA must both finish. Retry only missing questions,
+                        // once, on the same system resolver and within its budget.
+                        retransmitted = true;
+                        for (index, packet) in packets.iter().enumerate() {
+                            if !seen[index] {
+                                send(r, fd, packet.as_ref().unwrap(), attempt)?;
+                            }
+                        }
+                        continue;
+                    }
+                    Err(error) => {
+                        return Err(io::Error::new(
+                            error.kind(),
+                            format!(
+                                "DNS receive failed (A_received={}, AAAA_received={}, retransmitted={}): {error}",
+                                seen[0], seen[1], retransmitted
+                            ),
+                        ));
+                    }
+                };
                 bytes.truncate(n);
                 if n < 12 {
                     continue;
@@ -294,8 +342,33 @@ fn query(r: &mut IoUring, servers: &[SocketAddr], host: &str) -> io::Result<(Vec
                 if bytes[2] & 2 != 0 {
                     bytes = tcp(r, *ns, packet, attempt)?;
                 }
-                if bytes.len() < packet.len() || bytes[12..packet.len()] != packet[12..] {
+                if bytes.len() < packet.len()
+                    || bytes[..2] != packet[..2]
+                    || bytes[2] & 0x80 == 0
+                    || bytes[12..packet.len()] != packet[12..]
+                {
                     continue;
+                }
+                let rcode = bytes[3] & 0x0f;
+                // SERVFAIL is temporary. Leave this family incomplete so the
+                // existing retry window backs off and retransmits it once.
+                if rcode == 2 && !retransmitted {
+                    continue;
+                }
+                if rcode != 0 {
+                    return Err(io::Error::new(
+                        if rcode == 3 {
+                            io::ErrorKind::NotFound
+                        } else if rcode == 2 {
+                            io::ErrorKind::WouldBlock
+                        } else {
+                            io::ErrorKind::Other
+                        },
+                        format!(
+                            "DNS resolver returned rcode={rcode} for {}",
+                            if index == 0 { "A" } else { "AAAA" }
+                        ),
+                    ));
                 }
                 if let Some((ips, seconds)) = crate::dns::answers_with_ttl(&bytes, &[received]) {
                     for ip in ips {
@@ -316,11 +389,27 @@ fn query(r: &mut IoUring, servers: &[SocketAddr], host: &str) -> io::Result<(Vec
             Err(io::Error::other("incomplete DNS response"))
         })();
         operation(r, opcode::Close::new(types::Fd(fd)).build())?;
-        if result.is_ok() {
-            return result;
+        match result {
+            Ok(answer) => return Ok(answer),
+            Err(error) => {
+                last_error = io::Error::new(
+                    error.kind(),
+                    format!("system resolver {}: {error}", index + 1),
+                )
+            }
         }
     }
-    Err(io::Error::other("system DNS resolution failed"))
+    Err(last_error)
+}
+
+#[cfg(test)]
+fn query(r: &mut IoUring, servers: &[SocketAddr], host: &str) -> io::Result<(Vec<IpAddr>, u32)> {
+    query_until(
+        r,
+        servers,
+        host,
+        Instant::now() + Duration::from_millis(1500),
+    )
 }
 
 #[cfg(test)]
@@ -382,5 +471,181 @@ mod tests {
         let mut r = ring().unwrap();
         assert!(query(&mut r, &[server.local_addr().unwrap()], "timeout.test").is_err());
         assert!(!nameservers(&mut r).unwrap().is_empty());
+    }
+
+    fn response(packet: &[u8]) -> Vec<u8> {
+        let kind = u16::from_be_bytes([packet[packet.len() - 4], packet[packet.len() - 3]]);
+        let mut reply = packet.to_vec();
+        reply[2] = 0x81;
+        reply[3] = 0x80;
+        reply[7] = 1;
+        reply.extend_from_slice(&[0xc0, 0x0c]);
+        reply.extend_from_slice(&kind.to_be_bytes());
+        reply.extend_from_slice(&1u16.to_be_bytes());
+        reply.extend_from_slice(&5u32.to_be_bytes());
+        let ip = if kind == 1 {
+            vec![93, 184, 216, 34]
+        } else {
+            vec![0x20, 1, 0x48, 0x60, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+        };
+        reply.extend_from_slice(&(ip.len() as u16).to_be_bytes());
+        reply.extend_from_slice(&ip);
+        reply
+    }
+
+    #[test]
+    fn dropped_family_is_retried_once_without_resending_the_completed_family() {
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let address = server.local_addr().unwrap();
+        let fixture = std::thread::spawn(move || {
+            let mut kinds = Vec::new();
+            for _ in 0..3 {
+                let mut bytes = [0; 512];
+                let (n, peer) = server.recv_from(&mut bytes).unwrap();
+                let kind = u16::from_be_bytes([bytes[n - 4], bytes[n - 3]]);
+                kinds.push(kind);
+                if kind == 28 && kinds.iter().filter(|&&k| k == 28).count() == 1 {
+                    continue;
+                }
+                server.send_to(&response(&bytes[..n]), peer).unwrap();
+            }
+            kinds
+        });
+        let (addresses, ttl) = std::thread::Builder::new()
+            .name("crawl4rs-dns-lo".into())
+            .spawn(move || query(&mut ring().unwrap(), &[address], "loss.test").unwrap())
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(addresses.len(), 2);
+        assert_eq!(ttl, 5);
+        assert_eq!(fixture.join().unwrap(), [1, 28, 28]);
+    }
+
+    #[test]
+    fn partial_answer_never_succeeds_when_other_family_is_missing() {
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let address = server.local_addr().unwrap();
+        let fixture = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let mut bytes = [0; 512];
+                let (n, peer) = server.recv_from(&mut bytes).unwrap();
+                if bytes[n - 3] == 1 {
+                    server.send_to(&response(&bytes[..n]), peer).unwrap();
+                }
+            }
+        });
+        let error = query(&mut ring().unwrap(), &[address], "partial.test").unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("A_received=true, AAAA_received=false"),
+            "{error}"
+        );
+        fixture.join().unwrap();
+    }
+
+    #[test]
+    fn servfail_uses_the_same_bounded_missing_family_retry() {
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let address = server.local_addr().unwrap();
+        let fixture = std::thread::spawn(move || {
+            let mut kinds = Vec::new();
+            for _ in 0..3 {
+                let mut bytes = [0; 512];
+                let (n, peer) = server.recv_from(&mut bytes).unwrap();
+                let kind = u16::from_be_bytes([bytes[n - 4], bytes[n - 3]]);
+                kinds.push(kind);
+                let reply = if kind == 1 && kinds.iter().filter(|&&k| k == 1).count() == 1 {
+                    bytes[2] = 0x81;
+                    bytes[3] = 0x82;
+                    bytes[..n].to_vec()
+                } else {
+                    response(&bytes[..n])
+                };
+                server.send_to(&reply, peer).unwrap();
+            }
+            kinds
+        });
+        let (answers, _) = std::thread::Builder::new()
+            .name("crawl4rs-dns-sf".into())
+            .spawn(move || query(&mut ring().unwrap(), &[address], "servfail.test").unwrap())
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(answers.len(), 2);
+        assert_eq!(fixture.join().unwrap(), [1, 28, 1]);
+    }
+
+    #[test]
+    fn persistent_servfail_stops_after_one_retry_per_family() {
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let address = server.local_addr().unwrap();
+        let fixture = std::thread::spawn(move || {
+            let mut kinds = Vec::new();
+            for _ in 0..4 {
+                let mut bytes = [0; 512];
+                let (n, peer) = server.recv_from(&mut bytes).unwrap();
+                kinds.push(u16::from_be_bytes([bytes[n - 4], bytes[n - 3]]));
+                bytes[2] = 0x81;
+                bytes[3] = 0x82;
+                server.send_to(&bytes[..n], peer).unwrap();
+            }
+            kinds
+        });
+        let error = std::thread::Builder::new()
+            .name("crawl4rs-dns-sf".into())
+            .spawn(move || query(&mut ring().unwrap(), &[address], "persistent.test").unwrap_err())
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert!(error.to_string().contains("rcode=2"));
+        assert_eq!(fixture.join().unwrap(), [1, 28, 1, 28]);
+    }
+
+    #[test]
+    fn negative_response_is_reported_and_expired_jobs_send_nothing() {
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let address = server.local_addr().unwrap();
+        let fixture = std::thread::spawn(move || {
+            let mut bytes = [0; 512];
+            let (n, peer) = server.recv_from(&mut bytes).unwrap();
+            bytes[2] = 0x81;
+            bytes[3] = 0x83;
+            server.send_to(&bytes[..n], peer).unwrap();
+        });
+        let mut ring = ring().unwrap();
+        let error = query(&mut ring, &[address], "missing.test").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert!(error.to_string().contains("rcode=3"));
+        fixture.join().unwrap();
+        let idle = UdpSocket::bind("127.0.0.1:0").unwrap();
+        idle.set_read_timeout(Some(Duration::from_millis(20)))
+            .unwrap();
+        let error = query_until(
+            &mut ring,
+            &[idle.local_addr().unwrap()],
+            "expired.test",
+            Instant::now() - Duration::from_secs(1),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(idle.recv_from(&mut [0; 512]).is_err());
     }
 }

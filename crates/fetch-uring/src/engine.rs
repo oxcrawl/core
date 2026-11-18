@@ -262,7 +262,7 @@ impl DnsCache {
     pub async fn resolve(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>, CrawlError> {
         let addrs = crate::dns::lookup(host, port)
             .await
-            .ok_or_else(|| CrawlError::fetch("system DNS resolution failed"))?;
+            .map_err(CrawlError::fetch)?;
         if addrs.is_empty() {
             return Err(CrawlError::fetch(format!(
                 "dns returned no addresses for {host}"
@@ -287,7 +287,7 @@ impl DnsCache {
         }
         let addrs = crate::dns::lookup_with(host, port, false)
             .await
-            .unwrap_or_default();
+            .map_err(CrawlError::fetch)?;
         if addrs.is_empty() {
             return Err(CrawlError::fetch(format!(
                 "dns returned no public addresses for {host}"
@@ -522,7 +522,9 @@ impl Fetcher for UringEngine {
         }
         tokio::time::timeout(req.timeout, self.fetch_inner(req))
             .await
-            .map_err(|_| CrawlError::fetch("uring fetch timed out (deadline exceeded)"))?
+            .map_err(|_| {
+                CrawlError::Transient("uring fetch timed out (deadline exceeded)".into())
+            })?
     }
 }
 
@@ -1410,7 +1412,7 @@ fn drain_tls(
         }
         let state = tls
             .process_new_packets()
-            .map_err(|err| io::Error::other(err.to_string()))?;
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
         let nplain = state.plaintext_bytes_to_read();
         if nplain > 0 {
             let mut chunk = vec![0u8; nplain];
@@ -2205,7 +2207,12 @@ fn on_recv(shard: &mut Shard, slot: u32, n: usize, flags: u32) {
             .and_then(|h| h.fatal())
             .unwrap_or("eof")
             .to_string();
-        fail(shard, slot, io::Error::other(msg));
+        let kind = if conn.h2.as_ref().is_some_and(|h| h.fatal().is_some()) {
+            io::ErrorKind::InvalidData
+        } else {
+            io::ErrorKind::UnexpectedEof
+        };
+        fail(shard, slot, io::Error::new(kind, msg));
         return;
     }
     // TCP_QUICKACK is one-shot. A multishot recv stays armed, so without this
@@ -2560,7 +2567,11 @@ fn take_h2_reply(
         *count = count.saturating_sub(1);
     }
     let result = if let Some(err) = stream.error {
-        Err(CrawlError::fetch(err))
+        Err(if stream.retryable {
+            CrawlError::Transient(err)
+        } else {
+            CrawlError::fetch(err)
+        })
     } else {
         Ok(FetchedPage {
             url: live.url.to_string(),
@@ -2708,6 +2719,8 @@ fn fail(shard: &mut Shard, slot: u32, err: io::Error) {
     if let Some(conn) = shard.conns[slot as usize].as_mut() {
         flush_held(conn);
         let message = err.to_string();
+        let kind = err.kind();
+        let raw = err.raw_os_error();
         if let Some(reply) = conn.reply.take() {
             conn.held.push(HeldReply {
                 reply,
@@ -2717,13 +2730,19 @@ fn fail(shard: &mut Shard, slot: u32, err: io::Error) {
         for live in conn.h2_live.drain(..) {
             conn.held.push(HeldReply {
                 reply: live.reply,
-                result: Err(CrawlError::fetch(message.clone())),
+                result: Err(CrawlError::Io(
+                    raw.map(io::Error::from_raw_os_error)
+                        .unwrap_or_else(|| io::Error::new(kind, message.clone())),
+                )),
             });
         }
         for job in conn.h2_queue.drain(..) {
             conn.held.push(HeldReply {
                 reply: job.reply,
-                result: Err(CrawlError::fetch(message.clone())),
+                result: Err(CrawlError::Io(
+                    raw.map(io::Error::from_raw_os_error)
+                        .unwrap_or_else(|| io::Error::new(kind, message.clone())),
+                )),
             });
         }
         conn.phase = Phase::Done;

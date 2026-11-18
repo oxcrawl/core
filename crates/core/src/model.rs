@@ -984,93 +984,106 @@ fn trim_ascii(body: &[u8]) -> &[u8] {
 
 /// Heuristic used by `FetchMode::Auto`: SPA shells and thin client-hydrated pages.
 pub fn looks_like_shell(body: &[u8]) -> bool {
-    let sample = &body[..body.len().min(64 * 1024)];
-    spa_shell(sample) || client_hydrate(sample)
-}
-
-/// Classic empty shell: several scripts and almost no alphanumeric payload.
-fn spa_shell(sample: &[u8]) -> bool {
-    let mut scripts = 0usize;
-    let mut start = 0usize;
-    while let Some(pos) = memchr::memmem::find(&sample[start..], b"<script") {
-        scripts += 1;
-        start += pos + 7;
-        if scripts >= 3 {
-            break;
-        }
-    }
-    let textish = sample.iter().filter(|b| b.is_ascii_alphanumeric()).count();
-    scripts >= 3 && textish < 500
-}
-
-/// Thin HTML that relies on an external script to inject the real copy
-/// (e.g. example.com + `/s.js`). Keeps normal article pages with analytics off this path.
-fn client_hydrate(sample: &[u8]) -> bool {
-    if sample.len() >= 32 * 1024 {
+    // Inspect the complete, bounded document. A head full of hydration data can
+    // precede either an empty app root or a perfectly usable server-rendered article.
+    // Prefix sampling cannot distinguish those cases. Call on the CPU executor.
+    if body.len() > crate::MAX_BODY_BYTES {
         return false;
     }
-    has_external_script(sample) && visible_text_len(sample) < 400
-}
-
-fn has_external_script(sample: &[u8]) -> bool {
-    let lower = sample.to_ascii_lowercase();
-    let mut start = 0usize;
-    while let Some(rel) = memchr::memmem::find(&lower[start..], b"<script") {
-        let open = start + rel;
-        let Some(tag_end) = memchr::memmem::find(&lower[open..], b">") else {
-            break;
-        };
-        let tag = &lower[open..open + tag_end];
-        start = open + tag_end + 1;
-        if memchr::memmem::find(tag, b"application/ld+json").is_some()
-            || memchr::memmem::find(tag, b"application/json").is_some()
-        {
-            continue;
+    use html5ever::tendril::TendrilSink;
+    let html = String::from_utf8_lossy(body);
+    let mut parser = html5ever::parse_document(
+        scraper::HtmlTreeSink::new(scraper::Html::new_document()),
+        Default::default(),
+    );
+    // Stop building the classification DOM once there is enough real text.
+    // Exponential checkpoints avoid a full DOM rescan for every small chunk.
+    // Shell decisions still require the entire document.
+    let mut start = 0;
+    let mut checkpoint = 64 * 1024;
+    while start < html.len() {
+        let mut end = checkpoint.min(html.len());
+        while !html.is_char_boundary(end) {
+            end += 1;
         }
-        if memchr::memmem::find(tag, b"src=").is_some()
-            || memchr::memmem::find(tag, b"src =").is_some()
-        {
-            return true;
+        parser.process(html5ever::tendril::StrTendril::from_slice(
+            &html[start..end],
+        ));
+        if shell_signals(&parser.tokenizer.sink.sink.0.borrow()).0 {
+            return false;
         }
+        start = end;
+        checkpoint = checkpoint.saturating_mul(4);
     }
-    false
+    let (readable, scripts) = shell_signals(&parser.finish());
+    !readable && scripts
 }
 
-/// Count characters outside tags, skipping `script` / `style` bodies.
-fn visible_text_len(sample: &[u8]) -> usize {
-    let lower = sample.to_ascii_lowercase();
-    let mut i = 0usize;
-    let mut n = 0usize;
-    while i < sample.len() {
-        if sample[i] == b'<' {
-            let close = memchr::memchr(b'>', &sample[i..])
-                .map(|o| i + o)
-                .unwrap_or(sample.len().saturating_sub(1));
-            let end = (close + 1).min(lower.len());
-            let tag = &lower[i..end];
-            let skip_script = tag.starts_with(b"<script");
-            let skip_style = tag.starts_with(b"<style");
-            i = end;
-            if skip_script || skip_style {
-                let end_tag: &[u8] = if skip_script {
-                    b"</script>"
-                } else {
-                    b"</style>"
-                };
-                if let Some(rel) = memchr::memmem::find(&lower[i..], end_tag) {
-                    i += rel + end_tag.len();
-                } else {
-                    break;
+/// (Enough visible text, executable-script evidence). No script text counts.
+fn shell_signals(doc: &scraper::Html) -> (bool, bool) {
+    let mut scripts = 0;
+    let mut external = false;
+    let mut visible = 0usize;
+    let mut content_text = 0usize;
+    for node in doc.tree.nodes() {
+        if let Some(element) = node.value().as_element() {
+            if element.name() == "script" {
+                let kind = element.attr("type").unwrap_or("").trim();
+                if kind.is_empty()
+                    || kind.eq_ignore_ascii_case("module")
+                    || kind.eq_ignore_ascii_case("text/javascript")
+                    || kind.eq_ignore_ascii_case("application/javascript")
+                {
+                    scripts += 1;
+                    external |= element
+                        .attr("src")
+                        .is_some_and(|src| !src.trim().is_empty());
                 }
             }
-            continue;
         }
-        if !sample[i].is_ascii_whitespace() {
-            n += 1;
+        if let Some(text) = node.value().as_text() {
+            let hidden = node
+                .ancestors()
+                .filter_map(scraper::ElementRef::wrap)
+                .any(|el| {
+                    matches!(
+                        el.value().name(),
+                        "head" | "script" | "style" | "template" | "noscript"
+                    ) || el.value().attr("hidden").is_some()
+                        || el
+                            .value()
+                            .attr("aria-hidden")
+                            .is_some_and(|value| value.eq_ignore_ascii_case("true"))
+                });
+            if !hidden {
+                let count = text
+                    .chars()
+                    .filter(|c| c.is_alphanumeric())
+                    .take(400 - visible)
+                    .count();
+                visible += count;
+                if node
+                    .ancestors()
+                    .filter_map(scraper::ElementRef::wrap)
+                    .any(|el| {
+                        matches!(el.value().name(), "main" | "article")
+                            || el
+                                .value()
+                                .attr("role")
+                                .is_some_and(|role| role.eq_ignore_ascii_case("main"))
+                    })
+                {
+                    content_text += count;
+                }
+                // Short server-rendered chapters/articles can be complete. Do not
+                // render them merely because analytics or navigation needs JS.
+                if visible >= 400 || content_text >= 120 {
+                    return (true, external || scripts >= 3);
+                }
+            }
         }
-        i += 1;
     }
-    n
+    (false, external || scripts >= 3)
 }
 
 /// Turn inline markdown links into numbered citations plus a reference list.
