@@ -10,13 +10,23 @@ mod dns_ring;
 mod engine;
 mod h2;
 
+mod browser_startup;
 mod http1;
+pub use browser_startup::{
+    browser_devtools_advertisement, create_browser_profile, create_directory,
+    find_chromium_on_path, probe_browser_startup,
+};
 mod ingress;
+mod ingress_stream;
 mod ktls;
-pub use ingress::{RingHttpIngress, RingHttpRequest};
+mod local_objects;
+mod ring_file;
+pub use ingress::{RingHttpIngress, RingHttpRequest, ephemeral_loopback_port};
+pub use ingress_stream::{RingStreamConnection, RingStreamIngress, STREAM_INGRESS_CONNECTIONS};
+pub use local_objects::RingLocalObjects;
 
 pub use engine::{DnsCache, EngineLoad, UringEngine, default_tls_config};
-pub use ktls::{probe as ktls_probe, splice_to_file};
+pub use ktls::probe as ktls_probe;
 
 #[cfg(test)]
 mod tests {

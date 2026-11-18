@@ -5,11 +5,9 @@ members = [
     "crates/simd-scan",
     "crates/html",
     "crates/fetch-uring",
-    "crates/fetch-tokio",
     "crates/fetch-browser",
     "crates/extract",
     "crates/schedule",
-    "crates/cache",
     "crates/observe",
     "crates/runtime",
     "crates/server",
@@ -32,11 +30,9 @@ crawl4rs-core = { path = "crates/core" }
 crawl4rs-simd = { path = "crates/simd-scan" }
 crawl4rs-html = { path = "crates/html" }
 crawl4rs-fetch-uring = { path = "crates/fetch-uring" }
-crawl4rs-fetch-tokio = { path = "crates/fetch-tokio" }
 crawl4rs-fetch-browser = { path = "crates/fetch-browser" }
 crawl4rs-extract = { path = "crates/extract" }
 crawl4rs-schedule = { path = "crates/schedule" }
-crawl4rs-cache = { path = "crates/cache" }
 crawl4rs-observe = { path = "crates/observe" }
 crawl4rs = { path = "crates/runtime" }
 crawl4rs-server = { path = "crates/server" }
@@ -81,7 +77,6 @@ tokio-tungstenite = { version = "0.30", features = ["connect", "rustls-tls-webpk
 futures-util = "0.3"
 base64 = "0.23"
 simd-json = "0.19"
-rusqlite = { version = "0.41", features = ["bundled"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 hpack = "0.3"

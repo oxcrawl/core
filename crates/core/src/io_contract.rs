@@ -122,8 +122,8 @@ mod tests {
     }
 
     #[test]
-    fn incomplete_transport_migration_fails_closed() {
-        assert!(validate_io_policy("strict").is_err());
+    fn configured_policy_requires_a_known_mode() {
+        assert!(validate_io_policy("strict").is_ok());
         assert!(validate_io_policy("migration").is_ok());
         assert!(validate_io_policy("auto").is_err());
     }

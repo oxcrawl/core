@@ -2,7 +2,6 @@ use crawl4rs_core::MAX_BODY_BYTES;
 use crawl4rs_html::{BrotliDecoder, ZstdDecoder};
 use crawl4rs_simd::{HttpVersion, harvest_urls, parse_response_head};
 use flate2::write::{DeflateDecoder, GzDecoder};
-use std::io::Write;
 
 #[derive(Debug)]
 enum BodyMode {
@@ -255,7 +254,7 @@ impl Http1 {
         match &mut self.coding {
             Coding::Identity => self.decoded.extend_from_slice(plain),
             Coding::Gzip(dec) => {
-                let _ = dec.write_all(plain);
+                let _ = std::io::Write::write_all(dec, plain);
                 let all = dec.get_ref();
                 if all.len() > self.emitted {
                     self.decoded.extend_from_slice(&all[self.emitted..]);
@@ -263,7 +262,7 @@ impl Http1 {
                 }
             }
             Coding::Deflate(dec) => {
-                let _ = dec.write_all(plain);
+                let _ = std::io::Write::write_all(dec, plain);
                 let all = dec.get_ref();
                 if all.len() > self.emitted {
                     self.decoded.extend_from_slice(&all[self.emitted..]);

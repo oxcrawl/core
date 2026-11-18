@@ -41,6 +41,10 @@ if [[ "$fixture_ready" != 1 ]]; then
   podman logs --tail 20 "$kv_name" >&2
   exit 1
 fi
+if [[ $# != 0 ]]; then
+  OXCRAWL_TEST_TIKV_PD="127.0.0.1:$pd_port" "$@"
+  exit
+fi
 OXCRAWL_TEST_TIKV_PD="127.0.0.1:$pd_port" \
   cargo test --locked -p crawl4rs-control --test tikv_live -- --ignored --test-threads=1
 OXCRAWL_TEST_TIKV_PD="127.0.0.1:$pd_port" \

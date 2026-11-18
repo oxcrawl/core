@@ -80,6 +80,20 @@ class ScopeTests(unittest.TestCase):
         self.assertEqual(result, 1)
         self.assertIn("New or changed production I/O debt", output)
 
+    def test_direct_file_payload_syscalls_are_rejected(self):
+        for syscall in ("pread", "pwrite64", "splice", "vmsplice", "ftruncate", "fdatasync"):
+            with self.subTest(syscall=syscall):
+                result, output = self.run_gate(f"libc::{syscall}(fd, bytes);", {SITE: 1})
+                self.assertEqual(result, 1)
+                self.assertIn("raw-file-payload", output)
+
+    def test_ring_lifecycle_classification_is_exact_and_count_limited(self):
+        key = next(iter(gate.RING_LIFECYCLE))
+        other_path = key.replace("crates/fetch-uring/src/engine.rs", "crates/other/src/lib.rs")
+        owned, lifecycle = gate.classify_findings({key: 2, other_path: 1}, gate.RING_LIFECYCLE)
+        self.assertEqual(lifecycle, {key: 1})
+        self.assertEqual(owned, {key: 1, other_path: 1})
+
     def test_external_declaration_cannot_create_a_new_baseline_allowance(self):
         result, output = self.run_gate("let client = AmazonS3Builder::from_env();", {})
         self.assertEqual(result, 1)

@@ -1952,24 +1952,23 @@ mod tests {
         }
     }
 
-    fn object_service(blobs: Arc<dyn BlobStore>) -> (tempfile::TempDir, CrawlService) {
-        let dir = tempfile::tempdir().unwrap();
-        let jobs = crawl4rs_control::SqliteJobs::open(dir.path().join("jobs.sqlite")).unwrap();
-        let service = CrawlService::new(
+    async fn object_service(blobs: Arc<dyn BlobStore>) -> CrawlService {
+        let jobs = crawl4rs_control::PostgresJobs::test_fixture().await;
+        CrawlService::new(
             Arc::new(Crawler::from_pipeline(crate::tests::pipeline())),
             Arc::new(jobs),
             blobs,
             Arc::new(crawl4rs_control::MemoryFrontier::new()),
             WorkerRole::All,
             None,
-        );
-        (dir, service)
+        )
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn page_bodies_upload_and_hydrate_in_one_object_round_trip_each() {
         let blobs = Arc::new(DelayedBlobs::default());
-        let (_dir, service) = object_service(blobs.clone());
+        let service = object_service(blobs.clone()).await;
+        tokio::time::pause();
         let mut document = PageDocument::from_result(
             &CrawlResult::failure("https://example.com/", "fixture"),
             vec![],
@@ -1983,7 +1982,9 @@ mod tests {
             .offload_page_bodies("tenant", &mut document)
             .await
             .unwrap();
-        assert_eq!(started.elapsed(), Duration::from_millis(100));
+        assert!(
+            (Duration::from_millis(100)..=Duration::from_millis(101)).contains(&started.elapsed())
+        );
         assert_eq!(blobs.completed.load(Ordering::Relaxed), 3);
         assert!(
             !document.markdown.is_empty()
@@ -1993,7 +1994,9 @@ mod tests {
         let mut body = serde_json::to_value(document).unwrap();
         let started = tokio::time::Instant::now();
         service.hydrate_page_body(&mut body, true).await;
-        assert_eq!(started.elapsed(), Duration::from_millis(100));
+        assert!(
+            (Duration::from_millis(100)..=Duration::from_millis(101)).contains(&started.elapsed())
+        );
         for field in ["markdown", "html", "raw_html"] {
             assert_eq!(body[field], expected[field]);
         }
@@ -2013,10 +2016,11 @@ mod tests {
         assert_eq!(body["markdown"], "inline");
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn page_read_requires_full_markdown_and_can_omit_html_objects() {
         let blobs = Arc::new(DelayedBlobs::default());
-        let (_dir, service) = object_service(blobs.clone());
+        let service = object_service(blobs.clone()).await;
+        tokio::time::pause();
         let header = crawl4rs_control::CrawlHeader {
             id: "read-fixture".into(),
             tenant: "tenant".into(),
@@ -2061,13 +2065,14 @@ mod tests {
         assert!(service.page_bodies(&header.id, 0, 1, false).await.is_err());
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn failed_parallel_upload_drains_writes_and_does_not_clear_bodies() {
         let blobs = Arc::new(DelayedBlobs {
             fail: true,
             ..Default::default()
         });
-        let (_dir, service) = object_service(blobs.clone());
+        let service = object_service(blobs.clone()).await;
+        tokio::time::pause();
         let mut document = PageDocument::from_result(
             &CrawlResult::failure("https://example.com/", "fixture"),
             vec![],
@@ -2091,7 +2096,7 @@ mod tests {
     #[tokio::test]
     async fn verified_complete_card_avoids_object_read_but_truncated_card_does_not() {
         let blobs = Arc::new(DelayedBlobs::default());
-        let (_dir, service) = object_service(blobs.clone());
+        let service = object_service(blobs.clone()).await;
         let text = "完整正文 · complete body";
         let refs = service
             .store_artifact_set("tenant", vec![("markdown", text.as_bytes())])

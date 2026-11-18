@@ -11,6 +11,7 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use crawl4rs_control::CrawlSummary;
 use crawl4rs_core::{CrawlResult, CrawlerRunConfig, LlmClient};
+use crawl4rs_fetch_uring::{RingStreamConnection, RingStreamIngress, STREAM_INGRESS_CONNECTIONS};
 use crawl4rs_wire::{
     AdmitOutcome as WireAdmit, AdmitRequest, CrawlView, EventPoll, LegacyJob, LegacyJobCreated,
     LegacyJobRequest, LlmRequest, LlmResponse, MapRequest, MapResponse, PageList, PageRequest,
@@ -76,14 +77,15 @@ pub fn router(state: WorkerState) -> Router {
 pub async fn serve(
     addr: &str,
     state: WorkerState,
-    mut shutdown: tokio::sync::watch::Receiver<bool>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> std::io::Result<()> {
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, router(state))
-        .with_graceful_shutdown(async move {
-            let _ = shutdown.changed().await;
-        })
-        .await
+    serve_ingress(
+        open_http_ingress(addr)?,
+        router(state),
+        shutdown,
+        Duration::from_secs(15),
+    )
+    .await
 }
 
 #[derive(Clone)]
@@ -103,15 +105,139 @@ impl FromRef<Arc<CrawlService>> for PublicSigningService {
 pub async fn serve_health(
     addr: &str,
     service: Arc<CrawlService>,
-    mut shutdown: tokio::sync::watch::Receiver<bool>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> std::io::Result<()> {
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-    let app = fetch_router(service);
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            let _ = shutdown.changed().await;
-        })
-        .await
+    serve_ingress(
+        open_http_ingress(addr)?,
+        fetch_router(service),
+        shutdown,
+        Duration::from_secs(15),
+    )
+    .await
+}
+
+/// Exercise the worker frontend and the fetch ring together over loopback.
+pub async fn probe_worker_ingress(
+    engine: &crawl4rs_fetch_uring::UringEngine,
+) -> std::io::Result<()> {
+    use crawl4rs_core::{FetchRequest, Fetcher};
+
+    let ingress = open_http_ingress("127.0.0.1:0")?;
+    let address = ingress.local_addr();
+    let (stop, shutdown) = tokio::sync::watch::channel(false);
+    let app = Router::new().route("/health", get(health));
+    let run = serve_ingress(ingress, app, shutdown, Duration::from_secs(2));
+    let request = async {
+        let response = engine
+            .fetch(FetchRequest {
+                url: format!("http://{address}/health"),
+                follow_redirects: false,
+                timeout: Duration::from_secs(2),
+                ..Default::default()
+            })
+            .await;
+        let _ = stop.send(true);
+        response
+    };
+    let (served, response) = tokio::join!(run, request);
+    served?;
+    let response = response.map_err(std::io::Error::other)?;
+    if response.status != 200 || response.body.as_slice() != br#"{"status":"ok"}"# {
+        return Err(std::io::Error::other(
+            "worker ingress probe returned an unexpected response",
+        ));
+    }
+    Ok(())
+}
+
+fn open_http_ingress(addr: &str) -> std::io::Result<RingStreamIngress> {
+    let address = match addr.strip_prefix("localhost:") {
+        Some(port) => port
+            .parse()
+            .map(|port| std::net::SocketAddr::from(([127, 0, 0, 1], port)))
+            .map_err(|_| "invalid worker HTTP ingress localhost port"),
+        None => addr
+            .parse()
+            .map_err(|_| "worker HTTP ingress requires an IP socket address or localhost:port"),
+    }
+    .map_err(|message| std::io::Error::new(std::io::ErrorKind::InvalidInput, message))?;
+    RingStreamIngress::start(address)
+}
+
+async fn serve_ingress(
+    mut ingress: RingStreamIngress,
+    app: Router,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+    drain_time: Duration,
+) -> std::io::Result<()> {
+    use hyper_util::{
+        rt::{TokioExecutor, TokioIo, TokioTimer},
+        server::conn::auto::Builder,
+        service::TowerToHyperService,
+    };
+
+    let mut builder = Builder::new(TokioExecutor::new());
+    builder
+        .http1()
+        .timer(TokioTimer::new())
+        .header_read_timeout(Duration::from_secs(10));
+    builder.http2().max_concurrent_streams(64);
+    let builder = Arc::new(builder);
+    let mut connections = tokio::task::JoinSet::new();
+    while !*shutdown.borrow() {
+        tokio::select! {
+            biased;
+            _ = shutdown.changed() => break,
+            Some(result) = connections.join_next(), if !connections.is_empty() => {
+                if let Err(error) = result {
+                    tracing::warn!(%error, "Worker HTTP connection task failed");
+                }
+            }
+            stream = ingress.accept(), if connections.len() < STREAM_INGRESS_CONNECTIONS => {
+                let Some(RingStreamConnection { io, mut closed }) = stream else { break };
+                let builder = builder.clone();
+                let service = TowerToHyperService::new(app.clone());
+                let mut signal = shutdown.clone();
+                connections.spawn(async move {
+                    let connection = builder.serve_connection_with_upgrades(TokioIo::new(io), service);
+                    tokio::pin!(connection);
+                    let result = tokio::select! {
+                        biased;
+                        _ = &mut closed => return,
+                        _ = async {
+                            if !*signal.borrow() {
+                                let _ = signal.changed().await;
+                            }
+                        } => {
+                            connection.as_mut().graceful_shutdown();
+                            tokio::select! {
+                                result = &mut connection => result,
+                                _ = &mut closed => return,
+                            }
+                        }
+                        result = &mut connection => result,
+                    };
+                    if let Err(error) = result {
+                        tracing::trace!(%error, "Worker HTTP connection closed with an error");
+                    }
+                });
+            }
+        }
+    }
+    ingress.stop_accepting();
+    match tokio::time::timeout(drain_time, async {
+        while connections.join_next().await.is_some() {}
+        ingress.join().await
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => {
+            ingress.cancel();
+            connections.shutdown().await;
+            ingress.join().await
+        }
+    }
 }
 
 fn fetch_router(service: Arc<CrawlService>) -> Router {
@@ -399,7 +525,7 @@ mod readiness_tests {
     use super::*;
     use crate::service::WorkerRole;
     use crawl4rs::Crawler;
-    use crawl4rs_control::{DirBlob, MemoryFrontier, SqliteJobs};
+    use crawl4rs_control::{DirBlob, MemoryFrontier, PostgresJobs};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     async fn request(addr: std::net::SocketAddr, path: &str) -> String {
@@ -419,11 +545,10 @@ mod readiness_tests {
     #[tokio::test]
     async fn readiness_reports_control_plane_failure_without_authentication() {
         let dir = tempfile::tempdir().unwrap();
-        let database = dir.path().join("jobs.sqlite");
-        let jobs = SqliteJobs::open(&database).unwrap();
+        let jobs = Arc::new(PostgresJobs::test_fixture().await);
         let service = Arc::new(CrawlService::new(
             Arc::new(Crawler::idle()),
-            Arc::new(jobs),
+            jobs.clone(),
             Arc::new(DirBlob::open(dir.path().join("objects")).unwrap()),
             Arc::new(MemoryFrontier::new()),
             WorkerRole::Http,
@@ -436,13 +561,9 @@ mod readiness_tests {
             token: Some("test-token".into()),
             usage: None,
         };
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move { axum::serve(listener, router(state)).await });
-        let fetch_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let fetch_addr = fetch_listener.local_addr().unwrap();
-        let fetch_server =
-            tokio::spawn(async move { axum::serve(fetch_listener, fetch_router(service)).await });
+        let (addr, stop_admit, server) = start_http_fixture(router(state), Duration::from_secs(2));
+        let (fetch_addr, stop_fetch, fetch_server) =
+            start_http_fixture(fetch_router(service), Duration::from_secs(2));
 
         assert!(request(addr, "/ready").await.starts_with("HTTP/1.1 200"));
         assert!(
@@ -512,10 +633,7 @@ mod readiness_tests {
                 .await
                 .starts_with("HTTP/1.1 404")
         );
-        rusqlite::Connection::open(database)
-            .unwrap()
-            .execute("DROP TABLE crawls", [])
-            .unwrap();
+        jobs.test_hide_job_schema().await;
         assert!(request(addr, "/ready").await.starts_with("HTTP/1.1 503"));
         assert!(
             request(fetch_addr, "/ready")
@@ -523,8 +641,241 @@ mod readiness_tests {
                 .starts_with("HTTP/1.1 503")
         );
         assert!(request(addr, "/health").await.starts_with("HTTP/1.1 200"));
-        server.abort();
-        fetch_server.abort();
+        let health = request(fetch_addr, "/health").await;
+        assert!(health.starts_with("HTTP/1.1 200"));
+        assert!(health.contains("content-type: application/json"));
+        assert!(health.ends_with(r#"{"status":"ok"}"#));
+        stop_admit.send(true).unwrap();
+        finish_http_fixture(server).await;
+        stop_fetch.send(true).unwrap();
+        finish_http_fixture(fetch_server).await;
+    }
+
+    fn start_http_fixture(
+        app: Router,
+        drain: Duration,
+    ) -> (
+        std::net::SocketAddr,
+        tokio::sync::watch::Sender<bool>,
+        tokio::task::JoinHandle<std::io::Result<()>>,
+    ) {
+        let ingress = RingStreamIngress::start("127.0.0.1:0".parse().unwrap())
+            .expect("mandatory Fetch ingress ring capabilities");
+        let address = ingress.local_addr();
+        let (stop, signal) = tokio::sync::watch::channel(false);
+        let server = tokio::spawn(serve_ingress(ingress, app, signal, drain));
+        (address, stop, server)
+    }
+
+    async fn finish_http_fixture(server: tokio::task::JoinHandle<std::io::Result<()>>) {
+        tokio::time::timeout(Duration::from_secs(3), server)
+            .await
+            .expect("Fetch ingress and its ring thread must exit")
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn fetch_ingress_streams_fragmented_and_keep_alive_requests() {
+        let large = "x".repeat(96 * 1024);
+        let app = Router::new().route("/health", get(health)).route(
+            "/large",
+            get({
+                let large = large.clone();
+                move || async move { large }
+            }),
+        );
+        let (address, stop, server) = start_http_fixture(app, Duration::from_secs(1));
+        let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+        client
+            .write_all(b"GET /health HTTP/1.1\r\nHo")
+            .await
+            .unwrap();
+        // Let the ring observe one fragment before writing the next.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        client.write_all(b"st: fixture\r\n\r\n").await.unwrap();
+        let mut first = Vec::new();
+        let expected = br#"{"status":"ok"}"#;
+        while !first.ends_with(expected) {
+            let mut chunk = [0u8; 256];
+            let n = tokio::time::timeout(Duration::from_secs(2), client.read(&mut chunk))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(n > 0 && first.len() < 1024);
+            first.extend_from_slice(&chunk[..n]);
+        }
+        assert!(first.starts_with(b"HTTP/1.1 200"));
+        client
+            .write_all(b"GET /large HTTP/1.1\r\nHost: fixture\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut second = String::new();
+        tokio::time::timeout(Duration::from_secs(2), client.read_to_string(&mut second))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(second.starts_with("HTTP/1.1 200"));
+        assert_eq!(second.split_once("\r\n\r\n").unwrap().1, large);
+        stop.send(true).unwrap();
+        finish_http_fixture(server).await;
+    }
+
+    #[tokio::test]
+    async fn fetch_ingress_reclaims_capacity_after_disconnects() {
+        use tokio::net::TcpStream;
+        let mut ingress = RingStreamIngress::start("127.0.0.1:0".parse().unwrap()).unwrap();
+        let address = ingress.local_addr();
+        let mut admitted = Vec::new();
+        for _ in 0..STREAM_INGRESS_CONNECTIONS {
+            let socket = TcpStream::connect(address).await.unwrap();
+            let stream = tokio::time::timeout(Duration::from_secs(2), ingress.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            admitted.push((socket, stream));
+        }
+        let extra = TcpStream::connect(address).await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), ingress.accept())
+                .await
+                .is_err()
+        );
+        let (socket, RingStreamConnection { mut io, closed }) = admitted.pop().unwrap();
+        drop(socket);
+        let mut byte = [0u8; 1];
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), io.read(&mut byte))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+        drop(io);
+        tokio::time::timeout(Duration::from_secs(2), closed)
+            .await
+            .unwrap()
+            .unwrap_err();
+        let replacement = tokio::time::timeout(Duration::from_secs(2), ingress.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        ingress.stop_accepting();
+        ingress.cancel();
+        tokio::time::timeout(Duration::from_secs(2), ingress.join())
+            .await
+            .unwrap()
+            .unwrap();
+        drop((extra, replacement, admitted));
+    }
+
+    #[tokio::test]
+    async fn fetch_ingress_drains_and_cancels_at_deadline() {
+        use tokio::sync::Notify;
+
+        for complete in [true, false] {
+            let entered = Arc::new(Notify::new());
+            let release = Arc::new(Notify::new());
+            let cancelled = Arc::new(Notify::new());
+            struct OnDrop(Arc<Notify>);
+            impl Drop for OnDrop {
+                fn drop(&mut self) {
+                    self.0.notify_one();
+                }
+            }
+            let app = Router::new().route(
+                "/delayed",
+                get({
+                    let (entered, release, cancelled) =
+                        (entered.clone(), release.clone(), cancelled.clone());
+                    move || async move {
+                        let _guard = OnDrop(cancelled);
+                        entered.notify_one();
+                        release.notified().await;
+                        "drained"
+                    }
+                }),
+            );
+            let drain = if complete {
+                Duration::from_secs(2)
+            } else {
+                Duration::from_millis(150)
+            };
+            let (address, stop, server) = start_http_fixture(app, drain);
+            let mut partial = tokio::net::TcpStream::connect(address).await.unwrap();
+            partial.write_all(b"GET / HTTP/1.1\r\n").await.unwrap();
+            let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+            client
+                .write_all(b"GET /delayed HTTP/1.1\r\nHost: fixture\r\n\r\n")
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(2), entered.notified())
+                .await
+                .unwrap();
+            stop.send(true).unwrap();
+            if complete {
+                release.notify_one();
+            }
+            let mut response = String::new();
+            tokio::time::timeout(Duration::from_secs(3), client.read_to_string(&mut response))
+                .await
+                .unwrap()
+                .unwrap();
+            if complete {
+                assert!(response.ends_with("drained"));
+            } else {
+                assert!(response.is_empty());
+            }
+            finish_http_fixture(server).await;
+            tokio::time::timeout(Duration::from_secs(1), cancelled.notified())
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_ingress_cancels_pending_send_and_recovers() {
+        let app = Router::new().route("/health", get(health)).route(
+            "/large",
+            get(|| async {
+                let body = Body::from_stream(futures_util::stream::repeat(Ok::<
+                    _,
+                    std::convert::Infallible,
+                >(
+                    axum::body::Bytes::from_static(&[b'x'; 16 * 1024]),
+                )));
+                body
+            }),
+        );
+        let (address, stop, server) = start_http_fixture(app, Duration::from_millis(150));
+        let mut reader = tokio::net::TcpStream::connect(address).await.unwrap();
+        reader
+            .write_all(b"GET /large HTTP/1.1\r\nHost: fixture\r\n\r\n")
+            .await
+            .unwrap();
+        let mut first = [0u8; 12];
+        tokio::time::timeout(Duration::from_secs(2), reader.read_exact(&mut first))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&first, b"HTTP/1.1 200");
+        // The client abandons a streaming response with unread data.
+        drop(reader);
+        let health = tokio::time::timeout(Duration::from_secs(2), request(address, "/health"))
+            .await
+            .unwrap();
+        assert!(health.starts_with("HTTP/1.1 200"));
+
+        let mut slow = tokio::net::TcpStream::connect(address).await.unwrap();
+        slow.write_all(b"GET /large HTTP/1.1\r\nHost: fixture\r\n\r\n")
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), slow.read_exact(&mut first))
+            .await
+            .unwrap()
+            .unwrap();
+        stop.send(true).unwrap();
+        finish_http_fixture(server).await;
     }
 }
 

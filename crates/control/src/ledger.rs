@@ -2,13 +2,6 @@
 
 use crate::error::ControlError;
 use async_trait::async_trait;
-#[cfg(any(test, feature = "local"))]
-use rusqlite::{Connection, params};
-#[cfg(any(test, feature = "local"))]
-use std::path::Path;
-#[cfg(any(test, feature = "local"))]
-use std::sync::{Arc, Mutex};
-
 #[async_trait]
 pub trait UsageLedger: Send + Sync {
     async fn add(
@@ -24,40 +17,27 @@ pub trait UsageLedger: Send + Sync {
 }
 
 #[cfg(any(test, feature = "local"))]
-pub struct SqliteLedger {
-    conn: Arc<Mutex<Connection>>,
+pub struct PostgresLedger {
+    db: crate::local_postgres::LocalPostgres,
 }
 
 #[cfg(any(test, feature = "local"))]
-impl SqliteLedger {
-    pub fn open(path: impl AsRef<Path>) -> std::io::Result<Self> {
-        if let Some(parent) = path.as_ref().parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
-            }
-        }
-        let conn = Connection::open(path).map_err(std::io::Error::other)?;
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS usage (
-                tenant TEXT NOT NULL,
-                day TEXT NOT NULL,
-                pages INTEGER NOT NULL DEFAULT 0,
-                browser_pages INTEGER NOT NULL DEFAULT 0,
-                artifact_bytes INTEGER NOT NULL DEFAULT 0,
-                llm_calls INTEGER NOT NULL DEFAULT 0,
-                PRIMARY KEY (tenant, day)
-            );",
-        )
-        .map_err(std::io::Error::other)?;
-        Ok(Self {
-            conn: Arc::new(Mutex::new(conn)),
-        })
+impl PostgresLedger {
+    pub(crate) async fn open(dsn: &str) -> std::io::Result<Self> {
+        let db = crate::local_postgres::LocalPostgres::connect(dsn).await?;
+        db.client
+            .lock()
+            .await
+            .batch_execute(include_str!("postgres_usage.sql"))
+            .await
+            .map_err(std::io::Error::other)?;
+        Ok(Self { db })
     }
 }
 
 #[cfg(any(test, feature = "local"))]
 #[async_trait]
-impl UsageLedger for SqliteLedger {
+impl UsageLedger for PostgresLedger {
     async fn add(
         &self,
         tenant: &str,
@@ -66,43 +46,43 @@ impl UsageLedger for SqliteLedger {
         artifact_bytes: i64,
         llm_calls: i64,
     ) -> Result<(), ControlError> {
-        let conn = Arc::clone(&self.conn);
-        let tenant = tenant.to_string();
-        let day = today();
-        tokio::task::spawn_blocking(move || {
-            let conn = conn
-                .lock()
-                .map_err(|_| ControlError::msg("usage ledger lock poisoned"))?;
-            conn.execute(
+        let tenant = tenant.to_owned();
+        self.db
+            .run(move |client| async move {
+                client.lock().await.execute(
                 "INSERT INTO usage (tenant, day, pages, browser_pages, artifact_bytes, llm_calls)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                 ON CONFLICT(tenant, day) DO UPDATE SET
-                    pages = pages + excluded.pages,
-                    browser_pages = browser_pages + excluded.browser_pages,
-                    artifact_bytes = artifact_bytes + excluded.artifact_bytes,
-                    llm_calls = llm_calls + excluded.llm_calls",
-                params![tenant, day, pages, browser_pages, artifact_bytes, llm_calls],
+             VALUES ($1, $2, $3, $4, $5, $6)
+             ON CONFLICT(tenant, day) DO UPDATE SET
+                pages = usage.pages + excluded.pages,
+                browser_pages = usage.browser_pages + excluded.browser_pages,
+                artifact_bytes = usage.artifact_bytes + excluded.artifact_bytes,
+                llm_calls = usage.llm_calls + excluded.llm_calls",
+                &[
+                    &tenant,
+                    &today(),
+                    &pages,
+                    &browser_pages,
+                    &artifact_bytes,
+                    &llm_calls,
+                ],
             )
-            .map_err(|err| ControlError::msg(err.to_string()))?;
-            Ok(())
-        })
-        .await
-        .map_err(|err| ControlError::msg(err.to_string()))?
+            .await.map(drop)
+            })
+            .await
     }
 
     async fn delete_tenant(&self, tenant: &str) -> Result<(), ControlError> {
-        let conn = Arc::clone(&self.conn);
-        let tenant = tenant.to_string();
-        tokio::task::spawn_blocking(move || {
-            let conn = conn
-                .lock()
-                .map_err(|_| ControlError::msg("usage ledger lock poisoned"))?;
-            conn.execute("DELETE FROM usage WHERE tenant = ?1", params![tenant])
-                .map_err(|err| ControlError::msg(err.to_string()))?;
-            Ok(())
-        })
-        .await
-        .map_err(|err| ControlError::msg(err.to_string()))?
+        let tenant = tenant.to_owned();
+        self.db
+            .run(move |client| async move {
+                client
+                    .lock()
+                    .await
+                    .execute("DELETE FROM usage WHERE tenant = $1", &[&tenant])
+                    .await
+                    .map(drop)
+            })
+            .await
     }
 }
 
@@ -130,25 +110,42 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    #[ignore = "requires a disposable PostgreSQL fixture via OXCRAWL_TEST_POSTGRES"]
     async fn totals_add_and_delete_by_tenant() {
-        let dir = tempfile::tempdir().unwrap();
-        let ledger = SqliteLedger::open(dir.path().join("billing.sqlite")).unwrap();
-        ledger.add("acme", 1, 0, 10, 0).await.unwrap();
-        ledger.add("acme", 2, 1, 5, 1).await.unwrap();
-        ledger.add("other", 1, 0, 0, 0).await.unwrap();
-        let conn = ledger.conn.lock().unwrap();
-        let pages: i64 = conn
-            .query_row("SELECT pages FROM usage WHERE tenant = 'acme'", [], |row| {
-                row.get(0)
-            })
+        let dsn = std::env::var("OXCRAWL_TEST_POSTGRES").unwrap();
+        let ledger = PostgresLedger::open(&dsn).await.unwrap();
+        let tenant = uuid::Uuid::new_v4().to_string();
+        let other = uuid::Uuid::new_v4().to_string();
+        let (a, b) = tokio::join!(
+            ledger.add(&tenant, 1, 0, 10, 0),
+            ledger.add(&tenant, 2, 1, 5, 1)
+        );
+        a.unwrap();
+        b.unwrap();
+        ledger.add(&other, 1, 0, 0, 0).await.unwrap();
+        let row = ledger
+            .db
+            .client
+            .lock()
+            .await
+            .query_one("SELECT pages FROM usage WHERE tenant = $1", &[&tenant])
+            .await
             .unwrap();
-        drop(conn);
-        assert_eq!(pages, 3);
-        ledger.delete_tenant("acme").await.unwrap();
-        let conn = ledger.conn.lock().unwrap();
-        let left: i64 = conn
-            .query_row("SELECT COUNT(*) FROM usage", [], |row| row.get(0))
+        assert_eq!(row.get::<_, i64>(0), 3);
+        ledger.delete_tenant(&tenant).await.unwrap();
+        let rows = ledger
+            .db
+            .client
+            .lock()
+            .await
+            .query(
+                "SELECT tenant FROM usage WHERE tenant IN ($1, $2)",
+                &[&tenant, &other],
+            )
+            .await
             .unwrap();
-        assert_eq!(left, 1);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get::<_, String>(0), other);
+        ledger.delete_tenant(&other).await.unwrap();
     }
 }

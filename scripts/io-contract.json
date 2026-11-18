@@ -8,11 +8,7 @@
     "S3",
     "stunnel (independently operated TLS termination and data tunnels)"
   ],
-  "unmigrated_transports": [
-    "server ingress: axum uses tokio::net::TcpListener",
-    "browser control: core-owned direct sockets, subprocess pipes and profile-file operations",
-    "filesystem: local adapters"
-  ],
+  "unmigrated_transports": [],
   "external_dependencies": [
     {
       "id": "tikv-client",
@@ -43,7 +39,7 @@
     {
       "id": "cdp-websocket",
       "library": "tokio-tungstenite",
-      "reason": "The library-managed CDP WebSocket connection is excluded; direct sockets, pipes and profile files remain owned debt.",
+      "reason": "The upstream CDP WebSocket client manages its own connection. Core launcher I/O remains in scope.",
       "source_findings": {
         "crates/fetch-browser/src/cdp.rs|tokio-net|let (wire, _) = connect_async(&browser_ws)": 1
       }

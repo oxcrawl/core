@@ -1,5 +1,4 @@
-//! Tokio + hyper fallback. Same [`Fetcher`] contract as the io_uring engine,
-//! used off Linux and when a ring submission fails.
+//! Tokio + Hyper baseline for comparison against the io_uring engine.
 
 use async_trait::async_trait;
 use base64::Engine;
@@ -353,6 +352,3 @@ where
         .collect();
     Ok(page_from(target.as_str(), status, headers, body, truncated))
 }
-
-/// Share the client across tasks.
-pub type SharedTokio = Arc<TokioFetcher>;

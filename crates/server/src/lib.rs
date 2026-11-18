@@ -11,7 +11,9 @@ mod service;
 mod signing_broker;
 pub use signing_broker::{probe_signing_ingress, serve_signing_broker};
 
-pub use internal::{TenantUsage, WorkerState, router as worker_router, serve, serve_health};
+pub use internal::{
+    TenantUsage, WorkerState, probe_worker_ingress, router as worker_router, serve, serve_health,
+};
 pub use service::{
     CrawlService, PageObserver, ProcessRole, WorkerRole, process_role_from_env,
     replica_id_from_env, worker_role_from_env,
@@ -97,9 +99,7 @@ mod tests {
             };
             let service = Arc::new(CrawlService::new(
                 Arc::new(Crawler::from_pipeline(pipeline_over(site.clone()))),
-                Arc::new(
-                    crawl4rs_control::SqliteJobs::open(dir.path().join("jobs.sqlite")).unwrap(),
-                ),
+                Arc::new(crawl4rs_control::PostgresJobs::test_fixture().await),
                 Arc::new(crawl4rs_control::DirBlob::open(dir.path().join("objects")).unwrap()),
                 Arc::new(frontier),
                 WorkerRole::All,
@@ -239,7 +239,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let service = Arc::new(CrawlService::new(
             Arc::new(Crawler::from_pipeline(pipeline())),
-            Arc::new(crawl4rs_control::SqliteJobs::open(dir.path().join("jobs.sqlite")).unwrap()),
+            Arc::new(crawl4rs_control::PostgresJobs::test_fixture().await),
             Arc::new(crawl4rs_control::DirBlob::open(dir.path().join("objects")).unwrap()),
             Arc::new(crawl4rs_control::MemoryFrontier::cluster()),
             WorkerRole::All,
@@ -396,7 +396,7 @@ mod tests {
         let hits = Arc::new(Hits(AtomicU64::new(0)));
         let frontier = Arc::new(crawl4rs_control::MemoryFrontier::cluster());
         let dir = tempfile::tempdir().unwrap().keep();
-        let jobs = crawl4rs_control::SqliteJobs::open(dir.join("jobs.sqlite")).unwrap();
+        let jobs = crawl4rs_control::PostgresJobs::test_fixture().await;
         let blobs = crawl4rs_control::DirBlob::open(dir.join("objects")).unwrap();
         let mut service = CrawlService::new(
             Arc::new(Crawler::from_pipeline(pipeline())),
@@ -444,7 +444,7 @@ mod tests {
     async fn one_page_waits_until_a_fetch_replica_drains_it() {
         let frontier = Arc::new(crawl4rs_control::MemoryFrontier::cluster());
         let dir = tempfile::tempdir().unwrap().keep();
-        let jobs = crawl4rs_control::SqliteJobs::open(dir.join("jobs.sqlite")).unwrap();
+        let jobs = crawl4rs_control::PostgresJobs::test_fixture().await;
         let blobs = crawl4rs_control::DirBlob::open(dir.join("objects")).unwrap();
         let service = Arc::new(CrawlService::new(
             Arc::new(Crawler::from_pipeline(pipeline())),
@@ -511,7 +511,7 @@ mod tests {
         let frontier = Arc::new(crawl4rs_control::MemoryFrontier::cluster());
         let service = Arc::new(CrawlService::new(
             Arc::new(Crawler::from_pipeline(pipeline_over(site.clone()))),
-            Arc::new(crawl4rs_control::SqliteJobs::open(dir.path().join("jobs.sqlite")).unwrap()),
+            Arc::new(crawl4rs_control::PostgresJobs::test_fixture().await),
             Arc::new(crawl4rs_control::DirBlob::open(dir.path().join("objects")).unwrap()),
             frontier.clone(),
             WorkerRole::Http,
@@ -577,8 +577,7 @@ mod tests {
     #[tokio::test]
     async fn a_slow_origin_does_not_hold_back_other_origins() {
         let dir = tempfile::tempdir().unwrap();
-        let jobs =
-            Arc::new(crawl4rs_control::SqliteJobs::open(dir.path().join("jobs.sqlite")).unwrap());
+        let jobs = Arc::new(crawl4rs_control::PostgresJobs::test_fixture().await);
         let blobs = Arc::new(crawl4rs_control::DirBlob::open(dir.path().join("objects")).unwrap());
         let fetch = Arc::new(SlowOnePage {
             slow: std::time::Duration::from_secs(8),
@@ -675,8 +674,7 @@ mod tests {
     async fn http_worker_does_not_handoff_a_challenge_to_the_browser_lane() {
         let frontier = Arc::new(crawl4rs_control::MemoryFrontier::cluster());
         let dir = tempfile::tempdir().unwrap();
-        let jobs =
-            Arc::new(crawl4rs_control::SqliteJobs::open(dir.path().join("jobs.sqlite")).unwrap());
+        let jobs = Arc::new(crawl4rs_control::PostgresJobs::test_fixture().await);
         let blobs = Arc::new(crawl4rs_control::DirBlob::open(dir.path().join("objects")).unwrap());
         let challenge = Arc::new(FixedFetch {
             body: b"<html><body>Pardon Our Interruption</body></html>",
@@ -729,7 +727,7 @@ mod tests {
     #[tokio::test]
     async fn crawl_keeps_webhook_url_and_finishes_without_worker_delivery() {
         let dir = tempfile::tempdir().unwrap();
-        let jobs = crawl4rs_control::SqliteJobs::open(dir.path().join("jobs.sqlite")).unwrap();
+        let jobs = crawl4rs_control::PostgresJobs::test_fixture().await;
         let blobs = crawl4rs_control::DirBlob::open(dir.path().join("objects")).unwrap();
         let service = Arc::new(CrawlService::new(
             Arc::new(Crawler::from_pipeline(pipeline())),
@@ -878,9 +876,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let service = Arc::new(CrawlService::new(
                 Arc::new(Crawler::from_pipeline(pipeline)),
-                Arc::new(
-                    crawl4rs_control::SqliteJobs::open(dir.path().join("jobs.sqlite")).unwrap(),
-                ),
+                Arc::new(crawl4rs_control::PostgresJobs::test_fixture().await),
                 Arc::new(crawl4rs_control::DirBlob::open(dir.path().join("objects")).unwrap()),
                 Arc::new(crawl4rs_control::MemoryFrontier::cluster()),
                 WorkerRole::Http,
@@ -1038,7 +1034,7 @@ mod tests {
     ) {
         let hits = Arc::new(Hits(AtomicU64::new(0)));
         let dir = tempfile::tempdir().unwrap().keep();
-        let jobs = crawl4rs_control::SqliteJobs::open(dir.join("jobs.sqlite")).unwrap();
+        let jobs = crawl4rs_control::PostgresJobs::test_fixture().await;
         let blobs = crawl4rs_control::DirBlob::open(dir.join("objects")).unwrap();
         let mut service = CrawlService::new(
             Arc::new(Crawler::from_pipeline(pipeline_over(fetch))),
@@ -1158,7 +1154,7 @@ mod tests {
     #[tokio::test]
     async fn a_restart_fails_the_crawls_it_cannot_resume() {
         let dir = tempfile::tempdir().unwrap().keep();
-        let jobs = crawl4rs_control::SqliteJobs::open(dir.join("jobs.sqlite")).unwrap();
+        let jobs = crawl4rs_control::PostgresJobs::test_fixture().await;
         let blobs = crawl4rs_control::DirBlob::open(dir.join("objects")).unwrap();
         let service = Arc::new(CrawlService::new(
             Arc::new(Crawler::from_pipeline(pipeline())),
@@ -1209,9 +1205,7 @@ mod tests {
                 Ok(())
             }
         }
-        let directory = tempfile::tempdir().unwrap();
-        let jobs =
-            crawl4rs_control::SqliteJobs::open(directory.path().join("jobs.sqlite")).unwrap();
+        let jobs = crawl4rs_control::PostgresJobs::test_fixture().await;
         let service = CrawlService::new(
             Arc::new(Crawler::from_pipeline(pipeline())),
             Arc::new(jobs),

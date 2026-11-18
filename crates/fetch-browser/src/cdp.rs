@@ -8,19 +8,17 @@ use crawl4rs_core::{
     BrowserConfig, BrowserKind, CrawlError, FetchRequest, FetchedPage, VirtualScrollConfig,
 };
 use crawl4rs_core::{NetworkLease, SharedNetworkPolicy};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::TcpStream;
 use tokio::process::{Child, Command};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
-use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
+use tokio_tungstenite::connect_async;
+use tokio_tungstenite::tungstenite::{Error as WebSocketError, Message};
 
 const BLOCK_STREAMING_TRANSPORTS: &str = "for (const key of ['WebSocket','WebTransport','RTCPeerConnection','EventSource']) { Object.defineProperty(globalThis,key,{value:class { constructor() { throw new Error('Streaming transports are disabled by crawler policy'); } },writable:false,configurable:false}); }";
 
@@ -29,22 +27,7 @@ const BLOCK_PERSISTENT_WORKERS: &str = "for(const key of ['SharedWorker']){Objec
 const BLOCK_NESTED_WORKERS: &str = "Object.defineProperty(globalThis,'Worker',{value:class{constructor(){throw new Error('Nested workers disabled by crawler policy')}},writable:false,configurable:false});";
 
 pub fn find_browser() -> Option<PathBuf> {
-    let names = [
-        "chromium",
-        "chromium-browser",
-        "google-chrome",
-        "google-chrome-stable",
-    ];
-    let path = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path) {
-        for name in names {
-            let candidate = dir.join(name);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    None
+    crawl4rs_fetch_uring::find_chromium_on_path().ok().flatten()
 }
 
 pub struct CdpFactory;
@@ -66,19 +49,18 @@ impl BrowserFactory for CdpFactory {
                 "signed browser transport forbids TLS bypass and custom browser flags",
             ));
         }
-        let binary = find_browser()
+        let binary = crawl4rs_fetch_uring::find_chromium_on_path()?
             .ok_or_else(|| CrawlError::fetch("chromium not found on PATH; use fetch_mode=http"))?;
-        let port = free_port().await?;
+        let port = crawl4rs_fetch_uring::ephemeral_loopback_port().map_err(CrawlError::Io)?;
         let profile = cfg
             .user_data_dir
             .as_ref()
             .map(PathBuf::from)
             .unwrap_or_else(|| std::env::temp_dir().join(format!("crawl4rs-chrome-{port}")));
-        let profile_dir = profile.clone();
-        tokio::task::spawn_blocking(move || std::fs::create_dir_all(profile_dir))
+        crawl4rs_fetch_uring::create_browser_profile(profile.clone())
             .await
-            .map_err(|err| CrawlError::fetch(format!("chrome profile: {err}")))?
             .map_err(|err| CrawlError::fetch(format!("chrome profile: {err}")))?;
+        let (stderr, child_stderr) = std::io::pipe()?;
         let mut cmd = Command::new(&binary);
         // Chromium executes untrusted website content. Never inherit AWS credentials,
         // signer bearer tokens, database credentials, or loader/proxy overrides.
@@ -106,7 +88,8 @@ impl BrowserFactory for CdpFactory {
             .arg(format!("--user-agent={}", cfg.user_agent))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped());
+            .stderr(Stdio::from(child_stderr))
+            .kill_on_drop(true);
         // Select the same HTTP/1 transport before navigation for every guarded
         // browser. This is never a per-site fallback after an access decision.
         cmd.arg("--disable-http2").arg("--disable-quic");
@@ -134,12 +117,14 @@ impl BrowserFactory for CdpFactory {
         for arg in &cfg.extra_args {
             cmd.arg(arg);
         }
-        let mut child = cmd
+        let child = cmd
             .spawn()
             .map_err(|err| CrawlError::fetch(format!("spawn chromium: {err}")))?;
-        let stderr = child.stderr.take();
-        wait_devtools(stderr, port).await?;
-        let browser_ws = browser_websocket(port).await?;
+        // The Command retains its configured stderr descriptor for future spawns.
+        drop(cmd);
+        let advertised =
+            crawl4rs_fetch_uring::browser_devtools_advertisement(stderr.into()).await?;
+        let browser_ws = devtools_endpoint(&advertised, port)?.to_string();
         let (wire, _) = connect_async(&browser_ws)
             .await
             .map_err(|err| CrawlError::fetch(format!("cdp websocket: {err}")))?;
@@ -1061,6 +1046,22 @@ struct PausedDocument {
     status: u16,
     headers: Vec<(String, String)>,
 }
+trait CdpWire:
+    Stream<Item = Result<Message, WebSocketError>>
+    + Sink<Message, Error = WebSocketError>
+    + Send
+    + Unpin
+{
+}
+
+impl<T> CdpWire for T where
+    T: Stream<Item = Result<Message, WebSocketError>>
+        + Sink<Message, Error = WebSocketError>
+        + Send
+        + Unpin
+{
+}
+
 struct PolicySocket {
     primary_session: Option<String>,
     text_mode: bool,
@@ -1068,7 +1069,7 @@ struct PolicySocket {
     signing: Option<crawl4rs_core::request_signing::SigningContext>,
     signals: crawl4rs_core::ContentSignals,
     bodies: HashMap<i64, PausedDocument>,
-    wire: WebSocketStream<MaybeTlsStream<TcpStream>>,
+    wire: Box<dyn CdpWire>,
     policy: Option<SharedNetworkPolicy>,
     identity: String,
     tx: mpsc::Sender<AuthorizedRequest>,
@@ -1118,7 +1119,7 @@ impl PolicySocket {
         }
         Ok(false)
     }
-    fn new(wire: WebSocketStream<MaybeTlsStream<TcpStream>>) -> Self {
+    fn new(wire: impl CdpWire + 'static) -> Self {
         let (tx, rx) = mpsc::channel(128);
         Self {
             primary_session: None,
@@ -1127,7 +1128,7 @@ impl PolicySocket {
             signing: None,
             signals: Default::default(),
             bodies: HashMap::new(),
-            wire,
+            wire: Box::new(wire),
             policy: None,
             identity: String::new(),
             tx,
@@ -1834,136 +1835,24 @@ fn decode_data(value: &Value) -> Option<Vec<u8>> {
     base64::engine::general_purpose::STANDARD.decode(data).ok()
 }
 
-async fn free_port() -> Result<u16, CrawlError> {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .map_err(|err| CrawlError::Io(err))?;
-    let port = listener
-        .local_addr()
-        .map_err(|err| CrawlError::Io(err))?
-        .port();
-    drop(listener);
-    Ok(port)
-}
-
-async fn wait_devtools(
-    stderr: Option<tokio::process::ChildStderr>,
-    port: u16,
-) -> Result<(), CrawlError> {
-    let Some(stderr) = stderr else {
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        return Ok(());
-    };
-    let mut lines = BufReader::new(stderr).lines();
-    let result = timeout(Duration::from_secs(8), async {
-        while let Ok(Some(line)) = lines.next_line().await {
-            if line.contains("DevTools listening") {
-                return Ok(());
-            }
-        }
-        Err(CrawlError::fetch("chromium exited before DevTools"))
-    })
-    .await;
-    match result {
-        Ok(inner) => inner,
-        Err(_) => {
-            let _ = port;
-            Ok(())
-        }
+fn devtools_endpoint(advertised: &str, port: u16) -> Result<url::Url, CrawlError> {
+    let endpoint = url::Url::parse(advertised)
+        .map_err(|err| CrawlError::fetch(format!("invalid Chromium DevTools endpoint: {err}")))?;
+    if endpoint.scheme() != "ws"
+        || endpoint.host_str() != Some("127.0.0.1")
+        || endpoint.port() != Some(port)
+        || !endpoint.username().is_empty()
+        || endpoint.password().is_some()
+        || endpoint.query().is_some()
+        || endpoint.fragment().is_some()
+        || endpoint
+            .path()
+            .strip_prefix("/devtools/browser/")
+            .is_none_or(str::is_empty)
+    {
+        return Err(CrawlError::fetch("unexpected Chromium DevTools endpoint"));
     }
-}
-
-async fn browser_websocket(port: u16) -> Result<String, CrawlError> {
-    let text = devtools_get(port, "/json/version").await?;
-    let json_start = text
-        .find('{')
-        .ok_or_else(|| CrawlError::fetch(format!("devtools version: {text}")))?;
-    let value: Value = serde_json::from_str(&text[json_start..])
-        .map_err(|err| CrawlError::fetch(format!("devtools json: {err}")))?;
-    value["webSocketDebuggerUrl"]
-        .as_str()
-        .map(|s| s.to_string())
-        .ok_or_else(|| CrawlError::fetch("missing browser webSocketDebuggerUrl"))
-}
-
-async fn devtools_get(port: u16, path: &str) -> Result<String, CrawlError> {
-    let mut last = CrawlError::fetch("devtools http closed");
-    for _ in 0..25 {
-        match read_devtools(port, path).await {
-            Ok(body) => return Ok(body),
-            Err(err) => {
-                last = err;
-                tokio::time::sleep(Duration::from_millis(40)).await;
-            }
-        }
-    }
-    Err(last)
-}
-
-/// Chrome answers `/json/version` with `Content-Length` and then leaves the
-/// socket open. Reading until EOF never returns.
-async fn read_devtools(port: u16, path: &str) -> Result<String, CrawlError> {
-    let mut stream = timeout(
-        Duration::from_secs(2),
-        TcpStream::connect(format!("127.0.0.1:{port}")),
-    )
-    .await
-    .map_err(|_| CrawlError::fetch("devtools http timeout"))?
-    .map_err(|err| CrawlError::fetch(format!("devtools http: {err}")))?;
-    let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
-    stream
-        .write_all(req.as_bytes())
-        .await
-        .map_err(|err| CrawlError::Io(err))?;
-    let mut buf = Vec::new();
-    let mut tmp = [0u8; 4096];
-    let split = loop {
-        let n = timeout(Duration::from_secs(2), stream.read(&mut tmp))
-            .await
-            .map_err(|_| CrawlError::fetch("devtools http timeout"))?
-            .map_err(|err| CrawlError::Io(err))?;
-        if n == 0 {
-            return Err(CrawlError::fetch("devtools http closed"));
-        }
-        buf.extend_from_slice(&tmp[..n]);
-        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            break pos;
-        }
-        if buf.len() > 64 * 1024 {
-            return Err(CrawlError::fetch("devtools http header too large"));
-        }
-    };
-    let head = String::from_utf8_lossy(&buf[..split]);
-    let status_ok = head
-        .lines()
-        .next()
-        .is_some_and(|line| line.contains(" 200 "));
-    if !status_ok {
-        return Err(CrawlError::fetch(format!("devtools http: {head}")));
-    }
-    let length = head.lines().find_map(|line| {
-        let (name, value) = line.split_once(':')?;
-        if name.eq_ignore_ascii_case("content-length") {
-            value.trim().parse::<usize>().ok()
-        } else {
-            None
-        }
-    });
-    let mut body = buf[split + 4..].to_vec();
-    if let Some(length) = length {
-        while body.len() < length {
-            let n = timeout(Duration::from_secs(2), stream.read(&mut tmp))
-                .await
-                .map_err(|_| CrawlError::fetch("devtools http timeout"))?
-                .map_err(|err| CrawlError::Io(err))?;
-            if n == 0 {
-                break;
-            }
-            body.extend_from_slice(&tmp[..n]);
-        }
-        body.truncate(length);
-    }
-    Ok(String::from_utf8_lossy(&body).into_owned())
+    Ok(endpoint)
 }
 
 #[cfg(test)]
@@ -2084,6 +1973,8 @@ mod policy_tests {
     use super::*;
     use crawl4rs_core::NetworkPolicy;
     use std::sync::Arc;
+    use tokio::net::TcpStream;
+    use tokio_tungstenite::WebSocketStream;
     struct Policy {
         denied: bool,
         unavailable: bool,

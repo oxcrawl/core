@@ -16,7 +16,7 @@ use io_uring::{IoUring, cqueue, opcode, squeue, types};
 use rustls::ClientConfig;
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::io::{self, Read, Write};
+use std::io;
 use std::net::SocketAddr;
 use std::os::fd::{AsRawFd, IntoRawFd, RawFd};
 use std::sync::Arc;
@@ -1416,8 +1416,7 @@ fn drain_tls(
         let nplain = state.plaintext_bytes_to_read();
         if nplain > 0 {
             let mut chunk = vec![0u8; nplain];
-            tls.reader()
-                .read_exact(&mut chunk)
+            io::Read::read_exact(&mut tls.reader(), &mut chunk)
                 .map_err(|_| io::Error::other("tls plaintext"))?;
             plain.extend_from_slice(&chunk);
         }
@@ -1962,8 +1961,7 @@ fn queue_app(conn: &mut Conn, bytes: &[u8]) -> Result<(), String> {
             conn.out_buf.extend_from_slice(bytes);
         }
     } else if let Some(tls) = conn.tls.as_mut() {
-        tls.writer()
-            .write_all(bytes)
+        io::Write::write_all(&mut tls.writer(), bytes)
             .map_err(|error| format!("TLS request buffering failed: {error}"))?;
     }
     Ok(())

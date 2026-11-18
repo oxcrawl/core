@@ -32,11 +32,11 @@ pub struct RingHttpIngress {
     workers: Vec<thread::JoinHandle<()>>,
 }
 
-fn create_ring() -> io::Result<IoUring> {
-    let ring = IoUring::new(16)?;
+pub(crate) fn create_ring(entries: u32, extra: &[u8]) -> io::Result<IoUring> {
+    let ring = IoUring::new(entries)?;
     let mut probe = Probe::new();
     ring.submitter().register_probe(&mut probe)?;
-    for code in [
+    let required = [
         opcode::Socket::CODE,
         opcode::Bind::CODE,
         opcode::Listen::CODE,
@@ -45,11 +45,12 @@ fn create_ring() -> io::Result<IoUring> {
         opcode::Send::CODE,
         opcode::LinkTimeout::CODE,
         opcode::Close::CODE,
-    ] {
+    ];
+    for &code in required.iter().chain(extra) {
         if !probe.is_supported(code) {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "signer ingress requires socket/bind/listen/accept/recv/send/link-timeout/close io_uring support",
+                format!("HTTP ingress requires io_uring opcode {code}"),
             ));
         }
     }
@@ -267,39 +268,56 @@ fn worker(
     }
 }
 
+pub(crate) fn open_listener(
+    ring: &mut IoUring,
+    address: SocketAddr,
+    backlog: i32,
+) -> io::Result<OwnedFd> {
+    let fd = operation(
+        ring,
+        opcode::Socket::new(
+            if address.is_ipv4() {
+                libc::AF_INET
+            } else {
+                libc::AF_INET6
+            },
+            libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
+            0,
+        )
+        .build(),
+    )?;
+    let listener = unsafe { OwnedFd::from_raw_fd(fd) };
+    // Socket configuration only: payloads, bind/listen and completions stay on
+    // the ring. Both listener generations need this for bounded hot replacement.
+    socket2::SockRef::from(&listener).set_reuse_address(true)?;
+    let address = SockAddr::from(address);
+    operation(
+        ring,
+        opcode::Bind::new(types::Fd(fd), address.as_ptr().cast(), address.len()).build(),
+    )?;
+    operation(ring, opcode::Listen::new(types::Fd(fd), backlog).build())?;
+    Ok(listener)
+}
+
+/// Ask the kernel for an ephemeral loopback port, then release it for a child process.
+pub fn ephemeral_loopback_port() -> io::Result<u16> {
+    let mut ring = create_ring(16, &[])?;
+    let address = SocketAddr::from(([127, 0, 0, 1], 0));
+    let listener = open_listener(&mut ring, address, 1)?;
+    socket2::SockRef::from(&listener)
+        .local_addr()?
+        .as_socket()
+        .map(|address| address.port())
+        .ok_or_else(|| io::Error::other("loopback listener is not an IP socket"))
+}
+
 impl RingHttpIngress {
     /// Creates all rings and probes capabilities before listening. No backend fallback.
     pub fn start(address: SocketAddr) -> io::Result<Self> {
         let mut rings = (0..CONNECTIONS)
-            .map(|_| create_ring())
+            .map(|_| create_ring(16, &[]))
             .collect::<io::Result<Vec<_>>>()?;
-        let ring = &mut rings[0];
-        let fd = operation(
-            ring,
-            opcode::Socket::new(
-                if address.is_ipv4() {
-                    libc::AF_INET
-                } else {
-                    libc::AF_INET6
-                },
-                libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
-                0,
-            )
-            .build(),
-        )?;
-        let listener = Arc::new(unsafe { OwnedFd::from_raw_fd(fd) });
-        // Socket configuration only: payloads, bind/listen and completions stay on
-        // the ring. Both listener generations need this for bounded hot replacement.
-        socket2::SockRef::from(listener.as_ref()).set_reuse_address(true)?;
-        let address = SockAddr::from(address);
-        operation(
-            ring,
-            opcode::Bind::new(types::Fd(fd), address.as_ptr().cast(), address.len()).build(),
-        )?;
-        operation(
-            ring,
-            opcode::Listen::new(types::Fd(fd), CONNECTIONS as i32).build(),
-        )?;
+        let listener = Arc::new(open_listener(&mut rings[0], address, CONNECTIONS as i32)?);
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, requests) = async_mpsc::channel(CONNECTIONS);
         let mut workers = Vec::new();

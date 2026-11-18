@@ -90,11 +90,21 @@ async fn main() {
         let engine = crawl4rs::UringEngine::start(1, *sqpoll)
             .await
             .expect("io_uring probe");
+        let role = process_role_from_env();
+        let browser_startup_probed =
+            role != ProcessRole::Admit && configured_worker_role(role) != WorkerRole::Http;
+        if browser_startup_probed {
+            crawl4rs::probe_browser_startup().expect("Chromium startup io_uring probe");
+        }
+        crawl4rs_server::probe_worker_ingress(&engine)
+            .await
+            .expect("worker HTTP ingress io_uring probe");
+        let capabilities = engine.capabilities().to_vec();
+        engine.shutdown().await.expect("ring shutdown");
         println!(
             "{}",
-            serde_json::json!({"scope": "ring capability probe only", "memory_sampler_ready": true, "memory_sampling_backend": "io_uring", "io_policy_scope": "core_owned_io", "third_party_io_certified": false, "capabilities": engine.capabilities(), "strict_process_ready": crawl4rs::validate_io_policy("strict").is_ok()})
+            serde_json::json!({"scope": "ring capability probe only", "memory_sampler_ready": true, "memory_sampling_backend": "io_uring", "worker_ingress_roundtrip": true, "browser_startup_probed": browser_startup_probed, "io_policy_scope": "core_owned_io", "third_party_io_certified": false, "capabilities": capabilities, "strict_process_ready": crawl4rs::validate_io_policy("strict").is_ok()})
         );
-        engine.shutdown().await.expect("ring shutdown");
         return;
     }
     if let Cmd::ProbeSigning = &command {
@@ -182,22 +192,12 @@ async fn main() {
     let plane = Plane::open(&data).await.expect("control plane");
     let distributed = plane.frontier.is_distributed();
     // A role split only works when every replica sees the same durable
-    // frontier. Refuse the deceptively-successful SQLite/Memory setup rather
-    // than starting an admit-only or fetch-only pod that cannot make progress.
+    // frontier. Require a shared frontier before starting an admit-only or fetch-only pod.
     if role != ProcessRole::All && !distributed {
         eprintln!("OXCRAWL_ROLE={role:?} requires OXCRAWL_TIKV_PD so replicas share the frontier");
         std::process::exit(2);
     }
-    let worker_role = if role == ProcessRole::Fetch
-        && env("WORKER_ROLE")
-            .ok()
-            .filter(|value| !value.is_empty())
-            .is_none()
-    {
-        WorkerRole::Http
-    } else {
-        worker_role_from_env()
-    };
+    let worker_role = configured_worker_role(role);
     let crawler = if role == ProcessRole::Admit && distributed {
         // Admission validates names through the same mandatory DNS ring authority.
         let probe = crawl4rs::UringEngine::start(1, false)
@@ -284,7 +284,7 @@ async fn main() {
         }
     }
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-    tokio::spawn(watch_shutdown(shutdown_tx));
+    tokio::spawn(watch_shutdown(shutdown_tx.clone()));
     let anchor = match env("AUDIT_ANCHOR").as_deref() {
         Ok("1") => Some(crawl4rs_server::spawn_audit_anchor(
             service.jobs.clone(),
@@ -318,6 +318,7 @@ async fn main() {
         };
         serve(&bind, state, shutdown_rx).await
     };
+    let _ = shutdown_tx.send(true);
     if let Some(drain) = drain {
         let _ = drain.await;
     }
@@ -366,6 +367,19 @@ async fn watch_shutdown(tx: tokio::sync::watch::Sender<bool>) {
         }
     }
     let _ = tx.send(true);
+}
+
+fn configured_worker_role(role: ProcessRole) -> WorkerRole {
+    if role == ProcessRole::Fetch
+        && env("WORKER_ROLE")
+            .ok()
+            .filter(|value| !value.is_empty())
+            .is_none()
+    {
+        WorkerRole::Http
+    } else {
+        worker_role_from_env()
+    }
 }
 
 fn is_loopback(bind: &str) -> bool {

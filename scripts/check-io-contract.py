@@ -16,12 +16,21 @@ import subprocess
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 RULES = {
     "sync-fs": r"\bstd\s*::\s*fs\b|\buse\s+std\s*::\s*io\s*::[^;]*(?:BufReader|Write|Read|Seek)",
+    "raw-file-payload": r"\blibc\s*::\s*(?:pread(?:64|v2?)?|pwrite(?:64|v2?)?|splice|vmsplice|ftruncate(?:64)?|f(?:data)?sync)\s*\(",
     "tokio-net": r"\btokio\s*::\s*net\b|\bconnect_async\s*\(",
     "blocking-io-adapter": r"\bspawn_blocking\s*\(",
     "unbounded": r"\bunbounded(?:_channel)?\s*\(",
     "system-dns": r"\bto_socket_addrs\s*\(",
     "default-http": r"\bHttpsConnectorBuilder\b|\bhyper_rustls\s*::\s*HttpsConnectorBuilder\b|\bAmazonS3Builder\b|\bTransactionClient\s*::\s*new\b",
     "sqlite": r"\brusqlite\b",
+}
+
+
+# These exact closures only start or join the ring threads. Keep them in the
+# raw regression baseline and never classify added occurrences as lifecycle.
+RING_LIFECYCLE = {
+    "crates/fetch-uring/src/engine.rs|blocking-io-adapter|tokio::task::spawn_blocking(move || Self::spawn(shards, sqpoll))": 1,
+    "crates/fetch-uring/src/engine.rs|blocking-io-adapter|tokio::task::spawn_blocking(move || drop(shards))": 1,
 }
 
 
@@ -131,12 +140,14 @@ def main():
         return 1
     findings = scan()
     owned, external = classify_findings(findings, exclusions)
+    owned, lifecycle = classify_findings(owned, RING_LIFECYCLE)
     if args.report:
         print(json.dumps(findings, indent=2))
         return 0
     if args.classified_report:
         print(json.dumps({"scope": contract["scope"], "owned_findings": owned,
                           "excluded_dependency_findings": external,
+                          "permitted_ring_lifecycle": lifecycle,
                           "owned_transport_gaps": contract["unmigrated_transports"],
                           "external_dependencies": contract["external_dependencies"]}, indent=2))
         return 0
@@ -186,7 +197,7 @@ def main():
             print(f"  {gap}", file=sys.stderr)
         return 1
     label = "Strict core-owned I/O source gate passed" if args.strict else "I/O regression gate passed (scope: core_owned_io)"
-    print(f"{label}; {sum(owned.values())} owned source findings remain; {sum(external.values())} dependency call-site findings excluded. Third-party I/O is outside the audit scope.")
+    print(f"{label}; {sum(owned.values())} owned source findings remain; {sum(external.values())} dependency call-site findings excluded; {sum(lifecycle.values())} ring lifecycle call sites. Third-party I/O is outside the audit scope.")
     return 0
 
 
