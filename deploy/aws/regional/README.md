@@ -155,7 +155,7 @@ python3 scripts/check-production-deps.py
 python3 scripts/check-io-contract.py
 bash scripts/test-regional-tikv.sh
 bash scripts/trace-fetch-io.sh
-cargo test --workspace --locked --lib --bins --tests
+bash scripts/test-local-postgres.sh cargo test --workspace --locked --lib --bins --tests
 terraform -chdir=deploy/aws/regional test
 terraform -chdir=deploy/aws/global-routing test
 ```
@@ -164,10 +164,10 @@ The TiKV script uses digest-pinned disposable local containers on dynamically
 allocated loopback ports, runs the fencing/contract tests serially and removes
 the fixture. It never uses a production PD environment variable.
 
-`python3 scripts/check-io-contract.py --strict` currently **must fail**. It is a
-release blocker, not a test to skip. The migration regression check also rejects
-increasing the allowance relative to the PR base. The release worker dependency
-check runs separately from tests, which explicitly enable local adapters.
+`python3 scripts/check-io-contract.py --strict` checks the source contract.
+The migration regression check rejects increases to the baseline relative to
+the PR base. Run the mandatory ring probes in the target container before
+release. The production dependency check runs separately from local fixtures.
 
 Request bodies and non-GET methods negotiate HTTP/1.1 on the same io_uring
 backend, with a separate connection pool; forced h2 prior-knowledge uploads are

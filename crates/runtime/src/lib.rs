@@ -5,7 +5,7 @@
 use async_trait::async_trait;
 use crawl4rs_extract::StrategyExtractor;
 use crawl4rs_fetch_browser::{BrowserFetcher, BrowserPool, CdpFactory};
-pub use crawl4rs_fetch_uring::UringEngine;
+pub use crawl4rs_fetch_uring::{UringEngine, probe_browser_startup};
 use crawl4rs_html::HtmlProcessor;
 use crawl4rs_observe::AdaptiveMemory;
 use crawl4rs_schedule::{RobotsCache, TokenLimiter, adaptive_crawl, deep_crawl};
@@ -176,6 +176,7 @@ impl Crawler {
         };
         let (browser, browser_pool): (Arc<dyn Fetcher>, Option<Arc<BrowserPool>>) =
             if opts.local_browser {
+                crawl4rs_fetch_uring::probe_browser_startup()?;
                 let pool = BrowserPool::new(Arc::new(CdpFactory));
                 (Arc::new(BrowserFetcher::new(Arc::clone(&pool))), Some(pool))
             } else {
@@ -282,32 +283,69 @@ impl Crawler {
         }))
     }
 
-    pub async fn signing_directory(&self)->Result<(String,Vec<(String,String)>),CrawlError> {
-        let signer=self.request_signer.as_ref().ok_or_else(||CrawlError::fetch("signing unavailable"))?;
-        let created=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|_|CrawlError::fetch("invalid signing clock"))?.as_secs();
-        type DirectoryCache=Option<(String,u64,(String,Vec<(String,String)>))>;
-        static CACHE:std::sync::OnceLock<tokio::sync::Mutex<DirectoryCache>>=std::sync::OnceLock::new();
-        let cache_key=format!("{}:{:?}",signer.identity(),signer.public_key());
+    pub async fn signing_directory(&self) -> Result<(String, Vec<(String, String)>), CrawlError> {
+        let signer = self
+            .request_signer
+            .as_ref()
+            .ok_or_else(|| CrawlError::fetch("signing unavailable"))?;
+        let created = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| CrawlError::fetch("invalid signing clock"))?
+            .as_secs();
+        type DirectoryCache = Option<(String, u64, (String, Vec<(String, String)>))>;
+        static CACHE: std::sync::OnceLock<tokio::sync::Mutex<DirectoryCache>> =
+            std::sync::OnceLock::new();
+        let cache_key = format!("{}:{:?}", signer.identity(), signer.public_key());
         // One bounded metadata signature in flight; concurrent directory lookups share it.
-        let mut cache=CACHE.get_or_init(||tokio::sync::Mutex::new(None)).lock().await;
-        if let Some((key,until,value))=&*cache {if *key==cache_key && *until>created {return Ok(value.clone());}}
+        let mut cache = CACHE
+            .get_or_init(|| tokio::sync::Mutex::new(None))
+            .lock()
+            .await;
+        if let Some((key, until, value)) = &*cache {
+            if *key == cache_key && *until > created {
+                return Ok(value.clone());
+            }
+        }
 
-        let identity=signer.identity().to_string();let key=signer.public_key().to_vec();
-        let (body,base,params)=crawl4rs_core::run_cpu(move||{
-            let body=crawl4rs_core::web_bot_auth::directory_body(&key)?;
-            let (base,params)=crawl4rs_core::web_bot_auth::directory_base(&identity,&key,created)?;
-            Ok::<_,CrawlError>((body,base,params))
-        }).await?;
-        let signature=signer.sign_directory(base.as_bytes().to_vec()).await?;
-        let public=signer.public_key().to_vec();
-        let (signature,digest)=crawl4rs_core::run_cpu(move||{
+        let identity = signer.identity().to_string();
+        let key = signer.public_key().to_vec();
+        let (body, base, params) = crawl4rs_core::run_cpu(move || {
+            let body = crawl4rs_core::web_bot_auth::directory_body(&key)?;
+            let (base, params) =
+                crawl4rs_core::web_bot_auth::directory_base(&identity, &key, created)?;
+            Ok::<_, CrawlError>((body, base, params))
+        })
+        .await?;
+        let signature = signer.sign_directory(base.as_bytes().to_vec()).await?;
+        let public = signer.public_key().to_vec();
+        let (signature, digest) = crawl4rs_core::run_cpu(move || {
             use base64::Engine;
-            crawl4rs_core::request_signing::verify_raw_signature(&public,base.as_bytes(),&signature)?;
-            let digest=base.lines().nth(1).and_then(|l|l.strip_prefix("\"content-digest\": ")).ok_or_else(||CrawlError::fetch("invalid directory digest"))?.to_string();
-            Ok::<_,CrawlError>((base64::engine::general_purpose::STANDARD.encode(signature),digest))
-        }).await?;
-        let result=(body,vec![("signature-input".into(),format!("keys={params}")),("signature".into(),format!("keys=:{signature}:")),("content-digest".into(),digest)]);
-        *cache=Some((cache_key,created.saturating_add(30),result.clone()));
+            crawl4rs_core::request_signing::verify_raw_signature(
+                &public,
+                base.as_bytes(),
+                &signature,
+            )?;
+            let digest = base
+                .lines()
+                .nth(1)
+                .and_then(|l| l.strip_prefix("\"content-digest\": "))
+                .ok_or_else(|| CrawlError::fetch("invalid directory digest"))?
+                .to_string();
+            Ok::<_, CrawlError>((
+                base64::engine::general_purpose::STANDARD.encode(signature),
+                digest,
+            ))
+        })
+        .await?;
+        let result = (
+            body,
+            vec![
+                ("signature-input".into(), format!("keys={params}")),
+                ("signature".into(), format!("keys=:{signature}:")),
+                ("content-digest".into(), digest),
+            ],
+        );
+        *cache = Some((cache_key, created.saturating_add(30), result.clone()));
         Ok(result)
     }
 

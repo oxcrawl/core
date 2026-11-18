@@ -7,7 +7,6 @@ use regex::Regex;
 use scraper::{Html, Selector};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
-use std::io::Read;
 
 const ACTION_LIMIT: usize = 50;
 const WAIT_LIMIT_MS: u64 = 60_000;
@@ -849,10 +848,8 @@ fn zip_entry(bytes: &[u8], name: &str) -> Option<String> {
         return None;
     }
     let mut output = String::new();
-    entry
-        .take(DOCUMENT_OUTPUT_LIMIT as u64 + 1)
-        .read_to_string(&mut output)
-        .ok()?;
+    let mut bounded = std::io::Read::take(entry, DOCUMENT_OUTPUT_LIMIT as u64 + 1);
+    std::io::Read::read_to_string(&mut bounded, &mut output).ok()?;
     if output.len() > DOCUMENT_OUTPUT_LIMIT {
         return None;
     }
@@ -1153,32 +1150,20 @@ pub(crate) fn decode_body_prefix(bytes: &[u8], coding: &str) -> Option<Vec<u8>> 
     if bytes.len() > 65536 {
         return None;
     }
-    let mut decoded = Vec::new();
-    match coding.trim() {
-        "gzip" => {
-            let _ = flate2::read::GzDecoder::new(bytes)
-                .take(65536)
-                .read_to_end(&mut decoded);
-        }
-        "deflate" => {
-            let _ = flate2::read::ZlibDecoder::new(bytes)
-                .take(65536)
-                .read_to_end(&mut decoded);
-        }
-        "br" => {
-            let _ = brotli::Decompressor::new(bytes, 4096)
-                .take(65536)
-                .read_to_end(&mut decoded);
-        }
-        "zstd" => {
-            let _ = ruzstd::decoding::StreamingDecoder::new(bytes)
-                .ok()?
-                .take(65536)
-                .read_to_end(&mut decoded);
-        }
-        "" | "identity" => decoded.extend_from_slice(bytes),
-        _ => return None,
+    fn inflate(reader: impl std::io::Read) -> Vec<u8> {
+        let mut decoded = Vec::new();
+        let mut bounded = std::io::Read::take(reader, 65536);
+        let _ = std::io::Read::read_to_end(&mut bounded, &mut decoded);
+        decoded
     }
+    let decoded = match coding.trim() {
+        "gzip" => inflate(flate2::read::GzDecoder::new(bytes)),
+        "deflate" => inflate(flate2::read::ZlibDecoder::new(bytes)),
+        "br" => inflate(brotli::Decompressor::new(bytes, 4096)),
+        "zstd" => inflate(ruzstd::decoding::StreamingDecoder::new(bytes).ok()?),
+        "" | "identity" => bytes.to_vec(),
+        _ => return None,
+    };
     (!decoded.is_empty()).then_some(decoded)
 }
 

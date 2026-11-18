@@ -1,5 +1,5 @@
 use flate2::bufread::{DeflateDecoder, GzDecoder};
-use std::io::{self, Read, Write};
+use std::io;
 
 #[derive(Debug)]
 pub struct DecodeError(pub String);
@@ -20,18 +20,16 @@ pub fn decode_full(encoding: Option<&str>, body: &[u8]) -> Result<Vec<u8>, Decod
     }
     if enc.eq_ignore_ascii_case("gzip") || enc.eq_ignore_ascii_case("x-gzip") {
         let mut out = Vec::new();
-        GzDecoder::new(body)
-            .read_to_end(&mut out)
+        io::Read::read_to_end(&mut GzDecoder::new(body), &mut out)
             .map_err(|err| DecodeError(err.to_string()))?;
         return Ok(out);
     }
     if enc.eq_ignore_ascii_case("deflate") {
         let mut out = Vec::new();
-        DeflateDecoder::new(body)
-            .read_to_end(&mut out)
+        io::Read::read_to_end(&mut DeflateDecoder::new(body), &mut out)
             .or_else(|_| {
                 out.clear();
-                flate2::bufread::ZlibDecoder::new(body).read_to_end(&mut out)
+                io::Read::read_to_end(&mut flate2::bufread::ZlibDecoder::new(body), &mut out)
             })
             .map_err(|err: io::Error| DecodeError(err.to_string()))?;
         return Ok(out);
@@ -39,18 +37,14 @@ pub fn decode_full(encoding: Option<&str>, body: &[u8]) -> Result<Vec<u8>, Decod
     if enc.eq_ignore_ascii_case("br") {
         let mut out = Vec::new();
         let mut reader = brotli::Decompressor::new(body, 4096);
-        reader
-            .read_to_end(&mut out)
-            .map_err(|err| DecodeError(err.to_string()))?;
+        io::Read::read_to_end(&mut reader, &mut out).map_err(|err| DecodeError(err.to_string()))?;
         return Ok(out);
     }
     if enc.eq_ignore_ascii_case("zstd") {
         let mut reader = ruzstd::decoding::StreamingDecoder::new(body)
             .map_err(|err| DecodeError(err.to_string()))?;
         let mut out = Vec::new();
-        reader
-            .read_to_end(&mut out)
-            .map_err(|err| DecodeError(err.to_string()))?;
+        io::Read::read_to_end(&mut reader, &mut out).map_err(|err| DecodeError(err.to_string()))?;
         return Ok(out);
     }
     Ok(body.to_vec())
@@ -113,7 +107,7 @@ impl BrotliDecoder {
     }
 
     pub fn write(&mut self, data: &[u8]) {
-        let _ = self.inner.write_all(data);
+        let _ = io::Write::write_all(&mut self.inner, data);
     }
 
     pub fn output(&self) -> &[u8] {

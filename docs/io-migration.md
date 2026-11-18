@@ -52,22 +52,65 @@ The same distinction applies to direct DNS and URL safety checks around SDKs.
 Strict startup validates the same schema and owned gap list embedded in the
 binary. Unsupported or malformed contracts fail closed. It cannot scan the
 source tree at runtime; release source and dependency gates are still required.
-`probe-io` labels the policy scope and reports third-party I/O as uncertified.
-A successful ring capability probe is not proof of whole-process compliance.
+`probe-io` starts a temporary loopback worker ingress, makes an HTTP request
+using the fetch ring, and waits for both rings to stop before reporting success.
+It checks Chromium startup opcodes when the configured worker role enables the
+browser. The report identifies the policy scope and marks third-party I/O as
+uncertified.
 
-The scope change leaves `scripts/io-debt.json` unchanged. At introduction the
-raw 66 findings split into 60 owned findings and six excluded integration
-findings. These are conservative lexical findings, not 60 individually proven
-payload syscalls. Four owned transport gaps still block strict release:
-server ingress, DNS/public URL screening, direct browser-control I/O, and
-filesystem operations. This change does not migrate those implementations.
+The source contract records zero remaining owned transport gaps. The raw
+regression baseline retains two exact ring startup and shutdown calls that
+use a blocking worker solely for lifecycle synchronization.
+
+Local job and usage storage uses PostgreSQL when the `local` feature is
+enabled. Set `OXCRAWL_LOCAL_POSTGRES` to a DSN for a dedicated development
+database on a Unix socket or loopback IP. The PostgreSQL client manages its
+transport. The regional worker uses TiKV and S3. Existing local SQLite files
+require a separate data import, and application startup leaves those files
+untouched.
+
+For a one-time import, stop local writers and use checkpointed backups of
+`jobs.sqlite` and `billing.sqlite`. The export rejects a nonempty SQLite WAL.
+The SQL stream creates and locks the PostgreSQL tables, checks that they are
+empty, and imports both snapshots in one transaction. Use an explicitly
+selected local PostgreSQL database and a locally configured libpq service:
+
+```sh
+set -o pipefail
+python3 scripts/export-local-postgres.py /backups/jobs.sqlite /backups/billing.sqlite \
+  | psql -X --dbname='service=local_crawl_import'
+```
+
+The import verifies each table's row count before commit and prints the counts
+after commit. Keep the backups and existing objects directory available. The retired cache is disposable
+and lies outside the import.
+
+Run the control and server tests against a disposable PostgreSQL fixture
+with `bash scripts/test-local-postgres.sh`.
 
 ## Release evidence
+
+Use the repository images and a deny-default OCI seccomp baseline to
+rehearse startup, readiness and shutdown against disposable dependencies:
+
+```sh
+podman build -t localhost/core-io-strict:local .
+podman build -f Dockerfile.browser -t localhost/core-browser-io-strict:local .
+bash scripts/test-strict-worker-startup.sh \
+  localhost/core-io-strict:local localhost/core-browser-io-strict:local \
+  /path/to/deny-default-seccomp.json
+```
+
+The harness starts a loopback TiKV fixture and an S3 response stub. Its dummy
+signer configuration is used only to initialize the fetch roles. It runs no
+crawl jobs and terminates each worker with SIGTERM.
 
 Mandatory capabilities must be checked in the actual deployment container.
 Missing capabilities fail startup; no alternative I/O backend is selected.
 Retain source/dependency gates, scoped syscall verification, protocol,
-cancellation, fencing and failover tests before release. Existing fetch-ring
-tracing covers fetch shard payloads only, not every owned I/O path. External
+cancellation, fencing and failover tests before release. Run
+`bash scripts/trace-worker-ingress-io.sh` to check the worker HTTP ingress
+thread during the probe. Fetch-ring tracing covers the outbound fetch shards.
+External
 I/O is excluded from the migration audit, never described as io_uring-certified.
 No 128-replica capacity claim follows from compilation or a small benchmark.

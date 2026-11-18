@@ -17,6 +17,7 @@ crawl4rs-control = { workspace = true }
 crawl4rs-core = { workspace = true }
 crawl4rs-fetch-uring = { workspace = true }
 crawl4rs-wire = { workspace = true }
+hyper-util = { workspace = true, features = ["server-auto", "service"] }
 futures-util = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -26,8 +27,7 @@ uuid = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
-crawl4rs-control = { workspace = true, features = ["local"] }
+crawl4rs-control = { workspace = true, features = ["local", "postgres-test-fixtures"] }
 crawl4rs-extract = { workspace = true }
 crawl4rs-html = { workspace = true }
-rusqlite = { workspace = true }
 tempfile = { workspace = true }

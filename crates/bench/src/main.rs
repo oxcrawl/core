@@ -1,8 +1,9 @@
 //! Compare scalar scans, SIMD scans, gzip, and localhost fetch engines.
 //! `CRAWL4RS_SQPOLL=1` turns on the submission-queue poller for a second uring run.
 
+mod tokio_baseline;
+
 use crawl4rs_core::Fetcher;
-use crawl4rs_fetch_tokio::TokioFetcher;
 use crawl4rs_fetch_uring::UringEngine;
 use crawl4rs_simd::{find_header_end, find_header_end_scalar, isa, xxh3};
 use flate2::Compression;
@@ -10,6 +11,7 @@ use flate2::write::GzEncoder;
 use std::io::Write;
 use std::net::TcpListener;
 use std::time::Instant;
+use tokio_baseline::TokioFetcher;
 
 fn main() {
     println!("isa={:?}", isa());

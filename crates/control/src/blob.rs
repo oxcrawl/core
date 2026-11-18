@@ -20,23 +20,12 @@ pub trait BlobStore: Send + Sync {
 }
 
 #[cfg(any(test, feature = "local"))]
-pub struct DirBlob {
-    root: PathBuf,
-}
+pub struct DirBlob(crawl4rs_fetch_uring::RingLocalObjects);
 
 #[cfg(any(test, feature = "local"))]
 impl DirBlob {
     pub fn open(root: impl Into<PathBuf>) -> std::io::Result<Self> {
-        let root = root.into();
-        std::fs::create_dir_all(&root)?;
-        Ok(Self { root })
-    }
-
-    fn path(&self, key: &str) -> Result<PathBuf, ControlError> {
-        if key.is_empty() || key.contains("..") || key.contains('/') || key.contains('\\') {
-            return Err(ControlError::msg("invalid object key"));
-        }
-        Ok(self.root.join(key))
+        crawl4rs_fetch_uring::RingLocalObjects::open(&root.into()).map(Self)
     }
 }
 
@@ -44,35 +33,15 @@ impl DirBlob {
 #[async_trait]
 impl BlobStore for DirBlob {
     async fn put(&self, key: &str, bytes: &[u8]) -> Result<(), ControlError> {
-        let path = self.path(key)?;
-        let bytes = bytes.to_vec();
-        tokio::task::spawn_blocking(move || std::fs::write(path, bytes))
-            .await
-            .map_err(|err| ControlError::msg(err.to_string()))?
-            .map_err(ControlError::from)
+        Ok(self.0.put(key, bytes).await?)
     }
 
     async fn get(&self, key: &str) -> Result<Option<Vec<u8>>, ControlError> {
-        let path = self.path(key)?;
-        tokio::task::spawn_blocking(move || {
-            if !path.exists() {
-                return Ok(None);
-            }
-            std::fs::read(path).map(Some).map_err(ControlError::from)
-        })
-        .await
-        .map_err(|err| ControlError::msg(err.to_string()))?
+        Ok(self.0.get(key).await?)
     }
 
     async fn delete(&self, key: &str) -> Result<(), ControlError> {
-        let path = self.path(key)?;
-        tokio::task::spawn_blocking(move || match std::fs::remove_file(path) {
-            Ok(()) => Ok(()),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(err) => Err(ControlError::from(err)),
-        })
-        .await
-        .map_err(|err| ControlError::msg(err.to_string()))?
+        Ok(self.0.delete(key).await?)
     }
 }
 
@@ -87,6 +56,15 @@ mod tests {
         blobs.put("abc", b"hello").await.unwrap();
         assert_eq!(blobs.get("abc").await.unwrap().unwrap(), b"hello");
         assert!(blobs.get("missing").await.unwrap().is_none());
+        let replacement = vec![b'x'; 256 * 1024];
+        let (written, observed) = tokio::join!(blobs.put("abc", &replacement), blobs.get("abc"));
+        written.unwrap();
+        let observed = observed.unwrap().unwrap();
+        assert!(observed == b"hello" || observed == replacement);
+        assert_eq!(blobs.get("abc").await.unwrap().unwrap(), replacement);
+        blobs.delete("abc").await.unwrap();
+        blobs.delete("abc").await.unwrap();
+        assert!(blobs.get("abc").await.unwrap().is_none());
         assert!(blobs.put("../etc", b"no").await.is_err());
     }
 }

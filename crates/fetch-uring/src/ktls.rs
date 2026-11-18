@@ -1,9 +1,9 @@
-//! Kernel TLS probe and the userspace splice path used for cache bodies.
+//! Kernel TLS capability probe and offload configuration.
 //!
 //! Secret export from rustls is consumed only after the handshake, and only when
 //! `CRAWL4RS_KTLS=1`. A failed offload leaves the rustls connection in place.
 
-use std::io::{self, ErrorKind};
+use std::io;
 use std::os::fd::RawFd;
 
 pub const SOL_TLS: i32 = 282;
@@ -196,66 +196,9 @@ pub fn offload_aes128_gcm(fd: RawFd, dir: i32, material: &Aes128GcmMaterial) -> 
     }
 }
 
-/// Move `bytes` into `file` through a pipe. `vmsplice` + `splice` keeps the page
-/// cache copy on the kernel side of the pipe when the kernel accepts the buffers.
-pub fn splice_to_file(file: RawFd, bytes: &[u8]) -> io::Result<usize> {
-    if bytes.is_empty() {
-        return Ok(0);
-    }
-    let mut pipes = [0; 2];
-    let rc = unsafe { libc::pipe(pipes.as_mut_ptr()) };
-    if rc != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let result = splice_pipe(pipes[0], pipes[1], file, bytes);
-    unsafe {
-        libc::close(pipes[0]);
-        libc::close(pipes[1]);
-    }
-    result
-}
-
-fn splice_pipe(pipe_r: RawFd, pipe_w: RawFd, file: RawFd, bytes: &[u8]) -> io::Result<usize> {
-    let mut iov = libc::iovec {
-        iov_base: bytes.as_ptr() as *mut libc::c_void,
-        iov_len: bytes.len(),
-    };
-    let n = unsafe { libc::vmsplice(pipe_w, &mut iov, 1, libc::SPLICE_F_MORE) };
-    if n < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let mut moved = 0usize;
-    while moved < n as usize {
-        let rc = unsafe {
-            libc::splice(
-                pipe_r,
-                std::ptr::null_mut(),
-                file,
-                std::ptr::null_mut(),
-                (n as usize - moved) as libc::size_t,
-                libc::SPLICE_F_MOVE | libc::SPLICE_F_MORE,
-            )
-        };
-        if rc < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        if rc == 0 {
-            return Err(io::Error::new(
-                ErrorKind::UnexpectedEof,
-                "splice returned 0",
-            ));
-        }
-        moved += rc as usize;
-    }
-    Ok(moved)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs::File;
-    use std::io::{Read, Seek, SeekFrom, Write};
-    use std::os::fd::AsRawFd;
 
     #[test]
     fn probe_does_not_panic() {
@@ -279,35 +222,5 @@ mod tests {
         if probe() {
             assert_ne!(err.raw_os_error(), Some(libc::ENOPROTOOPT));
         }
-    }
-
-    #[test]
-    fn splice_roundtrip() {
-        let mut file = tempfile_path();
-        let fd = file.as_raw_fd();
-        let payload = b"crawl4rs-splice-body-0123456789";
-        splice_to_file(fd, payload).unwrap();
-        file.seek(SeekFrom::Start(0)).unwrap();
-        let mut got = Vec::new();
-        file.read_to_end(&mut got).unwrap();
-        assert_eq!(got, payload);
-    }
-
-    fn tempfile_path() -> File {
-        let path = std::env::temp_dir().join(format!("crawl4rs-splice-{}", std::process::id()));
-        let file = File::options()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&path)
-            .unwrap();
-        let _ = std::fs::remove_file(path);
-        file
-    }
-
-    #[allow(dead_code)]
-    fn _write(file: &mut File) {
-        let _ = file.write(b"");
     }
 }
