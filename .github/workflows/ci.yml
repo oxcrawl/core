@@ -81,6 +81,8 @@ jobs:
         run: cargo build --workspace --locked --all-targets
       - name: Run unit tests
         run: cargo test --workspace --locked --lib --bins
+      - name: Verify quality benchmark accounting
+        run: python3 -m unittest discover -s crates/bench/quality -p 'test_*.py'
       - name: Verify regional contract and stale-delivery fencing on isolated TiKV
         run: bash scripts/test-regional-tikv.sh
       - name: Trace io_uring memory sampling syscalls

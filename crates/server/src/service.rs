@@ -21,6 +21,7 @@ use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, Semaphore};
+use tracing::Instrument;
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -410,12 +411,18 @@ impl CrawlService {
                 return Ok(AdmitOutcome::Created { crawl_id: id });
             }
             let items = self.seed_items(&id, tenant, &accepted, lane_of(&cfg), 0);
+            for item in &items {
+                tracing::info!(crawl_id = %id, item_id = %item.id, lane = %item.lane,
+                    at_ms = unix_ms(), event = "enqueue_started", "page queue lifecycle");
+            }
             if let Err(err) = self.frontier.enqueue_many(items).await {
                 let _ = self.jobs.set_status(&id, "failed").await;
                 self.emit(&id, "failed", json!({"error": err.to_string()}))
                     .await;
                 return Err(err.to_string());
             }
+            tracing::info!(crawl_id = %id, at_ms = unix_ms(), event = "enqueue_committed",
+                "page queue lifecycle");
             self.kick_frontier();
             self.emit(
                 &id,
@@ -792,7 +799,12 @@ impl CrawlService {
         watch_every: Duration,
         renew_every: Duration,
     ) -> Result<(), String> {
-        let run = self.run_frontier_item(item);
+        tracing::info!(crawl_id = %item.crawl_id, item_id = %item.id, lane = %item.lane,
+            at_ms = unix_ms(), event = "claimed", redelivered = item.redelivered,
+            "page queue lifecycle");
+        let run = self.run_frontier_item(item).instrument(tracing::info_span!(
+            "page_execution", crawl_id = %item.crawl_id, item_id = %item.id, lane = %item.lane
+        ));
         tokio::pin!(run);
         let mut tick =
             tokio::time::interval_at(tokio::time::Instant::now() + watch_every, watch_every);
@@ -891,8 +903,17 @@ impl CrawlService {
             next.lane = "browser".to_string();
             next.redelivered = 0;
             next.page_execution = result.execution.clone();
+            let next_id = next.id.clone();
+            let handoff_started = Instant::now();
+            tracing::info!(crawl_id = %item.crawl_id, item_id = %next_id,
+                from_item_id = %item.id, lane = "browser", at_ms = unix_ms(),
+                event = "enqueue_started", "page queue lifecycle");
             match self.frontier.enqueue(next).await {
                 Ok(()) => {
+                    tracing::info!(crawl_id = %item.crawl_id, item_id = %next_id,
+                        lane = "browser", at_ms = unix_ms(), event = "enqueue_committed",
+                        handoff_ms = handoff_started.elapsed().as_millis() as u64,
+                        "page queue lifecycle");
                     let _ = self.frontier.signal_work("browser").await;
                     self.kick_frontier();
                     if let Err(err) = self.jobs.release_item(&item.crawl_id, &item.id).await {
@@ -1045,15 +1066,17 @@ impl CrawlService {
         // Page visibility is latency-sensitive; terminal-state checks are not.
         // Avoid an extra TiKV round trip on every 50ms page probe. The outer
         // deadline also covers slow storage reads and body hydration.
+        let started = Instant::now();
+        let mut read_us = 0u64;
+        let mut reads = 0u64;
         let waiting = async {
             let mut next_status = tokio::time::Instant::now();
             loop {
-                if let Some(page) = self
-                    .page_bodies(crawl_id, 0, 1, include_html)
-                    .await?
-                    .into_iter()
-                    .next()
-                {
+                let read_started = Instant::now();
+                let pages = self.page_bodies(crawl_id, 0, 1, include_html).await?;
+                read_us = read_us.saturating_add(read_started.elapsed().as_micros() as u64);
+                reads += 1;
+                if let Some(page) = pages.into_iter().next() {
                     return serde_json::from_value(page.body).map_err(|err| err.to_string());
                 }
                 if tokio::time::Instant::now() >= next_status {
@@ -1067,9 +1090,14 @@ impl CrawlService {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         };
-        tokio::time::timeout(timeout, waiting)
+        let outcome = tokio::time::timeout(timeout, waiting)
             .await
-            .map_err(|_| "timed out waiting for a fetch replica".to_string())?
+            .map_err(|_| "timed out waiting for a fetch replica".to_string())
+            .and_then(|result| result);
+        tracing::info!(%crawl_id, reads, completed_read_us = read_us, include_html,
+            elapsed_ms = started.elapsed().as_millis() as u64, success = outcome.is_ok(),
+            "synchronous page result reads");
+        outcome
     }
 
     /// Stores the page of one frontier item. Usage is counted once, even when the item runs twice.
@@ -1083,7 +1111,10 @@ impl CrawlService {
         result: &CrawlResult,
     ) -> Result<(), String> {
         let started = Instant::now();
-        let artifacts = self.store_artifacts(tenant, result).await?;
+        let stored = self.store_artifacts(tenant, result).await;
+        tracing::info!(%crawl_id, %item_id, success = stored.is_ok(),
+            elapsed_ms = started.elapsed().as_millis() as u64, "page artifact writes latency");
+        let artifacts = stored?;
         let bytes: u64 = artifacts.iter().map(|artifact| artifact.bytes).sum();
         let document = PageDocument::from_result(result, artifacts);
         if self

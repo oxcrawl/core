@@ -42,6 +42,42 @@ processing latency`, and `page durable publication latency` by crawl ID.
 These timings must be measured in the deployment environment before claiming
 an end-to-end latency or replica-capacity improvement.
 
+Single-page execution also emits `page phase latency` records for validation and
+robots, memory admission, origin policy and regional budget waits, HTTP, browser
+classification/rendering, parsing and extraction. Worker records inherit the
+`page_execution` span's crawl ID, item ID and lane. `unfinished` means the phase
+exited before its completion marker (including cancellation or an early error),
+not proof of a transport timeout. Phases can be nested; do not sum them as
+disjoint wall-clock time. `page queue lifecycle` logs mark enqueue start,
+successful commit and execution start (`claimed`); correlate the item ID for
+handoffs and the crawl ID for initial batch commits. These timestamps bracket
+queue/dispatch time without adding regional state or changing the protocol.
+Result-read records include completed read count/time even on timeout; artifact
+write records separate object persistence from overall durable publication.
+
+Auto classifies complete, nontruncated HTML on the bounded CPU executor using
+decoded DOM text and executable scripts. Classification builds the DOM in
+geometrically increasing chunks and stops once it establishes enough visible
+text (400 alphanumeric characters, or 120 inside `main`/`article`/`role=main`).
+Only a shell decision requires inspecting the entire document. It considers content after large
+hydration payloads rather than rejecting pages above 32KiB or looking only at
+their first 64KiB. Long visible articles stay on HTTP; data scripts, JSON/PDF,
+non-HTML MIME types and access denials do not trigger browser recovery. Inputs
+above the existing body bound are not classified. Local recovery and distributed
+handoff use the same decision, with at most one upgrade per logical page.
+
+Retries distinguish typed transient transport errors from terminal errors.
+Connection resets/refusals, premature EOF, timeouts, HTTP/2 REFUSED_STREAM and
+incomplete GOAWAY responses can retry within the existing attempt cap. Invalid
+URLs, certificate/protocol failures, policy denials and unclassified errors do
+not retry automatically. Generic `CrawlError::fetch` errors are terminal;
+transport implementations must preserve an I/O error kind or explicitly use
+`CrawlError::Transient` for a known temporary failure. Diagnostic strings never
+choose retry behavior. Waiting and per-dispatch transport timeouts consume the
+shared page deadline, including time spent on a previous worker lane. If a
+retry's known wait cannot fit, return the last error or observed HTTP response;
+retain its Retry-After cooldown for other requests.
+
 Recursive workers enqueue links from a completed page before waiting for seed
 sitemap discovery. The seed stays outstanding and lease-fenced until discovery
 finishes, so parallel child execution cannot finish the crawl prematurely.
@@ -174,6 +210,73 @@ Caller cancellation cannot release worker-owned query buffers or job admission
 until the kernel operations drain. Missing DNS ring capabilities/configuration
 fail startup, including the admit process. The workers are bounded and retained
 for the process lifetime rather than recreated for individual requests.
+
+The 1.5-second DNS deadline starts when the ring job is admitted, including its
+queue wait. Each configured system resolver can retransmit unanswered A/AAAA
+questions once inside its existing time allocation, including a temporary
+SERVFAIL response. A completed family is never
+resent and a partial address set never authorizes a public URL. Negative DNS
+response codes and family-completion/deadline evidence survive the cache and
+dial path; no alternate resolver or I/O backend is selected.
+Cache hits do not occupy ring-job admission. Misses can coalesce behind one
+per-name lookup with at most 256 cache waiters, sharing the original 1.5-second
+deadline; actual ring jobs remain bounded at 64. Cache expiry is still honored.
+
+Robots acquisition permits one retry for typed temporary connection errors.
+The retry uses the same identity, headers and policy admission, and shares a
+single ten-second total budget with redirects. Temporary acquisition failures
+are negatively cached for five seconds; other failures retain the existing
+60-second cache. Confirmed denials, access challenges and Retry-After cooldowns
+are not overridden. Pages remain unavailable until valid robots rules are loaded.
+
+A non-success robots response can add an unconditional denial, never permission:
+only a complete UTF-8 `text/plain` document within the parsing bound, containing
+canonical robots directives and an applicable `Disallow: /` without any applicable
+Allow exception, is accepted as deny-all. This covers explicit publisher denials
+served with HTTP 418. Arbitrary error bodies, truncated rules, HTML, other-agent
+rules and permissive/partial rules remain unavailable. Normal successful robots
+parsing and this restrictive error check run on the bounded CPU executor.
+
+Publisher reservations use an absolute ready time. Time spent waiting for the
+origin mutex consumes the reserved delay instead of starting it again after
+acquiring the mutex. The publisher interval and regional wire admission remain
+binding.
+
+Long publisher waits require an explicit larger `page_timeout_ms` from the caller;
+the default remains 30000. The reliability corpus uses 90000 for Hacker News,
+whose published Crawl-delay is 30 seconds, and 30000 elsewhere. This budget
+profile is recorded per captured page; it is not an automatic production timeout
+increase or permission to shorten publisher spacing.
+
+Guarded Chromium selects HTTP/1 before navigation for both signed and unsigned
+sessions, matching the existing signed transport profile. It does not retry an
+access refusal using a different protocol or identity. Dedicated workers inherit
+the ancestor Fetch interception; their own Network/runtime guards must all be
+acknowledged before execution resumes. Unsigned workers use this existing signed
+worker setup too, avoiding an unsupported worker-local `Fetch.enable` command.
+Missing guards still fail closed. CDP command timeouts include the command name
+and last network event and are bounded by the remaining request budget and the
+existing 20-second command cap. These changes do not certify Chromium or remove
+the owned CDP transport debt.
+
+Markdown acquisition defaults to text mode: Image, Media and Font requests are
+omitted before network authorization. Fetch/XHR/Other requests with an explicit
+image/audio/video `mime` query parameter are also omitted. Scripts, documents
+and ordinary API requests remain available; resource URLs remain in the DOM.
+`text_mode: false` requests full loading. Screenshot, PDF, MHTML, branding,
+network/console capture, visual actions, custom JavaScript, explicit waits,
+full-page scans and virtual scrolling force full loading. This does not promise
+that dynamically undiscovered media URLs will be present.
+
+Denied optional subresources remain blocked. A denied child document may leave
+its parent usable only after the live frame tree proves it is a child; primary,
+unknown or detached documents fail closed. Content-use restrictions and generic
+policy failures remain fatal. Only the primary session's root-frame Document
+response updates the returned URL, status and response headers. The CDP event
+queue is bounded at 4096 entries.
+
+DNS transaction IDs use bounded nonblocking kernel entropy, probed at startup;
+there is no entropy fallback or lazy crypto-provider filesystem read on a ring worker.
 
 Frontend Performance entries `oxcrawl:first-preview` and
 `oxcrawl:complete-page` separately record the streamed request to each milestone;
