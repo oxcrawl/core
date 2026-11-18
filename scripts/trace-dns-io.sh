@@ -17,7 +17,14 @@ for path in files:
     trace = path.read_text()
     if 'io_uring_setup(' not in trace or 'io_uring_enter(' not in trace:
         raise SystemExit(f'{path.name}: no actual ring execution')
+    setup = False
     for line in trace.splitlines():
+        setup |= line.startswith('io_uring_setup(')
+        # strace -k identifies glibc arena_get2/get_nprocs in Rust pthread
+        # thread_start before our closure/ring creation. This exact startup
+        # topology read is not core-owned payload I/O. No later read is exempt.
+        if not setup and re.match(r'read\(\d+</sys/devices/system/cpu/online>,', line):
+            continue
         if re.match(r'(connect|accept4?|readv?|writev?|sendto|sendmsg|sendmmsg|recvfrom|recvmsg|recvmmsg|pread64|pwrite64)\(', line):
             if 'eventfd' in line:
                 continue  # Control wake-up, never request payload.
