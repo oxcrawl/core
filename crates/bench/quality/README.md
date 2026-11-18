@@ -115,6 +115,14 @@ pixel match.
 
 # English website quality investigation
 
+The separate CI full-site comparison (`crawl4rs-site`) requires publisher
+permission to retain full bodies. A successful policy decision restricting
+retention to reference/immediate mode exits with status 78 and an explicit
+`result: unavailable`; CI records a notice, not a benchmark pass. It does not
+run crawl4ai on that site. Acquisition errors, missing policy decisions and
+ordinary empty sitemaps still fail. This does not change the English corpus's
+failure accounting or remove any URLs from it.
+
 `english-sites.json` fixes three public URLs for each of 30 English-language
 sites, plus three Books/Quotes to Scrape controls. It is a representative corpus,
 not a traffic ranking or a guarantee that these publishers permit collection.

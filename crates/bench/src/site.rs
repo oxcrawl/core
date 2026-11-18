@@ -56,6 +56,12 @@ async fn main() {
     eprintln!("fetch sitemap");
     let sitemap = crawler.arun(SITEMAP, cfg(&ua, None)).await;
     let page = sitemap.first();
+    if page.is_some_and(body_comparison_unavailable) {
+        println!("result: unavailable; publisher retention rules prohibit full-body comparison");
+        // Distinct from pass and from acquisition/benchmark failure. CI reports
+        // this precondition explicitly and must not launch the other crawler.
+        std::process::exit(78);
+    }
     let body = page.map(|page| page.html.as_str()).unwrap_or("");
     let urls = sitemap_locs(body);
     if urls.is_empty() {
@@ -296,6 +302,13 @@ async fn main() {
     }
     println!();
     println!("result: pass");
+}
+
+fn body_comparison_unavailable(page: &crawl4rs::CrawlResult) -> bool {
+    page.success
+        && page.policy.as_ref().is_some_and(|policy| {
+            policy.allowed && policy.saving_mode != crawl4rs::SavingMode::Full
+        })
 }
 
 fn cfg(ua: &str, deep: Option<DeepCrawlConfig>) -> CrawlerRunConfig {
@@ -657,6 +670,31 @@ async fn crawl4ai(ua: &str, urls: &[String]) -> std::io::Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restricted_retention_is_unavailable_but_errors_are_not_skipped() {
+        let mut page = crawl4rs::CrawlResult::failure(HOME, "");
+        page.success = true;
+        assert!(!body_comparison_unavailable(&page));
+        page.policy = Some(crawl4rs::PolicyDecision {
+            allowed: true,
+            reason: "publisher retention".into(),
+            sources: vec![],
+            checked_at: 0,
+            purpose: crawl4rs::ContentPurpose::Collection,
+            saving_mode: crawl4rs::SavingMode::Reference,
+            signals: Default::default(),
+        });
+        assert!(body_comparison_unavailable(&page));
+        page.success = false;
+        assert!(!body_comparison_unavailable(&page));
+        page.success = true;
+        page.policy.as_mut().unwrap().allowed = false;
+        assert!(!body_comparison_unavailable(&page));
+        page.policy.as_mut().unwrap().allowed = true;
+        page.policy.as_mut().unwrap().saving_mode = crawl4rs::SavingMode::Full;
+        assert!(!body_comparison_unavailable(&page));
+    }
 
     #[test]
     fn reads_sitemap_locs() {
