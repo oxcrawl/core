@@ -250,9 +250,13 @@ Cache hits do not occupy ring-job admission. Misses can coalesce behind one
 per-name lookup with at most 256 cache waiters, sharing the original 1.5-second
 deadline; actual ring jobs remain bounded at 64. Cache expiry is still honored.
 
-Robots acquisition permits one retry for typed temporary connection errors.
-The retry uses the same identity, headers and policy admission, and shares a
-single ten-second total budget with redirects. Temporary acquisition failures
+Robots acquisition permits one retry for typed temporary connection errors
+or an eligible HTTP 502, 503 or 504. Responses with Retry-After, confirmed
+access restrictions, or a potential plain-text denial document stay on the
+existing policy path. The retry uses the same identity, headers and policy
+admission, and shares a single ten-second total budget with redirects.
+Structured failure logs record acquisition categories or an unusable response's
+status and body-limit flags without recording URLs or response contents. Temporary acquisition failures
 are negatively cached for five seconds; other failures retain the existing
 60-second cache. Confirmed denials, access challenges and Retry-After cooldowns
 are not overridden. Pages remain unavailable until valid robots rules are loaded.
