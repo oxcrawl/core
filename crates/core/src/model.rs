@@ -116,7 +116,11 @@ pub struct ExecutionReport {
     pub started_at_ms: u64,
     pub finished_at_ms: u64,
     pub attempts: Vec<FetchAttempt>,
+    #[serde(default)]
+    pub retries_used: u32,
     pub error_stage: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
     pub acquisition: String,
     pub parsing: String,
     pub extraction: String,

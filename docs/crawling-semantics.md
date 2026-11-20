@@ -78,6 +78,34 @@ shared page deadline, including time spent on a previous worker lane. If a
 retry's known wait cannot fit, return the last error or observed HTTP response;
 retain its Retry-After cooldown for other requests.
 
+HTTP and the browser lane share the page deadline and retry allowance. The
+first browser attempt following a confirmed JavaScript shell is an upgrade.
+Any browser retries consume only the allowance left by HTTP. TiKV publishes
+the browser queue entry and retires the source item in one transaction fenced
+by the source delivery token. The outstanding logical page transfers to the
+browser item. Restarting the source after a committed handoff does not enqueue
+another copy.
+
+For regional reliability measurement, `page terminal outcome` records the
+first durable publication with the crawl ID, logical page ID, lane, acquisition
+mode, available failure code, status and Markdown/empty-content indicators. It
+covers durable worker publications. Use `page delivery failed` and `page execution
+interrupted` to investigate failed intermediate attempts, and `synchronous page
+result reads` to distinguish result failures from reader deadlines. A successful
+read can carry a failed page. Separate result readability and format-specific
+content checks from durable publication, and use terminal job state for accepted
+pages whose outcome log is missing. A synchronous reader retries consecutive
+page-body read errors at 50 ms intervals, up to five reads within its original
+deadline.
+
+`crawl admission outcome` records accepted, existing and rejected batch or
+recursive submissions at the internal API. `crawl request outcome` records
+completed synchronous scrape responses and separates the request outcome from
+the returned page's success. `page fetch retry started` records a retry entering
+the fetch pipeline with its lane, trigger and remaining deadline. It does not
+count on-wire requests. Join worker events by crawl ID and logical page ID.
+These new events omit URLs, tenant identifiers and raw diagnostic messages.
+
 Recursive workers enqueue links from a completed page before waiting for seed
 sitemap discovery. The seed stays outstanding and lease-fenced until discovery
 finishes, so parallel child execution cannot finish the crawl prematurely.

@@ -79,16 +79,17 @@ impl Pipeline {
         let remaining = cfg
             .page_timeout_ms
             .saturating_sub(now_ms().saturating_sub(context.report.lock().unwrap().started_at_ms));
-        let mut result = if remaining == 0 {
-            CrawlResult::failure(url, deadline_reason(&context, cfg.page_timeout_ms))
+        let attempt = if remaining == 0 {
+            None
         } else {
-            match tokio::time::timeout(Duration::from_millis(remaining), self.arun_inner(url, &cfg))
+            tokio::time::timeout(Duration::from_millis(remaining), self.arun_inner(url, &cfg))
                 .await
-            {
-                Ok(result) => result,
-                Err(_) => CrawlResult::failure(url, deadline_reason(&context, cfg.page_timeout_ms)),
-            }
+                .ok()
         };
+        let mut result = attempt.unwrap_or_else(|| {
+            context.report.lock().unwrap().error_code = Some("deadline".into());
+            CrawlResult::failure(url, deadline_reason(&context, cfg.page_timeout_ms))
+        });
         if result.policy.is_none() {
             result.policy = Some(crate::PolicyDecision {
                 allowed: result.success,
@@ -221,11 +222,18 @@ impl Pipeline {
                 Ok(true) => {}
                 Ok(false) => {
                     self.cache.remove(&cache_key).await;
+                    if let Some(context) = &cfg.execution {
+                        context.report.lock().unwrap().error_code = Some("robots_denied".into());
+                    }
                     let mut r = CrawlResult::failure(url, "Access denied by robots.txt");
                     r.status_code = Some(403);
                     return r;
                 }
                 Err(e) => {
+                    if let Some(context) = &cfg.execution {
+                        context.report.lock().unwrap().error_code =
+                            Some("robots_unavailable".into());
+                    }
                     let mut r = CrawlResult::failure(
                         url,
                         format!("robots.txt verification unavailable: {e}"),
@@ -339,6 +347,20 @@ impl Pipeline {
                     .await
             }
             Err(err) => {
+                if let Some(context) = &cfg.execution {
+                    let code = match &err {
+                        CrawlError::PolicyDenied(_) => "policy_denied",
+                        CrawlError::AccessRestricted(_) => "access_restricted",
+                        CrawlError::InvalidUrl(_) => "invalid_url",
+                        CrawlError::Tls(_) => "tls_failure",
+                        CrawlError::Http(_) => "http_protocol_failure",
+                        CrawlError::RobotsDenied(_) => "robots_denied",
+                        CrawlError::RobotsUnavailable(_) => "robots_unavailable",
+                        _ if err.retry_class() == crate::RetryClass::Transient => "transient_fetch",
+                        _ => "fetch_failed",
+                    };
+                    context.report.lock().unwrap().error_code = Some(code.into());
+                }
                 let mut result = CrawlResult::failure(url, err.to_string());
                 result.fetch_us = started.elapsed().as_micros();
                 result
@@ -463,22 +485,45 @@ impl Pipeline {
             .first()
             .cloned()
             .or_else(|| self.browser_config.proxy.clone());
-        let attempts =
-            usize::try_from(cfg.max_retries.saturating_add(1).max(1)).unwrap_or(usize::MAX);
-        let cap = attempts;
+        let remaining_retries = cfg.execution.as_ref().map_or(cfg.max_retries, |context| {
+            cfg.max_retries
+                .saturating_sub(context.report.lock().unwrap().retries_used)
+        });
+        let cap = remaining_retries.saturating_add(1);
         let mut last_err = CrawlError::fetch("no attempt");
         let host = host_of(url);
         let deadline = tokio::time::Instant::now() + cfg.remaining_timeout();
-        let mut attempt = 0usize;
+        let mut attempt = 0;
+        let mut last_response = None;
         loop {
             if attempt >= cap {
                 break;
             }
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() || self.host_pace.remaining(&host) >= remaining {
+                if let Some(page) = last_response {
+                    return Ok(page);
+                }
+                if attempt > 0 {
+                    return Err(last_err);
+                }
                 return Err(CrawlError::Other(
                     "policy wait exceeds task timeout; retry later".into(),
                 ));
+            }
+            if attempt > 0 {
+                if let Some(context) = &cfg.execution {
+                    let mut report = context.report.lock().unwrap();
+                    report.retries_used = report.retries_used.saturating_add(1);
+                }
+                tracing::info!(
+                    mode = ?cfg.fetch_mode,
+                    retry_in_lane = attempt,
+                    previous_status = last_response.as_ref().map(|page: &FetchedPage| page.status),
+                    reason = if last_response.is_some() { "transient_status" } else { "transient_fetch" },
+                    remaining_ms = remaining.as_millis() as u64,
+                    "page fetch retry started"
+                );
             }
             match self.fetch_network(url, cfg, proxy.clone()).await {
                 Ok(page) => {
@@ -505,7 +550,7 @@ impl Pipeline {
                         if !limited {
                             tokio::time::sleep(RETRY_BACKOFF).await;
                         }
-                        last_err = CrawlError::fetch(format!("blocked status {}", page.status));
+                        last_response = Some(page);
                         attempt += 1;
                         continue;
                     }
@@ -518,6 +563,7 @@ impl Pipeline {
                     if err.retry_class() == crate::RetryClass::Terminal {
                         return Err(err);
                     }
+                    last_response = None;
                     last_err = err;
                     if attempt + 1 < cap
                         && RETRY_BACKOFF.max(self.host_pace.remaining(&host))
@@ -754,6 +800,9 @@ impl Pipeline {
         candidate: Option<(String, String, String, Vec<u8>)>,
     ) -> CrawlResult {
         if let Some(reason) = access_restriction_reason(page.status, &page.headers, &page.body) {
+            if let Some(context) = &cfg.execution {
+                context.report.lock().unwrap().error_code = Some("access_restricted".into());
+            }
             let mut result = CrawlResult::failure(
                 url,
                 format!(

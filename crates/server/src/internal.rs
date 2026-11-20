@@ -933,11 +933,29 @@ async fn authorize(
 }
 
 async fn pages(State(state): State<Arc<WorkerState>>, Json(body): Json<PageRequest>) -> Response {
-    match state
+    let started = std::time::Instant::now();
+    let outcome = state
         .service
         .fetch_page(&body.tenant, body.config, &body.url)
-        .await
-    {
+        .await;
+    let (outcome_code, page_success, has_markdown) = match &outcome {
+        Ok(FetchOutcome::Page(document)) => (
+            "returned",
+            Some(document.card.success),
+            Some(!document.markdown.is_empty()),
+        ),
+        Ok(FetchOutcome::Remote { .. }) => ("remote", None, None),
+        Err(_) => ("failed", None, None),
+    };
+    tracing::info!(
+        operation = "scrape",
+        outcome = outcome_code,
+        page_success,
+        has_markdown,
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "crawl request outcome"
+    );
+    match outcome {
         Ok(FetchOutcome::Page(document)) => Json(PageResponse::Page { document }).into_response(),
         Ok(FetchOutcome::Remote { peer }) => Json(PageResponse::Remote { peer }).into_response(),
         Err(err) => (StatusCode::BAD_REQUEST, err).into_response(),
@@ -947,6 +965,12 @@ async fn pages(State(state): State<Arc<WorkerState>>, Json(body): Json<PageReque
 async fn crawl(State(state): State<Arc<WorkerState>>, Json(body): Json<AdmitRequest>) -> Response {
     let mut urls = body.urls.into_iter();
     let Some(url) = urls.next() else {
+        tracing::info!(
+            operation = "crawl",
+            outcome = "rejected",
+            reason = "invalid_seed_count",
+            "crawl admission outcome"
+        );
         return (
             StatusCode::BAD_REQUEST,
             "crawl requires exactly one seed URL",
@@ -954,6 +978,12 @@ async fn crawl(State(state): State<Arc<WorkerState>>, Json(body): Json<AdmitRequ
             .into_response();
     };
     if urls.next().is_some() {
+        tracing::info!(
+            operation = "crawl",
+            outcome = "rejected",
+            reason = "invalid_seed_count",
+            "crawl admission outcome"
+        );
         return (
             StatusCode::BAD_REQUEST,
             "crawl requires exactly one seed URL; use batch scrape for URL lists",
@@ -961,6 +991,7 @@ async fn crawl(State(state): State<Arc<WorkerState>>, Json(body): Json<AdmitRequ
             .into_response();
     }
     admission_response(
+        "crawl",
         state
             .service
             .crawl(
@@ -979,6 +1010,7 @@ async fn batch_scrape(
     Json(body): Json<AdmitRequest>,
 ) -> Response {
     admission_response(
+        "batch_scrape",
         state
             .service
             .batch_scrape(
@@ -992,7 +1024,18 @@ async fn batch_scrape(
     )
 }
 
-fn admission_response(outcome: Result<AdmitOutcome, String>) -> Response {
+fn admission_response(operation: &'static str, outcome: Result<AdmitOutcome, String>) -> Response {
+    let (outcome_code, crawl_id) = match &outcome {
+        Ok(AdmitOutcome::Created { crawl_id }) => ("created", Some(crawl_id.as_str())),
+        Ok(AdmitOutcome::Existing { crawl_id }) => ("existing", Some(crawl_id.as_str())),
+        Err(_) => ("rejected", None),
+    };
+    tracing::info!(
+        operation,
+        outcome = outcome_code,
+        crawl_id,
+        "crawl admission outcome"
+    );
     match outcome {
         Ok(AdmitOutcome::Created { crawl_id }) => {
             Json(WireAdmit::Created { crawl_id }).into_response()
@@ -1005,25 +1048,19 @@ fn admission_response(outcome: Result<AdmitOutcome, String>) -> Response {
 }
 
 async fn admit(State(state): State<Arc<WorkerState>>, Json(body): Json<AdmitRequest>) -> Response {
-    match state
-        .service
-        .admit(
-            &body.tenant,
-            body.urls,
-            body.config,
-            body.idempotency_key,
-            body.webhook_url,
-        )
-        .await
-    {
-        Ok(AdmitOutcome::Created { crawl_id }) => {
-            Json(WireAdmit::Created { crawl_id }).into_response()
-        }
-        Ok(AdmitOutcome::Existing { crawl_id }) => {
-            Json(WireAdmit::Existing { crawl_id }).into_response()
-        }
-        Err(err) => (StatusCode::BAD_REQUEST, err).into_response(),
-    }
+    admission_response(
+        "legacy",
+        state
+            .service
+            .admit(
+                &body.tenant,
+                body.urls,
+                body.config,
+                body.idempotency_key,
+                body.webhook_url,
+            )
+            .await,
+    )
 }
 
 #[derive(Deserialize)]

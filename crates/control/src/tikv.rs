@@ -1069,6 +1069,12 @@ impl JobStore for TikvStore {
                     created: false,
                 });
             }
+            if txn_get(&mut txn, &done_key(&crawl_id, &item_id))
+                .await?
+                .is_some()
+            {
+                return Err(ControlError::msg("execution item already retired"));
+            }
             let row = get_row(&mut txn, &crawl_id)
                 .await?
                 .ok_or_else(|| ControlError::msg("missing crawl"))?;
@@ -1610,6 +1616,41 @@ impl Frontier for TikvStore {
             )
             .await?;
             Ok(())
+        })
+    }
+
+    async fn handoff(
+        &self,
+        source: &FrontierItem,
+        next: FrontierItem,
+    ) -> Result<bool, ControlError> {
+        let next = ready_item(next);
+        state_txn!(self, txn, {
+            let lease = check_item_lease(&mut txn, source).await?;
+            if next.crawl_id != lease.item.crawl_id
+                || next.id == lease.item.id
+                || logical_page_id(&next) != logical_page_id(&lease.item)
+            {
+                return Err(ControlError::msg("invalid page handoff"));
+            }
+            let done = done_key(&lease.item.crawl_id, &lease.item.id);
+            if txn_get(&mut txn, &done).await?.is_some() {
+                return Ok(true);
+            }
+            let bytes =
+                serde_json::to_vec(&next).map_err(|err| ControlError::msg(err.to_string()))?;
+            let key = queue_key(&next);
+            txn_put(&mut txn, &key, &bytes).await?;
+            put_frontier_ref(
+                &mut txn,
+                &next.crawl_id,
+                &next.id,
+                &FrontierRef { key, ack: None },
+            )
+            .await?;
+            // The replacement owns the same outstanding logical page.
+            txn_put(&mut txn, &done, b"1").await?;
+            Ok(true)
         })
     }
 

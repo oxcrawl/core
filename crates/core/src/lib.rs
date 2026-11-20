@@ -1536,6 +1536,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn browser_handoff_shares_the_retry_allowance() {
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let mut p = pipeline(200, "unused", vec![]);
+        p.browser = std::sync::Arc::new(ErrorFetch {
+            calls: calls.clone(),
+            error: || CrawlError::Io(std::io::Error::from(std::io::ErrorKind::ConnectionReset)),
+        });
+        let cfg = CrawlerRunConfig {
+            fetch_mode: FetchMode::Browser,
+            max_retries: 1,
+            execution: Some(std::sync::Arc::new(ExecutionContext {
+                report: Mutex::new(ExecutionReport {
+                    requested_mode: "auto".into(),
+                    retries_used: 1,
+                    ..Default::default()
+                }),
+            })),
+            ..Default::default()
+        };
+        let result = p.arun("https://example.com/", &cfg).await;
+        assert!(!result.success);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(result.execution.unwrap().retries_used, 1);
+    }
+
+    #[tokio::test]
     async fn expired_handoff_does_not_start_another_request() {
         let calls = std::sync::Arc::new(AtomicUsize::new(0));
         let mut p = pipeline(200, "unused", vec![]);
