@@ -288,6 +288,12 @@ impl RobotsCache {
         }
         Ok(Self::new(fetcher, ua))
     }
+    fn is_plain_text(page: &crawl4rs_core::FetchedPage) -> bool {
+        page.header("content-type")
+            .and_then(|value| value.split(';').next())
+            .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/plain"))
+    }
+
     async fn load(&self, key: &str) -> Result<RobotsTxt, CrawlError> {
         self.load_public(key, false).await
     }
@@ -356,7 +362,27 @@ impl RobotsCache {
                 if let Some(reason) =
                     access_restriction_reason(page.status, &page.headers, &page.body)
                 {
+                    tracing::info!(
+                        status = page.status,
+                        reason = "access_restricted",
+                        "robots response unusable"
+                    );
                     return Err(CrawlError::RobotsUnavailable(reason.into()));
+                }
+                // Preserve any potential restrictive robots document for parsing.
+                // A publisher cooldown or Retry-After must never be shortened.
+                if !retried
+                    && matches!(page.status, 502 | 503 | 504)
+                    && page.header("retry-after").is_none()
+                    && (page.body.is_empty() || !Self::is_plain_text(&page))
+                {
+                    retried = true;
+                    tracing::info!(
+                        status = page.status,
+                        reason = "transient_http",
+                        "robots retry"
+                    );
+                    continue;
                 }
                 if let Some(next) = redirect_location(page.status, &page.headers, &url) {
                     if hop == 5 {
@@ -388,6 +414,17 @@ impl RobotsCache {
                 } else {
                     Duration::from_secs(60)
                 };
+                let reason = match &e {
+                    CrawlError::Tls(_) => "tls_failure",
+                    CrawlError::Http(_) => "http_protocol_failure",
+                    CrawlError::PolicyDenied(_) | CrawlError::AccessRestricted(_) => {
+                        "policy_denied"
+                    }
+                    CrawlError::RobotsUnavailable(_) => "robots_policy_or_response",
+                    _ if e.retry_class() == RetryClass::Transient => "transient_acquisition",
+                    _ => "acquisition_failed",
+                };
+                tracing::info!(reason, "robots verification failed");
                 let msg = e.to_string();
                 *entry = Some(Entry {
                     robots: None,
@@ -401,14 +438,7 @@ impl RobotsCache {
         };
         // Error-status text can only restrict access, never grant it. Some
         // publishers serve a canonical Disallow-all robots document with 418.
-        let restrictive_error = page.status >= 400
-            && page.header("content-type").is_some_and(|v| {
-                v.split(';')
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .eq_ignore_ascii_case("text/plain")
-            });
+        let restrictive_error = page.status >= 400 && Self::is_plain_text(&page);
         let parsed = if ((200..300).contains(&page.status) || restrictive_error)
             && page.body.len() <= 512_000
             && !page.truncated
@@ -442,6 +472,12 @@ impl RobotsCache {
             None
         };
         let Some(robots) = robots else {
+            tracing::info!(
+                status = page.status,
+                truncated = page.truncated,
+                oversized = page.body.len() > 512_000,
+                "robots response unusable"
+            );
             let msg = format!(
                 "robots.txt returned HTTP {} or exceeded parsing limit",
                 page.status
@@ -688,7 +724,8 @@ mod tests {
                     .is_err()
             );
         }
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        // The negative cache absorbs later calls after the one retry.
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
@@ -773,6 +810,59 @@ mod tests {
                 assert!(ttl <= Duration::from_secs(5));
             } else {
                 assert!(ttl > Duration::from_secs(30));
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn temporary_robots_response_retries_within_the_existing_budget() {
+        struct GatewayErrorOnce {
+            status: u16,
+            retry_after: bool,
+            calls: AtomicUsize,
+        }
+        #[async_trait]
+        impl Fetcher for GatewayErrorOnce {
+            async fn fetch(&self, req: FetchRequest) -> Result<FetchedPage, CrawlError> {
+                let first = self.calls.fetch_add(1, Ordering::SeqCst) == 0;
+                Ok(FetchedPage {
+                    url: req.url.clone(),
+                    final_url: req.url,
+                    status: if first { self.status } else { 200 },
+                    headers: if first && self.retry_after {
+                        vec![("retry-after".into(), "30".into())]
+                    } else {
+                        vec![]
+                    },
+                    body: if first {
+                        Vec::new()
+                    } else {
+                        b"User-agent: *\nDisallow: /private\n".to_vec()
+                    },
+                    ..Default::default()
+                })
+            }
+        }
+        for (status, retry_after) in [(502, false), (503, false), (504, false), (503, true)] {
+            let fetcher = Arc::new(GatewayErrorOnce {
+                status,
+                retry_after,
+                calls: AtomicUsize::new(0),
+            });
+            let robots = RobotsCache::new(fetcher.clone(), "oxcrawl/1");
+            let public = robots.allowed("https://example.com/", "oxcrawl/1").await;
+            if retry_after {
+                assert!(public.is_err());
+                assert_eq!(fetcher.calls.load(Ordering::SeqCst), 1);
+            } else {
+                assert!(public.unwrap());
+                assert!(
+                    !robots
+                        .allowed("https://example.com/private", "oxcrawl/1")
+                        .await
+                        .unwrap()
+                );
+                assert_eq!(fetcher.calls.load(Ordering::SeqCst), 2);
             }
         }
     }
