@@ -23,10 +23,10 @@ jobs:
       image: ${{ steps.image.outputs.image }}
     steps:
       - uses: actions/checkout@v7
-      - name: Validate explicitly authorized migration-mode release
+      - name: Validate strict I/O release
         run: |
           python3 scripts/test-io-contract.py
-          python3 scripts/check-io-contract.py
+          python3 scripts/check-io-contract.py --strict
           python3 scripts/check-production-deps.py
       - name: Validate release and deployment code
         run: |
@@ -62,7 +62,7 @@ jobs:
     env:
       ECS_CLUSTER: crawl4rs
       ECS_SERVICE: crawl4rs-worker
-      IO_POLICY: migration
+      IO_POLICY: strict
       S3_BUCKET: oxcrawl-ap-northeast-1-723743794130
       S3_REGION: ap-northeast-1
       S3_TASK_ROLE_ARN: arn:aws:iam::723743794130:role/oxcrawl-worker-regional-s3
