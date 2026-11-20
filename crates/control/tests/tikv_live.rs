@@ -731,12 +731,32 @@ async fn publisher_billing_survives_handoff_and_fences_completion() {
     handoff.logical_page_id = first.id.clone();
     handoff.id = uuid::Uuid::new_v4().to_string();
     handoff.lane = "browser".into();
-    store.enqueue(handoff).await.unwrap();
+    let mut stale_source = first.clone();
+    stale_source.lease_token = uuid::Uuid::new_v4().to_string();
+    assert!(store.handoff(&stale_source, handoff.clone()).await.is_err());
+    assert!(
+        store
+            .pull(&[item.shard], "browser", 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(store.handoff(&first, handoff.clone()).await.unwrap());
+    assert!(store.item_finished(&crawl, &first.id).await.unwrap());
+    handoff.id = uuid::Uuid::new_v4().to_string();
+    assert!(store.handoff(&first, handoff).await.unwrap());
     let browser = store
         .pull(&[item.shard], "browser", 1)
         .await
         .unwrap()
         .remove(0);
+    assert!(
+        store
+            .pull(&[item.shard], "browser", 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(
         Some(page.clone()),
         with_item_lease(browser.clone(), store.page_billing(&first.id))
@@ -827,6 +847,17 @@ async fn publisher_billing_survives_handoff_and_fences_completion() {
             .filter(|e| e.kind == "page_billing_completed")
             .count(),
         1
+    );
+    let retired = with_item_lease(
+        first.clone(),
+        store.append_page_once(&crawl, &first.id, &body),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        retired
+            .to_string()
+            .contains("execution item already retired")
     );
     let mut stale = browser.clone();
     stale.lease_token = uuid::Uuid::new_v4().to_string();

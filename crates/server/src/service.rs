@@ -263,7 +263,8 @@ impl CrawlService {
             tracing::info!(%crawl_id, admit_ms,
                 wait_ms = waiting.elapsed().as_millis() as u64,
                 total_ms = started.elapsed().as_millis() as u64,
-                success = outcome.is_ok(), "synchronous page latency");
+                success = outcome.is_ok(), page_success = outcome.as_ref().ok().map(|page| page.card.success),
+                "synchronous page latency");
             let document = outcome?;
             return Ok(FetchOutcome::Page(document));
         }
@@ -480,6 +481,8 @@ impl CrawlService {
                         })
                     });
             if missing_markdown {
+                tracing::warn!(crawl_id = %id, stage = "result_read",
+                    reason = "markdown_unavailable", "page delivery failed");
                 return Err("page markdown temporarily unavailable".into());
             }
         }
@@ -799,11 +802,16 @@ impl CrawlService {
         watch_every: Duration,
         renew_every: Duration,
     ) -> Result<(), String> {
-        tracing::info!(crawl_id = %item.crawl_id, item_id = %item.id, lane = %item.lane,
+        let logical_page_id = if item.logical_page_id.is_empty() {
+            &item.id
+        } else {
+            &item.logical_page_id
+        };
+        tracing::info!(crawl_id = %item.crawl_id, item_id = %item.id, %logical_page_id, lane = %item.lane,
             at_ms = unix_ms(), event = "claimed", redelivered = item.redelivered,
             "page queue lifecycle");
         let run = self.run_frontier_item(item).instrument(tracing::info_span!(
-            "page_execution", crawl_id = %item.crawl_id, item_id = %item.id, lane = %item.lane
+            "page_execution", crawl_id = %item.crawl_id, item_id = %item.id, %logical_page_id, lane = %item.lane
         ));
         tokio::pin!(run);
         let mut tick =
@@ -816,11 +824,17 @@ impl CrawlService {
                 _ = tick.tick() => {
                     if renewed.elapsed() >= renew_every {
                         if let Err(err) = self.frontier.renew(item).await {
+                            tracing::warn!(crawl_id = %item.crawl_id, item_id = %item.id,
+                                %logical_page_id, lane = %item.lane, stage = "queue",
+                                reason = "lease_lost", "page execution interrupted");
                             return Err(format!("execution lease lost: {err}"));
                         }
                         renewed = Instant::now();
                     }
                     if self.crawl_halted(&item.crawl_id).await {
+                        tracing::info!(crawl_id = %item.crawl_id, item_id = %item.id,
+                            %logical_page_id, lane = %item.lane, reason = "crawl_halted",
+                            "page execution interrupted");
                         return self.complete_item(&item.crawl_id, &item.id).await;
                     }
                 }
@@ -831,29 +845,20 @@ impl CrawlService {
     /// `Ok` means the item is finished and may be acked. `Err` means a store write kept
     /// failing; the item stays leased so another pull retries it.
     async fn run_frontier_item(&self, item: &FrontierItem) -> Result<(), String> {
-        if item.redelivered > MAX_REDELIVERIES {
-            // Its lease expired too many times. Fail the page and drop the item whatever the
-            // store says, so one bad item cannot cycle forever.
-            let result = CrawlResult::failure(&item.url, "gave up after repeated redelivery");
-            let _ = self
-                .record_page(
-                    &item.crawl_id,
-                    &item.tenant,
-                    &item.id,
-                    false,
-                    false,
-                    &result,
-                )
-                .await;
-            let _ = self.complete_item(&item.crawl_id, &item.id).await;
-            return Ok(());
-        }
         if self
             .jobs
             .item_finished(&item.crawl_id, &item.id)
             .await
-            .unwrap_or(false)
+            .map_err(|err| err.to_string())?
         {
+            return Ok(());
+        }
+        if item.redelivered > MAX_REDELIVERIES {
+            // Its lease expired too many times. Fail the page and drop the item whatever the
+            // store says, so one bad item cannot cycle forever.
+            let result = CrawlResult::failure(&item.url, "gave up after repeated redelivery");
+            let _ = self.record_page(item, false, false, &result).await;
+            let _ = self.complete_item(&item.crawl_id, &item.id).await;
             return Ok(());
         }
         let Some(header) = self.header(&item.crawl_id).await? else {
@@ -908,37 +913,27 @@ impl CrawlService {
             tracing::info!(crawl_id = %item.crawl_id, item_id = %next_id,
                 from_item_id = %item.id, lane = "browser", at_ms = unix_ms(),
                 event = "enqueue_started", "page queue lifecycle");
-            match self.frontier.enqueue(next).await {
-                Ok(()) => {
+            match self.frontier.handoff(item, next).await {
+                Ok(source_retired) => {
                     tracing::info!(crawl_id = %item.crawl_id, item_id = %next_id,
                         lane = "browser", at_ms = unix_ms(), event = "enqueue_committed",
                         handoff_ms = handoff_started.elapsed().as_millis() as u64,
                         "page queue lifecycle");
                     let _ = self.frontier.signal_work("browser").await;
                     self.kick_frontier();
-                    if let Err(err) = self.jobs.release_item(&item.crawl_id, &item.id).await {
-                        tracing::debug!(%err, "release escalated item");
+                    if !source_retired {
+                        self.jobs
+                            .release_item(&item.crawl_id, &item.id)
+                            .await
+                            .map_err(|err| err.to_string())?;
                     }
                     return Ok(());
                 }
                 Err(err) => {
-                    tracing::debug!(%err, "enqueue browser lane");
+                    tracing::warn!(%err, stage = "browser_handoff", reason = "enqueue_failed",
+                        "page execution interrupted");
+                    return Err(format!("browser handoff could not be queued: {err}"));
                 }
-            }
-        }
-        if retryable(&result, item.attempt) {
-            let mut again = item.clone();
-            again.attempt += 1;
-            again.redelivered = 0;
-            let lane = if again.lane == "browser" {
-                "browser"
-            } else {
-                "http"
-            };
-            if self.frontier.enqueue(again).await.is_ok() {
-                let _ = self.frontier.signal_work(lane).await;
-                self.kick_frontier();
-                return Ok(());
             }
         }
         let result = self.decorate(&item.tenant, &cfg, result).await;
@@ -964,15 +959,7 @@ impl CrawlService {
             }
         }
 
-        self.record_page(
-            &item.crawl_id,
-            &item.tenant,
-            &item.id,
-            browser,
-            llm,
-            &result,
-        )
-        .await?;
+        self.record_page(item, browser, llm, &result).await?;
         if spec.delay_ms > 0 {
             tokio::time::sleep(Duration::from_millis(spec.delay_ms)).await;
         }
@@ -1015,15 +1002,7 @@ impl CrawlService {
     /// Records a failed page for an item that never reached the fetcher, then closes it.
     async fn fail_item(&self, item: &FrontierItem, error: String) -> Result<(), String> {
         let result = CrawlResult::failure(&item.url, error);
-        self.record_page(
-            &item.crawl_id,
-            &item.tenant,
-            &item.id,
-            false,
-            false,
-            &result,
-        )
-        .await?;
+        self.record_page(item, false, false, &result).await?;
         self.complete_item(&item.crawl_id, &item.id).await
     }
 
@@ -1071,11 +1050,26 @@ impl CrawlService {
         let mut reads = 0u64;
         let waiting = async {
             let mut next_status = tokio::time::Instant::now();
+            let mut read_failures = 0;
             loop {
                 let read_started = Instant::now();
-                let pages = self.page_bodies(crawl_id, 0, 1, include_html).await?;
+                let pages = self.page_bodies(crawl_id, 0, 1, include_html).await;
                 read_us = read_us.saturating_add(read_started.elapsed().as_micros() as u64);
                 reads += 1;
+                let pages = match pages {
+                    Ok(pages) => {
+                        read_failures = 0;
+                        pages
+                    }
+                    Err(error) => {
+                        read_failures += 1;
+                        if read_failures >= STORE_ATTEMPTS {
+                            return Err(error);
+                        }
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                };
                 if let Some(page) = pages.into_iter().next() {
                     return serde_json::from_value(page.body).map_err(|err| err.to_string());
                 }
@@ -1090,11 +1084,15 @@ impl CrawlService {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         };
-        let outcome = tokio::time::timeout(timeout, waiting)
-            .await
-            .map_err(|_| "timed out waiting for a fetch replica".to_string())
-            .and_then(|result| result);
-        tracing::info!(%crawl_id, reads, completed_read_us = read_us, include_html,
+        let (outcome, reason) = match tokio::time::timeout(timeout, waiting).await {
+            Ok(Ok(page)) => (Ok(page), "returned"),
+            Ok(Err(error)) => (Err(error), "result_unavailable"),
+            Err(_) => (
+                Err("timed out waiting for a fetch replica".into()),
+                "deadline",
+            ),
+        };
+        tracing::info!(%crawl_id, reads, completed_read_us = read_us, include_html, reason,
             elapsed_ms = started.elapsed().as_millis() as u64, success = outcome.is_ok(),
             "synchronous page result reads");
         outcome
@@ -1103,25 +1101,58 @@ impl CrawlService {
     /// Stores the page of one frontier item. Usage is counted once, even when the item runs twice.
     async fn record_page(
         &self,
-        crawl_id: &str,
-        tenant: &str,
-        item_id: &str,
+        item: &FrontierItem,
         browser: bool,
         llm: bool,
         result: &CrawlResult,
     ) -> Result<(), String> {
+        let crawl_id = &item.crawl_id;
+        let item_id = &item.id;
+        let logical_page_id = if item.logical_page_id.is_empty() {
+            item_id
+        } else {
+            &item.logical_page_id
+        };
         let started = Instant::now();
-        let stored = self.store_artifacts(tenant, result).await;
+        let stored = self.store_artifacts(&item.tenant, result).await;
         tracing::info!(%crawl_id, %item_id, success = stored.is_ok(),
             elapsed_ms = started.elapsed().as_millis() as u64, "page artifact writes latency");
-        let artifacts = stored?;
+        let artifacts = stored.inspect_err(|_| {
+            tracing::warn!(%crawl_id, %item_id, %logical_page_id, lane = %item.lane,
+                stage = "persistence", reason = "artifact_write_failed", "page delivery failed");
+        })?;
         let bytes: u64 = artifacts.iter().map(|artifact| artifact.bytes).sum();
         let document = PageDocument::from_result(result, artifacts);
-        if self
-            .persist_page(crawl_id, tenant, Some(item_id), document)
-            .await?
-        {
-            self.observer.on_page(tenant, browser, llm, bytes);
+        let has_markdown = !document.markdown.trim().is_empty();
+        let empty_content = document.content_quality.as_ref().is_some_and(|quality| {
+            quality
+                .warnings
+                .iter()
+                .any(|warning| warning == "empty_extracted_content")
+        });
+        let created = self
+            .persist_page(crawl_id, &item.tenant, Some(item_id), document)
+            .await
+            .inspect_err(|_| {
+                tracing::warn!(%crawl_id, %item_id, %logical_page_id, lane = %item.lane,
+                    stage = "persistence", reason = "publication_failed", "page delivery failed");
+            })?;
+        if created {
+            self.observer.on_page(&item.tenant, browser, llm, bytes);
+            let execution = result.execution.as_ref();
+            tracing::info!(%crawl_id, %item_id, %logical_page_id, lane = %item.lane,
+                success = result.success, status = result.status_code,
+                stage = execution.and_then(|report| report.error_stage.as_deref()),
+                reason = execution.and_then(|report| report.error_code.as_deref()),
+                elapsed_ms = execution.map(|report| unix_ms().saturating_sub(report.started_at_ms)),
+                requested_mode = execution.map(|report| report.requested_mode.as_str()),
+                actual_mode = execution.and_then(|report| report.actual_mode.as_deref()),
+                fetch_attempts = execution.map(|report| report.attempts.len()),
+                retries_used = execution.map(|report| report.retries_used),
+                upgrade_reason = execution.and_then(|report| report.upgrade_reason.as_deref()),
+                redelivered = item.redelivered,
+                policy_allowed = result.policy.as_ref().map(|policy| policy.allowed),
+                has_markdown, empty_content, "page terminal outcome");
         }
         tracing::info!(%crawl_id, %item_id,
             elapsed_ms = started.elapsed().as_millis() as u64,
@@ -1889,27 +1920,6 @@ fn domain_matches(host: &str, domains: &[String]) -> bool {
     })
 }
 
-fn retryable(result: &CrawlResult, attempt: u32) -> bool {
-    // The pipeline owns retries and the page deadline. Do not multiply its budget.
-    if result.execution.is_some() || attempt >= 2 || result.success || result.needs_browser {
-        return false;
-    }
-    let message = result.error_message.to_ascii_lowercase();
-    if message.contains("robots") {
-        return false;
-    }
-    if matches!(result.status_code, Some(429) | Some(503)) {
-        return true;
-    }
-    if message.contains("blocked") {
-        return false;
-    }
-    matches!(
-        result.status_code,
-        None | Some(408) | Some(500) | Some(502) | Some(504)
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1922,6 +1932,7 @@ mod tests {
         objects: Mutex<HashMap<String, Vec<u8>>>,
         completed: AtomicUsize,
         reads: AtomicUsize,
+        fail_first_read: bool,
         fail: bool,
     }
 
@@ -1941,8 +1952,11 @@ mod tests {
         }
 
         async fn get(&self, key: &str) -> Result<Option<Vec<u8>>, ControlError> {
-            self.reads.fetch_add(1, Ordering::Relaxed);
+            let previous = self.reads.fetch_add(1, Ordering::Relaxed);
             tokio::time::sleep(Duration::from_millis(100)).await;
+            if self.fail_first_read && previous == 0 {
+                return Err(ControlError::msg("injected retryable object read failure"));
+            }
             Ok(self.objects.lock().unwrap().get(key).cloned())
         }
 
@@ -2014,6 +2028,47 @@ mod tests {
         body["markdown"] = json!("inline");
         service.hydrate_page_body(&mut body, true).await;
         assert_eq!(body["markdown"], "inline");
+    }
+
+    #[tokio::test]
+    async fn synchronous_result_read_recovers_from_a_temporary_missing_body() {
+        let blobs = Arc::new(DelayedBlobs {
+            fail_first_read: true,
+            ..Default::default()
+        });
+        let service = object_service(blobs.clone()).await;
+        let header = crawl4rs_control::CrawlHeader {
+            id: "read-retry-fixture".into(),
+            tenant: "tenant".into(),
+            status: "done".into(),
+            idempotency_key: None,
+            webhook_url: None,
+            payload_json: "{}".into(),
+            created_at: 0,
+            webhook_result: None,
+        };
+        service.jobs.insert(&header).await.unwrap();
+        let document = PageDocument::from_result(
+            &CrawlResult::failure("https://example.com/", "fixture"),
+            vec![],
+        );
+        let mut body = serde_json::to_value(document).unwrap();
+        body["artifacts"] = json!([{
+            "kind": "markdown", "key": "markdown-object", "bytes": 13
+        }]);
+        blobs
+            .objects
+            .lock()
+            .unwrap()
+            .insert("markdown-object".into(), b"full markdown".to_vec());
+        service.jobs.append_page(&header.id, &body).await.unwrap();
+
+        let page = service
+            .wait_page(&header.id, Duration::from_secs(5), false)
+            .await
+            .unwrap();
+        assert_eq!(page.markdown, "full markdown");
+        assert_eq!(blobs.reads.load(Ordering::Relaxed), 2);
     }
 
     #[tokio::test]
@@ -2203,30 +2258,6 @@ mod tests {
             STORE_ATTEMPTS
         );
         assert!(failed.unwrap_err().contains("unavailable"));
-    }
-
-    #[test]
-    fn rate_limits_retry_and_challenges_stay_put() {
-        let mut result = CrawlResult::failure(
-            "https://example.com",
-            "Blocked by anti-bot protection: HTTP 429 Too Many Requests",
-        );
-        result.status_code = Some(429);
-        assert!(retryable(&result, 0));
-        assert!(!retryable(&result, 2));
-        result.status_code = Some(503);
-        result.error_message = "Blocked by anti-bot protection: HTTP 503".into();
-        assert!(retryable(&result, 1));
-        result.status_code = Some(403);
-        result.error_message = "Blocked by anti-bot protection: Cloudflare firewall block".into();
-        assert!(!retryable(&result, 0));
-        result.error_message = "Access denied by robots.txt".into();
-        assert!(!retryable(&result, 0));
-        result.needs_browser = true;
-        result.status_code = Some(503);
-        assert!(!retryable(&result, 0));
-        let transport = CrawlResult::failure("https://example.com", "timed out");
-        assert!(retryable(&transport, 0));
     }
 
     #[test]

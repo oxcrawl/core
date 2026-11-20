@@ -205,6 +205,15 @@ pub fn take_token(row: Option<RateRow>, now_ms: u64, rps_milli: i64) -> Option<R
 #[async_trait]
 pub trait Frontier: Send + Sync {
     async fn enqueue(&self, item: FrontierItem) -> Result<(), ControlError>;
+    /// Queue the next lane and report whether the source was retired in the same transaction.
+    async fn handoff(
+        &self,
+        _source: &FrontierItem,
+        next: FrontierItem,
+    ) -> Result<bool, ControlError> {
+        self.enqueue(next).await?;
+        Ok(false)
+    }
     /// Lease up to `limit` items from `partitions` in `lane`.
     async fn pull(
         &self,
