@@ -87,7 +87,7 @@ mod tests {
         use std::time::{Duration, Instant};
 
         struct RetrySite {
-            statuses: [u16; 2],
+            statuses: [Option<u16>; 2],
             retry_after: &'static str,
             hits: std::sync::Mutex<Vec<Instant>>,
             host_pace: Arc<HostPace>,
@@ -109,6 +109,10 @@ mod tests {
                 let mut hits = self.hits.lock().unwrap();
                 let status = self.statuses[hits.len()];
                 hits.push(Instant::now());
+                let status = status.ok_or_else(|| {
+                    CrawlError::Other("fixture network deadline after dispatch".into())
+                        .diagnosed(FailureCode::Deadline)
+                })?;
                 let body = "<html><body><article><h1>Fixture</h1><p>The test document is long enough to survive the normal extraction and Markdown conversion pipeline.</p></article></body></html>";
                 Ok(FetchedPage {
                     final_url: req.url.clone(),
@@ -127,32 +131,33 @@ mod tests {
         let rate = 1000;
         store.validate_origin_budget(rate).await.unwrap();
         for (index, (responses, retry_after, timeout, status, hits, skip_reason)) in [
-            ([503, 200], "3", 12_000, 200, 2, None),
+            ([Some(503), Some(200)], "3", 12_000, Some(200), 2, None),
             (
-                [503, 200],
+                [Some(503), Some(200)],
                 "30",
                 8_000,
-                503,
+                Some(503),
                 1,
                 Some("wait_exceeds_deadline"),
             ),
             (
-                [503, 503],
+                [Some(503), Some(503)],
                 "0",
                 12_000,
-                503,
+                Some(503),
                 2,
                 Some("retry_budget_exhausted"),
             ),
             (
-                [503, 200],
+                [Some(503), Some(200)],
                 "0",
                 1_800,
-                503,
+                Some(503),
                 1,
                 Some("policy_wait_exceeds_deadline"),
             ),
-            ([429, 200], "0", 12_000, 429, 1, None),
+            ([Some(429), Some(200)], "0", 12_000, Some(429), 1, None),
+            ([Some(503), None], "0", 12_000, None, 2, None),
         ]
         .into_iter()
         .enumerate()
@@ -226,35 +231,45 @@ mod tests {
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].seq, 1);
             let document = &rows[0].body;
-            assert_eq!(document["card"]["status_code"], status);
-            assert_eq!(document["card"]["success"], status == 200);
-            if status != 200 {
+            assert_eq!(document["card"]["status_code"], serde_json::json!(status));
+            assert_eq!(document["card"]["success"], status == Some(200));
+            if status != Some(200) {
                 assert_eq!(document["request_id"], crawl_id);
             }
-            if status == 503 {
+            if status == Some(503) {
                 assert_eq!(
                     document["failure"],
                     serde_json::json!({"stage":"http","code":"http_status"})
                 );
             }
+            if status.is_none() {
+                assert_eq!(document["failure"]["code"], "deadline");
+            }
             let seen = site.hits.lock().unwrap();
             assert_eq!(seen.len(), hits);
             if hits == 2 {
-                let minimum = if status == 200 { 2900 } else { 1900 };
+                let minimum = if status == Some(200) { 2900 } else { 1900 };
                 assert!(seen[1].duration_since(seen[0]) >= Duration::from_millis(minimum));
             }
             let output = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+            assert_eq!(output.matches("event=\"page_published\"").count(), 1);
+            let skip = output
+                .lines()
+                .find(|line| line.contains("event=\"fetch_retry_skipped\""));
             if let Some(reason) = skip_reason {
-                let event = output
-                    .lines()
-                    .find(|line| line.contains("event=\"fetch_retry_skipped\""))
-                    .expect(&output);
+                let event = skip.expect(&output);
                 assert!(
                     event.contains(&crawl_id) && event.contains(reason),
                     "{event}"
                 );
                 assert!(!event.contains(&host), "{event}");
+            } else {
+                assert!(skip.is_none(), "{output}");
             }
+            println!(
+                "batch 503 fixture request_id={crawl_id} status={status:?} wire_attempts={hits} pages={} skip_reason={skip_reason:?}",
+                rows.len(),
+            );
         }
     }
 

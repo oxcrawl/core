@@ -769,10 +769,9 @@ impl NetworkPolicy for CrawlNetworkPolicy {
             .max(robots_ready.saturating_duration_since(Instant::now()));
         let remaining = self.pipeline.host_pace.remaining(&key).max(wait);
         if remaining >= self.config.remaining_timeout() {
-            return Err(CrawlError::PolicyDenied(
-                "policy wait exceeds task timeout; retry later".into(),
-            )
-            .diagnosed(crate::FailureCode::Deadline));
+            return Err(CrawlError::OriginWaitDeadline(
+                "policy wait exceeds task timeout; retry later",
+            ));
         }
         tokio::time::sleep(remaining).await;
         if self.pipeline.host_pace.restriction_wait(&key).is_some() {

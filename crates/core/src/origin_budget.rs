@@ -87,8 +87,7 @@ pub trait OriginLimiter: Send + Sync {
     }
 }
 pub fn origin_budget_deadline() -> crate::CrawlError {
-    crate::CrawlError::PolicyDenied("regional origin wait exceeds page deadline".into())
-        .diagnosed(crate::FailureCode::Deadline)
+    crate::CrawlError::OriginWaitDeadline("regional origin wait exceeds page deadline")
 }
 
 #[derive(Clone)]
