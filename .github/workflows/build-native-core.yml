@@ -94,6 +94,7 @@ jobs:
           printf 'digest=%s\nversion=%s\n' "$digest" "$version" >> "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@v4
+        if: inputs.runtime_abi == 'bookworm'
         with:
           name: core-native-${{ github.sha }}
           path: ${{ runner.temp }}/core-native-${{ github.run_id }}-${{ github.run_attempt }}
