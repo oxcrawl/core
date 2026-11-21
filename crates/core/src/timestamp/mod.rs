@@ -164,18 +164,17 @@ pub fn verify_response(
     let matches = certs
         .iter()
         .filter(|c| {
-            c.tbs_certificate.issuer == sid.issuer
-                && c.tbs_certificate.serial_number == sid.serial_number
+            let certificate = c.tbs_certificate();
+            certificate.issuer() == &sid.issuer && certificate.serial_number() == &sid.serial_number
         })
         .collect::<Vec<_>>();
     if matches.len() != 1 {
         return Err(error());
     }
     let leaf = matches[0];
-    let ekus = leaf
-        .tbs_certificate
-        .extensions
-        .as_ref()
+    let leaf_certificate = leaf.tbs_certificate();
+    let ekus = leaf_certificate
+        .extensions()
         .ok_or_else(error)?
         .iter()
         .filter(|e| e.extn_id == EKU)
@@ -234,8 +233,9 @@ pub fn verify_response(
     let intermediates = certs
         .iter()
         .filter(|c| {
-            c.tbs_certificate.serial_number != leaf.tbs_certificate.serial_number
-                || c.tbs_certificate.issuer != leaf.tbs_certificate.issuer
+            let certificate = c.tbs_certificate();
+            certificate.serial_number() != leaf_certificate.serial_number()
+                || certificate.issuer() != leaf_certificate.issuer()
         })
         .map(|c| c.to_der().map(CertificateDer::from).map_err(|_| error()))
         .collect::<Result<Vec<_>, _>>()?;

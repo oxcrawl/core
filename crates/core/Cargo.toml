@@ -8,11 +8,10 @@ publish.workspace = true
 
 [dependencies]
 libc = { workspace = true }
-# Keep DER and X.509 types aligned with the stable CMS and TSP crates.
-cms = { version = "0.2.3", default-features = false, features = ["std"] }
-der = { version = "0.7", features = ["alloc", "derive"] }
-x509-tsp = "0.1.0"
-x509-cert = "0.2"
+cms = { version = "0.3.0-rc.2", default-features = false }
+der = { version = "0.8", features = ["alloc", "derive"] }
+x509-tsp = "0.2.0-rc.0"
+x509-cert = "0.3"
 rustls-webpki = { version = "0.103", default-features = false, features = ["aws-lc-rs", "std"] }
 rustls-pki-types = "1"
 aws-lc-rs = { version = "1", default-features = false, features = ["non-fips", "alloc"] }

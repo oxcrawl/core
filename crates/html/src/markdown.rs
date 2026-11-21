@@ -8,12 +8,10 @@
 //! GitHub only supports as HTML (`<mark>`, `<ins>`, `<kbd>`, `<details>`,
 //! `<dl>`, `<ruby>`) stay as that HTML.
 
-use std::rc::Rc;
-
-use htmd::element_handler::{HandlerResult, Handlers};
+use htmd::element_handler::{Context, HandlerResult, Handlers};
+use htmd::node::{Node, NodeChildren, NodeStr};
 use htmd::options::{BulletListMarker, Options};
-use htmd::{Element, HtmlToMarkdown, Node};
-use markup5ever_rcdom::NodeData;
+use htmd::{Element, HtmlToMarkdown};
 use url::Url;
 
 use crate::process::{
@@ -37,19 +35,19 @@ pub(crate) fn convert_markdown(html: &str, base: &str) -> Result<String, String>
         .skip_tags(vec!["title", "style", "noscript"])
         .add_handler(
             vec!["a"],
-            move |handlers: &dyn Handlers, element: Element<'_>| {
+            move |handlers: &dyn Handlers, element: &Element<'_>| {
                 anchor(handlers, element, &base_link)
             },
         )
         .add_handler(
             vec!["img"],
-            move |_handlers: &dyn Handlers, element: Element<'_>| image(element, &base_img),
+            move |_handlers: &dyn Handlers, element: &Element<'_>| image(element, &base_img),
         )
         .add_handler(vec!["sub", "sup"], script_element)
         .add_handler(vec!["hr"], hr_element)
         .add_handler(
             vec!["table"],
-            move |handlers: &dyn Handlers, element: Element<'_>| {
+            move |handlers: &dyn Handlers, element: &Element<'_>| {
                 table_element(handlers, element, &base_table)
             },
         )
@@ -70,7 +68,7 @@ pub(crate) fn convert_markdown(html: &str, base: &str) -> Result<String, String>
         .add_handler(vec!["time"], time_element)
         .add_handler(
             vec!["dl"],
-            move |handlers: &dyn Handlers, element: Element<'_>| {
+            move |handlers: &dyn Handlers, element: &Element<'_>| {
                 dl_element(handlers, element, &base_definition)
             },
         )
@@ -89,7 +87,7 @@ pub(crate) fn convert_markdown(html: &str, base: &str) -> Result<String, String>
         )
         .add_handler(
             vec!["iframe", "video", "audio", "embed", "object"],
-            move |handlers: &dyn Handlers, element: Element<'_>| {
+            move |handlers: &dyn Handlers, element: &Element<'_>| {
                 embed_element(handlers, element, &base_embed)
             },
         )
@@ -114,19 +112,23 @@ fn unescape_table_pipes(markdown: &str) -> String {
     out
 }
 
-fn anchor(handlers: &dyn Handlers, element: Element<'_>, base: &str) -> Option<HandlerResult> {
+fn anchor(handlers: &dyn Handlers, element: &Element<'_>, base: &str) -> Option<HandlerResult> {
     let plain = one_line(&plain_text(element.node));
-    if is_footnote_backlink(&element) {
+    if is_footnote_backlink(element) {
         return Some(String::new().into());
     }
-    if let Some(label) = footnote_ref_label(&element, plain.trim()) {
+    if let Some(label) = footnote_ref_label(element, plain.trim()) {
         return Some(format!("[^{label}]").into());
     }
-    let href = attr(&element, "href");
-    let title = attr(&element, "title").unwrap_or("").trim().to_string();
+    let href = attr(element, "href");
+    let title = attr(element, "title")
+        .as_deref()
+        .unwrap_or("")
+        .trim()
+        .to_string();
     let rich = has_rich(element.node);
     let label = if rich {
-        one_line(&handlers.walk_children(element.node).content)
+        one_line(&handlers.walk_children_content(element.node, element.context))
     } else {
         plain.clone()
     };
@@ -136,7 +138,7 @@ fn anchor(handlers: &dyn Handlers, element: Element<'_>, base: &str) -> Option<H
     let Some(href) = href else {
         return Some(label.into());
     };
-    let Some(href) = absolute(base, href) else {
+    let Some(href) = absolute(base, &href) else {
         return Some(label.into());
     };
     if is_infrastructure_url(&href) {
@@ -168,39 +170,44 @@ fn anchor(handlers: &dyn Handlers, element: Element<'_>, base: &str) -> Option<H
     Some(markdown_link(&text, &href, quoted).into())
 }
 
-fn image(element: Element<'_>, base: &str) -> Option<HandlerResult> {
-    if hidden_tracking_pixel(&element) {
+fn image(element: &Element<'_>, base: &str) -> Option<HandlerResult> {
+    if hidden_tracking_pixel(element) {
         return Some(String::new().into());
     }
-    if class_tokens(&element)
-        .any(|token| token.to_ascii_lowercase().starts_with("mwe-math-fallback"))
-    {
+    if attr(element, "class").is_some_and(|class| {
+        class
+            .split_whitespace()
+            .any(|token| token.to_ascii_lowercase().starts_with("mwe-math-fallback"))
+    }) {
         return Some(String::new().into());
     }
-    let alt = attr(&element, "alt").unwrap_or("");
-    if is_emoji(&element) && !alt.is_empty() && alt.chars().count() <= 8 {
+    let alt_attr = attr(element, "alt");
+    let alt = alt_attr.as_deref().unwrap_or("");
+    if is_emoji(element) && !alt.is_empty() && alt.chars().count() <= 8 {
         if let Some(shortcode) = emoji_shortcode(alt) {
             return Some(shortcode.to_string().into());
         }
         return Some(alt.to_string().into());
     }
-    let candidate = attr(&element, "src")
+    let candidate = attr(element, "src")
         .filter(|v| !v.is_empty())
-        .or_else(|| attr(&element, "data-src"))
-        .or_else(|| attr(&element, "data-original"))
-        .or_else(|| attr(&element, "data-lazy-src"));
-    let responsive = attr(&element, "srcset")
-        .or_else(|| attr(&element, "data-srcset"))
-        .and_then(|v| v.split_whitespace().next());
-    let picture = parent_of(element.node)
-        .filter(|parent| tag_name(parent).as_deref() == Some("picture"))
+        .or_else(|| attr(element, "data-src"))
+        .or_else(|| attr(element, "data-original"))
+        .or_else(|| attr(element, "data-lazy-src"));
+    let srcset = attr(element, "srcset").or_else(|| attr(element, "data-srcset"));
+    let responsive = srcset.as_deref().and_then(|v| v.split_whitespace().next());
+    let picture = element
+        .node
+        .parent()
+        .filter(|parent| parent.tag_name() == Some("picture"))
         .and_then(|parent| {
-            element_children(&parent).iter().find_map(|node| {
-                node_attr(node, "srcset")
+            element_children(&parent.children()).find_map(|node| {
+                node_attr(&node, "srcset")
                     .and_then(|set| set.split_whitespace().next().map(str::to_owned))
             })
         });
     let src = candidate
+        .as_deref()
         .or(responsive)
         .or(picture.as_deref())
         .unwrap_or("")
@@ -214,7 +221,8 @@ fn image(element: Element<'_>, base: &str) -> Option<HandlerResult> {
         return Some(String::new().into());
     };
     let src = src.replace('(', "%28").replace(')', "%29");
-    let title = attr(&element, "title").unwrap_or("").trim();
+    let title_attr = attr(element, "title");
+    let title = title_attr.as_deref().unwrap_or("").trim();
     let alt = escape_brackets(alt);
     if title.is_empty() {
         Some(format!("![{alt}]({src})").into())
@@ -239,7 +247,10 @@ fn hidden_tracking_pixel(element: &Element<'_>) -> bool {
     ]
     .iter()
     .any(|key| attr(element, key).is_some_and(|v| !v.trim().is_empty()))
-        || parent_of(element.node).is_some_and(|p| tag_name(&p).as_deref() == Some("picture"))
+        || element
+            .node
+            .parent()
+            .is_some_and(|p| p.tag_name() == Some("picture"))
     {
         return false;
     }
@@ -258,9 +269,9 @@ fn hidden_tracking_pixel(element: &Element<'_>) -> bool {
         })
 }
 
-fn script_element(handlers: &dyn Handlers, element: Element<'_>) -> Option<HandlerResult> {
+fn script_element(handlers: &dyn Handlers, element: &Element<'_>) -> Option<HandlerResult> {
     if has_element_child(element.node) {
-        return Some(handlers.walk_children(element.node));
+        return Some(handlers.walk_children(element.node, element.context));
     }
     let sup = element.tag.eq_ignore_ascii_case("sup");
     let raw = plain_text(element.node);
@@ -286,8 +297,8 @@ fn script_element(handlers: &dyn Handlers, element: Element<'_>) -> Option<Handl
     Some(format!("<{tag}>{}</{tag}>", escape_html(raw)).into())
 }
 
-fn hr_element(_handlers: &dyn Handlers, element: Element<'_>) -> Option<HandlerResult> {
-    if class_has(&element, "footnotes-sep") {
+fn hr_element(_handlers: &dyn Handlers, element: &Element<'_>) -> Option<HandlerResult> {
+    if class_has(element, "footnotes-sep") {
         return Some(String::new().into());
     }
     Some("\n\n---\n\n".to_string().into())
@@ -308,7 +319,7 @@ struct Cell {
 
 fn table_element(
     handlers: &dyn Handlers,
-    element: Element<'_>,
+    element: &Element<'_>,
     base: &str,
 ) -> Option<HandlerResult> {
     if complex_table(element.node) {
@@ -316,7 +327,7 @@ fn table_element(
     }
 
     if inside_cell(element.node) {
-        let text = one_line(&handlers.walk_children(element.node).content);
+        let text = one_line(&handlers.walk_children_content(element.node, element.context));
         return Some(text.into());
     }
     let col_align = column_aligns(element.node);
@@ -325,26 +336,26 @@ fn table_element(
     let mut rows: Vec<Vec<Cell>> = Vec::new();
     let mut header_done = false;
 
-    for child in element_children(element.node) {
-        match tag_name(&child).as_deref() {
+    for child in element_children(&element.node.children()) {
+        match child.tag_name() {
             Some("caption") => {
-                if let Some(result) = handlers.handle(&child) {
+                if let Some(result) = handlers.handle(&child, Context::INLINE) {
                     caption = one_line(&result.content);
                 }
             }
             Some("colgroup") | Some("col") => {}
             Some("thead") => {
-                if let Some(row) = first_row(&child) {
-                    let cells = row_cells(handlers, &row);
-                    if !cells.is_empty() {
-                        header = cells;
-                        header_done = true;
-                    }
+                let children = child.children();
+                let row = element_children(&children).find(|row| row.tag_name() == Some("tr"));
+                let cells = row_cells(handlers, row.as_ref().unwrap_or(&child));
+                if !cells.is_empty() {
+                    header = cells;
+                    header_done = true;
                 }
             }
             Some("tbody") | Some("tfoot") => {
-                for row in element_children(&child) {
-                    if tag_name(&row).as_deref() != Some("tr") {
+                for row in element_children(&child.children()) {
+                    if row.tag_name() != Some("tr") {
                         continue;
                     }
                     push_row(handlers, &row, &mut header, &mut rows, &mut header_done);
@@ -363,7 +374,7 @@ fn table_element(
 
 fn push_row(
     handlers: &dyn Handlers,
-    row: &Rc<Node>,
+    row: &Node<'_>,
     header: &mut Vec<Cell>,
     rows: &mut Vec<Vec<Cell>>,
     header_done: &mut bool,
@@ -380,21 +391,14 @@ fn push_row(
     }
 }
 
-fn first_row(node: &Rc<Node>) -> Option<Rc<Node>> {
-    element_children(node)
-        .into_iter()
-        .find(|child| tag_name(child).as_deref() == Some("tr"))
-        .or_else(|| Some(Rc::clone(node)))
-}
-
-fn row_cells(handlers: &dyn Handlers, row: &Rc<Node>) -> Vec<Cell> {
+fn row_cells(handlers: &dyn Handlers, row: &Node<'_>) -> Vec<Cell> {
     let mut cells = Vec::new();
-    for cell in element_children(row) {
-        let tag = tag_name(&cell).unwrap_or_default();
+    for cell in element_children(&row.children()) {
+        let tag = cell.tag_name().unwrap_or_default();
         if tag != "td" && tag != "th" {
             continue;
         }
-        let Some(result) = handlers.handle(&cell) else {
+        let Some(result) = handlers.handle(&cell, Context::INLINE) else {
             continue;
         };
         let text = one_line(&result.content);
@@ -486,17 +490,17 @@ fn column_align(
         .unwrap_or(Align::Default)
 }
 
-fn column_aligns(table: &Rc<Node>) -> Vec<Option<Align>> {
+fn column_aligns(table: &Node<'_>) -> Vec<Option<Align>> {
     let mut aligns = Vec::new();
-    for child in element_children(table) {
-        match tag_name(&child).as_deref() {
+    for child in element_children(&table.children()) {
+        match child.tag_name() {
             Some("col") => aligns.push(align_of(&child)),
             Some("colgroup") => {
-                let cols: Vec<Rc<Node>> = element_children(&child)
-                    .into_iter()
-                    .filter(|col| tag_name(col).as_deref() == Some("col"))
-                    .collect();
-                if cols.is_empty() {
+                let children = child.children();
+                let mut cols = element_children(&children)
+                    .filter(|col| col.tag_name() == Some("col"))
+                    .peekable();
+                if cols.peek().is_none() {
                     aligns.push(align_of(&child));
                 } else {
                     for col in cols {
@@ -510,7 +514,7 @@ fn column_aligns(table: &Rc<Node>) -> Vec<Option<Align>> {
     aligns
 }
 
-fn align_of(node: &Rc<Node>) -> Option<Align> {
+fn align_of(node: &Node<'_>) -> Option<Align> {
     if let Some(value) = node_attr(node, "align")
         && let Some(align) = parse_align(&value)
     {
@@ -536,7 +540,7 @@ fn parse_align(value: &str) -> Option<Align> {
     }
 }
 
-fn colspan(node: &Rc<Node>) -> usize {
+fn colspan(node: &Node<'_>) -> usize {
     node_attr(node, "colspan")
         .and_then(|value| value.parse().ok())
         .unwrap_or(1)
@@ -560,8 +564,9 @@ fn escape_cell(text: &str) -> String {
     out
 }
 
-fn tex_script(_handlers: &dyn Handlers, element: Element<'_>) -> Option<HandlerResult> {
-    let ty = attr(&element, "type").unwrap_or("");
+fn tex_script(_handlers: &dyn Handlers, element: &Element<'_>) -> Option<HandlerResult> {
+    let type_attr = attr(element, "type");
+    let ty = type_attr.as_deref().unwrap_or("");
     if !is_math_type(ty) {
         return Some(String::new().into());
     }
@@ -569,76 +574,75 @@ fn tex_script(_handlers: &dyn Handlers, element: Element<'_>) -> Option<HandlerR
     Some(wrap_math(&plain_text(element.node), display).into())
 }
 
-fn math_element(_handlers: &dyn Handlers, element: Element<'_>) -> Option<HandlerResult> {
+fn math_element(_handlers: &dyn Handlers, element: &Element<'_>) -> Option<HandlerResult> {
     let tex = find_tex_annotation(element.node)
-        .or_else(|| attr(&element, "alttext").map(str::to_string))
+        .or_else(|| attr(element, "alttext").map(|value| value.to_string()))
         .unwrap_or_else(|| plain_text(element.node));
-    Some(wrap_math(&tex, math_is_display(&element)).into())
+    Some(wrap_math(&tex, math_is_display(element)).into())
 }
 
-fn span_element(handlers: &dyn Handlers, element: Element<'_>) -> Option<HandlerResult> {
-    if class_has(&element, "katex-html") {
+fn span_element(handlers: &dyn Handlers, element: &Element<'_>) -> Option<HandlerResult> {
+    if class_has(element, "katex-html") {
         return Some(String::new().into());
     }
-    let display = class_has(&element, "math-display");
-    let inline = class_has(&element, "math-inline");
+    let display = class_has(element, "math-display");
+    let inline = class_has(element, "math-inline");
     if (display || inline) && !has_element_child(element.node) {
         return Some(wrap_math(&plain_text(element.node), display).into());
     }
-    if is_spoiler(&element) {
-        return Some(spoiler(&handlers.walk_children(element.node).content).into());
+    if is_spoiler(element) {
+        return Some(
+            spoiler(&handlers.walk_children_content(element.node, element.context)).into(),
+        );
     }
     handlers.fallback(element)
 }
 
-fn strike_element(handlers: &dyn Handlers, element: Element<'_>) -> Option<HandlerResult> {
-    let content = one_line(&handlers.walk_children(element.node).content);
+fn strike_element(handlers: &dyn Handlers, element: &Element<'_>) -> Option<HandlerResult> {
+    let content = one_line(&handlers.walk_children_content(element.node, element.context));
     if content.is_empty() {
         return Some(String::new().into());
     }
     Some(format!("~~{content}~~").into())
 }
 
-fn input_element(_handlers: &dyn Handlers, element: Element<'_>) -> Option<HandlerResult> {
-    let kind = attr(&element, "type").unwrap_or("");
-    if !kind.eq_ignore_ascii_case("checkbox") {
+fn input_element(_handlers: &dyn Handlers, element: &Element<'_>) -> Option<HandlerResult> {
+    if !attr(element, "type").is_some_and(|kind| kind.eq_ignore_ascii_case("checkbox")) {
         return Some(String::new().into());
     }
-    let checked = element.attrs.iter().any(|attribute| {
-        attribute
-            .name
-            .local
-            .as_ref()
-            .eq_ignore_ascii_case("checked")
-    });
+    let checked = element.node.attr("checked").is_some();
     let mark = if checked { "[x] " } else { "[ ] " };
     Some(mark.to_string().into())
 }
 
-fn list_element(handlers: &dyn Handlers, element: Element<'_>) -> Option<HandlerResult> {
+fn list_element(handlers: &dyn Handlers, element: &Element<'_>) -> Option<HandlerResult> {
     if children_are_footnotes(element.node) {
-        return Some(handlers.walk_children(element.node).content.into());
+        return Some(
+            handlers
+                .walk_children_content(element.node, element.context)
+                .into(),
+        );
     }
     handlers.fallback(element)
 }
 
-fn list_item_element(handlers: &dyn Handlers, element: Element<'_>) -> Option<HandlerResult> {
-    if let Some(label) = footnote_def_label(&element) {
-        let body = handlers.walk_children(element.node).content;
+fn list_item_element(handlers: &dyn Handlers, element: &Element<'_>) -> Option<HandlerResult> {
+    if let Some(label) = footnote_def_label(element) {
+        let body = handlers.walk_children_content(element.node, element.context);
         return Some(format_footnote(&label, &body).into());
     }
     handlers.fallback(element)
 }
 
-fn mark_element(handlers: &dyn Handlers, element: Element<'_>) -> Option<HandlerResult> {
+fn mark_element(handlers: &dyn Handlers, element: &Element<'_>) -> Option<HandlerResult> {
     html_inline(handlers, element, "mark")
 }
 
-fn ins_element(handlers: &dyn Handlers, element: Element<'_>) -> Option<HandlerResult> {
+fn ins_element(handlers: &dyn Handlers, element: &Element<'_>) -> Option<HandlerResult> {
     html_inline(handlers, element, "ins")
 }
 
-fn kbd_element(handlers: &dyn Handlers, element: Element<'_>) -> Option<HandlerResult> {
+fn kbd_element(handlers: &dyn Handlers, element: &Element<'_>) -> Option<HandlerResult> {
     let tag = if element.tag.eq_ignore_ascii_case("samp") {
         "samp"
     } else {
@@ -647,13 +651,14 @@ fn kbd_element(handlers: &dyn Handlers, element: Element<'_>) -> Option<HandlerR
     html_inline(handlers, element, tag)
 }
 
-fn italic_element(handlers: &dyn Handlers, element: Element<'_>) -> Option<HandlerResult> {
+fn italic_element(handlers: &dyn Handlers, element: &Element<'_>) -> Option<HandlerResult> {
     wrapped(handlers, element, "*", "*")
 }
 
-fn abbr_element(handlers: &dyn Handlers, element: Element<'_>) -> Option<HandlerResult> {
-    let text = one_line(&handlers.walk_children(element.node).content);
-    let title = attr(&element, "title").unwrap_or("").trim();
+fn abbr_element(handlers: &dyn Handlers, element: &Element<'_>) -> Option<HandlerResult> {
+    let text = one_line(&handlers.walk_children_content(element.node, element.context));
+    let title_attr = attr(element, "title");
+    let title = title_attr.as_deref().unwrap_or("").trim();
     if text.is_empty() {
         return Some(title.to_string().into());
     }
@@ -663,13 +668,17 @@ fn abbr_element(handlers: &dyn Handlers, element: Element<'_>) -> Option<Handler
     Some(format!("{text} ({title})").into())
 }
 
-fn quote_element(handlers: &dyn Handlers, element: Element<'_>) -> Option<HandlerResult> {
+fn quote_element(handlers: &dyn Handlers, element: &Element<'_>) -> Option<HandlerResult> {
     wrapped(handlers, element, "\"", "\"")
 }
 
-fn time_element(handlers: &dyn Handlers, element: Element<'_>) -> Option<HandlerResult> {
-    let text = one_line(&handlers.walk_children(element.node).content);
-    let stamp = attr(&element, "datetime").unwrap_or("").trim().to_string();
+fn time_element(handlers: &dyn Handlers, element: &Element<'_>) -> Option<HandlerResult> {
+    let text = one_line(&handlers.walk_children_content(element.node, element.context));
+    let stamp = attr(element, "datetime")
+        .as_deref()
+        .unwrap_or("")
+        .trim()
+        .to_string();
     if text.is_empty() {
         return Some(stamp.into());
     }
@@ -679,7 +688,11 @@ fn time_element(handlers: &dyn Handlers, element: Element<'_>) -> Option<Handler
     Some(format!("{text} ({stamp})").into())
 }
 
-fn dl_element(_handlers: &dyn Handlers, element: Element<'_>, base: &str) -> Option<HandlerResult> {
+fn dl_element(
+    _handlers: &dyn Handlers,
+    element: &Element<'_>,
+    base: &str,
+) -> Option<HandlerResult> {
     if plain_text(element.node).trim().is_empty() {
         return Some(String::new().into());
     }
@@ -689,35 +702,35 @@ fn dl_element(_handlers: &dyn Handlers, element: Element<'_>, base: &str) -> Opt
     Some(format!("\n\n{}\n\n", safe_table_html(element.node, base)).into())
 }
 
-fn dt_element(handlers: &dyn Handlers, element: Element<'_>) -> Option<HandlerResult> {
-    let term = one_line(&handlers.walk_children(element.node).content);
+fn dt_element(handlers: &dyn Handlers, element: &Element<'_>) -> Option<HandlerResult> {
+    let term = one_line(&handlers.walk_children_content(element.node, element.context));
     if term.is_empty() {
         return Some(String::new().into());
     }
     Some(format!("<dt>{}</dt>\n", escape_html(&term)).into())
 }
 
-fn dd_element(handlers: &dyn Handlers, element: Element<'_>) -> Option<HandlerResult> {
-    let body = one_line(&handlers.walk_children(element.node).content);
+fn dd_element(handlers: &dyn Handlers, element: &Element<'_>) -> Option<HandlerResult> {
+    let body = one_line(&handlers.walk_children_content(element.node, element.context));
     if body.is_empty() {
         return Some(String::new().into());
     }
     Some(format!("<dd>{}</dd>\n", escape_html(&body)).into())
 }
 
-fn figcaption_element(handlers: &dyn Handlers, element: Element<'_>) -> Option<HandlerResult> {
-    let caption = one_line(&handlers.walk_children(element.node).content);
+fn figcaption_element(handlers: &dyn Handlers, element: &Element<'_>) -> Option<HandlerResult> {
+    let caption = one_line(&handlers.walk_children_content(element.node, element.context));
     if caption.is_empty() {
         return Some(String::new().into());
     }
     Some(format!("\n\n*{caption}*\n\n").into())
 }
 
-fn details_element(handlers: &dyn Handlers, element: Element<'_>) -> Option<HandlerResult> {
+fn details_element(handlers: &dyn Handlers, element: &Element<'_>) -> Option<HandlerResult> {
     let summary = summary_text(element.node);
-    let body = handlers.walk_children(element.node).content;
+    let body = handlers.walk_children_content(element.node, element.context);
     let body = body.trim();
-    let open = if has_flag(&element, "open") {
+    let open = if has_flag(element, "open") {
         " open"
     } else {
         ""
@@ -735,52 +748,52 @@ fn details_element(handlers: &dyn Handlers, element: Element<'_>) -> Option<Hand
     )
 }
 
-fn summary_element(handlers: &dyn Handlers, element: Element<'_>) -> Option<HandlerResult> {
+fn summary_element(handlers: &dyn Handlers, element: &Element<'_>) -> Option<HandlerResult> {
     if parent_tag_is(element.node, "details") {
         return Some(String::new().into());
     }
-    let text = one_line(&handlers.walk_children(element.node).content);
+    let text = one_line(&handlers.walk_children_content(element.node, element.context));
     if text.is_empty() {
         return Some(String::new().into());
     }
     Some(format!("**{text}**").into())
 }
 
-fn ruby_element(handlers: &dyn Handlers, element: Element<'_>) -> Option<HandlerResult> {
-    let inner = one_line(&handlers.walk_children(element.node).content);
+fn ruby_element(handlers: &dyn Handlers, element: &Element<'_>) -> Option<HandlerResult> {
+    let inner = one_line(&handlers.walk_children_content(element.node, element.context));
     if inner.is_empty() {
         return Some(String::new().into());
     }
     Some(format!("<ruby>{inner}</ruby>").into())
 }
 
-fn rt_element(handlers: &dyn Handlers, element: Element<'_>) -> Option<HandlerResult> {
-    let reading = one_line(&handlers.walk_children(element.node).content);
+fn rt_element(handlers: &dyn Handlers, element: &Element<'_>) -> Option<HandlerResult> {
+    let reading = one_line(&handlers.walk_children_content(element.node, element.context));
     if reading.is_empty() {
         return Some(String::new().into());
     }
     Some(format!("<rt>{}</rt>", escape_html(&reading)).into())
 }
 
-fn emoji_element(handlers: &dyn Handlers, element: Element<'_>) -> Option<HandlerResult> {
-    if let Some(alias) = attr(&element, "alias")
+fn emoji_element(handlers: &dyn Handlers, element: &Element<'_>) -> Option<HandlerResult> {
+    if let Some(alias) = attr(element, "alias")
         && let Some(shortcode) = emoji_shortcode(&format!(":{alias}:"))
     {
         return Some(shortcode.to_string().into());
     }
-    let text = one_line(&handlers.walk_children(element.node).content);
+    let text = one_line(&handlers.walk_children_content(element.node, element.context));
     if let Some(shortcode) = emoji_shortcode(&text) {
         return Some(shortcode.to_string().into());
     }
     Some(text.into())
 }
 
-fn skip_element(_handlers: &dyn Handlers, _element: Element<'_>) -> Option<HandlerResult> {
+fn skip_element(_handlers: &dyn Handlers, _element: &Element<'_>) -> Option<HandlerResult> {
     Some(String::new().into())
 }
 
-fn callout_element(handlers: &dyn Handlers, element: Element<'_>) -> Option<HandlerResult> {
-    if let Some(lang) = diagram_language(&element)
+fn callout_element(handlers: &dyn Handlers, element: &Element<'_>) -> Option<HandlerResult> {
+    if let Some(lang) = diagram_language(element)
         && !contains_tag(element.node, "svg")
     {
         let body = plain_text(element.node);
@@ -789,25 +802,27 @@ fn callout_element(handlers: &dyn Handlers, element: Element<'_>) -> Option<Hand
             return Some(fenced(lang, body).into());
         }
     }
-    if let Some(kind) = admonition_kind(&element) {
-        let body = handlers.walk_children(element.node).content;
+    if let Some(kind) = admonition_kind(element) {
+        let body = handlers.walk_children_content(element.node, element.context);
         return Some(render_alert(kind, &body).into());
     }
-    if is_spoiler(&element) {
-        return Some(spoiler(&handlers.walk_children(element.node).content).into());
+    if is_spoiler(element) {
+        return Some(
+            spoiler(&handlers.walk_children_content(element.node, element.context)).into(),
+        );
     }
     handlers.fallback(element)
 }
 
 fn embed_element(
     handlers: &dyn Handlers,
-    element: Element<'_>,
+    element: &Element<'_>,
     base: &str,
 ) -> Option<HandlerResult> {
-    let src = attr(&element, "src")
-        .or_else(|| attr(&element, "data"))
-        .or_else(|| attr(&element, "data-src"))
-        .map(str::to_string)
+    let src = attr(element, "src")
+        .or_else(|| attr(element, "data"))
+        .or_else(|| attr(element, "data-src"))
+        .map(|value| value.to_string())
         .or_else(|| child_source_src(element.node));
     let Some(src) = src.filter(|value| !value.is_empty()) else {
         return handlers.fallback(element);
@@ -815,8 +830,9 @@ fn embed_element(
     let Some(src) = absolute(base, &src) else {
         return Some(String::new().into());
     };
-    let label = attr(&element, "title")
-        .or_else(|| attr(&element, "aria-label"))
+    let label = attr(element, "title")
+        .or_else(|| attr(element, "aria-label"))
+        .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_string)
@@ -826,19 +842,19 @@ fn embed_element(
 
 fn wrapped(
     handlers: &dyn Handlers,
-    element: Element<'_>,
+    element: &Element<'_>,
     open: &str,
     close: &str,
 ) -> Option<HandlerResult> {
-    let content = one_line(&handlers.walk_children(element.node).content);
+    let content = one_line(&handlers.walk_children_content(element.node, element.context));
     if content.is_empty() {
         return Some(String::new().into());
     }
     Some(format!("{open}{content}{close}").into())
 }
 
-fn html_inline(handlers: &dyn Handlers, element: Element<'_>, tag: &str) -> Option<HandlerResult> {
-    let content = one_line(&handlers.walk_children(element.node).content);
+fn html_inline(handlers: &dyn Handlers, element: &Element<'_>, tag: &str) -> Option<HandlerResult> {
+    let content = one_line(&handlers.walk_children_content(element.node, element.context));
     if content.is_empty() {
         return Some(String::new().into());
     }
@@ -1035,6 +1051,7 @@ fn emoji_shortcode(text: &str) -> Option<&str> {
 
 fn diagram_language(element: &Element<'_>) -> Option<String> {
     attr(element, "class")
+        .as_deref()
         .and_then(language_of_class)
         .filter(|lang| {
             matches!(
@@ -1060,21 +1077,33 @@ fn spoiler(text: &str) -> String {
 }
 
 fn is_spoiler(element: &Element<'_>) -> bool {
-    class_tokens(element).any(|token| {
-        let token = token.to_ascii_lowercase();
-        token == "spoiler" || token == "md-spoiler" || token.ends_with("-spoiler")
-    })
+    let class = attr(element, "class");
+    class
+        .as_deref()
+        .unwrap_or("")
+        .split_whitespace()
+        .any(|token| {
+            let token = token.to_ascii_lowercase();
+            token == "spoiler" || token == "md-spoiler" || token.ends_with("-spoiler")
+        })
 }
 
 fn is_emoji(element: &Element<'_>) -> bool {
-    class_tokens(element).any(|token| {
-        let token = token.to_ascii_lowercase();
-        token == "emoji" || token == "twemoji" || token.contains("emoji")
-    })
+    let class = attr(element, "class");
+    class
+        .as_deref()
+        .unwrap_or("")
+        .split_whitespace()
+        .any(|token| {
+            let token = token.to_ascii_lowercase();
+            token == "emoji" || token == "twemoji" || token.contains("emoji")
+        })
 }
 
 fn admonition_kind(element: &Element<'_>) -> Option<&'static str> {
-    class_tokens(element).find_map(|token| kind_from_class(token))
+    attr(element, "class")?
+        .split_whitespace()
+        .find_map(kind_from_class)
 }
 
 fn kind_from_class(token: &str) -> Option<&'static str> {
@@ -1127,19 +1156,19 @@ fn is_alert_title(line: &str, kind: &str) -> bool {
         }
 }
 
-fn summary_text(node: &Rc<Node>) -> String {
-    for child in node.children.borrow().iter() {
-        if tag_name(child).as_deref() == Some("summary") {
-            return one_line(&plain_text(child));
+fn summary_text(node: &Node<'_>) -> String {
+    for child in node.children().iter() {
+        if child.tag_name() == Some("summary") {
+            return one_line(&plain_text(&child));
         }
     }
     String::new()
 }
 
-fn child_source_src(node: &Rc<Node>) -> Option<String> {
-    for child in node.children.borrow().iter() {
-        if tag_name(child).as_deref() == Some("source")
-            && let Some(src) = node_attr(child, "src")
+fn child_source_src(node: &Node<'_>) -> Option<String> {
+    for child in node.children().iter() {
+        if child.tag_name() == Some("source")
+            && let Some(src) = node_attr(&child, "src")
             && !src.is_empty()
         {
             return Some(src);
@@ -1167,10 +1196,10 @@ fn media_label(tag: &str, url: &str) -> String {
     .to_string()
 }
 
-fn parent_tag_is(node: &Rc<Node>, tag: &str) -> bool {
-    parent_of(node)
+fn parent_tag_is(node: &Node<'_>, tag: &str) -> bool {
+    node.parent()
         .as_ref()
-        .and_then(tag_name)
+        .and_then(Node::tag_name)
         .is_some_and(|name| name == tag)
 }
 
@@ -1205,7 +1234,7 @@ fn math_is_display(element: &Element<'_>) -> bool {
     if node_class_marks_display(element.node) {
         return true;
     }
-    let mut current = parent_of(element.node);
+    let mut current = element.node.parent();
     for _ in 0..4 {
         let Some(node) = current else {
             break;
@@ -1213,63 +1242,54 @@ fn math_is_display(element: &Element<'_>) -> bool {
         if node_class_marks_display(&node) {
             return true;
         }
-        let tag = tag_name(&node).unwrap_or_default();
+        let tag = node.tag_name().unwrap_or_default();
         if matches!(
-            tag.as_str(),
+            tag,
             "p" | "li" | "td" | "th" | "article" | "body" | "main" | "section"
         ) {
             break;
         }
-        current = parent_of(&node);
+        current = node.parent();
     }
     false
 }
 
-fn find_tex_annotation(node: &Rc<Node>) -> Option<String> {
-    if let NodeData::Element { name, attrs, .. } = &node.data
-        && name.local.as_ref().eq_ignore_ascii_case("annotation")
+fn find_tex_annotation(node: &Node<'_>) -> Option<String> {
+    if node.tag_name() == Some("annotation")
+        && node
+            .attr("encoding")
+            .is_some_and(|encoding| encoding.to_ascii_lowercase().contains("x-tex"))
     {
-        let tex = attrs.borrow().iter().any(|attribute| {
-            attribute
-                .name
-                .local
-                .as_ref()
-                .eq_ignore_ascii_case("encoding")
-                && attribute
-                    .value
-                    .as_ref()
-                    .to_ascii_lowercase()
-                    .contains("x-tex")
-        });
-        if tex {
-            let text = plain_text(node);
-            if !text.trim().is_empty() {
-                return Some(text);
-            }
+        let text = plain_text(node);
+        if !text.trim().is_empty() {
+            return Some(text);
         }
     }
-    for child in node.children.borrow().iter() {
-        if let Some(found) = find_tex_annotation(child) {
-            return Some(found);
-        }
-    }
-    None
+    node.children()
+        .iter()
+        .find_map(|child| find_tex_annotation(&child))
 }
 
 fn is_footnote_backlink(element: &Element<'_>) -> bool {
     class_has(element, "footnote-backref")
         || class_has(element, "footnote-back")
         || attr(element, "role").is_some_and(|role| role == "doc-backlink")
-        || fragment(element).is_some_and(|value| {
-            let value = value.to_ascii_lowercase();
-            value.starts_with("fnref") || value.starts_with("footnote-ref")
-        })
+        || attr(element, "href")
+            .as_deref()
+            .and_then(fragment)
+            .is_some_and(|value| {
+                let value = value.to_ascii_lowercase();
+                value.starts_with("fnref") || value.starts_with("footnote-ref")
+            })
 }
 
 fn footnote_ref_label(element: &Element<'_>, text: &str) -> Option<String> {
     let marked = class_has(element, "footnote-ref")
         || attr(element, "role").is_some_and(|role| role == "doc-noteref");
-    let from_href = fragment(element).and_then(normalize_fn_id);
+    let from_href = attr(element, "href")
+        .as_deref()
+        .and_then(fragment)
+        .and_then(normalize_fn_id);
     if marked {
         return from_href.or_else(|| marker_digits(text));
     }
@@ -1283,7 +1303,7 @@ fn footnote_ref_label(element: &Element<'_>, text: &str) -> Option<String> {
 
 fn footnote_def_label(element: &Element<'_>) -> Option<String> {
     let id = attr(element, "id")?;
-    let label = normalize_fn_id(id)?;
+    let label = normalize_fn_id(&id)?;
     let marked = class_has(element, "footnote-item")
         || class_has(element, "footnote")
         || attr(element, "role").is_some_and(|role| role == "doc-endnote")
@@ -1291,24 +1311,22 @@ fn footnote_def_label(element: &Element<'_>) -> Option<String> {
     if marked { Some(label) } else { None }
 }
 
-fn children_are_footnotes(node: &Rc<Node>) -> bool {
-    let children = node.children.borrow();
-    let items: Vec<&Rc<Node>> = children
-        .iter()
-        .filter(|child| tag_name(child).as_deref() == Some("li"))
-        .collect();
-    !items.is_empty()
-        && items.iter().all(|item| {
-            node_attr(item, "id")
+fn children_are_footnotes(node: &Node<'_>) -> bool {
+    let children = node.children();
+    let mut items = element_children(&children)
+        .filter(|child| child.tag_name() == Some("li"))
+        .peekable();
+    items.peek().is_some()
+        && items.all(|item| {
+            item.attr("id")
                 .and_then(|id| normalize_fn_id(&id))
                 .is_some()
         })
 }
 
-fn fragment<'a>(element: &'a Element<'a>) -> Option<&'a str> {
-    let href = attr(element, "href")?;
-    let (_, frag) = href.split_once('#')?;
-    if frag.is_empty() { None } else { Some(frag) }
+fn fragment(href: &str) -> Option<&str> {
+    let (_, fragment) = href.split_once('#')?;
+    (!fragment.is_empty()).then_some(fragment)
 }
 
 fn normalize_fn_id(value: &str) -> Option<String> {
@@ -1352,14 +1370,14 @@ fn marker_digits(text: &str) -> Option<String> {
 }
 
 fn class_has(element: &Element<'_>, needle: &str) -> bool {
-    class_tokens(element).any(|token| token.eq_ignore_ascii_case(needle))
+    attr(element, "class").is_some_and(|class| {
+        class
+            .split_whitespace()
+            .any(|token| token.eq_ignore_ascii_case(needle))
+    })
 }
 
-fn class_tokens<'a>(element: &'a Element<'a>) -> impl Iterator<Item = &'a str> {
-    attr(element, "class").unwrap_or("").split_whitespace()
-}
-
-fn node_class_marks_display(node: &Rc<Node>) -> bool {
+fn node_class_marks_display(node: &Node<'_>) -> bool {
     node_attr(node, "class").is_some_and(|class| {
         class.split_whitespace().any(|token| {
             let token = token.to_ascii_lowercase();
@@ -1368,24 +1386,18 @@ fn node_class_marks_display(node: &Rc<Node>) -> bool {
     })
 }
 
-fn node_attr(node: &Rc<Node>, name: &str) -> Option<String> {
-    let NodeData::Element { attrs, .. } = &node.data else {
-        return None;
-    };
-    attrs.borrow().iter().find_map(|attribute| {
-        if attribute.name.local.as_ref().eq_ignore_ascii_case(name) {
-            Some(attribute.value.to_string())
-        } else {
-            None
-        }
-    })
+fn node_attr(node: &Node<'_>, name: &str) -> Option<String> {
+    node.attrs()
+        .iter()
+        .find_map(|(key, value)| key.eq_ignore_ascii_case(name).then(|| value.to_owned()))
 }
 
-fn pre_element(_handlers: &dyn Handlers, element: Element<'_>) -> Option<HandlerResult> {
-    let lang = attr(&element, "class")
+fn pre_element(_handlers: &dyn Handlers, element: &Element<'_>) -> Option<HandlerResult> {
+    let lang = attr(element, "class")
+        .as_deref()
         .and_then(language_of_class)
         .or_else(|| {
-            element_children(element.node)
+            element_children(&element.node.children())
                 .into_iter()
                 .find_map(|node| node_attr(&node, "class").and_then(|v| language_of_class(&v)))
         });
@@ -1433,12 +1445,8 @@ fn fence_for(body: &str) -> String {
     "`".repeat(3.max(longest + 1))
 }
 
-fn attr<'a>(element: &'a Element<'a>, name: &str) -> Option<&'a str> {
-    element
-        .attrs
-        .iter()
-        .find(|attribute| attribute.name.local.as_ref() == name)
-        .map(|attribute| attribute.value.as_ref())
+fn attr<'a>(element: &'a Element<'_>, name: &str) -> Option<NodeStr<'a>> {
+    element.node.attr(name)
 }
 
 fn one_line(text: &str) -> String {
@@ -1472,183 +1480,147 @@ fn escape_brackets(text: &str) -> String {
 
 fn has_flag(element: &Element<'_>, name: &str) -> bool {
     element
-        .attrs
+        .node
+        .attrs()
         .iter()
-        .any(|attribute| attribute.name.local.as_ref().eq_ignore_ascii_case(name))
+        .any(|(key, _)| key.eq_ignore_ascii_case(name))
 }
 
-fn element_children(node: &Rc<Node>) -> Vec<Rc<Node>> {
-    node.children
-        .borrow()
-        .iter()
-        .filter(|child| tag_name(child).is_some())
-        .cloned()
-        .collect()
+fn element_children<'a>(children: &'a NodeChildren<'_>) -> impl Iterator<Item = Node<'a>> {
+    children.iter().filter(|child| child.tag_name().is_some())
 }
 
-fn inside_cell(node: &Rc<Node>) -> bool {
-    let mut current = parent_of(node);
+fn inside_cell(node: &Node<'_>) -> bool {
+    let mut current = node.parent();
     while let Some(parent) = current {
-        if tag_name(&parent).is_some_and(|tag| tag == "td" || tag == "th") {
+        if parent
+            .tag_name()
+            .is_some_and(|tag| tag == "td" || tag == "th")
+        {
             return true;
         }
-        current = parent_of(&parent);
+        current = parent.parent();
     }
     false
 }
 
-fn contains_tag(node: &Rc<Node>, name: &str) -> bool {
-    if tag_name(node).as_deref() == Some(name) {
+fn contains_tag(node: &Node<'_>, name: &str) -> bool {
+    if node.tag_name() == Some(name) {
         return true;
     }
-    node.children
-        .borrow()
+    node.children()
         .iter()
-        .any(|child| contains_tag(child, name))
+        .any(|child| contains_tag(&child, name))
 }
 
-fn parent_of(node: &Rc<Node>) -> Option<Rc<Node>> {
-    let parent = node.parent.take();
-    let upgraded = parent.as_ref().and_then(|weak| weak.upgrade());
-    node.parent.set(parent);
-    upgraded
-}
-
-fn touches_script(node: &Rc<Node>) -> bool {
+fn touches_script(node: &Node<'_>) -> bool {
     neighbor_is_script(node, true) || neighbor_is_script(node, false)
 }
 
-fn neighbor_is_script(node: &Rc<Node>, forward: bool) -> bool {
-    let Some(parent) = parent_of(node) else {
-        return false;
+fn neighbor_is_script(node: &Node<'_>, forward: bool) -> bool {
+    let advance = if forward {
+        Node::next_sibling
+    } else {
+        Node::prev_sibling
     };
-    let children = parent.children.borrow();
-    let Some(pos) = children.iter().position(|child| Rc::ptr_eq(child, node)) else {
-        return false;
-    };
-    let mut idx = pos as isize;
-    loop {
-        idx += if forward { 1 } else { -1 };
-        if idx < 0 || idx as usize >= children.len() {
-            return false;
+    let mut sibling = advance(node);
+    while let Some(other) = sibling {
+        if !other.text().is_some_and(|text| text.trim().is_empty()) {
+            return matches!(other.tag_name(), Some("sub" | "sup"));
         }
-        let child = &children[idx as usize];
-        if is_blank_text(child) {
-            continue;
-        }
-        return tag_name(child).is_some_and(|tag| tag == "sub" || tag == "sup");
+        sibling = advance(&other);
     }
+    false
 }
 
-fn has_element_child(node: &Rc<Node>) -> bool {
-    node.children
-        .borrow()
+fn has_element_child(node: &Node<'_>) -> bool {
+    node.children()
         .iter()
-        .any(|child| tag_name(child).is_some())
+        .any(|child| child.tag_name().is_some())
 }
 
-fn has_rich(node: &Rc<Node>) -> bool {
-    for child in node.children.borrow().iter() {
-        if tag_name(child).is_some_and(|tag| {
+fn has_rich(node: &Node<'_>) -> bool {
+    for child in node.children().iter() {
+        if child.tag_name().is_some_and(|tag| {
             matches!(
-                tag.as_str(),
+                tag,
                 "strong" | "b" | "em" | "i" | "code" | "img" | "sub" | "sup"
             )
         }) {
             return true;
         }
-        if has_rich(child) {
+        if has_rich(&child) {
             return true;
         }
     }
     false
 }
 
-fn plain_text(node: &Rc<Node>) -> String {
+fn plain_text(node: &Node<'_>) -> String {
     let mut out = String::new();
     append_text(node, &mut out);
     out
 }
 
-fn append_text(node: &Rc<Node>, out: &mut String) {
-    match &node.data {
-        NodeData::Text { contents } => out.push_str(contents.borrow().as_ref()),
-        NodeData::Element { .. } | NodeData::Document => {
-            for child in node.children.borrow().iter() {
-                append_text(child, out);
-            }
-        }
-        _ => {}
+fn append_text(node: &Node<'_>, out: &mut String) {
+    if let Some(text) = node.text() {
+        out.push_str(&text);
+        return;
+    }
+    for child in node.children().iter() {
+        append_text(&child, out);
     }
 }
 
-fn is_blank_text(node: &Rc<Node>) -> bool {
-    match &node.data {
-        NodeData::Text { contents } => contents.borrow().trim().is_empty(),
-        _ => false,
-    }
-}
-
-fn tag_name(node: &Rc<Node>) -> Option<String> {
-    match &node.data {
-        NodeData::Element { name, .. } => Some(name.local.as_ref().to_ascii_lowercase()),
-        _ => None,
-    }
-}
-
-fn complex_table(node: &Rc<Node>) -> bool {
+fn complex_table(node: &Node<'_>) -> bool {
     if node_attr(node, "rowspan").is_some_and(|v| v != "1")
         || node_attr(node, "colspan").is_some_and(|v| v != "1")
     {
         return true;
     }
-    for child in node.children.borrow().iter() {
-        if tag_name(child).is_some_and(|t| {
-            matches!(
-                t.as_str(),
-                "table" | "pre" | "ul" | "ol" | "blockquote" | "div"
-            )
-        }) || complex_table(child)
+    for child in node.children().iter() {
+        if child
+            .tag_name()
+            .is_some_and(|t| matches!(t, "table" | "pre" | "ul" | "ol" | "blockquote" | "div"))
+            || complex_table(&child)
         {
             return true;
         }
     }
     false
 }
-fn safe_table_html(node: &Rc<Node>, base: &str) -> String {
-    match &node.data {
-        NodeData::Text { contents } => escape_html(&contents.borrow()),
-        NodeData::Element { name, attrs, .. } => {
-            let tag = name.local.as_ref();
-            if matches!(tag, "script" | "style" | "iframe" | "object") {
-                return String::new();
-            }
-            let mut out = format!("<{tag}");
-            for a in attrs.borrow().iter() {
-                let key = a.name.local.as_ref();
-                if matches!(
-                    key,
-                    "rowspan" | "colspan" | "scope" | "align" | "title" | "alt"
-                ) {
-                    out.push_str(&format!(" {key}=\"{}\"", escape_html(&a.value)));
-                }
-                if matches!(key, "href" | "src") {
-                    if let Some(url) = absolute(base, &a.value) {
-                        out.push_str(&format!(" {key}=\"{}\"", escape_html(&url)));
-                    }
-                }
-            }
-            out.push('>');
-            for child in node.children.borrow().iter() {
-                out.push_str(&safe_table_html(child, base));
-            }
-            if !matches!(tag, "br" | "hr" | "img" | "input") {
-                out.push_str(&format!("</{tag}>"));
-            }
-            out
-        }
-        _ => String::new(),
+fn safe_table_html(node: &Node<'_>, base: &str) -> String {
+    if let Some(text) = node.text() {
+        return escape_html(&text);
     }
+    let Some(tag) = node.tag_name() else {
+        return String::new();
+    };
+    if matches!(tag, "script" | "style" | "iframe" | "object") {
+        return String::new();
+    }
+    let mut out = format!("<{tag}");
+    for (key, value) in node.attrs().iter() {
+        if matches!(
+            key,
+            "rowspan" | "colspan" | "scope" | "align" | "title" | "alt"
+        ) {
+            out.push_str(&format!(" {key}=\"{}\"", escape_html(value)));
+        }
+        if matches!(key, "href" | "src")
+            && let Some(url) = absolute(base, value)
+        {
+            out.push_str(&format!(" {key}=\"{}\"", escape_html(&url)));
+        }
+    }
+    out.push('>');
+    for child in node.children().iter() {
+        out.push_str(&safe_table_html(&child, base));
+    }
+    if !matches!(tag, "br" | "hr" | "img" | "input") {
+        out.push_str(&format!("</{tag}>"));
+    }
+    out
 }
 
 fn escape_plain_label(text: &str) -> String {
