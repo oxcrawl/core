@@ -1528,7 +1528,7 @@ impl CrawlService {
             } else {
                 document.card.final_url.as_str()
             };
-            self.board.arrive(item_id, page_url);
+            self.board.arrive(crawl_id, item_id, page_url);
         }
         // Events stay tiny: pages + hydrate carry the document.
         self.emit(
