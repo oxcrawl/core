@@ -36,6 +36,7 @@ pub use frontier::{
     MemoryFrontier, PARTITIONS, claim_needs_refresh, live_needs_refresh, partition_of, partitions,
     unix_ms,
 };
+pub use job::PublicDeparture;
 pub use job::{
     AuditAnchorClaim, AuditCursor, CrawlEvent, CrawlHeader, CrawlProgress, CrawlSummary,
     ItemFinish, JobStore, PageWrite, StoredPage,

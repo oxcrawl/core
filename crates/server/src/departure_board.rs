@@ -6,6 +6,7 @@
 
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -31,6 +32,7 @@ struct Arrival {
     crawled_at: u64,
     crawled_at_ms: u64,
     suffix: String,
+    crawl_id: String,
     request_id: String,
     signature: String,
     signature_input: String,
@@ -95,16 +97,14 @@ impl DepartureBoard {
         else {
             return;
         };
-        let rows: Vec<(String, String, u64, u64, String)> = batch
+        let rows: Vec<_> = batch
             .iter()
-            .map(|arrival| {
-                (
-                    arrival.origin.clone(),
-                    arrival.url.clone(),
-                    arrival.crawled_at,
-                    arrival.crawled_at_ms,
-                    arrival.suffix.clone(),
-                )
+            .map(|arrival| crawl4rs_control::PublicDeparture {
+                origin: arrival.origin.clone(),
+                url: arrival.url.clone(),
+                at_ms: arrival.crawled_at_ms,
+                suffix: arrival.suffix.clone(),
+                crawl_id: arrival.crawl_id.clone(),
             })
             .collect();
         if let Err(err) = jobs.record_public_departures(&rows).await {
@@ -150,7 +150,7 @@ impl DepartureBoard {
     }
 
     /// Offer one successful crawl to the display consumer. Never waits.
-    pub fn arrive(&self, item_id: Option<&str>, page_url: &str) {
+    pub fn arrive(&self, crawl_id: &str, item_id: Option<&str>, page_url: &str) {
         let Some((origin, url)) = public_crawl_target(page_url) else {
             return;
         };
@@ -167,6 +167,7 @@ impl DepartureBoard {
             crawled_at: crawled_at_ms / 1000,
             crawled_at_ms,
             suffix: departure_suffix(),
+            crawl_id: crawl_id.to_owned(),
             request_id: note
                 .as_ref()
                 .map(|note| note.request_id.clone())
@@ -198,6 +199,7 @@ impl DepartureBoard {
                 "url": row.url,
                 "crawled_at": row.crawled_at,
                 "crawled_at_ms": row.crawled_at_ms,
+                "crawl_id": row.crawl_id,
             })).collect::<Vec<_>>(),
         })
     }
@@ -214,6 +216,7 @@ impl DepartureBoard {
                     "url": row.url,
                     "crawled_at": row.crawled_at,
                     "crawled_at_ms": row.crawled_at_ms,
+                    "crawl_id": row.crawl_id,
                 });
                 if !row.signature.is_empty() {
                     entry["request_id"] = json!(row.request_id);
@@ -224,6 +227,20 @@ impl DepartureBoard {
             }).collect::<Vec<_>>(),
         })
     }
+}
+
+pub(crate) fn archived_board(mut archive: Value) -> Option<Value> {
+    let mut entries = archive.get_mut("entries")?.take();
+    let rows = entries.as_array_mut()?;
+    rows.sort_by_key(|row| std::cmp::Reverse(row["crawled_at_ms"].as_u64()));
+    let mut hasher = DefaultHasher::new();
+    rows.hash(&mut hasher);
+    Some(json!({
+        "profile": "oxcrawl-crawl-board-v1",
+        "evidence": "successful_crawl_display",
+        "revision": hasher.finish() >> 11,
+        "entries": entries,
+    }))
 }
 
 fn departure_suffix() -> String {
@@ -293,6 +310,8 @@ fn https_origin(page_url: &str) -> Option<String> {
 mod tests {
     use super::*;
 
+    const CRAWL_ID: &str = "ap-northeast-1~7c9d9a51-7149-405a-bfa6-cba4e1b2157e";
+
     #[tokio::test]
     async fn public_board_shows_website_and_time_without_the_signature() {
         let board = DepartureBoard::start();
@@ -304,11 +323,12 @@ mod tests {
             "crawl=(\"@method\");created=1",
         );
         board.arrive(
+            CRAWL_ID,
             Some("item-1"),
             "https://user:secret@example.com/docs/intro?q=1#section",
         );
-        board.arrive(None, "http://example.com/nope");
-        board.arrive(None, "https://customer-name/hidden");
+        board.arrive(CRAWL_ID, None, "http://example.com/nope");
+        board.arrive(CRAWL_ID, None, "https://customer-name/hidden");
         let mut public_text = board.public_json().to_string();
         for _ in 0..40 {
             if public_text.contains("https://example.com/docs/intro?q=1") {
@@ -319,6 +339,7 @@ mod tests {
         }
         assert!(public_text.contains("https://example.com/docs/intro?q=1"));
         assert!(public_text.contains("crawled_at_ms"));
+        assert_eq!(board.public_json()["entries"][0]["crawl_id"], CRAWL_ID);
         assert!(!public_text.contains("secret@"));
         assert!(!public_text.contains("#section"));
         assert!(!public_text.contains("signature"));
@@ -337,6 +358,20 @@ mod tests {
         assert!(signed["entries"][0].get("billing").is_none());
     }
 
+    #[test]
+    fn archived_board_keeps_crawl_ids_in_latest_order() {
+        let latest = json!({"crawl_id": CRAWL_ID, "crawled_at_ms": 200});
+        let older = json!({"crawled_at_ms": 150});
+        let archived = json!({"entries": [older, latest]});
+        let board = archived_board(archived.clone()).unwrap();
+        assert_eq!(board["profile"], "oxcrawl-crawl-board-v1");
+        assert_eq!(board["entries"], json!([latest, older]));
+        assert_eq!(
+            board["revision"],
+            archived_board(archived).unwrap()["revision"]
+        );
+    }
+
     #[tokio::test]
     async fn a_full_display_queue_drops_the_notice() {
         let (tx, mut rx) = mpsc::channel(1);
@@ -349,8 +384,8 @@ mod tests {
             }),
             archive: Mutex::new(None),
         });
-        board.arrive(None, "https://one.example/a");
-        board.arrive(None, "https://two.example/b");
+        board.arrive(CRAWL_ID, None, "https://one.example/a");
+        board.arrive(CRAWL_ID, None, "https://two.example/b");
         assert!(
             board.public_json()["entries"]
                 .as_array()
