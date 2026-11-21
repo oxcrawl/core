@@ -1,5 +1,6 @@
 ARG WORKER_BUILD_IMAGE=build
-FROM rust:1.99.1-trixie AS build
+ARG CORE_BUILD_IMAGE=rust:1.99.1-trixie
+FROM ${CORE_BUILD_IMAGE} AS build
 WORKDIR /src
 RUN apt-get update \
     && apt-get install -y --no-install-recommends cmake g++ make pkg-config libclang-dev \
