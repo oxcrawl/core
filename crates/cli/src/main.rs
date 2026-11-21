@@ -136,7 +136,11 @@ async fn main() {
     }
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_ansi(false)
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "warn,crawl4rs_server=info,crawl4rs_core=info".into()),
+        )
         .init();
     if let Cmd::SigningBroker { bind } = command {
         crawl4rs::initialize_cpu().expect("signer CPU executor startup");

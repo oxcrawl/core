@@ -7,10 +7,74 @@ pub enum RetryClass {
     Terminal,
 }
 
+/// Diagnostic codes describe the failed operation independently of retry policy.
+macro_rules! failure_codes {
+    ($($name:ident => ($code:literal, $stage:literal)),+ $(,)?) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum FailureCode { $($name),+ }
+
+        impl FailureCode {
+            pub fn as_str(self) -> &'static str {
+                match self { $(Self::$name => $code),+ }
+            }
+
+            pub fn stage(self) -> &'static str {
+                match self { $(Self::$name => $stage),+ }
+            }
+
+            pub fn from_code(code: &str) -> Option<Self> {
+                match code { $($code => Some(Self::$name),)+ _ => None }
+            }
+        }
+    }
+}
+
+failure_codes! {
+    InvalidUrl => ("invalid_url", "validation"),
+    InvalidOptions => ("invalid_options", "validation"),
+    PolicyDenied => ("policy_denied", "policy"),
+    AccessRestricted => ("access_restricted", "policy"),
+    RobotsDenied => ("robots_denied", "robots"),
+    RobotsUnavailable => ("robots_unavailable", "robots"),
+    Dns => ("dns_failure", "dns"),
+    Connect => ("connection_failure", "connection"),
+    Tls => ("tls_failure", "tls"),
+    HttpProtocol => ("http_protocol_failure", "http"),
+    HttpStatus => ("http_status", "http"),
+    Redirect => ("redirect_failure", "http"),
+    Browser => ("browser_render_failed", "browser"),
+    ContentRejected => ("content_rejected", "parsing"),
+    Parsing => ("parsing_failed", "parsing"),
+    Extraction => ("extraction_failed", "extraction"),
+    TransientFetch => ("transient_fetch", "acquisition"),
+    Fetch => ("fetch_failed", "acquisition"),
+    Deadline => ("deadline", "acquisition"),
+    ValidationDeadline => ("validation_deadline", "validation"),
+    BrowserDeadline => ("browser_deadline", "browser"),
+    ParsingDeadline => ("parsing_deadline", "parsing"),
+    ExtractionDeadline => ("extraction_deadline", "extraction"),
+    RedeliveryExhausted => ("redelivery_exhausted", "queue"),
+    InvalidSpec => ("invalid_crawl_spec", "execution"),
+    WorkerRole => ("worker_role_mismatch", "execution"),
+    NoPage => ("no_page", "execution"),
+    ArtifactWrite => ("artifact_write_failed", "persistence"),
+    Publication => ("publication_failed", "persistence"),
+    ResultTimeout => ("result_timeout", "result_read"),
+    ResultRead => ("result_read_failed", "result_read"),
+    ResultMissing => ("result_missing", "result_read"),
+    Admission => ("admission_failed", "admission"),
+}
+
 /// Recoverable failure inside a fetch or a processing step.
 /// The pipeline turns these into a `CrawlResult` with `success = false`.
 #[derive(Debug, thiserror::Error)]
 pub enum CrawlError {
+    #[error("{source}")]
+    Diagnosed {
+        code: FailureCode,
+        #[source]
+        source: Box<CrawlError>,
+    },
     #[error("policy denied: {0}")]
     PolicyDenied(String),
     #[error("access restricted: {0}")]
@@ -40,8 +104,42 @@ impl CrawlError {
         Self::Fetch(msg.into())
     }
 
+    pub fn diagnosed(self, code: FailureCode) -> Self {
+        Self::Diagnosed {
+            code,
+            source: Box::new(self),
+        }
+    }
+
+    pub fn failure_code(&self) -> FailureCode {
+        match self {
+            Self::Diagnosed { code, .. } => *code,
+            Self::PolicyDenied(_) => FailureCode::PolicyDenied,
+            Self::AccessRestricted(_) => FailureCode::AccessRestricted,
+            Self::InvalidUrl(_) => FailureCode::InvalidUrl,
+            Self::Tls(_) => FailureCode::Tls,
+            Self::Http(_) => FailureCode::HttpProtocol,
+            Self::RobotsDenied(_) => FailureCode::RobotsDenied,
+            Self::RobotsUnavailable(_) => FailureCode::RobotsUnavailable,
+            Self::Io(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::ConnectionRefused
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::ConnectionAborted
+                        | io::ErrorKind::NotConnected
+                ) =>
+            {
+                FailureCode::Connect
+            }
+            _ if self.retry_class() == RetryClass::Transient => FailureCode::TransientFetch,
+            _ => FailureCode::Fetch,
+        }
+    }
+
     pub fn retry_class(&self) -> RetryClass {
         match self {
+            Self::Diagnosed { source, .. } => source.retry_class(),
             Self::Transient(_) => RetryClass::Transient,
             Self::Io(err)
                 if matches!(

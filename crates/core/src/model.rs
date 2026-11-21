@@ -128,6 +128,13 @@ pub struct ExecutionReport {
     pub delivery: String,
 }
 
+impl ExecutionReport {
+    pub(crate) fn set_failure(&mut self, code: crate::FailureCode) {
+        self.error_stage = Some(code.stage().into());
+        self.error_code = Some(code.as_str().into());
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, utoipa::ToSchema)]
 pub struct FetchAttempt {
     pub url: String,

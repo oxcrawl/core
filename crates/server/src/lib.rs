@@ -1105,6 +1105,8 @@ mod tests {
         let pages = service.pages(&crawl_id, 0, 10).await.unwrap();
         assert_eq!(pages.len(), 1);
         assert!(pages[0].body.to_string().contains("repeated redelivery"));
+        assert_eq!(pages[0].body["request_id"], crawl_id);
+        assert_eq!(pages[0].body["failure"]["code"], "redelivery_exhausted");
         assert_eq!(
             service
                 .progress(&crawl_id)
@@ -1215,14 +1217,16 @@ mod tests {
             None,
         );
         let result = service
-            .fetch_page(
+            .fetch_page_diagnosed(
                 "tenant",
                 CrawlerRunConfig::default(),
                 "https://example.com/page",
             )
             .await;
-        assert!(result.is_err());
-        assert!(result.err().unwrap().contains("delivery failed"));
+        let error = result.unwrap_err();
+        assert!(error.message.contains("delivery failed"));
+        assert_eq!(error.code, crawl4rs_core::FailureCode::ArtifactWrite);
+        assert!(error.crawl_id.is_some());
     }
 }
 
