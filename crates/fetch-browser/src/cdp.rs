@@ -1254,6 +1254,9 @@ async fn read_cdp(socket: &mut PolicySocket) -> Result<Value, CrawlError> {
                                 CrawlError::RobotsDenied(reason) => CrawlError::RobotsDenied(format!("{reason}; {resource}")),
                                 CrawlError::RobotsUnavailable(reason) => CrawlError::RobotsUnavailable(format!("{reason}; {resource}")),
                                 CrawlError::PolicyDenied(reason) => CrawlError::PolicyDenied(format!("{reason}; {resource}")),
+                                other @ CrawlError::Diagnosed { .. } => {
+                                    CrawlError::Other(format!("{other}; {resource}")).diagnosed(other.failure_code())
+                                }
                                 other => CrawlError::Other(format!("{other}; {resource}")),
                             });
                             socket.leases.clear();

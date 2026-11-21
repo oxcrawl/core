@@ -38,11 +38,29 @@ pub struct PageCard {
     pub cache_status: CacheStatus,
 }
 
+/// Safe, bounded diagnostics for a failed page.
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct PageFailure {
+    pub stage: String,
+    pub code: String,
+}
+
+impl From<crate::FailureCode> for PageFailure {
+    fn from(code: crate::FailureCode) -> Self {
+        Self {
+            stage: code.stage().into(),
+            code: code.as_str().into(),
+        }
+    }
+}
+
 /// Full markdown plus handles for bodies stored outside the JSON response.
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct PageDocument {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<PageFailure>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(value_type = Object)]
     pub billing: Option<crate::publisher_billing::PageBilling>,
@@ -151,6 +169,13 @@ impl PageDocument {
             billing: None,
             request_id: None,
             execution: result.execution.clone(),
+            failure: result
+                .execution
+                .as_ref()
+                .filter(|_| !result.success && !result.needs_browser)
+                .and_then(|report| report.error_code.as_deref())
+                .and_then(crate::FailureCode::from_code)
+                .map(Into::into),
             card: PageCard::from_result(result),
             content_quality: result.content_quality.clone(),
             markdown: result.markdown.raw.clone(),
@@ -326,30 +351,46 @@ mod dns_test_fixture {
 
 /// Scheme and literal-address checks, then DNS. Any private answer rejects the URL.
 pub async fn screen_public_url(url: &str) -> Result<(), String> {
-    let parsed = parse_public_http(url)?;
-    let host = parsed
-        .host_str()
-        .ok_or_else(|| "missing host".to_string())?;
+    screen_public_url_diagnosed(url)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+pub async fn screen_public_url_diagnosed(url: &str) -> Result<(), crate::CrawlError> {
+    use crate::{CrawlError, FailureCode};
+    let parsed = parse_public_http(url)
+        .map_err(|message| CrawlError::Other(message).diagnosed(FailureCode::InvalidUrl))?;
+    let host = parsed.host_str().ok_or_else(|| {
+        CrawlError::Other("missing host".into()).diagnosed(FailureCode::InvalidUrl)
+    })?;
     if blocked_name(host) {
-        return Err(format!("blocked host {host}"));
+        return Err(
+            CrawlError::Other(format!("blocked host {host}")).diagnosed(FailureCode::PolicyDenied)
+        );
     }
     if let Ok(ip) = host.parse::<IpAddr>() {
         if ip_is_blocked(ip) {
-            return Err(format!("blocked address {ip}"));
+            return Err(CrawlError::Other(format!("blocked address {ip}"))
+                .diagnosed(FailureCode::PolicyDenied));
         }
         return Ok(());
     }
     let port = parsed.port_or_known_default().unwrap_or(80);
-    let addrs = resolve_name(host, port).await?;
+    let addrs = resolve_name(host, port)
+        .await
+        .map_err(|message| CrawlError::Other(message).diagnosed(FailureCode::Dns))?;
     let mut any = false;
     for addr in addrs {
         any = true;
         if ip_is_blocked(addr.ip()) {
-            return Err(format!("blocked address {}", addr.ip()));
+            return Err(CrawlError::Other(format!("blocked address {}", addr.ip()))
+                .diagnosed(FailureCode::PolicyDenied));
         }
     }
     if !any {
-        return Err("dns returned no addresses".to_string());
+        return Err(
+            CrawlError::Other("dns returned no addresses".into()).diagnosed(FailureCode::Dns)
+        );
     }
     Ok(())
 }

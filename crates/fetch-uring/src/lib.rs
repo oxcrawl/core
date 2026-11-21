@@ -639,10 +639,7 @@ mod tests {
             .fetch(req(format!("https://127.0.0.1:{port}/")))
             .await
             .unwrap_err();
-        assert!(
-            matches!(error, crawl4rs_core::CrawlError::Io(ref error) if error.kind() == std::io::ErrorKind::InvalidData),
-            "{error}"
-        );
+        assert_eq!(error.failure_code(), crawl4rs_core::FailureCode::Tls);
         assert_eq!(error.retry_class(), crawl4rs_core::RetryClass::Terminal);
         serving.await.unwrap();
     }

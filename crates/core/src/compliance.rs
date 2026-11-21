@@ -214,9 +214,7 @@ impl NetworkPolicy for CrawlNetworkPolicy {
             ));
         }
         if self.config.public_only {
-            crate::screen_public_url(url)
-                .await
-                .map_err(CrawlError::Other)?;
+            crate::public::screen_public_url_diagnosed(url).await?;
         }
         for site in self
             .pipeline

@@ -8,10 +8,10 @@ use crawl4rs_control::{
     MAX_REDELIVERIES, StoredPage, partition_of, unix_ms,
 };
 use crawl4rs_core::{
-    ArtifactRef, ChangeTracking, CrawlResult, CrawlerRunConfig, FetchMode, LinkSet, PageDocument,
-    SitemapMode, artifact_key, artifact_owned, cache_scope_for, canonical_http_url, change_key,
-    change_wants, host_name, host_of_url, json_diff, line_diff, origin_of, path_allowed,
-    screen_public_url, similar_key, wants_browser,
+    ArtifactRef, ChangeTracking, CrawlResult, CrawlerRunConfig, FailureCode, FetchMode, LinkSet,
+    PageDocument, SitemapMode, artifact_key, artifact_owned, cache_scope_for, canonical_http_url,
+    change_key, change_wants, host_name, host_of_url, json_diff, line_diff, origin_of,
+    path_allowed, screen_public_url, screen_public_url_diagnosed, similar_key, wants_browser,
 };
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -100,7 +100,16 @@ where
         match op().await {
             Ok(value) => return Ok(value),
             Err(err) => {
-                tracing::warn!(%err, what, attempt, "store write failed");
+                tracing::warn!(
+                    what,
+                    attempt,
+                    outcome = if lease_rejected(&err) {
+                        "rejected"
+                    } else {
+                        "unknown"
+                    },
+                    "store write failed"
+                );
                 last = err.to_string();
             }
         }
@@ -130,6 +139,82 @@ fn lane_concurrency(lane: &str) -> usize {
 pub enum FetchOutcome {
     Page(PageDocument),
     Remote { peer: String },
+}
+
+#[derive(Debug)]
+pub(crate) struct RequestFailure {
+    pub(crate) message: String,
+    pub(crate) code: FailureCode,
+    pub(crate) crawl_id: Option<String>,
+}
+
+impl RequestFailure {
+    fn new(code: FailureCode, message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            code,
+            crawl_id: None,
+        }
+    }
+
+    fn for_crawl(code: FailureCode, message: impl Into<String>, crawl_id: &str) -> Self {
+        Self {
+            crawl_id: Some(crawl_id.to_owned()),
+            ..Self::new(code, message)
+        }
+    }
+
+    fn from_screen(error: crawl4rs_core::CrawlError) -> Self {
+        Self::new(error.failure_code(), error.to_string())
+    }
+}
+
+fn failed_item_result(
+    item: &FrontierItem,
+    code: FailureCode,
+    message: impl Into<String>,
+) -> CrawlResult {
+    let mut result = CrawlResult::failure(&item.url, message);
+    let mut report = item.page_execution.clone().unwrap_or_default();
+    report.error_stage = Some(code.stage().into());
+    report.error_code = Some(code.as_str().into());
+    report.finished_at_ms = unix_ms();
+    result.execution = Some(report);
+    result
+}
+
+fn lease_rejected(error: &ControlError) -> bool {
+    matches!(
+        error,
+        ControlError::LeaseMissing | ControlError::LeaseSuperseded
+    )
+}
+
+fn log_crawl_id(id: &str) -> Option<&str> {
+    (!id.is_empty()
+        && id.len() <= 200
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-_~".contains(&byte)))
+    .then_some(id)
+}
+
+fn page_artifact_missing(body: &Value, field: &str, kind: &str) -> bool {
+    body.get(field)
+        .and_then(Value::as_str)
+        .is_none_or(str::is_empty)
+        && body
+            .get("artifacts")
+            .and_then(Value::as_array)
+            .is_some_and(|refs| {
+                refs.iter().any(|artifact| {
+                    artifact.get("kind").and_then(Value::as_str) == Some(kind)
+                        && artifact
+                            .get("bytes")
+                            .and_then(Value::as_u64)
+                            .is_some_and(|size| size > 0)
+                })
+            })
 }
 
 #[derive(Debug)]
@@ -234,23 +319,39 @@ impl CrawlService {
     pub async fn fetch_page(
         &self,
         tenant: &str,
-        mut cfg: CrawlerRunConfig,
+        cfg: CrawlerRunConfig,
         url: &str,
     ) -> Result<FetchOutcome, String> {
+        self.fetch_page_diagnosed(tenant, cfg, url)
+            .await
+            .map_err(|error| error.message)
+    }
+
+    pub(crate) async fn fetch_page_diagnosed(
+        &self,
+        tenant: &str,
+        mut cfg: CrawlerRunConfig,
+        url: &str,
+    ) -> Result<FetchOutcome, RequestFailure> {
         single_page_config(&mut cfg);
         if !cfg.check_robots_txt {
-            return Err("check_robots_txt=false is forbidden for network requests".into());
+            return Err(RequestFailure::new(
+                FailureCode::InvalidOptions,
+                "check_robots_txt=false is forbidden for network requests",
+            ));
         }
-        cfg.validate()?;
+        cfg.validate()
+            .map_err(|error| RequestFailure::new(FailureCode::InvalidOptions, error))?;
         prepare_public(&mut cfg, tenant);
-        if self.frontier.is_distributed() {
+        let distributed = self.frontier.is_distributed();
+        if distributed {
             // Admission screens the URL before enqueueing; do not resolve DNS twice
             // on the synchronous page request path. Workers screen again at execution.
             let started = Instant::now();
             let include_html = cfg.include_raw_html;
             let timeout = Duration::from_millis(cfg.page_timeout_ms.saturating_add(15_000));
             let admitted = self
-                .admit(tenant, vec![url.to_string()], cfg, None, None)
+                .admit_diagnosed(tenant, vec![url.to_string()], cfg, None, None)
                 .await?;
             let crawl_id = match admitted {
                 AdmitOutcome::Created { crawl_id } | AdmitOutcome::Existing { crawl_id } => {
@@ -272,25 +373,41 @@ impl CrawlService {
             return Ok(FetchOutcome::Page(document));
         }
         if cfg.billing.is_some() {
-            return Err("publisher billing requires regional TiKV execution".into());
+            return Err(RequestFailure::new(
+                FailureCode::InvalidOptions,
+                "publisher billing requires regional TiKV execution",
+            ));
         }
-        screen_public_url(url).await?;
-        self.role.allows(&cfg, lane_of(&cfg))?;
+        screen_public_url_diagnosed(url)
+            .await
+            .map_err(RequestFailure::from_screen)?;
+        self.role
+            .allows(&cfg, lane_of(&cfg))
+            .map_err(|error| RequestFailure::new(FailureCode::WorkerRole, error))?;
         let browser = wants_browser(&cfg);
         let llm = matches!(cfg.extraction, crawl4rs_core::ExtractionMode::Llm { .. });
+        let crawl_id = crawl4rs_control::regional_crawl_id();
         let result = self
             .crawler
             .arun(url, cfg.clone())
+            .instrument(tracing::info_span!("page_execution", %crawl_id))
             .await
             .into_iter()
             .next()
             .unwrap_or_else(|| crawl4rs_core::CrawlResult::failure(url, "no page"));
         let result = self.decorate(tenant, &cfg, result).await;
-        let artifacts = self.store_artifacts(tenant, &result).await?;
+        let artifacts = self
+            .store_artifacts(tenant, &result)
+            .await
+            .map_err(|error| {
+                RequestFailure::for_crawl(FailureCode::ArtifactWrite, error, &crawl_id)
+            })?;
         self.observe_page(tenant, browser, llm, &artifacts);
-        Ok(FetchOutcome::Page(PageDocument::from_result(
-            &result, artifacts,
-        )))
+        let mut document = PageDocument::from_result(&result, artifacts);
+        if !document.card.success {
+            document.request_id = Some(crawl_id);
+        }
+        Ok(FetchOutcome::Page(document))
     }
 
     /// Start recursive discovery from one seed. Page options remain shared with scrape.
@@ -333,42 +450,74 @@ impl CrawlService {
         &self,
         tenant: &str,
         urls: Vec<String>,
-        mut cfg: CrawlerRunConfig,
+        cfg: CrawlerRunConfig,
         idempotency_key: Option<String>,
         webhook_url: Option<String>,
     ) -> Result<AdmitOutcome, String> {
+        self.admit_diagnosed(tenant, urls, cfg, idempotency_key, webhook_url)
+            .await
+            .map_err(|error| {
+                tracing::warn!(
+                    crawl_id = error.crawl_id.as_deref(),
+                    stage = error.code.stage(),
+                    reason = error.code.as_str(),
+                    "crawl admission failed"
+                );
+                error.message
+            })
+    }
+
+    async fn admit_diagnosed(
+        &self,
+        tenant: &str,
+        urls: Vec<String>,
+        mut cfg: CrawlerRunConfig,
+        idempotency_key: Option<String>,
+        webhook_url: Option<String>,
+    ) -> Result<AdmitOutcome, RequestFailure> {
+        let invalid = |message| RequestFailure::new(FailureCode::InvalidOptions, message);
+        let admission =
+            |error: ControlError| RequestFailure::new(FailureCode::Admission, error.to_string());
         if cfg.batch {
             single_page_config(&mut cfg);
         }
         if !cfg.check_robots_txt {
-            return Err("check_robots_txt=false is forbidden for network requests".into());
+            return Err(invalid(
+                "check_robots_txt=false is forbidden for network requests".into(),
+            ));
         }
-        cfg.validate()?;
+        cfg.validate().map_err(invalid)?;
         prepare_public(&mut cfg, tenant);
         if urls.is_empty() {
-            return Err("crawl needs a url".into());
+            return Err(invalid("crawl needs a url".into()));
         }
-        crawl_page_cap(&urls, &cfg)?;
+        crawl_page_cap(&urls, &cfg).map_err(invalid)?;
         for url in &urls {
-            screen_public_url(url).await?;
+            screen_public_url_diagnosed(url)
+                .await
+                .map_err(RequestFailure::from_screen)?;
         }
         if let Some(key) = &idempotency_key {
             if let Some(id) = self
                 .jobs
                 .find_idempotency(tenant, key)
                 .await
-                .map_err(|err| err.to_string())?
+                .map_err(admission)?
             {
                 return Ok(AdmitOutcome::Existing { crawl_id: id });
             }
         }
         if let Some(url) = &webhook_url {
-            screen_public_url(url).await?;
+            screen_public_url_diagnosed(url)
+                .await
+                .map_err(RequestFailure::from_screen)?;
         }
         let id = crawl4rs_control::regional_crawl_id();
         let distributed = self.frontier.is_distributed();
         if cfg.billing.is_some() && !distributed {
-            return Err("publisher billing requires regional TiKV execution".into());
+            return Err(invalid(
+                "publisher billing requires regional TiKV execution".into(),
+            ));
         }
         let (spec, page_limit) = if distributed {
             let (spec, deep_limit) = spec_from(&mut cfg);
@@ -382,33 +531,31 @@ impl CrawlService {
             (None, 0)
         };
         let payload_json = match &spec {
-            Some(spec) => serde_json::to_string(spec).map_err(|err| err.to_string())?,
+            Some(spec) => serde_json::to_string(spec)
+                .map_err(|err| RequestFailure::new(FailureCode::Admission, err.to_string()))?,
             None => "null".into(),
         };
-        self.jobs
-            .insert(&CrawlHeader {
-                id: id.clone(),
-                tenant: tenant.to_string(),
-                status: "running".into(),
-                idempotency_key,
-                webhook_url: webhook_url.clone(),
-                payload_json,
-                created_at: 0,
-                webhook_result: None,
-            })
-            .await
-            .map_err(|err| err.to_string())?;
+        let header = CrawlHeader {
+            id: id.clone(),
+            tenant: tenant.to_string(),
+            status: "running".into(),
+            idempotency_key,
+            webhook_url: webhook_url.clone(),
+            payload_json,
+            created_at: 0,
+            webhook_result: None,
+        };
+        self.jobs.insert(&header).await.map_err(admission)?;
+        let after_insert = |error: ControlError| {
+            RequestFailure::for_crawl(FailureCode::Admission, error.to_string(), &id)
+        };
         if distributed {
             let _ = spec.expect("distributed admit stores a spec");
             self.jobs
                 .set_page_limit(&id, page_limit)
                 .await
-                .map_err(|err| err.to_string())?;
-            let accepted = self
-                .jobs
-                .reserve(&id, &urls)
-                .await
-                .map_err(|err| err.to_string())?;
+                .map_err(after_insert)?;
+            let accepted = self.jobs.reserve(&id, &urls).await.map_err(after_insert)?;
             if accepted.is_empty() {
                 let _ = self.jobs.set_status(&id, "done").await;
                 self.emit(&id, "done", json!({"pages": 0})).await;
@@ -417,16 +564,19 @@ impl CrawlService {
             let items = self.seed_items(&id, tenant, &accepted, lane_of(&cfg), 0);
             for item in &items {
                 tracing::info!(crawl_id = %id, item_id = %item.id, lane = %item.lane,
-                    at_ms = unix_ms(), event = "enqueue_started", "page queue lifecycle");
+                logical_page_id = %item.logical_page_id, at_ms = unix_ms(),
+                event = "enqueue_started", "page queue lifecycle");
             }
             if let Err(err) = self.frontier.enqueue_many(items).await {
                 let _ = self.jobs.set_status(&id, "failed").await;
-                self.emit(&id, "failed", json!({"error": err.to_string()}))
+                tracing::warn!(crawl_id = %id, event = "enqueue_failed", outcome = "unknown",
+                stage = "queue", reason = "initial_enqueue_failed", "page queue lifecycle");
+                self.emit(&id, "failed", json!({"error": "crawl scheduling failed"}))
                     .await;
-                return Err(err.to_string());
+                return Err(after_insert(err));
             }
-            tracing::info!(crawl_id = %id, at_ms = unix_ms(), event = "enqueue_committed",
-                "page queue lifecycle");
+            tracing::info!(crawl_id = %id, at_ms = unix_ms(), event = "enqueue_committed", outcome = "committed",
+            "page queue lifecycle");
             self.kick_frontier();
             self.emit(
                 &id,
@@ -460,33 +610,43 @@ impl CrawlService {
             .jobs
             .list_pages(id, after, limit)
             .await
+            .inspect_err(|_| {
+                tracing::warn!(
+                    crawl_id = log_crawl_id(id),
+                    event = "result_read_failed",
+                    stage = "result_read",
+                    reason = "page_list_unavailable",
+                    "page delivery failed"
+                )
+            })
             .map_err(|err| err.to_string())?;
         for page in &mut pages {
             self.hydrate_page_body(&mut page.body, include_html).await;
             // A published reference is not a completed response until its body
             // can be read. Never silently serve a truncated card as the full page.
-            let missing_markdown = page
-                .body
-                .get("markdown")
-                .and_then(Value::as_str)
-                .is_none_or(str::is_empty)
-                && page
-                    .body
-                    .get("artifacts")
-                    .and_then(Value::as_array)
-                    .is_some_and(|refs| {
-                        refs.iter().any(|artifact| {
-                            artifact.get("kind").and_then(Value::as_str) == Some("markdown")
-                                && artifact
-                                    .get("bytes")
-                                    .and_then(Value::as_u64)
-                                    .is_some_and(|n| n > 0)
-                        })
-                    });
-            if missing_markdown {
-                tracing::warn!(crawl_id = %id, stage = "result_read",
-                    reason = "markdown_unavailable", "page delivery failed");
+            if page_artifact_missing(&page.body, "markdown", "markdown") {
+                tracing::warn!(
+                    crawl_id = log_crawl_id(id),
+                    page_seq = page.seq,
+                    stage = "result_read",
+                    reason = "markdown_unavailable",
+                    "page delivery failed"
+                );
                 return Err("page markdown temporarily unavailable".into());
+            }
+            if include_html {
+                for (field, kind) in [("html", "cleaned"), ("raw_html", "html")] {
+                    if page_artifact_missing(&page.body, field, kind) {
+                        tracing::warn!(
+                            crawl_id = log_crawl_id(id),
+                            page_seq = page.seq,
+                            stage = "result_read",
+                            reason = "html_unavailable",
+                            field,
+                            "optional page artifact unavailable"
+                        );
+                    }
+                }
             }
         }
         Ok(pages)
@@ -523,6 +683,12 @@ impl CrawlService {
                 .set_status(id, "cancelled")
                 .await
                 .map_err(|err| err.to_string())?;
+            tracing::info!(
+                crawl_id = log_crawl_id(id),
+                event = "crawl_cancelled",
+                outcome = "committed",
+                "crawl lifecycle"
+            );
             self.kick(id);
         }
         Ok(true)
@@ -650,15 +816,7 @@ impl CrawlService {
                             let service = Arc::clone(&self);
                             let freed = Arc::clone(&freed);
                             tokio::spawn(async move {
-                                match service.run_guarded(&item).await {
-                                    Ok(()) => {
-                                        let _ = service.frontier.ack_item(&item).await;
-                                    }
-                                    // Not acked: the lease runs out and the item is pulled again.
-                                    Err(err) => {
-                                        tracing::warn!(%err, item = %item.id, "item left for redelivery")
-                                    }
-                                }
+                                service.deliver_item(&item).await;
                                 drop(permit);
                                 freed.notify_one();
                             });
@@ -709,15 +867,7 @@ impl CrawlService {
             .for_each_concurrent(8, move |item| {
                 let service = Arc::clone(&service);
                 async move {
-                    match service.run_guarded(&item).await {
-                        Ok(()) => {
-                            let _ = service.frontier.ack_item(&item).await;
-                        }
-                        // Not acked: the lease runs out and the item is pulled again.
-                        Err(err) => {
-                            tracing::warn!(%err, item = %item.id, "item left for redelivery")
-                        }
-                    }
+                    service.deliver_item(&item).await;
                 }
             })
             .await;
@@ -779,6 +929,53 @@ impl CrawlService {
         self.emit(&crawl_id, status, json!({})).await;
     }
 
+    async fn deliver_item(&self, item: &FrontierItem) {
+        let logical_page_id = if item.logical_page_id.is_empty() {
+            &item.id
+        } else {
+            &item.logical_page_id
+        };
+        async {
+            let started = Instant::now();
+            if self.run_guarded(item).await.is_err() {
+                tracing::warn!(
+                    event = "redelivery_pending",
+                    stage = "queue",
+                    outcome = "unacknowledged",
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "item left for redelivery"
+                );
+                return;
+            }
+            match self.frontier.ack_item(item).await {
+                Ok(()) => tracing::info!(
+                    event = "ack_committed",
+                    outcome = "committed",
+                    "page queue lifecycle"
+                ),
+                Err(error) if lease_rejected(&error) => tracing::warn!(
+                    event = "ack_rejected",
+                    stage = "queue",
+                    reason = "lease_lost",
+                    outcome = "rejected",
+                    "page queue lifecycle"
+                ),
+                Err(_) => tracing::warn!(
+                    event = "ack_failed",
+                    stage = "queue",
+                    reason = "ack_failed",
+                    outcome = "unknown",
+                    "page queue lifecycle"
+                ),
+            }
+        }
+        .instrument(tracing::info_span!("page_execution",
+            crawl_id = %item.crawl_id, item_id = %item.id, %logical_page_id, lane = %item.lane,
+            delivery = item.redelivered.saturating_add(1), partition = item.shard,
+        ))
+        .await;
+    }
+
     /// Runs one item while renewing its lease and watching for cancellation. A page can take
     /// longer than the lease, and a cancelled crawl should not keep fetching.
     async fn run_guarded(&self, item: &FrontierItem) -> Result<(), String> {
@@ -813,10 +1010,7 @@ impl CrawlService {
         tracing::info!(crawl_id = %item.crawl_id, item_id = %item.id, %logical_page_id, lane = %item.lane,
             at_ms = unix_ms(), event = "claimed", redelivered = item.redelivered,
             "page queue lifecycle");
-        let run = self.run_frontier_item(item).instrument(tracing::info_span!(
-            "page_execution", crawl_id = %item.crawl_id, item_id = %item.id, %logical_page_id, lane = %item.lane
-        ));
-        tokio::pin!(run);
+        let mut run = Box::pin(self.run_frontier_item(item));
         let mut tick =
             tokio::time::interval_at(tokio::time::Instant::now() + watch_every, watch_every);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -829,7 +1023,9 @@ impl CrawlService {
                         if let Err(err) = self.frontier.renew(item).await {
                             tracing::warn!(crawl_id = %item.crawl_id, item_id = %item.id,
                                 %logical_page_id, lane = %item.lane, stage = "queue",
-                                reason = "lease_lost", "page execution interrupted");
+                                event = "renew_failed", reason = if lease_rejected(&err) { "lease_lost" } else { "lease_renew_failed" },
+                                outcome = if lease_rejected(&err) { "rejected" } else { "unknown" },
+                                "page execution interrupted");
                             return Err(format!("execution lease lost: {err}"));
                         }
                         renewed = Instant::now();
@@ -860,11 +1056,18 @@ impl CrawlService {
             // The crawl was deleted. Nothing is left to finish.
             return Ok(());
         };
+        if self.halt_if_needed(&header).await {
+            return self.complete_item(&item.crawl_id, &item.id).await;
+        }
         if item.redelivered > MAX_REDELIVERIES {
             // Retry only the terminal writes on later deliveries. ACK requires
             // both the failure result and item completion to be durable.
-            self.fail_item(item, "gave up after repeated redelivery".into())
-                .await?;
+            self.fail_item(
+                item,
+                FailureCode::RedeliveryExhausted,
+                "gave up after repeated redelivery".into(),
+            )
+            .await?;
             tracing::warn!(
                 event = "redelivery_exhausted",
                 stage = "queue",
@@ -874,11 +1077,14 @@ impl CrawlService {
             );
             return Ok(());
         }
-        if self.halt_if_needed(&header).await {
-            return self.complete_item(&item.crawl_id, &item.id).await;
-        }
         let Ok(spec) = serde_json::from_str::<CrawlSpec>(&header.payload_json) else {
-            return self.fail_item(item, "crawl spec missing".to_string()).await;
+            return self
+                .fail_item(
+                    item,
+                    FailureCode::InvalidSpec,
+                    "crawl spec missing".to_string(),
+                )
+                .await;
         };
         let mut cfg = spec.config.clone();
         if let Some(report) = &item.page_execution {
@@ -893,7 +1099,7 @@ impl CrawlService {
             cfg.fetch_mode = FetchMode::Browser;
         }
         if let Err(err) = self.role.allows(&cfg, &item.lane) {
-            return self.fail_item(item, err).await;
+            return self.fail_item(item, FailureCode::WorkerRole, err).await;
         }
         let browser = wants_browser(&cfg);
         let llm = matches!(cfg.extraction, crawl4rs_core::ExtractionMode::Llm { .. });
@@ -907,7 +1113,7 @@ impl CrawlService {
         let result = results
             .into_iter()
             .next()
-            .unwrap_or_else(|| CrawlResult::failure(&item.url, "no page"));
+            .unwrap_or_else(|| failed_item_result(item, FailureCode::NoPage, "no page"));
         if result.needs_browser && item.lane != "browser" {
             let mut next = item.clone();
             if next.logical_page_id.is_empty() {
@@ -920,12 +1126,13 @@ impl CrawlService {
             let next_id = next.id.clone();
             let handoff_started = Instant::now();
             tracing::info!(crawl_id = %item.crawl_id, item_id = %next_id,
-                from_item_id = %item.id, lane = "browser", at_ms = unix_ms(),
+                from_item_id = %item.id, logical_page_id = %next.logical_page_id, lane = "browser", at_ms = unix_ms(),
                 event = "enqueue_started", "page queue lifecycle");
             match self.frontier.handoff(item, next).await {
                 Ok(source_retired) => {
                     tracing::info!(crawl_id = %item.crawl_id, item_id = %next_id,
-                        lane = "browser", at_ms = unix_ms(), event = "enqueue_committed",
+                        from_item_id = %item.id, lane = "browser", at_ms = unix_ms(),
+                        event = "enqueue_committed", outcome = "committed",
                         handoff_ms = handoff_started.elapsed().as_millis() as u64,
                         "page queue lifecycle");
                     let _ = self.frontier.signal_work("browser").await;
@@ -939,8 +1146,9 @@ impl CrawlService {
                     return Ok(());
                 }
                 Err(err) => {
-                    tracing::warn!(%err, stage = "browser_handoff", reason = "enqueue_failed",
-                        "page execution interrupted");
+                    tracing::warn!(item_id = %next_id, from_item_id = %item.id, event = "handoff_failed",
+                        stage = "browser_handoff", reason = if lease_rejected(&err) { "lease_lost" } else { "enqueue_failed" },
+                        outcome = if lease_rejected(&err) { "rejected" } else { "unknown" }, "page execution interrupted");
                     return Err(format!("browser handoff could not be queued: {err}"));
                 }
             }
@@ -963,6 +1171,9 @@ impl CrawlService {
                         &json!({"markdown": card.markdown, "title": card.title.chars().take(1024).collect::<String>()}),
                     )
                     .await
+                    .inspect_err(|_| tracing::warn!(event = "preview_write_failed",
+                        stage = "persistence", reason = "publication_failed", outcome = "unknown",
+                        "page preview unavailable"))
                     .map_err(|e| e.to_string())?;
                 self.kick(&item.crawl_id);
             }
@@ -988,15 +1199,39 @@ impl CrawlService {
                 item.depth + 1,
             );
             match self.frontier.enqueue_many(items.clone()).await {
-                Ok(()) => self.kick_frontier(),
-                Err(err) => {
-                    tracing::debug!(%err, "enqueue children");
+                Ok(()) => {
+                    if !items.is_empty() {
+                        tracing::info!(
+                            event = "children_enqueued",
+                            outcome = "committed",
+                            child_count = items.len(),
+                            "crawl discovery"
+                        );
+                    }
+                    self.kick_frontier();
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        event = "discovery_failed",
+                        stage = "discovery",
+                        reason = "child_enqueue_failed",
+                        outcome = "unknown",
+                        child_count = items.len(),
+                        "crawl discovery"
+                    );
                     for child in items {
-                        // A child that was queued anyway is skipped later: it is finished.
                         let _ = self.complete_item(&item.crawl_id, &child.id).await;
                     }
                 }
             }
+        } else {
+            tracing::warn!(
+                event = "discovery_failed",
+                stage = "discovery",
+                reason = "child_reservation_failed",
+                outcome = "unknown",
+                "crawl discovery"
+            );
         }
         // Dispatch already-known links before potentially slow sitemap discovery.
         // Keep the seed outstanding until discovery finishes so the crawl cannot
@@ -1009,8 +1244,13 @@ impl CrawlService {
     }
 
     /// Records a failed page for an item that never reached the fetcher, then closes it.
-    async fn fail_item(&self, item: &FrontierItem, error: String) -> Result<(), String> {
-        let result = CrawlResult::failure(&item.url, error);
+    async fn fail_item(
+        &self,
+        item: &FrontierItem,
+        code: FailureCode,
+        error: String,
+    ) -> Result<(), String> {
+        let result = failed_item_result(item, code, error);
         self.record_page(item, false, false, &result).await?;
         self.complete_item(&item.crawl_id, &item.id).await
     }
@@ -1050,13 +1290,15 @@ impl CrawlService {
         crawl_id: &str,
         timeout: Duration,
         include_html: bool,
-    ) -> Result<PageDocument, String> {
+    ) -> Result<PageDocument, RequestFailure> {
         // Page visibility is latency-sensitive; terminal-state checks are not.
         // Avoid an extra TiKV round trip on every 50ms page probe. The outer
         // deadline also covers slow storage reads and body hydration.
         let started = Instant::now();
         let mut read_us = 0u64;
         let mut reads = 0u64;
+        let read_failed =
+            |message| RequestFailure::for_crawl(FailureCode::ResultRead, message, crawl_id);
         let waiting = async {
             let mut next_status = tokio::time::Instant::now();
             let mut read_failures = 0;
@@ -1073,19 +1315,24 @@ impl CrawlService {
                     Err(error) => {
                         read_failures += 1;
                         if read_failures >= STORE_ATTEMPTS {
-                            return Err(error);
+                            return Err(read_failed(error));
                         }
                         tokio::time::sleep(Duration::from_millis(50)).await;
                         continue;
                     }
                 };
                 if let Some(page) = pages.into_iter().next() {
-                    return serde_json::from_value(page.body).map_err(|err| err.to_string());
+                    return serde_json::from_value(page.body)
+                        .map_err(|err| read_failed(err.to_string()));
                 }
                 if tokio::time::Instant::now() >= next_status {
-                    if let Some(header) = self.header(crawl_id).await? {
+                    if let Some(header) = self.header(crawl_id).await.map_err(read_failed)? {
                         if header.status != "running" {
-                            return Err(format!("crawl {} produced no page", header.status));
+                            return Err(RequestFailure::for_crawl(
+                                FailureCode::ResultMissing,
+                                format!("crawl {} produced no page", header.status),
+                                crawl_id,
+                            ));
                         }
                     }
                     next_status = tokio::time::Instant::now() + Duration::from_millis(500);
@@ -1093,15 +1340,19 @@ impl CrawlService {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         };
-        let (outcome, reason) = match tokio::time::timeout(timeout, waiting).await {
-            Ok(Ok(page)) => (Ok(page), "returned"),
-            Ok(Err(error)) => (Err(error), "result_unavailable"),
-            Err(_) => (
-                Err("timed out waiting for a fetch replica".into()),
-                "deadline",
-            ),
-        };
-        tracing::info!(%crawl_id, reads, completed_read_us = read_us, include_html, reason,
+        let outcome = tokio::time::timeout(timeout, waiting)
+            .await
+            .unwrap_or_else(|_| {
+                Err(RequestFailure::for_crawl(
+                    FailureCode::ResultTimeout,
+                    "timed out waiting for a fetch replica",
+                    crawl_id,
+                ))
+            });
+        let failure = outcome.as_ref().err().map(|error| error.code);
+        tracing::info!(%crawl_id, event = "result_read_completed", stage = "result_read",
+            reads, completed_read_us = read_us, include_html,
+            reason = failure.map(FailureCode::as_str),
             elapsed_ms = started.elapsed().as_millis() as u64, success = outcome.is_ok(),
             "synchronous page result reads");
         outcome
@@ -1123,45 +1374,36 @@ impl CrawlService {
             &item.logical_page_id
         };
         let started = Instant::now();
+        if !result.success {
+            let report = result.execution.as_ref();
+            let code = report
+                .and_then(|report| report.error_code.as_deref())
+                .and_then(FailureCode::from_code)
+                .unwrap_or(FailureCode::Fetch);
+            tracing::warn!(%crawl_id, %item_id, %logical_page_id,
+                event = "page_execution_failed", stage = code.stage(), reason = code.as_str(),
+                status = result.status_code,
+                fetch_attempts = report.map(|report| report.attempts.len()),
+                retries_used = report.map(|report| report.retries_used),
+                elapsed_ms = report.filter(|report| report.started_at_ms != 0)
+                    .map(|report| report.finished_at_ms.saturating_sub(report.started_at_ms)),
+                "page execution failed");
+        }
         let stored = self.store_artifacts(&item.tenant, result).await;
         tracing::info!(%crawl_id, %item_id, success = stored.is_ok(),
             elapsed_ms = started.elapsed().as_millis() as u64, "page artifact writes latency");
         let artifacts = stored.inspect_err(|_| {
             tracing::warn!(%crawl_id, %item_id, %logical_page_id, lane = %item.lane,
-                stage = "persistence", reason = "artifact_write_failed", "page delivery failed");
+                event = "artifact_write_failed", stage = "persistence", reason = "artifact_write_failed",
+                outcome = "unknown", "page delivery failed");
         })?;
         let bytes: u64 = artifacts.iter().map(|artifact| artifact.bytes).sum();
         let document = PageDocument::from_result(result, artifacts);
-        let has_markdown = !document.markdown.trim().is_empty();
-        let empty_content = document.content_quality.as_ref().is_some_and(|quality| {
-            quality
-                .warnings
-                .iter()
-                .any(|warning| warning == "empty_extracted_content")
-        });
-        let created = self
+        if self
             .persist_page(crawl_id, &item.tenant, Some(item_id), document)
-            .await
-            .inspect_err(|_| {
-                tracing::warn!(%crawl_id, %item_id, %logical_page_id, lane = %item.lane,
-                    stage = "persistence", reason = "publication_failed", "page delivery failed");
-            })?;
-        if created {
+            .await?
+        {
             self.observer.on_page(&item.tenant, browser, llm, bytes);
-            let execution = result.execution.as_ref();
-            tracing::info!(%crawl_id, %item_id, %logical_page_id, lane = %item.lane,
-                success = result.success, status = result.status_code,
-                stage = execution.and_then(|report| report.error_stage.as_deref()),
-                reason = execution.and_then(|report| report.error_code.as_deref()),
-                elapsed_ms = execution.map(|report| unix_ms().saturating_sub(report.started_at_ms)),
-                requested_mode = execution.map(|report| report.requested_mode.as_str()),
-                actual_mode = execution.and_then(|report| report.actual_mode.as_deref()),
-                fetch_attempts = execution.map(|report| report.attempts.len()),
-                retries_used = execution.map(|report| report.retries_used),
-                upgrade_reason = execution.and_then(|report| report.upgrade_reason.as_deref()),
-                redelivered = item.redelivered,
-                policy_allowed = result.policy.as_ref().map(|policy| policy.allowed),
-                has_markdown, empty_content, "page terminal outcome");
         }
         tracing::info!(%crawl_id, %item_id,
             elapsed_ms = started.elapsed().as_millis() as u64,
@@ -1179,32 +1421,44 @@ impl CrawlService {
         item_id: Option<&str>,
         mut document: PageDocument,
     ) -> Result<bool, String> {
-        if item_id.is_some() {
-            let header = self
-                .jobs
-                .get(crawl_id)
-                .await
-                .map_err(|e| e.to_string())?
-                .ok_or("missing crawl")?;
-            let payload: Value =
-                serde_json::from_str(&header.payload_json).map_err(|_| "invalid crawl payload")?;
-            if payload
-                .pointer("/config/billing")
-                .is_some_and(|v| !v.is_null())
-            {
-                let audit = crawl4rs_core::request_signing::current_request_audit()
-                    .ok_or("missing page audit")?;
-                document.billing = Some(
-                    audit
-                        .billing_for(&document.card.final_url, true)
-                        .await
-                        .map_err(|e| e.to_string())?
-                        .ok_or("missing page billing")?
-                        .page,
-                );
+        let has_markdown = !document.markdown.trim().is_empty();
+        let prepared = async {
+            if item_id.is_some() {
+                let header = self
+                    .jobs
+                    .get(crawl_id)
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .ok_or("missing crawl")?;
+                let payload: Value = serde_json::from_str(&header.payload_json)
+                    .map_err(|_| "invalid crawl payload")?;
+                if payload
+                    .pointer("/config/billing")
+                    .is_some_and(|v| !v.is_null())
+                {
+                    let audit = crawl4rs_core::request_signing::current_request_audit()
+                        .ok_or("missing page audit")?;
+                    document.billing = Some(
+                        audit
+                            .billing_for(&document.card.final_url, true)
+                            .await
+                            .map_err(|e| e.to_string())?
+                            .ok_or("missing page billing")?
+                            .page,
+                    );
+                }
             }
+            Ok::<_, String>(())
         }
-        self.offload_page_bodies(tenant, &mut document).await?;
+        .await;
+        prepared.inspect_err(|_| {
+            tracing::warn!(%crawl_id, item_id, event = "publication_preparation_failed",
+                stage = "persistence", reason = "publication_failed", outcome = "failed", "page delivery failed");
+        })?;
+        self.offload_page_bodies(tenant, &mut document).await.inspect_err(|_| {
+            tracing::warn!(%crawl_id, item_id, event = "body_write_failed",
+                stage = "persistence", reason = "artifact_write_failed", outcome = "unknown", "page delivery failed");
+        })?;
         if !document.card.success {
             document.request_id = Some(crawl_id.to_owned());
         }
@@ -1212,23 +1466,49 @@ impl CrawlService {
             execution.delivery = "succeeded".into();
         }
         let body = serde_json::to_value(&document).unwrap_or(Value::Null);
+        let publication_failed = |_: &String| {
+            tracing::warn!(%crawl_id, item_id, event = "publication_failed", stage = "persistence",
+                reason = "publication_failed", outcome = "unknown", "page delivery failed");
+        };
         let (page_seq, created) = match item_id {
             Some(item_id) => {
                 let write = with_retry("append page", || {
                     self.jobs.append_page_once(crawl_id, item_id, &body)
                 })
-                .await?;
+                .await
+                .inspect_err(publication_failed)?;
                 (write.seq, write.created)
             }
             None => {
-                let seq =
-                    with_retry("append page", || self.jobs.append_page(crawl_id, &body)).await?;
+                let seq = with_retry("append page", || self.jobs.append_page(crawl_id, &body))
+                    .await
+                    .inspect_err(publication_failed)?;
                 (seq, true)
             }
         };
         if !created {
             return Ok(false);
         }
+        let empty_content = document.content_quality.as_ref().is_some_and(|quality| {
+            quality
+                .warnings
+                .iter()
+                .any(|warning| warning == "empty_extracted_content")
+        });
+        let execution = document.execution.as_ref();
+        let failure = document.failure.as_ref();
+        tracing::info!(%crawl_id, item_id, page_seq, event = "page_published", outcome = "committed",
+            success = document.card.success, status = document.card.status_code,
+            stage = failure.map(|value| value.stage.as_str()), reason = failure.map(|value| value.code.as_str()),
+            elapsed_ms = execution.filter(|report| report.started_at_ms != 0)
+                .map(|report| unix_ms().saturating_sub(report.started_at_ms)),
+            requested_mode = execution.map(|report| report.requested_mode.as_str()),
+            actual_mode = execution.and_then(|report| report.actual_mode.as_deref()),
+            fetch_attempts = execution.map(|report| report.attempts.len()),
+            retries_used = execution.map(|report| report.retries_used),
+            upgrade_reason = execution.and_then(|report| report.upgrade_reason.as_deref()),
+            policy_allowed = document.policy.as_ref().map(|policy| policy.allowed),
+            has_markdown, empty_content, "page terminal outcome");
         if document.card.success {
             let page_url = if document.card.final_url.is_empty() {
                 document.card.url.as_str()
@@ -1378,8 +1658,14 @@ impl CrawlService {
     /// Closes one item. If this never lands, `remaining` never reaches zero and the crawl
     /// stays `running`, so the write is retried and a persistent failure is reported.
     async fn complete_item(&self, crawl_id: &str, item_id: &str) -> Result<(), String> {
-        let finish = with_retry("finish item", || self.jobs.finish_item(crawl_id, item_id)).await?;
+        let finish = with_retry("finish item", || self.jobs.finish_item(crawl_id, item_id))
+            .await
+            .inspect_err(|_| {
+                tracing::warn!(%crawl_id, %item_id, event = "finish_failed", stage = "queue",
+                    reason = "item_completion_failed", outcome = "unknown", "page queue lifecycle");
+            })?;
         if finish.done {
+            tracing::info!(%crawl_id, %item_id, event = "crawl_completed", outcome = "committed", "crawl lifecycle");
             self.emit(crawl_id, "done", json!({"remaining": 0})).await;
         }
         Ok(())
@@ -1388,7 +1674,9 @@ impl CrawlService {
     async fn emit(&self, crawl_id: &str, kind: &str, body: Value) {
         match self.jobs.append_event(crawl_id, kind, &body).await {
             Ok(_event) => self.kick(crawl_id),
-            Err(err) => tracing::debug!(%err, "append event"),
+            Err(_) => {
+                tracing::warn!(%crawl_id, event = "notification_write_failed", kind, outcome = "unknown", "crawl event unavailable")
+            }
         }
     }
 
@@ -1414,7 +1702,10 @@ impl CrawlService {
         match header.status.as_str() {
             "cancelled" | "failed" => true,
             "running" if self.is_expired(header) => {
-                let _ = self.jobs.set_status(&header.id, "failed").await;
+                let committed = self.jobs.set_status(&header.id, "failed").await.is_ok();
+                tracing::warn!(crawl_id = %header.id, event = "crawl_expired", stage = "execution",
+                    reason = "crawl_max_age", outcome = if committed { "committed" } else { "unknown" },
+                    "crawl exceeded its maximum age");
                 self.emit(
                     &header.id,
                     "failed",
@@ -1655,22 +1946,39 @@ impl CrawlService {
         let Some(origin) = origin_of(page_url) else {
             return;
         };
-        let urls = crawl4rs::seed_sitemaps(self.crawler.pipeline(), &origin, &spec.config)
-            .await
-            .unwrap_or_default();
+        let started = Instant::now();
+        let urls =
+            match crawl4rs::seed_sitemaps(self.crawler.pipeline(), &origin, &spec.config).await {
+                Ok(urls) => urls,
+                Err(error) => {
+                    tracing::warn!(%crawl_id, event = "discovery_failed", stage = "discovery",
+                    reason = "sitemap_fetch_failed", cause = error.failure_code().as_str(),
+                    elapsed_ms = started.elapsed().as_millis() as u64, "crawl discovery");
+                    return;
+                }
+            };
         let urls = discovery_urls(page_url, urls.iter().map(String::as_str), spec);
         if let Ok(accepted) = self.jobs.reserve(crawl_id, &urls).await {
             let lane = lane_of(&spec.config);
             let items = self.seed_items(crawl_id, tenant, &accepted, lane, 1);
             match self.frontier.enqueue_many(items.clone()).await {
-                Ok(()) => self.kick_frontier(),
-                Err(err) => {
-                    tracing::debug!(%err, "enqueue sitemap");
+                Ok(()) => {
+                    tracing::info!(%crawl_id, event = "sitemap_discovery_completed",
+                        outcome = "committed", discovered = urls.len(), child_count = items.len(),
+                        elapsed_ms = started.elapsed().as_millis() as u64, "crawl discovery");
+                    self.kick_frontier();
+                }
+                Err(_) => {
+                    tracing::warn!(%crawl_id, event = "discovery_failed", stage = "discovery",
+                        reason = "sitemap_enqueue_failed", outcome = "unknown", "crawl discovery");
                     for child in items {
                         let _ = self.complete_item(crawl_id, &child.id).await;
                     }
                 }
             }
+        } else {
+            tracing::warn!(%crawl_id, event = "discovery_failed", stage = "discovery",
+                reason = "sitemap_reservation_failed", outcome = "unknown", "crawl discovery");
         }
     }
 
@@ -1991,6 +2299,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn body_write_failure_logs_correlation_without_private_details() {
+        use std::io::{self, Write};
+        use tracing::instrument::WithSubscriber;
+
+        #[derive(Clone, Default)]
+        struct Logs(Arc<Mutex<Vec<u8>>>);
+        impl Write for Logs {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().write(data)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let service = object_service(Arc::new(DelayedBlobs {
+            fail: true,
+            ..Default::default()
+        }))
+        .await;
+        let id = crawl4rs_control::regional_crawl_id();
+        let mut document = PageDocument::from_result(
+            &CrawlResult::failure(
+                "https://example.com/?token=private",
+                "private transport error",
+            ),
+            vec![],
+        );
+        document.markdown = "fail".into();
+        let logs = Logs::default();
+        let writer = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let result = service
+            .persist_page(&id, "private-tenant", None, document)
+            .with_subscriber(subscriber)
+            .await;
+
+        assert!(result.unwrap_err().contains("injected object failure"));
+        let bytes = logs.0.lock().unwrap();
+        let output = std::str::from_utf8(&bytes).unwrap();
+        assert!(output.contains(&format!("crawl_id={id}")));
+        assert!(output.contains("body_write_failed"));
+        assert!(output.contains("artifact_write_failed"));
+        assert!(!output.contains("page_published"));
+        assert!(!output.contains("private"));
+        assert!(!output.contains("injected object failure"));
+    }
+
+    #[tokio::test]
     async fn page_bodies_upload_and_hydrate_in_one_object_round_trip_each() {
         let blobs = Arc::new(DelayedBlobs::default());
         let service = object_service(blobs.clone()).await;
@@ -2040,6 +2400,46 @@ mod tests {
         body["markdown"] = json!("inline");
         service.hydrate_page_body(&mut body, true).await;
         assert_eq!(body["markdown"], "inline");
+    }
+
+    #[tokio::test]
+    async fn synchronous_result_timeout_keeps_the_id_for_a_later_committed_page() {
+        let service = object_service(Arc::new(DelayedBlobs::default())).await;
+        let id = crawl4rs_control::regional_crawl_id();
+        let header = CrawlHeader {
+            id: id.clone(),
+            tenant: "tenant".into(),
+            status: "running".into(),
+            idempotency_key: None,
+            webhook_url: None,
+            payload_json: "{}".into(),
+            created_at: 0,
+            webhook_result: None,
+        };
+        service.jobs.insert(&header).await.unwrap();
+        let error = service
+            .wait_page(&id, Duration::ZERO, false)
+            .await
+            .unwrap_err();
+        assert_eq!(error.crawl_id.as_deref(), Some(id.as_str()));
+        assert_eq!(error.code, FailureCode::ResultTimeout);
+
+        let document = PageDocument::from_result(
+            &CrawlResult::failure("https://example.com/", "fixture"),
+            vec![],
+        );
+        assert!(
+            service
+                .persist_page(&id, "tenant", None, document)
+                .await
+                .unwrap()
+        );
+        let page = service
+            .wait_page(&id, Duration::from_secs(5), false)
+            .await
+            .unwrap();
+        assert_eq!(page.request_id.as_deref(), Some(id.as_str()));
+        assert_eq!(service.pages(&id, 0, 10).await.unwrap().len(), 1);
     }
 
     #[tokio::test]
