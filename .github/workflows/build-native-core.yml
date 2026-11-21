@@ -131,11 +131,24 @@ jobs:
           pids=()
           for host in "${hosts[@]}"; do
             (
-              result=0
-              aws ssm wait command-executed --instance-id "$host" --command-id "$command" || result=$?
-              aws ssm get-command-invocation --instance-id "$host" --command-id "$command" \
-                --query '[InstanceId,Status,ExecutionElapsedTime,StandardOutputContent,StandardErrorContent]' --output text
-              exit "$result"
+              deadline=$((SECONDS + 45))
+              while (( SECONDS < deadline )); do
+                if invocation=$(aws ssm get-command-invocation --instance-id "$host" --command-id "$command" \
+                  --cli-connect-timeout 3 --cli-read-timeout 4 \
+                  --query '[Status,InstanceId,ExecutionElapsedTime,StandardOutputContent,StandardErrorContent]' --output text 2>&1); then
+                  case "${invocation%%$'\t'*}" in
+                    Success) printf '%s\n' "$invocation"; exit 0 ;;
+                    Pending|InProgress|Delayed|Cancelling) ;;
+                    *) printf '%s\n' "$invocation" >&2; exit 1 ;;
+                  esac
+                elif [[ $invocation != *'(InvocationDoesNotExist)'* ]]; then
+                  printf '%s\n' "$invocation" >&2
+                  exit 1
+                fi
+                sleep 1
+              done
+              printf 'Timed out waiting for %s on %s\n' "$command" "$host" >&2
+              exit 1
             ) &
             pids+=("$!")
           done
