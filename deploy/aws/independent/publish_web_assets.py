@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 ROOT = Path('/var/lib/crawl4rs-web')
@@ -186,8 +187,8 @@ def download_bundle(digest, directory):
         extract_bundle(tar_path, directory)
 
 
-def recover_pending(state_path, state):
-    if state.get('bundle_pending'):
+def recover_pending(state_path, state, *, force=False):
+    if state.get('bundle_pending') and (force or state.get('pending_until', 0) <= time.time()):
         previous = state['previous']
         if not re.fullmatch(r'releases/[a-f0-9]{64}', previous or ''):
             raise ValueError('Invalid prior static release in publication journal')
@@ -209,7 +210,7 @@ def recover():
             recover_pending(state_path, json.loads(state_path.read_text()))
 
 
-def publish(image, runtime_key, serial, bootstrap=False, base_layers=None, *, bundle_digest=None):
+def publish(image, runtime_key, serial, bootstrap=False, base_layers=None, *, bundle_digest=None, defer=False):
     if bundle_digest is not None:
         if not re.fullmatch(DIGEST_PATTERN, bundle_digest) or bootstrap:
             raise ValueError('Invalid bundle publication identity')
@@ -222,6 +223,8 @@ def publish(image, runtime_key, serial, bootstrap=False, base_layers=None, *, bu
         state_path = ROOT / 'state.json'
         state = json.loads(state_path.read_text()) if state_path.exists() else {}
         recover_pending(state_path, state)
+        if state.get('bundle_pending'):
+            raise ValueError('Another static publication awaits confirmation')
         if not state and not bootstrap:
             raise ValueError('Static root must be bootstrapped by an operator first')
         if serial < state.get('serial', 0):
@@ -282,9 +285,12 @@ def publish(image, runtime_key, serial, bootstrap=False, base_layers=None, *, bu
             # Reserve the serial before the atomic switch; a retry of the same
             # serial can recover if the machine stops between these operations.
             reserved = dict(state, runtime_key=runtime_key, runtime_image=current['Config']['Image'], serial=serial, previous=previous, attempted_digest=digest,
-                            bundle_pending=bundle_digest is not None)
+                            bundle_pending=bundle_digest is not None,
+                            pending_until=int(time.time()) + 120 if defer else 0)
             save(state_path, reserved)
             activate(ROOT, digest)
+            if defer:
+                return 0
             if bundle_digest is not None:
                 check_public_bundle(digest)
             elif not bootstrap:
@@ -317,6 +323,28 @@ def publish(image, runtime_key, serial, bootstrap=False, base_layers=None, *, bu
         return 0
 
 
+def finish_bundle(digest, serial, confirm):
+    if not re.fullmatch(DIGEST_PATTERN, digest):
+        raise ValueError('Invalid bundle digest')
+    with (ROOT / '.publish.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        path = ROOT / 'state.json'
+        state = json.loads(path.read_text())
+        recover_pending(path, state)
+        if not state.get('bundle_pending'):
+            if not confirm or state.get('bundle_digest') == digest:
+                return
+            raise ValueError('Static publication expired before confirmation')
+        if state['serial'] != serial or state['attempted_digest'] != digest:
+            raise ValueError('Static publication ownership mismatch')
+        if not confirm:
+            recover_pending(path, state, force=True)
+            return
+        if os.readlink(ROOT / 'html') != 'releases/' + digest:
+            raise ValueError('Active static release does not match confirmation')
+        save(path, dict(state, bundle_pending=False, bundle_digest=digest))
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     artifact = parser.add_mutually_exclusive_group(required=True)
@@ -324,6 +352,7 @@ if __name__ == '__main__':
     artifact.add_argument('--bundle-digest')
     artifact.add_argument('--recover', action='store_true')
     parser.add_argument('--runtime-key')
+    parser.add_argument('--phase', choices=['publish', 'activate', 'confirm', 'rollback'], default='publish')
     parser.add_argument('--serial', type=int)
     parser.add_argument('--bootstrap', action='store_true')
     parser.add_argument('--base-layers', type=Path)
@@ -338,5 +367,8 @@ if __name__ == '__main__':
         parser.error('bootstrap requires verified base layers')
     if args.image and args.runtime_key is None:
         parser.error('--image requires --runtime-key')
+    if args.phase in {'confirm', 'rollback'}:
+        finish_bundle(args.bundle_digest, args.serial, args.phase == 'confirm')
+        raise SystemExit(0)
     raise SystemExit(publish(args.image, args.runtime_key, args.serial, args.bootstrap, layers,
-                             bundle_digest=args.bundle_digest))
+                             bundle_digest=args.bundle_digest, defer=args.phase == 'activate'))

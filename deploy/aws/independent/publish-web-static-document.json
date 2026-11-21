@@ -9,6 +9,16 @@
     "Serial": {
       "type": "String",
       "allowedPattern": "^[0-9]{1,20}$"
+    },
+    "Phase": {
+      "type": "String",
+      "allowedValues": [
+        "publish",
+        "activate",
+        "confirm",
+        "rollback"
+      ],
+      "default": "publish"
     }
   },
   "mainSteps": [
@@ -18,7 +28,7 @@
       "inputs": {
         "timeoutSeconds": "120",
         "runCommand": [
-          "exec /usr/bin/python3 /usr/local/libexec/crawl4rs/publish_web_assets.py --bundle-digest '{{ Digest }}' --serial '{{ Serial }}'"
+          "exec /usr/bin/python3 /usr/local/libexec/crawl4rs/publish_web_assets.py --bundle-digest '{{ Digest }}' --serial '{{ Serial }}' --phase '{{ Phase }}'"
         ]
       }
     }
