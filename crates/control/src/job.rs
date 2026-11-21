@@ -79,6 +79,15 @@ pub struct AuditAnchorClaim {
     pub until_ms: u64,
 }
 
+#[derive(Clone)]
+pub struct PublicDeparture {
+    pub origin: String,
+    pub url: String,
+    pub at_ms: u64,
+    pub suffix: String,
+    pub crawl_id: String,
+}
+
 #[async_trait]
 pub trait JobStore: Send + Sync {
     async fn publisher_ledger(
@@ -152,10 +161,9 @@ pub trait JobStore: Send + Sync {
     }
 
     /// Durable recent departures written by the display consumer, never by a crawl task.
-    /// Each row is origin, full URL, unix seconds, unix milliseconds, and a unique suffix.
     async fn record_public_departures(
         &self,
-        _rows: &[(String, String, u64, u64, String)],
+        _rows: &[PublicDeparture],
     ) -> Result<(), ControlError> {
         Ok(())
     }
