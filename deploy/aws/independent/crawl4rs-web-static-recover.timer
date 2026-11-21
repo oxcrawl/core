@@ -1,0 +1,10 @@
+[Unit]
+Description=Check for interrupted Crawl4rs Web static publication
+
+[Timer]
+OnBootSec=2s
+OnUnitInactiveSec=2s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

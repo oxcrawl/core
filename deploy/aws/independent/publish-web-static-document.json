@@ -1,0 +1,26 @@
+{
+  "schemaVersion": "2.2",
+  "description": "Publish a content-addressed static bundle from the configured release bucket",
+  "parameters": {
+    "Digest": {
+      "type": "String",
+      "allowedPattern": "^[a-f0-9]{64}$"
+    },
+    "Serial": {
+      "type": "String",
+      "allowedPattern": "^[0-9]{1,20}$"
+    }
+  },
+  "mainSteps": [
+    {
+      "action": "aws:runShellScript",
+      "name": "publish",
+      "inputs": {
+        "timeoutSeconds": "120",
+        "runCommand": [
+          "exec /usr/bin/python3 /usr/local/libexec/crawl4rs/publish_web_assets.py --bundle-digest '{{ Digest }}' --serial '{{ Serial }}'"
+        ]
+      }
+    }
+  ]
+}
