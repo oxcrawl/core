@@ -22,6 +22,9 @@ jobs:
     permissions:
       contents: read
       id-token: write
+    outputs:
+      digest: ${{ steps.publish.outputs.digest }}
+      version: ${{ steps.publish.outputs.version }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -72,6 +75,7 @@ jobs:
           retry-max-attempts: 3
 
       - name: Publish the shared binary to versioned S3 storage
+        id: publish
         if: inputs.runtime_abi == 'trixie'
         shell: bash
         run: |
@@ -87,9 +91,44 @@ jobs:
           python3 -c 'import json,sys; print(json.dumps(dict(zip(("commit","artifact","version_id"),sys.argv[1:]))))' \
             "$GITHUB_SHA" "s3://$bucket/$key" "$version" > "$bundle/artifact.json"
           cat "$bundle/artifact.json" >> "$GITHUB_STEP_SUMMARY"
+          printf 'digest=%s\nversion=%s\n' "$digest" "$version" >> "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@v4
         with:
           name: core-native-${{ github.sha }}
           path: ${{ runner.temp }}/core-native-${{ github.run_id }}-${{ github.run_attempt }}
           if-no-files-found: error
+
+  stage:
+    if: github.ref == 'refs/heads/main' && inputs.runtime_abi == 'trixie'
+    needs: build
+    environment: native-core-stage
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    permissions:
+      id-token: write
+    env:
+      DIGEST: ${{ needs.build.outputs.digest }}
+      VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: arn:aws:iam::123456789012:role/oxcrawl-core-native-stage
+          aws-region: ap-northeast-1
+          retry-max-attempts: 3
+      - name: Stage one Core artifact across both Tokyo hosts
+        shell: bash
+        run: |
+          set -euo pipefail
+          hosts=(i-0123456789abcdef0 i-0fedcba9876543210)
+          [[ $GITHUB_SHA =~ ^[0-9a-f]{40}$ && $DIGEST =~ ^[0-9a-f]{64}$ ]]
+          [[ $VERSION =~ ^[A-Za-z0-9._+/-]{1,256}$ ]]
+          command=$(aws ssm send-command --document-name oxcrawl-stage-native-core \
+            --document-version 1 --instance-ids "${hosts[@]}" \
+            --parameters "Commit=$GITHUB_SHA,Digest=$DIGEST,Version=$VERSION" \
+            --query Command.CommandId --output text)
+          for host in "${hosts[@]}"; do
+            aws ssm wait command-executed --instance-id "$host" --command-id "$command"
+            aws ssm get-command-invocation --instance-id "$host" --command-id "$command" \
+              --query '[InstanceId,Status,ExecutionElapsedTime,StandardOutputContent]' --output text
+          done
