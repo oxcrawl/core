@@ -265,7 +265,10 @@ impl CrawlService {
                 total_ms = started.elapsed().as_millis() as u64,
                 success = outcome.is_ok(), page_success = outcome.as_ref().ok().map(|page| page.card.success),
                 "synchronous page latency");
-            let document = outcome?;
+            let mut document = outcome?;
+            if !document.card.success {
+                document.request_id = Some(crawl_id);
+            }
             return Ok(FetchOutcome::Page(document));
         }
         if cfg.billing.is_some() {
@@ -1196,6 +1199,9 @@ impl CrawlService {
             }
         }
         self.offload_page_bodies(tenant, &mut document).await?;
+        if !document.card.success {
+            document.request_id = Some(crawl_id.to_owned());
+        }
         if let Some(execution) = &mut document.execution {
             execution.delivery = "succeeded".into();
         }
