@@ -2411,3 +2411,17 @@ async fn public_signing_directory(
         Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
 }
+
+#[cfg(test)]
+mod page_query_tests {
+    use super::PageQuery;
+
+    #[test]
+    fn html_reads_are_opt_out_for_existing_internal_clients() {
+        let default: PageQuery = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert!(default.include_html);
+        let markdown: PageQuery =
+            serde_json::from_value(serde_json::json!({"include_html":false})).unwrap();
+        assert!(!markdown.include_html);
+    }
+}
