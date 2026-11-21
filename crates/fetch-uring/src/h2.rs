@@ -16,12 +16,32 @@ const PADDED: u8 = 0x8;
 const PRIORITY: u8 = 0x20;
 const WINDOW_STEP: usize = 32 * 1024;
 const LOCAL_STREAM_CAP: usize = 8;
+const MAX_FIELD_SECTION_BYTES: usize = 64 * 1024;
+
+struct FieldSection {
+    stream: u32,
+    end_stream: bool,
+    bytes: Vec<u8>,
+}
+
+#[derive(Clone, Copy)]
+enum ResponseReset {
+    Protocol = 1,
+    Cancel = 8,
+}
+
+impl ResponseReset {
+    fn frame(self, stream: u32) -> Vec<u8> {
+        frame(0x3, 0, stream, &(self as u32).to_be_bytes())
+    }
+}
 
 struct StreamState {
     status: u16,
+    identity_body_limit: Option<usize>,
+    expected_body_len: Option<usize>,
     body: Vec<u8>,
     headers: Vec<(String, String)>,
-    header_block: Vec<u8>,
     headers_done: bool,
     stream_done: bool,
     body_decoded: bool,
@@ -32,12 +52,13 @@ struct StreamState {
 }
 
 impl StreamState {
-    fn new() -> Self {
+    fn new(identity_body_limit: Option<usize>) -> Self {
         Self {
             status: 0,
+            identity_body_limit,
+            expected_body_len: None,
             body: Vec::new(),
             headers: Vec::new(),
-            header_block: Vec::new(),
             headers_done: false,
             stream_done: false,
             body_decoded: false,
@@ -46,6 +67,140 @@ impl StreamState {
             retryable: false,
             truncated: false,
         }
+    }
+
+    fn reject_body(&mut self, reason: ResponseReset) {
+        self.body.clear();
+        self.truncated = true;
+        self.stream_done = true;
+        if matches!(reason, ResponseReset::Protocol) {
+            self.error = Some("invalid http2 response framing".into());
+        }
+    }
+
+    fn approved_headers(
+        &mut self,
+        fields: Vec<(Vec<u8>, Vec<u8>)>,
+        end_stream: bool,
+        limit: usize,
+    ) -> Result<(), ResponseReset> {
+        use ResponseReset::{Cancel, Protocol};
+
+        if self.headers_done {
+            if !end_stream || !fields.is_empty() {
+                return Err(Protocol);
+            }
+            return self.finish_approved_body();
+        }
+        let (status_field, headers) = fields.split_first().ok_or(Protocol)?;
+        if status_field.0 != b":status" {
+            return Err(Protocol);
+        }
+        let status = http::StatusCode::from_bytes(&status_field.1).map_err(|_| Protocol)?;
+        let mut lengths = headers
+            .iter()
+            .filter(|(name, _)| name == b"content-length")
+            .map(|(_, value)| value);
+        let length = lengths
+            .next()
+            .map(|value| {
+                let value = std::str::from_utf8(value)
+                    .map_err(|_| Protocol)?
+                    .trim_matches([' ', '\t']);
+                if !value.bytes().all(|byte| byte.is_ascii_digit()) {
+                    return Err(Protocol);
+                }
+                value.parse::<u64>().map_err(|_| Protocol)
+            })
+            .transpose()?;
+        if lengths.next().is_some()
+            || headers.iter().any(|(name, value)| {
+                name.iter().any(u8::is_ascii_uppercase)
+                    || http::HeaderName::from_bytes(name).is_err()
+                    || http::HeaderValue::from_bytes(value).is_err()
+                    || matches!(
+                        name.as_slice(),
+                        b"transfer-encoding"
+                            | b"connection"
+                            | b"proxy-connection"
+                            | b"keep-alive"
+                            | b"upgrade"
+                    )
+            })
+        {
+            return Err(Protocol);
+        }
+        if status.is_informational() {
+            return if end_stream
+                || length.is_some()
+                || status == http::StatusCode::SWITCHING_PROTOCOLS
+            {
+                Err(Protocol)
+            } else {
+                Ok(())
+            };
+        }
+        self.status = status.as_u16();
+        self.headers = fields
+            .into_iter()
+            .skip(1)
+            .map(|(name, value)| {
+                (
+                    String::from_utf8_lossy(&name).into_owned(),
+                    String::from_utf8_lossy(&value).into_owned(),
+                )
+            })
+            .collect();
+        if !crawl4rs_core::identity_content_encoding(&self.headers) {
+            return Err(Cancel);
+        }
+        self.expected_body_len = match self.status {
+            204 | 205 if length.unwrap_or(0) != 0 => return Err(Protocol),
+            204 | 205 | 304 => Some(0),
+            _ => match length {
+                Some(length) if length > limit as u64 => return Err(Cancel),
+                length => length.map(|length| length as usize),
+            },
+        };
+        self.headers_done = true;
+        if end_stream {
+            self.finish_approved_body()?;
+        }
+        Ok(())
+    }
+
+    fn approved_data(
+        &mut self,
+        data: &[u8],
+        end_stream: bool,
+        limit: usize,
+    ) -> Result<(), ResponseReset> {
+        if !self.headers_done
+            || self
+                .expected_body_len
+                .is_some_and(|length| data.len() > length.saturating_sub(self.body.len()))
+        {
+            return Err(ResponseReset::Protocol);
+        }
+        if data.len() > limit.saturating_sub(self.body.len()) {
+            return Err(ResponseReset::Cancel);
+        }
+        self.body.extend_from_slice(data);
+        if end_stream {
+            self.finish_approved_body()?;
+        }
+        Ok(())
+    }
+
+    fn finish_approved_body(&mut self) -> Result<(), ResponseReset> {
+        if self
+            .expected_body_len
+            .is_some_and(|length| length != self.body.len())
+        {
+            return Err(ResponseReset::Protocol);
+        }
+        self.stream_done = true;
+        Ok(())
     }
 }
 
@@ -61,6 +216,7 @@ pub struct FinishedStream {
 
 pub struct H2Machine {
     inbound: Vec<u8>,
+    field_section: Option<FieldSection>,
     /// Mirrors the most recently opened stream so single-stream callers keep working.
     pub status: u16,
     pub body: Vec<u8>,
@@ -84,6 +240,7 @@ impl H2Machine {
     pub fn new() -> Self {
         Self {
             inbound: Vec::new(),
+            field_section: None,
             status: 0,
             body: Vec::new(),
             headers: Vec::new(),
@@ -156,6 +313,7 @@ impl H2Machine {
         url: &url::Url,
         ua: &str,
         extra: &[(String, String)],
+        identity_body_limit: Option<usize>,
     ) -> Vec<u8> {
         if self.goaway || self.conn_error.is_some() {
             self.conn_error = Some("http2 connection is going away".into());
@@ -164,7 +322,8 @@ impl H2Machine {
         let stream = self.next_stream;
         self.stream_id = stream;
         self.next_stream = stream.saturating_add(2);
-        self.streams.insert(stream, StreamState::new());
+        self.streams
+            .insert(stream, StreamState::new(identity_body_limit));
 
         let mut out = Vec::new();
         if !self.preface_sent {
@@ -194,6 +353,7 @@ impl H2Machine {
     pub fn body_prefix(&self, id: u32) -> Option<crawl4rs_core::BodyPrefix> {
         let stream = self.streams.get(&id)?;
         if !stream.headers_done
+            || stream.identity_body_limit.is_some()
             || stream.stream_done
             || stream.body.len() < 4096
             || !(200..300).contains(&stream.status)
@@ -272,6 +432,13 @@ impl H2Machine {
             let stream = u32::from_be_bytes(self.inbound[5..9].try_into().unwrap()) & 0x7fff_ffff;
             let payload = self.inbound[9..9 + len].to_vec();
             self.inbound.drain(..9 + len);
+            if match &self.field_section {
+                Some(section) => ty != 0x9 || stream != section.stream,
+                None => ty == 0x9,
+            } {
+                self.conn_error = Some("invalid http2 header continuation".into());
+                break;
+            }
             match ty {
                 0x0 => {
                     let Some(data) = data_block(flags, &payload) else {
@@ -279,51 +446,56 @@ impl H2Machine {
                         control.extend(rst(stream));
                         continue;
                     };
-                    if let Some(state) = self.streams.get_mut(&stream) {
-                        if state.body.len() < MAX_BODY_BYTES {
-                            let room = MAX_BODY_BYTES - state.body.len();
-                            if data.len() > room {
-                                state.body.extend_from_slice(&data[..room]);
-                                state.truncated = true;
-                            } else {
-                                state.body.extend_from_slice(data);
+                    if let Some(state) = self.streams.get_mut(&stream).filter(|s| !s.stream_done) {
+                        let end_stream = flags & END_STREAM != 0;
+                        if let Some(limit) = state.identity_body_limit {
+                            if let Err(reason) = state.approved_data(data, end_stream, limit) {
+                                state.reject_body(reason);
+                                control.extend(reason.frame(stream));
                             }
                         } else {
-                            state.truncated = true;
-                        }
-                        if flags & END_STREAM != 0 {
-                            state.stream_done = true;
+                            if state.body.len() < MAX_BODY_BYTES {
+                                let room = MAX_BODY_BYTES - state.body.len();
+                                if data.len() > room {
+                                    state.body.extend_from_slice(&data[..room]);
+                                    state.truncated = true;
+                                } else {
+                                    state.body.extend_from_slice(data);
+                                }
+                            } else {
+                                state.truncated = true;
+                            }
+                            if end_stream {
+                                state.stream_done = true;
+                            }
                         }
                     }
                     self.note_data(stream, payload.len(), &mut control);
                 }
                 0x1 => {
                     let Some(block) = header_block(flags, &payload) else {
-                        self.fail_stream(stream, "http2 bad headers");
-                        control.extend(rst(stream));
-                        continue;
+                        self.conn_error = Some("invalid http2 headers frame".into());
+                        break;
                     };
-                    let end_headers = flags & END_HEADERS != 0;
-                    let end_stream = flags & END_STREAM != 0;
-                    if let Some(state) = self.streams.get_mut(&stream) {
-                        state.header_block.extend_from_slice(block);
-                        if end_stream {
-                            state.stream_done = true;
-                        }
-                    } else if stream != 0 {
-                        continue;
+                    // Push is disabled, and every opened client stream has an
+                    // odd ID below next_stream, even after its result is drained.
+                    if stream % 2 == 0 || stream >= self.next_stream {
+                        self.conn_error = Some("http2 headers on an unopened stream".into());
+                        break;
                     }
-                    if end_headers {
-                        self.decode_headers(stream);
-                    }
+                    self.field_section = Some(FieldSection {
+                        stream,
+                        end_stream: flags & END_STREAM != 0,
+                        bytes: Vec::new(),
+                    });
+                    self.push_field_fragment(flags, block, &mut control);
                 }
                 0x9 => {
-                    if let Some(state) = self.streams.get_mut(&stream) {
-                        state.header_block.extend_from_slice(&payload);
-                    }
-                    if flags & END_HEADERS != 0 {
-                        self.decode_headers(stream);
-                    }
+                    self.push_field_fragment(flags, &payload, &mut control);
+                }
+                0x5 => {
+                    self.conn_error = Some("http2 push is disabled".into());
+                    break;
                 }
                 0x3 => {
                     let Ok(bytes) = payload.as_slice().try_into() else {
@@ -331,12 +503,11 @@ impl H2Machine {
                         continue;
                     };
                     let code = u32::from_be_bytes(bytes);
-                    self.fail_stream(stream, &format!("http2 stream reset (code={code})"));
-                    // REFUSED_STREAM explicitly says the request was not processed.
-                    if code == 7 {
-                        if let Some(state) = self.streams.get_mut(&stream) {
-                            state.retryable = true;
-                        }
+                    if let Some(state) = self.streams.get_mut(&stream).filter(|s| !s.stream_done) {
+                        state.error = Some(format!("http2 stream reset (code={code})"));
+                        // REFUSED_STREAM says the request was not processed.
+                        state.retryable = code == 7;
+                        state.stream_done = true;
                     }
                 }
                 0x4 => {
@@ -388,7 +559,7 @@ impl H2Machine {
     }
 
     fn fail_stream(&mut self, id: u32, message: &str) {
-        if let Some(state) = self.streams.get_mut(&id) {
+        if let Some(state) = self.streams.get_mut(&id).filter(|s| !s.stream_done) {
             if state.error.is_none() {
                 state.error = Some(message.into());
             }
@@ -436,10 +607,15 @@ impl H2Machine {
         owned.push((b":authority".to_vec(), authority.into_bytes()));
         owned.push((b":path".to_vec(), path.into_bytes()));
         owned.push((b"user-agent".to_vec(), ua.as_bytes().to_vec()));
-        owned.push((
-            b"accept-encoding".to_vec(),
-            b"gzip, deflate, br, zstd".to_vec(),
-        ));
+        if !extra
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("accept-encoding"))
+        {
+            owned.push((
+                b"accept-encoding".to_vec(),
+                b"gzip, deflate, br, zstd".to_vec(),
+            ));
+        }
         for (name, value) in crawl4rs_core::document_request_headers(extra) {
             owned.push((name.as_bytes().to_vec(), value.as_bytes().to_vec()));
         }
@@ -483,7 +659,7 @@ impl H2Machine {
             control.extend(frame(0x8, 0, 0, &inc.to_be_bytes()));
         }
         if stream != 0 {
-            if let Some(state) = self.streams.get_mut(&stream) {
+            if let Some(state) = self.streams.get_mut(&stream).filter(|s| !s.stream_done) {
                 state.stream_taken += n;
                 if state.stream_taken >= WINDOW_STEP {
                     let inc = state.stream_taken as u32;
@@ -494,19 +670,64 @@ impl H2Machine {
         }
     }
 
-    fn decode_headers(&mut self, stream: u32) {
-        let block = {
-            let Some(state) = self.streams.get_mut(&stream) else {
+    fn push_field_fragment(&mut self, flags: u8, fragment: &[u8], control: &mut Vec<u8>) {
+        let section = self
+            .field_section
+            .as_mut()
+            .expect("validated field section");
+        if fragment.len() > MAX_FIELD_SECTION_BYTES - section.bytes.len() {
+            self.field_section = None;
+            self.conn_error = Some("http2 compressed field section too large".into());
+            return;
+        }
+        section.bytes.extend_from_slice(fragment);
+        if flags & END_HEADERS != 0 {
+            let section = self.field_section.take().expect("validated field section");
+            let stream = section.stream;
+            if let Some(reset) = self.decode_headers(section) {
+                control.extend(reset.frame(stream));
+            }
+        }
+    }
+
+    fn decode_headers(&mut self, section: FieldSection) -> Option<ResponseReset> {
+        let state = self
+            .streams
+            .get_mut(&section.stream)
+            .filter(|s| !s.stream_done);
+        let mut list = Vec::new();
+        let mut remaining = MAX_FIELD_SECTION_BYTES;
+        let mut oversized = false;
+        // Decode even when the stream was canceled. HPACK's dynamic table is
+        // shared across streams, but fields from closed streams are discarded.
+        let decoded = self.decoder.decode_with_cb(&section.bytes, |name, value| {
+            if state.is_none() || oversized {
                 return;
-            };
-            state.headers_done = true;
-            std::mem::take(&mut state.header_block)
-        };
-        match self.decoder.decode(&block) {
-            Ok(list) => {
-                let Some(state) = self.streams.get_mut(&stream) else {
-                    return;
-                };
+            }
+            let size = name.len() + value.len() + 32;
+            if size > remaining {
+                oversized = true;
+            } else {
+                remaining -= size;
+                list.push((name.into_owned(), value.into_owned()));
+            }
+        });
+        match decoded {
+            Ok(()) => {
+                let state = state?;
+                if oversized {
+                    self.conn_error = Some("http2 decoded field section too large".into());
+                    return None;
+                }
+                if let Some(limit) = state.identity_body_limit {
+                    if let Err(reason) = state.approved_headers(list, section.end_stream, limit) {
+                        state.reject_body(reason);
+                        return Some(reason);
+                    }
+                    return None;
+                }
+                state.headers_done = true;
+                state.stream_done = section.end_stream;
                 for (name, value) in list {
                     if name.as_slice() == b":status" {
                         if state.status == 0 {
@@ -534,13 +755,18 @@ impl H2Machine {
                 self.conn_error = Some("http2 header decode failed".into());
             }
         }
+        None
     }
 
     fn finish_body(&mut self, stream: u32) {
         let Some(state) = self.streams.get_mut(&stream) else {
             return;
         };
-        if state.body_decoded || !state.stream_done || !state.headers_done || state.error.is_some()
+        if state.identity_body_limit.is_some()
+            || state.body_decoded
+            || !state.stream_done
+            || !state.headers_done
+            || state.error.is_some()
         {
             return;
         }
@@ -664,7 +890,7 @@ mod tests {
     #[test]
     fn per_stream_prefixes_are_bounded_and_exclude_completed_streams() {
         let mut h2 = H2Machine::new();
-        let mut state = StreamState::new();
+        let mut state = StreamState::new(None);
         state.status = 200;
         state.headers_done = true;
         state.headers = vec![("content-type".into(), "text/html".into())];
@@ -680,7 +906,7 @@ mod tests {
     fn preface_has_no_stream_window_update_before_headers() {
         let url = url::Url::parse("https://example.com/a").unwrap();
         let mut machine = H2Machine::new();
-        let bytes = machine.request_bytes(&url, "ua", &[]);
+        let bytes = machine.request_bytes(&url, "ua", &[], None);
         assert!(bytes.starts_with(PREFACE));
         assert_eq!(frames_of(&bytes), vec![(0x4, 0), (0x8, 0), (0x1, 1)]);
     }
@@ -689,7 +915,7 @@ mod tests {
     fn status_headers_and_padded_priority() {
         let url = url::Url::parse("https://example.com/a").unwrap();
         let mut machine = H2Machine::new();
-        let _ = machine.request_bytes(&url, "ua", &[]);
+        let _ = machine.request_bytes(&url, "ua", &[], None);
         let mut encoder = Encoder::new();
         let block = encoder.encode([
             (&b":status"[..], &b"201"[..]),
@@ -715,10 +941,203 @@ mod tests {
     }
 
     #[test]
+    fn identity_budget_cancels_only_the_oversized_stream() {
+        let url = url::Url::parse("https://example.com/a").unwrap();
+        let mut machine = H2Machine::new();
+        machine.request_bytes(&url, "ua", &[], Some(4));
+        machine.request_bytes(&url, "ua", &[], Some(8));
+        let mut encoder = Encoder::new();
+        for id in [1, 3] {
+            let block = encoder.encode([(&b":status"[..], &b"200"[..])]);
+            machine.push(&frame(0x1, END_HEADERS, id, &block));
+        }
+        assert!(machine.push(&frame(0x0, 0, 1, b"1234")).is_empty());
+        assert_eq!(
+            machine.push(&frame(0x0, 0, 1, b"5")),
+            ResponseReset::Cancel.frame(1)
+        );
+        let rejected = machine.drain_finished().pop().unwrap();
+        assert_eq!(rejected.id, 1);
+        assert!(rejected.truncated && rejected.body.is_empty());
+        assert!(machine.busy());
+
+        machine.push(&frame(0x0, END_STREAM, 3, b"12345678"));
+        let finished = machine.drain_finished().pop().unwrap();
+        assert_eq!(finished.id, 3);
+        assert!(!finished.truncated);
+        assert_eq!(finished.body, b"12345678");
+    }
+
+    #[test]
+    fn identity_budget_rejects_unsupported_encoding_before_receiving_data() {
+        let url = url::Url::parse("https://example.com/a").unwrap();
+        let mut machine = H2Machine::new();
+        machine.request_bytes(&url, "ua", &[], Some(4));
+        let block = Encoder::new().encode([
+            (&b":status"[..], &b"200"[..]),
+            (&b"content-encoding"[..], &b"gzip"[..]),
+        ]);
+        assert_eq!(
+            machine.push(&frame(0x1, END_HEADERS, 1, &block)),
+            ResponseReset::Cancel.frame(1)
+        );
+        let rejected = machine.drain_finished().pop().unwrap();
+        assert!(rejected.truncated && rejected.body.is_empty());
+    }
+
+    #[test]
+    fn approved_http2_rejects_mismatched_lengths_in_both_directions() {
+        let url = url::Url::parse("https://example.com/a").unwrap();
+        for (length, body) in [(&b"3"[..], &b"{}"[..]), (b"1", b"{}")] {
+            let mut machine = H2Machine::new();
+            machine.request_bytes(&url, "ua", &[], Some(4));
+            let block = Encoder::new().encode([
+                (&b":status"[..], &b"200"[..]),
+                (&b"content-length"[..], length),
+            ]);
+            machine.push(&frame(0x1, END_HEADERS, 1, &block));
+            assert_eq!(
+                machine.push(&frame(0x0, END_STREAM, 1, body)),
+                ResponseReset::Protocol.frame(1),
+            );
+            let rejected = machine.drain_finished().pop().unwrap();
+            assert!(rejected.truncated && rejected.body.is_empty());
+            assert!(rejected.error.is_some());
+            assert!(machine.fatal().is_none());
+        }
+    }
+
+    #[test]
+    fn approved_http2_requires_final_headers_and_rejects_trailers() {
+        let url = url::Url::parse("https://example.com/a").unwrap();
+        let mut machine = H2Machine::new();
+        machine.request_bytes(&url, "ua", &[], Some(4));
+        machine.request_bytes(&url, "ua", &[], Some(4));
+        machine.request_bytes(&url, "ua", &[], Some(4));
+        let mut encoder = Encoder::new();
+        assert_eq!(
+            machine.push(&frame(0x0, 0, 1, b"{}")),
+            ResponseReset::Protocol.frame(1),
+        );
+
+        let early = encoder.encode([(&b":status"[..], &b"103"[..])]);
+        machine.push(&frame(0x1, END_HEADERS, 3, &early));
+        let final_headers = encoder.encode([
+            (&b":status"[..], &b"200"[..]),
+            (&b"content-length"[..], &b"2"[..]),
+        ]);
+        machine.push(&frame(0x1, END_HEADERS, 3, &final_headers));
+        machine.push(&frame(0x0, END_STREAM | PADDED, 3, b"\x01{}\x00"));
+
+        machine.push(&frame(0x1, END_HEADERS, 5, &final_headers));
+        machine.push(&frame(0x0, 0, 5, b"{}"));
+        let trailer = encoder.encode([(&b"tdm-reservation"[..], &b"1"[..])]);
+        assert_eq!(
+            machine.push(&frame(0x1, END_HEADERS | END_STREAM, 5, &trailer)),
+            ResponseReset::Protocol.frame(5),
+        );
+        let mut finished = machine.drain_finished();
+        finished.sort_by_key(|stream| stream.id);
+        assert_eq!(finished.len(), 3);
+        assert!(finished[0].error.is_some() && finished[0].body.is_empty());
+        assert_eq!(finished[1].status, 200);
+        assert_eq!(finished[1].body, b"{}");
+        assert!(finished[1].error.is_none());
+        assert!(finished[2].error.is_some() && finished[2].body.is_empty());
+    }
+
+    #[test]
+    fn approved_http2_rejects_multiple_length_fields() {
+        let url = url::Url::parse("https://example.com/a").unwrap();
+        let mut machine = H2Machine::new();
+        machine.request_bytes(&url, "ua", &[], Some(4));
+        let block = Encoder::new().encode([
+            (&b":status"[..], &b"200"[..]),
+            (&b"content-length"[..], &b"2"[..]),
+            (&b"content-length"[..], &b"3"[..]),
+        ]);
+        assert_eq!(
+            machine.push(&frame(0x1, END_HEADERS, 1, &block)),
+            ResponseReset::Protocol.frame(1),
+        );
+        assert!(machine.drain_finished().pop().unwrap().error.is_some());
+    }
+
+    #[test]
+    fn late_frames_after_body_cancel_preserve_connection_state() {
+        let url = url::Url::parse("https://example.com/data").unwrap();
+        let mut machine = H2Machine::new();
+        machine.request_bytes(&url, "ua", &[], Some(4));
+        machine.request_bytes(&url, "ua", &[], Some(4));
+        let mut encoder = Encoder::new();
+        let ok = (&b":status"[..], &b"200"[..]);
+        machine.push(&frame(0x1, END_HEADERS, 1, &encoder.encode([ok])));
+        assert_eq!(
+            machine.push(&frame(0x0, 0, 1, b"12345")),
+            ResponseReset::Cancel.frame(1)
+        );
+        let rejected = machine.drain_finished().pop().unwrap();
+        assert!(rejected.truncated && rejected.body.is_empty());
+
+        let late = vec![0; WINDOW_STEP];
+        let control = machine.push(&frame(0x0, 0, 1, &late));
+        assert_eq!(frames_of(&control), vec![(0x8, 0)]);
+        let indexed = (&b"x-test"[..], &b"late-trailer-entry"[..]);
+        let trailer = encoder.encode([indexed]);
+        let (first, continuation) = trailer.split_at(1);
+        machine.push(&frame(0x1, END_STREAM, 1, first));
+        machine.push(&frame(0x9, END_HEADERS, 1, continuation));
+        assert!(machine.drain_finished().is_empty());
+
+        let block = encoder.encode([ok, indexed]);
+        assert_eq!(block, [0x88, 0xbe]);
+        machine.push(&frame(0x1, END_STREAM, 3, &block[..1]));
+        assert!(machine.drain_finished().is_empty());
+        machine.push(&frame(0x9, END_HEADERS, 3, &block[1..]));
+        assert!(machine.fatal().is_none());
+        let finished = machine.drain_finished().pop().unwrap();
+        assert_eq!(finished.id, 3);
+        assert_eq!(finished.status, 200);
+        assert_eq!(
+            finished.headers,
+            vec![("x-test".into(), "late-trailer-entry".into())]
+        );
+    }
+
+    #[test]
+    fn field_section_limit_spans_continuations() {
+        let url = url::Url::parse("https://example.com/data").unwrap();
+        let mut machine = H2Machine::new();
+        machine.request_bytes(&url, "ua", &[], None);
+        machine.push(&frame(0x1, 0, 1, &vec![0; MAX_FIELD_SECTION_BYTES]));
+        assert!(machine.fatal().is_none());
+        machine.push(&frame(0x9, END_HEADERS, 1, &[0]));
+        assert_eq!(
+            machine.fatal(),
+            Some("http2 compressed field section too large")
+        );
+        assert!(machine.drain_finished().is_empty());
+    }
+
+    #[test]
+    fn indexed_fields_count_toward_decoded_header_budget() {
+        let url = url::Url::parse("https://example.com/data").unwrap();
+        let mut machine = H2Machine::new();
+        machine.request_bytes(&url, "ua", &[], None);
+        let fields = vec![0x88; MAX_FIELD_SECTION_BYTES / 32 + 1];
+        machine.push(&frame(0x1, END_HEADERS | END_STREAM, 1, &fields));
+        assert_eq!(
+            machine.fatal(),
+            Some("http2 decoded field section too large")
+        );
+        assert!(machine.drain_finished().is_empty());
+    }
+
+    #[test]
     fn ping_is_acked_and_window_opens_after_data() {
         let url = url::Url::parse("https://example.com/").unwrap();
         let mut machine = H2Machine::new();
-        let _ = machine.request_bytes(&url, "ua", &[]);
+        let _ = machine.request_bytes(&url, "ua", &[], None);
         let ping = frame(0x6, 0, 0, b"01234567");
         let ack = machine.push(&ping);
         assert_eq!(ack, frame(0x6, ACK, 0, b"01234567"));
@@ -733,7 +1152,7 @@ mod tests {
     fn goaway_before_response_is_an_error() {
         let url = url::Url::parse("https://example.com/").unwrap();
         let mut machine = H2Machine::new();
-        let _ = machine.request_bytes(&url, "ua", &[]);
+        let _ = machine.request_bytes(&url, "ua", &[], None);
         let mut payload = Vec::new();
         payload.extend_from_slice(&0u32.to_be_bytes());
         payload.extend_from_slice(&0u32.to_be_bytes());
@@ -746,8 +1165,8 @@ mod tests {
     fn graceful_goaway_drains_accepted_stream_and_rejects_later_stream() {
         let url = url::Url::parse("https://example.com/").unwrap();
         let mut machine = H2Machine::new();
-        machine.request_bytes(&url, "ua", &[]);
-        machine.request_bytes(&url, "ua", &[]);
+        machine.request_bytes(&url, "ua", &[], None);
+        machine.request_bytes(&url, "ua", &[], None);
         machine.push(&frame(0x7, 0, 0, &[0, 0, 0, 1, 0, 0, 0, 0]));
         let rejected = machine.drain_finished();
         assert_eq!(rejected.len(), 1);
@@ -766,7 +1185,7 @@ mod tests {
     fn goaway_after_response_is_not_reused() {
         let url = url::Url::parse("https://example.com/").unwrap();
         let mut machine = H2Machine::new();
-        let _ = machine.request_bytes(&url, "ua", &[]);
+        let _ = machine.request_bytes(&url, "ua", &[], None);
         respond(&mut machine, "200", &[], b"ok", false);
         assert!(machine.can_reuse());
         let mut payload = Vec::new();
@@ -783,11 +1202,11 @@ mod tests {
         let first_url = url::Url::parse("https://example.com/a").unwrap();
         let second_url = url::Url::parse("https://example.com/b").unwrap();
         let mut machine = H2Machine::new();
-        let first = machine.request_bytes(&first_url, "crawl4rs-test", &[]);
+        let first = machine.request_bytes(&first_url, "crawl4rs-test", &[], None);
         assert!(first.starts_with(PREFACE));
         respond(&mut machine, "200", &[], b"one", false);
         assert!(machine.can_reuse());
-        let second = machine.request_bytes(&second_url, "crawl4rs-test", &[]);
+        let second = machine.request_bytes(&second_url, "crawl4rs-test", &[], None);
         assert!(!second.starts_with(PREFACE));
         assert!(!second.windows(PREFACE.len()).any(|w| w == PREFACE));
         assert_eq!(frames_of(&second), vec![(0x1, 3)]);
@@ -808,10 +1227,10 @@ mod tests {
         let first_url = url::Url::parse("https://example.com/a").unwrap();
         let second_url = url::Url::parse("https://example.com/b").unwrap();
         let mut machine = H2Machine::new();
-        let first = machine.request_bytes(&first_url, "ua", &[]);
+        let first = machine.request_bytes(&first_url, "ua", &[], None);
         assert!(first.starts_with(PREFACE));
         assert!(machine.can_open());
-        let second = machine.request_bytes(&second_url, "ua", &[]);
+        let second = machine.request_bytes(&second_url, "ua", &[], None);
         assert!(!second.starts_with(PREFACE));
         assert_eq!(frames_of(&second), vec![(0x1, 3)]);
         assert!(!machine.can_open() || machine.inflight() == 2);
@@ -835,8 +1254,8 @@ mod tests {
         let first_url = url::Url::parse("https://example.com/a").unwrap();
         let second_url = url::Url::parse("https://example.com/b").unwrap();
         let mut machine = H2Machine::new();
-        let _ = machine.request_bytes(&first_url, "ua", &[]);
-        let _ = machine.request_bytes(&second_url, "ua", &[]);
+        let _ = machine.request_bytes(&first_url, "ua", &[], None);
+        let _ = machine.request_bytes(&second_url, "ua", &[], None);
         machine.push(&frame(0x3, 0, 1, &0u32.to_be_bytes()));
         respond_id(&mut machine, 3, "200", b"ok");
         let done = machine.drain_finished();
@@ -853,7 +1272,12 @@ mod tests {
     fn refused_stream_is_retryable_but_protocol_reset_is_terminal() {
         for (code, retryable) in [(7u32, true), (1, false)] {
             let mut machine = H2Machine::new();
-            machine.request_bytes(&url::Url::parse("https://example.com/").unwrap(), "ua", &[]);
+            machine.request_bytes(
+                &url::Url::parse("https://example.com/").unwrap(),
+                "ua",
+                &[],
+                None,
+            );
             machine.push(&frame(0x3, 0, 1, &code.to_be_bytes()));
             let done = machine.drain_finished();
             assert_eq!(done.len(), 1);
@@ -869,7 +1293,7 @@ mod tests {
     fn peer_stream_limit_is_capped_at_eight() {
         let url = url::Url::parse("https://example.com/a").unwrap();
         let mut machine = H2Machine::new();
-        let _ = machine.request_bytes(&url, "ua", &[]);
+        let _ = machine.request_bytes(&url, "ua", &[], None);
         let mut payload = Vec::new();
         payload.extend_from_slice(&3u16.to_be_bytes());
         payload.extend_from_slice(&1u32.to_be_bytes());
@@ -882,7 +1306,7 @@ mod tests {
     fn gzip_body_is_decoded() {
         let url = url::Url::parse("https://example.com/g").unwrap();
         let mut machine = H2Machine::new();
-        let _ = machine.request_bytes(&url, "ua", &[]);
+        let _ = machine.request_bytes(&url, "ua", &[], None);
         let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
         enc.write_all(b"gzip-body").unwrap();
         let gz = enc.finish().unwrap();

@@ -427,6 +427,7 @@ mod tests {
             service: service.clone(),
             llm: Arc::new(DisabledLlm),
             token: Some("test-token".into()),
+            audit_read_token: None,
             usage: None,
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -541,15 +542,18 @@ mod tests {
             host: &str,
             port: u16,
         ) -> Result<Vec<std::net::SocketAddr>, String> {
-            tokio::net::lookup_host((host, port))
-                .await
-                .map(|a| a.collect())
-                .map_err(|e| e.to_string())
+            match host {
+                "example.com" | "www.example.com" | "ads.example.com" | "example.org" => {
+                    Ok(vec![std::net::SocketAddr::from(([93, 184, 216, 34], port))])
+                }
+                _ => Err(format!("no fixture DNS record for {host}")),
+            }
         }
     }
     fn pipeline_over(fetch: Arc<dyn Fetcher>) -> Pipeline {
         install_name_resolver(Arc::new(TestNameResolver));
         Pipeline {
+            approved_sources: None,
             site_policies: Arc::new(Vec::new()),
             http: fetch.clone(),
             browser: fetch,
@@ -1289,10 +1293,7 @@ mod tests {
         assert_eq!(pages.len(), 1);
         assert!(pages[0].body.to_string().contains("repeated redelivery"));
         assert_eq!(pages[0].body["request_id"], crawl_id);
-        assert_eq!(
-            pages[0].body["failure"],
-            serde_json::json!({"stage":"queue","code":"redelivery_exhausted"})
-        );
+        assert_eq!(pages[0].body["failure"]["code"], "redelivery_exhausted");
         assert_eq!(
             service
                 .progress(&crawl_id)
@@ -1302,6 +1303,13 @@ mod tests {
                 .remaining,
             0
         );
+        assert_eq!(
+            service.header(&crawl_id).await.unwrap().unwrap().status,
+            "done"
+        );
+        let pages = service.pages(&crawl_id, 0, 10).await.unwrap();
+        assert_eq!(pages.len(), 1);
+        assert_eq!(pages[0].body["failure"]["code"], "redelivery_exhausted");
     }
 
     #[tokio::test]

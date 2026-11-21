@@ -79,6 +79,174 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn identity_budget_closes_http1_before_the_publisher_sends_its_body() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut request = req(format!("http://{}/", listener.local_addr().unwrap()));
+        request.identity_body_limit = Some(4);
+        request
+            .headers
+            .push(("accept-encoding".into(), "identity".into()));
+        let server = std::thread::spawn(move || {
+            use std::io::{BufRead, BufReader};
+
+            let (socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut socket = BufReader::new(socket);
+            let mut headers = String::new();
+            loop {
+                let mut line = String::new();
+                assert_ne!(socket.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                headers.push_str(&line.to_ascii_lowercase());
+            }
+            assert!(headers.contains("accept-encoding: identity\r\n"));
+            assert_eq!(headers.matches("accept-encoding:").count(), 1);
+            socket
+                .get_mut()
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n")
+                .unwrap();
+            assert_eq!(socket.read_line(&mut String::new()).unwrap(), 0);
+        });
+        let engine = UringEngine::spawn(1, false).unwrap();
+        let page = engine.fetch(request).await.unwrap();
+        assert!(page.truncated && page.body.is_empty());
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn approved_chunked_json_is_rejected_on_eof_before_final_crlf() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut request = req(format!("http://{}/", listener.local_addr().unwrap()));
+        request.identity_body_limit = Some(4);
+        let server = thread::spawn(move || {
+            use std::io::{BufRead, BufReader};
+
+            let (socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut socket = BufReader::new(socket);
+            loop {
+                let mut line = String::new();
+                assert_ne!(socket.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            socket.get_mut()
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\n{}\r\n0\r\n",
+                )
+                .unwrap();
+        });
+        let engine = UringEngine::spawn(1, false).unwrap();
+        let response = engine.fetch(request).await;
+        server.join().unwrap();
+        assert!(matches!(
+            response,
+            Err(crawl4rs_core::CrawlError::Io(err))
+                if err.kind() == std::io::ErrorKind::UnexpectedEof
+        ));
+    }
+
+    #[tokio::test]
+    async fn transport_rechecks_policy_before_connecting() {
+        use crawl4rs_core::{CrawlError, NetworkLease, NetworkPolicy, SharedNetworkPolicy};
+
+        struct Expired;
+
+        #[async_trait::async_trait]
+        impl NetworkPolicy for Expired {
+            async fn before(&self, _: &str) -> Result<NetworkLease, CrawlError> {
+                unreachable!("initial policy is checked by the caller")
+            }
+
+            fn before_submit(&self, _: &str) -> Result<(), CrawlError> {
+                Err(CrawlError::PolicyDenied(
+                    "source approval has expired".into(),
+                ))
+            }
+
+            fn after(&self, _: &str, _: u16, _: &[(String, String)], _: &[u8]) {}
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut request = req(format!("http://{}/", listener.local_addr().unwrap()));
+        request.network_policy = Some(SharedNetworkPolicy(std::sync::Arc::new(Expired)));
+        let engine = UringEngine::spawn(1, false).unwrap();
+        assert!(matches!(
+            engine.fetch(request).await,
+            Err(CrawlError::PolicyDenied(_))
+        ));
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[tokio::test]
+    async fn approval_expiring_in_the_origin_budget_wait_never_connects() {
+        use crawl4rs_core::{
+            CrawlError, OriginLimiter, SharedOriginBudget, request_signing::SigningLease,
+        };
+        use std::sync::Arc;
+
+        struct Budget;
+        #[async_trait::async_trait]
+        impl OriginLimiter for Budget {
+            async fn acquire(
+                &self,
+                _: &str,
+                _: Duration,
+                _: Option<SigningLease>,
+            ) -> Result<(), CrawlError> {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                Ok(())
+            }
+            async fn defer(
+                &self,
+                _: &str,
+                _: Duration,
+                _: Option<SigningLease>,
+            ) -> Result<(), CrawlError> {
+                Ok(())
+            }
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut request = req(format!(
+            "http://{}/robots.txt",
+            listener.local_addr().unwrap()
+        ));
+        request.approval_expires_at = Some(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+                + 1,
+        );
+        request.origin_budget = Some(SharedOriginBudget {
+            limiter: Arc::new(Budget),
+            lease: None,
+            min_spacing: Duration::ZERO,
+        });
+        let engine = UringEngine::spawn(1, false).unwrap();
+        assert!(matches!(
+            engine.fetch(request).await,
+            Err(CrawlError::PolicyDenied(_))
+        ));
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[tokio::test]
     async fn http1_content_length() {
         let port = serve(b"<html><a href=\"/next\">n</a></html>", false);
         let engine = UringEngine::spawn(1, false).unwrap();
@@ -720,6 +888,61 @@ mod tests {
         let text = err.to_string();
         assert!(text.contains("goaway") || text.contains("http2"), "{text}");
         drop(engine);
+    }
+
+    #[tokio::test]
+    async fn approved_h2c_with_valid_json_and_short_content_is_rejected() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut preface = [0; crate::h2::PREFACE.len()];
+            socket.read_exact(&mut preface).unwrap();
+            assert_eq!(&preface, crate::h2::PREFACE);
+            loop {
+                let mut head = [0; 9];
+                socket.read_exact(&mut head).unwrap();
+                let length = u32::from_be_bytes([0, head[0], head[1], head[2]]) as usize;
+                socket.read_exact(&mut vec![0; length]).unwrap();
+                if head[3] == 0x1 {
+                    break;
+                }
+            }
+            let headers = hpack::Encoder::new().encode([
+                (&b":status"[..], &b"200"[..]),
+                (&b"content-type"[..], &b"application/json"[..]),
+                (&b"content-length"[..], &b"3"[..]),
+            ]);
+            let mut output = crate::h2::frame(0x4, 0, 0, &[]);
+            output.extend(crate::h2::frame(0x1, 0x4, 1, &headers));
+            output.extend(crate::h2::frame(0x0, 0x1, 1, b"{}"));
+            socket.write_all(&output).unwrap();
+            loop {
+                let mut head = [0; 9];
+                socket.read_exact(&mut head).unwrap();
+                let length = u32::from_be_bytes([0, head[0], head[1], head[2]]) as usize;
+                let mut payload = vec![0; length];
+                socket.read_exact(&mut payload).unwrap();
+                if head[3] == 0x3 {
+                    assert_eq!(head[5..], 1u32.to_be_bytes());
+                    assert_eq!(payload, 1u32.to_be_bytes());
+                    break;
+                }
+            }
+        });
+        let engine = UringEngine::spawn(1, false).unwrap();
+        let mut request = req(format!("http://127.0.0.1:{port}/"));
+        request.http2_prior_knowledge = true;
+        request.identity_body_limit = Some(4);
+        let error = engine.fetch(request).await.unwrap_err();
+        assert_eq!(
+            error.failure_code(),
+            crawl4rs_core::FailureCode::HttpProtocol
+        );
+        server.join().unwrap();
     }
 
     #[tokio::test]

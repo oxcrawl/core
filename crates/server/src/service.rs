@@ -3,8 +3,8 @@
 
 use crawl4rs::Crawler;
 use crawl4rs_control::{
-    BlobStore, CLAIM_REFRESH_MS, ControlError, CrawlEvent, CrawlHeader, CrawlProgress,
-    CrawlSummary, Frontier, FrontierItem, JobStore, LEASE_RENEW_MS, LIVE_REFRESH_MS,
+    BlobStore, CLAIM_REFRESH_MS, ControlError, CrawlEvent, CrawlHeader, CrawlListingScope,
+    CrawlProgress, CrawlSummary, Frontier, FrontierItem, JobStore, LEASE_RENEW_MS, LIVE_REFRESH_MS,
     MAX_REDELIVERIES, PageUsage, StoredPage, partition_of, unix_ms,
 };
 use crawl4rs_core::{
@@ -23,6 +23,7 @@ use std::sync::Arc;
 #[cfg(test)]
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+use subtle::ConstantTimeEq;
 use tokio::sync::{Notify, Semaphore};
 use tracing::Instrument;
 use uuid::Uuid;
@@ -56,6 +57,7 @@ impl PageObserver for NopObserver {
 #[derive(Clone)]
 pub struct CrawlService {
     pub crawler: Arc<Crawler>,
+    approved_policy_fingerprint: Option<String>,
     pub jobs: Arc<dyn JobStore>,
     pub blobs: Arc<dyn BlobStore>,
     request_archive: Arc<dyn BlobStore>,
@@ -127,6 +129,8 @@ where
 /// Largest batch one pull asks for. A lane refills as soon as slots free, not per batch.
 const PULL_BATCH: usize = 64;
 pub(crate) const LEGACY_OUTPUT_BYTES: u64 = 16 * 1024 * 1024;
+const APPROVED_PAGE_RESULTS_REQUIRED: &str = "approved-source crawls require the page results API";
+pub(crate) const MAX_CRAWL_PAGES: usize = 100;
 /// How long shutdown waits for in-flight pages before leaving them to lease expiry.
 const DRAIN_GRACE: Duration = Duration::from_secs(30);
 
@@ -170,11 +174,7 @@ impl RequestFailure {
     }
 
     fn from_screen(error: crawl4rs_core::CrawlError) -> Self {
-        let code = error.failure_code();
-        if code == FailureCode::DnsNoPublicAddress {
-            return Self::new(code, code.as_str());
-        }
-        Self::new(code, error.to_string())
+        Self::new(error.failure_code(), error.to_string())
     }
 }
 
@@ -233,6 +233,14 @@ pub enum AdmitOutcome {
 }
 
 impl CrawlService {
+    pub(crate) fn approved_source_mode(&self) -> bool {
+        self.approved_policy_fingerprint.is_some()
+    }
+
+    pub(crate) fn matches_source_policy(&self, expected: &str) -> bool {
+        self.approved_policy_fingerprint.as_deref() == Some(expected)
+    }
+
     pub fn new(
         crawler: Arc<Crawler>,
         jobs: Arc<dyn JobStore>,
@@ -243,8 +251,10 @@ impl CrawlService {
     ) -> Self {
         let board = crate::departure_board::DepartureBoard::start();
         board.attach_archive(jobs.clone());
+        let approved_policy_fingerprint = crawler.pipeline().approved_policy_fingerprint();
         Self {
             crawler,
+            approved_policy_fingerprint,
             jobs,
             request_archive: blobs.clone(),
             blobs,
@@ -266,8 +276,15 @@ impl CrawlService {
         to: u64,
         after: String,
     ) -> Result<serde_json::Value, crawl4rs_core::CrawlError> {
-        crate::audit_anchor::search_audits(self.request_archive.as_ref(), url, from, to, after)
-            .await
+        crate::audit_anchor::search_audits(
+            self.request_archive.as_ref(),
+            url,
+            from,
+            to,
+            after,
+            self.approved_source_mode(),
+        )
+        .await
     }
 
     pub async fn public_request_proof(
@@ -305,6 +322,27 @@ impl CrawlService {
             Some(expected) => presented == Some(expected),
             None => true,
         }
+    }
+
+    pub(crate) fn source_policy_report(&self, presented: Option<&str>) -> Option<Value> {
+        let token = self
+            .board_token
+            .read()
+            .unwrap_or_else(|err| err.into_inner());
+        let expected = token.as_deref().filter(|expected| !expected.is_empty())?;
+        let presented = presented?;
+        if !bool::from(presented.as_bytes().ct_eq(expected.as_bytes())) {
+            return None;
+        }
+        let mode = if self.approved_source_mode() {
+            "approved_sources"
+        } else {
+            "general"
+        };
+        Some(json!({
+            "mode": mode,
+            "fingerprint": self.approved_policy_fingerprint.as_deref(),
+        }))
     }
 
     pub fn set_max_age(&mut self, max_age: Duration) {
@@ -520,6 +558,18 @@ impl CrawlService {
         operation: Option<CrawlOperation>,
     ) -> Result<AdmitOutcome, RequestFailure> {
         let invalid = |message| RequestFailure::new(FailureCode::InvalidOptions, message);
+        if self.approved_source_mode() && webhook_url.is_some() {
+            return Err(RequestFailure::new(
+                FailureCode::PolicyDenied,
+                "approved-source crawls do not accept webhook destinations",
+            ));
+        }
+        if self.approved_source_mode() && operation.is_some() {
+            return Err(RequestFailure::new(
+                FailureCode::PolicyDenied,
+                APPROVED_PAGE_RESULTS_REQUIRED,
+            ));
+        }
         let admission =
             |error: ControlError| RequestFailure::new(FailureCode::Admission, error.to_string());
         if cfg.batch {
@@ -531,12 +581,45 @@ impl CrawlService {
             ));
         }
         cfg.validate().map_err(invalid)?;
-        prepare_public(&mut cfg, tenant);
+        cfg.public_only = true;
         if urls.is_empty() {
             return Err(invalid("crawl needs a url".into()));
         }
         crawl_page_cap(&urls, &cfg).map_err(invalid)?;
+        let pipeline = self.crawler.pipeline();
+        if pipeline.approved_sources.is_some() {
+            crawl4rs_core::validate_network_config(pipeline, &cfg)
+                .map_err(RequestFailure::from_screen)?;
+            if cfg.c4a_script.is_some() {
+                return Err(invalid(
+                    "c4a_script is unavailable in approved-source mode".into(),
+                ));
+            }
+            // The source manifest defines the projection. These options have
+            // no effect on regional approved-source execution or its results.
+            cfg.question = None;
+            cfg.summary = false;
+            cfg.bm25_query = None;
+            cfg.extraction = Default::default();
+            cfg.change = None;
+            cfg.configs.clear();
+            cfg.css_selector = None;
+            cfg.target_elements.clear();
+            cfg.excluded_selector = None;
+            cfg.excluded_tags.clear();
+            cfg.attributes.clear();
+            cfg.parsers = None;
+            cfg.session_id = None;
+            for site in &mut cfg.site_policies {
+                site.review.clear();
+                site.terms_url = None;
+            }
+        }
+        prepare_public(&mut cfg, tenant);
         for url in &urls {
+            pipeline
+                .validate_approved_source(url, cfg.content_purpose)
+                .map_err(RequestFailure::from_screen)?;
             screen_public_url_diagnosed(url)
                 .await
                 .map_err(RequestFailure::from_screen)?;
@@ -548,6 +631,19 @@ impl CrawlService {
                 .await
                 .map_err(admission)?
             {
+                let existing = self
+                    .jobs
+                    .get(&id)
+                    .await
+                    .map_err(admission)?
+                    .ok_or_else(|| invalid("idempotent crawl no longer exists".into()))?;
+                let policy = crawl4rs_control::approved_policy_binding(&existing.payload_json)
+                    .map_err(admission)?;
+                if policy != self.approved_policy_fingerprint {
+                    return Err(invalid(
+                        "idempotent crawl has a different approved source policy".into(),
+                    ));
+                }
                 return Ok(AdmitOutcome::Existing { crawl_id: id });
             }
         }
@@ -565,7 +661,13 @@ impl CrawlService {
         }
         let (spec, page_limit) = if distributed {
             let (mut spec, deep_limit) = spec_from(&mut cfg);
-            spec.operation = operation;
+            spec.approved_policy_fingerprint = self.approved_policy_fingerprint.clone();
+            spec.operation = match spec.approved_policy_fingerprint {
+                Some(_) => Some(CrawlOperation::PolicyBound {
+                    operation: operation.map(Box::new),
+                }),
+                None => operation,
+            };
             let page_limit = if deep_limit > 0 {
                 deep_limit
             } else {
@@ -698,6 +800,19 @@ impl CrawlService {
         limit: i64,
         include_html: bool,
     ) -> Result<Vec<StoredPage>, String> {
+        if self.header(id).await?.is_none() {
+            return Ok(Vec::new());
+        }
+        self.load_page_bodies(id, after, limit, include_html).await
+    }
+
+    async fn load_page_bodies(
+        &self,
+        id: &str,
+        after: i64,
+        limit: i64,
+        include_html: bool,
+    ) -> Result<Vec<StoredPage>, String> {
         let mut pages = self
             .jobs
             .list_pages(id, after, limit)
@@ -745,24 +860,48 @@ impl CrawlService {
     }
 
     pub async fn events_after(&self, id: &str, after: i64) -> Result<Vec<CrawlEvent>, String> {
-        self.jobs
+        if self.header(id).await?.is_none() {
+            return Ok(Vec::new());
+        }
+        let mut events = self
+            .jobs
             .events_after(id, after)
             .await
-            .map_err(|err| err.to_string())
+            .map_err(|err| err.to_string())?;
+        if self.approved_source_mode() {
+            events.retain(|event| {
+                matches!(
+                    event.kind.as_str(),
+                    "started" | "page" | "done" | "failed" | "cancelled" | "page_billing_completed"
+                )
+            });
+        }
+        Ok(events)
     }
 
     pub async fn header(&self, id: &str) -> Result<Option<CrawlHeader>, String> {
-        self.jobs.get(id).await.map_err(|err| err.to_string())
+        let header = self.jobs.get(id).await.map_err(|err| err.to_string())?;
+        Ok(header.filter(|row| {
+            crawl4rs_control::approved_policy_binding(&row.payload_json)
+                .is_ok_and(|binding| binding == self.approved_policy_fingerprint)
+        }))
     }
 
     pub async fn list(&self, tenant: &str, limit: i64) -> Result<Vec<CrawlSummary>, String> {
         self.jobs
-            .list_for_tenant(tenant, limit)
+            .list_for_tenant_scoped(
+                tenant,
+                limit,
+                CrawlListingScope::Policy(self.approved_policy_fingerprint.clone()),
+            )
             .await
             .map_err(|err| err.to_string())
     }
 
     pub async fn progress(&self, id: &str) -> Result<Option<CrawlProgress>, String> {
+        if self.header(id).await?.is_none() {
+            return Ok(None);
+        }
         self.jobs.progress(id).await.map_err(|err| err.to_string())
     }
 
@@ -786,6 +925,9 @@ impl CrawlService {
     }
 
     pub async fn artifact(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
+        if self.approved_source_mode() {
+            return Ok(None);
+        }
         self.blobs.get(key).await.map_err(|err| err.to_string())
     }
 
@@ -825,15 +967,20 @@ impl CrawlService {
     }
 
     pub async fn legacy_job(&self, id: &str) -> Result<Option<(String, Value)>, String> {
+        if self.approved_source_mode() {
+            return Ok(None);
+        }
         let Some(header) = self.header(id).await? else {
             return Ok(None);
         };
-        if !matches!(
-            serde_json::from_str::<CrawlSpec>(&header.payload_json)
-                .ok()
-                .and_then(|spec| spec.operation),
-            Some(CrawlOperation::Legacy | CrawlOperation::Adaptive(_))
-        ) {
+        let legacy_operation =
+            serde_json::from_str::<CrawlSpec>(&header.payload_json).is_ok_and(|spec| {
+                matches!(
+                    spec.operation(),
+                    Ok(Some(CrawlOperation::Legacy | CrawlOperation::Adaptive(_)))
+                )
+            });
+        if !legacy_operation {
             if header.tenant != "legacy" {
                 return Ok(None);
             }
@@ -857,6 +1004,9 @@ impl CrawlService {
         after: i64,
         byte_limit: u64,
     ) -> Result<Option<(i64, Vec<Value>, u64)>, String> {
+        if self.approved_source_mode() || self.header(id).await?.is_none() {
+            return Ok(None);
+        }
         let pages = self
             .jobs
             .list_pages(id, after, 1)
@@ -918,8 +1068,10 @@ impl CrawlService {
             return Err("regional operation exceeds the response size limit".into());
         }
         let bytes = self
-            .artifact(key)
-            .await?
+            .blobs
+            .get(key)
+            .await
+            .map_err(|err| err.to_string())?
             .ok_or("operation result temporarily unavailable")?;
         if bytes.len() as u64 != size {
             return Err("operation result size mismatch".into());
@@ -942,6 +1094,30 @@ impl CrawlService {
             .iter()
             .map(|&lane| Arc::clone(&self).drain_lane(replica.clone(), lane, shutdown.clone()));
         futures_util::future::join_all(lanes).await;
+    }
+
+    pub async fn expire_projections(&self, mut shutdown: tokio::sync::watch::Receiver<bool>) {
+        while !*shutdown.borrow() {
+            let result = tokio::select! {
+                result = self.jobs.purge_expired_projections() => result,
+                _ = shutdown.changed() => return,
+            };
+            let wait = match result {
+                Ok(0) => Duration::from_secs(30),
+                Ok(_) => Duration::from_secs(1),
+                Err(_) => {
+                    tracing::warn!(
+                        event = "projection_expiry_failed",
+                        "expired field cleanup failed"
+                    );
+                    Duration::from_secs(30)
+                }
+            };
+            tokio::select! {
+                _ = tokio::time::sleep(wait) => {},
+                _ = shutdown.changed() => return,
+            }
+        }
     }
 
     /// Keeps up to [`lane_concurrency`] pages in flight. A finished page frees its slot
@@ -1217,7 +1393,16 @@ impl CrawlService {
                         }
                         renewed = Instant::now();
                     }
-                    if self.crawl_halted(&item.crawl_id).await {
+                    if let Ok(header) = self.jobs.get(&item.crawl_id).await {
+                        let Some(header) = header else {
+                            return Ok(());
+                        };
+                        if header.status == "purging" {
+                            return Ok(());
+                        }
+                        if !self.halt_if_needed(item, &header).await? {
+                            continue;
+                        }
                         tracing::info!(crawl_id = %item.crawl_id, item_id = %item.id,
                             %logical_page_id, lane = %item.lane, reason = "crawl_halted",
                             "page execution interrupted");
@@ -1226,6 +1411,25 @@ impl CrawlService {
                 }
             }
         }
+    }
+
+    fn check_execution_policy(
+        &self,
+        item: &FrontierItem,
+        header: &CrawlHeader,
+    ) -> Result<(), String> {
+        if crawl4rs_control::approved_policy_binding(&header.payload_json)
+            .is_ok_and(|binding| binding == self.approved_policy_fingerprint)
+        {
+            return Ok(());
+        }
+        tracing::warn!(
+            event = "approved_policy_mismatch",
+            crawl_id = %item.crawl_id,
+            item_id = %item.id,
+            "crawl execution denied by approved source policy binding"
+        );
+        Err("approved source policy binding mismatch".into())
     }
 
     /// `Ok` means the item is finished and may be acked. `Err` means a store write kept
@@ -1239,11 +1443,20 @@ impl CrawlService {
         {
             return Ok(());
         }
-        let Some(header) = self.header(&item.crawl_id).await? else {
+        // Worker delivery must distinguish a missing crawl from a policy mismatch.
+        let Some(header) = self
+            .jobs
+            .get(&item.crawl_id)
+            .await
+            .map_err(|err| err.to_string())?
+        else {
             // The crawl was deleted. Nothing is left to finish.
             return Ok(());
         };
-        if self.halt_if_needed(&header).await {
+        if header.status == "purging" {
+            return Ok(());
+        }
+        if self.halt_if_needed(item, &header).await? {
             return self.complete_item(&item.crawl_id, &item.id).await;
         }
         if item.redelivered > MAX_REDELIVERIES {
@@ -1273,13 +1486,22 @@ impl CrawlService {
                 )
                 .await;
         };
-        let operation = spec.operation.as_ref();
+        let operation = spec.operation()?;
+        if self.approved_source_mode() && operation.is_some() {
+            return self
+                .fail_item(
+                    item,
+                    FailureCode::PolicyDenied,
+                    APPROVED_PAGE_RESULTS_REQUIRED.into(),
+                )
+                .await;
+        }
         if let Some(CrawlOperation::Map {
             search,
             limit,
             sitemap,
             include_subdomains,
-        }) = &spec.operation
+        }) = operation
         {
             let options = MapOptions {
                 search: search.as_deref(),
@@ -1308,7 +1530,7 @@ impl CrawlService {
         if let Err(err) = self.role.allows(&cfg, &item.lane) {
             return self.fail_item(item, FailureCode::WorkerRole, err).await;
         }
-        if let Some(CrawlOperation::Adaptive(adaptive)) = &spec.operation {
+        if let Some(CrawlOperation::Adaptive(adaptive)) = operation {
             cfg.adaptive = Some(adaptive.clone());
             let pages = self.crawler.arun(&item.url, cfg).await;
             if item.lane != "browser" && pages.iter().any(|page| page.needs_browser) {
@@ -1363,7 +1585,7 @@ impl CrawlService {
             }
         }
 
-        if matches!(spec.operation, Some(CrawlOperation::Legacy)) {
+        if matches!(operation, Some(CrawlOperation::Legacy)) {
             let mut summary = CrawlResult::failure(&item.url, result.error_message.clone());
             summary.success = result.success;
             summary.status_code = result.status_code;
@@ -1509,11 +1731,18 @@ impl CrawlService {
         let read_failed =
             |message| RequestFailure::for_crawl(FailureCode::ResultRead, message, crawl_id);
         let waiting = async {
+            if self.header(crawl_id).await.map_err(read_failed)?.is_none() {
+                return Err(RequestFailure::for_crawl(
+                    FailureCode::ResultMissing,
+                    "crawl unavailable in this pool",
+                    crawl_id,
+                ));
+            }
             let mut next_status = tokio::time::Instant::now();
             let mut read_failures = 0;
             loop {
                 let read_started = Instant::now();
-                let pages = self.page_bodies(crawl_id, 0, 1, include_html).await;
+                let pages = self.load_page_bodies(crawl_id, 0, 1, include_html).await;
                 read_us = read_us.saturating_add(read_started.elapsed().as_micros() as u64);
                 reads += 1;
                 let pages = match pages {
@@ -1774,7 +2003,7 @@ impl CrawlService {
             upgrade_reason = execution.and_then(|report| report.upgrade_reason.as_deref()),
             policy_allowed = document.policy.as_ref().map(|policy| policy.allowed),
             has_markdown, empty_content, "page terminal outcome");
-        if document.card.success {
+        if document.card.success && self.approved_policy_fingerprint.is_none() {
             let page_url = if document.card.final_url.is_empty() {
                 document.card.url.as_str()
             } else {
@@ -1955,19 +2184,18 @@ impl CrawlService {
             .is_some_and(|header| header.status == "cancelled")
     }
 
-    /// True when work on the crawl should stop: it was cancelled or failed, was deleted, or
-    /// outlived [`Self::set_max_age`]. A header that cannot be read does not stop it.
-    async fn crawl_halted(&self, id: &str) -> bool {
-        match self.header(id).await {
-            Ok(Some(header)) => self.halt_if_needed(&header).await,
-            Ok(None) => true,
-            Err(_) => false,
+    async fn halt_if_needed(
+        &self,
+        item: &FrontierItem,
+        header: &CrawlHeader,
+    ) -> Result<bool, String> {
+        // A committed stop remains authoritative after a policy rotation. A
+        // mismatched worker may drain stopped work but may not change live work.
+        if matches!(header.status.as_str(), "cancelled" | "failed") {
+            return Ok(true);
         }
-    }
-
-    async fn halt_if_needed(&self, header: &CrawlHeader) -> bool {
+        self.check_execution_policy(item, header)?;
         match header.status.as_str() {
-            "cancelled" | "failed" => true,
             "running" if self.is_expired(header) => {
                 let committed = self.jobs.set_status(&header.id, "failed").await.is_ok();
                 tracing::warn!(crawl_id = %header.id, event = "crawl_expired", stage = "execution",
@@ -1979,9 +2207,9 @@ impl CrawlService {
                     json!({"error": "crawl exceeded its maximum age"}),
                 )
                 .await;
-                true
+                Ok(true)
             }
-            _ => false,
+            _ => Ok(false),
         }
     }
 
@@ -2015,19 +2243,37 @@ impl CrawlService {
             .tenant_crawl_ids(tenant)
             .await
             .map_err(|err| err.to_string())?;
+        for id in &ids {
+            self.jobs
+                .set_status(id, "purging")
+                .await
+                .map_err(|_| "could not fence tenant crawl before deletion".to_owned())?;
+        }
         for id in ids {
-            let _ = self.jobs.set_status(&id, "cancelled").await;
             let mut after = 0i64;
             loop {
                 let pages = self
                     .jobs
-                    .list_pages(&id, after, 100)
+                    .list_pages_for_purge(&id, after, 100)
                     .await
                     .map_err(|err| err.to_string())?;
                 if pages.is_empty() {
                     break;
                 }
                 for page in &pages {
+                    if let Some(change) = page.body.get("change").filter(|value| value.is_object())
+                        && let Some(url) = page.body.pointer("/card/url").and_then(Value::as_str)
+                        && let Some(tag) = change.get("tag").and_then(|value| match value {
+                            Value::Null => Some(""),
+                            value => value.as_str(),
+                        })
+                    {
+                        // Historical page documents retain the inputs used by remember_change.
+                        let key = change_key(tenant, url, tag);
+                        self.blobs.delete(&key).await.map_err(|_| {
+                            "could not delete tenant crawl change snapshot".to_owned()
+                        })?;
+                    }
                     if let Some(artifacts) = page
                         .body
                         .get("artifacts")
@@ -2037,7 +2283,10 @@ impl CrawlService {
                             if let Some(key) = artifact.get("key").and_then(|value| value.as_str())
                             {
                                 if artifact_owned(tenant, key) {
-                                    let _ = self.blobs.delete(key).await;
+                                    // Preserve the page and its references for retry if deletion fails.
+                                    self.blobs.delete(key).await.map_err(|_| {
+                                        "could not delete tenant crawl artifact".to_owned()
+                                    })?;
                                 }
                             }
                         }
@@ -2122,6 +2371,9 @@ impl CrawlService {
         cfg: &CrawlerRunConfig,
         mut result: CrawlResult,
     ) -> CrawlResult {
+        if self.crawler.pipeline().approved_sources.is_some() {
+            return result;
+        }
         if result
             .policy
             .as_ref()
@@ -2274,6 +2526,9 @@ impl CrawlService {
         sitemap: SitemapMode,
         include_subdomains: bool,
     ) -> Result<Vec<String>, String> {
+        if self.approved_source_mode() {
+            return Err(APPROVED_PAGE_RESULTS_REQUIRED.into());
+        }
         let options = MapOptions {
             search,
             limit: limit.clamp(1, 5_000),
@@ -2336,6 +2591,7 @@ impl CrawlService {
                     &origin,
                     &CrawlerRunConfig {
                         public_only: true,
+                        fetch_mode: FetchMode::Http,
                         ..Default::default()
                     },
                 )
@@ -2399,6 +2655,9 @@ impl CrawlService {
         name: &str,
         bytes: &[u8],
     ) -> Result<String, String> {
+        if self.approved_source_mode() {
+            return Err("document uploads are unavailable in approved-source mode".into());
+        }
         if bytes.len() > 10 * 1024 * 1024 {
             return Err("file is larger than 10MB".into());
         }
@@ -2453,12 +2712,18 @@ enum CrawlOperation {
     },
     Legacy,
     Adaptive(crawl4rs_core::AdaptiveConfig),
+    // Older workers reject this operation during decoding, before any fetch.
+    PolicyBound {
+        operation: Option<Box<CrawlOperation>>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CrawlSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     operation: Option<CrawlOperation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    approved_policy_fingerprint: Option<String>,
     config: CrawlerRunConfig,
     max_depth: u32,
     include_external: bool,
@@ -2475,6 +2740,25 @@ struct CrawlSpec {
     batch: bool,
 }
 
+impl CrawlSpec {
+    fn operation(&self) -> Result<Option<&CrawlOperation>, String> {
+        match (&self.operation, &self.approved_policy_fingerprint) {
+            (Some(CrawlOperation::PolicyBound { operation }), Some(_))
+                if !matches!(
+                    operation.as_deref(),
+                    Some(CrawlOperation::PolicyBound { .. })
+                ) =>
+            {
+                Ok(operation.as_deref())
+            }
+            (Some(CrawlOperation::PolicyBound { .. }), _) | (_, Some(_)) => {
+                Err("invalid approved source policy envelope".into())
+            }
+            (operation, None) => Ok(operation.as_ref()),
+        }
+    }
+}
+
 // A scrape may return links as output, but must never schedule those links.
 fn single_page_config(cfg: &mut CrawlerRunConfig) {
     cfg.batch = true;
@@ -2489,6 +2773,7 @@ fn spec_from(cfg: &mut CrawlerRunConfig) -> (CrawlSpec, i64) {
     let limit = deep.as_ref().map(|deep| deep.max_pages as i64).unwrap_or(0);
     let spec = CrawlSpec {
         operation: None,
+        approved_policy_fingerprint: None,
         max_depth: if batch {
             0
         } else {
@@ -2625,7 +2910,9 @@ mod tests {
         objects: Mutex<HashMap<String, Vec<u8>>>,
         completed: AtomicUsize,
         reads: AtomicUsize,
+        deletes: AtomicUsize,
         fail_first_read: bool,
+        fail_first_delete: bool,
         fail: bool,
     }
 
@@ -2654,6 +2941,9 @@ mod tests {
         }
 
         async fn delete(&self, key: &str) -> Result<(), ControlError> {
+            if self.fail_first_delete && self.deletes.fetch_add(1, Ordering::Relaxed) == 0 {
+                return Err(ControlError::msg("injected object deletion failure"));
+            }
             self.objects.lock().unwrap().remove(key);
             Ok(())
         }
@@ -2669,6 +2959,579 @@ mod tests {
             WorkerRole::All,
             None,
         )
+    }
+
+    #[tokio::test]
+    async fn approved_source_admission_rejects_an_unreviewed_webhook_before_persisting() {
+        let mut service = object_service(Arc::new(DelayedBlobs::default())).await;
+        service.approved_policy_fingerprint = Some("a".repeat(64));
+        let tenant = "approved-webhook-fixture";
+        let error = service
+            .admit_diagnosed(
+                tenant,
+                vec!["https://publisher.invalid/feed.json".into()],
+                CrawlerRunConfig::default(),
+                Some("webhook-test".into()),
+                Some("https://recipient.invalid/hook?token=fixture-only".into()),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, FailureCode::PolicyDenied);
+        assert_eq!(
+            error.message,
+            "approved-source crawls do not accept webhook destinations"
+        );
+        assert!(
+            service
+                .jobs
+                .list_for_tenant(tenant, 1)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            service
+                .jobs
+                .find_idempotency(tenant, "webhook-test")
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn approved_source_queue_omits_unused_request_text() {
+        let url = "https://93.184.215.14/approved";
+        let blocked = "https://93.184.215.14/blocked";
+        let entry = json!({
+            "review": "fixture", "purpose": "ai_input", "fields": {"count": "number"}
+        });
+        let manifest = json!({(url): entry, (blocked): entry});
+        let mut pipeline = crate::tests::pipeline();
+        pipeline.approved_sources = Some(Arc::new(
+            crawl4rs_core::ApprovedSources::from_json(&manifest.to_string()).unwrap(),
+        ));
+        let service = CrawlService::new(
+            Arc::new(Crawler::from_pipeline(pipeline)),
+            Arc::new(crawl4rs_control::PostgresJobs::test_fixture().await),
+            Arc::new(DelayedBlobs::default()),
+            Arc::new(crawl4rs_control::MemoryFrontier::cluster()),
+            WorkerRole::Http,
+            None,
+        );
+        let cfg = CrawlerRunConfig {
+            content_purpose: crawl4rs_core::ContentPurpose::AiInput,
+            fetch_mode: FetchMode::Http,
+            saving_mode: crawl4rs_core::SavingMode::Immediate,
+            host_rps: Some(0.25),
+            page_timeout_ms: 1_234,
+            session_id: Some("omit-fixture-session".into()),
+            site_policies: vec![crawl4rs_core::SitePolicy {
+                url_prefix: blocked.into(),
+                terms_url: Some("https://93.184.215.14/terms?ref=omit-fixture-terms".into()),
+                review: "omit-fixture-site-review".into(),
+                prohibited: true,
+            }],
+            question: Some("omit-fixture-question".into()),
+            bm25_query: Some("omit-fixture-query".into()),
+            css_selector: Some("#omit-fixture-selector".into()),
+            target_elements: vec!["#omit-fixture-target".into()],
+            excluded_selector: Some("#omit-fixture-excluded".into()),
+            excluded_tags: vec!["omit-fixture-tag".into()],
+            attributes: vec![crawl4rs_core::AttributeSelector {
+                selector: "#omit-fixture-attribute".into(),
+                attribute: "id".into(),
+            }],
+            extraction: serde_json::from_value(
+                json!({"llm": {"instruction": "omit-fixture-instruction"}}),
+            )
+            .unwrap(),
+            change: Some(ChangeTracking {
+                tag: Some("omit-fixture-change".into()),
+                ..Default::default()
+            }),
+            configs: vec![CrawlerRunConfig {
+                bm25_query: Some("omit-fixture-nested".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let error = service
+            .admit_diagnosed(
+                "approved-queue-fixture",
+                vec![url.into()],
+                CrawlerRunConfig {
+                    c4a_script: Some("omit-fixture-script".into()),
+                    ..cfg.clone()
+                },
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, FailureCode::InvalidOptions);
+        assert!(
+            service
+                .jobs
+                .list_for_tenant("approved-queue-fixture", 1)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let AdmitOutcome::Created { crawl_id } = service
+            .admit_diagnosed("approved-queue-fixture", vec![url.into()], cfg, None, None)
+            .await
+            .unwrap()
+        else {
+            panic!("expected a new crawl")
+        };
+        let persisted = service
+            .jobs
+            .get(&crawl_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .payload_json;
+        assert!(!persisted.contains("omit-fixture"));
+        let spec: CrawlSpec = serde_json::from_str(&persisted).unwrap();
+        assert_eq!(
+            spec.config.content_purpose,
+            crawl4rs_core::ContentPurpose::AiInput
+        );
+        assert_eq!(
+            spec.config.saving_mode,
+            crawl4rs_core::SavingMode::Immediate
+        );
+        assert_eq!(spec.config.host_rps, Some(0.25));
+        assert_eq!(spec.config.page_timeout_ms, 1_234);
+        assert!(spec.config.session_id.is_none());
+        assert_eq!(spec.config.cache_scope, "public");
+        assert_eq!(spec.config.site_policies.len(), 1);
+        let site = &spec.config.site_policies[0];
+        assert_eq!(site.url_prefix, blocked);
+        assert!(site.prohibited);
+        let result = service.crawler.pipeline().arun(blocked, &spec.config).await;
+        assert!(!result.success);
+        assert_eq!(
+            result.error_message,
+            "site policy prohibits automated collection"
+        );
+    }
+
+    #[tokio::test]
+    async fn approved_source_pool_blocks_compatibility_exports() {
+        let blobs = Arc::new(DelayedBlobs::default());
+        let mut service = object_service(blobs.clone()).await;
+        let fingerprint = "a".repeat(64);
+        service.approved_policy_fingerprint = Some(fingerprint.clone());
+        let url = "https://publisher.invalid/feed.json";
+        for adaptive in [None, Some(crawl4rs_core::AdaptiveConfig::default())] {
+            let cfg = CrawlerRunConfig {
+                adaptive,
+                ..Default::default()
+            };
+            assert_eq!(
+                service
+                    .legacy_submit(vec![url.into()], cfg)
+                    .await
+                    .unwrap_err(),
+                APPROVED_PAGE_RESULTS_REQUIRED,
+            );
+        }
+        let tenant = "approved-export-fixture";
+        assert_eq!(
+            service
+                .map_links(tenant, url, None, 10, SitemapMode::Skip, false)
+                .await
+                .unwrap_err(),
+            APPROVED_PAGE_RESULTS_REQUIRED,
+        );
+
+        let id = crawl4rs_control::regional_crawl_id();
+        let (mut spec, _) = spec_from(&mut CrawlerRunConfig::default());
+        spec.approved_policy_fingerprint = Some(fingerprint);
+        spec.operation = Some(CrawlOperation::PolicyBound {
+            operation: Some(Box::new(CrawlOperation::Legacy)),
+        });
+        service
+            .jobs
+            .insert(&CrawlHeader {
+                id: id.clone(),
+                tenant: tenant.into(),
+                status: "running".into(),
+                idempotency_key: None,
+                webhook_url: None,
+                payload_json: serde_json::to_string(&spec).unwrap(),
+                created_at: 0,
+                webhook_result: None,
+            })
+            .await
+            .unwrap();
+        let item = service
+            .seed_items(&id, tenant, &[url.into()], "http", 0)
+            .remove(0);
+        service.run_frontier_item(&item).await.unwrap();
+        let page = service.pages(&id, 0, 1).await.unwrap().remove(0);
+        assert_eq!(page.body["failure"]["code"], "policy_denied");
+        assert!(page.body["artifacts"].as_array().unwrap().is_empty());
+        assert!(service.legacy_job(&id).await.unwrap().is_none());
+        assert!(
+            service
+                .legacy_next(&id, 0, LEGACY_OUTPUT_BYTES)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(blobs.objects.lock().unwrap().is_empty());
+        assert_eq!(blobs.reads.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn approved_source_page_stays_out_of_public_departure_board() {
+        let public = object_service(Arc::new(DelayedBlobs::default())).await;
+        let mut approved = public.clone();
+        approved.approved_policy_fingerprint = Some("a".repeat(64));
+        let inputs = [
+            (&approved, "https://publisher.example/approved-source"),
+            (&public, "https://public.example/general-crawl"),
+        ];
+        let mut public_id = String::new();
+        for (service, url) in inputs {
+            let id = crawl4rs_control::regional_crawl_id();
+            if service.approved_policy_fingerprint.is_none() {
+                public_id.clone_from(&id);
+            }
+            let tenant = "departure-privacy-fixture";
+            service
+                .jobs
+                .insert(&CrawlHeader {
+                    id: id.clone(),
+                    tenant: tenant.into(),
+                    status: "running".into(),
+                    idempotency_key: None,
+                    webhook_url: None,
+                    payload_json: "{}".into(),
+                    created_at: 0,
+                    webhook_result: None,
+                })
+                .await
+                .unwrap();
+            let mut result = CrawlResult::failure(url, "");
+            result.success = true;
+            let document = PageDocument::from_result(&result, vec![]);
+            assert!(
+                service
+                    .persist_page(&id, tenant, None, document, None)
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(service.jobs.list_pages(&id, 0, 2).await.unwrap().len(), 1);
+        }
+        let snapshot = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let snapshot = public.board.public_json();
+                if snapshot["entries"]
+                    .as_array()
+                    .is_some_and(|entries| !entries.is_empty())
+                {
+                    break snapshot;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let entries = snapshot["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["url"], inputs[1].1);
+        assert_eq!(entries[0]["crawl_id"], public_id);
+    }
+
+    #[tokio::test]
+    async fn result_reads_are_scoped_to_the_active_source_policy() {
+        let blobs = Arc::new(DelayedBlobs::default());
+        let general = object_service(blobs.clone()).await;
+        let mut approved = general.clone();
+        approved.approved_policy_fingerprint = Some("a".repeat(64));
+        let mut rotated = approved.clone();
+        rotated.approved_policy_fingerprint = Some("b".repeat(64));
+        let general_id = crawl4rs_control::regional_crawl_id();
+        let approved_id = crawl4rs_control::regional_crawl_id();
+        let tenant = "result-isolation-fixture";
+        let private_payload = json!({
+            "approved_policy_fingerprint": "a".repeat(64),
+            "operation": {"PolicyBound": {"operation": null}}
+        });
+        for (id, payload) in [(&general_id, json!({})), (&approved_id, private_payload)] {
+            general
+                .jobs
+                .insert(&CrawlHeader {
+                    id: id.clone(),
+                    tenant: tenant.into(),
+                    status: "done".into(),
+                    idempotency_key: None,
+                    webhook_url: None,
+                    payload_json: payload.to_string(),
+                    created_at: 0,
+                    webhook_result: None,
+                })
+                .await
+                .unwrap();
+            general
+                .jobs
+                .append_page(id, &json!({"extracted": {"count": 7}}))
+                .await
+                .unwrap();
+            if id == &approved_id {
+                general
+                    .jobs
+                    .append_event(
+                        id,
+                        "request_authorizing",
+                        &json!({"request_id":"audit-fixture"}),
+                    )
+                    .await
+                    .unwrap();
+                general
+                    .jobs
+                    .append_event(
+                        id,
+                        "request_authorized",
+                        &json!({"signature":"private-fixture"}),
+                    )
+                    .await
+                    .unwrap();
+            }
+            general
+                .jobs
+                .append_event(id, "page", &json!({"seq": 1}))
+                .await
+                .unwrap();
+        }
+        for (pool, visible, foreign) in [
+            (&approved, &approved_id, &general_id),
+            (&general, &general_id, &approved_id),
+        ] {
+            assert!(pool.header(visible).await.unwrap().is_some());
+            assert_eq!(pool.list(tenant, 1).await.unwrap()[0].id, *visible);
+            assert_eq!(
+                pool.pages(visible, 0, 1).await.unwrap()[0].body["extracted"]["count"],
+                7
+            );
+            let events = pool.events_after(visible, 0).await.unwrap();
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].kind, "page");
+            assert!(
+                pool.events_after(visible, events[0].seq)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(pool.header(foreign).await.unwrap().is_none());
+            assert!(pool.progress(foreign).await.unwrap().is_none());
+            assert!(pool.pages(foreign, 0, 1).await.unwrap().is_empty());
+            assert!(pool.events_after(foreign, 0).await.unwrap().is_empty());
+            assert!(!pool.cancel(foreign).await.unwrap());
+        }
+        assert_eq!(
+            general
+                .jobs
+                .events_after(&approved_id, 0)
+                .await
+                .unwrap()
+                .len(),
+            3
+        );
+
+        assert!(rotated.list(tenant, 50).await.unwrap().is_empty());
+        for id in [&approved_id, &general_id] {
+            assert!(rotated.header(id).await.unwrap().is_none());
+            assert!(rotated.progress(id).await.unwrap().is_none());
+            assert!(rotated.pages(id, 0, 1).await.unwrap().is_empty());
+            assert!(rotated.events_after(id, 0).await.unwrap().is_empty());
+            assert!(rotated.legacy_job(id).await.unwrap().is_none());
+            assert!(!rotated.cancel(id).await.unwrap());
+        }
+
+        blobs
+            .put("general-old-artifact", b"old full body")
+            .await
+            .unwrap();
+        assert_eq!(
+            general
+                .artifact("general-old-artifact")
+                .await
+                .unwrap()
+                .unwrap(),
+            b"old full body"
+        );
+        assert!(
+            approved
+                .artifact("general-old-artifact")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(blobs.reads.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn queued_policy_binding_is_checked_before_operation_execution() {
+        let service = object_service(Arc::new(DelayedBlobs::default())).await;
+        let id = crawl4rs_control::regional_crawl_id();
+        let tenant = "policy-binding-fixture";
+        let (mut spec, _) = spec_from(&mut CrawlerRunConfig::default());
+        spec.approved_policy_fingerprint = Some("a".repeat(64));
+        spec.operation = Some(CrawlOperation::PolicyBound {
+            operation: Some(Box::new(CrawlOperation::Legacy)),
+        });
+        assert!(matches!(spec.operation(), Ok(Some(CrawlOperation::Legacy))));
+        #[derive(Deserialize)]
+        enum OldOperation {
+            Legacy,
+        }
+        let mut wire = serde_json::to_value(&spec).unwrap();
+        let old_reader = serde_json::from_value::<Option<OldOperation>>(wire["operation"].take());
+        assert!(old_reader.is_err());
+        service
+            .jobs
+            .insert(&CrawlHeader {
+                id: id.clone(),
+                tenant: tenant.into(),
+                status: "running".into(),
+                idempotency_key: None,
+                webhook_url: None,
+                payload_json: serde_json::to_string(&spec).unwrap(),
+                created_at: 0,
+                webhook_result: None,
+            })
+            .await
+            .unwrap();
+        let mut item = service
+            .seed_items(
+                &id,
+                tenant,
+                &["https://example.test/approved".to_owned()],
+                "http",
+                0,
+            )
+            .remove(0);
+        let error = service.run_frontier_item(&item).await.unwrap_err();
+        assert_eq!(error, "approved source policy binding mismatch");
+        item.redelivered = MAX_REDELIVERIES + 1;
+        let error = service.run_frontier_item(&item).await.unwrap_err();
+        assert_eq!(error, "approved source policy binding mismatch");
+        assert!(service.jobs.list_pages(&id, 0, 1).await.unwrap().is_empty());
+        assert!(!service.jobs.item_finished(&id, &item.id).await.unwrap());
+
+        let mut previous_pool = service.clone();
+        previous_pool.approved_policy_fingerprint = Some("a".repeat(64));
+        assert!(previous_pool.cancel(&id).await.unwrap());
+        service.run_frontier_item(&item).await.unwrap();
+        assert!(service.jobs.item_finished(&id, &item.id).await.unwrap());
+        assert_eq!(
+            service.jobs.get(&id).await.unwrap().unwrap().status,
+            "cancelled"
+        );
+        assert!(service.jobs.list_pages(&id, 0, 1).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn tenant_purge_retains_object_references_until_delete_succeeds() {
+        let blobs = Arc::new(DelayedBlobs {
+            fail_first_delete: true,
+            ..Default::default()
+        });
+        let service = object_service(blobs.clone()).await;
+        let id = crawl4rs_control::regional_crawl_id();
+        let tenant = "tenant-purge-fixture";
+        service
+            .jobs
+            .insert(&CrawlHeader {
+                id: id.clone(),
+                tenant: tenant.into(),
+                status: "done".into(),
+                idempotency_key: None,
+                webhook_url: None,
+                payload_json: "{}".into(),
+                created_at: 0,
+                webhook_result: None,
+            })
+            .await
+            .unwrap();
+        let bytes = b"test artifact";
+        let key = artifact_key(tenant, bytes);
+        let url = "https://publisher.invalid/feed";
+        let default_snapshot = change_key(tenant, url, "");
+        let tagged_snapshot = change_key(tenant, url, "daily");
+        let unrelated = change_key(tenant, url, "unregistered");
+        blobs.put(&key, bytes).await.unwrap();
+        for snapshot in [&default_snapshot, &tagged_snapshot, &unrelated] {
+            blobs.put(snapshot, b"fixture snapshot").await.unwrap();
+        }
+        service
+            .jobs
+            .append_page(
+                &id,
+                &json!({
+                    "artifacts": [{"key": key}],
+                    "card": {"url": url, "final_url": "https://publisher.invalid/redirected"},
+                    "change": {"tag": null, "changed": true},
+                }),
+            )
+            .await
+            .unwrap();
+        service
+            .jobs
+            .append_page(
+                &id,
+                &json!({
+                    "card": {"url": url}, "change": {"tag": "daily", "changed": false},
+                }),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            service.purge_tenant(tenant).await.unwrap_err(),
+            "could not delete tenant crawl change snapshot"
+        );
+        assert!(
+            service
+                .jobs
+                .list_pages(&id, 0, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            service
+                .jobs
+                .list_pages_for_purge(&id, 0, 10)
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(
+            service
+                .jobs
+                .append_event(&id, "preview", &json!({}))
+                .await
+                .is_err()
+        );
+        service.jobs.set_status(&id, "running").await.unwrap();
+        assert_eq!(
+            service.header(&id).await.unwrap().unwrap().status,
+            "purging"
+        );
+        assert!(blobs.get(&key).await.unwrap().is_some());
+        service.purge_tenant(tenant).await.unwrap();
+        assert!(service.header(&id).await.unwrap().is_none());
+        assert!(blobs.get(&key).await.unwrap().is_none());
+        assert!(blobs.get(&default_snapshot).await.unwrap().is_none());
+        assert!(blobs.get(&tagged_snapshot).await.unwrap().is_none());
+        assert!(blobs.get(&unrelated).await.unwrap().is_some());
     }
 
     #[tokio::test]
@@ -3090,7 +3953,6 @@ mod tests {
 }
 
 fn crawl_page_cap(urls: &[String], cfg: &CrawlerRunConfig) -> Result<u64, String> {
-    const MAX_CRAWL_PAGES: usize = 100;
     if urls.len() > MAX_CRAWL_PAGES {
         return Err(format!("at most {MAX_CRAWL_PAGES} urls"));
     }
@@ -3195,7 +4057,8 @@ impl crawl4rs_core::request_signing::RequestAudit for ExecutionRequestAudit {
     }
     async fn page_allocation(
         &self,
-    ) -> Result<Option<crawl4rs_core::publisher_billing::PageBilling>, crawl4rs_core::CrawlError> {
+    ) -> Result<Option<crawl4rs_core::publisher_billing::PageBilling>, crawl4rs_core::CrawlError>
+    {
         let id = if self.item.logical_page_id.is_empty() {
             &self.item.id
         } else {
@@ -3221,7 +4084,10 @@ impl crawl4rs_core::request_signing::RequestAudit for ExecutionRequestAudit {
         Option<crawl4rs_core::publisher_billing::BillingAuthorization>,
         crawl4rs_core::CrawlError,
     > {
-        let header = self.jobs.get(&self.item.crawl_id).await
+        let header = self
+            .jobs
+            .get(&self.item.crawl_id)
+            .await
             .map_err(|e| crawl4rs_core::CrawlError::fetch(e.to_string()))?
             .ok_or_else(|| crawl4rs_core::CrawlError::fetch("missing billing crawl"))?;
         let spec: CrawlSpec = serde_json::from_str(&header.payload_json)
@@ -3230,7 +4096,9 @@ impl crawl4rs_core::request_signing::RequestAudit for ExecutionRequestAudit {
             .config
             .billing
             .ok_or_else(|| crawl4rs_core::CrawlError::fetch("missing trusted billing context"))?;
-        let page = self.page_allocation().await?
+        let page = self
+            .page_allocation()
+            .await?
             .ok_or_else(|| crawl4rs_core::CrawlError::fetch("missing page billing"))?;
         budget.authorize(&page, url, resource).map(Some)
     }
@@ -3247,6 +4115,15 @@ impl crawl4rs_core::request_signing::RequestAudit for ExecutionRequestAudit {
         &self,
         record: crawl4rs_core::request_signing::RequestAuthorization,
     ) -> Result<(), crawl4rs_core::CrawlError> {
+        let header = self
+            .jobs
+            .get(&self.item.crawl_id)
+            .await
+            .map_err(|_| crawl4rs_core::CrawlError::fetch("request audit crawl unavailable"))?
+            .ok_or_else(|| crawl4rs_core::CrawlError::fetch("request audit crawl missing"))?;
+        let private = crawl4rs_control::approved_policy_binding(&header.payload_json)
+            .map_err(|_| crawl4rs_core::CrawlError::fetch("request audit policy binding invalid"))?
+            .is_some();
         if record.billing.is_some() {
             crawl4rs_control::with_item_lease(
                 self.item.clone(),
@@ -3260,7 +4137,12 @@ impl crawl4rs_core::request_signing::RequestAudit for ExecutionRequestAudit {
             record.created / 60,
             record.request_id
         );
-        let envelope = json!({"profile":"oxcrawl-audit-v1", "authorization":record});
+        let profile = if private {
+            crawl4rs_core::request_signing::PRIVATE_AUDIT_PROFILE
+        } else {
+            "oxcrawl-audit-v1"
+        };
+        let envelope = json!({"profile":profile, "authorization":record});
         let bytes = serde_json::to_vec(&envelope)
             .map_err(|_| crawl4rs_core::CrawlError::fetch("request audit serialization failed"))?;
         // Validate ownership before creating an archive object; publish its index only under
@@ -3296,7 +4178,7 @@ impl crawl4rs_core::request_signing::RequestAudit for ExecutionRequestAudit {
         .map_err(|_| {
             crawl4rs_core::CrawlError::fetch("durable fenced request authorization failed")
         })?;
-        if let Some(board) = &self.board {
+        if !private && let Some(board) = &self.board {
             board.remember(&self.item.id, &board_note.0, &board_note.1, &board_note.2);
         }
         Ok(())

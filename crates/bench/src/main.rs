@@ -248,6 +248,7 @@ async fn time_deep(port: u16, window: usize, pages: usize) -> std::time::Duratio
 
     let http: Arc<dyn Fetcher> = Arc::new(UringEngine::spawn(1, false).expect("uring"));
     let pipeline = Pipeline {
+        approved_sources: None,
         site_policies: Arc::new(Vec::new()),
         http: http.clone(),
         browser: Arc::new(NoBrowser),

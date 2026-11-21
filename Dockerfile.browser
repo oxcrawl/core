@@ -19,7 +19,6 @@ FROM debian:trixie-slim
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl chromium fonts-liberation \
     && rm -rf /var/lib/apt/lists/* \
-    && mkdir -p /var/lib/crawl4rs \
     && printf '%s\n' '#!/bin/sh' 'exec /usr/bin/chromium --no-sandbox "$@"' > /usr/local/bin/chromium \
     && chmod 755 /usr/local/bin/chromium
 COPY --from=build /out/oxcrawl-worker /usr/local/bin/oxcrawl-worker
@@ -29,9 +28,7 @@ ENV OXCRAWL_ROLE=fetch \
     OXCRAWL_WORKER_ROLE=browser \
     OXCRAWL_CHROME_NO_SANDBOX=1 \
     OXCRAWL_BROWSERS=1 \
-    OXCRAWL_DATA=/var/lib/crawl4rs \
     PATH="/usr/local/bin:${PATH}"
-WORKDIR /var/lib/crawl4rs
 EXPOSE 8080
 ENTRYPOINT ["oxcrawl-worker", "serve", "--bind", "0.0.0.0:8080"]
 LABEL org.opencontainers.image.source="https://github.com/crawl4rs/core"

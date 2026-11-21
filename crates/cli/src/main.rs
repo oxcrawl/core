@@ -41,6 +41,16 @@ enum Cmd {
         #[arg(long, default_value = "http://127.0.0.1:8081/ready")]
         url: String,
     },
+    /// Read the active approved-source fingerprint on this worker's loopback interface.
+    ProbeSourcePolicy {
+        #[arg(long, default_value = "127.0.0.1:8081")]
+        address: std::net::SocketAddr,
+        /// Compare with the policy fingerprint from the reviewed release record.
+        #[arg(long)]
+        expected: Option<String>,
+    },
+    /// Compute the approved-source fingerprint from reviewed environment configuration.
+    SourcePolicyFingerprint,
     /// Admit replicas serve the internal API. Fetch replicas only drain the frontier.
     Serve {
         #[arg(long, default_value = "127.0.0.1:8081")]
@@ -63,6 +73,24 @@ impl TenantUsage for ForgetUsage {
 #[tokio::main]
 async fn main() {
     let command = Cli::parse().cmd;
+    if matches!(command, Cmd::SourcePolicyFingerprint) {
+        let result = Crawler::idle_for_admission()
+            .map_err(|_| "Invalid approved-source policy configuration")
+            .and_then(|crawler| {
+                crawler
+                    .pipeline()
+                    .approved_policy_fingerprint()
+                    .ok_or("Source policy fingerprint requires OXCRAWL_APPROVED_SOURCES")
+            });
+        match result {
+            Ok(fingerprint) => println!("{fingerprint}"),
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     if let Cmd::ProbeSigningIo = &command {
         match crawl4rs_server::probe_signing_ingress().await {
             Ok(()) => println!(
@@ -165,9 +193,23 @@ async fn main() {
                 1
             });
         }
+        Cmd::ProbeSourcePolicy { address, expected } => {
+            match probe_source_policy(address, expected.as_deref()).await {
+                Ok(fingerprint) => println!(
+                    "{}",
+                    serde_json::json!({"mode": "approved_sources", "fingerprint": fingerprint})
+                ),
+                Err(error) => {
+                    eprintln!("{error}");
+                    std::process::exit(1);
+                }
+            }
+            return;
+        }
         Cmd::ProbeIo { .. }
         | Cmd::ProbeSigning
         | Cmd::SigningBroker { .. }
+        | Cmd::SourcePolicyFingerprint
         | Cmd::ProbeSigningIo => unreachable!(),
     };
     crawl4rs::initialize_cpu().expect("worker CPU executor startup");
@@ -178,6 +220,16 @@ async fn main() {
     }
     let role = process_role_from_env().expect("worker process role");
     let worker_role = configured_worker_role(role);
+    let expected_source_policy = match std::env::var("OXCRAWL_APPROVED_SOURCE_POLICY_FINGERPRINT") {
+        Ok(value) if valid_policy_fingerprint(&value) => Some(value),
+        Err(std::env::VarError::NotPresent) => None,
+        _ => {
+            eprintln!(
+                "OXCRAWL_APPROVED_SOURCE_POLICY_FINGERPRINT requires a lowercase SHA-256 hex digest"
+            );
+            std::process::exit(1);
+        }
+    };
     let contract =
         crawl4rs_control::ClusterContract::required_from_env().expect("regional contract");
     let region = contract.region.clone();
@@ -197,14 +249,14 @@ async fn main() {
     } else {
         None
     };
-    let plane = Plane::open_regional(contract)
-        .await
-        .expect("regional control plane");
     let (crawler, admission_transport) = if role == ProcessRole::Admit {
         let transport = crawl4rs::UringEngine::start(1, false)
             .await
             .expect("admission ring capabilities");
-        (Crawler::idle(), Some(Arc::new(transport)))
+        (
+            Crawler::idle_for_admission().expect("admission source policy"),
+            Some(Arc::new(transport)),
+        )
     } else {
         let mut opts = Options::default();
         opts.require_request_signing = true;
@@ -214,6 +266,15 @@ async fn main() {
             None,
         )
     };
+    if let Some(expected) = expected_source_policy.as_deref()
+        && crawler.pipeline().approved_policy_fingerprint().as_deref() != Some(expected)
+    {
+        eprintln!("Worker approved-source policy does not match the reviewed fingerprint");
+        std::process::exit(1);
+    }
+    let plane = Plane::open_regional(contract)
+        .await
+        .expect("regional control plane");
     if let Some(rate) = origin_rate {
         plane
             .jobs
@@ -248,7 +309,11 @@ async fn main() {
         Some(transport) => transport,
         None => crawler.auxiliary_fetcher(),
     };
-    let llm = llm_from_env(auxiliary.clone());
+    let llm: Arc<dyn crawl4rs::LlmClient> = if crawler.pipeline().approved_sources.is_some() {
+        Arc::new(crawl4rs::DisabledLlm)
+    } else {
+        llm_from_env(auxiliary.clone())
+    };
     let frontier = Arc::clone(&plane.frontier);
     let mut service = CrawlService::new(
         Arc::new(crawler),
@@ -267,6 +332,15 @@ async fn main() {
     let service = Arc::new(service);
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     tokio::spawn(watch_shutdown(shutdown_tx.clone()));
+    let projection_cleanup = if role == ProcessRole::Admit {
+        let service = Arc::clone(&service);
+        let shutdown = shutdown_rx.clone();
+        Some(tokio::spawn(async move {
+            service.expire_projections(shutdown).await
+        }))
+    } else {
+        None
+    };
     let anchor = match env("AUDIT_ANCHOR").as_deref() {
         Ok("1") => Some(crawl4rs_server::spawn_audit_anchor(
             service.jobs.clone(),
@@ -295,11 +369,15 @@ async fn main() {
             service,
             llm,
             token,
+            audit_read_token: env("AUDIT_READ_TOKEN").ok(),
             usage: Some(usage),
         };
         serve(&bind, state, shutdown_rx).await
     };
     let _ = shutdown_tx.send(true);
+    if let Some(cleanup) = projection_cleanup {
+        let _ = cleanup.await;
+    }
     if let Some(drain) = drain {
         let _ = drain.await;
     }
@@ -311,6 +389,75 @@ async fn main() {
     } else {
         "worker"
     });
+}
+
+fn valid_policy_fingerprint(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+async fn probe_source_policy(
+    address: std::net::SocketAddr,
+    expected: Option<&str>,
+) -> Result<String, &'static str> {
+    use crawl4rs::Fetcher;
+
+    if !address.ip().is_loopback() {
+        return Err("Source policy probe requires a loopback address");
+    }
+    if expected.is_some_and(|value| !valid_policy_fingerprint(value)) {
+        return Err("Expected source policy fingerprint must be a lowercase SHA-256 hex digest");
+    }
+    let token = env("INTERNAL_TOKEN")
+        .ok()
+        .filter(|token| !token.is_empty())
+        .ok_or("Source policy probe requires OXCRAWL_INTERNAL_TOKEN")?;
+    let engine = crawl4rs::UringEngine::start(1, false)
+        .await
+        .map_err(|_| "Source policy probe could not start its io_uring transport")?;
+    let result = engine
+        .fetch(crawl4rs::FetchRequest {
+            url: format!("http://{address}/internal/source-policy"),
+            headers: vec![
+                ("x-internal-token".into(), token),
+                ("accept-encoding".into(), "identity".into()),
+            ],
+            follow_redirects: false,
+            timeout: std::time::Duration::from_secs(2),
+            identity_body_limit: Some(4096),
+            ..Default::default()
+        })
+        .await;
+    engine
+        .shutdown()
+        .await
+        .map_err(|_| "Source policy probe could not shut down its io_uring transport")?;
+    let page = result.map_err(|_| "Source policy probe could not reach the worker")?;
+    if page.status != 200
+        || page.truncated
+        || !page.header("cache-control").is_some_and(|value| {
+            value
+                .split(',')
+                .any(|directive| directive.trim().eq_ignore_ascii_case("no-store"))
+        })
+    {
+        return Err("Source policy probe did not receive a protected policy report");
+    }
+    let report: serde_json::Value = serde_json::from_slice(&page.body)
+        .map_err(|_| "Source policy probe received an invalid report")?;
+    if report["mode"].as_str() != Some("approved_sources") {
+        return Err("Worker is not running in approved-source mode");
+    }
+    let fingerprint = report["fingerprint"]
+        .as_str()
+        .filter(|value| valid_policy_fingerprint(value))
+        .ok_or("Worker did not report an approved-source policy fingerprint")?;
+    if expected.is_some_and(|value| value != fingerprint) {
+        return Err("Worker approved-source fingerprint differs from the reviewed release");
+    }
+    Ok(fingerprint.to_owned())
 }
 
 /// `OXCRAWL_CRAWL_MAX_AGE_SECS`: a crawl still running after this long is failed. Defaults to

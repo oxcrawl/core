@@ -32,6 +32,11 @@ variable "dedicated_asg_arn" { type = string }
 variable "execution_role_arn" { type = string }
 variable "task_role_arn" { type = string }
 variable "internal_token_secret_arn" { type = string }
+variable "audit_read_token_secret_arn" {
+  description = "Optional operator-only secret ARN for audit searches on admission replicas."
+  type        = string
+  default     = null
+}
 variable "pd_endpoints" {
   type    = list(string)
   default = []
@@ -42,6 +47,28 @@ variable "pd_endpoints" {
 }
 variable "s3_bucket" { type = string }
 variable "request_audit_bucket" { type = string }
+variable "approved_source_manifest" {
+  description = "Regional approved-source manifest version and its reviewed runtime fingerprint."
+  type = object({
+    secret_arn  = string
+    version_id  = string
+    fingerprint = optional(string)
+  })
+  default = null
+  validation {
+    condition = var.approved_source_manifest == null ? true : (
+      can(regex("^arn:aws:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[A-Za-z0-9/_+=.@-]+-[A-Za-z0-9]{6}$", var.approved_source_manifest.secret_arn)) &&
+      can(regex("^[^:\\s]{32,64}$", var.approved_source_manifest.version_id))
+    )
+    error_message = "Supply a complete Secrets Manager secret ARN and its 32–64 character version ID."
+  }
+  validation {
+    condition = var.approved_source_manifest == null ? true : can(
+      regex("^[0-9a-f]{64}$", var.approved_source_manifest.fingerprint)
+    )
+    error_message = "Supply the reviewed approved-source fingerprint as a lowercase SHA-256 hex digest."
+  }
+}
 variable "signer" {
   description = "Regional HTTPS signing broker and ECS secret references for the fetch lanes."
   type = object({
@@ -106,6 +133,7 @@ variable "regional_rps" {
 }
 
 locals {
+  approved_source_fingerprint = try(var.approved_source_manifest.fingerprint, null)
   roles = {
     admit   = { process = "admit", worker = "http", cpu = 1024, memory = 2048, concurrency = 32 }
     http    = { process = "fetch", worker = "http", cpu = 2048, memory = 4096, concurrency = 128 }
@@ -252,12 +280,23 @@ resource "aws_ecs_task_definition" "worker" {
       { name = "OXCRAWL_SIGNER_PUBLIC_KEY", value = var.signer.public_key },
       { name = "OXCRAWL_SIGNER_CA_DER", value = var.signer.ca_der },
       { name = "OXCRAWL_SIGNER_MTLS_REQUIRED", value = "1" }
+      ], var.approved_source_manifest == null ? [] : [
+      { name = "OXCRAWL_APPROVED_SOURCES_REQUIRED", value = "1" }
+      ], local.approved_source_fingerprint == null ? [] : [
+      { name = "OXCRAWL_APPROVED_SOURCE_POLICY_FINGERPRINT", value = local.approved_source_fingerprint }
     ])
     secrets = concat([{ name = "OXCRAWL_INTERNAL_TOKEN", valueFrom = var.internal_token_secret_arn }], each.key == "admit" ? [] : [
       { name = "OXCRAWL_SIGNER_TOKEN", valueFrom = var.signer.token_secret_arn },
       { name = "OXCRAWL_SIGNER_CLIENT_CERT_DER", valueFrom = var.signer.client_cert_secret_arn },
       { name = "OXCRAWL_SIGNER_CLIENT_KEY_DER", valueFrom = var.signer.client_key_secret_arn }
-    ])
+      ], var.approved_source_manifest == null ? [] : [
+      {
+        name      = "OXCRAWL_APPROVED_SOURCES"
+        valueFrom = "${var.approved_source_manifest.secret_arn}:::${var.approved_source_manifest.version_id}"
+      }
+      ], each.key == "admit" && var.audit_read_token_secret_arn != null ? [
+      { name = "OXCRAWL_AUDIT_READ_TOKEN", valueFrom = var.audit_read_token_secret_arn }
+    ] : [])
     logConfiguration = {
       logDriver = "awslogs"
       options = {
@@ -268,6 +307,19 @@ resource "aws_ecs_task_definition" "worker" {
     }
   }])
   lifecycle {
+    precondition {
+      condition = each.key != "admit" || var.audit_read_token_secret_arn == null ? true : (
+        var.audit_read_token_secret_arn != var.internal_token_secret_arn &&
+        can(regex("^arn:aws:secretsmanager:${var.region}:[0-9]{12}:secret:[A-Za-z0-9/_+=.@-]+-[A-Za-z0-9]{6}$", var.audit_read_token_secret_arn))
+      )
+      error_message = "Audit search requires a distinct regional Secrets Manager secret."
+    }
+    precondition {
+      condition = var.approved_source_manifest == null ? true : startswith(
+        var.approved_source_manifest.secret_arn, "arn:aws:secretsmanager:${var.region}:"
+      )
+      error_message = "Inject approved-source manifests from the worker's own AWS region."
+    }
     precondition {
       condition = each.key == "admit" || alltrue([
         for arn in [var.signer.token_secret_arn, var.signer.client_cert_secret_arn, var.signer.client_key_secret_arn] :

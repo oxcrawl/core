@@ -47,7 +47,7 @@ pub async fn deep_crawl(
     };
     let mut queue = VecDeque::new();
     let mut seen = HashSet::new();
-    let root = strip_fragment(start);
+    let root = seed_url(pipeline, start);
     seen.insert(root.clone());
     queue.push_back(Queued {
         url: root,
@@ -314,6 +314,13 @@ fn intrinsic_score(link: &Link) -> f64 {
     score.min(1.0)
 }
 
+pub(crate) fn seed_url(pipeline: &Pipeline, url: &str) -> String {
+    if pipeline.approved_sources.is_some() {
+        return url.to_owned();
+    }
+    strip_fragment(url)
+}
+
 pub(crate) fn strip_fragment(url: &str) -> String {
     match Url::parse(url) {
         Ok(mut url) => {
@@ -410,7 +417,8 @@ mod tests {
     #[tokio::test]
     async fn bfs_follows_one_internal_link() {
         let fetch = Arc::new(MapFetch);
-        let pipeline = Pipeline {
+        let mut pipeline = Pipeline {
+            approved_sources: None,
             site_policies: Arc::new(Vec::new()),
             http: fetch.clone(),
             browser: fetch,
@@ -437,12 +445,25 @@ mod tests {
             max_pages: 5,
             ..crawl4rs_core::DeepCrawlConfig::default()
         });
-        let pages = deep_crawl(&pipeline, "https://example.com/start", cfg, None).await;
+        let pages = deep_crawl(&pipeline, "https://example.com/start", cfg.clone(), None).await;
         let urls: Vec<_> = pages.iter().map(|p| p.url.clone()).collect();
         assert_eq!(urls.len(), 2);
         assert!(urls[0].contains("/start"));
         assert!(urls[1].contains("/next"));
         assert_eq!(pages[1].depth, 1);
+        let approved = "https://example.com/start";
+        pipeline.approved_sources = Some(Arc::new(
+            crawl4rs_core::ApprovedSources::new([(approved.into(), "review-1".into())].into())
+                .unwrap(),
+        ));
+        cfg.public_only = true;
+        let with_fragment = format!("{approved}#unapproved");
+        let deep = deep_crawl(&pipeline, &with_fragment, cfg.clone(), None).await;
+        let adaptive = crate::adaptive_crawl(&pipeline, &with_fragment, cfg).await;
+        for pages in [deep, adaptive] {
+            assert_eq!(pages.len(), 1);
+            assert!(pages[0].error_message.contains("no operator approval"));
+        }
     }
 
     struct NoiseProc;
@@ -493,6 +514,7 @@ mod tests {
     async fn bfs_skips_fragment_and_cdn_cgi() {
         let fetch = Arc::new(MapFetch);
         let pipeline = Pipeline {
+            approved_sources: None,
             site_policies: Arc::new(Vec::new()),
             http: fetch.clone(),
             browser: fetch,
@@ -607,6 +629,7 @@ mod tests {
             peak: peak.clone(),
         });
         let pipeline = Pipeline {
+            approved_sources: None,
             site_policies: Arc::new(Vec::new()),
             http: fetch.clone(),
             browser: fetch,

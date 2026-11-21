@@ -152,6 +152,7 @@ type Conn = hyper_rustls::HttpsConnector<hyper_util::client::legacy::connect::Ht
 pub struct WorkerClient {
     base: String,
     token: Option<String>,
+    source_policy: Option<String>,
     client: Client<Conn, Full<Bytes>>,
 }
 
@@ -166,8 +167,27 @@ impl WorkerClient {
         Self {
             base: base.into().trim_end_matches('/').to_string(),
             token,
+            source_policy: None,
             client: Client::builder(TokioExecutor::new()).build(connector),
         }
+    }
+
+    /// Send the reviewed policy fingerprint on admission requests to an approved-source pool.
+    pub fn with_source_policy(mut self, fingerprint: String) -> Result<Self, &'static str> {
+        if fingerprint.len() != 64
+            || !fingerprint
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+            || !self.token.as_deref().is_some_and(|token| {
+                !token.is_empty() && http::HeaderValue::from_str(token).is_ok()
+            })
+        {
+            return Err(
+                "approved-source admission requires a SHA-256 fingerprint and an internal token",
+            );
+        }
+        self.source_policy = Some(fingerprint);
+        Ok(self)
     }
 
     pub async fn fetch_page(
@@ -178,6 +198,9 @@ impl WorkerClient {
     ) -> Result<PageDocument, String> {
         match self.fetch_once(tenant, config.clone(), url).await? {
             PageResponse::Page { document } => Ok(document),
+            PageResponse::Remote { .. } if self.source_policy.is_some() => {
+                Err("approved-source admission must stay in its configured region".into())
+            }
             PageResponse::Remote { peer } => {
                 let owner = Self::new(peer, self.token.clone());
                 match owner.fetch_once(tenant, config, url).await? {
@@ -461,11 +484,22 @@ impl WorkerClient {
         body: Option<Vec<u8>>,
     ) -> Result<hyper::Response<Incoming>, String> {
         let payload = body.unwrap_or_default();
+        let admission = method == http::Method::POST
+            && matches!(
+                path,
+                "/internal/crawls"
+                    | "/internal/crawl"
+                    | "/internal/batch/scrape"
+                    | "/internal/pages"
+            );
         let mut builder = http::Request::builder()
             .method(method)
             .uri(format!("{}{path}", self.base));
         if let Some(token) = &self.token {
             builder = builder.header("x-internal-token", token);
+        }
+        if admission && let Some(fingerprint) = &self.source_policy {
+            builder = builder.header("x-oxcrawl-source-policy", fingerprint);
         }
         let request = builder
             .header("content-type", "application/json")

@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 import time
 import uuid
@@ -19,9 +20,68 @@ TARGETS = {
 }
 READ_ONLY = {'taskDefinitionArn', 'revision', 'status', 'requiresAttributes',
              'compatibilities', 'registeredAt', 'registeredBy', 'deregisteredAt'}
+CORE_SERVICES = {'crawl4rs-worker', 'crawl4rs-browser'}
+GATEWAY_SERVICE = 'crawl4rs-gateway'
+MANIFEST = 'OXCRAWL_APPROVED_SOURCES'
+MANIFEST_REQUIRED = 'OXCRAWL_APPROVED_SOURCES_REQUIRED'
+FINGERPRINT = 'OXCRAWL_APPROVED_SOURCE_POLICY_FINGERPRINT'
+GATEWAY_FINGERPRINT = 'OXCRAWL_GATEWAY_SOURCE_POLICY_FINGERPRINT'
+GATEWAY_COMPACTION = 'OXCRAWL_COMPACT_BILLING_SUBMISSIONS'
+GATEWAY_REGION = 'OXCRAWL_GATEWAY_REGION'
+SOURCE_SETTINGS = {
+    MANIFEST, MANIFEST_REQUIRED, FINGERPRINT, 'OXCRAWL_CLUSTER_REGION',
+    'OXCRAWL_ROLE', 'CRAWL4RS_ROLE', 'OXCRAWL_WORKER_ROLE', 'CRAWL4RS_WORKER_ROLE',
+}
+GATEWAY_DEPENDENCIES = {
+    'OXCRAWL_WORKER_URL', 'OXCRAWL_INTERNAL_TOKEN',
+    'OXCRAWL_DATABASE_URL', 'OXCRAWL_DATABASE_WRITER', 'OXCRAWL_DATABASE_CA_PEM',
+}
+GATEWAY_SOURCE_SETTINGS = GATEWAY_DEPENDENCIES | {
+    GATEWAY_FINGERPRINT, GATEWAY_COMPACTION, GATEWAY_REGION,
+    'OXCRAWL_PEER_WORKER_URL', 'OXCRAWL_PEER_WORKER_TOKEN',
+}
 
 
-def desired_task(task, service, image, io_policy=None, storage=None):
+def verify_source_manifest(containers, expected, expected_fingerprint=None):
+    bindings = set()
+    for container in containers:
+        env = container.get('environment', [])
+        secrets = container.get('secrets', [])
+        required = [entry['value'] for entry in env if entry['name'] == MANIFEST_REQUIRED]
+        refs = [entry['valueFrom'] for entry in secrets if entry['name'] == MANIFEST]
+        fingerprints = [entry['value'] for entry in env if entry['name'] == FINGERPRINT]
+        if (any(entry['name'] == MANIFEST for entry in env)
+                or any(entry['name'] in {MANIFEST_REQUIRED, FINGERPRINT} for entry in secrets)):
+            raise ValueError('Approved-source manifest requires a pinned secret and plain policy settings')
+        if (not refs and required in ([], ['0']) and not fingerprints
+                and not expected and not expected_fingerprint):
+            bindings.add((None, None))
+            continue
+        regions = [entry['value'] for entry in env if entry['name'] == 'OXCRAWL_CLUSTER_REGION']
+        pinned = re.fullmatch(
+            r'arn:aws:secretsmanager:([a-z0-9-]+):[0-9]{12}:secret:'
+            r'[A-Za-z0-9/_+=.@-]+-[A-Za-z0-9]{6}:::[^:\s]{32,64}',
+            refs[0],
+        ) if len(refs) == 1 else None
+        if (required != ['1'] or not pinned or regions != [pinned[1]]
+                or any(entry['name'] == 'OXCRAWL_CLUSTER_REGION' for entry in secrets)):
+            raise ValueError(f"{container['name']} requires one same-region pinned approved-source manifest")
+        if container.get('environmentFiles'):
+            raise ValueError(f"{container['name']} has an environment file in an approved-source task")
+        if expected and refs[0] != expected:
+            raise ValueError(f"{container['name']} differs from the approved-source release manifest")
+        if len(fingerprints) != 1 or not re.fullmatch(r'[0-9a-f]{64}', fingerprints[0]):
+            raise ValueError(f"{container['name']} requires one approved-source fingerprint")
+        if expected_fingerprint and fingerprints[0] != expected_fingerprint:
+            raise ValueError(f"{container['name']} differs from the approved-source release fingerprint")
+        bindings.add((refs[0], fingerprints[0]))
+    if len(bindings) != 1:
+        raise ValueError('Core containers must use the same approved-source manifest and fingerprint')
+    return bindings.pop()
+
+
+def desired_task(task, service, image, io_policy=None, storage=None, expected_manifest=None,
+                 expected_fingerprint=None):
     if service not in TARGETS or task['family'] != service:
         raise ValueError('Refusing to deploy a legacy or unexpected task family')
     names = {c['name'] for c in task['containerDefinitions']}
@@ -29,6 +89,8 @@ def desired_task(task, service, image, io_policy=None, storage=None):
         raise ValueError('Unexpected container set; deployment would cross service boundaries')
     if not re.fullmatch(r'[^\s]+@sha256:[0-9a-f]{64}', image):
         raise ValueError('IMAGE must be pinned by digest')
+    if service in CORE_SERVICES:
+        verify_source_manifest(task['containerDefinitions'], expected_manifest, expected_fingerprint)
     if io_policy is not None and (service not in {'crawl4rs-worker', 'crawl4rs-browser'}
                                   or io_policy not in {'strict', 'migration'}):
         raise ValueError('I/O policy overrides apply only to core worker/browser services')
@@ -78,26 +140,128 @@ def service_state(cluster, name):
 
 
 def healthy(state, arn):
-    return (state['taskDefinition'] == arn and state['desiredCount'] == state['runningCount'] == 1
+    return (state['taskDefinition'] == arn and state['desiredCount'] == state['runningCount'] and state['desiredCount'] > 0
             and state['pendingCount'] == 0 and len(state['deployments']) == 1
             and state['deployments'][0].get('rolloutState') in {'IN_PROGRESS', 'COMPLETED'})
 
 
 
-def ready_tasks(cluster, name, arn):
-    # AWS services-stable checks counts and deployment cardinality. Additionally
-    # require the correct revision and ECS container health, not only RUNNING.
+def ready_tasks(cluster, name, arn, expected, approved=False):
+    # ECS stability alone does not verify the revision or container health.
     arns = aws('ecs', 'list-tasks', '--cluster', cluster, '--service-name', name)['taskArns']
-    if len(arns) != 1:
+    if len(arns) != expected or len(set(arns)) != expected:
         return ()
-    tasks = aws('ecs', 'describe-tasks', '--cluster', cluster, '--tasks', *arns)['tasks']
-    if len(tasks) != 1:
-        return ()
-    task = tasks[0]
-    if (task['taskDefinitionArn'] != arn or task['lastStatus'] != 'RUNNING'
-            or task['desiredStatus'] != 'RUNNING' or task['healthStatus'] != 'HEALTHY'):
-        return ()
-    return tuple(arns)
+    protected = GATEWAY_SOURCE_SETTINGS if name == GATEWAY_SERVICE else SOURCE_SETTINGS
+    for start in range(0, expected, 100):
+        batch = arns[start:start + 100]
+        result = aws('ecs', 'describe-tasks', '--cluster', cluster, '--tasks', *batch)
+        tasks = result['tasks']
+        if result.get('failures') or len(tasks) != len(batch):
+            return ()
+        if any(task['taskDefinitionArn'] != arn or task['lastStatus'] != 'RUNNING'
+               or task['desiredStatus'] != 'RUNNING' or task['healthStatus'] != 'HEALTHY'
+               for task in tasks):
+            return ()
+        if approved:
+            if {task.get('taskArn') for task in tasks} != set(batch):
+                return ()
+            for task in tasks:
+                containers = task.get('containers', [])
+                if ({container['name'] for container in containers} != TARGETS[name]
+                        or any(container.get('lastStatus') != 'RUNNING'
+                               or container.get('healthStatus') != 'HEALTHY'
+                               for container in containers)):
+                    return ()
+                for override in task.get('overrides', {}).get('containerOverrides', []):
+                    if (override.get('command') or override.get('environmentFiles')
+                            or any(item['name'] in protected
+                                   for item in override.get('environment', []))):
+                        raise ValueError(f'{name} has a running task with approved-source overrides')
+    return tuple(sorted(arns))
+
+
+def stable_service_definition(cluster, name, region):
+    state = service_state(cluster, name)
+    arn = state['taskDefinition']
+    if (not arn.startswith(f'arn:aws:ecs:{region}:') or not healthy(state, arn)
+            or state['deployments'][0].get('rolloutState') != 'COMPLETED'):
+        raise ValueError(f'{name} does not have a stable deployment in {region}')
+    return state, task_definition(name, arn)
+
+
+def approved_service_report(cluster, name, state, definition):
+    if not ready_tasks(cluster, name, state['taskDefinition'], state['desiredCount'], approved=True):
+        raise ValueError(f'{name} does not have the expected healthy approved-source replicas')
+    return {'service': name, 'revision': definition['revision'],
+            'healthy_replicas': state['desiredCount']}
+
+
+def verify_approved_service(cluster, name, region, expected, expected_fingerprint):
+    state, definition = stable_service_definition(cluster, name, region)
+    manifest, fingerprint = verify_source_manifest(definition['containerDefinitions'], expected,
+                                                   expected_fingerprint)
+    if not manifest or not manifest.startswith(f'arn:aws:secretsmanager:{region}:'):
+        raise ValueError(f'{name} has no same-region approved-source manifest')
+    return manifest, fingerprint, approved_service_report(cluster, name, state, definition)
+
+
+def verify_approved_pool(cluster, region, expected, expected_fingerprint=None):
+    results = []
+    manifest = expected
+    fingerprint = expected_fingerprint
+    for name in sorted(CORE_SERVICES):
+        manifest, fingerprint, result = verify_approved_service(cluster, name, region, manifest,
+                                                                fingerprint)
+        results.append(result)
+    return {'region': region, 'matched_supplied_reference': bool(expected),
+            'matched_supplied_fingerprint': bool(expected_fingerprint), 'services': results}
+
+
+def verify_approved_rollout(cluster, region, expected_manifest, expected_fingerprint):
+    if not expected_manifest or not expected_fingerprint:
+        raise ValueError('Supply the reviewed approved-source manifest reference and fingerprint')
+    report = verify_approved_pool(cluster, region, expected_manifest, expected_fingerprint)
+    state, definition = stable_service_definition(cluster, GATEWAY_SERVICE, region)
+    container, = definition['containerDefinitions']
+    if container.get('environmentFiles'):
+        raise ValueError('Gateway has an environment file in an approved-source task')
+    environment = container.get('environment', [])
+    secrets = container.get('secrets', [])
+    secret_names = {entry['name'] for entry in secrets}
+    required = {
+        GATEWAY_FINGERPRINT: expected_fingerprint,
+        GATEWAY_COMPACTION: '1',
+        GATEWAY_REGION: region,
+    }
+    for key, value in required.items():
+        configured = [entry['value'] for entry in environment if entry['name'] == key]
+        if configured != [value] or key in secret_names:
+            raise ValueError(f'Gateway requires exactly one matching {key} setting')
+    for key in sorted(GATEWAY_DEPENDENCIES):
+        sources = [entry['value'] for entry in environment if entry['name'] == key]
+        sources.extend(entry['valueFrom'] for entry in secrets if entry['name'] == key)
+        if len(sources) != 1 or not sources[0].strip():
+            raise ValueError(f'Gateway requires exactly one configured {key} source')
+    report['services'].append(approved_service_report(cluster, GATEWAY_SERVICE, state, definition))
+    return report
+
+
+def task_definition(name, arn):
+    definition = aws('ecs', 'describe-task-definition', '--task-definition', arn)['taskDefinition']
+    containers = definition['containerDefinitions']
+    if (definition['family'] != name or definition['taskDefinitionArn'] != arn
+            or {container['name'] for container in containers} != TARGETS[name]):
+        raise ValueError(f'{name} does not have the expected task definition')
+    return definition
+
+
+def verify_general_core_peer(cluster, name):
+    peer, = CORE_SERVICES - {name}
+    state = service_state(cluster, peer)
+    definition = task_definition(peer, state['taskDefinition'])
+    manifest, _ = verify_source_manifest(definition['containerDefinitions'], None)
+    if manifest is not None:
+        raise ValueError(f'{name} and {peer} must use the same approved-source mode')
 
 
 def smoke_ok():
@@ -155,10 +319,23 @@ def main():
             ('bucket', 'S3_BUCKET'), ('region', 'S3_REGION'), ('task_role_arn', 'S3_TASK_ROLE_ARN')]}
         if not any(storage.values()):
             storage = None
-        desired = desired_task(current, name, image, os.environ.get("IO_POLICY"), storage)
+        expected_manifest = os.environ.get('APPROVED_SOURCE_MANIFEST_REF')
+        expected_fingerprint = os.environ.get('APPROVED_SOURCE_POLICY_FINGERPRINT')
+        desired = desired_task(current, name, image, os.environ.get("IO_POLICY"), storage,
+                               expected_manifest, expected_fingerprint)
+        approved = name in CORE_SERVICES and any(
+            secret['name'] == MANIFEST
+            for container in desired['containerDefinitions'] for secret in container.get('secrets', []))
+        if approved:
+            if not expected_manifest or not expected_fingerprint:
+                raise ValueError('Approved-source releases require the reviewed manifest reference and fingerprint')
+            verify_approved_pool(cluster, region, expected_manifest, expected_fingerprint)
+        elif name in CORE_SERVICES:
+            verify_general_core_peer(cluster, name)
         previous = {k: v for k, v in current.items() if k not in READ_ONLY}
         if (desired == previous and healthy(state, state['taskDefinition'])
-                and ready_tasks(cluster, name, state['taskDefinition']) and smoke_ok()):
+                and ready_tasks(cluster, name, state['taskDefinition'], state['desiredCount'], approved)
+                and smoke_ok()):
             print('Unchanged image and configuration; skipped deployment:', name)
             return
         with tempfile.TemporaryDirectory(prefix='ecs-deploy-') as directory:
@@ -179,7 +356,8 @@ def main():
                 lease()
                 last_lease = time.monotonic()
             state = service_state(cluster, name)
-            tasks = ready_tasks(cluster, name, arn) if healthy(state, arn) else ()
+            tasks = (ready_tasks(cluster, name, arn, state['desiredCount'], approved)
+                     if healthy(state, arn) else ())
             if tasks and smoke_ok():
                 confirmations = confirmations + 1 if tasks == previous_tasks else 1
                 previous_tasks = tasks
@@ -205,4 +383,17 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    if sys.argv[1:] == ['--verify-approved-source-rollout']:
+        region = os.environ['AWS_REGION']
+        os.environ['AWS_DEFAULT_REGION'] = region
+        try:
+            report = verify_approved_rollout(os.environ['ECS_CLUSTER'], region,
+                                             os.environ.get('APPROVED_SOURCE_MANIFEST_REF'),
+                                             os.environ.get('APPROVED_SOURCE_POLICY_FINGERPRINT'))
+        except ValueError as error:
+            sys.exit(str(error))
+        print(json.dumps(report))
+    elif len(sys.argv) == 1:
+        main()
+    else:
+        sys.exit('Expected no arguments or --verify-approved-source-rollout')

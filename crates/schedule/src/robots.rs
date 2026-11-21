@@ -11,6 +11,8 @@ use std::{
 use tokio::sync::Mutex;
 use url::Url;
 
+mod tdm;
+
 #[derive(Debug, Clone)]
 struct Rule {
     allow: bool,
@@ -261,9 +263,11 @@ struct Entry {
 type Cell = Arc<Mutex<Option<Entry>>>;
 pub struct RobotsCache {
     coordinator: Arc<crawl4rs_core::HostPace>,
+    approved_sources: Option<Arc<crawl4rs_core::ApprovedSources>>,
     fetcher: Arc<dyn Fetcher>,
     ua: String,
     cache: Mutex<HashMap<String, Cell>>,
+    tdm: tdm::Cache,
     last: Mutex<HashMap<String, Instant>>,
 }
 fn robots_deadline_error(stage: &str, retry_cause: Option<&str>) -> CrawlError {
@@ -280,14 +284,23 @@ impl RobotsCache {
     pub fn new(fetcher: Arc<dyn Fetcher>, ua: impl Into<String>) -> Self {
         Self {
             coordinator: crawl4rs_core::HostPace::new(),
+            approved_sources: None,
             fetcher,
             ua: ua.into(),
             cache: Mutex::new(HashMap::new()),
+            tdm: tdm::Cache::default(),
             last: Mutex::new(HashMap::new()),
         }
     }
     pub fn with_coordinator(mut self, coordinator: Arc<crawl4rs_core::HostPace>) -> Self {
         self.coordinator = coordinator;
+        self
+    }
+    pub fn with_approved_sources(
+        mut self,
+        sources: Option<Arc<crawl4rs_core::ApprovedSources>>,
+    ) -> Self {
+        self.approved_sources = sources;
         self
     }
     /// Kept for source compatibility; publisher prefixes can no longer override robots.
@@ -307,6 +320,14 @@ impl RobotsCache {
             .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/plain"))
     }
 
+    fn approved_policy_spacing(&self, url: &str) -> Duration {
+        self.approved_sources
+            .as_ref()
+            .map_or(Duration::ZERO, |sources| {
+                origin(url).map_or(Duration::ZERO, |key| sources.origin_min_interval(&key))
+            })
+    }
+
     async fn load(&self, key: &str) -> Result<Arc<RobotsTxt>, CrawlError> {
         self.load_public(key, false).await
     }
@@ -315,6 +336,9 @@ impl RobotsCache {
         key: &str,
         public_only: bool,
     ) -> Result<Arc<RobotsTxt>, CrawlError> {
+        if let Some(sources) = &self.approved_sources {
+            sources.validate_policy_origin(key)?;
+        }
         let cell = {
             let mut map = self.cache.lock().await;
             map.entry(key.into())
@@ -345,11 +369,26 @@ impl RobotsCache {
         let mut redirect_limit_reached = false;
         let fetched = async {
             let mut url = format!("{key}/robots.txt");
+            let mut approval_expires_at = u64::MAX;
             let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
             let mut retried = false;
             loop {
                 stage = "publisher_admission";
-                let _slot = self.coordinator.robots_slot(&url).await?;
+                let mut slot = self.coordinator.robots_slot(&url).await?;
+                if let Some(sources) = &self.approved_sources {
+                    let expiry = sources.policy_origin_expiry(&url)?.unwrap_or(u64::MAX);
+                    approval_expires_at = approval_expires_at.min(expiry);
+                }
+                let spacing = self.approved_policy_spacing(&url);
+                let budget = self.coordinator.wire_budget(spacing);
+                if budget.is_none() && !spacing.is_zero() {
+                    let next = Instant::now().checked_add(spacing).ok_or_else(|| {
+                        CrawlError::RobotsUnavailable(
+                            "approved origin interval exceeds clock range".into(),
+                        )
+                    })?;
+                    *slot = (*slot).max(next);
+                }
                 let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
                 if remaining.is_zero() {
                     return Err(robots_deadline_error(stage, retry_cause.as_deref()));
@@ -359,12 +398,16 @@ impl RobotsCache {
                 let response = self
                     .fetcher
                     .fetch(FetchRequest {
-                        public_only,
+                        public_only: public_only || self.approved_sources.is_some(),
                         follow_redirects: false,
                         url: url.clone(),
                         timeout: remaining,
                         user_agent: self.ua.clone(),
                         headers: headers.clone(),
+                        origin_budget: budget,
+                        origin_spacing: spacing,
+                        approval_expires_at: (approval_expires_at != u64::MAX)
+                            .then_some(approval_expires_at),
                         ..FetchRequest::default()
                     })
                     .await;
@@ -413,6 +456,9 @@ impl RobotsCache {
                     continue;
                 }
                 if let Some(next) = redirect_location(page.status, &page.headers, &url) {
+                    if let Some(sources) = &self.approved_sources {
+                        sources.validate_policy_origin(&next)?;
+                    }
                     if hop == 5 {
                         redirect_limit_reached = true;
                         break;
@@ -449,7 +495,6 @@ impl RobotsCache {
                             e.failure_code(),
                             crawl4rs_core::FailureCode::Deadline
                                 | crawl4rs_core::FailureCode::Dns
-                                | crawl4rs_core::FailureCode::DnsNoPublicAddress
                                 | crawl4rs_core::FailureCode::Connect
                                 | crawl4rs_core::FailureCode::Tls
                                 | crawl4rs_core::FailureCode::HttpProtocol
@@ -524,7 +569,7 @@ impl RobotsCache {
                 let robots = parse_robots(&String::from_utf8_lossy(&body));
                 ((!restrictive_error || robots.denies_every_path(&ua))
                     && (!temporary_server_error || !robots.groups.is_empty()))
-                    .then(|| Arc::new(robots))
+                .then(|| Arc::new(robots))
             })
             .await
         } else {
@@ -536,7 +581,10 @@ impl RobotsCache {
             let last_known = parsed.or_else(|| previous.as_ref()?.last_known.clone());
             let previous = previous.filter(|_| retain_validators);
             let robots = last_known.clone().unwrap_or_default();
-            tracing::info!(status = page.status, "using available rules or default after robots server error");
+            tracing::info!(
+                status = page.status,
+                "using available rules or default after robots server error"
+            );
             *entry = Some(Entry {
                 robots: Some(robots.clone()),
                 last_known,
@@ -625,6 +673,17 @@ impl RobotsCache {
 }
 #[async_trait]
 impl RobotsPolicy for RobotsCache {
+    async fn tdm_reserved(
+        &self,
+        url: &str,
+        ua: &str,
+        public_only: bool,
+        site_policies: [&[crawl4rs_core::SitePolicy]; 2],
+    ) -> Result<bool, CrawlError> {
+        self.origin_tdm_reserved(url, ua, public_only, site_policies)
+            .await
+    }
+
     async fn sitemaps(
         &self,
         url: &str,
@@ -810,6 +869,35 @@ mod tests {
             calls,
         )
     }
+    #[tokio::test]
+    async fn approved_robots_probe_does_not_follow_an_unapproved_origin() {
+        struct Redirect(AtomicUsize);
+        #[async_trait]
+        impl Fetcher for Redirect {
+            async fn fetch(&self, req: FetchRequest) -> Result<FetchedPage, CrawlError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                assert!(req.public_only);
+                assert_eq!(req.url, "https://publisher.test/robots.txt");
+                assert_eq!(req.origin_spacing, Duration::from_millis(1500));
+                assert_eq!(req.approval_expires_at, Some(4_000_000_000));
+                Ok(FetchedPage {
+                    status: 302,
+                    headers: vec![("location".into(), "https://outside.test/robots.txt".into())],
+                    ..Default::default()
+                })
+            }
+        }
+        let url = "https://publisher.test/feed";
+        let approved = crawl4rs_core::ApprovedSources::from_json(r#"{
+            "https://publisher.test/feed":{"review":"origin-review","expires_at":4000000000,"min_interval_ms":1500,"fields":{"count":"number"}}
+        }"#).unwrap();
+        let fetcher = Arc::new(Redirect(AtomicUsize::new(0)));
+        let cache = RobotsCache::new(fetcher.clone(), "oxcrawl/1")
+            .with_approved_sources(Some(Arc::new(approved)));
+        assert!(cache.allowed(url, "oxcrawl/1").await.is_err());
+        assert_eq!(fetcher.0.load(Ordering::SeqCst), 1);
+    }
+
     #[tokio::test]
     async fn large_complete_policy_applies_final_rule_but_partial_policy_never_allows() {
         struct LargePolicy(usize, bool);

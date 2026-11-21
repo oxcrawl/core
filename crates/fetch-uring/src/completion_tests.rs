@@ -37,6 +37,7 @@ fn completed_fixture() -> (Shard, std::os::unix::net::UnixStream) {
     http.push(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
     shard.conns.push(Some(Box::new(Conn {
         body_prefix: None,
+        identity_body_limit: None,
         generation: 1,
         fd,
         alt_fd: -1,
@@ -265,11 +266,12 @@ fn goaway_releases_an_expired_unsent_job_while_accepted_stream_drains() {
     let (mut shard, _peer) = completed_fixture();
     let conn = shard.conns[0].as_mut().unwrap();
     let mut h2 = H2Machine::new();
-    h2.request_bytes(&conn.url, "ua", &[]);
+    h2.request_bytes(&conn.url, "ua", &[], None);
     conn.h2 = Some(h2);
     let (reply, mut rx) = oneshot::channel();
     conn.h2_queue.push(Job {
         body_prefix: None,
+        identity_body_limit: None,
         url: conn.url.clone(),
         addrs: vec![],
         ua: String::new(),

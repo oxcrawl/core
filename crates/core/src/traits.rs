@@ -75,6 +75,16 @@ pub trait CacheStore: Send + Sync {
 
 #[async_trait]
 pub trait RobotsPolicy: Send + Sync {
+    async fn tdm_reserved(
+        &self,
+        _url: &str,
+        _ua: &str,
+        _public_only: bool,
+        _site_policies: [&[crate::SitePolicy]; 2],
+    ) -> Result<bool, CrawlError> {
+        Ok(false)
+    }
+
     async fn min_interval(&self, _url: &str, _ua: &str) -> Duration {
         Duration::ZERO
     }
@@ -161,6 +171,7 @@ impl LlmClient for DisabledLlm {
 
 #[derive(Clone)]
 pub struct Pipeline {
+    pub approved_sources: Option<Arc<crate::ApprovedSources>>,
     pub site_policies: Arc<Vec<crate::SitePolicy>>,
     pub http: Arc<dyn Fetcher>,
     pub browser: Arc<dyn Fetcher>,

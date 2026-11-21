@@ -40,8 +40,11 @@ The signature label is `crawl`. Covered components, in order:
 
 Parameters, in order: `created`, `expires=created+60`, `nonce` (32 independent
 random bytes in standard base64), `keyid`, `alg="ed25519"`,
-`tag="oxcrawl-request-v1"`. `Signature-Input` is `crawl=` followed by that
-component list and parameters. `Signature` is `crawl=:BASE64_SIGNATURE:`.
+`tag="oxcrawl-request-v1"`. The `crawl` entries in `Signature-Input` and
+`Signature` carry that component list and the Base64 signature respectively.
+New signed requests add a `bot` entry to both headers and send `Signature-Agent`.
+This Web Bot Auth companion is issued for v1, v2 and v3. The verifier continues
+to accept historical evidence containing only the `crawl` signature.
 The signature base ends with the RFC 9421 `"@signature-params"` line and has no
 trailing newline. Fields and parameters cannot be omitted or reordered.
 
@@ -56,9 +59,8 @@ key from configuration, never follows an arbitrary key URL supplied by a request
 The deployed dedicated-host signing broker and rollback runbook are in
 `deploy/aws/security/README.md`. Workers use its pinned private TLS endpoint; only
 the isolated broker role can invoke the unchanged regional KMS key, from its fixed
-egress address. The broker uses a leased JSON private API at
-`/v1/sign`; the previous raw-byte/shared-token remote adapter protocol is no
-longer accepted by that adapter. Public crawl signatures remain version 1.
+egress address. The broker uses a leased JSON private API at `/v1/sign-v3`
+for signature bundles and retains `/v1/sign` for legacy v2 workers.
 
 `Options.request_signer` accepts an `Arc<dyn RequestSigner>`. Software
 `Ed25519Signer::from_seed` is available for tests and explicitly trusted hosts;
@@ -233,11 +235,23 @@ customer or tenant identity, billing, URL paths or queries, or any crawl result.
 The request ID selects one receipt; it is not a search key for customers or page
 bodies. The authenticated operator endpoint
 `/internal/signing/audits/search` matches a supplied candidate URL against stored
-commitments within a maximum five-minute window, 128 records/page. Public origins
+commitments within a maximum five-minute window, 128 records/page. Searches
+require `X-Internal-Token` and a separate `X-Audit-Read-Token`. Configure the
+admission process with `OXCRAWL_AUDIT_READ_TOKEN`, or leave it unset to disable
+the endpoint. Give the second credential only to operators who need audit
+access. For regional ECS, inject it with `audit_read_token_secret_arn`. General
+pools omit results from the private audit profile. Public origins
 are authorization observations, not delivery proof; records age out logically
 after 90 days. Incremental TiKV GC removes expired origin/index/event entries;
 monitor GC lag, since physical deletion is eventual and TSA backlog can delay it.
 No directory or public promise is active until the production rollout completes.
+
+For approved-source jobs, the authorization is written under the private audit
+profile in the regional archive, with the same storage controls. Public proof
+lookups reject that profile and the timestamp anchor skips it. The regional
+store also skips public origin registration, and successful approved-source
+pages do not enter the public departure board or its archive. The operator
+audit search can still examine the retained authorization evidence.
 
 Before production: run protocol/tampering/replay, cancellation/fencing/failover,
 source/dependency and syscall checks in the actual deployment container; inspect
@@ -290,6 +304,9 @@ logical page under its delivery lease. HTTP retries and browser handoff retain
 that page and funding; each network authorization still gets a new request ID.
 The broker independently reads the allocation and budget and rejects changed
 funding, reservation, origin, agreement, version or amount before invoking KMS.
+V2 workers request both signatures through the existing `/v1/sign-v3` bundle
+endpoint. Update brokers before these workers in a coordinated rollout. Bundled
+v2 requests require two KMS `Sign` calls per authorization.
 An unknown paid main-request origin is rejected; resources have no independent
 publisher fee. Cross-origin main redirects need their own configured agreement.
 
@@ -324,7 +341,7 @@ work before enabling v2; never relabel or replay it across regions.
 
 ## Credit-based revenue profile (v3)
 
-New credit-mode behavior, dual Web Bot Auth signatures, exact fractional shares,
+New credit-mode behavior, exact fractional shares,
 manual publisher reconciliation and coordinated rollout are specified in
 [credit-revenue-v3.md](credit-revenue-v3.md). V2 above remains a historical
 fixed-publisher-price contract; v3 does not change its amount units.

@@ -1,7 +1,7 @@
 //! PostgreSQL job state for the optional single-process local control plane.
 use crate::{
-    ControlError, CrawlEvent, CrawlHeader, CrawlProgress, CrawlSummary, ItemFinish, JobStore,
-    PageWrite, StoredPage, local_postgres::LocalPostgres,
+    ControlError, CrawlEvent, CrawlHeader, CrawlListingScope, CrawlProgress, CrawlSummary,
+    ItemFinish, JobStore, PageWrite, StoredPage, local_postgres::LocalPostgres,
 };
 use async_trait::async_trait;
 use serde_json::Value;
@@ -98,6 +98,46 @@ impl PostgresJobs {
             })
             .await
     }
+
+    async fn read_pages(
+        &self,
+        crawl_id: &str,
+        after: i64,
+        limit: i64,
+        for_purge: bool,
+    ) -> Result<Vec<StoredPage>, ControlError> {
+        let crawl_id = crawl_id.to_owned();
+        self.0
+            .run(move |client| async move {
+                client
+                    .lock()
+                    .await
+                    .query(
+                        "SELECT p.seq, p.body_json FROM pages p JOIN crawls c ON c.id = p.crawl_id
+                     WHERE p.crawl_id = $1 AND p.seq > $2 AND (c.status = 'purging') = $4
+                     ORDER BY p.seq LIMIT $3",
+                        &[&crawl_id, &after, &limit.max(1), &for_purge],
+                    )
+                    .await?
+                    .into_iter()
+                    .map(|r| {
+                        let json: String = r.try_get(1)?;
+                        let mut body = serde_json::from_str(&json).unwrap_or(Value::Null);
+                        if !for_purge {
+                            crate::job::redact_expired_projection(
+                                &mut body,
+                                crate::unix_ms() / 1000,
+                            );
+                        }
+                        Ok(StoredPage {
+                            seq: r.try_get(0)?,
+                            body,
+                        })
+                    })
+                    .collect()
+            })
+            .await
+    }
 }
 
 async fn initialize(db: &LocalPostgres) -> Result<(), tokio_postgres::Error> {
@@ -111,7 +151,8 @@ async fn initialize(db: &LocalPostgres) -> Result<(), tokio_postgres::Error> {
 
 async fn lock_crawl(tx: &Transaction<'_>, crawl_id: &str) -> Result<Row, tokio_postgres::Error> {
     tx.query_one(
-        "SELECT status, remaining, enqueued, page_limit FROM crawls WHERE id = $1 FOR UPDATE",
+        "SELECT status, remaining, enqueued, page_limit FROM crawls
+         WHERE id = $1 AND status <> 'purging' FOR UPDATE",
         &[&crawl_id],
     )
     .await
@@ -191,7 +232,7 @@ impl JobStore for PostgresJobs {
 
     async fn set_status(&self, id: &str, status: &str) -> Result<(), ControlError> {
         self.update(
-            "UPDATE crawls SET status = $2 WHERE id = $1",
+            "UPDATE crawls SET status = $2 WHERE id = $1 AND status <> 'purging'",
             id,
             status.to_owned(),
         )
@@ -256,14 +297,16 @@ impl JobStore for PostgresJobs {
         after: i64,
         limit: i64,
     ) -> Result<Vec<StoredPage>, ControlError> {
-        let crawl_id = crawl_id.to_owned();
-        self.0.run(move |client| async move {
-            client.lock().await.query("SELECT seq, body_json FROM pages WHERE crawl_id = $1 AND seq > $2 ORDER BY seq LIMIT $3",
-                &[&crawl_id, &after, &limit.max(1)]).await?.into_iter().map(|r| {
-                    let json: String = r.try_get(1)?;
-                    Ok(StoredPage { seq: r.try_get(0)?, body: serde_json::from_str(&json).unwrap_or(Value::Null) })
-                }).collect()
-        }).await
+        self.read_pages(crawl_id, after, limit, false).await
+    }
+
+    async fn list_pages_for_purge(
+        &self,
+        crawl_id: &str,
+        after: i64,
+        limit: i64,
+    ) -> Result<Vec<StoredPage>, ControlError> {
+        self.read_pages(crawl_id, after, limit, true).await
     }
 
     async fn append_event(
@@ -292,15 +335,35 @@ impl JobStore for PostgresJobs {
         after: i64,
     ) -> Result<Vec<CrawlEvent>, ControlError> {
         let crawl_id = crawl_id.to_owned();
-        self.0.run(move |client| async move {
-            client.lock().await.query("SELECT seq, body_json FROM events WHERE crawl_id = $1 AND seq > $2 ORDER BY seq",
-                &[&crawl_id, &after]).await?.into_iter().map(|r| {
-                    let json: String = r.try_get(1)?;
-                    let body: Value = serde_json::from_str(&json).unwrap_or(Value::Null);
-                    let kind = body.get("kind").and_then(Value::as_str).unwrap_or("event").to_owned();
-                    Ok(CrawlEvent { seq: r.try_get(0)?, kind, body })
-                }).collect()
-        }).await
+        self.0
+            .run(move |client| async move {
+                client
+                    .lock()
+                    .await
+                    .query(
+                        "SELECT e.seq, e.body_json FROM events e JOIN crawls c ON c.id = e.crawl_id
+                WHERE e.crawl_id = $1 AND e.seq > $2 AND c.status <> 'purging' ORDER BY e.seq",
+                        &[&crawl_id, &after],
+                    )
+                    .await?
+                    .into_iter()
+                    .map(|r| {
+                        let json: String = r.try_get(1)?;
+                        let body: Value = serde_json::from_str(&json).unwrap_or(Value::Null);
+                        let kind = body
+                            .get("kind")
+                            .and_then(Value::as_str)
+                            .unwrap_or("event")
+                            .to_owned();
+                        Ok(CrawlEvent {
+                            seq: r.try_get(0)?,
+                            kind,
+                            body,
+                        })
+                    })
+                    .collect()
+            })
+            .await
     }
 
     async fn set_page_limit(&self, id: &str, limit: i64) -> Result<(), ControlError> {
@@ -433,21 +496,39 @@ impl JobStore for PostgresJobs {
             .await
     }
 
-    async fn list_for_tenant(
+    async fn list_for_tenant_scoped(
         &self,
         tenant: &str,
         limit: i64,
+        scope: CrawlListingScope,
     ) -> Result<Vec<CrawlSummary>, ControlError> {
         let tenant = tenant.to_owned();
+        let limit = limit.clamp(1, 50);
+        let scan_limit = match scope {
+            CrawlListingScope::All => limit,
+            CrawlListingScope::Policy(_) => 256,
+        };
         self.0.run(move |client| async move {
-            client.lock().await.query(
-                "SELECT id, status, created_at, remaining, enqueued, page_limit, webhook_url, webhook_result
+            let rows = client.lock().await.query(
+                "SELECT id, status, created_at, remaining, enqueued, page_limit, webhook_url, webhook_result, payload_json
                  FROM crawls WHERE tenant = $1 ORDER BY created_at DESC, id DESC LIMIT $2",
-                &[&tenant, &limit.clamp(1, 50)],
-            ).await?.into_iter().map(|r| Ok(CrawlSummary {
-                id: r.try_get(0)?, status: r.try_get(1)?, created_at: r.try_get(2)?, remaining: r.try_get(3)?,
-                enqueued: r.try_get(4)?, page_limit: r.try_get(5)?, webhook_url: r.try_get(6)?, webhook_result: r.try_get(7)?,
-            })).collect()
+                &[&tenant, &scan_limit],
+            ).await?;
+            let mut selected = Vec::new();
+            for r in rows {
+                let payload: &str = r.try_get(8)?;
+                if !scope.includes(payload) {
+                    continue;
+                }
+                selected.push(CrawlSummary {
+                    id: r.try_get(0)?, status: r.try_get(1)?, created_at: r.try_get(2)?, remaining: r.try_get(3)?,
+                    enqueued: r.try_get(4)?, page_limit: r.try_get(5)?, webhook_url: r.try_get(6)?, webhook_result: r.try_get(7)?,
+                });
+                if selected.len() == limit as usize {
+                    break;
+                }
+            }
+            Ok(selected)
         }).await
     }
 

@@ -46,6 +46,10 @@ run "separate_stateless_services" {
   command = plan
   variables { release_verified = true }
   assert {
+    condition     = length(aws_s3_bucket_lifecycle_configuration.content_retention) == 0
+    error_message = "An omitted retention duration must leave bucket lifecycle ownership external."
+  }
+  assert {
     condition     = length(aws_ecs_service.worker) == 3 && alltrue([for svc in aws_ecs_service.worker : svc.desired_count == 2 && svc.availability_zone_rebalancing == "ENABLED"])
     error_message = "Each independent service defaults to two replicas with AZ rebalancing."
   }
@@ -80,8 +84,148 @@ run "separate_stateless_services" {
     condition     = length(jsondecode(aws_ecs_task_definition.worker["admit"].container_definitions)[0].secrets) == 1
     error_message = "Admission must not receive signer credentials."
   }
+  assert {
+    condition = alltrue([for task in aws_ecs_task_definition.worker :
+      !contains([for item in jsondecode(task.container_definitions)[0].environment : item.name], "OXCRAWL_APPROVED_SOURCES_REQUIRED") &&
+      !contains([for item in jsondecode(task.container_definitions)[0].environment : item.name], "OXCRAWL_APPROVED_SOURCE_POLICY_FINGERPRINT") &&
+      !contains([for item in jsondecode(task.container_definitions)[0].secrets : item.name], "OXCRAWL_APPROVED_SOURCES")
+    ])
+    error_message = "A stack without a manifest must retain general crawler configuration."
+  }
 }
 
+run "expire_only_noncurrent_content" {
+  command = plan
+  override_data {
+    target = data.aws_s3_bucket.content_retention[0]
+    values = { id = "core-test-regional", bucket_region = "ap-northeast-1" }
+  }
+  variables {
+    release_verified                  = true
+    content_noncurrent_retention_days = 17
+  }
+  assert {
+    condition = (
+      aws_s3_bucket_lifecycle_configuration.content_retention[0].bucket == var.s3_bucket &&
+      length(aws_s3_bucket_lifecycle_configuration.content_retention[0].rule) == 1 &&
+      alltrue([for rule in aws_s3_bucket_lifecycle_configuration.content_retention[0].rule :
+        rule.status == "Enabled" &&
+        one(rule.noncurrent_version_expiration).noncurrent_days == 17 &&
+        one(rule.expiration).expired_object_delete_marker
+      ])
+    )
+    error_message = "The reviewed duration must expire only noncurrent versions and expired markers in the content bucket."
+  }
+}
+
+run "reject_content_retention_on_audit_bucket" {
+  command = plan
+  override_data {
+    target = data.aws_s3_bucket.content_retention[0]
+    values = { id = "core-test-audit", bucket_region = "ap-northeast-1" }
+  }
+  variables {
+    release_verified                  = true
+    content_noncurrent_retention_days = 17
+    s3_bucket                         = "core-test-audit"
+  }
+  expect_failures = [aws_s3_bucket_lifecycle_configuration.content_retention[0]]
+}
+
+run "reject_cross_region_content_retention" {
+  command = plan
+  override_data {
+    target = data.aws_s3_bucket.content_retention[0]
+    values = { id = "core-test-regional", bucket_region = "ap-southeast-1" }
+  }
+  variables {
+    release_verified                  = true
+    content_noncurrent_retention_days = 17
+  }
+  expect_failures = [aws_s3_bucket_lifecycle_configuration.content_retention[0]]
+}
+
+run "approved_source_workers_use_one_pinned_manifest" {
+  command = plan
+  variables {
+    release_verified            = true
+    audit_read_token_secret_arn = "arn:aws:secretsmanager:ap-northeast-1:000000000000:secret:core-audit-read-a1B2c3"
+    approved_source_manifest = {
+      secret_arn  = "arn:aws:secretsmanager:ap-northeast-1:000000000000:secret:core-approved-sources-a1B2c3"
+      version_id  = "1b319752-5c83-4df0-bcc4-eed58952c48f"
+      fingerprint = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+  }
+  assert {
+    condition = alltrue([for task in aws_ecs_task_definition.worker :
+      contains(jsondecode(task.container_definitions)[0].environment, { name = "OXCRAWL_APPROVED_SOURCES_REQUIRED", value = "1" }) &&
+      contains(jsondecode(task.container_definitions)[0].environment, {
+        name  = "OXCRAWL_APPROVED_SOURCE_POLICY_FINGERPRINT"
+        value = var.approved_source_manifest.fingerprint
+      }) &&
+      !contains([for item in jsondecode(task.container_definitions)[0].environment : item.name], "OXCRAWL_APPROVED_SOURCES") &&
+      contains(jsondecode(task.container_definitions)[0].secrets, {
+        name      = "OXCRAWL_APPROVED_SOURCES"
+        valueFrom = "${var.approved_source_manifest.secret_arn}:::${var.approved_source_manifest.version_id}"
+      })
+    ])
+    error_message = "Every admission and fetch replica must require the same immutable manifest version and reviewed fingerprint."
+  }
+  assert {
+    condition = alltrue([for role, task in aws_ecs_task_definition.worker :
+      contains([for item in jsondecode(task.container_definitions)[0].secrets : item.name], "OXCRAWL_AUDIT_READ_TOKEN") == (role == "admit")
+    ])
+    error_message = "Only the admission task should receive the operator audit credential."
+  }
+}
+
+run "reject_shared_audit_and_internal_secret" {
+  command = plan
+  variables {
+    release_verified            = true
+    audit_read_token_secret_arn = "arn:aws:secretsmanager:ap-northeast-1:000000000000:secret:core-token-test"
+  }
+  expect_failures = [aws_ecs_task_definition.worker["admit"]]
+}
+
+run "reject_cross_region_approved_source_secret" {
+  command = plan
+  variables {
+    release_verified = true
+    approved_source_manifest = {
+      secret_arn  = "arn:aws:secretsmanager:ap-southeast-1:000000000000:secret:core-approved-sources-a1B2c3"
+      version_id  = "1b319752-5c83-4df0-bcc4-eed58952c48f"
+      fingerprint = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+  }
+  expect_failures = [aws_ecs_task_definition.worker["admit"], aws_ecs_task_definition.worker["http"], aws_ecs_task_definition.worker["browser"]]
+}
+
+run "reject_unpinned_approved_source_secret" {
+  command = plan
+  variables {
+    release_verified = true
+    approved_source_manifest = {
+      secret_arn  = "arn:aws:secretsmanager:ap-northeast-1:000000000000:secret:core-approved-sources-a1B2c3"
+      version_id  = "AWSCURRENT"
+      fingerprint = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+  }
+  expect_failures = [var.approved_source_manifest]
+}
+
+run "reject_invalid_approved_source_fingerprint" {
+  command = plan
+  variables {
+    release_verified = true
+    approved_source_manifest = {
+      secret_arn  = "arn:aws:secretsmanager:ap-northeast-1:000000000000:secret:core-approved-sources-a1B2c3"
+      version_id  = "1b319752-5c83-4df0-bcc4-eed58952c48f"
+      fingerprint = "unverified-fingerprint"
+    }
+  }
+  expect_failures = [var.approved_source_manifest]
+}
 run "reject_cross_region_signer_credentials" {
   command = plan
   variables {
@@ -169,6 +313,11 @@ run "plan_complete_three_az_cutover" {
   variables {
     release_verified = true
     pd_endpoints     = []
+    approved_source_manifest = {
+      secret_arn  = "arn:aws:secretsmanager:ap-northeast-1:000000000000:secret:core-approved-sources-a1B2c3"
+      version_id  = "1b319752-5c83-4df0-bcc4-eed58952c48f"
+      fingerprint = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
     quorum = {
       subnet_ids       = ["subnet-aaaaaaaa", "subnet-bbbbbbbb", "subnet-cccccccc"]
       ami_id           = "ami-aaaaaaaa"
@@ -253,6 +402,87 @@ run "plan_complete_three_az_cutover" {
     condition     = aws_lb_listener.admit_tls[0].protocol == "HTTPS" && length(aws_lb_listener_rule.evidence) == 4
     error_message = "Expose only the required evidence paths and provide private HTTPS to regional Gateways."
   }
+  assert {
+    condition = contains(jsondecode(aws_ecs_task_definition.application["gateway"].container_definitions)[0].environment, {
+      name  = "OXCRAWL_GATEWAY_SOURCE_POLICY_FINGERPRINT"
+      value = var.approved_source_manifest.fingerprint
+      }) && contains(jsondecode(aws_ecs_task_definition.application["gateway"].container_definitions)[0].environment, {
+      name  = "OXCRAWL_COMPACT_BILLING_SUBMISSIONS"
+      value = "1"
+    }) && length(jsondecode(aws_ecs_task_definition.application["web"].container_definitions)[0].environment) == 0
+    error_message = "Gateway must receive the reviewed policy and enable billing submission cleanup."
+  }
+}
+
+run "reject_approved_pool_without_reviewed_fingerprint" {
+  command = plan
+  variables {
+    release_verified = true
+    approved_source_manifest = {
+      secret_arn = "arn:aws:secretsmanager:ap-northeast-1:000000000000:secret:core-approved-sources-a1B2c3"
+      version_id = "1b319752-5c83-4df0-bcc4-eed58952c48f"
+    }
+  }
+  expect_failures = [var.approved_source_manifest]
+}
+
+run "reject_gateway_source_policy_environment_override" {
+  command = plan
+  variables {
+    release_verified = true
+    admit_tls = {
+      hostname        = "admit-tokyo.example.test"
+      zone_id         = "Z0000000000000000001"
+      certificate_arn = "arn:aws:acm:ap-northeast-1:000000000000:certificate/aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+    }
+    application = {
+      public_subnet_ids        = ["subnet-dddddddd", "subnet-eeeeeeee"]
+      certificate_arn          = "arn:aws:acm:ap-northeast-1:000000000000:certificate/aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+      gateway_image            = "example/gateway@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      web_image                = "example/web@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      execution_role_arn       = "arn:aws:iam::000000000000:role/app-execution"
+      gateway_task_role_arn    = "arn:aws:iam::000000000000:role/gateway-task"
+      web_task_role_arn        = "arn:aws:iam::000000000000:role/web-task"
+      database_writer_hostname = "shared-gateway.example.rds.amazonaws.com"
+      database_url_secret_arn  = "arn:aws:secretsmanager:ap-northeast-1:000000000000:secret:gateway-db"
+      database_ca_secret_arn   = "arn:aws:ssm:ap-northeast-1:000000000000:parameter/gateway-db-ca"
+      environment = {
+        OXCRAWL_GATEWAY_SOURCE_POLICY_FINGERPRINT = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    }
+  }
+  expect_failures = [var.application]
+}
+
+run "reject_disabling_scoped_gateway_billing_cleanup" {
+  command = plan
+  variables {
+    release_verified = true
+    approved_source_manifest = {
+      secret_arn  = "arn:aws:secretsmanager:ap-northeast-1:000000000000:secret:core-approved-sources-a1B2c3"
+      version_id  = "1b319752-5c83-4df0-bcc4-eed58952c48f"
+      fingerprint = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+    admit_tls = {
+      hostname        = "admit-tokyo.example.test"
+      zone_id         = "Z0000000000000000001"
+      certificate_arn = "arn:aws:acm:ap-northeast-1:000000000000:certificate/aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+    }
+    application = {
+      public_subnet_ids        = ["subnet-dddddddd", "subnet-eeeeeeee"]
+      certificate_arn          = "arn:aws:acm:ap-northeast-1:000000000000:certificate/aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+      gateway_image            = "example/gateway@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      web_image                = "example/web@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      execution_role_arn       = "arn:aws:iam::000000000000:role/app-execution"
+      gateway_task_role_arn    = "arn:aws:iam::000000000000:role/gateway-task"
+      web_task_role_arn        = "arn:aws:iam::000000000000:role/web-task"
+      database_writer_hostname = "shared-gateway.example.rds.amazonaws.com"
+      database_url_secret_arn  = "arn:aws:secretsmanager:ap-northeast-1:000000000000:secret:gateway-db"
+      database_ca_secret_arn   = "arn:aws:ssm:ap-northeast-1:000000000000:parameter/gateway-db-ca"
+      environment              = { OXCRAWL_COMPACT_BILLING_SUBMISSIONS = "0" }
+    }
+  }
+  expect_failures = [aws_ecs_task_definition.application["gateway"]]
 }
 
 run "reject_quorum_spread_across_only_two_azs" {
@@ -276,4 +506,29 @@ run "reject_quorum_spread_across_only_two_azs" {
     }
   }
   expect_failures = [aws_security_group.quorum[0]]
+}
+
+run "reject_cross_region_data_encryption_keys" {
+  command = plan
+  variables {
+    release_verified = true
+    pd_endpoints     = []
+    quorum = {
+      subnet_ids       = ["subnet-aaaaaaaa", "subnet-bbbbbbbb", "subnet-cccccccc"]
+      ami_id           = "ami-aaaaaaaa"
+      instance_profile = "quorum-test"
+      pd_instance_type = "m7i.large"
+      kv_instance_type = "m7i.xlarge"
+      pd_disk_gib      = 50
+      kv_disk_gib      = 100
+      kms_key_arn      = "arn:aws:kms:ap-southeast-1:000000000000:key/aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+    }
+    gateway_database = {
+      engine_version = "17.4"
+      instance_class = "db.m7g.large"
+      storage_gib    = 100
+      kms_key_arn    = "arn:aws:kms:ap-southeast-1:000000000000:key/mrk-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+  }
+  expect_failures = [aws_security_group.quorum[0], aws_db_instance.gateway[0]]
 }

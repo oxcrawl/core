@@ -416,6 +416,8 @@ pub fn parse_public_crawl_record(
     public_crawl_record(&record)
 }
 
+pub const PRIVATE_AUDIT_PROFILE: &str = "oxcrawl-audit-private-v1";
+
 pub fn public_audit_view(envelope: &serde_json::Value) -> Result<serde_json::Value, CrawlError> {
     if envelope.get("profile").and_then(|value| value.as_str()) != Some("oxcrawl-audit-v1") {
         return Err(error("invalid public crawl record"));
@@ -433,7 +435,9 @@ pub trait RequestAudit: Send + Sync {
         Ok(())
     }
 
-    async fn page_allocation(&self) -> Result<Option<crate::publisher_billing::PageBilling>, CrawlError> {
+    async fn page_allocation(
+        &self,
+    ) -> Result<Option<crate::publisher_billing::PageBilling>, CrawlError> {
         Ok(None)
     }
 

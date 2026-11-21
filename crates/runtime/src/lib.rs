@@ -13,6 +13,9 @@ use crawl4rs_schedule::{RobotsCache, TokenLimiter, adaptive_crawl, deep_crawl};
 mod document;
 mod kms_signing;
 mod llm;
+#[cfg(test)]
+#[path = "../tests/support/signed_wire.rs"]
+mod signed_wire_tests;
 mod signing;
 pub use llm::{LlmSettings, OpenAiLlm, llm_from_env};
 /// Dedicated broker entrypoint. Credentials and KMS transport remain owned by the ring engine.
@@ -103,6 +106,7 @@ impl Crawler {
         Self {
             request_signer: None,
             pipeline: Pipeline {
+                approved_sources: None,
                 site_policies: Arc::new(Vec::new()),
                 http: fetch.clone(),
                 browser: fetch,
@@ -124,20 +128,36 @@ impl Crawler {
         }
     }
 
+    pub fn idle_for_admission() -> std::io::Result<Self> {
+        let approved_sources = approved_sources_from_env()?;
+        let mut crawler = Self::idle();
+        crawler.pipeline.approved_sources = approved_sources;
+        if crawler.pipeline.approved_sources.is_some() {
+            crawler.pipeline.site_policies = Arc::new(site_policies_from_env()?);
+        }
+        Ok(crawler)
+    }
+
     pub fn bootstrap(opts: Options) -> std::io::Result<Self> {
+        let approved_sources = approved_sources_from_env()?;
         let mut engine = UringEngine::spawn(opts.shards, opts.sqpoll)?;
         engine.set_capacity(opts.max_in_flight)?;
-        Self::compose(opts, Arc::new(engine))
+        Self::compose(opts, Arc::new(engine), approved_sources)
     }
 
     pub async fn bootstrap_async(opts: Options) -> std::io::Result<Self> {
+        let approved_sources = approved_sources_from_env()?;
         initialize_memory_monitor().await?;
         let mut engine = UringEngine::start(opts.shards, opts.sqpoll).await?;
         engine.set_capacity(opts.max_in_flight)?;
-        Self::compose(opts, Arc::new(engine))
+        Self::compose(opts, Arc::new(engine), approved_sources)
     }
 
-    fn compose(mut opts: Options, engine: Arc<UringEngine>) -> std::io::Result<Self> {
+    fn compose(
+        mut opts: Options,
+        engine: Arc<UringEngine>,
+        approved_sources: Option<Arc<ApprovedSources>>,
+    ) -> std::io::Result<Self> {
         crawl4rs_core::initialize_cpu()?;
         crawl4rs_observe::start_memory_monitor()?;
         if opts.request_signer.is_none() {
@@ -204,33 +224,26 @@ impl Crawler {
                 ));
             }
         }
-        let site_policies: Vec<crawl4rs_core::SitePolicy> =
-            match std::env::var("OXCRAWL_SITE_POLICIES") {
-                Ok(json) => serde_json::from_str(&json).map_err(|e| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        format!("invalid OXCRAWL_SITE_POLICIES: {e}"),
-                    )
-                })?,
-                Err(std::env::VarError::NotPresent) => Vec::new(),
-                Err(e) => return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, e)),
-            };
-        for site in &site_policies {
-            crawl4rs_core::origin(&site.url_prefix)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
-        }
+        let site_policies = site_policies_from_env()?;
         let robots = RobotsCache::new(http.clone(), opts.browser.user_agent.clone())
-            .with_coordinator(host_pace.clone());
-        let llm = llm_from_env(internal_http.clone());
-        let document_parser = document::parser_from_env(internal_http)?;
+            .with_coordinator(host_pace.clone())
+            .with_approved_sources(approved_sources.clone());
+        let extract = if approved_sources.is_some() {
+            StrategyExtractor::new(Arc::new(DisabledLlm))
+        } else {
+            let llm = llm_from_env(internal_http.clone());
+            StrategyExtractor::new(llm)
+                .with_document_parser(document::parser_from_env(internal_http)?)
+        };
         let pipeline = Pipeline {
+            approved_sources,
             site_policies: Arc::new(site_policies),
             http,
             browser,
             cache: Arc::new(cache),
             robots: Arc::new(robots),
             process: Arc::new(HtmlProcessor),
-            extract: Arc::new(StrategyExtractor::new(llm).with_document_parser(document_parser)),
+            extract: Arc::new(extract),
             limiter: Arc::new(TokenLimiter::new(
                 opts.per_host_rps,
                 opts.per_host_rps.max(1.0),
@@ -436,6 +449,119 @@ impl Crawler {
             return;
         }
         if tx.send(self.pipeline.arun(url, &cfg).await).await.is_err() {}
+    }
+}
+
+fn site_policies_from_env() -> std::io::Result<Vec<SitePolicy>> {
+    let sites: Vec<SitePolicy> = match std::env::var("OXCRAWL_SITE_POLICIES") {
+        Ok(json) => serde_json::from_str(&json).map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("invalid OXCRAWL_SITE_POLICIES: {e}"),
+            )
+        })?,
+        Err(std::env::VarError::NotPresent) => Vec::new(),
+        Err(e) => return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, e)),
+    };
+    for site in &sites {
+        crawl4rs_core::origin(&site.url_prefix)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    }
+    Ok(sites)
+}
+
+fn approved_sources_from_env() -> std::io::Result<Option<Arc<ApprovedSources>>> {
+    read_approved_sources(
+        std::env::var("OXCRAWL_APPROVED_SOURCES_REQUIRED"),
+        std::env::var("OXCRAWL_APPROVED_SOURCES"),
+    )
+}
+
+fn read_approved_sources(
+    required: Result<String, std::env::VarError>,
+    manifest: Result<String, std::env::VarError>,
+) -> std::io::Result<Option<Arc<ApprovedSources>>> {
+    use std::env::VarError;
+    use std::io::{Error, ErrorKind::InvalidInput};
+
+    let required = match required.as_deref() {
+        Ok("1") => true,
+        Ok("0") | Err(VarError::NotPresent) => false,
+        _ => {
+            return Err(Error::new(
+                InvalidInput,
+                "OXCRAWL_APPROVED_SOURCES_REQUIRED must be 0 or 1",
+            ));
+        }
+    };
+    match manifest {
+        Ok(json) => ApprovedSources::from_json(&json)
+            .map(|sources| Some(Arc::new(sources)))
+            .map_err(|error| {
+                Error::new(
+                    InvalidInput,
+                    format!("invalid OXCRAWL_APPROVED_SOURCES: {error}"),
+                )
+            }),
+        Err(VarError::NotPresent) if !required => Ok(None),
+        Err(VarError::NotPresent) => Err(Error::new(
+            InvalidInput,
+            "OXCRAWL_APPROVED_SOURCES is required by OXCRAWL_APPROVED_SOURCES_REQUIRED=1",
+        )),
+        Err(VarError::NotUnicode(_)) => Err(Error::new(
+            InvalidInput,
+            "OXCRAWL_APPROVED_SOURCES must be UTF-8",
+        )),
+    }
+}
+
+#[cfg(test)]
+mod approved_sources_tests {
+    use super::*;
+    use std::env::VarError;
+
+    #[test]
+    fn required_approved_sources_fail_closed_on_missing_or_invalid_configuration() {
+        let missing = || Err(VarError::NotPresent);
+        let required = || Ok("1".into());
+        assert!(
+            read_approved_sources(missing(), missing())
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            read_approved_sources(Ok("0".into()), missing())
+                .unwrap()
+                .is_none()
+        );
+        let error = read_approved_sources(required(), missing()).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("is required"));
+        assert!(read_approved_sources(Ok("true".into()), Ok("{}".into())).is_err());
+        for manifest in [
+            "",
+            "null",
+            "{}{}",
+            r#"{"https://publisher.example/data":"review-1","https://publisher.example/data":"review-2"}"#,
+            r#"{"https://publisher.example/data":"review-1","https://PUBLISHER.example/data":"review-2"}"#,
+            r#"{"https://publisher.example/data":{"review":"review-1","fields":{"count":"number","\u0063ount":"boolean"}}}"#,
+        ] {
+            assert!(
+                read_approved_sources(required(), Ok(manifest.into())).is_err(),
+                "{manifest}"
+            );
+        }
+
+        let url = "https://publisher.example/data";
+        let empty = read_approved_sources(required(), Ok("{}".into()))
+            .unwrap()
+            .unwrap();
+        assert!(empty.validate_policy_origin(url).is_err());
+        let manifest = r#"{"https://publisher.example/data":{"review":"review-1","fields":{"count":"number"}}}"#;
+        let sources = read_approved_sources(required(), Ok(manifest.into()))
+            .unwrap()
+            .unwrap();
+        assert!(sources.validate_policy_origin(url).is_ok());
     }
 }
 

@@ -1049,6 +1049,7 @@ struct AuthorizedRequest {
     result: Result<(NetworkLease, Option<SignedBrowserRequest>), CrawlError>,
 }
 struct PausedDocument {
+    require_complete: bool,
     session: String,
     request: String,
     url: String,
@@ -1181,7 +1182,8 @@ impl PolicySocket {
         if self.recent_policy_commands.len() == 64 {
             self.recent_policy_commands.pop_front();
         }
-        self.recent_policy_commands.push_back((id, method, optional));
+        self.recent_policy_commands
+            .push_back((id, method, optional));
     }
     async fn command_id(
         &mut self,
@@ -1286,7 +1288,7 @@ async fn read_cdp(socket: &mut PolicySocket) -> Result<Value, CrawlError> {
             Message::Binary(b) => String::from_utf8_lossy(&b).into_owned(),
             _ => continue,
         };
-            let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        let mut value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
         let method = value["method"].as_str().unwrap_or("");
         let session = value["sessionId"].as_str().unwrap_or("").to_string();
         let p = &value["params"];
@@ -1522,11 +1524,50 @@ async fn read_cdp(socket: &mut PolicySocket) -> Result<Value, CrawlError> {
                         continue;
                     }
                     socket.leases.clear();
+                    if !content_allowed {
+                        return Err(CrawlError::PolicyDenied(
+                            "browser response denied by content policy".into(),
+                        ));
+                    }
                     return Err(CrawlError::Other(
                         "browser access challenge or denial".into(),
                     ));
                 }
-                if p["resourceType"].as_str() == Some("Document") && (200..300).contains(&status) {
+                let resource_type = p["resourceType"].as_str();
+                let require_complete = policy.0.requires_complete_document_inspection()
+                    && matches!(resource_type, Some("Document" | "Fetch" | "XHR"));
+                if require_complete
+                    && (matches!(status, 206 | 304)
+                        || headers
+                            .iter()
+                            .any(|(name, _)| name.eq_ignore_ascii_case("content-range")))
+                {
+                    socket
+                        .command(
+                            &session,
+                            "Fetch.failRequest",
+                            json!({"requestId":request,"errorReason":"BlockedByClient"}),
+                        )
+                        .await?;
+                    socket.leases.clear();
+                    return Err(CrawlError::PolicyDenied(
+                        "incomplete browser response prevents TDM metadata verification".into(),
+                    ));
+                }
+                let has_body = status >= 200
+                    && !matches!(status, 204 | 205 | 304)
+                    && p["request"]["method"].as_str() != Some("HEAD")
+                    && !(matches!(status, 301 | 302 | 303 | 307 | 308)
+                        && headers
+                            .iter()
+                            .any(|(name, _)| name.eq_ignore_ascii_case("location")));
+                if has_body
+                    && (require_complete
+                        || (resource_type == Some("Document") && (200..300).contains(&status)))
+                {
+                    if socket.bodies.len() >= 128 {
+                        return Err(CrawlError::fetch("browser response capacity exhausted"));
+                    }
                     let id = socket
                         .command_id(
                             &session,
@@ -1534,12 +1575,10 @@ async fn read_cdp(socket: &mut PolicySocket) -> Result<Value, CrawlError> {
                             json!({"requestId":request}),
                         )
                         .await?;
-                    if socket.bodies.len() >= 128 {
-                        return Err(CrawlError::fetch("browser response capacity exhausted"));
-                    }
                     socket.bodies.insert(
                         id,
                         PausedDocument {
+                            require_complete,
                             session,
                             request,
                             url,
@@ -1748,14 +1787,39 @@ async fn read_cdp(socket: &mut PolicySocket) -> Result<Value, CrawlError> {
                     "cannot inspect browser document before execution".into(),
                 ));
             }
-            let body = value["result"]["body"].as_str().unwrap_or("");
-            let bytes = if value["result"]["base64Encoded"].as_bool() == Some(true) {
-                base64::engine::general_purpose::STANDARD
-                    .decode(body)
-                    .map_err(|_| CrawlError::Other("invalid browser document encoding".into()))?
-            } else {
-                body.as_bytes().to_vec()
+            let encoded = value["result"]["base64Encoded"].as_bool() == Some(true);
+            let Value::String(body) = value["result"]["body"].take() else {
+                return Err(CrawlError::Other(
+                    "cannot inspect missing browser document body".into(),
+                ));
             };
+            if document.require_complete {
+                let max_body = crawl4rs_core::MAX_BODY_BYTES;
+                let max_message_body = if encoded {
+                    max_body.div_ceil(3) * 4
+                } else {
+                    max_body
+                };
+                if body.len() > max_message_body {
+                    return Err(CrawlError::PolicyDenied(
+                        "browser response exceeds TDM inspection size limit".into(),
+                    ));
+                }
+            }
+            let bytes = if encoded {
+                crawl4rs_core::run_cpu(move || {
+                    base64::engine::general_purpose::STANDARD.decode(body)
+                })
+                .await
+                .map_err(|_| CrawlError::Other("invalid browser document encoding".into()))?
+            } else {
+                body.into_bytes()
+            };
+            if document.require_complete && bytes.len() > crawl4rs_core::MAX_BODY_BYTES {
+                return Err(CrawlError::PolicyDenied(
+                    "browser response exceeds TDM inspection size limit".into(),
+                ));
+            }
             if let Some(policy) = &socket.policy {
                 policy
                     .0
@@ -1776,6 +1840,31 @@ async fn read_cdp(socket: &mut PolicySocket) -> Result<Value, CrawlError> {
                 return Err(CrawlError::Other(
                     "browser challenge blocked before script execution".into(),
                 ));
+            }
+            if let Some(policy) = &socket.policy
+                && let Err(error) = policy
+                    .0
+                    .check_document(
+                        FetchedPage {
+                            final_url: document.url,
+                            status: document.status,
+                            headers: document.headers,
+                            body: bytes,
+                            ..Default::default()
+                        },
+                        !encoded,
+                    )
+                    .await
+            {
+                socket
+                    .command(
+                        &document.session,
+                        "Fetch.failRequest",
+                        json!({"requestId":document.request,"errorReason":"BlockedByClient"}),
+                    )
+                    .await?;
+                socket.leases.clear();
+                return Err(error);
             }
             socket
                 .command(
@@ -2261,15 +2350,23 @@ mod policy_tests {
                 assert_eq!(setup["params"]["runImmediately"], true);
             }
             server
-                .send(Message::Text(json!({"id":setup["id"],"result":{}}).to_string().into()))
+                .send(Message::Text(
+                    json!({"id":setup["id"],"result":{}}).to_string().into(),
+                ))
                 .await
                 .unwrap();
         }
         let fetch = command(&mut server).await;
         assert_eq!(fetch["method"], "Fetch.enable");
-        assert!(timeout(Duration::from_millis(20), server.next()).await.is_err());
+        assert!(
+            timeout(Duration::from_millis(20), server.next())
+                .await
+                .is_err()
+        );
         server
-            .send(Message::Text(json!({"id":fetch["id"],"result":{}}).to_string().into()))
+            .send(Message::Text(
+                json!({"id":fetch["id"],"result":{}}).to_string().into(),
+            ))
             .await
             .unwrap();
         assert_eq!(
@@ -2616,7 +2713,9 @@ mod policy_tests {
     }
     #[tokio::test]
     async fn unavailable_signature_or_budget_blocks_the_request_and_preserves_other_documents() {
-        for (budget_unavailable, subresource) in [(false, true), (false, false), (true, true), (true, false)] {
+        for (budget_unavailable, subresource) in
+            [(false, true), (false, false), (true, true), (true, false)]
+        {
             let (mut socket, mut server) = fixture(false).await;
             let reason = if budget_unavailable {
                 CrawlError::OriginBudgetUnavailable
@@ -2624,22 +2723,35 @@ mod policy_tests {
                 CrawlError::Signing("regional signer returned HTTP 403".into())
             };
             let detail = reason.to_string();
-            socket.tx.send(AuthorizedRequest {
-                session: "main".into(),
-                request: "denied".into(),
-                network: "denied".into(),
-                url: "https://example.com/asset".into(),
-                subresource,
-                document_frame: None,
-                result: Err(reason),
-            }).await.unwrap();
+            socket
+                .tx
+                .send(AuthorizedRequest {
+                    session: "main".into(),
+                    request: "denied".into(),
+                    network: "denied".into(),
+                    url: "https://example.com/asset".into(),
+                    subresource,
+                    document_frame: None,
+                    result: Err(reason),
+                })
+                .await
+                .unwrap();
             let read = tokio::spawn(async move { read_cdp(&mut socket).await });
             assert_eq!(command(&mut server).await["method"], "Fetch.failRequest");
             if subresource {
-                server.send(Message::Text(json!({"method":"done"}).to_string().into())).await.unwrap();
+                server
+                    .send(Message::Text(json!({"method":"done"}).to_string().into()))
+                    .await
+                    .unwrap();
                 assert_eq!(read.await.unwrap().unwrap()["method"], "done");
             } else {
-                assert!(read.await.unwrap().unwrap_err().to_string().contains(&detail));
+                assert!(
+                    read.await
+                        .unwrap()
+                        .unwrap_err()
+                        .to_string()
+                        .contains(&detail)
+                );
             }
         }
     }
@@ -2882,6 +2994,53 @@ mod policy_tests {
         server.send(Message::Text(json!({"id":inspect["id"],"result":{"body":"<html><title>Just a moment...</title><body>Checking your browser</body></html>","base64Encoded":false}}).to_string().into())).await.unwrap();
         assert_eq!(command(&mut server).await["method"], "Fetch.failRequest");
         assert!(read.await.unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn reserved_tdm_document_is_blocked_before_browser_execution() {
+        struct Mining;
+        #[async_trait]
+        impl NetworkPolicy for Mining {
+            async fn before(&self, _: &str) -> Result<NetworkLease, CrawlError> {
+                unreachable!("fixture starts with a paused response")
+            }
+            fn after(&self, _: &str, _: u16, _: &[(String, String)], _: &[u8]) {}
+            async fn check_document(
+                &self,
+                page: FetchedPage,
+                already_utf8: bool,
+            ) -> Result<(), CrawlError> {
+                crawl4rs_core::ContentPurpose::AiInput
+                    .check_tdm_document(page, already_utf8)
+                    .await
+                    .map(drop)
+            }
+        }
+        let (mut socket, mut server) = fixture(false).await;
+        socket.policy = Some(SharedNetworkPolicy(Arc::new(Mining)));
+        let read = tokio::spawn(async move { read_cdp(&mut socket).await });
+        let mut event = paused("reserved");
+        event["params"]["responseStatusCode"] = json!(200);
+        event["params"]["resourceType"] = json!("Document");
+        server
+            .send(Message::Text(event.to_string().into()))
+            .await
+            .unwrap();
+        let inspect = command(&mut server).await;
+        assert_eq!(inspect["method"], "Fetch.getResponseBody");
+        let reply = json!({
+            "id": inspect["id"],
+            "result": {"body": "<html><head><meta name='tdm-reservation' content='1'></head></html>"}
+        });
+        server
+            .send(Message::Text(reply.to_string().into()))
+            .await
+            .unwrap();
+        assert_eq!(command(&mut server).await["method"], "Fetch.failRequest");
+        assert!(matches!(
+            read.await.unwrap(),
+            Err(CrawlError::PolicyDenied(_))
+        ));
     }
     #[tokio::test]
     async fn failed_response_releases_host_lease_without_authorizing_a_second_send() {

@@ -681,6 +681,8 @@ mod tests {
             reason: "publisher retention".into(),
             sources: vec![],
             checked_at: 0,
+            extracted_expires_at: None,
+            approval_expires_at: None,
             purpose: crawl4rs::ContentPurpose::Collection,
             saving_mode: crawl4rs::SavingMode::Reference,
             signals: Default::default(),

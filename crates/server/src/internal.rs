@@ -4,8 +4,8 @@ use crate::service::{AdmitOutcome, CrawlService, FetchOutcome, LEGACY_OUTPUT_BYT
 use async_trait::async_trait;
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, FromRef, Path, Query, State};
-use axum::http::{Request, StatusCode};
-use axum::middleware::{Next, from_fn_with_state};
+use axum::http::{HeaderValue, Request, StatusCode, header::CACHE_CONTROL};
+use axum::middleware::{Next, from_fn, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
@@ -21,6 +21,7 @@ use futures_util::stream::unfold;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::Duration;
+use subtle::ConstantTimeEq;
 
 #[async_trait]
 pub trait TenantUsage: Send + Sync {
@@ -32,15 +33,21 @@ pub struct WorkerState {
     pub service: Arc<CrawlService>,
     pub llm: Arc<dyn LlmClient>,
     pub token: Option<String>,
+    pub audit_read_token: Option<String>,
     pub usage: Option<Arc<dyn TenantUsage>>,
 }
 
 pub fn router(state: WorkerState) -> Router {
     let state = Arc::new(state);
-    Router::new()
+    let api = Router::new()
         .route("/health", get(health))
         .route("/ready", get(ready))
         .route("/internal/io", get(io_report))
+        .route("/internal/source-policy", get(source_policy_report))
+        .route(
+            "/internal/source-policy/admission",
+            post(source_admission_preflight),
+        )
         .route("/internal/signing", get(signing_key_document))
         .route("/internal/publishers", post(publisher_command))
         .route(
@@ -74,8 +81,24 @@ pub fn router(state: WorkerState) -> Router {
         .route("/internal/map", post(map_links))
         .route("/internal/parse", post(parse_document))
         .route("/internal/preview", post(preview_crawl))
-        .layer(from_fn_with_state(Arc::clone(&state), authorize))
-        .with_state(state)
+        .layer(from_fn_with_state(Arc::clone(&state), authorize));
+    let api = if state.service.approved_source_mode() {
+        api.layer(from_fn(no_store_internal))
+    } else {
+        api
+    };
+    api.with_state(state)
+}
+
+async fn no_store_internal(request: Request<Body>, next: Next) -> Response {
+    let internal = request.uri().path().starts_with("/internal/");
+    let mut response = next.run(request).await;
+    if internal {
+        response
+            .headers_mut()
+            .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    response
 }
 
 pub async fn serve(
@@ -93,13 +116,13 @@ pub async fn serve(
 }
 
 #[derive(Clone)]
-struct PublicSigningService(Arc<CrawlService>);
-impl FromRef<Arc<WorkerState>> for PublicSigningService {
+struct CrawlServiceState(Arc<CrawlService>);
+impl FromRef<Arc<WorkerState>> for CrawlServiceState {
     fn from_ref(state: &Arc<WorkerState>) -> Self {
         Self(Arc::clone(&state.service))
     }
 }
-impl FromRef<Arc<CrawlService>> for PublicSigningService {
+impl FromRef<Arc<CrawlService>> for CrawlServiceState {
     fn from_ref(service: &Arc<CrawlService>) -> Self {
         Self(Arc::clone(service))
     }
@@ -249,6 +272,7 @@ fn fetch_router(service: Arc<CrawlService>) -> Router {
         .route("/health", get(health))
         .route("/ready", get(fetch_ready))
         .route("/health/io", get(fetch_io_report))
+        .route("/internal/source-policy", get(source_policy_report))
         .route("/public/signing/origins", get(public_signing_origins))
         .route("/public/signing/records", get(public_signing_records))
         .route("/internal/signing/board", get(fetch_signing_board))
@@ -263,6 +287,58 @@ fn fetch_router(service: Arc<CrawlService>) -> Router {
 
 async fn fetch_io_report(State(service): State<Arc<CrawlService>>) -> Json<serde_json::Value> {
     Json(service.crawler.io_report())
+}
+
+async fn source_policy_report(
+    State(state): State<CrawlServiceState>,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    let mut tokens = headers.get_all("x-internal-token").iter();
+    let presented = tokens.next().and_then(|value| value.to_str().ok());
+    if tokens.next().is_some() {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    match state.0.source_policy_report(presented) {
+        Some(report) => (
+            [(axum::http::header::CACHE_CONTROL, "no-store")],
+            Json(report),
+        )
+            .into_response(),
+        None => StatusCode::UNAUTHORIZED.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SourceAdmissionRequest {
+    urls: Vec<String>,
+    #[serde(default)]
+    content_purpose: crawl4rs_core::ContentPurpose,
+}
+
+async fn source_admission_preflight(
+    State(state): State<Arc<WorkerState>>,
+    Json(request): Json<SourceAdmissionRequest>,
+) -> Response {
+    if request.urls.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            [("x-oxcrawl-source-preflight", "empty-urls")],
+        )
+            .into_response();
+    }
+    if request.urls.len() > crate::service::MAX_CRAWL_PAGES {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let pipeline = state.service.crawler.pipeline();
+    if request.urls.iter().any(|url| {
+        pipeline
+            .validate_approved_source(url, request.content_purpose)
+            .is_err()
+    }) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    StatusCode::NO_CONTENT.into_response()
 }
 
 async fn health() -> Json<serde_json::Value> {
@@ -295,7 +371,7 @@ struct BoardQuery {
     limit: Option<u32>,
 }
 async fn public_signing_origins(
-    State(state): State<PublicSigningService>,
+    State(state): State<CrawlServiceState>,
     Query(query): Query<PublicOriginsQuery>,
 ) -> Response {
     static SLOTS: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
@@ -338,7 +414,7 @@ fn archive_query_rejected(raw: &str) -> bool {
 }
 
 async fn public_signing_records(
-    State(state): State<PublicSigningService>,
+    State(state): State<CrawlServiceState>,
     Query(query): Query<BoardQuery>,
 ) -> Response {
     if matches!(query.archive.as_str(), "1" | "true") {
@@ -400,17 +476,33 @@ async fn departure_board(service: &CrawlService, signed: bool) -> Response {
         "public, max-age=1"
     };
     if service.frontier.is_distributed() {
-        return match tokio::time::timeout(
+        let shared = tokio::time::timeout(
             Duration::from_secs(2),
             service.jobs.recent_departure_board(signed),
         )
-        .await
-        {
-            Ok(Ok(board)) => {
-                ([(axum::http::header::CACHE_CONTROL, cache)], Json(board)).into_response()
+        .await;
+        match shared {
+            Ok(Ok(board))
+                if signed
+                    || board["entries"]
+                        .as_array()
+                        .is_some_and(|entries| !entries.is_empty()) =>
+            {
+                return ([(CACHE_CONTROL, cache)], Json(board)).into_response();
             }
-            _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-        };
+            _ if signed => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+            _ => {}
+        }
+        let archive = tokio::time::timeout(
+            Duration::from_secs(2),
+            service.jobs.public_recent_archive("", "", 32),
+        )
+        .await;
+        if let Ok(Ok(archive)) = archive
+            && let Some(board) = crate::departure_board::archived_board(archive)
+        {
+            return ([(CACHE_CONTROL, cache)], Json(board)).into_response();
+        }
     }
     let board = if signed {
         service.board.signed_json()
@@ -471,7 +563,7 @@ async fn search_request_audits(
     )
     .await
     {
-        Ok(Ok(result)) => Json(result).into_response(),
+        Ok(Ok(result)) => ([(CACHE_CONTROL, "no-store")], Json(result)).into_response(),
         _ => StatusCode::BAD_REQUEST.into_response(),
     }
 }
@@ -483,11 +575,14 @@ struct PublicSigningLookup {
 }
 
 async fn public_signing_lookup(
-    State(state): State<PublicSigningService>,
+    State(state): State<CrawlServiceState>,
     Json(query): Json<PublicSigningLookup>,
 ) -> Response {
     if query.digest.len() != 64
-        || !query.digest.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        || !query
+            .digest
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
     {
         return StatusCode::BAD_REQUEST.into_response();
     }
@@ -516,7 +611,7 @@ struct PublicProofQuery {
     created: u64,
 }
 async fn public_signing_proof(
-    State(state): State<PublicSigningService>,
+    State(state): State<CrawlServiceState>,
     Path(id): Path<String>,
     Query(query): Query<PublicProofQuery>,
 ) -> Response {
@@ -586,18 +681,632 @@ mod readiness_tests {
     use crawl4rs_control::{DirBlob, MemoryFrontier, PostgresJobs};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    #[test]
+    fn standalone_model_input_requires_success_and_an_ai_input_policy() {
+        use crawl4rs_core::{ContentPurpose, ContentQuality, PolicyDecision, SavingMode};
+
+        let mut result = CrawlResult::failure("https://example.test/", "");
+        result.markdown.raw = "publisher text".into();
+        result.status_code = Some(200);
+        assert!(model_input_markdown(std::slice::from_ref(&result)).is_none());
+        result.policy = Some(PolicyDecision {
+            allowed: true,
+            reason: "fixture".into(),
+            sources: vec![],
+            checked_at: 0,
+            purpose: ContentPurpose::AiInput,
+            approval_expires_at: None,
+            extracted_expires_at: None,
+            saving_mode: SavingMode::Full,
+            signals: Default::default(),
+        });
+        assert!(model_input_markdown(std::slice::from_ref(&result)).is_none());
+        result.success = true;
+        assert!(model_input_markdown(std::slice::from_ref(&result)).is_none());
+        result.content_quality = Some(ContentQuality::default());
+        assert_eq!(
+            model_input_markdown(std::slice::from_ref(&result)),
+            Some("publisher text")
+        );
+        result.policy.as_mut().unwrap().purpose = ContentPurpose::Collection;
+        assert!(model_input_markdown(std::slice::from_ref(&result)).is_none());
+        result.policy.as_mut().unwrap().purpose = ContentPurpose::AiInput;
+        result.policy.as_mut().unwrap().saving_mode = SavingMode::Reference;
+        assert!(model_input_markdown(std::slice::from_ref(&result)).is_none());
+        result.policy.as_mut().unwrap().saving_mode = SavingMode::Full;
+        result.content_quality = Some(ContentQuality {
+            truncated: true,
+            ..Default::default()
+        });
+        assert!(model_input_markdown(&[result]).is_none());
+    }
+
     async fn request(addr: std::net::SocketAddr, path: &str) -> String {
+        request_with_headers(addr, path, "").await
+    }
+
+    async fn request_with_headers(addr: std::net::SocketAddr, path: &str, headers: &str) -> String {
         let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
         stream
             .write_all(
-                format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-                    .as_bytes(),
+                format!(
+                    "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n{headers}\r\n"
+                )
+                .as_bytes(),
             )
             .await
             .unwrap();
         let mut response = String::new();
         stream.read_to_string(&mut response).await.unwrap();
         response
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated local TiKV; uses OXCRAWL_TEST_TIKV_PD"]
+    async fn approved_projection_survives_the_queue_and_expires_at_the_results_api() {
+        use crate::service::AdmitOutcome;
+        use crawl4rs::{CrawlerRunConfig, FetchMode, FetchRequest, FetchedPage, Fetcher};
+        use crawl4rs_control::{
+            ClusterContract, Frontier, JobStore, TikvStore, partition_of, unix_ms,
+        };
+        use serde_json::{Value, json};
+        use std::sync::Mutex;
+
+        const GOOD: &str = "https://93.184.215.14/approved";
+        const REDIRECT: &str = "https://93.184.215.14/redirect";
+        const CHANGED: &str = "https://93.184.215.14/changed";
+        const UNAPPROVED: &str = "https://93.184.215.14/unapproved";
+        const PRIVATE: &str = "discarded-fixture-value";
+
+        #[derive(Default)]
+        struct Publisher(Mutex<Vec<String>>);
+
+        #[async_trait::async_trait]
+        impl Fetcher for Publisher {
+            async fn fetch(
+                &self,
+                request: FetchRequest,
+            ) -> Result<FetchedPage, crawl4rs::CrawlError> {
+                assert!(request.public_only && !request.follow_redirects);
+                assert_eq!(request.identity_body_limit, Some(1024 * 1024));
+                assert!(
+                    request
+                        .headers
+                        .iter()
+                        .any(|(name, value)| { name == "accept-encoding" && value == "identity" })
+                );
+                self.0.lock().unwrap().push(request.url.clone());
+                let (status, headers, body) = if request.url == REDIRECT {
+                    (
+                        302,
+                        vec![("location".into(), UNAPPROVED.into())],
+                        String::new(),
+                    )
+                } else {
+                    let count = match request.url.as_str() {
+                        GOOD => json!(15),
+                        CHANGED => json!("15"),
+                        _ => panic!("unexpected content request"),
+                    };
+                    (
+                        200,
+                        vec![("content-type".into(), "application/json".into())],
+                        json!({"count":count, "ignored":{"metadata":PRIVATE}}).to_string(),
+                    )
+                };
+                Ok(FetchedPage {
+                    final_url: request.url,
+                    status,
+                    headers,
+                    body: body.into_bytes(),
+                    ..Default::default()
+                })
+            }
+        }
+
+        let pd = std::env::var("OXCRAWL_TEST_TIKV_PD").expect("isolated PD endpoint");
+        assert!(pd.starts_with("127.0.0.1:"));
+        let contract = ClusterContract::new("ap-northeast-1".into(), 256).unwrap();
+        let store = Arc::new(TikvStore::connect_regional(&pd, contract).await.unwrap());
+        let directory = tempfile::tempdir().unwrap();
+        let publisher = Arc::new(Publisher::default());
+        let mut pipeline = crate::tests::pipeline();
+        pipeline.http = publisher.clone();
+        let fields = json!({"review":"fixture", "retention_secs":8, "fields":{
+            "count":{"integer_range":{"min":0,"max":100}}
+        }});
+        let manifest = json!({(GOOD):fields, (REDIRECT):"redirect-fixture", (CHANGED):fields});
+        pipeline.approved_sources = Some(Arc::new(
+            crawl4rs::ApprovedSources::from_json(&manifest.to_string()).unwrap(),
+        ));
+        let service = Arc::new(CrawlService::new(
+            Arc::new(Crawler::from_pipeline(pipeline)),
+            store.clone(),
+            Arc::new(DirBlob::open(directory.path().join("objects")).unwrap()),
+            store.clone(),
+            WorkerRole::Http,
+            None,
+        ));
+        let state = WorkerState {
+            service: service.clone(),
+            llm: Arc::new(crawl4rs::DisabledLlm),
+            token: Some("fixture-token".into()),
+            audit_read_token: None,
+            usage: None,
+        };
+        let (address, stop, server) = start_http_fixture(router(state), Duration::from_secs(2));
+        let tenant = "projection-lifecycle-fixture";
+        let AdmitOutcome::Created { crawl_id } = service
+            .batch_scrape(
+                tenant,
+                [GOOD, REDIRECT, CHANGED]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+                CrawlerRunConfig {
+                    fetch_mode: FetchMode::Http,
+                    ..Default::default()
+                },
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("new crawl expected")
+        };
+        let partitions = store.claim("projection-fixture", "http").await.unwrap();
+        let partition = partition_of("93.184.215.14");
+        assert!(partitions.contains(&partition));
+        tokio::time::timeout(Duration::from_secs(6), async {
+            while service.header(&crawl_id).await.unwrap().unwrap().status == "running" {
+                if !service.drain_once(&[partition], "http").await {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
+        })
+        .await
+        .expect("queued pages did not finish");
+        assert_eq!(
+            service.header(&crawl_id).await.unwrap().unwrap().status,
+            "done"
+        );
+        let mut calls = publisher.0.lock().unwrap().clone();
+        calls.sort_unstable();
+        assert_eq!(calls, [GOOD, CHANGED, REDIRECT]);
+        let path = format!("/internal/crawls/{crawl_id}/pages");
+        let read = || async {
+            let response =
+                request_with_headers(address, &path, "x-internal-token: fixture-token\r\n").await;
+            assert!(response.starts_with("HTTP/1.1 200"));
+            assert!(response.contains("\r\ncache-control: no-store\r\n"));
+            assert!(!response.contains(PRIVATE) && !response.contains(UNAPPROVED));
+            let body: Value =
+                serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+            body["pages"].as_array().unwrap().clone()
+        };
+        let pages = read().await;
+        assert_eq!(pages.len(), 3);
+        let approved = pages
+            .iter()
+            .find(|page| page["body"]["card"]["url"] == GOOD)
+            .unwrap();
+        assert_eq!(approved["body"]["extracted"], json!({"count":15}));
+        assert_eq!(approved["body"]["card"]["success"], true);
+        for page in &pages {
+            assert_eq!(page["body"]["artifacts"], json!([]));
+            if page["body"]["card"]["url"] != GOOD {
+                assert_eq!(page["body"]["card"]["success"], false);
+                assert!(page["body"]["extracted"].is_null());
+            }
+        }
+        assert_eq!(
+            std::fs::read_dir(directory.path().join("objects"))
+                .unwrap()
+                .count(),
+            0
+        );
+
+        let expiry = approved["body"]["policy"]["extracted_expires_at"]
+            .as_u64()
+            .unwrap();
+        let seq = approved["seq"].as_i64().unwrap();
+        tokio::time::sleep(Duration::from_millis(
+            (expiry * 1000).saturating_sub(unix_ms()),
+        ))
+        .await;
+        let expired = read().await;
+        let hidden = expired.iter().find(|page| page["seq"] == seq).unwrap();
+        assert!(hidden["body"].get("extracted").is_none());
+        store.set_status(&crawl_id, "purging").await.unwrap();
+        let stored = store.list_pages_for_purge(&crawl_id, 0, 3).await.unwrap();
+        let approved = stored.iter().find(|page| page.seq == seq).unwrap();
+        assert_eq!(approved.body["extracted"], json!({"count": 15}));
+
+        let (stop_cleanup, shutdown) = tokio::sync::watch::channel(false);
+        let cleanup = tokio::spawn(async move { service.expire_projections(shutdown).await });
+        let sweep = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let stored = store.list_pages_for_purge(&crawl_id, 0, 3).await.unwrap();
+                let approved = stored.iter().find(|page| page.seq == seq).unwrap();
+                if approved.body.get("extracted").is_none() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        stop_cleanup.send(true).unwrap();
+        cleanup.await.unwrap();
+        sweep.expect("the automatic cleanup loop did not remove expired fields from TiKV");
+        for page in store.list_pages_for_purge(&crawl_id, 0, 3).await.unwrap() {
+            assert!(page.body["extracted"].is_null());
+            assert!(!page.body.to_string().contains(PRIVATE));
+        }
+        assert_eq!(store.purge_expired_projections().await.unwrap(), 0);
+        stop.send(true).unwrap();
+        finish_http_fixture(server).await;
+    }
+
+    #[tokio::test]
+    async fn source_policy_report_requires_a_token_on_admit_and_fetch() {
+        use crawl4rs_control::JobStore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let jobs = Arc::new(PostgresJobs::test_fixture().await);
+        let manifest = r#"{
+            "https://publisher.example/api":{"review":"review-private","fields":{"count":"number"}},
+            "https://publisher.example/expired":{"review":"old-review","expires_at":1,"fields":{"count":"number"}},
+            "https://publisher.example/private/metrics":"blocked-review",
+            "https://publisher.example/private-metrics":"allowed-neighbor"
+        }"#;
+        let mut pipeline = crate::tests::pipeline();
+        pipeline.approved_sources = Some(Arc::new(
+            crawl4rs_core::ApprovedSources::from_json(manifest).unwrap(),
+        ));
+        pipeline.site_policies = Arc::new(vec![crawl4rs_core::SitePolicy {
+            url_prefix: "https://publisher.example/private".into(),
+            prohibited: true,
+            ..Default::default()
+        }]);
+        let fingerprint = pipeline.approved_policy_fingerprint().unwrap();
+        let service = Arc::new(CrawlService::new(
+            Arc::new(Crawler::from_pipeline(pipeline)),
+            jobs.clone(),
+            Arc::new(DirBlob::open(dir.path().join("objects")).unwrap()),
+            Arc::new(MemoryFrontier::new()),
+            WorkerRole::Http,
+            None,
+        ));
+        let tenant = "operator-site-policy-preflight";
+        let denied = service
+            .crawl(
+                tenant,
+                "https://publisher.example/private/metrics".into(),
+                crawl4rs::CrawlerRunConfig {
+                    fetch_mode: crawl4rs::FetchMode::Http,
+                    ..Default::default()
+                },
+                Some("blocked-seed".into()),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            denied,
+            "policy denied: site policy prohibits automated collection"
+        );
+        assert!(jobs.list_for_tenant(tenant, 1).await.unwrap().is_empty());
+        service.set_board_token(Some("test-token".into()));
+        let admit = router(WorkerState {
+            service: service.clone(),
+            llm: Arc::new(crawl4rs_core::DisabledLlm),
+            token: Some("test-token".into()),
+            audit_read_token: None,
+            usage: None,
+        });
+        let (admit, stop_admit, admit_server) = start_http_fixture(admit, Duration::from_secs(2));
+        let (fetch, stop_fetch, fetch_server) =
+            start_http_fixture(fetch_router(service.clone()), Duration::from_secs(2));
+        let path = "/internal/source-policy";
+        let authorized = "x-internal-token: test-token\r\n";
+        for address in [admit, fetch] {
+            for headers in [
+                "",
+                "x-internal-token: wrong\r\n",
+                "x-internal-token: test-token\r\nx-internal-token: wrong\r\n",
+            ] {
+                let response = request_with_headers(address, path, headers).await;
+                assert!(response.starts_with("HTTP/1.1 401"));
+                assert!(!response.contains(&fingerprint));
+            }
+            let response = request_with_headers(address, path, authorized).await;
+            assert!(response.starts_with("HTTP/1.1 200"));
+            assert!(response.contains("cache-control: no-store"));
+            let body: serde_json::Value =
+                serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+            assert_eq!(
+                body,
+                serde_json::json!({"mode":"approved_sources","fingerprint":fingerprint})
+            );
+        }
+        let expected_binding = format!("x-oxcrawl-source-policy: {fingerprint}\r\n");
+        for path in [
+            "/internal/crawl",
+            "/internal/crawls",
+            "/internal/batch/scrape",
+            "/internal/pages",
+        ] {
+            for (headers, status) in [
+                (authorized.to_owned(), 412),
+                (
+                    format!(
+                        "{authorized}x-oxcrawl-source-policy: {}\r\n",
+                        "0".repeat(64)
+                    ),
+                    412,
+                ),
+                (format!("{authorized}{expected_binding}"), 400),
+                (
+                    format!("{authorized}{expected_binding}{expected_binding}"),
+                    412,
+                ),
+                (format!("{authorized}{authorized}{expected_binding}"), 401),
+            ] {
+                let mut stream = tokio::net::TcpStream::connect(admit).await.unwrap();
+                stream.write_all(format!(
+                    "POST {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n{headers}Content-Type: application/json\r\nContent-Length: 1\r\n\r\n{{"
+                ).as_bytes()).await.unwrap();
+                let mut response = String::new();
+                tokio::time::timeout(Duration::from_secs(2), stream.read_to_string(&mut response))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(
+                    response.starts_with(&format!("HTTP/1.1 {status}")),
+                    "{path}: {response}"
+                );
+                assert!(response.contains("cache-control: no-store"));
+            }
+        }
+        let wire =
+            crawl4rs_wire::WorkerClient::new(format!("http://{admit}"), Some("test-token".into()))
+                .with_source_policy(fingerprint.clone())
+                .unwrap();
+        let denied = wire
+            .crawl(
+                tenant,
+                "https://publisher.example/private/metrics".into(),
+                crawl4rs::CrawlerRunConfig {
+                    fetch_mode: crawl4rs::FetchMode::Http,
+                    ..Default::default()
+                },
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(denied.contains("site policy prohibits automated collection"));
+        for (urls, purpose, token, binding, status) in [
+            (
+                vec!["https://publisher.example/api"],
+                "collection",
+                authorized,
+                expected_binding.as_str(),
+                204,
+            ),
+            (
+                vec![
+                    "https://publisher.example/api",
+                    "https://publisher.example/unlisted",
+                ],
+                "collection",
+                authorized,
+                expected_binding.as_str(),
+                403,
+            ),
+            (
+                vec!["https://publisher.example/api"],
+                "ai_train",
+                authorized,
+                expected_binding.as_str(),
+                403,
+            ),
+            (
+                vec!["https://publisher.example/expired"],
+                "collection",
+                authorized,
+                expected_binding.as_str(),
+                403,
+            ),
+            (
+                vec![
+                    "https://publisher.example/api",
+                    "https://publisher.example/private/metrics",
+                ],
+                "collection",
+                authorized,
+                expected_binding.as_str(),
+                403,
+            ),
+            (
+                vec!["https://publisher.example/private-metrics"],
+                "collection",
+                authorized,
+                expected_binding.as_str(),
+                204,
+            ),
+            (
+                vec![],
+                "collection",
+                authorized,
+                expected_binding.as_str(),
+                400,
+            ),
+            (
+                vec!["https://publisher.example/api"; 101],
+                "collection",
+                authorized,
+                expected_binding.as_str(),
+                400,
+            ),
+            (
+                vec!["https://publisher.example/api"],
+                "collection",
+                authorized,
+                "",
+                412,
+            ),
+            (
+                vec!["https://publisher.example/api"],
+                "collection",
+                "",
+                expected_binding.as_str(),
+                401,
+            ),
+        ] {
+            let empty_probe = urls.is_empty();
+            let body = serde_json::json!({"urls":urls,"content_purpose":purpose}).to_string();
+            let mut stream = tokio::net::TcpStream::connect(admit).await.unwrap();
+            stream.write_all(format!(
+                "POST /internal/source-policy/admission HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n{token}{binding}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len(),
+            ).as_bytes()).await.unwrap();
+            let mut response = String::new();
+            tokio::time::timeout(Duration::from_secs(2), stream.read_to_string(&mut response))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                response.starts_with(&format!("HTTP/1.1 {status}")),
+                "{response}"
+            );
+            assert!(response.contains("cache-control: no-store"));
+            assert_eq!(
+                response.contains("x-oxcrawl-source-preflight: empty-urls"),
+                empty_probe
+            );
+            assert_eq!(response.split_once("\r\n\r\n").unwrap().1, "");
+        }
+        service.set_board_token(None);
+        for address in [admit, fetch] {
+            assert!(
+                request_with_headers(address, path, authorized)
+                    .await
+                    .starts_with("HTTP/1.1 401")
+            );
+        }
+        stop_admit.send(true).unwrap();
+        stop_fetch.send(true).unwrap();
+        finish_http_fixture(admit_server).await;
+        finish_http_fixture(fetch_server).await;
+    }
+
+    #[tokio::test]
+    async fn approved_source_pool_rejects_standalone_processing_before_reading_json() {
+        let jobs = Arc::new(PostgresJobs::test_fixture().await);
+        let dir = tempfile::tempdir().unwrap();
+        for approved in [true, false] {
+            let mut pipeline = crate::tests::pipeline();
+            if approved {
+                pipeline.approved_sources = Some(Arc::new(
+                    crawl4rs_core::ApprovedSources::from_json("{}").unwrap(),
+                ));
+            }
+            let service = Arc::new(CrawlService::new(
+                Arc::new(Crawler::from_pipeline(pipeline)),
+                jobs.clone(),
+                Arc::new(DirBlob::open(dir.path().join("objects")).unwrap()),
+                Arc::new(MemoryFrontier::new()),
+                WorkerRole::Http,
+                None,
+            ));
+            let state = WorkerState {
+                service: service.clone(),
+                llm: Arc::new(crawl4rs_core::DisabledLlm),
+                token: Some("test-token".into()),
+                audit_read_token: approved.then(|| "test-audit-token".into()),
+                usage: None,
+            };
+            let (addr, stop, server) = start_http_fixture(router(state), Duration::from_secs(2));
+            let expected = if approved {
+                "HTTP/1.1 403"
+            } else {
+                "HTTP/1.1 400"
+            };
+            for path in [
+                "/internal/llm",
+                "/internal/parse",
+                "/internal/map",
+                "/internal/preview",
+                "/internal/legacy/run",
+                "/internal/legacy/stream",
+                "/internal/legacy/jobs",
+            ] {
+                let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+                stream.write_all(format!(
+                    "POST {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nx-internal-token: test-token\r\nContent-Type: application/json\r\nContent-Length: 1\r\n\r\n{{"
+                ).as_bytes()).await.unwrap();
+                let mut response = String::new();
+                tokio::time::timeout(Duration::from_secs(2), stream.read_to_string(&mut response))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(response.starts_with(expected), "{path}: {response}");
+            }
+            let token = "x-internal-token: test-token\r\n";
+            for (path, headers, status) in [
+                ("/internal/crawls?tenant=cache-fixture", token, "200"),
+                ("/internal/crawls?tenant=cache-fixture", "", "401"),
+                ("/internal/legacy/jobs/unknown", token, "404"),
+            ] {
+                let response = request_with_headers(addr, path, headers).await;
+                assert!(
+                    response.starts_with(&format!("HTTP/1.1 {status}")),
+                    "{response}"
+                );
+                assert_eq!(
+                    response.contains("\r\ncache-control: no-store\r\n"),
+                    approved,
+                    "{response}"
+                );
+            }
+            let health = request(addr, "/health").await;
+            assert!(!health.contains("\r\ncache-control: no-store\r\n"));
+            let audit_key = "x-audit-read-token: test-audit-token\r\n";
+            for (headers, status) in [
+                (token.to_owned(), "403"),
+                (audit_key.to_owned(), "401"),
+                (format!("{token}x-audit-read-token: test-token\r\n"), "403"),
+                (format!("{token}{audit_key}{audit_key}"), "403"),
+                (format!("{token}{token}{audit_key}"), "403"),
+                (
+                    format!("{token}{audit_key}"),
+                    if approved { "400" } else { "403" },
+                ),
+            ] {
+                let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+                stream.write_all(format!(
+                    "POST /internal/signing/audits/search HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n{headers}Content-Type: application/json\r\nContent-Length: 1\r\n\r\n{{"
+                ).as_bytes()).await.unwrap();
+                let mut response = String::new();
+                stream.read_to_string(&mut response).await.unwrap();
+                assert!(
+                    response.starts_with(&format!("HTTP/1.1 {status}")),
+                    "{response}"
+                );
+            }
+            let parsed = service
+                .parse_document("text/plain", "fixture.txt", b"Hello")
+                .await;
+            if approved {
+                assert!(parsed.unwrap_err().contains("approved-source mode"));
+            } else {
+                assert_eq!(parsed.unwrap(), "Hello");
+            }
+            stop.send(true).unwrap();
+            finish_http_fixture(server).await;
+        }
     }
 
     #[tokio::test]
@@ -617,6 +1326,7 @@ mod readiness_tests {
             service: Arc::clone(&service),
             llm: Arc::new(crawl4rs_core::DisabledLlm),
             token: Some("test-token".into()),
+            audit_read_token: None,
             usage: None,
         };
         let (addr, stop_admit, server) = start_http_fixture(router(state), Duration::from_secs(2));
@@ -967,8 +1677,70 @@ async fn authorize(
             return Err(StatusCode::UNAUTHORIZED);
         }
     }
-    // Existing tasks never migrate implicitly when a latency route changes.
     let path = request.uri().path();
+    let source_preflight = path == "/internal/source-policy/admission";
+    let approved = state.service.approved_source_mode();
+    let admission = request.method() == axum::http::Method::POST
+        && matches!(
+            path,
+            "/internal/crawls" | "/internal/crawl" | "/internal/batch/scrape" | "/internal/pages"
+        );
+    if (source_preflight || approved && admission)
+        && (state.token.as_deref().is_none_or(str::is_empty)
+            || request.headers().get_all("x-internal-token").iter().count() != 1)
+    {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    if admission || source_preflight && request.method() == axum::http::Method::POST {
+        let mut bindings = request.headers().get_all("x-oxcrawl-source-policy").iter();
+        match bindings.next() {
+            Some(binding)
+                if bindings.next().is_none()
+                    && binding
+                        .to_str()
+                        .is_ok_and(|expected| state.service.matches_source_policy(expected)) => {}
+            None if !source_preflight && !approved => {}
+            _ => return Err(StatusCode::PRECONDITION_FAILED),
+        }
+    }
+    if path == "/internal/signing/audits/search" {
+        let mut values = request.headers().get_all("x-audit-read-token").iter();
+        let presented = values.next().and_then(|value| value.to_str().ok());
+        let valid = state.audit_read_token.as_deref().is_some_and(|expected| {
+            !expected.is_empty()
+                && state
+                    .token
+                    .as_deref()
+                    .is_some_and(|token| !token.is_empty() && token != expected)
+                && presented
+                    .is_some_and(|token| bool::from(token.as_bytes().ct_eq(expected.as_bytes())))
+        });
+        if !valid
+            || values.next().is_some()
+            || request.headers().get_all("x-internal-token").iter().count() != 1
+        {
+            return Err(StatusCode::FORBIDDEN);
+        }
+    }
+    if approved
+        && matches!(
+            path,
+            "/internal/llm"
+                | "/internal/parse"
+                | "/internal/map"
+                | "/internal/preview"
+                | "/internal/legacy/run"
+                | "/internal/legacy/stream"
+                | "/internal/legacy/jobs"
+        )
+    {
+        return Ok((
+            StatusCode::FORBIDDEN,
+            "operation unavailable in approved-source mode",
+        )
+            .into_response());
+    }
+    // Existing tasks never migrate implicitly when a latency route changes.
     if let Some(id) = path
         .strip_prefix("/internal/crawls/")
         .or_else(|| path.strip_prefix("/internal/legacy/jobs/"))
@@ -1260,9 +2032,11 @@ async fn events(
         let Ok(header) = state.service.header(&id).await else {
             return (StatusCode::INTERNAL_SERVER_ERROR, "status").into_response();
         };
-        let status = header.as_ref().map(|row| row.status.as_str());
-        terminal = status.is_some_and(|status| status != "running");
-        if status == Some("running") {
+        let Some(header) = header else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        terminal = header.status != "running";
+        if !terminal {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         // Observe terminal state before the final read so the completion event
@@ -1417,11 +2191,20 @@ async fn legacy_job(State(state): State<Arc<WorkerState>>, Path(id): Path<String
 }
 
 async fn llm(State(state): State<Arc<WorkerState>>, Json(body): Json<LlmRequest>) -> Response {
-    let id = match state
-        .service
-        .legacy_submit(vec![body.url], body.config)
-        .await
-    {
+    let mut config = body.config;
+    match config.content_purpose {
+        crawl4rs_core::ContentPurpose::Collection | crawl4rs_core::ContentPurpose::AiInput => {
+            config.content_purpose = crawl4rs_core::ContentPurpose::AiInput;
+        }
+        _ => {
+            return (
+                StatusCode::BAD_REQUEST,
+                "the model endpoint uses content_purpose=ai_input",
+            )
+                .into_response();
+        }
+    }
+    let id = match state.service.legacy_submit(vec![body.url], config).await {
         Ok(id) => id,
         Err(err) => return (StatusCode::BAD_REQUEST, err).into_response(),
     };
@@ -1429,14 +2212,39 @@ async fn llm(State(state): State<Arc<WorkerState>>, Json(body): Json<LlmRequest>
         Ok(page) => page,
         Err(err) => return (StatusCode::BAD_GATEWAY, err).into_response(),
     };
-    let prompt = page
-        .first()
-        .map(|result| format!("{}\n{}", body.path, result.markdown.raw))
-        .unwrap_or_default();
+    let Some(source) = model_input_markdown(&page) else {
+        return (
+            StatusCode::FORBIDDEN,
+            "no page content authorized for model input",
+        )
+            .into_response();
+    };
+    let prompt = format!("{}\n{source}", body.path);
     match state.llm.complete(&prompt).await {
         Ok(result) => Json(LlmResponse { result, page }).into_response(),
         Err(err) => (StatusCode::BAD_GATEWAY, err.to_string()).into_response(),
     }
+}
+
+fn model_input_markdown(pages: &[CrawlResult]) -> Option<&str> {
+    let result = pages.first()?;
+    let policy = result.policy.as_ref()?;
+    (result.success
+        && result
+            .status_code
+            .is_some_and(|status| (200..300).contains(&status))
+        && policy.allowed
+        && policy.purpose == crawl4rs_core::ContentPurpose::AiInput
+        && policy
+            .signals
+            .permits(crawl4rs_core::ContentPurpose::AiInput)
+        && policy.saving_mode == crawl4rs_core::SavingMode::Full
+        && result
+            .content_quality
+            .as_ref()
+            .is_some_and(|quality| !quality.truncated)
+        && !result.markdown.raw.trim().is_empty())
+    .then_some(result.markdown.raw.as_str())
 }
 
 async fn map_links(
@@ -1552,7 +2360,7 @@ async fn publisher_command(
 }
 
 async fn public_signing_directory(
-    State(state): State<PublicSigningService>,
+    State(state): State<CrawlServiceState>,
     headers: axum::http::HeaderMap,
 ) -> Response {
     let Some(document) = state.0.crawler.signing_key_document() else {

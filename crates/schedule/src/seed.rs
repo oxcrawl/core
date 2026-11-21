@@ -18,7 +18,11 @@ async fn seed_sitemaps_inner(
     origin: &str,
     config: &CrawlerRunConfig,
 ) -> Result<Vec<String>, CrawlError> {
+    if pipeline.approved_sources.is_some() {
+        return Ok(Vec::new());
+    }
     crawl4rs_core::validate_network_config(pipeline, config)?;
+    pipeline.validate_approved_origin(origin)?;
     if !config.check_robots_txt {
         return Err(CrawlError::PolicyDenied(
             "check_robots_txt=false is forbidden for sitemap discovery".into(),
@@ -77,6 +81,7 @@ async fn fetch_text(
         proxies: config.proxies.clone(),
         host_rps: config.host_rps,
         site_policies: config.site_policies.clone(),
+        content_purpose: config.content_purpose,
         page_timeout_ms: config.page_timeout_ms,
         ..Default::default()
     };

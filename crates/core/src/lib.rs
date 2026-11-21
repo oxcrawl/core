@@ -187,6 +187,7 @@ mod tests {
 
     fn pipeline(status: u16, body: &str, headers: Vec<(String, String)>) -> Pipeline {
         Pipeline {
+            approved_sources: None,
             site_policies: std::sync::Arc::new(Vec::new()),
             http: std::sync::Arc::new(FakeFetch {
                 status,
@@ -300,6 +301,74 @@ mod tests {
         assert_eq!(result.status_code, Some(403));
         assert!(result.error_message.contains("robots.txt"));
         assert_eq!(calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn regional_wire_budget_uses_the_slower_of_request_rate_and_robots_spacing() {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        struct Budget(Mutex<Vec<Duration>>);
+        #[async_trait]
+        impl OriginLimiter for Budget {
+            async fn acquire(
+                &self,
+                _: &str,
+                spacing: Duration,
+                _: Option<request_signing::SigningLease>,
+            ) -> Result<(), CrawlError> {
+                self.0.lock().unwrap().push(spacing);
+                Ok(())
+            }
+            async fn defer(
+                &self,
+                _: &str,
+                _: Duration,
+                _: Option<request_signing::SigningLease>,
+            ) -> Result<(), CrawlError> {
+                Ok(())
+            }
+        }
+        struct Robots;
+        #[async_trait]
+        impl RobotsPolicy for Robots {
+            async fn allowed(&self, _: &str, _: &str) -> Result<bool, CrawlError> {
+                Ok(true)
+            }
+            async fn min_interval(&self, _: &str, _: &str) -> Duration {
+                Duration::from_secs(3)
+            }
+        }
+        for (rate, approved, seconds) in [
+            (None, false, 3),
+            (Some(0.5), false, 3),
+            (Some(0.25), false, 4),
+            (Some(0.25), true, 6),
+        ] {
+            let mut p = pipeline(200, "", vec![]);
+            p.robots = Arc::new(Robots);
+            if approved {
+                let manifest = r#"{
+                    "https://93.184.215.14/feed":{"review":"public-feed","min_interval_ms":2000,"fields":{"count":"number"}},
+                    "https://93.184.215.14/other":{"review":"public-other","min_interval_ms":6000,"fields":{"count":"number"}}
+                }"#;
+                p.approved_sources = Some(Arc::new(ApprovedSources::from_json(manifest).unwrap()));
+            }
+            let budget = Arc::new(Budget(Mutex::new(Vec::new())));
+            p.host_pace.set_regional_limiter(budget.clone()).unwrap();
+            let cfg = CrawlerRunConfig {
+                host_rps: rate,
+                fetch_mode: FetchMode::Http,
+                public_only: approved,
+                ..Default::default()
+            };
+            let policy = p.network_policy(&cfg);
+            let url = "https://93.184.215.14/feed";
+            let http = policy.0.before(url).await.unwrap();
+            assert_eq!(http.min_spacing, Duration::from_secs(seconds));
+            policy.0.acquire_origin(url).await.unwrap();
+            assert_eq!(budget.0.lock().unwrap().as_slice(), &[http.min_spacing]);
+        }
     }
 
     #[tokio::test]
@@ -861,6 +930,727 @@ mod tests {
         let mut pipeline = pipeline(200, "unused", vec![]);
         pipeline.http = std::sync::Arc::new(fetch);
         pipeline
+    }
+
+    #[tokio::test]
+    async fn approved_source_mode_rejects_unlisted_seed_and_redirect_target() {
+        // The fetcher is a fixture and never connects to these public IP literals.
+        let seed = "https://93.184.215.14/feed";
+        let target = "https://93.184.215.14/feed/private";
+        let seen = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let mut p = map_pipeline(MapFetch {
+            pages: vec![(
+                seed.into(),
+                302,
+                vec![("location".into(), target.into())],
+                String::new(),
+            )],
+            seen: seen.clone(),
+            hits: hits.clone(),
+            fail_first: false,
+            first_status: None,
+        });
+        p.approved_sources = Some(std::sync::Arc::new(
+            ApprovedSources::new([(seed.into(), "source-review-1".into())].into()).unwrap(),
+        ));
+        let cfg = CrawlerRunConfig {
+            fetch_mode: FetchMode::Http,
+            public_only: true,
+            ..Default::default()
+        };
+        let denied = p.arun(target, &cfg).await;
+        assert!(denied.error_message.contains("no operator approval"));
+        assert!(seen.lock().unwrap().is_empty());
+        let redirected = p.arun(seed, &cfg).await;
+        assert!(redirected.error_message.contains("no operator approval"));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert!(!seen.lock().unwrap().iter().any(|value| value == target));
+        assert!(
+            p.validate_approved_source(&format!("{seed}?preview"), ContentPurpose::Collection)
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn approved_source_transport_diagnostics_omit_raw_error_text() {
+        use std::sync::Arc;
+
+        let url = "https://93.184.215.14/feed";
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut p = pipeline(200, "unused", vec![]);
+        p.approved_sources = Some(Arc::new(
+            ApprovedSources::new([(url.into(), "source-review-1".into())].into()).unwrap(),
+        ));
+        p.http = Arc::new(ErrorFetch {
+            calls: calls.clone(),
+            error: || {
+                CrawlError::Io(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionReset,
+                    "private fixture text private@example.test",
+                ))
+            },
+        });
+        let cfg = CrawlerRunConfig {
+            fetch_mode: FetchMode::Http,
+            public_only: true,
+            max_retries: 1,
+            ..Default::default()
+        };
+        let result = p.arun(url, &cfg).await;
+        assert!(!result.success);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let execution = result.execution.as_ref().unwrap();
+        assert_eq!(execution.error_code.as_deref(), Some("connection_failure"));
+        assert_eq!(execution.attempts.len(), 2);
+        assert!(execution.attempts.iter().all(|attempt| {
+            attempt.error.as_deref() == Some("fetch: HTTP request failed (connection_failure)")
+        }));
+        let document = PageDocument::from_result(&result, vec![]);
+        assert!(
+            !serde_json::to_string(&document)
+                .unwrap()
+                .contains("private@example.test")
+        );
+    }
+
+    #[tokio::test]
+    async fn approved_source_projects_only_configured_fields_into_page_documents() {
+        use serde_json::json;
+
+        let url = "https://93.184.215.14/data";
+        let headers = vec![("content-type".into(), "application/json".into())];
+        let schema = json!({
+            (url): {
+                "review": "source-review-001",
+                "retention_secs": 3600,
+                "fields": {"count": "number", "open": "boolean", "state": {"one_of": ["ok"]}}
+            }
+        });
+        let sources = std::sync::Arc::new(
+            ApprovedSources::with_fields(serde_json::from_value(schema).unwrap()).unwrap(),
+        );
+        let mut cfg = CrawlerRunConfig {
+            fetch_mode: FetchMode::Http,
+            public_only: true,
+            emit_preview: true,
+            include_raw_html: true,
+            include_links: true,
+            ..Default::default()
+        };
+        let body = r#"{"count":4,"open":true,"state":"ok","profile":{"email":"private@example.test","values":[1,2,3]}}"#;
+        let mut p = pipeline(200, body, headers.clone());
+        p.approved_sources = Some(sources.clone());
+        let result = p.arun(url, &cfg).await;
+        assert!(result.success, "{}", result.error_message);
+        assert!(result.html.is_empty() && result.markdown.raw.is_empty());
+        let document = PageDocument::from_result(&result, vec![]);
+        let policy = document.policy.as_ref().unwrap();
+        assert_eq!(policy.extracted_expires_at, Some(policy.checked_at + 3600));
+        assert_eq!(
+            document.extracted,
+            Some(json!({"count":4,"open":true,"state":"ok"}))
+        );
+        assert!(
+            !serde_json::to_string(&document)
+                .unwrap()
+                .contains("private@example.test")
+        );
+        assert!(p.fetch_network(url, &cfg, None).await.is_err());
+        assert!(
+            !serde_json::to_string(&p.arun("raw://private@example.test", &cfg).await)
+                .unwrap()
+                .contains("private@example.test")
+        );
+
+        cfg.saving_mode = SavingMode::Reference;
+        let restricted = p.arun(url, &cfg).await;
+        assert!(restricted.success && restricted.extracted.is_none());
+        assert_eq!(restricted.policy.unwrap().extracted_expires_at, None);
+        assert!(restricted.markdown.raw.is_empty());
+
+        cfg.saving_mode = SavingMode::Full;
+        let embedded = r#"{"count":4,"open":true,"state":"ok","ignored":"<meta http-equiv='refresh' content='0; url=/elsewhere'>"}"#;
+        assert!(html_redirect_location(200, embedded.as_bytes(), url).is_some());
+        let mut p = pipeline(200, embedded, headers.clone());
+        p.approved_sources = Some(sources.clone());
+        let projected = p.arun(url, &cfg).await;
+        assert!(projected.success, "{}", projected.error_message);
+        assert_eq!(projected.extracted, document.extracted);
+
+        for body in [
+            r#"{"count":4,"open":true,"state":"private@example.test"}"#,
+            r#"{"count":4,"open":true,"state":"ok","\u0063ount":5}"#,
+            r#"{"count":[4],"open":true,"state":"ok"}"#,
+            r#"{"count":4,"open":true,"state":"ok"}{}"#,
+            r#"{"count":4,"open":true,"state":"ok","profile":[}"#,
+        ] {
+            let mut p = pipeline(200, body, headers.clone());
+            p.approved_sources = Some(sources.clone());
+            let rejected = p.arun(url, &cfg).await;
+            assert!(!rejected.success && rejected.extracted.is_none(), "{body}");
+            assert!(
+                !serde_json::to_string(&rejected)
+                    .unwrap()
+                    .contains("private@example.test")
+            );
+        }
+        for header in [
+            ("Content-Type", "text/plain"),
+            ("content-range", "bytes 0-31/64"),
+            ("Content-Encoding", "gzip"),
+        ] {
+            let mut headers = headers.clone();
+            headers.push((header.0.into(), header.1.into()));
+            let mut p = pipeline(200, body, headers);
+            p.approved_sources = Some(sources.clone());
+            let rejected = p.arun(url, &cfg).await;
+            assert!(
+                !rejected.success && rejected.extracted.is_none(),
+                "{header:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn approved_integer_ranges_reject_new_response_shapes() {
+        use serde_json::json;
+        use std::sync::Arc;
+
+        let url = "https://93.184.215.14/feed";
+        let manifest = |bounds| {
+            json!({(url): {"review": "fixture", "fields": {"count": {"integer_range": bounds}}}})
+                .to_string()
+        };
+        let sources =
+            Arc::new(ApprovedSources::from_json(&manifest(json!({"min": -2, "max": 12}))).unwrap());
+        for bounds in [
+            json!({"min": 5, "max": 4}),
+            json!({"min": 0}),
+            json!({"min": 0, "max": 2, "approximate": true}),
+        ] {
+            assert!(ApprovedSources::from_json(&manifest(bounds)).is_err());
+        }
+        let cfg = CrawlerRunConfig {
+            fetch_mode: FetchMode::Http,
+            public_only: true,
+            ..Default::default()
+        };
+        for (value, expected) in [
+            ("-2", Some(-2)),
+            ("12", Some(12)),
+            ("-3", None),
+            ("13", None),
+            ("12.0", None),
+            ("1e1", None),
+            ("\"12\"", None),
+            ("9223372036854775808", None),
+        ] {
+            let body = format!(r#"{{"count":{value},"other":"discarded"}}"#);
+            let mut p = pipeline(
+                200,
+                &body,
+                vec![("content-type".into(), "application/json".into())],
+            );
+            p.approved_sources = Some(sources.clone());
+            let result = p.arun(url, &cfg).await;
+            assert_eq!(
+                result.success,
+                expected.is_some(),
+                "{value}: {}",
+                result.error_message
+            );
+            assert_eq!(
+                result.extracted,
+                expected.map(|value| json!({"count": value}))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn approved_fields_obey_fixed_and_relative_retention_limits() {
+        use serde_json::json;
+
+        let url = "https://93.184.215.14/report";
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let cfg = CrawlerRunConfig {
+            fetch_mode: FetchMode::Http,
+            public_only: true,
+            ..Default::default()
+        };
+        for (retention_secs, until, valid_body) in [
+            (None, now + 600, true),
+            (Some(60), now + 600, true),
+            (Some(600), now + 60, true),
+            (None, 1, false),
+        ] {
+            let manifest = json!({(url): {
+                "review": "fixed-retention-review",
+                "retention_secs": retention_secs,
+                "retention_until": until,
+                "fields": {"count": "number"}
+            }});
+            let (body, mime) = if valid_body {
+                (r#"{"count":4}"#, "application/json")
+            } else {
+                ("fixture body skipped after the cutoff", "text/plain")
+            };
+            let mut p = pipeline(200, body, vec![("content-type".into(), mime.into())]);
+            let sources = ApprovedSources::from_json(&manifest.to_string()).unwrap();
+            assert!(sources.requires_inline_projections());
+            p.approved_sources = Some(std::sync::Arc::new(sources));
+            let result = p.arun(url, &cfg).await;
+            assert!(result.success, "{}", result.error_message);
+            assert_eq!(result.extracted, valid_body.then(|| json!({"count": 4})));
+            let policy = result.policy.unwrap();
+            let expected = retention_secs.map_or(until, |secs| until.min(policy.checked_at + secs));
+            assert_eq!(policy.extracted_expires_at, Some(expected));
+            assert_eq!(policy.approval_expires_at, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn approved_projection_carries_first_expiry_in_redirect_chain() {
+        use serde_json::json;
+
+        let urls = [
+            "https://93.184.215.14/start",
+            "https://93.184.215.14/intermediate",
+            "https://93.184.215.14/status",
+        ];
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let manifest: std::collections::HashMap<_, _> = urls.into_iter()
+            .zip([now + 900, now + 300, now + 600])
+            .map(|(url, expiry)| {
+                let entry = json!({"review": "review-1", "expires_at": expiry, "fields": {"count": "number"}});
+                (url.to_owned(), serde_json::from_value(entry).unwrap())
+            }).collect();
+        let mut p = map_pipeline(MapFetch {
+            pages: vec![
+                (
+                    urls[0].into(),
+                    302,
+                    vec![("location".into(), urls[1].into())],
+                    String::new(),
+                ),
+                (
+                    urls[1].into(),
+                    302,
+                    vec![("location".into(), urls[2].into())],
+                    String::new(),
+                ),
+                (
+                    urls[2].into(),
+                    200,
+                    vec![("content-type".into(), "application/json".into())],
+                    r#"{"count":4}"#.into(),
+                ),
+            ],
+            seen: Default::default(),
+            hits: Default::default(),
+            fail_first: false,
+            first_status: None,
+        });
+        p.approved_sources = Some(std::sync::Arc::new(
+            ApprovedSources::with_fields(manifest).unwrap(),
+        ));
+        let cfg = CrawlerRunConfig {
+            fetch_mode: FetchMode::Http,
+            public_only: true,
+            ..Default::default()
+        };
+        assert!(
+            p.network_policy_until(&cfg, now)
+                .0
+                .before_submit(urls[2])
+                .is_err()
+        );
+        let result = p.arun(urls[0], &cfg).await;
+        assert!(result.success, "{}", result.error_message);
+        assert_eq!(result.extracted, Some(json!({"count":4})));
+        let policy = result.policy.unwrap();
+        assert_eq!(policy.approval_expires_at, Some(now + 300));
+        assert_eq!(policy.extracted_expires_at, None);
+    }
+
+    #[tokio::test]
+    async fn approved_source_expiry_and_purpose_apply_to_dequeued_work_and_redirects() {
+        use serde_json::json;
+
+        let seed = "https://93.184.215.14/source";
+        let destination = "https://93.184.215.14/search";
+        let expired = "https://93.184.216.14/expired";
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let mut p = map_pipeline(MapFetch {
+            pages: vec![(
+                seed.into(),
+                302,
+                vec![("location".into(), destination.into())],
+                String::new(),
+            )],
+            seen: Default::default(),
+            hits: hits.clone(),
+            fail_first: false,
+            first_status: None,
+        });
+        let manifest = json!({
+            (seed): {"review": "review-a", "fields": {"count": "number"}},
+            (destination): {"review": "review-b", "purpose": "search", "fields": {"count": "number"}},
+            (expired): {"review": "review-c", "expires_at": 1, "fields": {"count": "number"}}
+        });
+        p.approved_sources = Some(std::sync::Arc::new(
+            ApprovedSources::with_fields(serde_json::from_value(manifest).unwrap()).unwrap(),
+        ));
+        let cfg = CrawlerRunConfig {
+            public_only: true,
+            fetch_mode: FetchMode::Http,
+            ..Default::default()
+        };
+
+        let denied = p.arun(expired, &cfg).await;
+        assert!(denied.error_message.contains("has expired"));
+        assert!(p.validate_approved_origin(expired).is_err());
+        assert!(p.network_policy(&cfg).0.before_submit(expired).is_err());
+        assert!(
+            p.validate_approved_source(destination, ContentPurpose::Search)
+                .is_ok()
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        let redirected = p.arun(seed, &cfg).await;
+        assert!(
+            redirected
+                .error_message
+                .contains("requested content purpose")
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        p.site_policies = std::sync::Arc::new(vec![SitePolicy {
+            url_prefix: seed.into(),
+            prohibited: true,
+            ..Default::default()
+        }]);
+        let denied = p.arun(seed, &cfg).await;
+        assert_eq!(
+            denied.error_message,
+            "policy denied: site policy prohibits automated collection"
+        );
+        assert!(p.network_policy(&cfg).0.before_submit(seed).is_err());
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn approved_policy_fingerprint_is_stable_and_covers_field_retention() {
+        let make = |json: &str| {
+            std::sync::Arc::new(
+                ApprovedSources::with_fields(serde_json::from_str(json).unwrap()).unwrap(),
+            )
+        };
+        let mut p = pipeline(200, "", vec![]);
+        p.approved_sources = Some(make(
+            r#"{
+            "https://example.test/a": "review-a",
+            "https://example.test/b": {
+                "review":"review-b","retention_secs":60,"fields":{"b":"boolean","a":"number"}
+            }
+        }"#,
+        ));
+        let original = p.approved_policy_fingerprint().unwrap();
+        p.approved_sources = Some(make(
+            r#"{
+            "https://example.test/b": {
+                "review":"review-b","retention_secs":60,"fields":{"a":"number","b":"boolean"}
+            },
+            "https://example.test/a": "review-a"
+        }"#,
+        ));
+        assert_eq!(p.approved_policy_fingerprint().unwrap(), original);
+        p.approved_sources = Some(make(
+            r#"{
+            "https://example.test/b": {
+                "review":"review-b","retention_secs":61,"fields":{"a":"number","b":"boolean"}
+            },
+            "https://example.test/a": "review-a"
+        }"#,
+        ));
+        assert_ne!(p.approved_policy_fingerprint().unwrap(), original);
+        p.approved_sources = Some(make(
+            r#"{
+            "https://example.test/b": {
+                "review":"review-b","retention_secs":60,"retention_until":1798761600,
+                "fields":{"a":"number","b":"boolean"}
+            },
+            "https://example.test/a": "review-a"
+        }"#,
+        ));
+        assert_ne!(p.approved_policy_fingerprint().unwrap(), original);
+    }
+
+    #[tokio::test]
+    async fn publisher_restricted_documents_use_only_the_builtin_parser() {
+        #[derive(Default)]
+        struct ParserFixture(AtomicUsize);
+        #[async_trait]
+        impl Extractor for ParserFixture {
+            async fn parse_document(
+                &self,
+                _: Vec<u8>,
+                _: String,
+                _: String,
+            ) -> Result<String, CrawlError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok("Response from the configured document parser fixture with enough text to be treated as readable.".into())
+            }
+
+            async fn extract(
+                &self,
+                _: &ProcessedPage,
+                _: &str,
+                _: &CrawlerRunConfig,
+            ) -> Result<Option<serde_json::Value>, CrawlError> {
+                Ok(None)
+            }
+        }
+
+        let cfg = CrawlerRunConfig {
+            fetch_mode: FetchMode::Http,
+            ..Default::default()
+        };
+        for (status, signal, mime, url, body, mode, calls) in [
+            (
+                200,
+                "use=reference",
+                "text/csv",
+                "https://example.test/report.csv",
+                "category,value\nLocal analysis of visitor metrics,123456789\n",
+                SavingMode::Reference,
+                0,
+            ),
+            (
+                200,
+                "use=immediate",
+                "image/png",
+                "https://example.test/image.png",
+                "private image fixture",
+                SavingMode::Immediate,
+                0,
+            ),
+            (
+                404,
+                "use=full",
+                "text/csv",
+                "https://example.test/report.csv",
+                "category,value\nLocal analysis of visitor metrics,123456789\n",
+                SavingMode::Full,
+                0,
+            ),
+            (
+                200,
+                "use=full",
+                "image/png",
+                "https://example.test/image.png",
+                "private image fixture",
+                SavingMode::Full,
+                1,
+            ),
+        ] {
+            let mut p = pipeline(
+                status,
+                body,
+                vec![
+                    ("content-type".into(), mime.into()),
+                    ("content-signal".into(), signal.into()),
+                ],
+            );
+            let parser = std::sync::Arc::new(ParserFixture::default());
+            p.extract = parser.clone();
+            let result = p.arun(url, &cfg).await;
+            assert_eq!(parser.0.load(Ordering::SeqCst), calls, "{signal} {status}");
+            assert_eq!(result.policy.as_ref().unwrap().saving_mode, mode);
+            if mode == SavingMode::Reference {
+                assert!(result.success, "{}", result.error_message);
+                assert!(result.markdown.raw.contains("Local analysis"));
+                assert!(result.html.is_empty());
+            } else if mode == SavingMode::Immediate {
+                assert!(!result.success);
+                assert!(result.error_message.contains("processed locally"));
+                assert!(result.markdown.raw.is_empty() && result.html.is_empty());
+            } else if calls == 1 {
+                assert!(result.success, "{}", result.error_message);
+                assert!(
+                    result
+                        .markdown
+                        .raw
+                        .contains("configured document parser fixture")
+                );
+            }
+        }
+
+        let seed = "https://example.test/redirect";
+        let target = "https://example.test/report.csv";
+        let mut p = map_pipeline(MapFetch {
+            pages: vec![
+                (
+                    seed.into(),
+                    302,
+                    vec![
+                        ("location".into(), target.into()),
+                        ("content-signal".into(), "use=reference".into()),
+                    ],
+                    String::new(),
+                ),
+                (
+                    target.into(),
+                    200,
+                    vec![("content-type".into(), "text/csv".into())],
+                    "category,value\nLocal analysis of visitor metrics,123456789\n".into(),
+                ),
+            ],
+            seen: Default::default(),
+            hits: Default::default(),
+            fail_first: false,
+            first_status: None,
+        });
+        let parser = std::sync::Arc::new(ParserFixture::default());
+        p.extract = parser.clone();
+        let result = p.arun(seed, &cfg).await;
+        assert!(result.success, "{}", result.error_message);
+        assert_eq!(result.final_url, target);
+        assert_eq!(result.policy.unwrap().saving_mode, SavingMode::Reference);
+        assert_eq!(parser.0.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn model_summaries_require_ai_input_and_obey_publisher_policies() {
+        #[derive(Default)]
+        struct CountInput(AtomicUsize);
+        #[async_trait]
+        impl Extractor for CountInput {
+            async fn extract(
+                &self,
+                _: &ProcessedPage,
+                _: &str,
+                _: &CrawlerRunConfig,
+            ) -> Result<Option<serde_json::Value>, CrawlError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(None)
+            }
+        }
+
+        let cfg = CrawlerRunConfig {
+            summary: true,
+            fetch_mode: FetchMode::Http,
+            ..Default::default()
+        };
+        let url = "https://example.test/model-input";
+        let body = "<html><body><p>A detailed article with enough text for a successful model input fixture under the publisher policy.</p></body></html>";
+        let valid_type = ("content-type".into(), "text/html".into());
+        for (purpose, status, header, allow) in [
+            (ContentPurpose::Collection, 200, None, false),
+            (ContentPurpose::AiTrain, 200, None, false),
+            (
+                ContentPurpose::AiInput,
+                200,
+                Some(("content-signal", "ai-input=no")),
+                false,
+            ),
+            (
+                ContentPurpose::AiInput,
+                200,
+                Some(("tdm-reservation", "1")),
+                false,
+            ),
+            (ContentPurpose::AiInput, 404, None, false),
+            (ContentPurpose::AiInput, 200, None, true),
+        ] {
+            let cfg = CrawlerRunConfig {
+                content_purpose: purpose,
+                ..cfg.clone()
+            };
+            let mut headers = vec![valid_type.clone()];
+            headers.extend(header.map(|(name, value)| (name.into(), value.into())));
+            let mut p = pipeline(status, body, headers);
+            let extractor = std::sync::Arc::new(CountInput::default());
+            p.extract = extractor.clone();
+            let result = p.arun(url, &cfg).await;
+            assert_eq!(
+                result.success, allow,
+                "{purpose:?} {status}: {}",
+                result.error_message
+            );
+            assert_eq!(extractor.0.load(Ordering::SeqCst), usize::from(allow));
+        }
+        let mut p = pipeline(200, "", vec![]);
+        let extractor = std::sync::Arc::new(CountInput::default());
+        p.extract = extractor.clone();
+        let result = p.arun(
+            r#"raw://<html><head><meta name="tdm-reservation" content="1"></head><body>Reserved input</body></html>"#,
+            &CrawlerRunConfig { content_purpose: ContentPurpose::AiInput, ..cfg },
+        ).await;
+        assert!(result.error_message.contains("HTML TDM metadata"));
+        assert_eq!(extractor.0.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn tdm_response_denial_is_shared_by_http_and_browser_admission() {
+        let url = "https://example.test/reserved";
+        let headers = vec![
+            ("TdM-ReSeRvAtIoN".into(), "0".into()),
+            ("tdm-reservation".into(), "1".into()),
+            ("content-signal".into(), "ai-train=yes, ai-input=yes".into()),
+        ];
+        for purpose in [ContentPurpose::AiInput, ContentPurpose::AiTrain] {
+            let p = pipeline(200, "reserved content", headers.clone());
+            let cfg = CrawlerRunConfig {
+                content_purpose: purpose,
+                fetch_mode: FetchMode::Http,
+                ..Default::default()
+            };
+            assert!(!p.network_policy(&cfg).0.response_allowed(&headers));
+            assert!(p.network_policy(&cfg).0.response_allowed(&headers[..1]));
+            let result = p.arun(url, &cfg).await;
+            assert!(!result.success);
+            assert!(result.html.is_empty());
+            assert!(result.error_message.contains("TDM-Reservation"));
+        }
+    }
+
+    #[tokio::test]
+    async fn tdm_html_metadata_denies_http_processing_even_with_permissive_headers() {
+        let url = "https://example.test/a";
+        let headers = vec![
+            ("content-type".into(), "text/html".into()),
+            ("tdm-reservation".into(), "0".into()),
+        ];
+        let cfg = CrawlerRunConfig {
+            fetch_mode: FetchMode::Http,
+            content_purpose: ContentPurpose::AiTrain,
+            emit_preview: true,
+            ..Default::default()
+        };
+        for metadata in [
+            r#"<meta CONTENT="&#49;" NAME="TDM-RESERVATION">"#,
+            r#"<meta name="tdm-reservation" content="0"><meta name="tdm-reservation">"#,
+        ] {
+            let body = format!("<html><head>{metadata}</head><body>reserved article</body></html>");
+            let p = pipeline(200, &body, headers.clone());
+            let result = p.arun(url, &cfg).await;
+            assert!(!result.success);
+            assert!(result.error_message.contains("HTML TDM metadata"));
+            assert!(result.html.is_empty() && result.markdown.raw.is_empty());
+        }
+        let p = pipeline(
+            200,
+            r#"<html><head><!-- <meta name="tdm-reservation" content="1"> --><meta name="tdm-reservation" content="0"></head><body><p>This public article has a descriptive paragraph with enough text for the crawler to return an ordinary document.</p></body></html>"#,
+            headers,
+        );
+        let allowed = p.arun(url, &cfg).await;
+        assert!(allowed.success, "{}", allowed.error_message);
     }
 
     #[tokio::test]
@@ -1600,6 +2390,37 @@ mod tests {
         let failure = document.failure.unwrap();
         assert_eq!(failure.stage, "extraction");
         assert_eq!(failure.code, "extraction_deadline");
+    }
+
+    #[tokio::test]
+    async fn network_deadline_reports_the_active_fetch_lane() {
+        struct Stalled;
+        #[async_trait]
+        impl Fetcher for Stalled {
+            async fn fetch(&self, _: FetchRequest) -> Result<FetchedPage, CrawlError> {
+                std::future::pending().await
+            }
+        }
+
+        let mut pipeline = pipeline(200, "unused", vec![]);
+        pipeline.http = std::sync::Arc::new(Stalled);
+        pipeline.browser = std::sync::Arc::new(Stalled);
+        for (fetch_mode, expected) in [
+            (FetchMode::Http, FailureCode::Deadline),
+            (FetchMode::Browser, FailureCode::BrowserDeadline),
+        ] {
+            let config = CrawlerRunConfig {
+                fetch_mode,
+                page_timeout_ms: 50,
+                ..Default::default()
+            };
+            let error = pipeline
+                .fetch_network("https://example.com/page", &config, None)
+                .await
+                .unwrap_err();
+            assert_eq!(error.failure_code(), expected);
+            assert_eq!(error.retry_class(), RetryClass::Terminal);
+        }
     }
 
     #[tokio::test]

@@ -5,7 +5,7 @@ use crate::model::{
     CacheStatus, CrawlResult, FetchedPage, access_restriction_reason, block_reason, header_value,
     html_redirect_location, looks_like_shell, meta_charset, response_set_cookies,
 };
-use crate::traits::{HostDelay, HostPace, Pipeline};
+use crate::traits::{BuiltinDocumentParser, DocumentParser, HostDelay, HostPace, Pipeline};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -104,7 +104,18 @@ fn deadline_reason(context: &crate::ExecutionContext, budget_ms: u64) -> String 
 impl Pipeline {
     /// Single page. Deep crawl and adaptive crawl sit above this.
     pub async fn arun(&self, url: &str, cfg: &CrawlerRunConfig) -> CrawlResult {
+        if let Err(error) = self.validate_approved_source(url, cfg.content_purpose) {
+            let mut result = CrawlResult::failure("", error.to_string());
+            let mut report = crate::ExecutionReport::default();
+            report.set_failure(error.failure_code());
+            result.execution = Some(report);
+            return result;
+        }
         let mut cfg = cfg.clone();
+        if self.approved_sources.is_some() || cfg.content_purpose.checks_tdm() {
+            cfg.emit_preview = false;
+            cfg.body_prefix = None;
+        }
         let now_ms = || {
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -170,8 +181,44 @@ impl Pipeline {
                 };
                 report.set_failure(code);
             }
+            result.error_message = deadline_reason(&context, cfg.page_timeout_ms);
             result
         });
+        if self.approved_sources.is_some() {
+            if result.success
+                && let Err(error) = self
+                    .validate_approved_source(url, cfg.content_purpose)
+                    .and_then(|_| {
+                        self.validate_approved_source(&result.final_url, cfg.content_purpose)
+                    })
+                    .and_then(|_| {
+                        let cutoff = result
+                            .policy
+                            .as_ref()
+                            .and_then(|policy| policy.approval_expires_at)
+                            .unwrap_or(u64::MAX);
+                        crate::compliance::verify_approval_expiry(cutoff)
+                    })
+            {
+                record_failure(&cfg, error.failure_code());
+                result = CrawlResult::failure(url, error.to_string());
+            }
+            result.response_headers.clear();
+            result.set_cookies.clear();
+            if result
+                .policy
+                .as_ref()
+                .and_then(|policy| policy.extracted_expires_at)
+                .is_some_and(|expires| {
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .ok()
+                        .is_none_or(|now| now.as_secs() >= expires)
+                })
+            {
+                result.extracted = None;
+            }
+        }
         if result.policy.is_none() {
             result.policy = Some(crate::PolicyDecision {
                 allowed: result.success,
@@ -188,6 +235,8 @@ impl Pipeline {
                 purpose: cfg.content_purpose,
                 saving_mode: cfg.saving_mode,
                 signals: crate::ContentSignals::default(),
+                extracted_expires_at: None,
+                approval_expires_at: None,
             });
         }
         {
@@ -240,6 +289,13 @@ impl Pipeline {
             );
         }
         if let Some(page) = inline_page(url) {
+            let page = match cfg.content_purpose.check_tdm_document(page, false).await {
+                Ok(page) => page,
+                Err(error) => {
+                    record_failure(cfg, error.failure_code());
+                    return CrawlResult::failure(url, error.to_string());
+                }
+            };
             return self
                 .finish(url, cfg, page, started, CacheStatus::Bypassed, None)
                 .await;
@@ -350,7 +406,8 @@ impl Pipeline {
         if let Some(context) = &cfg.execution {
             context.report.lock().unwrap().acquisition = "running".into();
         }
-        let (fetched, candidate) = if cfg.emit_preview
+        let (fetched, candidate) = if self.approved_sources.is_none()
+            && cfg.emit_preview
             && cfg.effective_fetch_mode() == FetchMode::Http
             && !cfg.redact_pii
             && !cfg.check_prompt_injection
@@ -422,8 +479,13 @@ impl Pipeline {
             }
             other => other,
         };
-        drop(permit);
-
+        // Keep the admitted response accounted for while the bounded JSON parser owns it.
+        let _projection_permit = if self.approved_sources.is_some() {
+            Some(permit)
+        } else {
+            drop(permit);
+            None
+        };
         match fetched {
             Ok(page) => {
                 self.finish(url, cfg, page, started, CacheStatus::Miss, candidate)
@@ -614,7 +676,7 @@ impl Pipeline {
                     "page fetch retry started"
                 );
             }
-            match self.fetch_network(url, cfg, proxy.clone()).await {
+            match self.fetch_page_network(url, cfg, proxy.clone()).await {
                 Ok(page) => {
                     let batch_503 = cfg.batch_retry_503 && page.status == 503;
                     let limited = matches!(page.status, 429 | 503);
@@ -725,15 +787,40 @@ impl Pipeline {
         cfg: &CrawlerRunConfig,
         proxy: Option<crate::config::ProxyConfig>,
     ) -> Result<FetchedPage, CrawlError> {
+        if self.approved_sources.is_some() {
+            return Err(CrawlError::PolicyDenied(
+                "approved source mode permits only projected page output".into(),
+            ));
+        }
+        self.fetch_page_network(url, cfg, proxy).await
+    }
+
+    async fn fetch_page_network(
+        &self,
+        url: &str,
+        cfg: &CrawlerRunConfig,
+        proxy: Option<crate::config::ProxyConfig>,
+    ) -> Result<FetchedPage, CrawlError> {
         cfg.validate().map_err(CrawlError::Other)?;
         crate::validate_network_config(self, cfg)?;
+        self.validate_approved_source(url, cfg.content_purpose)?;
+        if self.approved_sources.is_some() && proxy.is_some() {
+            return Err(CrawlError::PolicyDenied(
+                "approved source mode forbids proxies".into(),
+            ));
+        }
         tokio::time::timeout(
             cfg.remaining_timeout(),
             self.fetch_network_inner(url, cfg, proxy),
         )
         .await
         .map_err(|_| {
-            CrawlError::PolicyDenied(cfg.execution.as_ref().map_or_else(
+            let code = if cfg.effective_fetch_mode() == FetchMode::Browser {
+                FailureCode::BrowserDeadline
+            } else {
+                FailureCode::Deadline
+            };
+            CrawlError::Other(cfg.execution.as_ref().map_or_else(
                 || {
                     format!(
                         "network task deadline exceeded (budget={}ms, URL={url})",
@@ -742,6 +829,7 @@ impl Pipeline {
                 },
                 |context| deadline_reason(context, cfg.page_timeout_ms),
             ))
+            .diagnosed(code)
         })?
     }
     async fn fetch_network_inner(
@@ -756,9 +844,26 @@ impl Pipeline {
         req.follow_redirects = false;
         req.hooks = Some(crate::config::SharedHooks(self.hooks.clone()));
         req.network_policy = Some(self.network_policy(cfg));
+        if self.approved_sources.is_some() {
+            req.identity_body_limit = Some(crate::compliance::APPROVED_JSON_BODY_LIMIT);
+            req.body_prefix = None;
+            req.prefetch = false;
+            req.headers
+                .push(("accept-encoding".into(), "identity".into()));
+        }
         let mut current = req.url.clone();
         let mut signals = crate::ContentSignals::default();
+        let mut approval_expires_at = u64::MAX;
         for _hop in 0..5 {
+            approval_expires_at = approval_expires_at.min(
+                self.approved_source_expiry(&current, cfg.content_purpose)?
+                    .unwrap_or(u64::MAX),
+            );
+            crate::compliance::verify_approval_expiry(approval_expires_at)?;
+            if approval_expires_at != u64::MAX {
+                req.approval_expires_at = Some(approval_expires_at);
+                req.network_policy = Some(self.network_policy_until(cfg, approval_expires_at));
+            }
             req.url = current.clone();
             req.timeout = cfg.remaining_timeout();
             let mode = cfg.effective_fetch_mode();
@@ -777,7 +882,20 @@ impl Pipeline {
             if access_restriction_reason(page.status, &page.headers, &page.body).is_some() {
                 return Ok(page);
             }
+            if req.identity_body_limit.is_some_and(|limit| {
+                page.truncated
+                    || page.body.len() > limit
+                    || !crate::identity_content_encoding(&page.headers)
+            }) {
+                return Err(CrawlError::PolicyDenied(
+                    "approved content requires a complete identity-encoded body within the size limit"
+                        .into(),
+                ));
+            }
             let decision = self.content_decision(&current, cfg, &page.headers).await?;
+            if mode != FetchMode::Browser {
+                page = cfg.content_purpose.check_tdm_document(page, false).await?;
+            }
             signals.merge(&decision.signals);
             if !signals.permits(cfg.content_purpose) {
                 return Err(CrawlError::PolicyDenied(
@@ -787,8 +905,14 @@ impl Pipeline {
             page.headers
                 .push(("content-signal".into(), signals.header()));
             let next = crate::model::redirect_location(page.status, &page.headers, &current)
-                .or_else(|| html_redirect_location(page.status, &page.body, &current));
+                .or_else(|| {
+                    if self.approved_sources.is_some() {
+                        return None;
+                    }
+                    html_redirect_location(page.status, &page.body, &current)
+                });
             if let Some(next) = next {
+                self.validate_approved_source(&next, cfg.content_purpose)?;
                 if cfg.public_only {
                     if let Err(error) = crate::public::screen_public_url_diagnosed(&next).await {
                         return Err(
@@ -796,11 +920,15 @@ impl Pipeline {
                         );
                     }
                 }
-                let cookies = response_set_cookies(&page.headers);
-                req.carry_same_host_cookies(&current, &next, &cookies);
+                if self.approved_sources.is_none() {
+                    let cookies = response_set_cookies(&page.headers);
+                    req.carry_same_host_cookies(&current, &next, &cookies);
+                }
                 current = next;
                 continue;
             }
+            page.approval_expires_at =
+                (approval_expires_at != u64::MAX).then_some(approval_expires_at);
             return Ok(page);
         }
         Err(CrawlError::fetch("too many redirects").diagnosed(FailureCode::Redirect))
@@ -932,6 +1060,19 @@ impl Pipeline {
                 .after_network(&req.url, page.status, &page.headers, &page.body)
                 .await?;
         }
+        if self.approved_sources.is_some() {
+            return result.map_err(|error| {
+                // Transport diagnostics can quote network input. Keep the
+                // diagnostic code and retry behavior in the retained result.
+                let code = error.failure_code();
+                let message = format!("HTTP request failed ({})", code.as_str());
+                match error.retry_class() {
+                    crate::RetryClass::Transient => CrawlError::Transient(message),
+                    crate::RetryClass::Terminal => CrawlError::Other(message),
+                }
+                .diagnosed(code)
+            });
+        }
         result
     }
 
@@ -961,7 +1102,7 @@ impl Pipeline {
             result.fetch_us = started.elapsed().as_micros();
             return result;
         }
-        let decision = match self
+        let mut decision = match self
             .content_decision(&page.final_url, cfg, &page.headers)
             .await
         {
@@ -971,6 +1112,43 @@ impl Pipeline {
                 return CrawlResult::failure(url, e.to_string());
             }
         };
+        if self.approved_sources.is_some() {
+            decision.approval_expires_at = page.approval_expires_at;
+            let mut result = CrawlResult::failure(url, "");
+            result.status_code = Some(page.status);
+            result.final_url = page.final_url.clone();
+            result.fetch_us = started.elapsed().as_micros();
+            result.cache_status = cache_status;
+            if !(200..300).contains(&page.status) {
+                result.policy = Some(decision);
+                record_failure(cfg, FailureCode::HttpStatus);
+                result.error_message = format!("http status {}", page.status);
+                return result;
+            }
+            if let Some(context) = &cfg.execution {
+                let mut report = context.report.lock().unwrap();
+                report.acquisition = "succeeded".into();
+                report.parsing = "running".into();
+            }
+            match self.project_approved_page(page, &mut decision).await {
+                Ok(fields) => {
+                    result.success = true;
+                    result.extracted = fields;
+                    if let Some(context) = &cfg.execution {
+                        context.report.lock().unwrap().parsing = "succeeded".into();
+                    }
+                }
+                Err(error) => {
+                    record_failure(cfg, error.failure_code());
+                    if let Some(context) = &cfg.execution {
+                        context.report.lock().unwrap().parsing = "failed".into();
+                    }
+                    result.error_message = error.to_string();
+                }
+            }
+            result.policy = Some(decision);
+            return result;
+        }
         if let Some(context) = &cfg.execution {
             let mut report = context.report.lock().unwrap();
             report.acquisition = "succeeded".into();
@@ -996,10 +1174,20 @@ impl Pipeline {
             let content_type = page.header("content-type").unwrap_or("").to_owned();
             let name = page.final_url.clone();
             let bytes = std::mem::take(&mut page.body);
-            let parsed = self.extract.parse_document(bytes, content_type, name).await;
+            let local_only = decision.saving_mode != crate::SavingMode::Full
+                || !(200..300).contains(&page.status)
+                || page.truncated
+                || page.header("content-range").is_some();
+            let parsed = if local_only {
+                BuiltinDocumentParser.parse(bytes, content_type, name).await
+            } else {
+                self.extract.parse_document(bytes, content_type, name).await
+            };
             match parsed {
                 Ok(text) => {
-                    page.body = crate::markdown_html(&text).into_bytes();
+                    page.body =
+                        format!("<html><body>{}</body></html>", crate::markdown_html(&text))
+                            .into_bytes();
                     page.headers.retain(|(name, _)| {
                         !name.eq_ignore_ascii_case("content-type")
                             && !name.eq_ignore_ascii_case("content-encoding")
@@ -1011,6 +1199,13 @@ impl Pipeline {
                     let mut result = CrawlResult::failure(url, error.to_string());
                     result.status_code = Some(page.status);
                     result.final_url = page.final_url;
+                    if decision.saving_mode != crate::SavingMode::Full {
+                        result.error_message =
+                            "restricted document could not be processed locally".into();
+                        crate::restrict_result(&mut result, decision);
+                    } else {
+                        result.policy = Some(decision);
+                    }
                     if let Some(context) = &cfg.execution {
                         let mut report = context.report.lock().unwrap();
                         report.parsing = "failed".into();
@@ -1106,27 +1301,6 @@ impl Pipeline {
             context.report.lock().unwrap().parsing = "succeeded".into();
         }
         parsing_phase.complete(true);
-        if let Some(context) = &cfg.execution {
-            context.report.lock().unwrap().extraction = "running".into();
-        }
-        let mut extraction_error = None;
-        let extraction_phase = Phase::start("extraction");
-        let extracted = if decision.saving_mode != crate::SavingMode::Full {
-            None
-        } else {
-            match self.extract.extract(&processed, &html, cfg).await {
-                Ok(value) => value,
-                Err(err) => {
-                    extraction_error = Some(err.to_string());
-                    None
-                }
-            }
-        };
-        extraction_phase.complete(extraction_error.is_none());
-        let process_us = process_started.elapsed().as_micros();
-        let etag = page.header("etag").map(|s| s.to_string());
-        let last_modified = page.header("last-modified").map(|s| s.to_string());
-        let fingerprint = header_fingerprint(html.as_bytes());
         let has_pdf = page.pdf.as_ref().is_some_and(|bytes| !bytes.is_empty());
         let blocked = if has_pdf {
             None
@@ -1151,6 +1325,32 @@ impl Pipeline {
                 quality.input_format = format.clone();
             }
         }
+        if let Some(context) = &cfg.execution {
+            context.report.lock().unwrap().extraction = "running".into();
+        }
+        let mut extraction_error = None;
+        let extraction_phase = Phase::start("extraction");
+        let extracted = if decision.saving_mode != crate::SavingMode::Full {
+            None
+        } else if cfg.uses_model_input()
+            && (!(200..300).contains(&page.status) || blocked.is_some() || quality.truncated)
+        {
+            extraction_error = Some("model input requires successful, complete content".into());
+            None
+        } else {
+            match self.extract.extract(&processed, &html, cfg).await {
+                Ok(value) => value,
+                Err(err) => {
+                    extraction_error = Some(err.to_string());
+                    None
+                }
+            }
+        };
+        extraction_phase.complete(extraction_error.is_none());
+        let process_us = process_started.elapsed().as_micros();
+        let etag = page.header("etag").map(|s| s.to_string());
+        let last_modified = page.header("last-modified").map(|s| s.to_string());
+        let fingerprint = header_fingerprint(html.as_bytes());
         if !(200..300).contains(&page.status) {
             record_failure(cfg, FailureCode::HttpStatus);
         } else if blocked.is_some() {
@@ -1309,7 +1509,7 @@ const BASE_STATUS_BACKOFF: Duration = Duration::from_millis(200);
 const ACCESS_RESTRICTION_COOLDOWN: Duration = Duration::from_secs(30 * 60);
 
 impl HostPace {
-    /// The sole raw-network exception is retrieval of the robots policy itself.
+    /// Policy probes for robots.txt and the origin's TDM reservation document.
     /// It shares the same origin slot, cooldown and minimum interval as content.
     pub async fn robots_slot(
         &self,

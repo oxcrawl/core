@@ -1,7 +1,8 @@
 # Independent ECS application deployments
 
-The single host is retained. No database schema, secret, storage path, EC2 size,
-region, TLS certificate, public address or publisher budget is changed.
+This runbook describes the historical Tokyo split of application releases on
+one host. For multi-AZ or dual-region deployment, use the
+[regional ECS migration package](../regional/README.md).
 
 Service ownership:
 - `crawl4rs-data`: PD, TiKV and PostgreSQL; never updated by application CI.
@@ -60,6 +61,17 @@ update a task with unexpected container membership. Unchanged image and runtime
 configuration skip task registration and deployment entirely. Rust builds run
 on dedicated persistent native release runners; PR CI uses a separate label; ECS waits run on GitHub-hosted runners so the
 compiler runner can start another build.
+
+For an approved-source pool, set the GitHub repository variable
+`APPROVED_SOURCE_MANIFEST_REF` to the same regional Secrets Manager reference
+used in the task definitions (`secret-arn:::version-id`) and
+`APPROVED_SOURCE_POLICY_FINGERPRINT` to the reviewed digest. Both worker image
+workflows check the existing definitions against those values before task
+registration. Every core container must have the required flag set to `1` and
+use the same pinned manifest and fingerprint across both core services. Leave
+both repository variables unset for a general-purpose pool. Change both
+reviewed values together with the task definitions during the
+[approved-source rollout](../regional/README.md#approved-source-rollout).
 
 ## Rollback
 

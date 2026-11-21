@@ -37,7 +37,6 @@ failure_codes! {
     RobotsDenied => ("robots_denied", "robots"),
     RobotsUnavailable => ("robots_unavailable", "robots"),
     Dns => ("dns_failure", "dns"),
-    DnsNoPublicAddress => ("dns_no_public_address", "dns"),
     Connect => ("connection_failure", "connection"),
     Tls => ("tls_failure", "tls"),
     HttpProtocol => ("http_protocol_failure", "http"),

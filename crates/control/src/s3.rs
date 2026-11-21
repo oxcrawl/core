@@ -4,6 +4,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use futures_util::{StreamExt, TryStreamExt};
 use object_store::aws::AmazonS3Builder;
+use object_store::aws::AmazonS3ConfigKey;
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload};
 use std::sync::Arc;
@@ -36,11 +37,17 @@ impl S3Blob {
     fn build(bucket: &str, region: &str) -> Result<Self, ControlError> {
         let mut builder = AmazonS3Builder::from_env()
             .with_bucket_name(bucket)
-            .with_region(region);
-        if let Ok(endpoint) =
-            std::env::var("OXCRAWL_S3_ENDPOINT").or_else(|_| std::env::var("CRAWL4RS_S3_ENDPOINT"))
-        {
-            builder = builder.with_endpoint(endpoint).with_allow_http(true);
+            .with_region(region)
+            .with_allow_http(false);
+        let endpoint = std::env::var("OXCRAWL_S3_ENDPOINT")
+            .or_else(|_| std::env::var("CRAWL4RS_S3_ENDPOINT"))
+            .ok()
+            .or_else(|| builder.get_config_value(&AmazonS3ConfigKey::Endpoint));
+        if let Some(endpoint) = endpoint {
+            let loopback_fixture = s3_endpoint_allows_http(&endpoint)?;
+            builder = builder
+                .with_endpoint(endpoint)
+                .with_allow_http(loopback_fixture);
         }
         let store = builder
             .build()
@@ -48,6 +55,45 @@ impl S3Blob {
         Ok(Self {
             store: Arc::new(store),
         })
+    }
+}
+
+fn s3_endpoint_allows_http(endpoint: &str) -> Result<bool, ControlError> {
+    let url = url::Url::parse(endpoint).map_err(|_| ControlError::msg("invalid S3 endpoint"))?;
+    if url.host().is_none() || !url.username().is_empty() || url.password().is_some() {
+        return Err(ControlError::msg("invalid S3 endpoint authority"));
+    }
+    match (url.scheme(), url.host()) {
+        ("https", _) => Ok(false),
+        // Preserve the isolated strict-startup fixture without allowing cleartext
+        // access to a remote content or audit bucket.
+        ("http", Some(url::Host::Ipv4(address))) if address.is_loopback() => Ok(true),
+        ("http", Some(url::Host::Ipv6(address))) if address.is_loopback() => Ok(true),
+        _ => Err(ControlError::msg(
+            "S3 endpoint requires HTTPS outside loopback",
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_literal_loopback_endpoints_allow_cleartext() {
+        for url in ["http://127.0.0.1:9090", "http://[::1]:9090"] {
+            assert!(s3_endpoint_allows_http(url).unwrap());
+        }
+        assert!(!s3_endpoint_allows_http("https://storage.example").unwrap());
+        for url in [
+            "http://storage.example",
+            "http://localhost",
+            "http://10.0.0.1",
+            "http://127.0.0.1@storage.example",
+            "https://user@storage.example",
+        ] {
+            assert!(s3_endpoint_allows_http(url).is_err(), "{url}");
+        }
     }
 }
 

@@ -19,9 +19,10 @@ reuse challenge clearance, or treat Cloudflare verification as publisher consent
 - The robots cache is keyed by scheme, host and port, expires after one hour
   (below RFC 9309's usual 24-hour maximum), and revalidates with ETag or
   Last-Modified. Concurrent readers share a cancellation-safe loader.
-- Only unchallenged 404/410 responses mean a missing robots file. Other errors
-  fail closed and are cached for 60 seconds to avoid repeatedly probing an
-  unavailable policy. Stale allow rules are not used after a failed refresh.
+- A missing robots file or an eligible acquisition failure uses available rules
+  or the default allow policy. This includes ordinary 4xx and transient 5xx
+  without Retry-After. Rejected, challenged, rate-limited and incomplete policy
+  responses retain their existing denial and cooldown behavior.
 - Each origin has one in-flight request in a crawler process. The default
   policy has at least one second between starts; robots share that slot.
   Explicit regional burst mode instead uses a TiKV wire-request bucket with
@@ -29,6 +30,9 @@ reuse challenge clearance, or treat Cloudflare verification as publisher consent
   robots, content, redirects, retries and browser resources without multiplying
   allowance per worker. Publisher spacing and response cooldowns remain binding.
   Slower operator limits, Crawl-delay and Request-rate remain binding.
+  A per-crawl `host_rps` limit contributes its minimum interval to the shared
+  wire budget for that crawl's requests. Set the regional allocation for
+  any limit that must apply across all crawls regardless of request options.
 - 401/403, challenge bodies and `cf-mitigated: challenge` stop the request and
   cause a 30-minute origin cooldown. 429/503 honor the complete Retry-After,
   including waits over 24 hours. A wait exceeding the task deadline ends the
@@ -48,6 +52,12 @@ Set `OXCRAWL_USER_AGENT` (or `CRAWL4RS_USER_AGENT`) to a stable truthful identit
 beginning with an RFC 9309 product token, followed by version and a public contact
 URL. The default is `oxcrawl/<version>` with the project repository URL.
 Per-task identity changes and User-Agent header overrides are rejected.
+Use the published crawler policy page as the contact URL after verifying that
+publishers can open it without signing in. The versioned template for
+`/crawler-auth.txt` includes the existing support mailbox and explains the
+robots product token, publisher objections and source authorization withdrawal.
+For personal data processing subject to GDPR, verify the applicable controller
+identity, transparency notice and rights-handling procedure separately.
 
 Browser requests are paused before dispatch and share the HTTP policy and origin
 slots. Document responses are inspected for challenge content before scripts run.
@@ -58,6 +68,51 @@ acknowledged guard; sites requiring them may not render completely. Real
 Chromium acceptance tests must run in the browser image.
 
 ## Content purposes and retention
+
+For a deployment limited to approved public sources, set
+`OXCRAWL_APPROVED_SOURCES_REQUIRED=1` and install the same reviewed
+`OXCRAWL_APPROVED_SOURCES` manifest on every admission and fetch process. A
+missing or malformed manifest prevents startup. Use `{}` to deny all sources
+while validating a new pool. See [approved public sources](../docs/crawling-semantics.md#approved-public-sources).
+
+### Evidence for an approved public source
+
+The manifest parser checks configuration. The `review` value is a reference to
+the operator's evidence for that entry. For a production release, link each exact
+endpoint and permitted redirect target to the following evidence in the team's
+restricted review record.
+
+- Record the publisher or relevant rights holder, the applicable licence or
+  written permission and its version, the permitted endpoint, collection rate,
+  uses, onward recipients, retention terms and any expiry or revocation contact.
+  Check the operative site or API terms and the database right where applicable.
+  If the team relies on a text and data mining exception, record the applicable
+  national implementation, lawful access and any express reservation of rights.
+  See [Database Directive, Article 7](https://eur-lex.europa.eu/eli/dir/1996/9/oj/eng),
+  [CJEU, C-30/14](https://infocuria.curia.europa.eu/tabs/redirect/juris/documents.jsf?num=C-30%2F14)
+  and [DSM Directive, Article 4](https://eur-lex.europa.eu/eli/dir/2019/790/oj/eng).
+- Record the meaning and expected values of each allowed field. Review
+  representative normal, redirect and error responses, identifiers that can be
+  linked to a person, and other values that enter memory, logs or audit data.
+  When personal data are involved, determine GDPR territorial scope, the legal
+  basis and applicable safeguards for each processing step, including transient
+  handling and any covered transfers. Keep personal data out of the review
+  record when a redacted sample or schema is sufficient.
+  See [GDPR, Articles 3–6 and Chapter V](https://eur-lex.europa.eu/eli/reg/2016/679/oj/eng/).
+- Record the approved retention deadline or period, the destination and region
+  for each stored copy and delivery, and the evidence for expiry or deletion.
+  Include TiKV, object storage versions, audit records, backups and recipient
+  copies as applicable.
+- Record the reviewer, decision date, active Secrets Manager version and
+  policy fingerprint. Keep the reviewed version and the evidence linked so an
+  operator can reproduce the release checks and identify the affected crawls
+  when approval changes.
+
+Use `{}` for a closed rehearsal while any first-release source lacks evidence.
+The [regional rollout guide](aws/regional/README.md#approved-source-rollout)
+describes the per-replica and result-ingress checks.
+
+### Content use and storage signals
 
 `content_purpose` defaults to `collection`. Other explicit values are `search`,
 `ai_input` and `ai_train`; ordinary collection does not imply permission for

@@ -42,6 +42,7 @@ data "aws_subnet" "quorum" {
 }
 
 locals {
+  regional_kms_key_arn_pattern = "^arn:aws:kms:${var.region}:[0-9]{12}:key/([0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}|mrk-[0-9a-f]{32})$"
   data_nodes = merge([
     for subnet_id, subnet in data.aws_subnet.quorum : {
       for role in ["pd", "tikv"] : "${role}-${subnet_id}" => {
@@ -68,6 +69,10 @@ resource "aws_security_group" "quorum" {
     precondition {
       condition     = var.release_verified
       error_message = "Verify the release and recovery procedure before creating the regional quorum."
+    }
+    precondition {
+      condition     = can(regex(local.regional_kms_key_arn_pattern, var.quorum.kms_key_arn))
+      error_message = "Use a KMS key ARN in the quorum's region."
     }
     precondition {
       condition = length(distinct([for subnet in data.aws_subnet.quorum : subnet.availability_zone])) == 3 && alltrue([
@@ -238,6 +243,10 @@ resource "aws_db_instance" "gateway" {
     precondition {
       condition     = var.release_verified
       error_message = "Verify the PostgreSQL backup, restore and migration plan before creating the writer."
+    }
+    precondition {
+      condition     = can(regex(local.regional_kms_key_arn_pattern, var.gateway_database.kms_key_arn))
+      error_message = "Use a KMS key ARN in the Gateway writer's region."
     }
   }
 }

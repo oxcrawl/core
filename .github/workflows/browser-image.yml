@@ -71,6 +71,8 @@ jobs:
     env:
       ECS_CLUSTER: crawl4rs
       ECS_SERVICE: crawl4rs-browser
+      APPROVED_SOURCE_MANIFEST_REF: ${{ vars.APPROVED_SOURCE_MANIFEST_REF }}
+      APPROVED_SOURCE_POLICY_FINGERPRINT: ${{ vars.APPROVED_SOURCE_POLICY_FINGERPRINT }}
       IO_POLICY: strict
       S3_BUCKET: oxcrawl-ap-northeast-1-123456789012
       S3_REGION: ap-northeast-1

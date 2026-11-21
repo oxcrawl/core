@@ -36,12 +36,22 @@ async fn serve(robots: &str) -> (String, Visits, tokio::task::JoinHandle<()>) {
                         let mut r = Response::builder().header("content-type", "text/html");
                         let body=match path.as_str() {
                     "/robots.txt"=>{r=r.header("content-type","text/plain");robots},
+                    "/.well-known/tdmrep.json"=>{r=r.header("content-type","application/json");r#"[{"location":"/tdm-site-exception$","tdm-reservation":0},{"location":"/tdm-site-*","tdm-reservation":1}]"#.into()},
                     "/redirect"=>{r=r.status(302).header("location","/blocked");String::new()},
                     "/challenge"=>{r=r.header("cf-mitigated","challenge");"<p>Challenge</p>".into()},
                     "/limited"=>{r=r.status(429).header("retry-after","172800");String::new()},
                     "/reference"=>{r=r.header("content-signal","use=reference");format!("<html><body><p>{}</p></body></html>","中文内容".repeat(150))},
                     "/immediate"=>{r=r.header("content-signal","use=immediate");format!("<html><body><p>{}</p></body></html>", "do not persist this secret body. ".repeat(20))},
                     "/browser"=>"<html><body><img src='/blocked'><script>fetch('/blocked')</script>Allowed page</body></html>".into(),
+                    "/tdm-browser"=>"<html><head><meta name='tdm-reservation' content='1'><script>fetch('/executed')</script></head><body>Reserved document</body></html>".into(),
+                    "/tdm-browser-error"=>{r=r.status(404);"<html><head><meta name='tdm-reservation' content='1'><script>fetch('/executed')</script></head><body>Reserved error page</body></html>".into()},
+                    "/tdm-browser-script"=>"<html><body><script>fetch('/tdm-fragment').then(r=>r.text()).then(()=>fetch('/consumed'))</script>Script fetch</body></html>".into(),
+                    "/tdm-browser-xhr"=>"<html><body><script>const request = new XMLHttpRequest(); request.open('GET', '/tdm-fragment'); request.onload=()=>fetch('/consumed'); request.send()</script>Script XHR</body></html>".into(),
+                    "/tdm-fragment"=>"<html><head><meta name='tdm-reservation' content='1'></head><body>Reserved fragment</body></html>".into(),
+                    "/tdm-browser-partial"=>"<html><body><script>fetch('/partial-fragment').then(r=>r.text()).then(()=>fetch('/consumed'))</script>Script fetch</body></html>".into(),
+                    "/partial-fragment"=>{r=r.status(206).header("content-range","bytes 0-2/9");"abc".into()},
+                    "/tdm-browser-allowed"=>"<html><body><script>fetch('/allowed-fragment').then(r=>r.text()).then(content=>{if(content.includes('Permitted fragment')) document.body.dataset.consumed = 'true'})</script><p>The complete permitted response can be read by the page without a restriction from the publisher.</p></body></html>".into(),
+                    "/allowed-fragment"=>"<html><head><meta name='tdm-reservation' content='0'></head><body>Permitted fragment</body></html>".into(),
                     _=>"<html><body><p>This normal page has enough content for a successful crawl.</p></body></html>".into(),
                 };
                         Ok::<_, Infallible>(r.body(Full::new(Bytes::from(body))).unwrap())
@@ -200,6 +210,119 @@ async fn browser_subrequests_cannot_access_disallowed_paths() {
     let page = c.arun(&format!("{base}/browser"), conf).await;
     assert!(!page[0].success);
     assert!(!visits.lock().unwrap().iter().any(|(p, _)| p == "/blocked"));
+    task.abort();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+#[ignore = "requires an installed Chromium browser"]
+async fn browser_tdm_metadata_prevents_publisher_script_execution() {
+    assert!(
+        crawl4rs_fetch_browser::find_browser().is_some(),
+        "Chromium required"
+    );
+    let (base, visits, task) = serve("User-agent: *\nAllow: /\n").await;
+    let (c, dir) = crawler("tdm-browser");
+    let mut conf = cfg();
+    conf.fetch_mode = FetchMode::Browser;
+    conf.content_purpose = ContentPurpose::AiInput;
+    conf.page_timeout_ms = 8000;
+    conf.wait_for = Some("body[data-consumed]".into());
+    for (entry, intercepted, forbidden, reason) in [
+        (
+            "/tdm-browser",
+            "/tdm-browser",
+            "/executed",
+            "HTML TDM metadata",
+        ),
+        (
+            "/tdm-browser-error",
+            "/tdm-browser-error",
+            "/executed",
+            "HTML TDM metadata",
+        ),
+        (
+            "/tdm-browser-script",
+            "/tdm-fragment",
+            "/consumed",
+            "HTML TDM metadata",
+        ),
+        (
+            "/tdm-browser-xhr",
+            "/tdm-fragment",
+            "/consumed",
+            "HTML TDM metadata",
+        ),
+        (
+            "/tdm-browser-partial",
+            "/partial-fragment",
+            "/consumed",
+            "incomplete browser response",
+        ),
+    ] {
+        visits.lock().unwrap().clear();
+        let result = c.arun(&format!("{base}{entry}"), conf.clone()).await;
+        assert!(!result[0].success, "{entry}");
+        assert!(
+            result[0].error_message.contains(reason),
+            "{entry}: {}",
+            result[0].error_message
+        );
+        let visits = visits.lock().unwrap();
+        assert!(
+            visits.iter().any(|(path, _)| path == intercepted),
+            "{entry}"
+        );
+        assert!(!visits.iter().any(|(path, _)| path == forbidden), "{entry}");
+    }
+    let result = c.arun(&format!("{base}/tdm-browser-allowed"), conf).await;
+    assert!(result[0].success, "{}", result[0].error_message);
+    task.abort();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn origin_tdm_rules_block_requests_and_apply_the_first_matching_rule() {
+    let (base, visits, task) = serve("User-agent: *\nAllow: /\n").await;
+    let (c, dir) = crawler("tdm-origin");
+    let mut conf = cfg();
+    conf.content_purpose = ContentPurpose::AiTrain;
+    let mut restricted = conf.clone();
+    restricted.site_policies.push(crawl4rs_core::SitePolicy {
+        url_prefix: format!("{base}/.well-known/tdmrep.json"),
+        prohibited: true,
+        ..Default::default()
+    });
+    let preflight = c
+        .arun(&format!("{base}/tdm-site-exception"), restricted)
+        .await;
+    assert!(preflight[0].error_message.contains("site policy disallows"));
+    assert!(
+        !visits
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(path, _)| path == "/.well-known/tdmrep.json")
+    );
+    let reserved = c
+        .arun(&format!("{base}/tdm-site-denied"), conf.clone())
+        .await;
+    assert!(!reserved[0].success);
+    assert!(reserved[0].error_message.contains("origin TDM reservation"));
+    let allowed = c.arun(&format!("{base}/tdm-site-exception"), conf).await;
+    assert!(allowed[0].success, "{}", allowed[0].error_message);
+    {
+        let visits = visits.lock().unwrap();
+        assert!(!visits.iter().any(|(path, _)| path == "/tdm-site-denied"));
+        assert_eq!(
+            visits
+                .iter()
+                .filter(|(path, _)| path == "/.well-known/tdmrep.json")
+                .count(),
+            1
+        );
+        assert!(visits.iter().any(|(path, _)| path == "/tdm-site-exception"));
+    }
     task.abort();
     let _ = std::fs::remove_dir_all(dir);
 }
