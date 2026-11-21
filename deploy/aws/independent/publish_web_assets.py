@@ -257,7 +257,8 @@ def publish(image, runtime_key, serial, bootstrap=False, base_layers=None, *, bu
                 if not (ROOT / 'html' / name).is_file():
                     raise ValueError('Active static files are missing')
             if bundle_digest is not None:
-                check_public_bundle(digest)
+                if not defer:
+                    check_public_bundle(digest)
             else:
                 local_check()
             save(state_path, dict(state, serial=serial, attempted_digest=digest,
@@ -300,15 +301,7 @@ def publish(image, runtime_key, serial, bootstrap=False, base_layers=None, *, bu
             if previous:
                 activate(ROOT, previous.split('/')[-1])
             raise
-        # Retain old physical asset URLs and bounded rollback history.
-        retained = {digest}
-        if previous:
-            retained.add(previous.split('/')[-1])
-        candidates = sorted((ROOT / 'releases').iterdir(), key=lambda p: p.stat().st_mtime, reverse=True)
-        retained.update(p.name for p in candidates[:20])
-        for path in candidates:
-            if path.name not in retained and re.fullmatch('[a-f0-9]{64}', path.name) and not path.is_symlink():
-                shutil.rmtree(path)
+        prune_releases(digest, previous)
         # Remove only unused artifact image references. Never force-remove an
         # image backing the running runtime container; shared layers are retained.
         if image is not None and current['Config']['Image'] != image:
@@ -321,6 +314,18 @@ def publish(image, runtime_key, serial, bootstrap=False, base_layers=None, *, bu
 
         print('PUBLISHED:', bundle_digest or image, 'without restarting the web runtime', flush=True)
         return 0
+
+
+def prune_releases(digest, previous):
+    # Retain old physical asset URLs and bounded rollback history.
+    retained = {digest}
+    if previous:
+        retained.add(previous.split('/')[-1])
+    candidates = sorted((ROOT / 'releases').iterdir(), key=lambda p: p.stat().st_mtime, reverse=True)
+    retained.update(p.name for p in candidates[:20])
+    for path in candidates:
+        if path.name not in retained and re.fullmatch('[a-f0-9]{64}', path.name) and not path.is_symlink():
+            shutil.rmtree(path)
 
 
 def finish_bundle(digest, serial, confirm):
@@ -343,6 +348,7 @@ def finish_bundle(digest, serial, confirm):
         if os.readlink(ROOT / 'html') != 'releases/' + digest:
             raise ValueError('Active static release does not match confirmation')
         save(path, dict(state, bundle_pending=False, bundle_digest=digest))
+        prune_releases(digest, state.get('previous'))
 
 
 if __name__ == '__main__':
