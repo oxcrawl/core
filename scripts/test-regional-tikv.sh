@@ -51,3 +51,5 @@ OXCRAWL_TEST_TIKV_PD="127.0.0.1:$pd_port" \
   cargo test --locked -p crawl4rs-server --lib signing_broker::tests::broker_persists_before_release_and_fences_stale_and_failed_archives -- --ignored --exact
 OXCRAWL_TEST_TIKV_PD="127.0.0.1:$pd_port" \
   cargo test --locked -p crawl4rs-server --lib origin_limiter::tests::captured_lease_authorizes_child_tasks_and_rejects_stale_tokens -- --ignored --exact
+OXCRAWL_TEST_TIKV_PD="127.0.0.1:$pd_port" \
+  cargo test --locked -p crawl4rs-server --lib tests::batch_503_retry_publishes_one_terminal_result -- --ignored --exact

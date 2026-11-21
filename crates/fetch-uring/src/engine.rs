@@ -586,16 +586,15 @@ impl UringEngine {
     ) -> Result<FetchedPage, CrawlError> {
         let deadline = tokio::time::Instant::now() + req.timeout;
         if let Some(budget) = &req.origin_budget {
-            tokio::time::timeout_at(
-                deadline,
-                budget.limiter.acquire(
+            budget
+                .limiter
+                .acquire_until(
                     &url.origin().ascii_serialization(),
                     budget.min_spacing,
                     budget.lease.clone(),
-                ),
-            )
-            .await
-            .map_err(|_| CrawlError::PolicyDenied("regional origin budget deadline".into()))??;
+                    deadline,
+                )
+                .await?;
         }
         // Signer RPCs use the same ring. Never hold a ring permit while awaiting a signer:
         // otherwise a full set of signed requests would deadlock its own signer RPCs.

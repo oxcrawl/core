@@ -439,6 +439,19 @@ impl CrawlService {
         idempotency_key: Option<String>,
         webhook_url: Option<String>,
     ) -> Result<AdmitOutcome, String> {
+        cfg.batch_retry_503 = true;
+        self.admit_scrape(tenant, urls, cfg, idempotency_key, webhook_url)
+            .await
+    }
+
+    pub(crate) async fn admit_scrape(
+        &self,
+        tenant: &str,
+        urls: Vec<String>,
+        mut cfg: CrawlerRunConfig,
+        idempotency_key: Option<String>,
+        webhook_url: Option<String>,
+    ) -> Result<AdmitOutcome, String> {
         single_page_config(&mut cfg);
         self.admit(tenant, urls, cfg, idempotency_key, webhook_url)
             .await
