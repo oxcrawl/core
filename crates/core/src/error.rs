@@ -85,6 +85,12 @@ pub enum CrawlError {
     Fetch(String),
     #[error("fetch: {0}")]
     Transient(String),
+    #[error("signing: {0}")]
+    Signing(String),
+    #[error("regional origin budget temporarily unavailable")]
+    OriginBudgetUnavailable,
+    #[error("{0}")]
+    OriginWaitDeadline(&'static str),
     #[error("tls: {0}")]
     Tls(String),
     #[error("http: {0}")]
@@ -115,6 +121,7 @@ impl CrawlError {
         match self {
             Self::Diagnosed { code, .. } => *code,
             Self::PolicyDenied(_) => FailureCode::PolicyDenied,
+            Self::OriginWaitDeadline(_) => FailureCode::Deadline,
             Self::AccessRestricted(_) => FailureCode::AccessRestricted,
             Self::InvalidUrl(_) => FailureCode::InvalidUrl,
             Self::Tls(_) => FailureCode::Tls,

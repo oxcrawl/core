@@ -73,7 +73,12 @@ impl RegionalOriginLimiter {
                     .reserve_origin_budget(origin, self.rps_milli, spacing),
             )
             .await
-            .map_err(|e| CrawlError::PolicyDenied(e.to_string()))?;
+            .map_err(|error| match error {
+                crawl4rs_control::ControlError::TiKvRetryableConflict => {
+                    CrawlError::OriginBudgetUnavailable
+                }
+                error => CrawlError::PolicyDenied(error.to_string()),
+            })?;
             if wait == 0 {
                 return Ok(());
             }
@@ -86,9 +91,7 @@ impl RegionalOriginLimiter {
             // Do not retain a ring admission permit while waiting for source budget.
             tokio::time::sleep(wait).await;
         }
-        Err(CrawlError::PolicyDenied(
-            "regional origin admission contention budget exhausted".into(),
-        ))
+        Err(CrawlError::OriginBudgetUnavailable)
     }
 }
 

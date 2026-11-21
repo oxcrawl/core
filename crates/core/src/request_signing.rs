@@ -437,6 +437,10 @@ pub trait RequestAudit: Send + Sync {
         Ok(())
     }
 
+    async fn page_allocation(&self) -> Result<Option<crate::publisher_billing::PageBilling>, CrawlError> {
+        Ok(None)
+    }
+
     async fn billing_for(
         &self,
         _url: &str,

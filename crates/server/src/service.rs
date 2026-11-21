@@ -997,6 +997,7 @@ impl CrawlService {
             blobs: self.request_archive.clone(),
             item: item.clone(),
             board: Some(self.board.clone()),
+            page_billing: tokio::sync::OnceCell::new(),
         });
         crawl4rs_core::request_signing::with_request_audit(
             audit,
@@ -1451,13 +1452,14 @@ impl CrawlService {
                 {
                     let audit = crawl4rs_core::request_signing::current_request_audit()
                         .ok_or("missing page audit")?;
+                    // A stored page cites the fenced allocation. Origin validation
+                    // belongs to outgoing signatures and chargeable settlement.
                     document.billing = Some(
                         audit
-                            .billing_for(&document.card.final_url, true)
+                            .page_allocation()
                             .await
                             .map_err(|e| e.to_string())?
-                            .ok_or("missing page billing")?
-                            .page,
+                            .ok_or("missing page billing")?,
                     );
                 }
             }
@@ -2811,6 +2813,8 @@ pub(crate) struct ExecutionRequestAudit {
     pub(crate) blobs: Arc<dyn BlobStore>,
     pub(crate) item: FrontierItem,
     pub(crate) board: Option<Arc<crate::departure_board::DepartureBoard>>,
+    pub(crate) page_billing:
+        tokio::sync::OnceCell<Option<crawl4rs_core::publisher_billing::PageBilling>>,
 }
 #[async_trait::async_trait]
 impl crawl4rs_core::request_signing::RequestAudit for ExecutionRequestAudit {
@@ -2834,6 +2838,26 @@ impl crawl4rs_core::request_signing::RequestAudit for ExecutionRequestAudit {
         .map_err(|e| crawl4rs_core::CrawlError::fetch(e.to_string()))?;
         Ok(())
     }
+    async fn page_allocation(
+        &self,
+    ) -> Result<Option<crawl4rs_core::publisher_billing::PageBilling>, crawl4rs_core::CrawlError> {
+        let id = if self.item.logical_page_id.is_empty() {
+            &self.item.id
+        } else {
+            &self.item.logical_page_id
+        };
+        // The allocation is immutable within this delivery. Signing and
+        // publishing still validate the lease at their durable writes.
+        self.page_billing
+            .get_or_try_init(|| async {
+                crawl4rs_control::with_item_lease(self.item.clone(), self.jobs.page_billing(id))
+                    .await
+                    .map_err(|e| crawl4rs_core::CrawlError::fetch(e.to_string()))
+            })
+            .await
+            .cloned()
+    }
+
     async fn billing_for(
         &self,
         url: &str,
@@ -2854,14 +2878,7 @@ impl crawl4rs_core::request_signing::RequestAudit for ExecutionRequestAudit {
             .config
             .billing
             .ok_or_else(|| crawl4rs_core::CrawlError::fetch("missing trusted billing context"))?;
-        let id = if self.item.logical_page_id.is_empty() {
-            &self.item.id
-        } else {
-            &self.item.logical_page_id
-        };
-        let page = crawl4rs_control::with_item_lease(self.item.clone(), self.jobs.page_billing(id))
-            .await
-            .map_err(|e| crawl4rs_core::CrawlError::fetch(e.to_string()))?
+        let page = self.page_allocation().await?
             .ok_or_else(|| crawl4rs_core::CrawlError::fetch("missing page billing"))?;
         budget.authorize(&page, url, resource).map(Some)
     }

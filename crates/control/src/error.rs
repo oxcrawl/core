@@ -6,6 +6,9 @@ pub enum ControlError {
     LeaseMissing,
     #[error("execution lease expired or superseded")]
     LeaseSuperseded,
+    #[cfg(feature = "tikv")]
+    #[error("retryable TiKV transaction conflict")]
+    TiKvRetryableConflict,
     #[error("{0}")]
     Message(String),
     #[error("io: {0}")]
