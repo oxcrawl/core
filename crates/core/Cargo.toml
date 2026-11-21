@@ -43,7 +43,7 @@ ammonia = "4"
 
 pdf-extract = "0.12.1"
 lopdf = { version = "0.42", default-features = false }
-zip = { version = "4.6.1", default-features = false, features = ["deflate"] }
+zip = { version = "9.5.1", default-features = false, features = ["deflate"] }
 calamine = "0.38.0"
 csv = "1"
 
