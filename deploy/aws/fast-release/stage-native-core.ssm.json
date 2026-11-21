@@ -1,0 +1,42 @@
+{
+  "schemaVersion": "2.2",
+  "description": "Stage one pinned Core executable on the Tokyo application and signer hosts",
+  "parameters": {
+    "Commit": {
+      "type": "String",
+      "interpolationType": "ENV_VAR",
+      "allowedPattern": "^[0-9a-f]{40}$"
+    },
+    "Digest": {
+      "type": "String",
+      "interpolationType": "ENV_VAR",
+      "allowedPattern": "^[0-9a-f]{64}$"
+    },
+    "Version": {
+      "type": "String",
+      "interpolationType": "ENV_VAR",
+      "allowedPattern": "^[A-Za-z0-9._+/-]{1,256}$"
+    }
+  },
+  "mainSteps": [
+    {
+      "action": "aws:runShellScript",
+      "name": "stageCore",
+      "inputs": {
+        "timeoutSeconds": "120",
+        "runCommand": [
+          "set -eu",
+          "token=$(curl -fsS --max-time 3 -X PUT -H 'X-aws-ec2-metadata-token-ttl-seconds: 60' http://169.254.169.254/latest/api/token)",
+          "instance=$(curl -fsS --max-time 3 -H \"X-aws-ec2-metadata-token: $token\" http://169.254.169.254/latest/meta-data/instance-id)",
+          "case \"$instance\" in i-0b3003927d50ebe23|i-01263fd58d651d1c8) ;; *) exit 2 ;; esac",
+          "umask 077",
+          "scratch=$(mktemp -d /run/oxcrawl-core-download.XXXXXXXX)",
+          "trap 'rm -r \"$scratch\"' EXIT",
+          "aws s3api get-object --region ap-northeast-1 --bucket oxcrawl-native-release-723743794130-tokyo --key \"core/$SSM_Commit/$SSM_Digest\" --version-id \"$SSM_Version\" \"$scratch/core\" >/dev/null",
+          "bash /opt/oxcrawl/core/tools/stage-native-core.sh \"$scratch/core\" \"$SSM_Commit\" \"$SSM_Digest\"",
+          "if [ \"$instance\" = i-0b3003927d50ebe23 ]; then bash /opt/oxcrawl/core/tools/smoke-native-browser.sh \"$SSM_Commit\"; fi"
+        ]
+      }
+    }
+  ]
+}
