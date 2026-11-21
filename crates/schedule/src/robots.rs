@@ -107,6 +107,7 @@ fn canonical_denial_document(body: &str) -> bool {
             "disallow",
             "allow",
             "crawl-delay",
+            "request-rate",
             "sitemap",
             "content-signal",
             "license",
@@ -320,6 +321,12 @@ impl RobotsCache {
             .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/plain"))
     }
 
+    fn policy_file_access_error(&self, page: &crawl4rs_core::FetchedPage) -> bool {
+        self.approved_sources.is_none()
+            && matches!(page.status, 401 | 403)
+            && page.header("retry-after").is_none()
+    }
+
     fn approved_policy_spacing(&self, url: &str) -> Duration {
         self.approved_sources
             .as_ref()
@@ -422,12 +429,19 @@ impl RobotsCache {
                     }
                     Err(error) => return Err(error),
                 };
+                // An HTTP status on the robots file alone does not establish
+                // that the origin restricted access to its content.
+                let restriction_status = if self.policy_file_access_error(&page) {
+                    200
+                } else {
+                    page.status
+                };
                 self.coordinator
-                    .robots_response(&url, page.status, &page.headers, &page.body);
+                    .robots_response(&url, restriction_status, &page.headers, &page.body);
                 stage = "regional_policy_update";
                 self.coordinator.defer_regional(&url).await?;
                 if let Some(reason) =
-                    access_restriction_reason(page.status, &page.headers, &page.body)
+                    access_restriction_reason(restriction_status, &page.headers, &page.body)
                 {
                     tracing::info!(
                         status = page.status,
@@ -482,6 +496,9 @@ impl RobotsCache {
             Err(e) => {
                 let use_fallback = redirect_limit_reached
                     || (stage == "fetch"
+                        && self.approved_sources.is_none()
+                        && matches!(e, CrawlError::OriginBudgetUnavailable))
+                    || (stage == "fetch"
                         && matches!(
                             e,
                             CrawlError::Fetch(_)
@@ -499,7 +516,9 @@ impl RobotsCache {
                                 | crawl4rs_core::FailureCode::Tls
                                 | crawl4rs_core::FailureCode::HttpProtocol
                         ));
-                let negative_ttl = if e.retry_class() == RetryClass::Transient {
+                let negative_ttl = if e.retry_class() == RetryClass::Transient
+                    || matches!(e, CrawlError::OriginBudgetUnavailable)
+                {
                     Duration::from_secs(5)
                 } else {
                     Duration::from_secs(60)
@@ -507,6 +526,7 @@ impl RobotsCache {
                 let reason = match &e {
                     CrawlError::Tls(_) => "tls_failure",
                     CrawlError::Http(_) => "http_protocol_failure",
+                    CrawlError::OriginBudgetUnavailable => "publisher_budget",
                     CrawlError::PolicyDenied(_) | CrawlError::AccessRestricted(_) => {
                         "policy_denied"
                     }
@@ -540,14 +560,17 @@ impl RobotsCache {
         // Ordinary client errors indicate an unavailable policy file. Still
         // honor any directives actually returned with that status.
         let missing_policy = (400..500).contains(&page.status)
-            && !matches!(page.status, 401 | 403 | 407 | 408 | 425 | 429 | 451)
+            && !matches!(page.status, 401 | 403 | 407 | 429 | 451)
+            && (self.approved_sources.is_none() || !matches!(page.status, 408 | 425))
             && page.header("retry-after").is_none();
         let temporary_server_error =
             (500..600).contains(&page.status) && page.header("retry-after").is_none();
-        let restrictive_error = page.status >= 400
-            && !missing_policy
-            && !temporary_server_error
-            && Self::is_plain_text(&page);
+        let file_access_error = self.policy_file_access_error(&page);
+        let restrictive_error = file_access_error
+            || (page.status >= 400
+                && !missing_policy
+                && !temporary_server_error
+                && Self::is_plain_text(&page));
         let received_bytes = page.body.len();
         let complete = received_bytes <= MAX_POLICY_BYTES && !page.truncated;
         let parsed = if ((200..300).contains(&page.status)
@@ -567,28 +590,47 @@ impl RobotsCache {
                     }
                 }
                 let robots = parse_robots(&String::from_utf8_lossy(&body));
-                ((!restrictive_error || robots.denies_every_path(&ua))
-                    && (!temporary_server_error || !robots.groups.is_empty()))
-                .then(|| Arc::new(robots))
+                (!restrictive_error || file_access_error || robots.denies_every_path(&ua))
+                    .then(|| Arc::new(robots))
             })
             .await
         } else {
             None
         };
-        if temporary_server_error && complete {
+        let no_file = self.approved_sources.is_none()
+            && (missing_policy
+                || file_access_error
+                || page.status < 200
+                || (300..400).contains(&page.status))
+            && page.header("retry-after").is_none();
+        let usable_rules = parsed.as_ref().is_some_and(|robots| {
+            robots.groups.iter().any(|group| {
+                !group.rules.is_empty()
+                    || group.delay > 0.0
+                    || group.signals.search.is_some()
+                    || group.signals.ai_input.is_some()
+                    || group.signals.ai_train.is_some()
+                    || group.signals.saving.is_some()
+            })
+        });
+        let revalidated = page.status == 304 && hop == 0 && !headers.is_empty();
+        if complete && (temporary_server_error || (no_file && !usable_rules && !revalidated)) {
             let previous = entry.take();
-            let retain_validators = parsed.is_none();
-            let last_known = parsed.or_else(|| previous.as_ref()?.last_known.clone());
+            let retain_validators = !usable_rules;
+            let last_known = parsed
+                .filter(|_| usable_rules)
+                .or_else(|| previous.as_ref()?.last_known.clone());
             let previous = previous.filter(|_| retain_validators);
             let robots = last_known.clone().unwrap_or_default();
             tracing::info!(
                 status = page.status,
-                "using available rules or default after robots server error"
+                "using available rules or default for unavailable robots file"
             );
             *entry = Some(Entry {
                 robots: Some(robots.clone()),
                 last_known,
-                expires: Instant::now() + Duration::from_secs(5),
+                expires: Instant::now()
+                    + Duration::from_secs(if temporary_server_error { 5 } else { 60 }),
                 etag: previous.as_ref().and_then(|cached| cached.etag.clone()),
                 modified: previous.and_then(|cached| cached.modified),
                 error: None,
@@ -596,7 +638,7 @@ impl RobotsCache {
             return Ok(robots);
         }
         let robots = if page.status == 304 {
-            (hop == 0 && !headers.is_empty())
+            revalidated
                 .then(|| entry.as_ref().and_then(|cached| cached.last_known.clone()))
                 .flatten()
         } else if parsed.is_some() {
@@ -1150,7 +1192,7 @@ mod tests {
     }
     #[tokio::test]
     async fn challenged_missing_files_never_allow_content() {
-        for status in [200, 404, 410] {
+        for status in [200, 401, 403, 404, 410] {
             let (r, _) = cache(status, true);
             assert!(
                 r.allowed("https://example.com/", "oxcrawl/1")
@@ -1164,6 +1206,55 @@ mod tests {
                 .await
                 .unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn inaccessible_policy_file_uses_known_rules_or_allows_collection() {
+        struct Unavailable(u16, bool);
+        #[async_trait]
+        impl Fetcher for Unavailable {
+            async fn fetch(&self, _: FetchRequest) -> Result<FetchedPage, CrawlError> {
+                if self.0 == 0 {
+                    return Err(CrawlError::OriginBudgetUnavailable);
+                }
+                Ok(FetchedPage {
+                    status: self.0,
+                    body: if self.1 {
+                        b"User-agent: *\nRequest-rate: 1/10\nDisallow: /private\n".to_vec()
+                    } else {
+                        Vec::new()
+                    },
+                    ..Default::default()
+                })
+            }
+        }
+        let public = "https://example.com/public";
+        let private = "https://example.com/private";
+        for status in [0, 103, 304, 401, 403, 404, 520] {
+            let robots = RobotsCache::new(Arc::new(Unavailable(status, false)), "oxcrawl/1");
+            assert!(robots.allowed(private, "oxcrawl/1").await.unwrap(), "{status}");
+
+            let cell = robots.cache.lock().await["https://example.com"].clone();
+            {
+                let mut entry = cell.lock().await;
+                let cached = entry.as_mut().unwrap();
+                cached.last_known = Some(Arc::new(parse_robots(
+                    "User-agent: *\nDisallow: /private\n",
+                )));
+                cached.expires = Instant::now();
+            }
+            assert!(!robots.allowed(private, "oxcrawl/1").await.unwrap(), "{status}");
+            assert!(robots.allowed(public, "oxcrawl/1").await.unwrap(), "{status}");
+        }
+        for status in [401, 403] {
+            let robots = RobotsCache::new(Arc::new(Unavailable(status, true)), "oxcrawl/1");
+            assert!(!robots.allowed(private, "oxcrawl/1").await.unwrap(), "{status}");
+            assert!(robots.allowed(public, "oxcrawl/1").await.unwrap(), "{status}");
+        }
+        for status in [407, 429, 451] {
+            let robots = RobotsCache::new(Arc::new(Unavailable(status, false)), "oxcrawl/1");
+            assert!(robots.allowed(public, "oxcrawl/1").await.is_err(), "{status}");
+        }
     }
 
     #[tokio::test]

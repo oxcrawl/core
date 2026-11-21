@@ -20,9 +20,11 @@ reuse challenge clearance, or treat Cloudflare verification as publisher consent
   (below RFC 9309's usual 24-hour maximum), and revalidates with ETag or
   Last-Modified. Concurrent readers share a cancellation-safe loader.
 - A missing robots file or an eligible acquisition failure uses available rules
-  or the default allow policy. This includes ordinary 4xx and transient 5xx
-  without Retry-After. Rejected, challenged, rate-limited and incomplete policy
-  responses retain their existing denial and cooldown behavior.
+  or the default allow policy. This includes ordinary 4xx and 5xx without
+  Retry-After. For general crawls, a 401 or 403 on the robots file alone also
+  qualifies when no access challenge or Retry-After is present. Challenged,
+  rate-limited and incomplete policy responses retain their denial and
+  cooldown behavior.
 - Each origin has one in-flight request in a crawler process. The default
   policy has at least one second between starts; robots share that slot.
   Explicit regional burst mode instead uses a TiKV wire-request bucket with
@@ -33,8 +35,9 @@ reuse challenge clearance, or treat Cloudflare verification as publisher consent
   A per-crawl `host_rps` limit contributes its minimum interval to the shared
   wire budget for that crawl's requests. Set the regional allocation for
   any limit that must apply across all crawls regardless of request options.
-- 401/403, challenge bodies and `cf-mitigated: challenge` stop the request and
-  cause a 30-minute origin cooldown. 429/503 honor the complete Retry-After,
+- A 401/403 from a page or resource, challenge bodies and
+  `cf-mitigated: challenge` stop the request and cause a 30-minute origin
+  cooldown. 429/503 honor the complete Retry-After,
   including waits over 24 hours. A wait exceeding the task deadline ends the
   task with a retry-later error; it never causes an early retry.
 

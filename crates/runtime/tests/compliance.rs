@@ -11,6 +11,13 @@ use std::{
 
 type Visits = Arc<Mutex<Vec<(String, std::time::Instant)>>>;
 async fn serve(robots: &str) -> (String, Visits, tokio::task::JoinHandle<()>) {
+    serve_with_robots_status(200, robots).await
+}
+
+async fn serve_with_robots_status(
+    robots_status: u16,
+    robots: &str,
+) -> (String, Visits, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let visits: Visits = Arc::new(Mutex::new(Vec::new()));
@@ -35,7 +42,7 @@ async fn serve(robots: &str) -> (String, Visits, tokio::task::JoinHandle<()>) {
                             .push((path.clone(), std::time::Instant::now()));
                         let mut r = Response::builder().header("content-type", "text/html");
                         let body=match path.as_str() {
-                    "/robots.txt"=>{r=r.header("content-type","text/plain");robots},
+                    "/robots.txt"=>{r=r.status(robots_status).header("content-type","text/plain");robots},
                     "/.well-known/tdmrep.json"=>{r=r.header("content-type","application/json");r#"[{"location":"/tdm-site-exception$","tdm-reservation":0},{"location":"/tdm-site-*","tdm-reservation":1}]"#.into()},
                     "/redirect"=>{r=r.status(302).header("location","/blocked");String::new()},
                     "/challenge"=>{r=r.header("cf-mitigated","challenge");"<p>Challenge</p>".into()},
@@ -89,6 +96,87 @@ fn cfg() -> CrawlerRunConfig {
         ..Default::default()
     }
 }
+#[tokio::test]
+async fn robots_file_403_falls_back_without_overriding_page_access_controls() {
+    let (base, visits, task) = serve_with_robots_status(403, "").await;
+    let (c, dir) = crawler("missing-robots");
+    let public = c.arun(&format!("{base}/public"), cfg()).await;
+    assert!(public[0].success, "{}", public[0].error_message);
+    let denied = c.arun(&format!("{base}/challenge"), cfg()).await;
+    assert!(!denied[0].success);
+    assert_eq!(
+        denied[0].execution.as_ref().unwrap().error_code.as_deref(),
+        Some("access_restricted")
+    );
+    let paths: Vec<String> = visits
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(path, _)| path.clone())
+        .collect();
+    assert_eq!(paths, ["/robots.txt", "/public", "/challenge"]);
+    task.abort();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn unavailable_robots_budget_still_requires_page_budget() {
+    use crawl4rs_core::{CrawlError, OriginLimiter, request_signing::SigningLease};
+    use std::{
+        sync::atomic::{AtomicUsize, Ordering},
+        time::Duration,
+    };
+
+    struct Budget {
+        calls: AtomicUsize,
+        allow_page: bool,
+    }
+    #[async_trait::async_trait]
+    impl OriginLimiter for Budget {
+        async fn defer(
+            &self,
+            _: &str,
+            _: Duration,
+            _: Option<SigningLease>,
+        ) -> Result<(), CrawlError> {
+            Ok(())
+        }
+        async fn acquire(
+            &self,
+            _: &str,
+            _: Duration,
+            _: Option<SigningLease>,
+        ) -> Result<(), CrawlError> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 || !self.allow_page {
+                return Err(CrawlError::OriginBudgetUnavailable);
+            }
+            Ok(())
+        }
+    }
+    for allow_page in [true, false] {
+        let (base, visits, task) = serve("").await;
+        let (c, dir) = crawler("robots-budget");
+        let budget = Arc::new(Budget {
+            calls: AtomicUsize::new(0),
+            allow_page,
+        });
+        c.pipeline()
+            .host_pace
+            .set_regional_limiter(budget.clone())
+            .unwrap();
+        let page = c.arun(&format!("{base}/public"), cfg()).await;
+        assert_eq!(page[0].success, allow_page, "{}", page[0].error_message);
+        assert_eq!(budget.calls.load(Ordering::SeqCst), 2);
+        {
+            let requests = visits.lock().unwrap();
+            assert_eq!(requests.len(), usize::from(allow_page));
+            assert!(requests.iter().all(|(path, _)| path == "/public"));
+        }
+        task.abort();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
 #[tokio::test]
 async fn redirect_and_sitemap_denials_send_zero_content_requests() {
     let (base, visits, task) =

@@ -1051,6 +1051,7 @@ impl Pipeline {
             ));
         }
         request.origin_spacing = lease.min_spacing;
+        request.origin_budget = self.host_pace.wire_budget(lease.min_spacing);
         let phase = Phase::start("http_fetch");
         let result = self.http.fetch(request).await;
         phase.complete(result.is_ok());

@@ -268,12 +268,14 @@ Structured failure logs record acquisition categories or an unusable response's
 status and body-limit flags without recording URLs or response contents. Temporary acquisition failures
 are negatively cached for five seconds; other failures retain the existing
 60-second cache. Confirmed denials, access challenges and Retry-After cooldowns
-are not overridden. Complete ordinary 4xx responses, including 404, 410 and 418, use any
-applicable rules in the response and otherwise allow the requested path.
-Authentication, access challenges, legal restrictions, rate limits and
-Retry-After responses do not grant permission. Complete 5xx responses without
-Retry-After use parseable robots rules, the last known rules, or the default
-allow policy, in that order. The fallback expires after five seconds. Partial
+are not overridden. For general crawls, a 401 or 403 on the robots file without
+an access challenge or Retry-After is treated as an unavailable policy file.
+Complete ordinary 4xx responses use applicable rules in the response, then
+the last known rules, then the default allow policy. Page and resource requests
+still enforce access restrictions at their own URLs. Proxy authentication,
+legal restrictions, rate limits and Retry-After responses do not grant permission.
+Complete 5xx responses without Retry-After use the same rules fallback, which
+expires after five seconds. Partial
 responses (including HTTP 206), truncation and oversized policy bodies cannot
 establish permission. Failure details include the policy origin, number of wire
 attempts and redirects, and response status and size when available.
@@ -281,7 +283,10 @@ attempts and redirects, and response status and size when available.
 If robots acquisition fails during the network request or exceeds the redirect
 limit, use the last known rules or default to allowing the path when no rules
 are cached. Cache that fallback for the failure's negative-cache interval.
-Publisher admission failures and access restrictions still stop the request.
+A temporary regional request-budget failure on the robots probe may also use
+the fallback for general crawls. The page request independently acquires
+regional capacity. Lease validation errors and access restrictions still stop
+the request.
 
 Publisher reservations use an absolute ready time. Time spent waiting for the
 origin mutex consumes the reserved delay instead of starting it again after
