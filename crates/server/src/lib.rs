@@ -81,6 +81,184 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires disposable loopback TiKV; OXCRAWL_TEST_TIKV_PD"]
+    async fn batch_503_retry_publishes_one_terminal_result() {
+        use crawl4rs_control::JobStore;
+        use std::time::{Duration, Instant};
+
+        struct RetrySite {
+            statuses: [u16; 2],
+            retry_after: &'static str,
+            hits: std::sync::Mutex<Vec<Instant>>,
+            host_pace: Arc<HostPace>,
+        }
+
+        #[async_trait]
+        impl Fetcher for RetrySite {
+            async fn fetch(&self, req: FetchRequest) -> Result<FetchedPage, CrawlError> {
+                let budget = self.host_pace.wire_budget(req.origin_spacing).unwrap();
+                budget
+                    .limiter
+                    .acquire_until(
+                        &origin(&req.url)?,
+                        budget.min_spacing.max(Duration::from_secs(2)),
+                        budget.lease,
+                        tokio::time::Instant::now() + req.timeout,
+                    )
+                    .await?;
+                let mut hits = self.hits.lock().unwrap();
+                let status = self.statuses[hits.len()];
+                hits.push(Instant::now());
+                let body = "<html><body><article><h1>Fixture</h1><p>The test document is long enough to survive the normal extraction and Markdown conversion pipeline.</p></article></body></html>";
+                Ok(FetchedPage {
+                    final_url: req.url.clone(),
+                    url: req.url,
+                    status,
+                    headers: vec![("Retry-After".into(), self.retry_after.into())],
+                    body: body.as_bytes().to_vec(),
+                    ..Default::default()
+                })
+            }
+        }
+
+        let pd = std::env::var("OXCRAWL_TEST_TIKV_PD").expect("isolated fixture PD");
+        assert!(pd.starts_with("127.0.0.1:"));
+        let store = Arc::new(crawl4rs_control::TikvStore::connect(&pd).await.unwrap());
+        let rate = 1000;
+        store.validate_origin_budget(rate).await.unwrap();
+        for (index, (responses, retry_after, timeout, status, hits, skip_reason)) in [
+            ([503, 200], "3", 12_000, 200, 2, None),
+            (
+                [503, 200],
+                "30",
+                8_000,
+                503,
+                1,
+                Some("wait_exceeds_deadline"),
+            ),
+            (
+                [503, 503],
+                "0",
+                12_000,
+                503,
+                2,
+                Some("retry_budget_exhausted"),
+            ),
+            (
+                [503, 200],
+                "0",
+                1_800,
+                503,
+                1,
+                Some("policy_wait_exceeds_deadline"),
+            ),
+            ([429, 200], "0", 12_000, 429, 1, None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let host_pace = HostPace::new();
+            let limiter = RegionalOriginLimiter::new(store.clone(), rate).unwrap();
+            host_pace.set_regional_limiter(Arc::new(limiter)).unwrap();
+            let site = Arc::new(RetrySite {
+                statuses: responses,
+                retry_after,
+                hits: Default::default(),
+                host_pace: host_pace.clone(),
+            });
+            let mut pipeline = pipeline_over(site.clone());
+            pipeline.host_pace = host_pace;
+            let dir = tempfile::tempdir().unwrap();
+            let service = Arc::new(CrawlService::new(
+                Arc::new(Crawler::from_pipeline(pipeline)),
+                store.clone(),
+                Arc::new(crawl4rs_control::DirBlob::open(dir.path().join("objects")).unwrap()),
+                store.clone(),
+                WorkerRole::All,
+                None,
+            ));
+            let host = format!("93.184.215.{}", 10 + index);
+            let cfg = CrawlerRunConfig {
+                fetch_mode: FetchMode::Http,
+                page_timeout_ms: timeout,
+                ..Default::default()
+            };
+            let outcome = service
+                .batch_scrape(
+                    "batch-503-fixture",
+                    vec![format!("http://{host}/")],
+                    cfg,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+            let crate::service::AdmitOutcome::Created { crawl_id } = outcome else {
+                panic!("new batch expected");
+            };
+            use tracing::instrument::WithSubscriber;
+            #[derive(Clone, Default)]
+            struct Logs(Arc<std::sync::Mutex<Vec<u8>>>);
+            impl std::io::Write for Logs {
+                fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                    std::io::Write::write(&mut *self.0.lock().unwrap(), bytes)
+                }
+                fn flush(&mut self) -> std::io::Result<()> {
+                    Ok(())
+                }
+            }
+            let logs = Logs::default();
+            let writer = logs.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_span_events(tracing_subscriber::fmt::format::FmtSpan::NONE)
+                .with_writer(move || writer.clone())
+                .finish();
+            let partitions = [crawl4rs_control::partition_of(&host)];
+            assert!(
+                service
+                    .drain_once(&partitions, "http")
+                    .with_subscriber(subscriber)
+                    .await
+            );
+            assert!(!service.drain_once(&partitions, "http").await);
+            let rows = service.pages(&crawl_id, 0, 10).await.unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].seq, 1);
+            let document = &rows[0].body;
+            assert_eq!(document["card"]["status_code"], status);
+            assert_eq!(document["card"]["success"], status == 200);
+            if status != 200 {
+                assert_eq!(document["request_id"], crawl_id);
+            }
+            if status == 503 {
+                assert_eq!(
+                    document["failure"],
+                    serde_json::json!({"stage":"http","code":"http_status"})
+                );
+            }
+            let seen = site.hits.lock().unwrap();
+            assert_eq!(seen.len(), hits);
+            if hits == 2 {
+                let minimum = if status == 200 { 2900 } else { 1900 };
+                assert!(seen[1].duration_since(seen[0]) >= Duration::from_millis(minimum));
+            }
+            let output = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+            if let Some(reason) = skip_reason {
+                let event = output
+                    .lines()
+                    .find(|line| line.contains("event=\"fetch_retry_skipped\""))
+                    .expect(&output);
+                assert!(
+                    event.contains(&crawl_id) && event.contains(reason),
+                    "{event}"
+                );
+                assert!(!event.contains(&host), "{event}");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn operations_schedule_only_their_intended_urls() {
         for operation in [
             "scrape",
@@ -324,6 +502,7 @@ mod tests {
         let header = service.header(&batch_id).await.unwrap().unwrap();
         let spec: serde_json::Value = serde_json::from_str(&header.payload_json).unwrap();
         assert_eq!(spec["batch"], true);
+        assert_eq!(spec["config"]["batch_retry_503"], true);
         assert_eq!(spec["max_depth"], 0);
         assert_eq!(spec["sitemap"], "skip");
         assert!(spec["config"]["deep"].is_null());

@@ -13,6 +13,18 @@ use url::Url;
 
 const RETRY_BACKOFF: Duration = Duration::from_millis(200);
 
+fn log_batch_retry_skipped(reason: &'static str, wait: Option<Duration>, remaining: Duration) {
+    tracing::info!(
+        event = "fetch_retry_skipped",
+        stage = "http",
+        status = 503,
+        reason,
+        wait_ms = wait.map(|value| value.as_millis().min(u64::MAX as u128) as u64),
+        remaining_ms = remaining.as_millis() as u64,
+        "batch page fetch retry skipped"
+    );
+}
+
 fn record_failure(cfg: &CrawlerRunConfig, code: FailureCode) {
     if let Some(context) = &cfg.execution {
         context.report.lock().unwrap().set_failure(code);
@@ -127,8 +139,24 @@ impl Pipeline {
                 .ok()
         };
         let mut result = attempt.unwrap_or_else(|| {
+            let mut result =
+                CrawlResult::failure(url, deadline_reason(&context, cfg.page_timeout_ms));
             {
                 let mut report = context.report.lock().unwrap();
+                // A known skipped retry can leave very little time to process the 503 body.
+                if cfg.batch_retry_503
+                    && report.error_code.as_deref() == Some(FailureCode::HttpStatus.as_str())
+                    && report
+                        .attempts
+                        .iter()
+                        .rev()
+                        .find_map(|attempt| attempt.status)
+                        == Some(503)
+                {
+                    result.status_code = Some(503);
+                    result.error_message = "target returned HTTP 503".into();
+                    return result;
+                }
                 let code = if report.extraction == "running" {
                     FailureCode::ExtractionDeadline
                 } else if report.parsing == "running" {
@@ -142,7 +170,7 @@ impl Pipeline {
                 };
                 report.set_failure(code);
             }
-            CrawlResult::failure(url, deadline_reason(&context, cfg.page_timeout_ms))
+            result
         });
         if result.policy.is_none() {
             result.policy = Some(crate::PolicyDecision {
@@ -538,23 +566,31 @@ impl Pipeline {
             .first()
             .cloned()
             .or_else(|| self.browser_config.proxy.clone());
-        let remaining_retries = cfg.execution.as_ref().map_or(cfg.max_retries, |context| {
-            cfg.max_retries
-                .saturating_sub(context.report.lock().unwrap().retries_used)
-        });
-        let cap = remaining_retries.saturating_add(1);
+        let retries_used = cfg
+            .execution
+            .as_ref()
+            .map_or(0, |context| context.report.lock().unwrap().retries_used);
+        let remaining_retries = cfg.max_retries.saturating_sub(retries_used);
         let mut last_err = CrawlError::fetch("no attempt");
         let host = host_of(url);
         let deadline = tokio::time::Instant::now() + cfg.remaining_timeout();
         let mut attempt = 0;
-        let mut last_response = None;
+        let mut last_response: Option<FetchedPage> = None;
         loop {
-            if attempt >= cap {
-                break;
-            }
+            let pending_503 = last_response
+                .as_ref()
+                .filter(|page| cfg.batch_retry_503 && page.status == 503);
+            let wait = match pending_503 {
+                Some(page) => self.batch_retry_wait(&host, page).await,
+                None => self.host_pace.remaining(&host),
+            };
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() || self.host_pace.remaining(&host) >= remaining {
+            if wait >= remaining {
                 if let Some(page) = last_response {
+                    if cfg.batch_retry_503 && page.status == 503 {
+                        record_failure(cfg, FailureCode::HttpStatus);
+                        log_batch_retry_skipped("wait_exceeds_deadline", Some(wait), remaining);
+                    }
                     return Ok(page);
                 }
                 if attempt > 0 {
@@ -580,15 +616,36 @@ impl Pipeline {
             }
             match self.fetch_network(url, cfg, proxy.clone()).await {
                 Ok(page) => {
+                    let batch_503 = cfg.batch_retry_503 && page.status == 503;
                     let limited = matches!(page.status, 429 | 503);
-                    if limited {
+                    if limited && !batch_503 {
                         self.host_pace.press(&host, &page.headers);
                     }
                     let restricted =
                         access_restriction_reason(page.status, &page.headers, &page.body).is_some();
                     if restricted {
                         self.host_pace.restrict(&host);
+                        if batch_503 {
+                            log_batch_retry_skipped(
+                                "access_restricted",
+                                None,
+                                deadline.saturating_duration_since(tokio::time::Instant::now()),
+                            );
+                        }
                         return Ok(page);
+                    }
+                    if batch_503 {
+                        if retries_used > 0 || attempt > 0 {
+                            log_batch_retry_skipped(
+                                "retry_budget_exhausted",
+                                None,
+                                deadline.saturating_duration_since(tokio::time::Instant::now()),
+                            );
+                            return Ok(page);
+                        }
+                        last_response = Some(page);
+                        attempt += 1;
+                        continue;
                     }
                     let transient = matches!(page.status, 408 | 425 | 429 | 500 | 502 | 503 | 504);
                     let wait = if limited {
@@ -597,7 +654,7 @@ impl Pipeline {
                         RETRY_BACKOFF
                     };
                     if transient
-                        && attempt + 1 < cap
+                        && attempt < remaining_retries
                         && wait < deadline.saturating_duration_since(tokio::time::Instant::now())
                     {
                         if !limited {
@@ -613,12 +670,24 @@ impl Pipeline {
                     return Ok(page);
                 }
                 Err(err) => {
+                    if cfg.batch_retry_503
+                        && err.failure_code() == FailureCode::Deadline
+                        && let Some(page) = last_response.take().filter(|page| page.status == 503)
+                    {
+                        record_failure(cfg, FailureCode::HttpStatus);
+                        log_batch_retry_skipped(
+                            "policy_wait_exceeds_deadline",
+                            None,
+                            cfg.remaining_timeout(),
+                        );
+                        return Ok(page);
+                    }
                     if err.retry_class() == crate::RetryClass::Terminal {
                         return Err(err);
                     }
                     last_response = None;
                     last_err = err;
-                    if attempt + 1 < cap
+                    if attempt < remaining_retries
                         && RETRY_BACKOFF.max(self.host_pace.remaining(&host))
                             < deadline.saturating_duration_since(tokio::time::Instant::now())
                     {
@@ -631,6 +700,23 @@ impl Pipeline {
             }
         }
         Err(last_err)
+    }
+
+    async fn batch_retry_wait(&self, host: &str, response: &FetchedPage) -> Duration {
+        let response_host = host_of(&response.final_url);
+        let gates = self.host_pace.gates.lock().await;
+        [host, response_host.as_str()]
+            .into_iter()
+            .map(|origin| {
+                let spacing = gates
+                    .get(origin)
+                    .and_then(|gate| gate.try_lock().ok())
+                    .map(|ready| ready.saturating_duration_since(Instant::now()))
+                    .unwrap_or_default();
+                spacing.max(self.host_pace.remaining(origin))
+            })
+            .max()
+            .unwrap_or_default()
     }
 
     pub async fn fetch_network(
