@@ -249,10 +249,11 @@ impl WorkerClient {
         &self,
         tenant: &str,
         urls: Vec<String>,
-        config: CrawlerRunConfig,
+        mut config: CrawlerRunConfig,
         idempotency_key: Option<String>,
         webhook_url: Option<String>,
     ) -> Result<AdmitOutcome, String> {
+        config.batch = true;
         self.post_json(
             "/internal/batch/scrape",
             &AdmitRequest {

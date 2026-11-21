@@ -854,6 +854,9 @@ pub struct CrawlerRunConfig {
     /// Fetch the given URLs and do not follow links.
     #[serde(default)]
     pub batch: bool,
+    /// Allow one retry for a transient HTTP 503 in a batch page.
+    #[serde(default)]
+    pub batch_retry_503: bool,
     /// `None` parses PDF and images when the body is one of those types.
     /// `Some` is the allow-list. An empty list parses nothing.
     #[serde(default)]
@@ -957,6 +960,7 @@ impl Default for CrawlerRunConfig {
             lockdown: false,
             change: None,
             batch: false,
+            batch_retry_503: false,
             parsers: None,
         }
     }
@@ -1110,7 +1114,8 @@ impl CrawlerRunConfig {
         };
         let mut report = context.report.lock().unwrap();
         // A bounded redirect/retry allowance, plus at most one browser upgrade.
-        let budget = (self.max_retries as usize + 1) * 5 + 1;
+        let retries = self.max_retries.max(u32::from(self.batch_retry_503));
+        let budget = (retries as usize + 1) * 5 + 1;
         if report.attempts.len() >= budget {
             return Err(crate::CrawlError::fetch(
                 "shared page attempt budget exhausted",

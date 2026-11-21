@@ -36,6 +36,33 @@ impl OriginLimiter for RegionalOriginLimiter {
         spacing: Duration,
         lease: Option<crawl4rs_core::request_signing::SigningLease>,
     ) -> Result<(), CrawlError> {
+        self.acquire_with_deadline(origin, spacing, lease, None)
+            .await
+    }
+    async fn acquire_until(
+        &self,
+        origin: &str,
+        spacing: Duration,
+        lease: Option<crawl4rs_core::request_signing::SigningLease>,
+        deadline: tokio::time::Instant,
+    ) -> Result<(), CrawlError> {
+        tokio::time::timeout_at(
+            deadline,
+            self.acquire_with_deadline(origin, spacing, lease, Some(deadline)),
+        )
+        .await
+        .map_err(|_| crawl4rs_core::origin_budget_deadline())?
+    }
+}
+
+impl RegionalOriginLimiter {
+    async fn acquire_with_deadline(
+        &self,
+        origin: &str,
+        spacing: Duration,
+        lease: Option<crawl4rs_core::request_signing::SigningLease>,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<(), CrawlError> {
         let spacing = u64::try_from(spacing.as_millis())
             .map_err(|_| CrawlError::PolicyDenied("origin spacing overflow".into()))?;
         let item = execution_item(lease)?;
@@ -50,8 +77,14 @@ impl OriginLimiter for RegionalOriginLimiter {
             if wait == 0 {
                 return Ok(());
             }
+            let wait = Duration::from_millis(wait);
+            if deadline.is_some_and(|until| {
+                wait >= until.saturating_duration_since(tokio::time::Instant::now())
+            }) {
+                return Err(crawl4rs_core::origin_budget_deadline());
+            }
             // Do not retain a ring admission permit while waiting for source budget.
-            tokio::time::sleep(Duration::from_millis(wait)).await;
+            tokio::time::sleep(wait).await;
         }
         Err(CrawlError::PolicyDenied(
             "regional origin admission contention budget exhausted".into(),

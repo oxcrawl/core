@@ -52,8 +52,13 @@ durations overlap.
   crawls in the same lane or region.
 - **HTTP status, robots, or access policy**. Check the recorded HTTP status and
   whether the last attempt was retried. For 429 or 503, inspect origin rate and
-  availability alongside the retry budget. For robots or policy denials, check
-  the authorized crawl configuration and the target's published policy.
+  availability alongside the retry budget. A batch page reserves at most one
+  retry for a transient 503. Look for `fetch_retry_skipped` with
+  `access_restricted`, `retry_budget_exhausted`, `wait_exceeds_deadline` or
+  `policy_wait_exceeds_deadline`. The deadline reasons preserve the observed
+  503 when the local or regional origin wait will not fit. For robots or policy
+  denials, check the authorized crawl configuration and the target's published
+  policy.
 - **Browser, parsing, or extraction**. Compare the last HTTP attempt with the
   browser claim and browser attempt. For parsing or extraction, check the
   returned content format and requested processing options. A

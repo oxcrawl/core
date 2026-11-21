@@ -1701,4 +1701,6 @@ pub mod publisher_billing;
 pub mod web_bot_auth;
 
 mod origin_budget;
-pub use origin_budget::{OriginBudgetState, OriginLimiter, SharedOriginBudget};
+pub use origin_budget::{
+    OriginBudgetState, OriginLimiter, SharedOriginBudget, origin_budget_deadline,
+};
