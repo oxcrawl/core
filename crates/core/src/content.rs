@@ -787,17 +787,18 @@ fn office_xml(bytes: &[u8], wanted: &str) -> Result<String, String> {
 
 fn office_slides(bytes: &[u8]) -> Result<String, String> {
     let archive = checked_archive(bytes)?;
-    let mut slides: Vec<_> = archive
-        .file_names()
-        .filter_map(|name| {
-            let number = name
-                .strip_prefix("ppt/slides/slide")?
-                .strip_suffix(".xml")?
-                .parse::<u32>()
-                .ok()?;
-            Some((number, name.to_owned()))
-        })
-        .collect();
+    let mut slides = Vec::new();
+    for name in archive.file_names() {
+        let name = name.map_err(|error| format!("invalid ZIP entry name: {error}"))?;
+        let Some(number) = name
+            .strip_prefix("ppt/slides/slide")
+            .and_then(|name| name.strip_suffix(".xml"))
+            .and_then(|number| number.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        slides.push((number, name));
+    }
     slides.sort_by_key(|(number, _)| *number);
     if slides.is_empty() {
         return Err("missing slides".into());
@@ -1064,6 +1065,20 @@ mod document_tests {
         assert!(
             document_markdown(b"%PDF (not a document)", "application/pdf", "fake.pdf").is_err()
         );
+    }
+
+    #[test]
+    fn presentation_reads_slides_in_numeric_order() {
+        let pptx = archive(&[
+            ("ppt/slides/slide10.xml", "<slide>Tenth slide</slide>"),
+            (
+                "ppt/slides/_rels/slide2.xml.rels",
+                "<relationships>Ignored</relationships>",
+            ),
+            ("ppt/slides/slide2.xml", "<slide>Second slide</slide>"),
+        ]);
+        let text = document_markdown(&pptx, "", "sample.pptx").unwrap();
+        assert_eq!(text.trim(), "Second slide\n\nTenth slide");
     }
 
     #[test]
