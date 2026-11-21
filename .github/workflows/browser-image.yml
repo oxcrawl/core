@@ -22,7 +22,7 @@ env:
 
 jobs:
   push:
-    runs-on: [self-hosted, crawl4rs-release]
+    runs-on: [self-hosted, oxcrawl-tokyo-core]
     timeout-minutes: 60
     outputs:
       image: ${{ steps.image.outputs.image }}
