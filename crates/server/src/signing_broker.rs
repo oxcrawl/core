@@ -300,6 +300,7 @@ impl Broker {
             blobs: self.blobs.clone(),
             item,
             board: None,
+            page_billing: tokio::sync::OnceCell::new(),
         }
         .authorize(record)
         .await

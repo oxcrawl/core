@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::ops::Bound::{Excluded, Included};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use tikv_client::{Key, Transaction, TransactionClient};
+use tikv_client::{CheckLevel, Key, Transaction, TransactionClient, TransactionOptions};
 use tokio::sync::Mutex;
 use xxhash_rust::xxh3::xxh3_64;
 
@@ -51,46 +51,43 @@ fn conflict_backoff(attempt: u32) -> std::time::Duration {
 
 macro_rules! state_txn {
     ($self:expr, $txn:ident, $body:block) => {{
-        let mut last = ControlError::msg("tikv write conflict");
-        let mut done = None;
-        for attempt in 0..8u32 {
+        state_txn!($self, $txn, true, $body)
+    }};
+    ($self:expr, $txn:ident, $fence:literal, $body:block) => {{
+        let mut attempt = 0;
+        loop {
+            // Browser cancellation can drop this future before commit. Optimistic
+            // mutations are still buffered then, so dropping them must not panic.
             let mut $txn = $self
                 .client
-                .begin_optimistic()
+                .begin_with_options(
+                    TransactionOptions::new_optimistic().drop_check(CheckLevel::Warn),
+                )
                 .await
                 .map_err(|err| ControlError::msg(err.to_string()))?;
             let outcome = async {
-                if let Some(item) = crate::lease::active_item() {
+                if $fence && let Some(item) = crate::lease::active_item() {
                     check_item_lease(&mut $txn, &item).await?;
                 }
                 $body
             }
             .await;
-            match outcome {
+            let error = match outcome {
                 Ok(value) => match $txn.commit().await {
-                    Ok(_) => {
-                        done = Some(Ok(value));
-                        break;
-                    }
-                    Err(err) if conflicted(&err) => {
-                        let _ = $txn.rollback().await;
-                        last = ControlError::msg(err.to_string());
-                        tokio::time::sleep(conflict_backoff(attempt)).await;
-                    }
-                    Err(err) => {
-                        let _ = $txn.rollback().await;
-                        done = Some(Err(ControlError::msg(err.to_string())));
-                        break;
-                    }
+                    Ok(_) => break Ok(value),
+                    Err(error) => txn_error(error),
                 },
-                Err(err) => {
-                    let _ = $txn.rollback().await;
-                    done = Some(Err(err));
-                    break;
-                }
+                Err(error) => error,
+            };
+            let _ = $txn.rollback().await;
+            // The lease read itself can conflict. Retry with a fresh timestamp
+            // and check ownership again before writing.
+            if !matches!(error, ControlError::TiKvRetryableConflict) || attempt == 7 {
+                break Err(error);
             }
+            tokio::time::sleep(conflict_backoff(attempt)).await;
+            attempt += 1;
         }
-        done.unwrap_or(Err(last))
     }};
 }
 
@@ -256,8 +253,12 @@ async fn check_item_lease(
     let bytes = txn
         .get_for_update(lease_key(item.shard, &item.id))
         .await
-        .map_err(|err| ControlError::msg(err.to_string()))?
-        .ok_or(ControlError::LeaseMissing)?;
+        .map_err(txn_read_error)?;
+    decode_current_lease(bytes, item)
+}
+
+fn decode_current_lease(bytes: Option<Vec<u8>>, item: &FrontierItem) -> Result<Lease, ControlError> {
+    let bytes = bytes.ok_or(ControlError::LeaseMissing)?;
     let lease: Lease =
         serde_json::from_slice(&bytes).map_err(|err| ControlError::msg(err.to_string()))?;
     if !lease_matches(&lease, item, unix_ms()) {
@@ -471,7 +472,7 @@ impl JobStore for TikvStore {
             return Err(ControlError::msg("invalid budget origin"));
         }
         let key = format!("c4/origin-budget-v1/{origin}");
-        state_txn!(self, txn, {
+        state_txn!(self, txn, false, {
             let row = get_row(&mut txn, &item.crawl_id)
                 .await?
                 .ok_or_else(|| ControlError::msg("missing budget crawl"))?;
@@ -487,10 +488,7 @@ impl JobStore for TikvStore {
             {
                 return Err(ControlError::msg("regional origin allocation mismatch"));
             }
-            let prior = txn
-                .get_for_update(key.clone())
-                .await
-                .map_err(|e| ControlError::msg(e.to_string()))?
+            let prior = txn_get(&mut txn, &key).await?
                 .map(|bytes| serde_json::from_slice::<crawl4rs_core::OriginBudgetState>(&bytes))
                 .transpose()
                 .map_err(|e| ControlError::msg(e.to_string()))?;
@@ -502,12 +500,18 @@ impl JobStore for TikvStore {
             )
             .map_err(ControlError::msg)?;
             if wait == 0 {
+                // A grant changes the shared bucket and must join the lease's
+                // write conflict set. Merely reading the wait time need not.
+                check_item_lease(&mut txn, &item).await?;
                 txn_put(
                     &mut txn,
                     &key,
                     &serde_json::to_vec(&next).map_err(|e| ControlError::msg(e.to_string()))?,
                 )
                 .await?;
+            } else {
+                let lease = txn_get(&mut txn, &lease_key(item.shard, &item.id)).await?;
+                decode_current_lease(lease, &item)?;
             }
             Ok(wait)
         })
@@ -987,7 +991,9 @@ impl JobStore for TikvStore {
 
     async fn get(&self, id: &str) -> Result<Option<CrawlHeader>, ControlError> {
         let id = id.to_string();
-        state_txn!(self, txn, {
+        // Looking up metadata cannot publish anything. Joining the lease's
+        // write set here makes browser reads conflict with authorization writes.
+        state_txn!(self, txn, false, {
             Ok(get_row(&mut txn, &id).await?.map(header_of))
         })
     }
@@ -2205,7 +2211,7 @@ async fn ensure_credit_running(txn: &mut Transaction, id: &str) -> Result<(), Co
         let bytes = txn
             .get_for_update(format!("c4/c/{id}"))
             .await
-            .map_err(|e| ControlError::msg(e.to_string()))?
+            .map_err(txn_error)?
             .ok_or_else(|| ControlError::msg("missing billing crawl"))?;
         let row: CrawlRow = serde_json::from_slice(&bytes)
             .map_err(|_| ControlError::msg("invalid billing crawl"))?;
@@ -2298,9 +2304,7 @@ fn parse_ack(bytes: &[u8]) -> (u32, String) {
 }
 
 async fn txn_get(txn: &mut Transaction, key: &str) -> Result<Option<Vec<u8>>, ControlError> {
-    txn.get(key.to_string())
-        .await
-        .map_err(|err| ControlError::msg(err.to_string()))
+    txn.get(key.to_string()).await.map_err(txn_read_error)
 }
 
 async fn txn_put(txn: &mut Transaction, key: &str, value: &[u8]) -> Result<(), ControlError> {
@@ -2611,8 +2615,45 @@ fn ack_key(id: &str) -> String {
 }
 
 fn conflicted(err: &tikv_client::Error) -> bool {
-    let text = err.to_string().to_ascii_lowercase();
-    text.contains("conflict") || text.contains("locked")
+    use tikv_client::Error;
+    match err {
+        Error::ResolveLockError(_) => true,
+        Error::KeyError(key) => {
+            key.abort.is_empty()
+                && (key.locked.is_some() || key.conflict.is_some() || !key.retryable.is_empty())
+        }
+        Error::ExtractedErrors(errors) | Error::MultipleKeyErrors(errors) => {
+            !errors.is_empty() && errors.iter().all(conflicted)
+        }
+        _ => false,
+    }
+}
+
+fn txn_error(error: tikv_client::Error) -> ControlError {
+    if conflicted(&error) {
+        ControlError::TiKvRetryableConflict
+    } else {
+        ControlError::msg(error.to_string())
+    }
+}
+
+fn txn_read_error(error: tikv_client::Error) -> ControlError {
+    fn retryable(error: &tikv_client::Error) -> bool {
+        use tikv_client::Error;
+        match error {
+            Error::TxnNotFound(_) => true,
+            Error::KeyError(key) if key.abort.is_empty() && key.txn_not_found.is_some() => true,
+            Error::ExtractedErrors(errors) | Error::MultipleKeyErrors(errors) => {
+                !errors.is_empty() && errors.iter().all(retryable)
+            }
+            _ => conflicted(error),
+        }
+    }
+    if retryable(&error) {
+        ControlError::TiKvRetryableConflict
+    } else {
+        txn_error(error)
+    }
 }
 
 fn logical_page_id(item: &FrontierItem) -> String {
@@ -2653,6 +2694,102 @@ fn billing_authorized_key(crawl: &str, page: &str, origin: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grouped_tikv_conflicts_retry_without_retrying_terminal_or_unknown_outcomes() {
+        use tikv_client::{Error, ProtoKeyError};
+        let conflict = || {
+            Error::KeyError(Box::new(ProtoKeyError {
+                retryable: "write conflict".into(),
+                ..Default::default()
+            }))
+        };
+        let aborted = Error::KeyError(Box::new(ProtoKeyError {
+            abort: "transaction aborted".into(),
+            ..Default::default()
+        }));
+        assert!(matches!(
+            txn_error(Error::MultipleKeyErrors(vec![conflict()])),
+            ControlError::TiKvRetryableConflict
+        ));
+        assert!(!conflicted(&Error::MultipleKeyErrors(vec![conflict(), aborted])));
+        assert!(!conflicted(&Error::UndeterminedError(Box::new(conflict()))));
+        assert!(!conflicted(&Error::ExtractedErrors(vec![])));
+        let missing_status = || Error::MultipleKeyErrors(vec![Error::KeyError(Box::new(
+            ProtoKeyError {
+                txn_not_found: Some(Default::default()),
+                ..Default::default()
+            },
+        ))]);
+        assert!(matches!(
+            txn_read_error(missing_status()),
+            ControlError::TiKvRetryableConflict
+        ));
+        assert!(!conflicted(&missing_status()));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated local TiKV; uses OXCRAWL_TEST_TIKV_PD"]
+    async fn cancelling_before_commit_does_not_panic_or_write() {
+        let pd = std::env::var("OXCRAWL_TEST_TIKV_PD").expect("isolated TiKV required");
+        assert!(pd.starts_with("127.0.0.1:"), "test requires loopback PD");
+        let store = TikvStore::connect(&pd).await.unwrap();
+        let key = format!("fixture/cancellation/{}", uuid::Uuid::new_v4());
+        let buffered = tokio::sync::Notify::new();
+        let pending_txn = async {
+            state_txn!(&store, txn, {
+                txn_put(&mut txn, &key, b"uncommitted").await?;
+                buffered.notify_one();
+                std::future::pending::<Result<(), ControlError>>().await
+            })
+        };
+        tokio::select! {
+            _ = buffered.notified() => {},
+            result = pending_txn => panic!("transaction returned before cancellation: {result:?}"),
+        }
+        let value = async { state_txn!(&store, txn, { txn_get(&mut txn, &key).await }) }
+            .await
+            .unwrap();
+        assert!(value.is_none());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated local TiKV; uses OXCRAWL_TEST_TIKV_PD"]
+    async fn lock_resolution_retry_checks_the_lease_again() {
+        let pd = std::env::var("OXCRAWL_TEST_TIKV_PD").expect("isolated TiKV required");
+        assert!(pd.starts_with("127.0.0.1:"), "test requires loopback PD");
+        let store = TikvStore::connect(&pd).await.unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        let item = queued(&format!("{id}.example"), &id);
+        let shard = item.shard;
+        store.enqueue(item).await.unwrap();
+        let item = store.pull(&[shard], "http", 1).await.unwrap().remove(0);
+
+        crate::with_item_lease(item.clone(), async {
+            let mut attempts = 0;
+            let result = state_txn!(&store, _txn, {
+                attempts += 1;
+                if attempts == 1 {
+                    return Err(txn_error(tikv_client::Error::ResolveLockError(vec![])));
+                }
+                Ok(())
+            });
+            result.unwrap();
+            assert_eq!(attempts, 2);
+
+            let mut attempts = 0;
+            let result: Result<(), _> = state_txn!(&store, _txn, {
+                attempts += 1;
+                store.ack_item(&item).await?;
+                Err(txn_error(tikv_client::Error::ResolveLockError(vec![])))
+            });
+            assert!(matches!(result, Err(ControlError::LeaseMissing)));
+            assert_eq!(attempts, 1);
+            Ok::<_, ControlError>(())
+        })
+        .await
+        .unwrap();
+    }
 
     #[test]
     fn public_queries_accept_a_website_or_request_id() {
