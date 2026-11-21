@@ -1,88 +1,14 @@
 name: Deploy browser
 
-# Select an existing tag as the workflow ref; the deploy role only trusts tags.
 on:
-  push:
-    tags:
-      - "**"
   workflow_dispatch:
-
-concurrency:
-  group: browser-image
-  cancel-in-progress: false
 
 permissions:
   id-token: write
   contents: read
 
-env:
-  AWS_REGION: ap-northeast-1
-  ECR_REGISTRY: 723743794130.dkr.ecr.ap-northeast-1.amazonaws.com
-  ROLE_ARN: arn:aws:iam::723743794130:role/crawl4rs-gha-deploy
-
 jobs:
-  push:
-    runs-on: [self-hosted, oxcrawl-tokyo-core]
-    timeout-minutes: 60
-    outputs:
-      image: ${{ steps.image.outputs.image }}
-    steps:
-      - uses: actions/checkout@v7
-      - name: Validate strict I/O release
-        run: |
-          python3 scripts/test-io-contract.py
-          python3 scripts/check-io-contract.py --strict
-          python3 scripts/check-production-deps.py
-
-      - name: Check tag and deployment tools
-        run: |
-          set -euo pipefail
-          [[ "$GITHUB_REF_TYPE" == tag ]]
-          [[ "$GITHUB_REF_NAME" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          export PATH="$HOME/.local/bin:$PATH"
-          command -v aws
-          command -v podman
-      - uses: aws-actions/configure-aws-credentials@v6
-        with:
-          role-to-assume: ${{ env.ROLE_ARN }}
-          aws-region: ${{ env.AWS_REGION }}
-      - name: Build browser image
-        run: |
-          set -euo pipefail
-          export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
-          podman build --layers --format docker -f Dockerfile.browser -t "$ECR_REGISTRY/crawl4rs-browser:$GITHUB_REF_NAME" .
-      - id: image
-        name: Push browser image
-        run: |
-          set -euo pipefail
-          export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
-          export REGISTRY_AUTH_FILE="${RUNNER_TEMP}/containers-auth.json"
-          aws ecr get-login-password --region "$AWS_REGION" \
-            | podman login --username AWS --password-stdin "$ECR_REGISTRY"
-          podman push "$ECR_REGISTRY/crawl4rs-browser:$GITHUB_REF_NAME"
-
-          digest=$(aws ecr describe-images --repository-name crawl4rs-browser --image-ids "imageTag=$GITHUB_REF_NAME" --query 'imageDetails[0].imageDigest' --output text)
-          echo "image=$ECR_REGISTRY/crawl4rs-browser@$digest" >> "$GITHUB_OUTPUT"
-  deploy:
-    needs: push
-    runs-on: ubuntu-24.04
-    timeout-minutes: 25
-    env:
-      ECS_CLUSTER: crawl4rs
-      ECS_SERVICE: crawl4rs-browser
-      APPROVED_SOURCE_MANIFEST_REF: ${{ vars.APPROVED_SOURCE_MANIFEST_REF }}
-      APPROVED_SOURCE_POLICY_FINGERPRINT: ${{ vars.APPROVED_SOURCE_POLICY_FINGERPRINT }}
-      IO_POLICY: strict
-      S3_BUCKET: oxcrawl-ap-northeast-1-723743794130
-      S3_REGION: ap-northeast-1
-      S3_TASK_ROLE_ARN: arn:aws:iam::723743794130:role/oxcrawl-worker-regional-s3
-      IMAGE: ${{ needs.push.outputs.image }}
-    steps:
-      - uses: actions/checkout@v7
-      - uses: aws-actions/configure-aws-credentials@v6
-        with:
-          role-to-assume: ${{ env.ROLE_ARN }}
-          aws-region: ${{ env.AWS_REGION }}
-      - name: Update only the browser service
-        run: bash .github/scripts/roll-ecs.sh
+  release:
+    uses: ./.github/workflows/deploy.yml
+    with:
+      browser_only: true
