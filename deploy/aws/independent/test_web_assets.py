@@ -1,8 +1,10 @@
+import json
 import os
 from pathlib import Path
 import tempfile
 import hashlib
 import subprocess
+import tarfile
 import unittest
 from unittest.mock import patch
 import publish_web_assets as web
@@ -71,6 +73,54 @@ class StaticPublicationTest(unittest.TestCase):
             with patch.object(web, 'ROOT', root), patch.object(web, 'local_check', side_effect=[runtime, RuntimeError('bad origin')]):
                 with self.assertRaises(RuntimeError): web.publish(IMAGE + 'b' * 64, KEY, 1)
             self.assertEqual(os.readlink(root / 'html'), 'releases/' + 'a' * 64)
+
+    def test_static_bundle_rejects_traversal_and_symlinks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stage = root / 'stage'
+            stage.mkdir()
+            for path, kind in (('../escape', tarfile.REGTYPE), ('link', tarfile.SYMTYPE)):
+                archive = root / 'bad.tar'
+                with tarfile.open(archive, 'w') as bundle:
+                    member = tarfile.TarInfo(path)
+                    member.type = kind
+                    bundle.addfile(member)
+                with self.assertRaisesRegex(ValueError, 'bundle member'):
+                    web.extract_bundle(archive, stage)
+            self.assertEqual(list(stage.iterdir()), [])
+            self.assertFalse((root / 'escape').exists())
+
+    def test_watchdog_restores_pending_bundle(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            previous, candidate = 'a' * 64, 'b' * 64
+            web.activate(root, candidate)
+            state = root / 'state.json'
+            web.save(state, {'bundle_pending': True, 'previous': 'releases/' + previous})
+            with patch.object(web, 'ROOT', root):
+                web.recover()
+                web.recover()
+            self.assertEqual(os.readlink(root / 'html'), 'releases/' + previous)
+            self.assertFalse(json.loads(state.read_text())['bundle_pending'])
+
+    def test_static_bundle_rolls_back_after_failed_public_check(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            previous, candidate = 'a' * 64, 'b' * 64
+            directory = root / 'releases' / previous
+            directory.mkdir(parents=True)
+            self.assets(directory)
+            web.version_html(directory, previous)
+            web.activate(root, previous)
+            web.save(root / 'state.json', {'runtime_key': KEY, 'serial': 0})
+            runtime = {'Config': {'Image': IMAGE + previous},
+                       'Mounts': [{'Destination': '/usr/share/nginx', 'Source': str(root), 'RW': False}]}
+            with patch.object(web, 'ROOT', root), patch.object(web, 'local_check', return_value=runtime), \
+                 patch.object(web, 'download_bundle', side_effect=lambda _, directory: self.assets(directory)), \
+                 patch.object(web, 'check_public_bundle', side_effect=RuntimeError('bad public check')):
+                with self.assertRaisesRegex(RuntimeError, 'bad public check'):
+                    web.publish(None, None, 1, bundle_digest=candidate)
+            self.assertEqual(os.readlink(root / 'html'), 'releases/' + previous)
 
     def test_rejects_image_symlinks_and_missing_assets(self):
         with tempfile.TemporaryDirectory() as tmp:

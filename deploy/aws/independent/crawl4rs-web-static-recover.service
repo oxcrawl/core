@@ -1,0 +1,6 @@
+[Unit]
+Description=Restore an interrupted Crawl4rs Web static publication
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/libexec/crawl4rs/publish_web_assets.py --recover
