@@ -220,6 +220,19 @@ async fn main() {
     }
     let role = process_role_from_env().expect("worker process role");
     let worker_role = configured_worker_role(role);
+    let activation = match std::env::var("OXCRAWL_FETCH_STANDBY").as_deref() {
+        Ok("1") if role == ProcessRole::Fetch && env("AUDIT_ANCHOR").as_deref() != Ok("1") => {
+            Some(
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined2())
+                    .expect("standby activation signal registration"),
+            )
+        }
+        Ok("0") | Err(std::env::VarError::NotPresent) => None,
+        _ => {
+            eprintln!("OXCRAWL_FETCH_STANDBY must be 0 or 1; standby requires Fetch without audit anchoring");
+            std::process::exit(2);
+        }
+    };
     let expected_source_policy = match std::env::var("OXCRAWL_APPROVED_SOURCE_POLICY_FINGERPRINT") {
         Ok(value) if valid_policy_fingerprint(&value) => Some(value),
         Err(std::env::VarError::NotPresent) => None,
@@ -354,8 +367,13 @@ async fn main() {
     let drain = if role == ProcessRole::Fetch {
         let replica = new_replica_id();
         let worker = Arc::clone(&service);
-        let shutdown = shutdown_rx.clone();
+        let mut shutdown = shutdown_rx.clone();
         Some(tokio::spawn(async move {
+            if let Some(mut activation) = activation {
+                if !wait_for_fetch_activation(activation.recv(), &mut shutdown).await {
+                    return;
+                }
+            }
             worker.drain_frontier(replica, shutdown).await;
         }))
     } else {
@@ -477,6 +495,26 @@ fn env(suffix: &str) -> Result<String, std::env::VarError> {
         .or_else(|_| std::env::var(format!("CRAWL4RS_{suffix}")))
 }
 
+// A pending shutdown takes precedence over a concurrently delivered activation.
+async fn wait_for_fetch_activation(
+    activation: impl std::future::Future<Output = Option<()>>,
+    shutdown: &mut tokio::sync::watch::Receiver<bool>,
+) -> bool {
+    if *shutdown.borrow() {
+        return false;
+    }
+    tokio::select! {
+        biased;
+        _ = shutdown.changed() => false,
+        signal = activation => {
+            if signal.is_none() {
+                eprintln!("Fetch standby activation signal stream closed");
+            }
+            signal.is_some()
+        }
+    }
+}
+
 async fn watch_shutdown(tx: tokio::sync::watch::Sender<bool>) {
     let term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate());
     let ctrl_c = tokio::signal::ctrl_c();
@@ -506,4 +544,37 @@ fn is_loopback(bind: &str) -> bool {
     let host = bind.rsplit_once(':').map(|(host, _)| host).unwrap_or(bind);
     let host = host.trim_matches(['[', ']']);
     matches!(host, "127.0.0.1" | "localhost" | "::1")
+}
+
+#[cfg(test)]
+mod standby_tests {
+    use super::wait_for_fetch_activation;
+    use std::future::{pending, ready};
+    use tokio::sync::{oneshot, watch};
+
+    #[tokio::test]
+    async fn standby_only_activates_after_signal() {
+        let (_stop, mut shutdown) = watch::channel(false);
+        let (activate, signal) = oneshot::channel();
+        let mut waiting = std::pin::pin!(wait_for_fetch_activation(
+            async { signal.await.ok() },
+            &mut shutdown,
+        ));
+        tokio::select! {
+            biased;
+            _ = &mut waiting => panic!("Fetch activated without a signal"),
+            _ = ready(()) => {}
+        }
+        activate.send(()).unwrap();
+        assert!(waiting.await);
+    }
+
+    #[tokio::test]
+    async fn shutdown_prevents_activation_even_if_signal_is_ready() {
+        let (stop, mut shutdown) = watch::channel(false);
+        stop.send(true).unwrap();
+        assert!(!wait_for_fetch_activation(ready(Some(())), &mut shutdown).await);
+        shutdown.borrow_and_update();
+        assert!(!wait_for_fetch_activation(pending(), &mut shutdown).await);
+    }
 }
