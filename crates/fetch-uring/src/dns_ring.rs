@@ -138,7 +138,7 @@ impl Resolver {
         self.sender
             .try_send(Job {
                 host: host.into(),
-                deadline: deadline.min(Instant::now() + Duration::from_millis(1500)),
+                deadline,
                 reply,
                 _permit: permit,
             })
@@ -273,7 +273,8 @@ fn query_until(
             ];
             let mut seen = [false; 2];
             let mut retransmitted = false;
-            let retry_at = Instant::now() + remaining(attempt)? / 2;
+            let retry_at =
+                Instant::now() + (remaining(attempt)? / 2).min(Duration::from_millis(750));
             let mut addresses = Vec::new();
             let mut ttl = 60;
             for packet in &packets {
@@ -289,12 +290,14 @@ fn query_until(
             for _ in 0..8 {
                 let mut bytes = vec![0u8; 4096];
                 let receive_deadline = if retransmitted { attempt } else { retry_at };
-                let received_bytes = timed(
-                    r,
-                    opcode::Recv::new(types::Fd(fd), bytes.as_mut_ptr(), bytes.len() as u32)
-                        .build(),
-                    remaining(receive_deadline)?,
-                );
+                let received_bytes = remaining(receive_deadline).and_then(|wait| {
+                    timed(
+                        r,
+                        opcode::Recv::new(types::Fd(fd), bytes.as_mut_ptr(), bytes.len() as u32)
+                            .build(),
+                        wait,
+                    )
+                });
                 let n = match received_bytes {
                     Ok(n) => n,
                     Err(error)
@@ -314,8 +317,15 @@ fn query_until(
                         continue;
                     }
                     Err(error) => {
+                        // The linked timeout cancels the receive SQE. Expose a
+                        // resolver timeout while retaining the kernel cause.
+                        let kind = if error.raw_os_error() == Some(libc::ECANCELED) {
+                            io::ErrorKind::TimedOut
+                        } else {
+                            error.kind()
+                        };
                         return Err(io::Error::new(
-                            error.kind(),
+                            kind,
                             format!(
                                 "DNS receive failed (A_received={}, AAAA_received={}, retransmitted={}): {error}",
                                 seen[0], seen[1], retransmitted
@@ -404,12 +414,7 @@ fn query_until(
 
 #[cfg(test)]
 fn query(r: &mut IoUring, servers: &[SocketAddr], host: &str) -> io::Result<(Vec<IpAddr>, u32)> {
-    query_until(
-        r,
-        servers,
-        host,
-        Instant::now() + Duration::from_millis(1500),
-    )
+    query_until(r, servers, host, Instant::now() + crate::dns::LOOKUP_BUDGET)
 }
 
 #[cfg(test)]
@@ -421,8 +426,8 @@ mod tests {
         fixture_lookup(Duration::ZERO);
     }
     #[test]
-    fn single_resolver_receives_the_full_cold_lookup_budget() {
-        fixture_lookup(Duration::from_millis(650));
+    fn delayed_a_reply_can_complete_after_fast_aaaa_reply() {
+        fixture_lookup(Duration::from_millis(1800));
     }
     fn fixture_lookup(delay: Duration) {
         let server = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -431,28 +436,20 @@ mod tests {
             .unwrap();
         let address = server.local_addr().unwrap();
         let fixture = std::thread::spawn(move || {
-            std::thread::sleep(delay);
+            let mut pending_a = None;
             for _ in 0..2 {
                 let mut bytes = [0u8; 512];
                 let (n, peer) = server.recv_from(&mut bytes).unwrap();
-                let kind = u16::from_be_bytes([bytes[n - 4], bytes[n - 3]]);
-                let mut reply = bytes[..n].to_vec();
-                reply[2] = 0x81;
-                reply[3] = 0x80;
-                reply[7] = 1;
-                reply.extend_from_slice(&[0xc0, 0x0c]);
-                reply.extend_from_slice(&kind.to_be_bytes());
-                reply.extend_from_slice(&1u16.to_be_bytes());
-                reply.extend_from_slice(&5u32.to_be_bytes());
-                let ip = if kind == 1 {
-                    vec![93, 184, 216, 34]
+                let reply = response(&bytes[..n]);
+                if bytes[n - 3] == 1 {
+                    pending_a = Some((reply, peer));
                 } else {
-                    vec![0x20, 1, 0x48, 0x60, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
-                };
-                reply.extend_from_slice(&(ip.len() as u16).to_be_bytes());
-                reply.extend_from_slice(&ip);
-                server.send_to(&reply, peer).unwrap();
+                    server.send_to(&reply, peer).unwrap();
+                }
             }
+            let (reply, peer) = pending_a.unwrap();
+            std::thread::sleep(delay);
+            server.send_to(&reply, peer).unwrap();
         });
         let (addresses, ttl) = std::thread::Builder::new()
             .name("crawl4rs-dns-t".into())
@@ -542,6 +539,7 @@ mod tests {
             }
         });
         let error = query(&mut ring().unwrap(), &[address], "partial.test").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         assert!(
             error
                 .to_string()

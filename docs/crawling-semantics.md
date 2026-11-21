@@ -230,7 +230,7 @@ budget waits so a long wait does not reuse an expired authorization.
 
 DNS validation and dialling share the runtime's process-lifetime ring authority:
 four ring workers, 64 admitted jobs, 4096 cache cells, 16 addresses per answer,
-and a 1.5-second query deadline. Only configured system resolvers are used;
+and a four-second query deadline. Only configured system resolvers are used;
 there is no system/blocking/Tokio fallback. UDP truncation uses bounded TCP DNS.
 Positive entries honor the smallest returned TTL, capped at 60 seconds; failures
 are cached for one second. Mixed public/private answers are rejected as a set.
@@ -239,7 +239,7 @@ until the kernel operations drain. Missing DNS ring capabilities/configuration
 fail startup, including the admit process. The workers are bounded and retained
 for the process lifetime rather than recreated for individual requests.
 
-The 1.5-second DNS deadline starts when the ring job is admitted, including its
+The four-second DNS deadline starts when the ring job is admitted, including its
 queue wait. Each configured system resolver can retransmit unanswered A/AAAA
 questions once inside its existing time allocation, including a temporary
 SERVFAIL response. A completed family is never
@@ -247,11 +247,11 @@ resent and a partial address set never authorizes a public URL. Negative DNS
 response codes and family-completion/deadline evidence survive the cache and
 dial path; no alternate resolver or I/O backend is selected.
 Cache hits do not occupy ring-job admission. Misses can coalesce behind one
-per-name lookup with at most 256 cache waiters, sharing the original 1.5-second
+per-name lookup with at most 256 cache waiters, sharing the same four-second
 deadline; actual ring jobs remain bounded at 64. Cache expiry is still honored.
 
 Robots acquisition permits one retry for typed temporary connection errors
-or an eligible HTTP 502, 503 or 504. Responses with Retry-After, confirmed
+or an eligible HTTP 408, 500, 502, 503 or 504. Responses with Retry-After, confirmed
 access restrictions, or a potential plain-text denial document stay on the
 existing policy path. The retry uses the same identity, headers and policy
 admission, and shares a single ten-second total budget with redirects.
@@ -259,15 +259,19 @@ Structured failure logs record acquisition categories or an unusable response's
 status and body-limit flags without recording URLs or response contents. Temporary acquisition failures
 are negatively cached for five seconds; other failures retain the existing
 60-second cache. Confirmed denials, access challenges and Retry-After cooldowns
-are not overridden. Pages remain unavailable until valid robots rules are loaded.
+are not overridden. Complete ordinary 4xx responses, including 404, 410 and 418, use any
+applicable rules in the response and otherwise allow the requested path.
+Authentication, access challenges, legal restrictions, rate limits, temporary
+failures and Retry-After responses do not grant permission. On these or server
+errors a canonical plain-text deny-all can still confirm refusal. Partial
+responses (including HTTP 206), truncation and oversized policy bodies cannot
+establish permission. Failure details include the policy origin, number of wire
+attempts and redirects, and response status and size when available.
 
-A non-success robots response can add an unconditional denial, never permission:
-only a complete UTF-8 `text/plain` document within the parsing bound, containing
-canonical robots directives and an applicable `Disallow: /` without any applicable
-Allow exception, is accepted as deny-all. This covers explicit publisher denials
-served with HTTP 418. Arbitrary error bodies, truncated rules, HTML, other-agent
-rules and permissive/partial rules remain unavailable. Normal successful robots
-parsing and this restrictive error check run on the bounded CPU executor.
+If robots acquisition fails during the network request or exceeds the redirect
+limit, use the last known rules or default to allowing the path when no rules
+are cached. Cache that fallback for the failure's negative-cache interval.
+Publisher admission failures and access restrictions still stop the request.
 
 Publisher reservations use an absolute ready time. Time spent waiting for the
 origin mutex consumes the reserved delay instead of starting it again after

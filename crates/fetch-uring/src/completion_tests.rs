@@ -60,6 +60,7 @@ fn completed_fixture() -> (Shard, std::os::unix::net::UnixStream) {
         out_off: 0,
         proxy_buf: Vec::new(),
         recv_buf: vec![0; 16],
+        private_recv: false,
         send_on: false,
         recv_on: true,
         inflight: 1,
@@ -192,4 +193,119 @@ fn a_pending_send_without_a_live_receive_delays_pooling() {
             libc::close(item.fd);
         }
     }
+}
+
+#[cfg(test)]
+mod address_fallback {
+    use super::*;
+    #[tokio::test]
+    async fn immediate_connect_failure_uses_second_address() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let reachable = listener.local_addr().unwrap();
+        // Only 127.0.0.1 is bound on this port. Force a primary connect CQE
+        // with ECONNREFUSED before the staggered second dial can start.
+        let refused = SocketAddr::new([127, 0, 0, 2].into(), reachable.port());
+        let req = FetchRequest {
+            url: format!("http://{reachable}/"),
+            timeout: Duration::from_secs(3),
+            ..Default::default()
+        };
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut buf = [0; 1024];
+            socket.read(&mut buf).unwrap();
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .unwrap();
+        });
+        let engine = UringEngine::spawn(1, false).unwrap();
+        let page = engine
+            .roundtrip(
+                &req,
+                Url::parse(&req.url).unwrap(),
+                vec![refused, reachable],
+            )
+            .await
+            .unwrap();
+        assert_eq!(page.body, b"ok");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn public_dial_pairs_use_distinct_families_and_completion_ids() {
+        let addresses = ["[2001:db8::1]:443", "[2001:db8::2]:443", "192.0.2.1:443"]
+            .map(|address| address.parse().unwrap());
+        assert_eq!(race_addrs(&addresses), [addresses[2], addresses[0]]);
+        assert_ne!(pack(9, 1, OP_CONNECT), pack(9, 1, OP_CONNECT_ALT));
+    }
+}
+
+#[test]
+fn exhausted_receive_group_continues_on_the_same_socket() {
+    let (mut shard, mut peer) = completed_fixture();
+    shard.provided = true;
+    handle_cqe(&mut shard, pack(0, 1, OP_RECV_MULTI), -libc::ENOBUFS, 0);
+    std::io::Write::write_all(&mut peer, b"data").unwrap();
+    shard.ring.submit_and_wait(1).unwrap();
+    let entry = shard.ring.completion().next().unwrap();
+    assert_eq!(entry.user_data(), pack(0, 1, OP_RECV));
+    assert_eq!(entry.result(), 4);
+    let conn = shard.conns[0].as_mut().unwrap();
+    assert_eq!(&conn.recv_buf[..4], b"data");
+    assert_eq!(conn.inflight, 1);
+    unsafe { libc::close(conn.fd) };
+    conn.fd = -1;
+}
+
+#[test]
+fn goaway_releases_an_expired_unsent_job_while_accepted_stream_drains() {
+    let (mut shard, _peer) = completed_fixture();
+    let conn = shard.conns[0].as_mut().unwrap();
+    let mut h2 = H2Machine::new();
+    h2.request_bytes(&conn.url, "ua", &[]);
+    conn.h2 = Some(h2);
+    let (reply, mut rx) = oneshot::channel();
+    conn.h2_queue.push(Job {
+        body_prefix: None,
+        url: conn.url.clone(),
+        addrs: vec![],
+        ua: String::new(),
+        headers: vec![],
+        method: "GET".into(),
+        body: vec![],
+        proxy: None,
+        proxy_addr: None,
+        prefetch: false,
+        h2c: false,
+        deadline: Instant::now(),
+        reply: Reply {
+            sender: reply,
+            _permit: Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
+        },
+        coalesce: true,
+    });
+    conn.credited = 2;
+    shard.host_inflight.insert(conn.host_key.clone(), 2);
+    settle_h2(
+        &mut shard,
+        0,
+        &[0, 0, 8, 7, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0],
+    );
+    assert!(
+        rx.try_recv()
+            .unwrap()
+            .unwrap_err()
+            .to_string()
+            .contains("deadline exceeded")
+    );
+    let conn = shard.conns[0].as_mut().unwrap();
+    assert!(conn.h2_queue.is_empty());
+    assert!(conn.h2.as_ref().unwrap().busy());
+    assert_eq!(conn.credited, 1);
+    assert_eq!(shard.host_inflight[&conn.host_key], 1);
+    unsafe { libc::close(conn.fd) };
+    conn.fd = -1;
 }

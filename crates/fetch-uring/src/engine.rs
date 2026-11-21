@@ -34,6 +34,7 @@ const OP_CANCEL: u8 = 6;
 const OP_PROVIDE: u8 = 7;
 const OP_RECV_MULTI: u8 = 8;
 const OP_SEND_ZC: u8 = 9;
+const OP_CONNECT_ALT: u8 = 10;
 const SEND_BUFS: usize = 32;
 const SEND_LEN: usize = 16 * 1024;
 const IDLE_TTL: std::time::Duration = std::time::Duration::from_secs(15);
@@ -157,6 +158,7 @@ struct Conn {
     out_off: usize,
     proxy_buf: Vec<u8>,
     recv_buf: Vec<u8>,
+    private_recv: bool,
     send_on: bool,
     recv_on: bool,
     inflight: u32,
@@ -545,11 +547,11 @@ impl UringEngine {
             let addrs = if req.public_only {
                 self.dns.resolve_public(host, port).await?
             } else {
-                race_addrs(&self.dns.resolve(host, port).await?)
+                self.dns.resolve(host, port).await?
             };
             // QUIC's current runtime-tokio transport is not an io_uring path.
             // HTTP/1.1 and HTTP/2 both stay on the ring, including policy round trips.
-            let page = self.roundtrip(&req, url, addrs).await?;
+            let page = self.roundtrip(&req, url, race_addrs(&addrs)).await?;
             if !req.follow_redirects {
                 return Ok(page);
             }
@@ -1087,6 +1089,7 @@ fn start_job(shard: &mut Shard, job: Job) -> io::Result<()> {
             out_off: 0,
             proxy_buf: Vec::new(),
             recv_buf: vec![0; 16 * 1024],
+            private_recv: false,
             send_on: false,
             recv_on: false,
             inflight: 0,
@@ -1144,7 +1147,11 @@ fn start_job(shard: &mut Shard, job: Job) -> io::Result<()> {
         !signed && job.proxy.is_none() && shard.seen_tcp.contains(&dkey) && enable_fastopen(fd);
     // The second family waits 200ms. Dialing it immediately leaves its fd
     // attached for the whole response, and that blocks keep-alive reuse.
-    let second = job.addrs.get(1).copied();
+    let second = if job.proxy.is_none() {
+        job.addrs.get(1).copied()
+    } else {
+        None
+    };
     let slot = alloc_slot(shard);
     let mut conn = Conn {
         body_prefix: job.body_prefix.clone(),
@@ -1171,6 +1178,7 @@ fn start_job(shard: &mut Shard, job: Job) -> io::Result<()> {
         out_off: 0,
         proxy_buf: Vec::new(),
         recv_buf: vec![0; 16 * 1024],
+        private_recv: false,
         send_on: false,
         recv_on: false,
         inflight: 0,
@@ -1462,7 +1470,11 @@ fn arm_connect(shard: &mut Shard, slot: u32, alt: bool) {
     let Some(addr) = addr else {
         return;
     };
-    let ud = pack(slot, conn.generation, OP_CONNECT);
+    let ud = pack(
+        slot,
+        conn.generation,
+        if alt { OP_CONNECT_ALT } else { OP_CONNECT },
+    );
     if alt {
         conn.alt_ud = ud;
     } else {
@@ -1516,7 +1528,7 @@ fn handle_cqe(shard: &mut Shard, ud: u64, result: i32, flags: u32) {
             recycle_provided(shard, id);
         }
     }
-    let (phase, inflight, alt_ud) = {
+    let (phase, inflight) = {
         let Some(conn) = shard.conns.get_mut(slot as usize).and_then(|c| c.as_mut()) else {
             if op == OP_SEND_ZC && flags & (1 << 1) == 0 {
                 release_zc(shard, ud);
@@ -1538,7 +1550,7 @@ fn handle_cqe(shard: &mut Shard, ud: u64, result: i32, flags: u32) {
                 conn.recv_on = false;
             }
         }
-        (conn.phase, conn.inflight, conn.alt_ud)
+        (conn.phase, conn.inflight)
     };
     if phase == Phase::Done {
         // Bytes consumed after HTTP completion were not passed through rustls.
@@ -1559,16 +1571,61 @@ fn handle_cqe(shard: &mut Shard, ud: u64, result: i32, flags: u32) {
         }
         return;
     }
-    if result < 0 && op == OP_CONNECT && ud == alt_ud {
-        if let Some(conn) = shard.conns[slot as usize].as_mut() {
+    if op == OP_CANCEL {
+        // Cancellation can race a successful completion (ENOENT).
+        return;
+    }
+    if matches!(op, OP_CONNECT | OP_CONNECT_ALT) {
+        let conn = shard.conns[slot as usize].as_mut().unwrap();
+        if phase != Phase::Connect {
+            // The other socket already won. Release only the losing descriptor.
             if conn.alt_fd >= 0 {
                 unsafe { libc::close(conn.alt_fd) };
                 conn.alt_fd = -1;
             }
+            return;
         }
-        return;
+        if result < 0 {
+            if op == OP_CONNECT && tfo_rejected(-result) && retry_without_tfo(shard, slot) {
+                return;
+            }
+            let conn = shard.conns[slot as usize].as_mut().unwrap();
+            if op == OP_CONNECT_ALT {
+                unsafe { libc::close(conn.alt_fd) };
+                conn.alt_fd = -1;
+                if conn.fd >= 0 {
+                    return;
+                }
+            } else {
+                if conn.fd >= 0 {
+                    unsafe { libc::close(conn.fd) };
+                    conn.fd = -1;
+                }
+                if conn.alt_fd >= 0 {
+                    conn.last_ud = conn.alt_ud;
+                    return;
+                }
+                if let Some(next) = conn.second.take() {
+                    match dial(next) {
+                        Ok((fd, addr)) => {
+                            conn.fd = fd;
+                            conn.sock_addr = Some(addr);
+                            conn.peer = Some(next);
+                            conn.tfo = false;
+                            arm_connect(shard, slot, false);
+                        }
+                        Err(err) => fail(shard, slot, err),
+                    }
+                    return;
+                }
+            }
+        }
     }
-    if result < 0 && op == OP_CONNECT && tfo_rejected(-result) && retry_without_tfo(shard, slot) {
+    if op == OP_RECV_MULTI && result == -libc::ENOBUFS && flags & (1 << 1) == 0 {
+        // The multishot receive has ended. Continue on the same socket using
+        // this connection's existing buffer, without replaying the request.
+        shard.conns[slot as usize].as_mut().unwrap().private_recv = true;
+        arm_recv(shard, slot);
         return;
     }
     if result < 0 && op == OP_SEND_ZC {
@@ -1611,7 +1668,7 @@ fn handle_cqe(shard: &mut Shard, ud: u64, result: i32, flags: u32) {
         return;
     }
     match op {
-        OP_CONNECT => on_connect(shard, slot, ud),
+        OP_CONNECT | OP_CONNECT_ALT => on_connect(shard, slot, ud),
         OP_SEND | OP_SEND_ZC => {
             if op == OP_SEND_ZC && flags & (1 << 1) == 0 {
                 release_zc(shard, ud);
@@ -1619,13 +1676,6 @@ fn handle_cqe(shard: &mut Shard, ud: u64, result: i32, flags: u32) {
             on_send(shard, slot, result as usize);
         }
         OP_RECV | OP_RECV_MULTI => on_recv(shard, slot, result as usize, flags),
-        OP_CANCEL => {
-            if let Some(conn) = shard.conns[slot as usize].as_mut() {
-                if conn.phase == Phase::Done {
-                    release(shard, slot);
-                }
-            }
-        }
         _ => {}
     }
 }
@@ -1647,24 +1697,19 @@ fn on_connect(shard: &mut Shard, slot: u32, ud: u64) {
     let Some(conn) = shard.conns[slot as usize].as_mut() else {
         return;
     };
-    if conn.phase != Phase::Connect {
-        conn.second = None;
-        if ud == conn.alt_ud && conn.alt_fd >= 0 {
-            unsafe { libc::close(conn.alt_fd) };
-            conn.alt_fd = -1;
-        }
-        return;
-    }
-    if conn.alt_fd >= 0 && ud == conn.alt_ud {
-        // Second address won. Drop the first socket.
-        unsafe { libc::close(conn.fd) };
-        conn.fd = conn.alt_fd;
-        conn.alt_fd = -1;
-    } else if conn.alt_fd >= 0 && ud != conn.alt_ud {
-        // Leave the loser open until its completion. Closing now can reuse the fd.
-        let cancel = opcode::AsyncCancel::new(conn.alt_ud)
-            .build()
-            .user_data(pack(slot, conn.generation, OP_CANCEL));
+    let loser = if ud == conn.alt_ud {
+        std::mem::swap(&mut conn.fd, &mut conn.alt_fd);
+        pack(slot, conn.generation, OP_CONNECT)
+    } else {
+        conn.alt_ud
+    };
+    if conn.alt_fd >= 0 {
+        // Keep the loser's fd and sockaddr alive until its own CQE arrives.
+        let cancel = opcode::AsyncCancel::new(loser).build().user_data(pack(
+            slot,
+            conn.generation,
+            OP_CANCEL,
+        ));
         conn.inflight += 1;
         let _ = push_sq(&mut shard.ring, &cancel);
     }
@@ -1863,7 +1908,7 @@ fn dispatch_queued(shard: &mut Shard, slot: u32) {
     }
 }
 
-/// The handshake picked HTTP/1.1. Each queued request needs its own socket.
+/// Move unsent jobs off a connection that cannot open streams for them.
 fn spill_queued(shard: &mut Shard, slot: u32) {
     let jobs = match shard.conns[slot as usize].as_mut() {
         Some(conn) => std::mem::take(&mut conn.h2_queue),
@@ -1881,6 +1926,15 @@ fn spill_queued(shard: &mut Shard, slot: u32) {
         }
     }
     for mut job in jobs {
+        if job.reply.is_closed() {
+            continue;
+        }
+        if job.deadline <= Instant::now() {
+            let _ = job.reply.send(Err(CrawlError::fetch(
+                "uring fetch timed out (deadline exceeded)",
+            )));
+            continue;
+        }
         job.coalesce = false;
         if let Err(err) = start_job(shard, job) {
             let _ = err;
@@ -2107,7 +2161,10 @@ fn arm_recv(shard: &mut Shard, slot: u32) {
     // Multishot stays armed across TLS records. Single-shot left a gap after
     // every record, and books.toscrape.com then withheld the rest of the body
     // until the next ACK round-trip.
-    let use_multi = shard.provided && shard.conns[slot as usize].as_ref().is_some_and(|c| !c.ktls);
+    let use_multi = shard.provided
+        && shard.conns[slot as usize]
+            .as_ref()
+            .is_some_and(|c| !c.ktls && !c.private_recv);
     let Some(conn) = shard.conns[slot as usize].as_mut() else {
         return;
     };
@@ -2475,8 +2532,10 @@ fn settle_h2(shard: &mut Shard, slot: u32, plain: &[u8]) {
             }
         }
 
-        let fatal = h2.fatal().map(|err| err.to_string());
         let finished = h2.drain_finished();
+        let fatal = h2.fatal().map(str::to_owned).or_else(|| {
+            (h2.goaway && !h2.busy()).then(|| "http2 connection drained after goaway".to_owned())
+        });
         (control, fatal, finished)
     };
     if !control.is_empty() {
@@ -2492,6 +2551,14 @@ fn settle_h2(shard: &mut Shard, slot: u32, plain: &[u8]) {
         if let Some(reply) = take_h2_reply(shard, slot, stream) {
             held.push(reply);
         }
+    }
+    if shard.conns[slot as usize].as_ref().is_some_and(|conn| {
+        conn.h2
+            .as_ref()
+            .is_some_and(|h2| h2.goaway && h2.fatal().is_none())
+            && !conn.h2_queue.is_empty()
+    }) {
+        spill_queued(shard, slot);
     }
     if let Some(err) = fatal {
         for reply in held {

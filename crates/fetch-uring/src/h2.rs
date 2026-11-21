@@ -326,9 +326,14 @@ impl H2Machine {
                     }
                 }
                 0x3 => {
-                    self.fail_stream(stream, "http2 stream reset");
+                    let Ok(bytes) = payload.as_slice().try_into() else {
+                        self.fail_stream(stream, "invalid http2 stream reset payload");
+                        continue;
+                    };
+                    let code = u32::from_be_bytes(bytes);
+                    self.fail_stream(stream, &format!("http2 stream reset (code={code})"));
                     // REFUSED_STREAM explicitly says the request was not processed.
-                    if payload.as_slice() == 7u32.to_be_bytes() {
+                    if code == 7 {
                         if let Some(state) = self.streams.get_mut(&stream) {
                             state.retryable = true;
                         }
@@ -347,17 +352,20 @@ impl H2Machine {
                 }
                 0x7 => {
                     self.goaway = true;
-                    let mut pending = false;
-                    for state in self.streams.values_mut() {
-                        if !state.stream_done {
-                            pending = true;
-                            state.error = Some("http2 goaway before the response finished".into());
-                            state.retryable = true;
+                    if stream != 0 || payload.len() < 8 {
+                        self.conn_error = Some("invalid http2 goaway frame".into());
+                        break;
+                    }
+                    let last = u32::from_be_bytes(payload[..4].try_into().unwrap()) & 0x7fff_ffff;
+                    let code = u32::from_be_bytes(payload[4..8].try_into().unwrap());
+                    for (&id, state) in &mut self.streams {
+                        if !state.stream_done && (id > last || code != 0) {
+                            state.error = Some(format!(
+                                "http2 goaway (code={code}, last_stream={last}, stream={id})"
+                            ));
+                            state.retryable = id > last;
                             state.stream_done = true;
                         }
-                    }
-                    if pending {
-                        self.conn_error = Some("http2 goaway before the response finished".into());
                     }
                 }
                 _ => {}
@@ -730,7 +738,27 @@ mod tests {
         payload.extend_from_slice(&0u32.to_be_bytes());
         payload.extend_from_slice(&0u32.to_be_bytes());
         machine.push(&frame(0x7, 0, 0, &payload));
-        assert!(machine.fatal().unwrap().contains("goaway"));
+        assert!(machine.drain_finished()[0].retryable);
+        assert!(!machine.can_reuse());
+    }
+
+    #[test]
+    fn graceful_goaway_drains_accepted_stream_and_rejects_later_stream() {
+        let url = url::Url::parse("https://example.com/").unwrap();
+        let mut machine = H2Machine::new();
+        machine.request_bytes(&url, "ua", &[]);
+        machine.request_bytes(&url, "ua", &[]);
+        machine.push(&frame(0x7, 0, 0, &[0, 0, 0, 1, 0, 0, 0, 0]));
+        let rejected = machine.drain_finished();
+        assert_eq!(rejected.len(), 1);
+        assert_eq!(rejected[0].id, 3);
+        assert!(rejected[0].retryable);
+        assert!(machine.busy());
+        assert!(!machine.can_open());
+        respond_id(&mut machine, 1, "200", b"ok");
+        let finished = machine.drain_finished();
+        assert_eq!(finished[0].body, b"ok");
+        assert!(finished[0].error.is_none());
         assert!(!machine.can_reuse());
     }
 
@@ -829,7 +857,10 @@ mod tests {
             machine.push(&frame(0x3, 0, 1, &code.to_be_bytes()));
             let done = machine.drain_finished();
             assert_eq!(done.len(), 1);
-            assert!(done[0].error.is_some());
+            assert_eq!(
+                done[0].error,
+                Some(format!("http2 stream reset (code={code})"))
+            );
             assert_eq!(done[0].retryable, retryable);
         }
     }

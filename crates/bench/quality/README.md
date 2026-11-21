@@ -261,7 +261,7 @@ and controls retain separate results.
 
 HTTP 418 by itself is not a confirmed refusal. The runtime can enforce a bounded,
 complete canonical robots document that unconditionally disallows this crawler,
-even on an error status; an opaque 418 remains a technical failure. The report
+even on an error status; a complete ordinary 418 with no applicable rule allows the path. The report
 uses explicit core denial reasons, including the originating HTTP result for a
 skipped Auto mode, rather than interpreting every robots error as refusal.
 
@@ -282,3 +282,53 @@ an absolute reliability measurement, not a causal before/after claim. Identical
 manifest/binary hashes are required to resume. The report includes every refusal
 and technical failure with its error evidence, as well as the stricter full-corpus
 acquisition rate. Ordinary I/O remains confined to this bench tooling.
+
+## Local 100,000-site paired benchmark
+
+From the repository root, freeze a Tranco list by permanent ID and pin the
+public suffix data used to deduplicate registrable domains. The November run
+uses list 46YVX and seed 20261121. Each rank decile supplies 10,000 distinct
+sites, including unreachable domains. The first 1,000 rows are a stratified
+pilot and remain part of the full cohort.
+
+```sh
+p=target/live100k-reproduction
+mkdir -p "$p"
+curl -fLsS https://tranco-list.eu/download/46YVX/1000000 -o "$p/ranks.csv"
+cp /usr/share/publicsuffix/public_suffix_list.dat "$p/suffix.dat"
+python3 crates/bench/quality/live_paired.py freeze "$p/ranks.csv" 46YVX "$p/suffix.dat" "$p/sites.csv"
+bash crates/bench/quality/build_live_pair.sh "$p" 78f168e
+python3 crates/bench/quality/run_live_campaign.py "$p/sites.csv" "$p/round1" \
+  "$p/baseline-build/release/live-worker" "$p/candidate-build/release/live-worker"
+python3 crates/bench/quality/live_report.py "$p/sites.csv" "$p/round1"
+```
+
+The local benchmark journal stores metadata and shared per-origin admission.
+Use the same output directory to resume an interrupted campaign with the same
+inputs. Each 1,000-site wave recycles both workers. The two binaries contact
+public sites using their own robots decisions, a common origin budget and a
+persistent veto on paths already confirmed denied. Each version has one browser
+slot. The seed determines the four measurement orders per site. An unavailable
+robots file, an HTTP challenge and a paired veto have separate outcome fields.
+
+The free run uses the local HTTP stack and Chromium. Its network counters and
+Chrome RSS samples are host-wide; shared memory pages can be counted more than
+once. Full-corpus success rates become available when each lane is complete.
+Use `live_report.py --pilot` for the first thousand sites. Reported causes
+include underlying DNS details even when the failure surfaced during robots
+acquisition. The diagnostic journal contains no captured page bodies.
+
+For the three-version comparison, add `--with-dns-fix` after the baseline
+commit in the build command. Once the first full report is complete, run:
+
+```sh
+python3 crates/bench/quality/verify_live_fix.py "$p/sites.csv" "$p/round1" "$p/round2" \
+  "$p/candidate-build/release/live-worker" "$p/optimized-build/release/live-worker" \
+  crates/bench/quality/live_paired.py
+```
+
+The validation cohort samples up to 256 observed missing-family DNS failures
+and 256 earlier successes. It preserves publisher refusals and cooldowns from
+the first campaign. The subsequent full campaign uses the original 100,000
+sites. In round two the report's baseline label denotes the original candidate;
+the candidate label denotes the additional DNS adjustment.

@@ -9,7 +9,7 @@ use hyper::{Request, Response};
 use hyper_util::rt::TokioIo;
 use std::convert::Infallible;
 
-async fn serve() -> u16 {
+async fn serve_with_policy_status(policy_status: u16) -> u16 {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move {
@@ -19,10 +19,10 @@ async fn serve() -> u16 {
             };
             let io = TokioIo::new(stream);
             tokio::spawn(async move {
-                let service = service_fn(|req: Request<hyper::body::Incoming>| async move {
+                let service = service_fn(move |req: Request<hyper::body::Incoming>| async move {
                     let html = b"<html><head><title>Hello</title></head><body><h1>Integration</h1><p>Page body.</p></body></html>";
                     let (content_type, body) = match req.uri().path() {
-                        "/robots.txt" => ("text/plain", b"User-agent: *\nAllow: /\n".to_vec()),
+                        "/robots.txt" => ("text/plain", b"User-agent: *\nDisallow: /private\n".to_vec()),
                         "/native.md" => ("text/markdown", "# 原生文档\n\n正文和 [链接](next)\n\n`[code](untouched)`\n".as_bytes().to_vec()),
                         "/plain" => ("text/plain", "a < b 与 C# *literal*".as_bytes().to_vec()),
                         "/delayed" => ("text/html", br#"<html><body><p id="content">Waiting for the document content.</p><script>setTimeout(()=>fetch('/api').then(r=>r.text()).then(t=>document.getElementById('content').textContent=t),20)</script></body></html>"#.to_vec()),
@@ -32,7 +32,11 @@ async fn serve() -> u16 {
                         _ => ("text/html; charset=utf-8", html.to_vec()),
                     };
                     let response = Response::builder()
-                        .status(200)
+                        .status(if req.uri().path() == "/robots.txt" {
+                            policy_status
+                        } else {
+                            200
+                        })
                         .header("content-type", content_type)
                         .body(Full::new(Bytes::from(body)))
                         .unwrap();
@@ -47,7 +51,7 @@ async fn serve() -> u16 {
 
 #[tokio::test]
 async fn crawls_a_local_page_over_http() {
-    let port = serve().await;
+    let port = serve_with_policy_status(418).await;
     let dir = std::env::temp_dir().join(format!("crawl4rs-it-{}-{}", std::process::id(), port));
     let _ = std::fs::remove_dir_all(&dir);
     let crawler = Crawler::bootstrap(Options {
@@ -68,6 +72,13 @@ async fn crawls_a_local_page_over_http() {
         fetch_mode: FetchMode::Http,
         ..CrawlerRunConfig::default()
     };
+    let denied = crawler
+        .arun(&format!("http://127.0.0.1:{port}/private"), cfg.clone())
+        .await;
+    assert!(!denied[0].success);
+    let report = denied[0].execution.as_ref().unwrap();
+    assert_eq!(report.error_code.as_deref(), Some("robots_denied"));
+    assert!(report.attempts.is_empty());
     let results = crawler
         .arun(&format!("http://127.0.0.1:{port}/"), cfg)
         .await;
@@ -82,7 +93,7 @@ async fn crawls_a_local_page_over_http() {
 
 #[tokio::test]
 async fn routes_content_formats_and_exposes_provenance() {
-    let port = serve().await;
+    let port = serve_with_policy_status(200).await;
     let dir = std::env::temp_dir().join(format!("crawl4rs-formats-{}-{port}", std::process::id()));
     let crawler = Crawler::bootstrap(Options {
         shards: 1,
@@ -236,7 +247,7 @@ async fn browser_revisits_cacheable_page() {
 #[tokio::test]
 #[ignore = "requires installed Chromium"]
 async fn browser_render_delay_keeps_request_policy_events_moving() {
-    let port = serve().await;
+    let port = serve_with_policy_status(200).await;
     let crawler = Crawler::bootstrap_async(Options {
         shards: 1,
         sqpoll: false,

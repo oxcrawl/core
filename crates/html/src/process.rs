@@ -1830,6 +1830,17 @@ fn enrich_media(
 ) {
     let selector =
         scraper::Selector::parse("img, picture source, video source, audio source").unwrap();
+    // Match the first existing item, including when the initial walk kept duplicates.
+    let index = |items: &[MediaItem]| {
+        let mut positions = std::collections::HashMap::new();
+        for (i, item) in items.iter().enumerate() {
+            positions.entry(item.src.clone()).or_insert(i);
+        }
+        positions
+    };
+    let mut images = index(&media.images);
+    let mut videos = index(&media.videos);
+    let mut audios = index(&media.audios);
     for el in doc.select(&selector) {
         if el
             .ancestors()
@@ -1867,14 +1878,15 @@ fn enrich_media(
             .find(|n| matches!(n.value().name(), "picture" | "audio" | "video"));
         let parent_tag = parent.map(|p| p.value().name());
         let alt = attrs.attr("alt").unwrap_or("").to_owned();
+        let srcset = sets.join(", ");
         for src in candidates {
             if !url::Url::parse(&src).is_ok_and(|u| matches!(u.scheme(), "http" | "https")) {
                 continue;
             }
-            let list = match parent_tag {
-                Some("audio") => &mut media.audios,
-                Some("video") => &mut media.videos,
-                _ => &mut media.images,
+            let (list, positions) = match parent_tag {
+                Some("audio") => (&mut media.audios, &mut audios),
+                Some("video") => (&mut media.videos, &mut videos),
+                _ => (&mut media.images, &mut images),
             };
             if cfg.exclude_external_images
                 && matches!(parent_tag, None | Some("picture"))
@@ -1887,10 +1899,9 @@ fn enrich_media(
             {
                 continue;
             }
-            let srcset = sets.join(", ");
-            if let Some(existing) = list.iter_mut().find(|i| i.src == src) {
+            if let Some(&i) = positions.get(&src) {
                 if !srcset.is_empty() {
-                    existing.srcset = srcset;
+                    list[i].srcset.clone_from(&srcset);
                 }
                 continue;
             }
@@ -1903,11 +1914,12 @@ fn enrich_media(
             if matches!(parent_tag, None | Some("picture")) && score < cfg.image_score_threshold {
                 continue;
             }
+            positions.insert(src.clone(), list.len());
             list.push(MediaItem {
                 src,
                 alt: alt.clone(),
                 desc,
-                srcset,
+                srcset: srcset.clone(),
                 score,
             });
         }
