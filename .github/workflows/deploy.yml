@@ -17,7 +17,7 @@ env:
 jobs:
   push:
     # Compile on the persistent native runner; release the runner before ECS waits.
-    runs-on: [self-hosted, crawl4rs-release]
+    runs-on: [self-hosted, oxcrawl-tokyo-core]
     timeout-minutes: 60
     outputs:
       image: ${{ steps.image.outputs.image }}
