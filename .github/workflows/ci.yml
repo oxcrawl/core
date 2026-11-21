@@ -48,12 +48,13 @@ jobs:
       - name: Use the local toolchain and caches
         run: |
           set -euo pipefail
-          rustc --version | grep -q '1.99.1'
+          command -v python3.14 >/dev/null
+          rust_channel="$(python3.14 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')"
+          rustc --version | grep -Fq "rustc $rust_channel "
           command -v gcc >/dev/null
           command -v cmake >/dev/null
           command -v ccache >/dev/null
           command -v mold >/dev/null
-          command -v python3.14 >/dev/null
           if ! command -v sccache >/dev/null 2>&1; then
             sccache_bin="$(find "$RUNNER_TOOL_CACHE/sccache" -type f -name sccache -perm -111 | head -1)"
             test -n "$sccache_bin"
@@ -156,7 +157,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
-      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e
         with:
           terraform_version: 1.13.5
           terraform_wrapper: false
