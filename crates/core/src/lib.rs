@@ -1603,6 +1603,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn network_deadline_reports_the_active_fetch_lane() {
+        struct Stalled;
+        #[async_trait]
+        impl Fetcher for Stalled {
+            async fn fetch(&self, _: FetchRequest) -> Result<FetchedPage, CrawlError> {
+                std::future::pending().await
+            }
+        }
+
+        let mut pipeline = pipeline(200, "unused", vec![]);
+        pipeline.http = std::sync::Arc::new(Stalled);
+        pipeline.browser = std::sync::Arc::new(Stalled);
+        for (fetch_mode, expected) in [
+            (FetchMode::Http, FailureCode::Deadline),
+            (FetchMode::Browser, FailureCode::BrowserDeadline),
+        ] {
+            let config = CrawlerRunConfig {
+                fetch_mode,
+                page_timeout_ms: 50,
+                ..Default::default()
+            };
+            let error = pipeline
+                .fetch_network("https://example.com/page", &config, None)
+                .await
+                .unwrap_err();
+            assert_eq!(error.failure_code(), expected);
+            assert_eq!(error.retry_class(), RetryClass::Terminal);
+        }
+    }
+
+    #[tokio::test]
     async fn browser_handoff_preserves_attempt_history_and_original_mode() {
         let mut p = pipeline(
             200,

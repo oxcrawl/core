@@ -52,10 +52,15 @@ pub(crate) fn startup_ring(required: &[u8]) -> io::Result<IoUring> {
     let ring = IoUring::new(8)?;
     let mut probe = Probe::new();
     ring.submitter().register_probe(&mut probe)?;
-    if required.iter().any(|&code| !probe.is_supported(code)) {
+    let missing: Vec<_> = required
+        .iter()
+        .copied()
+        .filter(|&code| !probe.is_supported(code))
+        .collect();
+    if !missing.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "mandatory I/O ring opcode unavailable",
+            format!("mandatory io_uring opcodes unavailable: {missing:?}"),
         ));
     }
     Ok(ring)

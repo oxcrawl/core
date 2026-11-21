@@ -405,11 +405,15 @@ impl RegionalSigner {
                 ..Default::default()
             })
             .await
-            .map_err(|_| CrawlError::fetch("regional signer unavailable"))?;
-        if page.status != 200 || page.truncated || (if profile=="sign-v3" {page.body.len()>2048}else{page.body.len()!=64}) {
-            return Err(CrawlError::fetch(
-                "regional signer rejected request or returned invalid signature size",
-            ));
+            .map_err(|_| CrawlError::Signing("regional signer unavailable".into()))?;
+        if page.status == 503 {
+            return Err(CrawlError::SignerUnavailable);
+        }
+        if page.status != 200 {
+            return Err(CrawlError::Signing(format!("regional signer returned HTTP {}", page.status)));
+        }
+        if page.truncated || (if profile == "sign-v3" { page.body.len() > 2048 } else { page.body.len() != 64 }) {
+            return Err(CrawlError::Signing("regional signer returned an invalid signature size".into()));
         }
         Ok(page.body)
     }
