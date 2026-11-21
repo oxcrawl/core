@@ -1,0 +1,51 @@
+name: Build native Core
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, oxcrawl-tokyo-core]
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Verify the production I/O contract
+        run: |
+          set -euo pipefail
+          test "$(uname -r)" = 7.0.0-1018-aws
+          test "$(uname -m)" = x86_64
+          test "$(cat /proc/sys/kernel/io_uring_disabled)" = 0
+          python3 scripts/test-io-contract.py
+          python3 scripts/check-io-contract.py --strict
+          python3 scripts/check-production-deps.py
+
+      - name: Compile and package the shared Core executable
+        shell: bash
+        run: |
+          set -euo pipefail
+          export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+          builder="localhost/oxcrawl-core-native:$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          bundle="$RUNNER_TEMP/core-native-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          mkdir -p "$bundle"
+          trap 'podman image rm "$builder" >/dev/null 2>&1 || true' EXIT
+          podman build --layers --format docker --target build -t "$builder" .
+          podman run --rm --network none --entrypoint cat "$builder" /out/oxcrawl-worker > "$bundle/oxcrawl-worker"
+          chmod 0755 "$bundle/oxcrawl-worker"
+          "$bundle/oxcrawl-worker" --help >/dev/null
+          readelf -W -d "$bundle/oxcrawl-worker" | grep NEEDED
+          cd "$bundle"
+          printf '%s\n' "$GITHUB_SHA" > commit
+          sha256sum oxcrawl-worker > SHA256SUMS
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: core-native-${{ github.sha }}
+          path: ${{ runner.temp }}/core-native-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
