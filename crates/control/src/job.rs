@@ -88,6 +88,13 @@ pub struct PublicDeparture {
     pub crawl_id: String,
 }
 
+/// Public projection of a fenced request signing record.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct PublicSigningRecord {
+    pub origin: String,
+    pub created: u64,
+}
+
 #[async_trait]
 pub trait JobStore: Send + Sync {
     async fn publisher_ledger(
@@ -185,6 +192,12 @@ pub trait JobStore: Send + Sync {
         Err(ControlError::msg(
             "regional audit anchor claims unavailable",
         ))
+    }
+    async fn public_signing_record(
+        &self,
+        _digest: &str,
+    ) -> Result<Option<PublicSigningRecord>, ControlError> {
+        Err(ControlError::msg("public signing lookup unavailable"))
     }
     async fn audit_proof_link(
         &self,
