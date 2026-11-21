@@ -1,6 +1,6 @@
 //! Worker HTTP. The public entry is the separate crawl4rs-gateway repository.
 
-use crate::service::{AdmitOutcome, CrawlService, FetchOutcome};
+use crate::service::{AdmitOutcome, CrawlService, FetchOutcome, LEGACY_OUTPUT_BYTES};
 use async_trait::async_trait;
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, FromRef, Path, Query, State};
@@ -10,7 +10,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use crawl4rs_control::CrawlSummary;
-use crawl4rs_core::{CrawlResult, CrawlerRunConfig, LlmClient};
+use crawl4rs_core::{CrawlResult, LlmClient};
 use crawl4rs_fetch_uring::{RingStreamConnection, RingStreamIngress, STREAM_INGRESS_CONNECTIONS};
 use crawl4rs_wire::{
     AdmitOutcome as WireAdmit, AdmitRequest, CrawlView, EventPoll, LegacyJob, LegacyJobCreated,
@@ -390,26 +390,34 @@ async fn public_signing_records(
     else {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     };
-    let mut board = state.0.board.public_json();
-    // Admission and fetch can run in different processes. The shared archive
-    // supplies recent rows when this process has no local crawl arrivals.
-    if board["entries"].as_array().is_some_and(Vec::is_empty) {
-        let recent = tokio::time::timeout(
+    departure_board(&state.0, false).await
+}
+
+async fn departure_board(service: &CrawlService, signed: bool) -> Response {
+    let cache = if signed {
+        "private, no-store"
+    } else {
+        "public, max-age=1"
+    };
+    if service.frontier.is_distributed() {
+        return match tokio::time::timeout(
             Duration::from_secs(2),
-            state.0.jobs.public_recent_archive("", "", 32),
+            service.jobs.recent_departure_board(signed),
         )
-        .await;
-        if let Ok(Ok(archive)) = recent
-            && let Some(shared_board) = crate::departure_board::archived_board(archive)
+        .await
         {
-            board = shared_board;
-        }
+            Ok(Ok(board)) => {
+                ([(axum::http::header::CACHE_CONTROL, cache)], Json(board)).into_response()
+            }
+            _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        };
     }
-    (
-        [(axum::http::header::CACHE_CONTROL, "public, max-age=1")],
-        Json(board),
-    )
-        .into_response()
+    let board = if signed {
+        service.board.signed_json()
+    } else {
+        service.board.public_json()
+    };
+    ([(axum::http::header::CACHE_CONTROL, cache)], Json(board)).into_response()
 }
 
 async fn fetch_signing_board(
@@ -422,11 +430,7 @@ async fn fetch_signing_board(
     if !service.board_token_matches(presented) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    (
-        [(axum::http::header::CACHE_CONTROL, "private, no-store")],
-        Json(service.board.signed_json()),
-    )
-        .into_response()
+    departure_board(&service, true).await
 }
 
 async fn signing_board(State(state): State<Arc<WorkerState>>) -> Response {
@@ -437,11 +441,7 @@ async fn signing_board(State(state): State<Arc<WorkerState>>) -> Response {
     else {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     };
-    (
-        [(axum::http::header::CACHE_CONTROL, "private, no-store")],
-        Json(state.service.board.signed_json()),
-    )
-        .into_response()
+    departure_board(&state.service, true).await
 }
 
 #[derive(Deserialize)]
@@ -968,10 +968,10 @@ async fn authorize(
         }
     }
     // Existing tasks never migrate implicitly when a latency route changes.
-    if let Some(id) = request
-        .uri()
-        .path()
+    let path = request.uri().path();
+    if let Some(id) = path
         .strip_prefix("/internal/crawls/")
+        .or_else(|| path.strip_prefix("/internal/legacy/jobs/"))
         .and_then(|path| path.split('/').next())
     {
         if let Some(owner) = crawl4rs_control::crawl_owner(id) {
@@ -1255,35 +1255,24 @@ async fn events(
     let Ok(mut events) = state.service.events_after(&id, query.after).await else {
         return (StatusCode::INTERNAL_SERVER_ERROR, "events").into_response();
     };
+    let mut terminal = false;
     if events.is_empty() {
-        let running = state
-            .service
-            .header(&id)
-            .await
-            .ok()
-            .flatten()
-            .is_some_and(|header| header.status == "running");
-        if running {
-            let _ = tokio::time::timeout(
-                std::time::Duration::from_millis(100),
-                state.service.wait(&id),
-            )
-            .await;
-            events = state
-                .service
-                .events_after(&id, query.after)
-                .await
-                .unwrap_or_default();
+        let Ok(header) = state.service.header(&id).await else {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "status").into_response();
+        };
+        let status = header.as_ref().map(|row| row.status.as_str());
+        terminal = status.is_some_and(|status| status != "running");
+        if status == Some("running") {
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
+        // Observe terminal state before the final read so the completion event
+        // cannot be missed if another replica committed it between reads.
+        let Ok(available) = state.service.events_after(&id, query.after).await else {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "events").into_response();
+        };
+        events = available;
+        terminal &= events.is_empty();
     }
-    let terminal = events.is_empty()
-        && state
-            .service
-            .header(&id)
-            .await
-            .ok()
-            .flatten()
-            .is_some_and(|header| header.status != "running");
     Json(EventPoll { events, terminal }).into_response()
 }
 
@@ -1332,36 +1321,75 @@ async fn legacy_run(
     State(state): State<Arc<WorkerState>>,
     Json(body): Json<RunRequest>,
 ) -> Response {
-    Json(run_results(&state.service, body.urls, body.config).await).into_response()
+    let id = match state.service.legacy_submit(body.urls, body.config).await {
+        Ok(id) => id,
+        Err(err) => return (StatusCode::BAD_REQUEST, err).into_response(),
+    };
+    match legacy_results(&state.service, &id).await {
+        Ok(results) => Json(results).into_response(),
+        Err(err) => (StatusCode::BAD_GATEWAY, err).into_response(),
+    }
 }
 
 async fn legacy_stream(
     State(state): State<Arc<WorkerState>>,
     Json(body): Json<RunRequest>,
 ) -> Response {
-    let (tx, rx) = tokio::sync::mpsc::channel(32);
-    let crawler = Arc::clone(&state.service.crawler);
-    tokio::spawn(async move {
-        if body.config.deep.is_some() || body.config.adaptive.is_some() {
-            let url = body.urls.first().cloned().unwrap_or_default();
-            crawler.crawl_stream(&url, body.config, tx).await;
-            return;
-        }
-        let mut pages = crawler.arun_many_stream(&body.urls, body.config);
-        while let Some(result) = pages.recv().await {
-            if tx.send(result).await.is_err() {
-                return;
-            }
-        }
-    });
-    let stream = unfold(rx, |mut rx| async move {
-        let result = rx.recv().await?;
-        let line = serde_json::to_string(&result).unwrap_or_else(|_| "{}".into());
+    let id = match state.service.legacy_submit(body.urls, body.config).await {
+        Ok(id) => id,
+        Err(err) => return (StatusCode::BAD_REQUEST, err).into_response(),
+    };
+    let deadline = tokio::time::Instant::now() + LEGACY_WAIT;
+    let stream = unfold(
         Some((
-            Ok::<String, std::convert::Infallible>(format!("{line}\n")),
-            rx,
-        ))
-    });
+            state.service.clone(),
+            id,
+            0,
+            std::collections::VecDeque::new(),
+        )),
+        move |state| async move {
+            let (service, id, mut after, mut pending) = state?;
+            loop {
+                if let Some(result) = pending.pop_front() {
+                    return Some((
+                        Ok::<String, std::io::Error>(format!("{result}\n")),
+                        Some((service, id, after, pending)),
+                    ));
+                }
+                let page = tokio::time::timeout_at(deadline, async {
+                    loop {
+                        if let Some(page) =
+                            service.legacy_next(&id, after, LEGACY_OUTPUT_BYTES).await?
+                        {
+                            return Ok::<_, String>(Some(page));
+                        }
+                        if service
+                            .header(&id)
+                            .await?
+                            .is_none_or(|header| header.status != "running")
+                        {
+                            return service.legacy_next(&id, after, LEGACY_OUTPUT_BYTES).await;
+                        }
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                })
+                .await;
+                match page {
+                    Ok(Ok(Some((seq, results, _)))) => {
+                        after = seq;
+                        pending = results.into();
+                    }
+                    Ok(Ok(None)) => return None,
+                    _ => {
+                        return Some((
+                            Err(std::io::Error::other("regional result stream unavailable")),
+                            None,
+                        ));
+                    }
+                }
+            }
+        },
+    );
     (
         StatusCode::OK,
         [(axum::http::header::CONTENT_TYPE, "application/x-ndjson")],
@@ -1389,7 +1417,18 @@ async fn legacy_job(State(state): State<Arc<WorkerState>>, Path(id): Path<String
 }
 
 async fn llm(State(state): State<Arc<WorkerState>>, Json(body): Json<LlmRequest>) -> Response {
-    let page = state.service.crawler.arun(&body.url, body.config).await;
+    let id = match state
+        .service
+        .legacy_submit(vec![body.url], body.config)
+        .await
+    {
+        Ok(id) => id,
+        Err(err) => return (StatusCode::BAD_REQUEST, err).into_response(),
+    };
+    let page = match legacy_results(&state.service, &id).await {
+        Ok(page) => page,
+        Err(err) => return (StatusCode::BAD_GATEWAY, err).into_response(),
+    };
     let prompt = page
         .first()
         .map(|result| format!("{}\n{}", body.path, result.markdown.raw))
@@ -1453,16 +1492,27 @@ async fn preview_crawl(
     Json(preview).into_response()
 }
 
-async fn run_results(
-    service: &CrawlService,
-    urls: Vec<String>,
-    config: CrawlerRunConfig,
-) -> Vec<CrawlResult> {
-    if urls.len() == 1 {
-        service.crawler.arun(&urls[0], config).await
-    } else {
-        service.crawler.arun_many(&urls, config).await
-    }
+const LEGACY_WAIT: Duration = Duration::from_secs(300);
+
+async fn legacy_results(service: &CrawlService, id: &str) -> Result<Vec<CrawlResult>, String> {
+    tokio::time::timeout(LEGACY_WAIT, async {
+        loop {
+            let header = service.header(id).await?.ok_or("missing regional job")?;
+            match header.status.as_str() {
+                "running" => tokio::time::sleep(Duration::from_millis(100)).await,
+                "done" => {
+                    let (_, results) = service
+                        .legacy_job(id)
+                        .await?
+                        .ok_or("missing regional job")?;
+                    return serde_json::from_value(results).map_err(|err| err.to_string());
+                }
+                _ => return Err(format!("regional job {}", header.status)),
+            }
+        }
+    })
+    .await
+    .map_err(|_| format!("regional job {id} is still pending"))?
 }
 
 #[cfg(test)]

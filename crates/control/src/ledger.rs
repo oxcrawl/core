@@ -23,7 +23,7 @@ pub struct PostgresLedger {
 
 #[cfg(any(test, feature = "local"))]
 impl PostgresLedger {
-    pub(crate) async fn open(dsn: &str) -> std::io::Result<Self> {
+    pub async fn open(dsn: &str) -> std::io::Result<Self> {
         let db = crate::local_postgres::LocalPostgres::connect(dsn).await?;
         db.client
             .lock()

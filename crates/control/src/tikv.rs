@@ -15,7 +15,7 @@ use crate::frontier::{
 };
 use crate::job::{
     AuditAnchorClaim, AuditCursor, CrawlEvent, CrawlHeader, CrawlProgress, CrawlSummary,
-    ItemFinish, JobStore, PageWrite, PublicSigningRecord, StoredPage,
+    ItemFinish, JobStore, PageUsage, PageWrite, PublicDeparture, PublicSigningRecord, StoredPage,
 };
 use crate::ledger::{UsageLedger, today};
 use async_trait::async_trait;
@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::ops::Bound::{Excluded, Included};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use tikv_client::{Key, Transaction, TransactionClient};
+use tikv_client::{CheckLevel, Key, Transaction, TransactionClient, TransactionOptions};
 use tokio::sync::Mutex;
 use xxhash_rust::xxh3::xxh3_64;
 
@@ -51,46 +51,43 @@ fn conflict_backoff(attempt: u32) -> std::time::Duration {
 
 macro_rules! state_txn {
     ($self:expr, $txn:ident, $body:block) => {{
-        let mut last = ControlError::msg("tikv write conflict");
-        let mut done = None;
-        for attempt in 0..8u32 {
+        state_txn!($self, $txn, true, $body)
+    }};
+    ($self:expr, $txn:ident, $fence:literal, $body:block) => {{
+        let mut attempt = 0;
+        loop {
+            // Browser cancellation can drop this future before commit. Optimistic
+            // mutations are still buffered then, so dropping them must not panic.
             let mut $txn = $self
                 .client
-                .begin_optimistic()
+                .begin_with_options(
+                    TransactionOptions::new_optimistic().drop_check(CheckLevel::Warn),
+                )
                 .await
                 .map_err(|err| ControlError::msg(err.to_string()))?;
             let outcome = async {
-                if let Some(item) = crate::lease::active_item() {
+                if $fence && let Some(item) = crate::lease::active_item() {
                     check_item_lease(&mut $txn, &item).await?;
                 }
                 $body
             }
             .await;
-            match outcome {
+            let error = match outcome {
                 Ok(value) => match $txn.commit().await {
-                    Ok(_) => {
-                        done = Some(Ok(value));
-                        break;
-                    }
-                    Err(err) if conflicted(&err) => {
-                        let _ = $txn.rollback().await;
-                        last = ControlError::msg(err.to_string());
-                        tokio::time::sleep(conflict_backoff(attempt)).await;
-                    }
-                    Err(err) => {
-                        let _ = $txn.rollback().await;
-                        done = Some(Err(ControlError::msg(err.to_string())));
-                        break;
-                    }
+                    Ok(_) => break Ok(value),
+                    Err(error) => txn_error(error),
                 },
-                Err(err) => {
-                    let _ = $txn.rollback().await;
-                    done = Some(Err(err));
-                    break;
-                }
+                Err(error) => error,
+            };
+            let _ = $txn.rollback().await;
+            // The lease read itself can conflict. Retry with a fresh timestamp
+            // and check ownership again before writing.
+            if !matches!(error, ControlError::TiKvRetryableConflict) || attempt == 7 {
+                break Err(error);
             }
+            tokio::time::sleep(conflict_backoff(attempt)).await;
+            attempt += 1;
         }
-        done.unwrap_or(Err(last))
     }};
 }
 
@@ -256,8 +253,12 @@ async fn check_item_lease(
     let bytes = txn
         .get_for_update(lease_key(item.shard, &item.id))
         .await
-        .map_err(|err| ControlError::msg(err.to_string()))?
-        .ok_or(ControlError::LeaseMissing)?;
+        .map_err(txn_read_error)?;
+    decode_current_lease(bytes, item)
+}
+
+fn decode_current_lease(bytes: Option<Vec<u8>>, item: &FrontierItem) -> Result<Lease, ControlError> {
+    let bytes = bytes.ok_or(ControlError::LeaseMissing)?;
     let lease: Lease =
         serde_json::from_slice(&bytes).map_err(|err| ControlError::msg(err.to_string()))?;
     if !lease_matches(&lease, item, unix_ms()) {
@@ -471,7 +472,7 @@ impl JobStore for TikvStore {
             return Err(ControlError::msg("invalid budget origin"));
         }
         let key = format!("c4/origin-budget-v1/{origin}");
-        state_txn!(self, txn, {
+        state_txn!(self, txn, false, {
             let row = get_row(&mut txn, &item.crawl_id)
                 .await?
                 .ok_or_else(|| ControlError::msg("missing budget crawl"))?;
@@ -487,10 +488,7 @@ impl JobStore for TikvStore {
             {
                 return Err(ControlError::msg("regional origin allocation mismatch"));
             }
-            let prior = txn
-                .get_for_update(key.clone())
-                .await
-                .map_err(|e| ControlError::msg(e.to_string()))?
+            let prior = txn_get(&mut txn, &key).await?
                 .map(|bytes| serde_json::from_slice::<crawl4rs_core::OriginBudgetState>(&bytes))
                 .transpose()
                 .map_err(|e| ControlError::msg(e.to_string()))?;
@@ -502,12 +500,18 @@ impl JobStore for TikvStore {
             )
             .map_err(ControlError::msg)?;
             if wait == 0 {
+                // A grant changes the shared bucket and must join the lease's
+                // write conflict set. Merely reading the wait time need not.
+                check_item_lease(&mut txn, &item).await?;
                 txn_put(
                     &mut txn,
                     &key,
                     &serde_json::to_vec(&next).map_err(|e| ControlError::msg(e.to_string()))?,
                 )
                 .await?;
+            } else {
+                let lease = txn_get(&mut txn, &lease_key(item.shard, &item.id)).await?;
+                decode_current_lease(lease, &item)?;
             }
             Ok(wait)
         })
@@ -652,25 +656,39 @@ impl JobStore for TikvStore {
             )
         })
     }
-    async fn record_public_departures(
-        &self,
-        rows: &[crate::PublicDeparture],
-    ) -> Result<(), ControlError> {
-        if rows.is_empty() {
-            return Ok(());
-        }
+    async fn record_public_departures(&self, rows: &[PublicDeparture]) -> Result<(), ControlError> {
         if rows.len() > 32 {
             return Err(ControlError::msg("public departure batch is too large"));
         }
-        let rows = rows.to_vec();
         state_txn!(self, txn, {
-            for row in &rows {
-                let Some(bytes) = archive_bytes(row)? else {
+            for row in rows {
+                let crawled_at = row.at_ms / 1000;
+                let Some(mut value) =
+                    archive_entry(&row.origin, &row.url, crawled_at, row.at_ms, &row.id)
+                else {
                     continue;
                 };
-                let inverted = u64::MAX - row.at_ms / 1000;
+                if let Some(id) = public_departure_crawl_id(&row.crawl_id) {
+                    value["crawl_id"] = serde_json::json!(id);
+                }
+                if let Some(evidence) = row.evidence.as_ref().filter(|evidence| {
+                    evidence.request_id.len() == 64
+                        && evidence
+                            .request_id
+                            .bytes()
+                            .all(|byte| byte.is_ascii_hexdigit())
+                        && !evidence.signature.is_empty()
+                        && evidence.signature.len() <= 4096
+                        && evidence.signature_input.len() <= 8192
+                }) {
+                    value["evidence"] = serde_json::to_value(evidence)
+                        .map_err(|_| ControlError::msg("invalid departure evidence"))?;
+                }
+                let bytes = serde_json::to_vec(&value)
+                    .map_err(|_| ControlError::msg("public departure encoding failed"))?;
+                let inverted = u64::MAX - crawled_at;
                 let digest = origin_digest(&row.origin);
-                let suffix = &row.suffix;
+                let suffix = &row.id;
                 txn_put(
                     &mut txn,
                     &format!("{PUBLIC_ARCHIVE}{inverted:020}/{digest}/{suffix}"),
@@ -685,6 +703,44 @@ impl JobStore for TikvStore {
                 .await?;
             }
             Ok(())
+        })
+    }
+
+    async fn recent_departure_board(
+        &self,
+        signed: bool,
+    ) -> Result<serde_json::Value, ControlError> {
+        state_txn!(self, txn, {
+            let rows = scan_prefix(&mut txn, PUBLIC_ARCHIVE, 32).await?;
+            let now = unix_ms() / 1000;
+            let mut entries = Vec::with_capacity(rows.len());
+            for row in rows {
+                let value: serde_json::Value = serde_json::from_slice(row.value())
+                    .map_err(|_| ControlError::msg("invalid departure row"))?;
+                let Some(mut projected) = project_archive_entry(&value, now) else {
+                    continue;
+                };
+                if signed {
+                    for field in ["request_id", "signature", "signature_input"] {
+                        if let Some(value) = value["evidence"][field].as_str() {
+                            projected[field] = serde_json::json!(value);
+                        }
+                    }
+                }
+                entries.push(projected);
+            }
+            entries.sort_by_key(|entry| std::cmp::Reverse(entry["crawled_at_ms"].as_u64()));
+            let revision = xxh3_64(
+                serde_json::to_string(&entries)
+                    .map_err(|_| ControlError::msg("invalid departure board"))?
+                    .as_bytes(),
+            ) >> 11;
+            Ok(serde_json::json!({
+                "profile": "oxcrawl-crawl-board-v1",
+                "evidence": "successful_crawl_display",
+                "revision": revision,
+                "entries": entries,
+            }))
         })
     }
 
@@ -957,6 +1013,78 @@ impl JobStore for TikvStore {
         })
     }
 
+    async fn admit_queued(
+        &self,
+        header: &CrawlHeader,
+        page_limit: i64,
+        items: &[FrontierItem],
+    ) -> Result<Option<String>, ControlError> {
+        if header.status != "running" || !(1..=100).contains(&page_limit) || items.is_empty() {
+            return Err(ControlError::msg("invalid crawl admission"));
+        }
+        if let Some(contract) = &self.contract {
+            if crate::crawl_owner(&header.id) != Some(contract.region.as_str()) {
+                return Err(ControlError::msg("crawl belongs to a different region"));
+            }
+        }
+        validate_candidates(&header.id, items)?;
+        state_txn!(self, txn, {
+            if let Some(key) = &header.idempotency_key {
+                let key = idem_key(&header.tenant, key);
+                if let Some(bytes) = txn_get(&mut txn, &key).await? {
+                    let id = String::from_utf8(bytes)
+                        .map_err(|err| ControlError::msg(err.to_string()))?;
+                    return Ok(Some(id));
+                }
+                txn_put(&mut txn, &key, header.id.as_bytes()).await?;
+            }
+            if get_row(&mut txn, &header.id).await?.is_some() {
+                return Err(ControlError::msg("crawl already exists"));
+            }
+            let row = insert_crawl(&mut txn, header, page_limit).await?;
+            let count = enqueue_candidates(&mut txn, &row, items).await?;
+            let event =
+                serde_json::json!({"kind": "started", "pages": count, "page_limit": page_limit});
+            put_seq(&mut txn, &event_seq_key(&header.id), 1).await?;
+            txn_put(
+                &mut txn,
+                &event_key(&header.id, 1),
+                event.to_string().as_bytes(),
+            )
+            .await?;
+            Ok(None)
+        })
+    }
+
+    async fn enqueue_discovered(
+        &self,
+        crawl_id: &str,
+        items: &[FrontierItem],
+    ) -> Result<usize, ControlError> {
+        if items.is_empty() {
+            return Ok(0);
+        }
+        if self.contract.is_some()
+            && crate::lease::active_item().is_none_or(|item| item.crawl_id != crawl_id)
+        {
+            return Err(ControlError::LeaseMissing);
+        }
+        validate_candidates(crawl_id, items)?;
+        state_txn!(self, txn, {
+            let bytes = txn
+                .get_for_update(format!("c4/c/{crawl_id}"))
+                .await
+                .map_err(txn_error)?
+                .ok_or_else(|| ControlError::msg("missing crawl"))?;
+            let row: CrawlRow =
+                serde_json::from_slice(&bytes).map_err(|err| ControlError::msg(err.to_string()))?;
+            if row.status != "running" {
+                return Ok(0);
+            }
+            enqueue_candidates(&mut txn, &row, items).await
+        })
+    }
+
     async fn insert(&self, header: &CrawlHeader) -> Result<(), ControlError> {
         let header = header.clone();
         state_txn!(self, txn, {
@@ -974,41 +1102,16 @@ impl JobStore for TikvStore {
                 )
                 .await?;
             }
-            txn_put(
-                &mut txn,
-                &tenant_index_key(&header.tenant, &header.id),
-                header.id.as_bytes(),
-            )
-            .await?;
-            put_row(
-                &mut txn,
-                &CrawlRow {
-                    id: header.id.clone(),
-                    tenant: header.tenant.clone(),
-                    status: header.status.clone(),
-                    idempotency_key: header.idempotency_key.clone(),
-                    webhook_url: header.webhook_url.clone(),
-                    payload_json: header.payload_json.clone(),
-                    remaining: 0,
-                    enqueued: 0,
-                    page_limit: 0,
-                    page_seq: 0,
-                    event_seq: 0,
-                    created_at: now_secs(),
-                    webhook_result: None,
-                },
-            )
-            .await?;
-            put_counters(&mut txn, &header.id, &CrawlCounters::default()).await?;
-            put_seq(&mut txn, &page_seq_key(&header.id), 0).await?;
-            put_seq(&mut txn, &event_seq_key(&header.id), 0).await?;
+            insert_crawl(&mut txn, &header, 0).await?;
             Ok(())
         })
     }
 
     async fn get(&self, id: &str) -> Result<Option<CrawlHeader>, ControlError> {
         let id = id.to_string();
-        state_txn!(self, txn, {
+        // Looking up metadata cannot publish anything. Joining the lease's
+        // write set here makes browser reads conflict with authorization writes.
+        state_txn!(self, txn, false, {
             Ok(get_row(&mut txn, &id).await?.map(header_of))
         })
     }
@@ -1064,6 +1167,9 @@ impl JobStore for TikvStore {
         crawl_id: &str,
         body: &serde_json::Value,
     ) -> Result<i64, ControlError> {
+        if self.contract.is_some() {
+            return Err(ControlError::LeaseMissing);
+        }
         let crawl_id = crawl_id.to_string();
         let body = body.to_string();
         state_txn!(self, txn, {
@@ -1082,161 +1188,17 @@ impl JobStore for TikvStore {
         item_id: &str,
         body: &serde_json::Value,
     ) -> Result<PageWrite, ControlError> {
-        let crawl_id = crawl_id.to_string();
-        let item_id = item_id.to_string();
-        let body = body.to_string();
-        state_txn!(self, txn, {
-            if get_row(&mut txn, &crawl_id).await?.is_none() {
-                return Err(ControlError::msg("missing crawl"));
-            }
-            let marker = page_item_key(&crawl_id, &item_id);
-            if let Some(bytes) = txn_get(&mut txn, &marker).await? {
-                let seq = serde_json::from_slice::<i64>(&bytes).unwrap_or(0);
-                return Ok(PageWrite {
-                    seq,
-                    created: false,
-                });
-            }
-            if txn_get(&mut txn, &done_key(&crawl_id, &item_id))
-                .await?
-                .is_some()
-            {
-                return Err(ControlError::msg("execution item already retired"));
-            }
-            let row = get_row(&mut txn, &crawl_id)
-                .await?
-                .ok_or_else(|| ControlError::msg("missing crawl"))?;
-            let requires_billing = billing_budget(&row.payload_json)?.is_some();
-            let value: serde_json::Value =
-                serde_json::from_str(&body).map_err(|_| ControlError::msg("invalid result"))?;
-            if requires_billing && value.get("billing").is_none_or(|v| v.is_null()) {
-                return Err(ControlError::msg("missing page billing evidence"));
-            }
-            if let Some(billing) = value.get("billing").filter(|v| !v.is_null()) {
-                let page: crawl4rs_core::publisher_billing::PageBilling =
-                    serde_json::from_value(billing.clone())
-                        .map_err(|_| ControlError::msg("invalid result billing"))?;
-                let item = crate::lease::active_item()
-                    .ok_or_else(|| ControlError::msg("billing publication requires lease"))?;
-                if page.page_id != logical_page_id(&check_item_lease(&mut txn, &item).await?.item) {
-                    return Err(ControlError::msg("result billing identity mismatch"));
-                }
-                let raw = txn_get(&mut txn, &billing_page_key(&crawl_id, &page.page_id))
-                    .await?
-                    .ok_or_else(|| ControlError::msg("missing result billing"))?;
-                let stored: crawl4rs_core::publisher_billing::PageBilling =
-                    serde_json::from_slice(&raw)
-                        .map_err(|_| ControlError::msg("invalid stored billing"))?;
-                if stored != page {
-                    return Err(ControlError::msg("result billing mismatch"));
-                }
-                let row = get_row(&mut txn, &crawl_id)
-                    .await?
-                    .ok_or_else(|| ControlError::msg("missing crawl"))?;
-                let budget = billing_budget(&row.payload_json)?
-                    .ok_or_else(|| ControlError::msg("missing billing budget"))?;
-                ensure_credit_running(&mut txn, &crawl_id).await?;
-                let status = value
-                    .pointer("/card/status_code")
-                    .and_then(serde_json::Value::as_u64)
-                    .unwrap_or(0);
-                let url = value
-                    .pointer("/card/final_url")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("");
-                // A transport failure has no HTTP response and creates no publisher payable.
-                let chargeable = if budget.credit_contract.is_some() {
-                    crawl4rs_core::credit_billing::effective_page(&value)
-                } else {
-                    status > 0
-                };
-                let authorization = if chargeable && page.funding.paid() {
-                    Some(
-                        budget
-                            .authorize(&page, url, false)
-                            .map_err(|e| ControlError::msg(e.to_string()))?,
-                    )
-                } else {
-                    None
-                };
-                let evidence = if let Some(auth) = &authorization {
-                    let authorized_origin = auth
-                        .revenue
-                        .as_ref()
-                        .map(|r| r.origin.as_str())
-                        .or_else(|| auth.price.as_ref().map(|p| p.origin.as_str()))
-                        .ok_or_else(|| ControlError::msg("missing publisher authorization"))?;
-                    let key = billing_authorized_key(&crawl_id, &page.page_id, authorized_origin);
-                    Some(
-                        serde_json::from_slice::<serde_json::Value>(
-                            &txn_get(&mut txn, &key).await?.ok_or_else(|| {
-                                ControlError::msg("no signed main request for payable")
-                            })?,
-                        )
-                        .map_err(|_| ControlError::msg("invalid authorization evidence"))?,
-                    )
-                } else {
-                    None
-                };
-                let receipt = serde_json::json!({"region":crate::crawl_owner(&crawl_id),"page":page,"authorization":authorization,"request_evidence":evidence,"state":"completed","chargeable":chargeable});
-                let key = format!("c4/billing/completed/{crawl_id}/{}", page.page_id);
-                if txn_get(&mut txn, &key).await?.is_some() {
-                    return Err(ControlError::msg("logical page already completed"));
-                }
-                txn_put(
-                    &mut txn,
-                    &key,
-                    &serde_json::to_vec(&receipt)
-                        .map_err(|_| ControlError::msg("invalid billing receipt"))?,
-                )
-                .await?;
-                if let Some(revenue) = authorization.as_ref().and_then(|a| a.revenue.as_ref()) {
-                    let amount = revenue
-                        .value
-                        .as_ref()
-                        .ok_or_else(|| ControlError::msg("missing credit value"))?;
-                    let (numerator, denominator) = amount
-                        .share(1, revenue.share_bps)
-                        .map_err(|e| ControlError::msg(e.to_string()))?;
-                    let host_key = revenue
-                        .origin
-                        .as_bytes()
-                        .iter()
-                        .map(|b| format!("{b:02x}"))
-                        .collect::<String>();
-                    let key = format!(
-                        "c4/publisher/v3/accrual/{host_key}/{crawl_id}/{}",
-                        page.page_id
-                    );
-                    let accrual = serde_json::json!({"version":3,"region":crate::crawl_owner(&crawl_id),"origin":revenue.origin,
-                        "page_id":page.page_id,"crawl_id":crawl_id,"operation":revenue.operation,"asset":amount.asset,"decimals":amount.decimals,
-                        "numerator":numerator.to_string(),"denominator":denominator.to_string(),"share_bps":revenue.share_bps,
-                        "lot":page.credit.as_ref().map(|c| &c.lot),"state":"unclaimed","request_evidence":evidence});
-                    txn_put(
-                        &mut txn,
-                        &key,
-                        &serde_json::to_vec(&accrual)
-                            .map_err(|_| ControlError::msg("invalid accrual"))?,
-                    )
-                    .await?;
-                }
-                let event_seq =
-                    bump_seq(&mut txn, &event_seq_key(&crawl_id), |row| row.event_seq).await?;
-                let mut event = receipt;
-                event["kind"] = serde_json::json!("page_billing_completed");
-                txn_put(
-                    &mut txn,
-                    &event_key(&crawl_id, event_seq),
-                    &serde_json::to_vec(&event)
-                        .map_err(|_| ControlError::msg("invalid completion event"))?,
-                )
-                .await?;
-            }
-            let seq = bump_seq(&mut txn, &page_seq_key(&crawl_id), |row| row.page_seq).await?;
-            txn_put(&mut txn, &page_key(&crawl_id, seq), body.as_bytes()).await?;
-            put_seq(&mut txn, &marker, seq).await?;
-            Ok(PageWrite { seq, created: true })
-        })
+        self.commit_page(crawl_id, item_id, body, None).await
+    }
+
+    async fn publish_page(
+        &self,
+        crawl_id: &str,
+        item_id: &str,
+        body: &serde_json::Value,
+        usage: PageUsage,
+    ) -> Result<PageWrite, ControlError> {
+        self.commit_page(crawl_id, item_id, body, Some(usage)).await
     }
 
     async fn list_pages(
@@ -1490,6 +1452,12 @@ impl JobStore for TikvStore {
     }
 
     async fn finish_item(&self, crawl_id: &str, item_id: &str) -> Result<ItemFinish, ControlError> {
+        if self.contract.is_some()
+            && crate::lease::active_item()
+                .is_none_or(|item| item.crawl_id != crawl_id || item.id != item_id)
+        {
+            return Err(ControlError::LeaseMissing);
+        }
         let crawl_id = crawl_id.to_string();
         let item_id = item_id.to_string();
         state_txn!(self, txn, {
@@ -1513,6 +1481,12 @@ impl JobStore for TikvStore {
             if done {
                 row.status = "done".into();
                 put_row(&mut txn, &row).await?;
+                write_event(
+                    &mut txn,
+                    &crawl_id,
+                    &serde_json::json!({"kind": "done", "remaining": 0}),
+                )
+                .await?;
             }
             let remaining = counters.remaining;
             put_counters(&mut txn, &crawl_id, &counters).await?;
@@ -1644,20 +1618,7 @@ impl JobStore for TikvStore {
 impl Frontier for TikvStore {
     async fn enqueue(&self, item: FrontierItem) -> Result<(), ControlError> {
         let item = ready_item(item);
-        state_txn!(self, txn, {
-            let bytes =
-                serde_json::to_vec(&item).map_err(|err| ControlError::msg(err.to_string()))?;
-            let key = queue_key(&item);
-            txn_put(&mut txn, &key, &bytes).await?;
-            put_frontier_ref(
-                &mut txn,
-                &item.crawl_id,
-                &item.id,
-                &FrontierRef { key, ack: None },
-            )
-            .await?;
-            Ok(())
-        })
+        state_txn!(self, txn, { put_queued_item(&mut txn, &item).await })
     }
 
     async fn handoff(
@@ -1707,17 +1668,7 @@ impl Frontier for TikvStore {
         for chunk in items.chunks(ENQUEUE_BATCH) {
             state_txn!(self, txn, {
                 for item in chunk {
-                    let bytes = serde_json::to_vec(item)
-                        .map_err(|err| ControlError::msg(err.to_string()))?;
-                    let key = queue_key(item);
-                    txn_put(&mut txn, &key, &bytes).await?;
-                    put_frontier_ref(
-                        &mut txn,
-                        &item.crawl_id,
-                        &item.id,
-                        &FrontierRef { key, ack: None },
-                    )
-                    .await?;
+                    put_queued_item(&mut txn, item).await?;
                 }
                 Ok(())
             })?;
@@ -1885,6 +1836,9 @@ impl Frontier for TikvStore {
     }
 
     async fn ack(&self, id: &str) -> Result<(), ControlError> {
+        if self.contract.is_some() {
+            return Err(ControlError::LeaseMissing);
+        }
         let id = id.to_string();
         state_txn!(self, txn, {
             if let Some(bytes) = txn_get(&mut txn, &ack_key(&id)).await? {
@@ -1949,6 +1903,216 @@ impl Frontier for TikvStore {
 
     fn is_distributed(&self) -> bool {
         true
+    }
+}
+
+impl TikvStore {
+    async fn commit_page(
+        &self,
+        crawl_id: &str,
+        item_id: &str,
+        body: &serde_json::Value,
+        usage: Option<PageUsage>,
+    ) -> Result<PageWrite, ControlError> {
+        let crawl_id = crawl_id.to_string();
+        let item_id = item_id.to_string();
+        if self.contract.is_some()
+            && crate::lease::active_item()
+                .is_none_or(|item| item.crawl_id != crawl_id || item.id != item_id)
+        {
+            return Err(ControlError::LeaseMissing);
+        }
+        let body = body.to_string();
+        state_txn!(self, txn, {
+            let marker = page_item_key(&crawl_id, &item_id);
+            if let Some(bytes) = txn_get(&mut txn, &marker).await? {
+                let seq = serde_json::from_slice::<i64>(&bytes).unwrap_or(0);
+                return Ok(PageWrite {
+                    seq,
+                    created: false,
+                });
+            }
+            if txn_get(&mut txn, &done_key(&crawl_id, &item_id))
+                .await?
+                .is_some()
+            {
+                return Err(ControlError::msg("execution item already retired"));
+            }
+            let row = if self.contract.is_some() {
+                let key = format!("c4/c/{crawl_id}");
+                let bytes = txn
+                    .get_for_update(key)
+                    .await
+                    .map_err(txn_error)?
+                    .ok_or_else(|| ControlError::msg("missing crawl"))?;
+                let row: CrawlRow = serde_json::from_slice(&bytes)
+                    .map_err(|err| ControlError::msg(err.to_string()))?;
+                if row.status != "running" {
+                    return Err(ControlError::msg("crawl is terminal"));
+                }
+                row
+            } else {
+                get_row(&mut txn, &crawl_id)
+                    .await?
+                    .ok_or_else(|| ControlError::msg("missing crawl"))?
+            };
+            let requires_billing = billing_budget(&row.payload_json)?.is_some();
+            let value: serde_json::Value =
+                serde_json::from_str(&body).map_err(|_| ControlError::msg("invalid result"))?;
+            if requires_billing && value.get("billing").is_none_or(|v| v.is_null()) {
+                return Err(ControlError::msg("missing page billing evidence"));
+            }
+            if let Some(billing) = value.get("billing").filter(|v| !v.is_null()) {
+                let page: crawl4rs_core::publisher_billing::PageBilling =
+                    serde_json::from_value(billing.clone())
+                        .map_err(|_| ControlError::msg("invalid result billing"))?;
+                let item = crate::lease::active_item()
+                    .ok_or_else(|| ControlError::msg("billing publication requires lease"))?;
+                if page.page_id != logical_page_id(&check_item_lease(&mut txn, &item).await?.item) {
+                    return Err(ControlError::msg("result billing identity mismatch"));
+                }
+                let raw = txn_get(&mut txn, &billing_page_key(&crawl_id, &page.page_id))
+                    .await?
+                    .ok_or_else(|| ControlError::msg("missing result billing"))?;
+                let stored: crawl4rs_core::publisher_billing::PageBilling =
+                    serde_json::from_slice(&raw)
+                        .map_err(|_| ControlError::msg("invalid stored billing"))?;
+                if stored != page {
+                    return Err(ControlError::msg("result billing mismatch"));
+                }
+                let row = get_row(&mut txn, &crawl_id)
+                    .await?
+                    .ok_or_else(|| ControlError::msg("missing crawl"))?;
+                let budget = billing_budget(&row.payload_json)?
+                    .ok_or_else(|| ControlError::msg("missing billing budget"))?;
+                ensure_credit_running(&mut txn, &crawl_id).await?;
+                let status = value
+                    .pointer("/card/status_code")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0);
+                let url = value
+                    .pointer("/card/final_url")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                // A transport failure has no HTTP response and creates no publisher payable.
+                let chargeable = if budget.credit_contract.is_some() {
+                    crawl4rs_core::credit_billing::effective_page(&value)
+                } else {
+                    status > 0
+                };
+                let authorization = if chargeable && page.funding.paid() {
+                    Some(
+                        budget
+                            .authorize(&page, url, false)
+                            .map_err(|e| ControlError::msg(e.to_string()))?,
+                    )
+                } else {
+                    None
+                };
+                let evidence = if let Some(auth) = &authorization {
+                    let authorized_origin = auth
+                        .revenue
+                        .as_ref()
+                        .map(|r| r.origin.as_str())
+                        .or_else(|| auth.price.as_ref().map(|p| p.origin.as_str()))
+                        .ok_or_else(|| ControlError::msg("missing publisher authorization"))?;
+                    let key = billing_authorized_key(&crawl_id, &page.page_id, authorized_origin);
+                    Some(
+                        serde_json::from_slice::<serde_json::Value>(
+                            &txn_get(&mut txn, &key).await?.ok_or_else(|| {
+                                ControlError::msg("no signed main request for payable")
+                            })?,
+                        )
+                        .map_err(|_| ControlError::msg("invalid authorization evidence"))?,
+                    )
+                } else {
+                    None
+                };
+                let receipt = serde_json::json!({"region":crate::crawl_owner(&crawl_id),"page":page,"authorization":authorization,"request_evidence":evidence,"state":"completed","chargeable":chargeable});
+                let key = format!("c4/billing/completed/{crawl_id}/{}", page.page_id);
+                if txn_get(&mut txn, &key).await?.is_some() {
+                    return Err(ControlError::msg("logical page already completed"));
+                }
+                txn_put(
+                    &mut txn,
+                    &key,
+                    &serde_json::to_vec(&receipt)
+                        .map_err(|_| ControlError::msg("invalid billing receipt"))?,
+                )
+                .await?;
+                if let Some(revenue) = authorization.as_ref().and_then(|a| a.revenue.as_ref()) {
+                    let amount = revenue
+                        .value
+                        .as_ref()
+                        .ok_or_else(|| ControlError::msg("missing credit value"))?;
+                    let (numerator, denominator) = amount
+                        .share(1, revenue.share_bps)
+                        .map_err(|e| ControlError::msg(e.to_string()))?;
+                    let host_key = revenue
+                        .origin
+                        .as_bytes()
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect::<String>();
+                    let key = format!(
+                        "c4/publisher/v3/accrual/{host_key}/{crawl_id}/{}",
+                        page.page_id
+                    );
+                    let accrual = serde_json::json!({"version":3,"region":crate::crawl_owner(&crawl_id),"origin":revenue.origin,
+                        "page_id":page.page_id,"crawl_id":crawl_id,"operation":revenue.operation,"asset":amount.asset,"decimals":amount.decimals,
+                        "numerator":numerator.to_string(),"denominator":denominator.to_string(),"share_bps":revenue.share_bps,
+                        "lot":page.credit.as_ref().map(|c| &c.lot),"state":"unclaimed","request_evidence":evidence});
+                    txn_put(
+                        &mut txn,
+                        &key,
+                        &serde_json::to_vec(&accrual)
+                            .map_err(|_| ControlError::msg("invalid accrual"))?,
+                    )
+                    .await?;
+                }
+                let event_seq =
+                    bump_seq(&mut txn, &event_seq_key(&crawl_id), |row| row.event_seq).await?;
+                let mut event = receipt;
+                event["kind"] = serde_json::json!("page_billing_completed");
+                txn_put(
+                    &mut txn,
+                    &event_key(&crawl_id, event_seq),
+                    &serde_json::to_vec(&event)
+                        .map_err(|_| ControlError::msg("invalid completion event"))?,
+                )
+                .await?;
+            }
+            let seq = bump_seq(&mut txn, &page_seq_key(&crawl_id), |row| row.page_seq).await?;
+            txn_put(&mut txn, &page_key(&crawl_id, seq), body.as_bytes()).await?;
+            put_seq(&mut txn, &marker, seq).await?;
+            if let Some(usage) = usage {
+                let event = serde_json::json!({
+                    "kind": "page",
+                    "page_seq": seq,
+                    "url": value["card"]["url"],
+                    "final_url": value["card"]["final_url"],
+                    "title": value["card"]["title"],
+                    "success": value["card"]["success"],
+                    "status_code": value["card"]["status_code"],
+                    "artifacts": value["artifacts"],
+                });
+                write_event(&mut txn, &crawl_id, &event).await?;
+                add_usage(
+                    &mut txn,
+                    &row.tenant,
+                    UsageRow {
+                        pages: 1,
+                        browser_pages: i64::from(usage.browser),
+                        llm_calls: i64::from(usage.llm),
+                        artifact_bytes: i64::try_from(usage.artifact_bytes).map_err(|_| {
+                            ControlError::msg("artifact usage exceeds supported range")
+                        })?,
+                    },
+                )
+                .await?;
+            }
+            Ok(PageWrite { seq, created: true })
+        })
     }
 }
 
@@ -2166,19 +2330,17 @@ impl UsageLedger for TikvStore {
     ) -> Result<(), ControlError> {
         let tenant = tenant.to_string();
         state_txn!(self, txn, {
-            let key = usage_key(&tenant, &today());
-            let mut row = match txn_get(&mut txn, &key).await? {
-                Some(bytes) => serde_json::from_slice::<UsageRow>(&bytes).unwrap_or_default(),
-                None => UsageRow::default(),
-            };
-            row.pages += pages;
-            row.browser_pages += browser_pages;
-            row.artifact_bytes += artifact_bytes;
-            row.llm_calls += llm_calls;
-            let bytes =
-                serde_json::to_vec(&row).map_err(|err| ControlError::msg(err.to_string()))?;
-            txn_put(&mut txn, &key, &bytes).await?;
-            Ok(())
+            add_usage(
+                &mut txn,
+                &tenant,
+                UsageRow {
+                    pages,
+                    browser_pages,
+                    artifact_bytes,
+                    llm_calls,
+                },
+            )
+            .await
         })
     }
 
@@ -2186,6 +2348,34 @@ impl UsageLedger for TikvStore {
         let prefix = format!("c4/u/{:016x}/", xxh3_64(tenant.as_bytes()));
         self.delete_prefix_batched(&prefix).await
     }
+}
+
+async fn add_usage(
+    txn: &mut Transaction,
+    tenant: &str,
+    delta: UsageRow,
+) -> Result<(), ControlError> {
+    let key = usage_key(tenant, &today());
+    let mut row = match txn_get(txn, &key).await? {
+        Some(bytes) => serde_json::from_slice::<UsageRow>(&bytes)
+            .map_err(|err| ControlError::msg(err.to_string()))?,
+        None => UsageRow::default(),
+    };
+    row.pages = row.pages.saturating_add(delta.pages);
+    row.browser_pages = row.browser_pages.saturating_add(delta.browser_pages);
+    row.artifact_bytes = row.artifact_bytes.saturating_add(delta.artifact_bytes);
+    row.llm_calls = row.llm_calls.saturating_add(delta.llm_calls);
+    let bytes = serde_json::to_vec(&row).map_err(|err| ControlError::msg(err.to_string()))?;
+    txn_put(txn, &key, &bytes).await
+}
+
+async fn write_event(
+    txn: &mut Transaction,
+    crawl_id: &str,
+    event: &serde_json::Value,
+) -> Result<(), ControlError> {
+    let seq = bump_seq(txn, &event_seq_key(crawl_id), |row| row.event_seq).await?;
+    txn_put(txn, &event_key(crawl_id, seq), event.to_string().as_bytes()).await
 }
 
 fn header_of(row: CrawlRow) -> CrawlHeader {
@@ -2221,6 +2411,101 @@ fn now_secs() -> i64 {
         .unwrap_or(0)
 }
 
+async fn insert_crawl(
+    txn: &mut Transaction,
+    header: &CrawlHeader,
+    page_limit: i64,
+) -> Result<CrawlRow, ControlError> {
+    txn_put(
+        txn,
+        &tenant_index_key(&header.tenant, &header.id),
+        header.id.as_bytes(),
+    )
+    .await?;
+    let row = CrawlRow {
+        id: header.id.clone(),
+        tenant: header.tenant.clone(),
+        status: header.status.clone(),
+        idempotency_key: header.idempotency_key.clone(),
+        webhook_url: header.webhook_url.clone(),
+        payload_json: header.payload_json.clone(),
+        remaining: 0,
+        enqueued: 0,
+        page_limit: 0,
+        page_seq: 0,
+        event_seq: 0,
+        created_at: now_secs(),
+        webhook_result: None,
+    };
+    put_row(txn, &row).await?;
+    put_counters(
+        txn,
+        &header.id,
+        &CrawlCounters {
+            page_limit,
+            ..CrawlCounters::default()
+        },
+    )
+    .await?;
+    put_seq(txn, &page_seq_key(&header.id), 0).await?;
+    put_seq(txn, &event_seq_key(&header.id), 0).await?;
+    Ok(row)
+}
+
+fn validate_candidates(crawl_id: &str, items: &[FrontierItem]) -> Result<(), ControlError> {
+    if items.len() > ENQUEUE_BATCH
+        || items.iter().any(|item| {
+            item.crawl_id != crawl_id
+                || item.id.is_empty()
+                || !matches!(item.lane.as_str(), "http" | "browser")
+        })
+    {
+        return Err(ControlError::msg("invalid frontier candidates"));
+    }
+    Ok(())
+}
+
+async fn enqueue_candidates(
+    txn: &mut Transaction,
+    row: &CrawlRow,
+    items: &[FrontierItem],
+) -> Result<usize, ControlError> {
+    let mut counters = load_counters(txn, &row.id, row).await?;
+    let room = counters.page_limit.saturating_sub(counters.enqueued).max(0) as usize;
+    let mut added = 0;
+    for item in items {
+        if added == room {
+            break;
+        }
+        let seen = seen_key(&row.id, &item.url);
+        if txn_get(txn, &seen).await?.is_some() {
+            continue;
+        }
+        txn_put(txn, &seen, item.url.as_bytes()).await?;
+        put_queued_item(txn, item).await?;
+        added += 1;
+    }
+    if added != 0 {
+        counters.enqueued += added as i64;
+        counters.remaining += added as i64;
+        put_counters(txn, &row.id, &counters).await?;
+    }
+    Ok(added)
+}
+
+async fn put_queued_item(txn: &mut Transaction, item: &FrontierItem) -> Result<(), ControlError> {
+    let bytes = serde_json::to_vec(item).map_err(|err| ControlError::msg(err.to_string()))?;
+    let key = queue_key(item);
+    txn_put(txn, &key, &bytes).await?;
+    put_frontier_ref(
+        txn,
+        &item.crawl_id,
+        &item.id,
+        &FrontierRef { key, ack: None },
+    )
+    .await
+}
+
 async fn get_row(txn: &mut Transaction, id: &str) -> Result<Option<CrawlRow>, ControlError> {
     let Some(bytes) = txn_get(txn, &format!("c4/c/{id}")).await? else {
         return Ok(None);
@@ -2239,7 +2524,7 @@ async fn ensure_credit_running(txn: &mut Transaction, id: &str) -> Result<(), Co
         let bytes = txn
             .get_for_update(format!("c4/c/{id}"))
             .await
-            .map_err(|e| ControlError::msg(e.to_string()))?
+            .map_err(txn_error)?
             .ok_or_else(|| ControlError::msg("missing billing crawl"))?;
         let row: CrawlRow = serde_json::from_slice(&bytes)
             .map_err(|_| ControlError::msg("invalid billing crawl"))?;
@@ -2332,9 +2617,7 @@ fn parse_ack(bytes: &[u8]) -> (u32, String) {
 }
 
 async fn txn_get(txn: &mut Transaction, key: &str) -> Result<Option<Vec<u8>>, ControlError> {
-    txn.get(key.to_string())
-        .await
-        .map_err(|err| ControlError::msg(err.to_string()))
+    txn.get(key.to_string()).await.map_err(txn_read_error)
 }
 
 async fn txn_put(txn: &mut Transaction, key: &str, value: &[u8]) -> Result<(), ControlError> {
@@ -2645,8 +2928,45 @@ fn ack_key(id: &str) -> String {
 }
 
 fn conflicted(err: &tikv_client::Error) -> bool {
-    let text = err.to_string().to_ascii_lowercase();
-    text.contains("conflict") || text.contains("locked")
+    use tikv_client::Error;
+    match err {
+        Error::ResolveLockError(_) => true,
+        Error::KeyError(key) => {
+            key.abort.is_empty()
+                && (key.locked.is_some() || key.conflict.is_some() || !key.retryable.is_empty())
+        }
+        Error::ExtractedErrors(errors) | Error::MultipleKeyErrors(errors) => {
+            !errors.is_empty() && errors.iter().all(conflicted)
+        }
+        _ => false,
+    }
+}
+
+fn txn_error(error: tikv_client::Error) -> ControlError {
+    if conflicted(&error) {
+        ControlError::TiKvRetryableConflict
+    } else {
+        ControlError::msg(error.to_string())
+    }
+}
+
+fn txn_read_error(error: tikv_client::Error) -> ControlError {
+    fn retryable(error: &tikv_client::Error) -> bool {
+        use tikv_client::Error;
+        match error {
+            Error::TxnNotFound(_) => true,
+            Error::KeyError(key) if key.abort.is_empty() && key.txn_not_found.is_some() => true,
+            Error::ExtractedErrors(errors) | Error::MultipleKeyErrors(errors) => {
+                !errors.is_empty() && errors.iter().all(retryable)
+            }
+            _ => conflicted(error),
+        }
+    }
+    if retryable(&error) {
+        ControlError::TiKvRetryableConflict
+    } else {
+        txn_error(error)
+    }
 }
 
 fn logical_page_id(item: &FrontierItem) -> String {
@@ -2689,12 +3009,99 @@ mod tests {
     use super::*;
 
     #[test]
-    fn signature_lookup_uses_only_the_crawl_signature() {
-        let signature = format!("crawl=:{}==:", "a".repeat(86));
-        let digest = crawl_signature_digest(&signature).unwrap();
-        assert!(valid_signature_digest(&digest));
-        assert_eq!(crawl_signature_digest(&format!("{signature}, bot=:AA==:")), Some(digest));
-        assert!(crawl_signature_digest("crawl=:AA==:").is_none());
+    fn grouped_tikv_conflicts_retry_without_retrying_terminal_or_unknown_outcomes() {
+        use tikv_client::{Error, ProtoKeyError};
+        let conflict = || {
+            Error::KeyError(Box::new(ProtoKeyError {
+                retryable: "write conflict".into(),
+                ..Default::default()
+            }))
+        };
+        let aborted = Error::KeyError(Box::new(ProtoKeyError {
+            abort: "transaction aborted".into(),
+            ..Default::default()
+        }));
+        assert!(matches!(
+            txn_error(Error::MultipleKeyErrors(vec![conflict()])),
+            ControlError::TiKvRetryableConflict
+        ));
+        assert!(!conflicted(&Error::MultipleKeyErrors(vec![conflict(), aborted])));
+        assert!(!conflicted(&Error::UndeterminedError(Box::new(conflict()))));
+        assert!(!conflicted(&Error::ExtractedErrors(vec![])));
+        let missing_status = || Error::MultipleKeyErrors(vec![Error::KeyError(Box::new(
+            ProtoKeyError {
+                txn_not_found: Some(Default::default()),
+                ..Default::default()
+            },
+        ))]);
+        assert!(matches!(
+            txn_read_error(missing_status()),
+            ControlError::TiKvRetryableConflict
+        ));
+        assert!(!conflicted(&missing_status()));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated local TiKV; uses OXCRAWL_TEST_TIKV_PD"]
+    async fn cancelling_before_commit_does_not_panic_or_write() {
+        let pd = std::env::var("OXCRAWL_TEST_TIKV_PD").expect("isolated TiKV required");
+        assert!(pd.starts_with("127.0.0.1:"), "test requires loopback PD");
+        let store = TikvStore::connect(&pd).await.unwrap();
+        let key = format!("fixture/cancellation/{}", uuid::Uuid::new_v4());
+        let buffered = tokio::sync::Notify::new();
+        let pending_txn = async {
+            state_txn!(&store, txn, {
+                txn_put(&mut txn, &key, b"uncommitted").await?;
+                buffered.notify_one();
+                std::future::pending::<Result<(), ControlError>>().await
+            })
+        };
+        tokio::select! {
+            _ = buffered.notified() => {},
+            result = pending_txn => panic!("transaction returned before cancellation: {result:?}"),
+        }
+        let value = async { state_txn!(&store, txn, { txn_get(&mut txn, &key).await }) }
+            .await
+            .unwrap();
+        assert!(value.is_none());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated local TiKV; uses OXCRAWL_TEST_TIKV_PD"]
+    async fn lock_resolution_retry_checks_the_lease_again() {
+        let pd = std::env::var("OXCRAWL_TEST_TIKV_PD").expect("isolated TiKV required");
+        assert!(pd.starts_with("127.0.0.1:"), "test requires loopback PD");
+        let store = TikvStore::connect(&pd).await.unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        let item = queued(&format!("{id}.example"), &id);
+        let shard = item.shard;
+        store.enqueue(item).await.unwrap();
+        let item = store.pull(&[shard], "http", 1).await.unwrap().remove(0);
+
+        crate::with_item_lease(item.clone(), async {
+            let mut attempts = 0;
+            let result = state_txn!(&store, _txn, {
+                attempts += 1;
+                if attempts == 1 {
+                    return Err(txn_error(tikv_client::Error::ResolveLockError(vec![])));
+                }
+                Ok(())
+            });
+            result.unwrap();
+            assert_eq!(attempts, 2);
+
+            let mut attempts = 0;
+            let result: Result<(), _> = state_txn!(&store, _txn, {
+                attempts += 1;
+                store.ack_item(&item).await?;
+                Err(txn_error(tikv_client::Error::ResolveLockError(vec![])))
+            });
+            assert!(matches!(result, Err(ControlError::LeaseMissing)));
+            assert_eq!(attempts, 1);
+            Ok::<_, ControlError>(())
+        })
+        .await
+        .unwrap();
     }
 
     #[test]
@@ -2731,7 +3138,7 @@ mod tests {
             PublicRecordQuery::Origin(origin) if origin == "https://example.com"
         ));
         assert!(parse_archive_query(&"ab".repeat(32)).is_err());
-        let stored = serde_json::json!({
+        let mut stored = serde_json::json!({
             "origin": "https://example.com",
             "url": "https://example.com/docs/intro?q=1",
             "crawled_at": 1_700_000_000_u64,
@@ -2751,18 +3158,11 @@ mod tests {
         assert!(!text.contains("customer-hold"));
         assert!(entry.get("crawl_id").is_none());
         let id = "ap-northeast-1~7c9d9a51-7149-405a-bfa6-cba4e1b2157e";
-        let bytes = archive_bytes(&crate::PublicDeparture {
-            origin: "https://example.com".into(),
-            url: "https://example.com/docs/intro?q=1".into(),
-            at_ms: 1_700_000_000_123,
-            suffix: "deadbeef".into(),
-            crawl_id: id.into(),
-        })
-        .unwrap()
-        .unwrap();
-        let stored: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        stored["crawl_id"] = serde_json::json!(id);
         let entry = project_archive_entry(&stored, 1_700_000_100).unwrap();
         assert_eq!(entry["crawl_id"], id);
+        stored["crawl_id"] = serde_json::json!("invalid-task-id");
+        assert!(project_archive_entry(&stored, 1_700_000_100).unwrap().get("crawl_id").is_none());
         assert!(project_archive_entry(&stored, 1_700_000_000 + 90 * 86400 + 1).is_none());
     }
 
@@ -2943,19 +3343,17 @@ fn archive_origin_query(raw: &str) -> Option<String> {
     Some(url.origin().ascii_serialization())
 }
 
-fn archive_bytes(row: &crate::PublicDeparture) -> Result<Option<Vec<u8>>, ControlError> {
-    let crate::PublicDeparture {
-        origin,
-        url,
-        at_ms,
-        suffix,
-        crawl_id,
-    } = row;
-    let crawled_at = at_ms / 1000;
+fn archive_entry(
+    origin: &str,
+    url: &str,
+    crawled_at: u64,
+    crawled_at_ms: u64,
+    suffix: &str,
+) -> Option<serde_json::Value> {
     if crawled_at == 0
         || origin.len() > 512
         || !origin.starts_with("https://")
-        || !url.starts_with(origin.as_str())
+        || !url.starts_with(origin)
         || url.len() > 2048
         || url.contains('#')
         || url.contains('@')
@@ -2963,20 +3361,14 @@ fn archive_bytes(row: &crate::PublicDeparture) -> Result<Option<Vec<u8>>, Contro
         || suffix.len() > 40
         || !suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
     {
-        return Ok(None);
+        return None;
     }
-    let mut entry = serde_json::json!({
+    Some(serde_json::json!({
         "origin": origin,
         "url": url,
         "crawled_at": crawled_at,
-        "crawled_at_ms": at_ms,
-    });
-    if let Some(crawl_id) = public_departure_crawl_id(crawl_id) {
-        entry["crawl_id"] = serde_json::json!(crawl_id);
-    }
-    serde_json::to_vec(&entry)
-        .map(Some)
-        .map_err(|_| ControlError::msg("public departure encoding failed"))
+        "crawled_at_ms": crawled_at_ms,
+    }))
 }
 
 fn public_departure_crawl_id(id: &str) -> Option<&str> {
@@ -3017,7 +3409,11 @@ fn project_archive_entry(value: &serde_json::Value, now: u64) -> Option<serde_js
         "crawled_at": crawled_at,
         "crawled_at_ms": crawled_at_ms,
     });
-    if let Some(id) = value["crawl_id"].as_str().and_then(public_departure_crawl_id) {
+    if let Some(id) = value
+        .get("crawl_id")
+        .and_then(serde_json::Value::as_str)
+        .and_then(public_departure_crawl_id)
+    {
         entry["crawl_id"] = serde_json::json!(id);
     }
     Some(entry)

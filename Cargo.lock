@@ -962,7 +962,6 @@ dependencies = [
  "async-trait",
  "clap",
  "crawl4rs",
- "crawl4rs-billing",
  "crawl4rs-control",
  "crawl4rs-server",
  "serde_json",

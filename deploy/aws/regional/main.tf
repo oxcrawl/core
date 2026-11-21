@@ -33,13 +33,36 @@ variable "execution_role_arn" { type = string }
 variable "task_role_arn" { type = string }
 variable "internal_token_secret_arn" { type = string }
 variable "pd_endpoints" {
-  type = list(string)
+  type    = list(string)
+  default = []
   validation {
-    condition     = length(distinct(var.pd_endpoints)) >= 3
+    condition     = length(var.pd_endpoints) == 0 || length(distinct(var.pd_endpoints)) >= 3
     error_message = "Supply three independently operated regional PD endpoints."
   }
 }
 variable "s3_bucket" { type = string }
+variable "request_audit_bucket" { type = string }
+variable "signer" {
+  description = "Regional HTTPS signing broker and ECS secret references for the fetch lanes."
+  type = object({
+    url                    = string
+    identity               = string
+    key_id                 = string
+    public_key             = string
+    ca_der                 = string
+    token_secret_arn       = string
+    client_cert_secret_arn = string
+    client_key_secret_arn  = string
+  })
+  validation {
+    condition = (
+      can(regex("^https://[^/?#@]+/v1/sign$", var.signer.url)) &&
+      can(regex("^https://[^/?#@]+/$", var.signer.identity)) &&
+      alltrue([for value in values(var.signer) : trimspace(value) != ""])
+    )
+    error_message = "Supply the HTTPS signing endpoint, HTTPS identity, trust material and all signer secret references."
+  }
+}
 variable "worker_image" {
   type = string
   validation {
@@ -58,12 +81,27 @@ variable "release_verified" {
   type    = bool
   default = false
 }
+variable "replicas" {
+  description = "Independent per-region desired counts for admission and each fetch lane."
+  type = object({
+    admit   = number
+    http    = number
+    browser = number
+  })
+  default = { admit = 2, http = 2, browser = 2 }
+  validation {
+    condition = alltrue([
+      for count in values(var.replicas) : count >= 2 && count <= 128 && count == floor(count)
+    ])
+    error_message = "Each service requires an integer replica count from 2 through 128."
+  }
+}
 variable "regional_rps" {
   type    = number
   default = 0.5
   validation {
-    condition     = var.regional_rps > 0 && var.regional_rps <= 0.5
-    error_message = "Two active regions must each use at most half the default 1 RPS publisher budget."
+    condition     = var.regional_rps >= 0.1 && var.regional_rps <= 0.5 && floor(var.regional_rps * 1000) == var.regional_rps * 1000
+    error_message = "Allocate 0.1 to 0.5 requests per second per region in whole milli-RPS increments."
   }
 }
 
@@ -90,6 +128,10 @@ resource "aws_ecs_cluster" "regional" {
     precondition {
       condition     = length(distinct([for s in data.aws_subnet.private : s.availability_zone])) >= 2
       error_message = "Private subnets must span at least two AZs."
+    }
+    precondition {
+      condition     = var.quorum != null ? length(var.pd_endpoints) == 0 : length(distinct(var.pd_endpoints)) >= 3
+      error_message = "Choose the managed three-AZ quorum or supply three external PD endpoints."
     }
     precondition {
       condition     = var.release_verified
@@ -185,23 +227,37 @@ resource "aws_ecs_task_definition" "worker" {
       { name = "nofile", softLimit = 65536, hardLimit = 65536 },
       { name = "memlock", softLimit = 8388608, hardLimit = 8388608 }
     ]
-    environment = [
+    environment = concat([
       { name = "OXCRAWL_IO_POLICY", value = "strict" },
       { name = "OXCRAWL_CLUSTER_REGION", value = var.region },
       { name = "OXCRAWL_PARTITIONS", value = "256" },
       { name = "OXCRAWL_ROLE", value = each.value.process },
       { name = "OXCRAWL_WORKER_ROLE", value = each.value.worker },
-      { name = "OXCRAWL_TIKV_PD", value = join(",", var.pd_endpoints) },
+      { name = "OXCRAWL_TIKV_PD", value = join(",", local.effective_pd) },
       { name = "OXCRAWL_S3_BUCKET", value = var.s3_bucket },
       { name = "OXCRAWL_S3_REGION", value = var.region },
+      { name = "OXCRAWL_REQUEST_AUDIT_BUCKET", value = var.request_audit_bucket },
       { name = "OXCRAWL_RPS", value = tostring(var.regional_rps) },
       { name = "OXCRAWL_DRAIN_CONCURRENCY", value = tostring(each.value.concurrency) },
       { name = "CRAWL4RS_MAX_IN_FLIGHT", value = tostring(each.value.concurrency) },
       { name = "CRAWL4RS_SQPOLL", value = "0" },
       { name = "OXCRAWL_NAPI", value = "0" },
       { name = "CRAWL4RS_KTLS", value = "0" }
-    ]
-    secrets = [{ name = "OXCRAWL_INTERNAL_TOKEN", valueFrom = var.internal_token_secret_arn }]
+      ], each.key == "admit" ? [] : [
+      { name = "OXCRAWL_ORIGIN_BURST", value = "2" },
+      { name = "OXCRAWL_ORIGIN_RPS_MILLI", value = tostring(var.regional_rps * 1000) },
+      { name = "OXCRAWL_SIGNER_URL", value = local.signer_url },
+      { name = "OXCRAWL_SIGNER_IDENTITY", value = var.signer.identity },
+      { name = "OXCRAWL_SIGNER_KEY_ID", value = var.signer.key_id },
+      { name = "OXCRAWL_SIGNER_PUBLIC_KEY", value = var.signer.public_key },
+      { name = "OXCRAWL_SIGNER_CA_DER", value = var.signer.ca_der },
+      { name = "OXCRAWL_SIGNER_MTLS_REQUIRED", value = "1" }
+    ])
+    secrets = concat([{ name = "OXCRAWL_INTERNAL_TOKEN", valueFrom = var.internal_token_secret_arn }], each.key == "admit" ? [] : [
+      { name = "OXCRAWL_SIGNER_TOKEN", valueFrom = var.signer.token_secret_arn },
+      { name = "OXCRAWL_SIGNER_CLIENT_CERT_DER", valueFrom = var.signer.client_cert_secret_arn },
+      { name = "OXCRAWL_SIGNER_CLIENT_KEY_DER", valueFrom = var.signer.client_key_secret_arn }
+    ])
     logConfiguration = {
       logDriver = "awslogs"
       options = {
@@ -211,13 +267,23 @@ resource "aws_ecs_task_definition" "worker" {
       }
     }
   }])
+  lifecycle {
+    precondition {
+      condition = each.key == "admit" || alltrue([
+        for arn in [var.signer.token_secret_arn, var.signer.client_cert_secret_arn, var.signer.client_key_secret_arn] :
+        can(regex("^arn:aws:(secretsmanager|ssm):${var.region}:[0-9]{12}:(secret:|parameter/).+", arn))
+      ])
+      error_message = "Inject signer credentials from the worker's own AWS region."
+    }
+  }
 }
 resource "aws_ecs_service" "worker" {
   for_each                           = local.roles
   name                               = each.key
   cluster                            = aws_ecs_cluster.regional.id
   task_definition                    = aws_ecs_task_definition.worker[each.key].arn
-  desired_count                      = 2
+  desired_count                      = var.replicas[each.key]
+  availability_zone_rebalancing      = "ENABLED"
   deployment_minimum_healthy_percent = 100
   deployment_maximum_percent         = 200
   health_check_grace_period_seconds  = each.key == "admit" ? 60 : null
@@ -243,56 +309,14 @@ resource "aws_ecs_service" "worker" {
     rollback = true
   }
   dynamic "load_balancer" {
-    for_each = each.key == "admit" ? [1] : []
+    for_each = each.key == "admit" ? [aws_lb_target_group.admit.arn] : each.key == "http" && var.application != null ? [aws_lb_target_group.evidence[0].arn] : []
     content {
-      target_group_arn = aws_lb_target_group.admit.arn
+      target_group_arn = load_balancer.value
       container_name   = "worker"
       container_port   = 8081
     }
   }
-  depends_on = [aws_ecs_cluster_capacity_providers.regional, aws_lb_listener.admit]
-  lifecycle { ignore_changes = [desired_count] }
+  depends_on = [aws_ecs_cluster_capacity_providers.regional, aws_lb_listener.admit, aws_lb_listener_rule.evidence, aws_route53_record.signer, aws_instance.data]
 }
-resource "aws_appautoscaling_target" "worker" {
-  for_each           = local.roles
-  min_capacity       = 2
-  max_capacity       = each.key == "admit" ? 16 : 128
-  resource_id        = "service/${aws_ecs_cluster.regional.name}/${aws_ecs_service.worker[each.key].name}"
-  scalable_dimension = "ecs:service:DesiredCount"
-  service_namespace  = "ecs"
-}
-resource "aws_appautoscaling_policy" "worker" {
-  for_each           = local.roles
-  name               = "${var.name}-${each.key}"
-  policy_type        = "TargetTrackingScaling"
-  resource_id        = aws_appautoscaling_target.worker[each.key].resource_id
-  scalable_dimension = aws_appautoscaling_target.worker[each.key].scalable_dimension
-  service_namespace  = "ecs"
-  target_tracking_scaling_policy_configuration {
-    target_value       = each.key == "admit" ? 60 : 30
-    scale_in_cooldown  = 300
-    scale_out_cooldown = 30
-    dynamic "predefined_metric_specification" {
-      for_each = each.key == "admit" ? [1] : []
-      content { predefined_metric_type = "ECSServiceAverageCPUUtilization" }
-    }
-    dynamic "customized_metric_specification" {
-      for_each = each.key == "admit" ? [] : [1]
-      content {
-        namespace   = "OxCrawl"
-        metric_name = "BacklogDrainSeconds"
-        statistic   = "Average"
-        dimensions {
-          name  = "Cluster"
-          value = aws_ecs_cluster.regional.name
-        }
-        dimensions {
-          name  = "Lane"
-          value = each.key
-        }
-      }
-    }
-  }
-}
-output "admit_endpoint" { value = "http://${aws_lb.admit.dns_name}:8081" }
+output "admit_endpoint" { value = var.admit_tls == null ? "http://${aws_lb.admit.dns_name}:8081" : "https://${var.admit_tls.hostname}" }
 output "cluster_name" { value = aws_ecs_cluster.regional.name }

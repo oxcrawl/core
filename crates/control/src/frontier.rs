@@ -4,9 +4,14 @@
 use crate::error::ControlError;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::{Mutex, OnceLock};
+use std::collections::HashSet;
+#[cfg(any(test, feature = "local"))]
+use std::collections::{HashMap, VecDeque};
+#[cfg(any(test, feature = "local"))]
+use std::sync::Mutex;
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
+#[cfg(any(test, feature = "local"))]
 use uuid::Uuid;
 use xxhash_rust::xxh3::xxh3_64;
 
@@ -257,6 +262,7 @@ pub trait Frontier: Send + Sync {
     }
 }
 
+#[cfg(any(test, feature = "local"))]
 struct MemoryClaim {
     lane: String,
     partition: u32,
@@ -264,6 +270,7 @@ struct MemoryClaim {
     at_ms: u64,
 }
 
+#[cfg(any(test, feature = "local"))]
 struct MemoryMeta {
     presence: HashMap<(String, String), u64>,
     claims: Vec<MemoryClaim>,
@@ -271,6 +278,7 @@ struct MemoryMeta {
 }
 
 /// Single-process frontier. Interactive calls never enqueue unless the caller opts into [`Self::cluster`].
+#[cfg(any(test, feature = "local"))]
 pub struct MemoryFrontier {
     queued: Mutex<HashMap<u32, VecDeque<FrontierItem>>>,
     inflight: Mutex<HashMap<String, FrontierItem>>,
@@ -278,6 +286,7 @@ pub struct MemoryFrontier {
     distributed: bool,
 }
 
+#[cfg(any(test, feature = "local"))]
 impl MemoryFrontier {
     pub fn new() -> Self {
         Self {
@@ -307,12 +316,14 @@ impl MemoryFrontier {
     }
 }
 
+#[cfg(any(test, feature = "local"))]
 impl Default for MemoryFrontier {
     fn default() -> Self {
         Self::new()
     }
 }
 
+#[cfg(any(test, feature = "local"))]
 #[async_trait]
 impl Frontier for MemoryFrontier {
     async fn enqueue(&self, mut item: FrontierItem) -> Result<(), ControlError> {

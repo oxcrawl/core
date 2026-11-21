@@ -14,7 +14,6 @@ path = "src/main.rs"
 clap = { workspace = true }
 async-trait = { workspace = true }
 crawl4rs = { workspace = true }
-crawl4rs-billing = { workspace = true }
 crawl4rs-control = { workspace = true }
 crawl4rs-server = { workspace = true }
 tokio = { workspace = true }

@@ -2,7 +2,7 @@ use crawl4rs_core::CrawlResult;
 use crawl4rs_core::{CrawlerRunConfig, Pipeline};
 use crawl4rs_simd::dot_f32;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use tokio::task::JoinHandle;
+use tokio::task::{Id, JoinSet};
 
 /// High-score pages stay ahead of a wide fan-out. Fetches inside the window overlap.
 const SCORE_WINDOW: usize = 8;
@@ -27,16 +27,14 @@ pub async fn adaptive_crawl(
     let query_vec = embed(&adaptive.query);
     let mut next_seq = 0u64;
     let mut next_commit = 0u64;
-    let mut started: Vec<Started> = Vec::new();
-    let mut inflight: Vec<JoinHandle<CrawlResult>> = Vec::new();
+    let mut started: HashMap<Id, Started> = HashMap::new();
+    let mut inflight = JoinSet::new();
     let mut finished: BTreeMap<u64, CrawlResult> = BTreeMap::new();
     let mut stop = false;
 
     loop {
         if stop || results.len() >= adaptive.max_pages {
-            for handle in inflight.drain(..) {
-                handle.abort();
-            }
+            inflight.shutdown().await;
             break;
         }
         let cap = pipeline.memory.limit().max(1).min(SCORE_WINDOW);
@@ -52,19 +50,21 @@ pub async fn adaptive_crawl(
             }
             let seq = next_seq;
             next_seq += 1;
-            inflight.push(spawn_page(pipeline, &cfg, &url));
-            started.push(Started { seq, url });
+            let handle = inflight.spawn(fetch_page(pipeline, &cfg, &url));
+            started.insert(handle.id(), Started { seq, url });
         }
         if inflight.is_empty() && finished.is_empty() {
             break;
         }
-        if !inflight.is_empty() {
-            let (index, joined) = crate::window::wait_first(&mut inflight).await;
-            let flight = started.swap_remove(index);
-            let result = match joined {
-                Ok(result) => result,
-                Err(err) => CrawlResult::failure(&flight.url, format!("crawl task failed: {err}")),
+        if let Some(joined) = inflight.join_next_with_id().await {
+            let (id, result) = match joined {
+                Ok((id, result)) => (id, Ok(result)),
+                Err(error) => (error.id(), Err(error)),
             };
+            let flight = started.remove(&id).expect("tracked adaptive page");
+            let result = result.unwrap_or_else(|err| {
+                CrawlResult::failure(&flight.url, format!("crawl task failed: {err}"))
+            });
             finished.insert(flight.seq, result);
         }
         while let Some(result) = finished.remove(&next_commit) {
@@ -91,16 +91,20 @@ pub async fn adaptive_crawl(
     results
 }
 
-fn spawn_page(pipeline: &Pipeline, cfg: &CrawlerRunConfig, url: &str) -> JoinHandle<CrawlResult> {
+fn fetch_page(
+    pipeline: &Pipeline,
+    cfg: &CrawlerRunConfig,
+    url: &str,
+) -> impl Future<Output = CrawlResult> + Send + 'static {
     let pipeline = pipeline.clone();
     let mut one = cfg.clone();
     one.adaptive = None;
     one.deep = None;
     let url = url.to_string();
-    tokio::spawn(crawl4rs_core::request_signing::inherit_request_audit(
+    crawl4rs_core::request_signing::inherit_request_audit(
         crawl4rs_core::request_signing::current_request_audit(),
         async move { pipeline.arun(&url, &one).await },
-    ))
+    )
 }
 
 /// Returns true when the crawl should stop. Pages already in flight are dropped by the caller.

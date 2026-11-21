@@ -10,7 +10,6 @@ use serde::Deserialize;
 use std::{
     io,
     net::SocketAddr,
-    path::Path,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -225,13 +224,13 @@ impl Broker {
             crawl4rs_core::run_cpu(move || inspect_signature_base(&copy, &identity, &key_id, now))
                 .await
                 .map_err(|_| 400u16)?;
-        if record.billing.as_ref().is_some_and(|b| b.revenue.is_some()) != bundled {
+        // Both billed profiles can use the bundle RPC. Keep the legacy v2
+        // single-signature RPC, and require billing on every regional request.
+        let billing = record.billing.as_ref().ok_or(403u16)?;
+        if billing.revenue.is_some() && !bundled {
             return Err(403);
         }
         // The broker independently checks the signed billing against regional state.
-        if record.billing.is_none() {
-            return Err(403);
-        }
         with_item_lease(item.clone(), self.jobs.validate_billing(&record))
             .await
             .map_err(|_| 403u16)?;
@@ -300,6 +299,7 @@ impl Broker {
             blobs: self.blobs.clone(),
             item,
             board: None,
+            page_billing: tokio::sync::OnceCell::new(),
         }
         .authorize(record)
         .await
@@ -357,10 +357,15 @@ pub async fn serve_signing_broker(bind: SocketAddr) -> io::Result<()> {
     crawl4rs_core::request_signing::verify_signer_key(signer.clone())
         .await
         .map_err(|_| io::Error::other("signer startup key probe failed"))?;
-    let plane = Plane::open(Path::new("/unused-signing-state")).await?;
-    if !plane.frontier.is_distributed() {
-        return Err(io::Error::other("broker requires regional TiKV"));
+    let contract =
+        crawl4rs_control::ClusterContract::required_from_env().map_err(io::Error::other)?;
+    if contract.region != region {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "broker cluster region mismatch",
+        ));
     }
+    let plane = Plane::open_regional(contract).await?;
     let broker = Arc::new(Broker {
         signer,
         jobs: plane.jobs,
@@ -623,21 +628,48 @@ mod tests {
             url: "https://example.com/private?token=must-not-persist".into(),
             ..Default::default()
         };
-        let wire = |bytes: Vec<u8>, item: &FrontierItem| {
+        let wire_on = |profile: &str, bytes: Vec<u8>, item: &FrontierItem| {
             let payload = serde_json::to_vec(&serde_json::json!({"signature_base":STANDARD.encode(bytes), "lease":SigningLease {
                 crawl_id:item.crawl_id.clone(), item_id:item.id.clone(), partition:item.shard, token:item.lease_token.clone(),
             }})).unwrap();
-            let mut wire = format!("POST /v1/sign HTTP/1.1\r\nHost: broker\r\nContent-Type: application/json\r\nAuthorization: Bearer {}\r\noxcrawl-signing-key: {}\r\nContent-Length: {}\r\n\r\n",broker.token,signer.key_id(),payload.len()).into_bytes();
+            let mut wire = format!("POST /v1/{profile} HTTP/1.1\r\nHost: broker\r\nContent-Type: application/json\r\nAuthorization: Bearer {}\r\noxcrawl-signing-key: {}\r\nContent-Length: {}\r\n\r\n",broker.token,signer.key_id(),payload.len()).into_bytes();
             wire.extend(payload);
             wire
         };
-        context.prepare(request.clone()).await.unwrap();
-        let bytes = signer.bases.lock().unwrap().last().unwrap().clone();
-        let signature = broker.handle(wire(bytes.clone(), &first)).await.unwrap();
-        verify_raw_signature(signer.public_key(), &bytes, &signature).unwrap();
+        let wire = |bytes, item: &FrontierItem| wire_on("sign-v3", bytes, item);
+        let last_crawl_base = || {
+            let bases = signer.bases.lock().unwrap();
+            bases[bases.len() - 2].clone()
+        };
+        let prepared = context.prepare(request.clone()).await.unwrap();
+        let bytes = last_crawl_base();
+        let before = signer.calls.load(Ordering::SeqCst);
+        let response = broker.handle(wire(bytes.clone(), &first)).await.unwrap();
+        assert_eq!(signer.calls.load(Ordering::SeqCst), before + 2);
+        let bundle = serde_json::from_slice(&response).unwrap();
+        let (input, signature) = crawl4rs_core::web_bot_auth::headers(
+            &bytes,
+            signer.identity(),
+            signer.public_key(),
+            &bundle,
+        )
+        .unwrap();
+        assert!(
+            prepared
+                .headers
+                .contains(&("signature-input".into(), input.clone()))
+        );
+        assert!(
+            prepared
+                .headers
+                .contains(&("signature".into(), signature.clone()))
+        );
         let stored = blobs.records.lock().unwrap();
         assert_eq!(stored.len(), 1);
         assert!(!String::from_utf8_lossy(&stored[0]).contains("must-not-persist"));
+        let evidence: serde_json::Value = serde_json::from_slice(&stored[0]).unwrap();
+        assert_eq!(evidence["authorization"]["signature_input"], input);
+        assert_eq!(evidence["authorization"]["signature"], signature);
         drop(stored);
         struct IdentityOnly;
         #[async_trait::async_trait]
@@ -653,7 +685,7 @@ mod tests {
         .prepare(request.clone())
         .await
         .unwrap();
-        let old_base = signer.bases.lock().unwrap().last().unwrap().clone();
+        let old_base = last_crawl_base();
         let old_calls = signer.calls.load(Ordering::SeqCst);
         assert_eq!(
             broker.handle(wire(old_base, &first)).await.unwrap_err(),
@@ -681,7 +713,7 @@ mod tests {
             .unwrap()
             .remove(0);
         context.prepare(request.clone()).await.unwrap();
-        let bytes = signer.bases.lock().unwrap().last().unwrap().clone();
+        let bytes = last_crawl_base();
         let before = signer.calls.load(Ordering::SeqCst);
         assert!(broker.handle(wire(bytes.clone(), &first)).await.is_err());
         assert_eq!(
@@ -705,8 +737,8 @@ mod tests {
         // Lose ownership after KMS and during archive upload: no signature or event escapes.
         blobs.fail.store(false, Ordering::SeqCst);
         blobs.pause.store(true, Ordering::SeqCst);
-        context.prepare(request).await.unwrap();
-        let bytes = signer.bases.lock().unwrap().last().unwrap().clone();
+        context.prepare(request.clone()).await.unwrap();
+        let bytes = last_crawl_base();
         let issuing = broker.handle(wire(bytes, &second));
         let replace_delivery = async {
             blobs.reached.notified().await;
@@ -735,6 +767,14 @@ mod tests {
                 .count(),
             1
         );
+        blobs.pause.store(false, Ordering::SeqCst);
+        context.prepare(request).await.unwrap();
+        let bytes = last_crawl_base();
+        let legacy = broker
+            .handle(wire_on("sign", bytes.clone(), &third))
+            .await
+            .unwrap();
+        verify_raw_signature(signer.public_key(), &bytes, &legacy).unwrap();
         store.ack_item(&third).await.unwrap();
         store.delete_crawl(&crawl_id).await.unwrap();
     }

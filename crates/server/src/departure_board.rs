@@ -7,8 +7,7 @@
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 
@@ -99,12 +98,21 @@ impl DepartureBoard {
         };
         let rows: Vec<_> = batch
             .iter()
-            .map(|arrival| crawl4rs_control::PublicDeparture {
-                origin: arrival.origin.clone(),
-                url: arrival.url.clone(),
-                at_ms: arrival.crawled_at_ms,
-                suffix: arrival.suffix.clone(),
-                crawl_id: arrival.crawl_id.clone(),
+            .map(|arrival| {
+                let evidence =
+                    (!arrival.signature.is_empty()).then(|| crawl4rs_control::DepartureEvidence {
+                        request_id: arrival.request_id.clone(),
+                        signature: arrival.signature.clone(),
+                        signature_input: arrival.signature_input.clone(),
+                    });
+                crawl4rs_control::PublicDeparture {
+                    origin: arrival.origin.clone(),
+                    url: arrival.url.clone(),
+                    at_ms: arrival.crawled_at_ms,
+                    id: arrival.suffix.clone(),
+                    crawl_id: arrival.crawl_id.clone(),
+                    evidence,
+                }
             })
             .collect();
         if let Err(err) = jobs.record_public_departures(&rows).await {
@@ -244,11 +252,7 @@ pub(crate) fn archived_board(mut archive: Value) -> Option<Value> {
 }
 
 fn departure_suffix() -> String {
-    static INSTANCE: OnceLock<u64> = OnceLock::new();
-    static SEQUENCE: AtomicU64 = AtomicU64::new(1);
-    let instance = *INSTANCE.get_or_init(|| unix_secs().max(1));
-    let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    format!("{instance:016x}{sequence:016x}")
+    uuid::Uuid::new_v4().simple().to_string()
 }
 
 fn unix_millis() -> u64 {

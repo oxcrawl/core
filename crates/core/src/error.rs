@@ -37,6 +37,7 @@ failure_codes! {
     RobotsDenied => ("robots_denied", "robots"),
     RobotsUnavailable => ("robots_unavailable", "robots"),
     Dns => ("dns_failure", "dns"),
+    DnsNoPublicAddress => ("dns_no_public_address", "dns"),
     Connect => ("connection_failure", "connection"),
     Tls => ("tls_failure", "tls"),
     HttpProtocol => ("http_protocol_failure", "http"),
@@ -85,6 +86,10 @@ pub enum CrawlError {
     Fetch(String),
     #[error("fetch: {0}")]
     Transient(String),
+    #[error("signing: {0}")]
+    Signing(String),
+    #[error("regional origin budget temporarily unavailable")]
+    OriginBudgetUnavailable,
     #[error("tls: {0}")]
     Tls(String),
     #[error("http: {0}")]

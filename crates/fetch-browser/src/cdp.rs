@@ -1086,7 +1086,7 @@ struct PolicySocket {
     tasks: Vec<tokio::task::JoinHandle<()>>,
     leases: HashMap<String, NetworkLease>,
     next_policy_id: i64,
-    recent_policy_commands: VecDeque<(i64, &'static str)>,
+    recent_policy_commands: VecDeque<(i64, &'static str, bool)>,
     fatal: Option<CrawlError>,
     denied: Vec<Value>,
     frame_denials: HashMap<i64, (String, String, String, CrawlError)>,
@@ -1174,11 +1174,14 @@ impl PolicySocket {
         params: Value,
     ) -> Result<(), CrawlError> {
         let id = self.command_id(session, method, params).await?;
+        self.remember_policy_command(id, method, false);
+        Ok(())
+    }
+    fn remember_policy_command(&mut self, id: i64, method: &'static str, optional: bool) {
         if self.recent_policy_commands.len() == 64 {
             self.recent_policy_commands.pop_front();
         }
-        self.recent_policy_commands.push_back((id, method));
-        Ok(())
+        self.recent_policy_commands.push_back((id, method, optional));
     }
     async fn command_id(
         &mut self,
@@ -1227,19 +1230,27 @@ async fn read_cdp(socket: &mut PolicySocket) -> Result<Value, CrawlError> {
                             params["headers"] = json!(headers.into_iter().map(|(name,value)| json!({"name":name,"value":value})).collect::<Vec<_>>());
                             if let Some(body) = signed.body { params["postData"] = json!(body); }
                         }
-                        socket.command(&authorized.session,"Fetch.continueRequest",params).await?;
+                        let id = socket.command_id(&authorized.session, "Fetch.continueRequest", params).await?;
+                        socket.remember_policy_command(id, "Fetch.continueRequest", authorized.subresource);
                     }
                     Err(e)=> {
                         socket.command(&authorized.session,"Fetch.failRequest",json!({"requestId":authorized.request,"errorReason":"BlockedByClient"})).await?;
                         // A disallowed optional API/image must remain blocked,
                         // but does not invalidate an allowed parent document.
                         // Main/unknown document denials still fail closed.
-                        let robots_error = matches!(e, CrawlError::RobotsDenied(_) | CrawlError::RobotsUnavailable(_) | CrawlError::AccessRestricted(_));
-                        if authorized.subresource && robots_error {
+                        let resource_denied = matches!(
+                            e,
+                            CrawlError::RobotsDenied(_)
+                                | CrawlError::RobotsUnavailable(_)
+                                | CrawlError::AccessRestricted(_)
+                                | CrawlError::Signing(_)
+                                | CrawlError::OriginBudgetUnavailable
+                        );
+                        if authorized.subresource && resource_denied {
                             if socket.denied.len() < 128 {
                                 socket.denied.push(json!({"type":"policy_denied_subresource","url":authorized.url,"reason":e.to_string()}));
                             }
-                        } else if robots_error && authorized.document_frame.is_some() {
+                        } else if resource_denied && authorized.document_frame.is_some() {
                             // Fetch/frame lifecycle events can race. The request is
                             // already blocked; confirm its role from CDP's frame
                             // tree before deciding whether to discard the parent.
@@ -1275,7 +1286,7 @@ async fn read_cdp(socket: &mut PolicySocket) -> Result<Value, CrawlError> {
             Message::Binary(b) => String::from_utf8_lossy(&b).into_owned(),
             _ => continue,
         };
-        let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+            let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
         let method = value["method"].as_str().unwrap_or("");
         let session = value["sessionId"].as_str().unwrap_or("").to_string();
         let p = &value["params"];
@@ -1353,29 +1364,28 @@ async fn read_cdp(socket: &mut PolicySocket) -> Result<Value, CrawlError> {
                     ));
                     commands.push((
                         "Page.addScriptToEvaluateOnNewDocument",
-                        json!({"source":BLOCK_PERSISTENT_WORKERS}),
+                        json!({"source":BLOCK_PERSISTENT_WORKERS,"runImmediately":true}),
                     ));
                     commands.push((
                         "Page.addScriptToEvaluateOnNewDocument",
-                        json!({"source":BLOCK_STREAMING_TRANSPORTS}),
+                        json!({"source":BLOCK_STREAMING_TRANSPORTS,"runImmediately":true}),
                     ));
-                }
-                commands.push((
-                    "Runtime.evaluate",
-                    json!({"expression":BLOCK_STREAMING_TRANSPORTS}),
-                ));
-                commands.push((
-                    "Runtime.evaluate",
-                    json!({"expression":BLOCK_PERSISTENT_WORKERS}),
-                ));
-                if kind == "worker" {
+                    commands.push(("Fetch.enable",json!({"patterns":[{"urlPattern":"*","requestStage":"Request"},{"urlPattern":"*","requestStage":"Response"}]})));
+                } else {
+                    // A paused worker already has a runtime. A newly attached
+                    // frame may only gain one when its first document starts.
+                    commands.push((
+                        "Runtime.evaluate",
+                        json!({"expression":BLOCK_STREAMING_TRANSPORTS}),
+                    ));
+                    commands.push((
+                        "Runtime.evaluate",
+                        json!({"expression":BLOCK_PERSISTENT_WORKERS}),
+                    ));
                     commands.push((
                         "Runtime.evaluate",
                         json!({"expression":BLOCK_NESTED_WORKERS}),
                     ));
-                }
-                if matches!(kind, "page" | "iframe") {
-                    commands.push(("Fetch.enable",json!({"patterns":[{"urlPattern":"*","requestStage":"Request"},{"urlPattern":"*","requestStage":"Response"}]})));
                 }
                 socket
                     .auxiliary_pending
@@ -1778,11 +1788,20 @@ async fn read_cdp(socket: &mut PolicySocket) -> Result<Value, CrawlError> {
         }
         if let Some(id) = value["id"].as_i64().filter(|id| *id < 0) {
             if value.get("error").is_some() {
-                if let Some((_, method)) = socket
+                if let Some((_, method, optional)) = socket
                     .recent_policy_commands
                     .iter()
-                    .find(|(key, _)| *key == id)
+                    .find(|(key, _, _)| *key == id)
                 {
+                    // Chromium has already discarded this optional request.
+                    // Never reissue it or send it without interception.
+                    if *optional
+                        && *method == "Fetch.continueRequest"
+                        && value["error"]["code"].as_i64() == Some(-32602)
+                        && value["error"]["message"].as_str() == Some("Invalid InterceptionId.")
+                    {
+                        continue;
+                    }
                     return Err(CrawlError::Other(format!(
                         "browser policy command rejected ({method})"
                     )));
@@ -2132,6 +2151,34 @@ mod policy_tests {
     }
 
     #[tokio::test]
+    async fn vanished_interception_for_an_optional_request_does_not_fail_other_requests() {
+        for (optional, message, fatal) in [
+            (true, "Invalid InterceptionId.", false),
+            (false, "Invalid InterceptionId.", true),
+            (true, "Invalid headers.", true),
+        ] {
+            let (mut socket, mut server) = fixture(false).await;
+            socket.remember_policy_command(-1, "Fetch.continueRequest", optional);
+            let read = tokio::spawn(async move { read_cdp(&mut socket).await });
+            for reply in [
+                json!({"id":-1,"error":{"code":-32602,"message":message}}),
+                json!({"method":"done"}),
+            ] {
+                server
+                    .send(Message::Text(reply.to_string().into()))
+                    .await
+                    .unwrap();
+            }
+            let result = read.await.unwrap();
+            if fatal {
+                assert!(result.is_err());
+            } else {
+                assert_eq!(result.unwrap()["method"], "done");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn navigation_command_respects_the_remaining_page_deadline() {
         let (mut socket, _server) = fixture(false).await;
         socket.page_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(20));
@@ -2154,6 +2201,86 @@ mod policy_tests {
                 .to_string()
                 .contains("cdp command Page.navigate timed out")
         );
+    }
+
+    #[tokio::test]
+    async fn signed_frame_installs_document_guards_before_resuming_without_a_context() {
+        use crawl4rs_core::request_signing::*;
+        struct Audit;
+        #[async_trait]
+        impl RequestAudit for Audit {
+            async fn authorize(&self, _: RequestAuthorization) -> Result<(), CrawlError> {
+                Ok(())
+            }
+        }
+        let (mut socket, mut server) = fixture(false).await;
+        socket.signing = Some(SigningContext {
+            signer: Arc::new(
+                Ed25519Signer::from_seed(
+                    &[7; 32],
+                    "browser-key".into(),
+                    "https://crawler.example/".into(),
+                )
+                .unwrap(),
+            ),
+            audit: Arc::new(Audit),
+        });
+        let read = tokio::spawn(async move {
+            loop {
+                if read_cdp(&mut socket).await?["method"] == "done" {
+                    return Ok::<_, CrawlError>(());
+                }
+            }
+        });
+        server
+            .send(Message::Text(
+                json!({"method":"Target.attachedToTarget","sessionId":"main",
+                    "params":{"sessionId":"child","waitingForDebugger":true,
+                              "targetInfo":{"type":"iframe","targetId":"frame"}}})
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        for expected in [
+            "Network.enable",
+            "Network.setCacheDisabled",
+            "Network.setBypassServiceWorker",
+            "Network.setUserAgentOverride",
+            "Network.setBlockedURLs",
+            "Runtime.enable",
+            "Page.enable",
+            "Target.setAutoAttach",
+            "Page.addScriptToEvaluateOnNewDocument",
+            "Page.addScriptToEvaluateOnNewDocument",
+        ] {
+            let setup = command(&mut server).await;
+            assert_eq!(setup["sessionId"], "child");
+            assert_eq!(setup["method"], expected);
+            if expected == "Page.addScriptToEvaluateOnNewDocument" {
+                assert_eq!(setup["params"]["runImmediately"], true);
+            }
+            server
+                .send(Message::Text(json!({"id":setup["id"],"result":{}}).to_string().into()))
+                .await
+                .unwrap();
+        }
+        let fetch = command(&mut server).await;
+        assert_eq!(fetch["method"], "Fetch.enable");
+        assert!(timeout(Duration::from_millis(20), server.next()).await.is_err());
+        server
+            .send(Message::Text(json!({"id":fetch["id"],"result":{}}).to_string().into()))
+            .await
+            .unwrap();
+        assert_eq!(
+            command(&mut server).await["method"],
+            "Runtime.runIfWaitingForDebugger"
+        );
+        server
+            .send(Message::Text(json!({"method":"done"}).to_string().into()))
+            .await
+            .unwrap();
+        read.await.unwrap().unwrap();
     }
 
     #[tokio::test]
@@ -2487,6 +2614,36 @@ mod policy_tests {
         assert!(matches!(error, CrawlError::RobotsDenied(_)));
         assert!(error.to_string().contains("https://example.com/blocked"));
     }
+    #[tokio::test]
+    async fn unavailable_signature_or_budget_blocks_the_request_and_preserves_other_documents() {
+        for (budget_unavailable, subresource) in [(false, true), (false, false), (true, true), (true, false)] {
+            let (mut socket, mut server) = fixture(false).await;
+            let reason = if budget_unavailable {
+                CrawlError::OriginBudgetUnavailable
+            } else {
+                CrawlError::Signing("regional signer returned HTTP 403".into())
+            };
+            let detail = reason.to_string();
+            socket.tx.send(AuthorizedRequest {
+                session: "main".into(),
+                request: "denied".into(),
+                network: "denied".into(),
+                url: "https://example.com/asset".into(),
+                subresource,
+                document_frame: None,
+                result: Err(reason),
+            }).await.unwrap();
+            let read = tokio::spawn(async move { read_cdp(&mut socket).await });
+            assert_eq!(command(&mut server).await["method"], "Fetch.failRequest");
+            if subresource {
+                server.send(Message::Text(json!({"method":"done"}).to_string().into())).await.unwrap();
+                assert_eq!(read.await.unwrap().unwrap()["method"], "done");
+            } else {
+                assert!(read.await.unwrap().unwrap_err().to_string().contains(&detail));
+            }
+        }
+    }
+
     #[tokio::test]
     async fn robots_denied_subresource_does_not_discard_allowed_document() {
         let (mut socket, mut server) = fixture(true).await;

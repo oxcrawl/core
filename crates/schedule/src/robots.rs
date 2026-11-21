@@ -443,6 +443,16 @@ impl RobotsCache {
                                 | CrawlError::Io(_)
                                 | CrawlError::Tls(_)
                                 | CrawlError::Http(_)
+                        ))
+                    || (stage == "fetch"
+                        && matches!(
+                            e.failure_code(),
+                            crawl4rs_core::FailureCode::Deadline
+                                | crawl4rs_core::FailureCode::Dns
+                                | crawl4rs_core::FailureCode::DnsNoPublicAddress
+                                | crawl4rs_core::FailureCode::Connect
+                                | crawl4rs_core::FailureCode::Tls
+                                | crawl4rs_core::FailureCode::HttpProtocol
                         ));
                 let negative_ttl = if e.retry_class() == RetryClass::Transient {
                     Duration::from_secs(5)
@@ -487,12 +497,20 @@ impl RobotsCache {
         let missing_policy = (400..500).contains(&page.status)
             && !matches!(page.status, 401 | 403 | 407 | 408 | 425 | 429 | 451)
             && page.header("retry-after").is_none();
-        let restrictive_error = page.status >= 400 && !missing_policy && Self::is_plain_text(&page);
+        let temporary_server_error =
+            (500..600).contains(&page.status) && page.header("retry-after").is_none();
+        let restrictive_error = page.status >= 400
+            && !missing_policy
+            && !temporary_server_error
+            && Self::is_plain_text(&page);
         let received_bytes = page.body.len();
-        let parsed = if ((200..300).contains(&page.status) || missing_policy || restrictive_error)
+        let complete = received_bytes <= MAX_POLICY_BYTES && !page.truncated;
+        let parsed = if ((200..300).contains(&page.status)
+            || missing_policy
+            || temporary_server_error
+            || restrictive_error)
             && page.status != 206
-            && received_bytes <= MAX_POLICY_BYTES
-            && !page.truncated
+            && complete
         {
             let body = std::mem::take(&mut page.body);
             let ua = self.ua.clone();
@@ -504,12 +522,31 @@ impl RobotsCache {
                     }
                 }
                 let robots = parse_robots(&String::from_utf8_lossy(&body));
-                (!restrictive_error || robots.denies_every_path(&ua)).then(|| Arc::new(robots))
+                ((!restrictive_error || robots.denies_every_path(&ua))
+                    && (!temporary_server_error || !robots.groups.is_empty()))
+                    .then(|| Arc::new(robots))
             })
             .await
         } else {
             None
         };
+        if temporary_server_error && complete {
+            let previous = entry.take();
+            let retain_validators = parsed.is_none();
+            let last_known = parsed.or_else(|| previous.as_ref()?.last_known.clone());
+            let previous = previous.filter(|_| retain_validators);
+            let robots = last_known.clone().unwrap_or_default();
+            tracing::info!(status = page.status, "using available rules or default after robots server error");
+            *entry = Some(Entry {
+                robots: Some(robots.clone()),
+                last_known,
+                expires: Instant::now() + Duration::from_secs(5),
+                etag: previous.as_ref().and_then(|cached| cached.etag.clone()),
+                modified: previous.and_then(|cached| cached.modified),
+                error: None,
+            });
+            return Ok(robots);
+        }
         let robots = if page.status == 304 {
             (hop == 0 && !headers.is_empty())
                 .then(|| entry.as_ref().and_then(|cached| cached.last_known.clone()))
@@ -830,7 +867,12 @@ mod tests {
             assert!(
                 r.allowed("http://localhost:1000/", "oxcrawl/1")
                     .await
-                    .is_err()
+                    .unwrap()
+            );
+            assert!(
+                !r.allowed("http://localhost:1000/private", "oxcrawl/1")
+                    .await
+                    .unwrap()
             );
         }
         // The negative cache absorbs later calls after the one retry.

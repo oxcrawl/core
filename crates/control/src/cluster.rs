@@ -31,6 +31,11 @@ impl ClusterContract {
         })
     }
 
+    pub fn required_from_env() -> Result<Self, ControlError> {
+        Self::from_env()?
+            .ok_or_else(|| ControlError::msg("regional worker requires OXCRAWL_CLUSTER_REGION"))
+    }
+
     pub fn from_env() -> Result<Option<Self>, ControlError> {
         match std::env::var("OXCRAWL_CLUSTER_REGION") {
             Ok(region) => {
