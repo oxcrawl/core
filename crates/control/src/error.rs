@@ -2,6 +2,10 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum ControlError {
+    #[error("execution lease missing")]
+    LeaseMissing,
+    #[error("execution lease expired or superseded")]
+    LeaseSuperseded,
     #[error("{0}")]
     Message(String),
     #[error("io: {0}")]

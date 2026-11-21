@@ -85,7 +85,8 @@ async fn fetch_text(
     cfg.body = None;
     let page = pipeline.fetch_network(url, &cfg, None).await?;
     if !(200..300).contains(&page.status) {
-        return Err(CrawlError::fetch(format!("sitemap HTTP {}", page.status)));
+        return Err(CrawlError::fetch(format!("sitemap HTTP {}", page.status))
+            .diagnosed(crawl4rs_core::FailureCode::HttpStatus));
     }
     Ok(String::from_utf8_lossy(&page.body).into_owned())
 }

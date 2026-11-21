@@ -31,3 +31,4 @@ crawl4rs-control = { workspace = true, features = ["local", "postgres-test-fixtu
 crawl4rs-extract = { workspace = true }
 crawl4rs-html = { workspace = true }
 tempfile = { workspace = true }
+tracing-subscriber = { workspace = true }

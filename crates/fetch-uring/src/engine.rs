@@ -10,7 +10,7 @@ use crate::http1::{Http1, build_request};
 use crate::ktls::probe as ktls_probe;
 use async_trait::async_trait;
 use base64::Engine;
-use crawl4rs_core::{CrawlError, FetchRequest, FetchedPage, Fetcher};
+use crawl4rs_core::{CrawlError, FailureCode, FetchRequest, FetchedPage, Fetcher};
 use crawl4rs_simd::xxh3;
 use io_uring::{IoUring, cqueue, opcode, squeue, types};
 use rustls::ClientConfig;
@@ -264,11 +264,12 @@ impl DnsCache {
     pub async fn resolve(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>, CrawlError> {
         let addrs = crate::dns::lookup(host, port)
             .await
-            .map_err(CrawlError::fetch)?;
+            .map_err(|error| CrawlError::fetch(error).diagnosed(FailureCode::Dns))?;
         if addrs.is_empty() {
-            return Err(CrawlError::fetch(format!(
-                "dns returned no addresses for {host}"
-            )));
+            return Err(
+                CrawlError::fetch(format!("dns returned no addresses for {host}"))
+                    .diagnosed(FailureCode::Dns),
+            );
         }
         Ok(addrs)
     }
@@ -283,17 +284,19 @@ impl DnsCache {
         if let Ok(ip) = host.parse::<std::net::IpAddr>() {
             let addr = SocketAddr::new(ip, port);
             if !crawl4rs_core::socket_is_public(addr) {
-                return Err(CrawlError::fetch(format!("blocked address {ip}")));
+                return Err(CrawlError::fetch(format!("blocked address {ip}"))
+                    .diagnosed(FailureCode::PolicyDenied));
             }
             return Ok(vec![addr]);
         }
         let addrs = crate::dns::lookup_with(host, port, false)
             .await
-            .map_err(CrawlError::fetch)?;
+            .map_err(|error| CrawlError::fetch(error).diagnosed(FailureCode::Dns))?;
         if addrs.is_empty() {
-            return Err(CrawlError::fetch(format!(
-                "dns returned no public addresses for {host}"
-            )));
+            return Err(
+                CrawlError::fetch(format!("dns returned no public addresses for {host}"))
+                    .diagnosed(FailureCode::Dns),
+            );
         }
         Ok(addrs)
     }
@@ -1134,7 +1137,9 @@ fn start_job(shard: &mut Shard, job: Job) -> io::Result<()> {
     let (fd, sock_addr) = match dial(first) {
         Ok(pair) => pair,
         Err(err) => {
-            let _ = job.reply.send(Err(CrawlError::Io(err)));
+            let _ = job
+                .reply
+                .send(Err(CrawlError::Io(err).diagnosed(FailureCode::Connect)));
             return Ok(());
         }
     };
@@ -1219,7 +1224,8 @@ fn start_job(shard: &mut Shard, job: Job) -> io::Result<()> {
                 }
                 Err(err) => {
                     if let Some(reply) = conn.reply.take() {
-                        let _ = reply.send(Err(CrawlError::Io(err)));
+                        let _ =
+                            reply.send(Err(CrawlError::Io(err).diagnosed(FailureCode::Connect)));
                     }
                     return Ok(());
                 }
@@ -2632,11 +2638,12 @@ fn take_h2_reply(
         *count = count.saturating_sub(1);
     }
     let result = if let Some(err) = stream.error {
-        Err(if stream.retryable {
+        let error = if stream.retryable {
             CrawlError::Transient(err)
         } else {
             CrawlError::fetch(err)
-        })
+        };
+        Err(error.diagnosed(FailureCode::HttpProtocol))
     } else {
         Ok(FetchedPage {
             url: live.url.to_string(),
@@ -2786,16 +2793,40 @@ fn fail(shard: &mut Shard, slot: u32, err: io::Error) {
         let message = err.to_string();
         let kind = err.kind();
         let raw = err.raw_os_error();
+        let code = match conn.phase {
+            Phase::Connect => Some(FailureCode::Connect),
+            Phase::Tls => Some(FailureCode::Tls),
+            _ if err
+                .get_ref()
+                .is_some_and(|source| source.is::<rustls::Error>()) =>
+            {
+                Some(FailureCode::Tls)
+            }
+            Phase::Body
+                if conn.http.malformed_head()
+                    || conn.h2.as_ref().is_some_and(|h2| h2.fatal().is_some()) =>
+            {
+                Some(FailureCode::HttpProtocol)
+            }
+            _ => None,
+        };
+        let transport_error = |err| {
+            let error = CrawlError::Io(err);
+            match code {
+                Some(code) => error.diagnosed(code),
+                None => error,
+            }
+        };
         if let Some(reply) = conn.reply.take() {
             conn.held.push(HeldReply {
                 reply,
-                result: Err(CrawlError::Io(err)),
+                result: Err(transport_error(err)),
             });
         }
         for live in conn.h2_live.drain(..) {
             conn.held.push(HeldReply {
                 reply: live.reply,
-                result: Err(CrawlError::Io(
+                result: Err(transport_error(
                     raw.map(io::Error::from_raw_os_error)
                         .unwrap_or_else(|| io::Error::new(kind, message.clone())),
                 )),
@@ -2804,7 +2835,7 @@ fn fail(shard: &mut Shard, slot: u32, err: io::Error) {
         for job in conn.h2_queue.drain(..) {
             conn.held.push(HeldReply {
                 reply: job.reply,
-                result: Err(CrawlError::Io(
+                result: Err(transport_error(
                     raw.map(io::Error::from_raw_os_error)
                         .unwrap_or_else(|| io::Error::new(kind, message.clone())),
                 )),

@@ -116,6 +116,11 @@ impl Http1 {
         }
     }
 
+    /// A complete header block was received but could not be parsed.
+    pub(crate) fn malformed_head(&self) -> bool {
+        !self.parsed && crawl4rs_simd::find_header_end(&self.raw).is_some()
+    }
+
     /// `Content-Length` or chunked framing ended before the body was finished.
     pub fn incomplete(&self) -> bool {
         if !self.parsed || self.done {
