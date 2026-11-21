@@ -137,8 +137,15 @@ def check_public_bundle(digest):
         prefix = f'https://{host}'
         html = run('curl', '-fsS', '--max-time', '5',
                    f'{prefix}/?release={digest}').stdout
-        if f'/__releases/{digest}/site.'.encode() not in html:
-            raise ValueError(f'{host} did not serve the expected release')
+        pattern = rf'(?:src|href)="(/__releases/{digest}/(site[.]js|site[.]css)[?]v=([a-f0-9]{{16}}))"'
+        assets = re.findall(pattern, html.decode())
+        if {name for _, name, _ in assets} != {'site.js', 'site.css'}:
+            raise ValueError(f'{host} did not serve JS and CSS from the expected release')
+        for path, _, expected in assets:
+            content = run('curl', '-fsS', '--max-time', '5',
+                          '--max-filesize', str(MAX_BYTES), prefix + path).stdout
+            if hashlib.sha256(content).hexdigest()[:16] != expected:
+                raise ValueError(f'{host} served bytes that do not match the asset hash')
         run('curl', '-fsS', '--max-time', '5', '-o', '/dev/null', f'{prefix}/api/health')
         status = run('curl', '-sS', '--max-time', '5', '-o', '/dev/null', '-w', '%{http_code}',
                      f'{prefix}/api/internal/not-allowed').stdout
@@ -246,9 +253,10 @@ def publish(image, runtime_key, serial, bootstrap=False, base_layers=None, *, bu
             for name in ['index.html', 'site.js', 'site.css']:
                 if not (ROOT / 'html' / name).is_file():
                     raise ValueError('Active static files are missing')
-            local_check()
             if bundle_digest is not None:
                 check_public_bundle(digest)
+            else:
+                local_check()
             save(state_path, dict(state, serial=serial, attempted_digest=digest,
                                   runtime_image=current['Config']['Image'], **identity))
             print('UNCHANGED: assets already active; container was not restarted')
@@ -277,10 +285,10 @@ def publish(image, runtime_key, serial, bootstrap=False, base_layers=None, *, bu
                             bundle_pending=bundle_digest is not None)
             save(state_path, reserved)
             activate(ROOT, digest)
-            if not bootstrap:
-                local_check()
             if bundle_digest is not None:
                 check_public_bundle(digest)
+            elif not bootstrap:
+                local_check()
             save(state_path, dict(reserved, bundle_pending=False, **identity))
         except Exception:
             if previous:
