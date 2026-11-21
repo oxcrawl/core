@@ -279,7 +279,8 @@ impl NetworkPolicy for CrawlNetworkPolicy {
         if remaining >= self.config.remaining_timeout() {
             return Err(CrawlError::PolicyDenied(
                 "policy wait exceeds task timeout; retry later".into(),
-            ));
+            )
+            .diagnosed(crate::FailureCode::Deadline));
         }
         tokio::time::sleep(remaining).await;
         if self.pipeline.host_pace.restriction_wait(&key).is_some() {
@@ -321,7 +322,12 @@ impl NetworkPolicy for CrawlNetworkPolicy {
                 )
                 .await;
             limiter
-                .acquire(&origin(url)?, spacing, self.lease.clone())
+                .acquire_until(
+                    &origin(url)?,
+                    spacing,
+                    self.lease.clone(),
+                    tokio::time::Instant::now() + self.config.remaining_timeout(),
+                )
                 .await?;
         }
         phase.complete(true);

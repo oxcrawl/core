@@ -74,7 +74,23 @@ pub trait OriginLimiter: Send + Sync {
         min_spacing: std::time::Duration,
         lease: Option<crate::request_signing::SigningLease>,
     ) -> Result<(), crate::CrawlError>;
+    async fn acquire_until(
+        &self,
+        origin: &str,
+        min_spacing: std::time::Duration,
+        lease: Option<crate::request_signing::SigningLease>,
+        deadline: tokio::time::Instant,
+    ) -> Result<(), crate::CrawlError> {
+        tokio::time::timeout_at(deadline, self.acquire(origin, min_spacing, lease))
+            .await
+            .map_err(|_| origin_budget_deadline())?
+    }
 }
+pub fn origin_budget_deadline() -> crate::CrawlError {
+    crate::CrawlError::PolicyDenied("regional origin wait exceeds page deadline".into())
+        .diagnosed(crate::FailureCode::Deadline)
+}
+
 #[derive(Clone)]
 pub struct SharedOriginBudget {
     pub lease: Option<crate::request_signing::SigningLease>,

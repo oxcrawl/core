@@ -1045,17 +1045,20 @@ async fn batch_scrape(
     State(state): State<Arc<WorkerState>>,
     Json(body): Json<AdmitRequest>,
 ) -> Response {
+    // Tracked single-page calls share this endpoint and omit the batch flag.
+    let AdmitRequest {
+        tenant,
+        urls,
+        mut config,
+        idempotency_key,
+        webhook_url,
+    } = body;
+    config.batch_retry_503 = config.batch || urls.len() > 1;
     admission_response(
         "batch_scrape",
         state
             .service
-            .batch_scrape(
-                &body.tenant,
-                body.urls,
-                body.config,
-                body.idempotency_key,
-                body.webhook_url,
-            )
+            .admit_scrape(&tenant, urls, config, idempotency_key, webhook_url)
             .await,
     )
 }
