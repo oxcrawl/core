@@ -382,9 +382,24 @@ async fn public_signing_records(
     else {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     };
+    let mut board = state.0.board.public_json();
+    // Admission and fetch can run in different processes. The shared archive
+    // supplies recent rows when this process has no local crawl arrivals.
+    if board["entries"].as_array().is_some_and(Vec::is_empty) {
+        let recent = tokio::time::timeout(
+            Duration::from_secs(2),
+            state.0.jobs.public_recent_archive("", "", 32),
+        )
+        .await;
+        if let Ok(Ok(archive)) = recent
+            && let Some(shared_board) = crate::departure_board::archived_board(archive)
+        {
+            board = shared_board;
+        }
+    }
     (
         [(axum::http::header::CACHE_CONTROL, "public, max-age=1")],
-        Json(state.0.board.public_json()),
+        Json(board),
     )
         .into_response()
 }

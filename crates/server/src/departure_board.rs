@@ -6,6 +6,7 @@
 
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -228,6 +229,20 @@ impl DepartureBoard {
     }
 }
 
+pub(crate) fn archived_board(mut archive: Value) -> Option<Value> {
+    let mut entries = archive.get_mut("entries")?.take();
+    let rows = entries.as_array_mut()?;
+    rows.sort_by_key(|row| std::cmp::Reverse(row["crawled_at_ms"].as_u64()));
+    let mut hasher = DefaultHasher::new();
+    rows.hash(&mut hasher);
+    Some(json!({
+        "profile": "oxcrawl-crawl-board-v1",
+        "evidence": "successful_crawl_display",
+        "revision": hasher.finish() >> 11,
+        "entries": entries,
+    }))
+}
+
 fn departure_suffix() -> String {
     static INSTANCE: OnceLock<u64> = OnceLock::new();
     static SEQUENCE: AtomicU64 = AtomicU64::new(1);
@@ -341,6 +356,20 @@ mod tests {
         assert_eq!(signed["entries"][0]["signature"], "crawl=:c2ln:");
         assert_eq!(signed["entries"][0]["request_id"], id);
         assert!(signed["entries"][0].get("billing").is_none());
+    }
+
+    #[test]
+    fn archived_board_keeps_crawl_ids_in_latest_order() {
+        let latest = json!({"crawl_id": CRAWL_ID, "crawled_at_ms": 200});
+        let older = json!({"crawled_at_ms": 150});
+        let archived = json!({"entries": [older, latest]});
+        let board = archived_board(archived.clone()).unwrap();
+        assert_eq!(board["profile"], "oxcrawl-crawl-board-v1");
+        assert_eq!(board["entries"], json!([latest, older]));
+        assert_eq!(
+            board["revision"],
+            archived_board(archived).unwrap()["revision"]
+        );
     }
 
     #[tokio::test]
