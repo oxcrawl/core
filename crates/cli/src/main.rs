@@ -220,16 +220,18 @@ async fn main() {
     }
     let role = process_role_from_env().expect("worker process role");
     let worker_role = configured_worker_role(role);
-    let activation = match std::env::var("OXCRAWL_FETCH_STANDBY").as_deref() {
-        Ok("1") if role == ProcessRole::Fetch && env("AUDIT_ANCHOR").as_deref() != Ok("1") => {
-            Some(
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined2())
-                    .expect("standby activation signal registration"),
-            )
-        }
+    let standby_variable = match role {
+        ProcessRole::Admit => "OXCRAWL_ADMIT_STANDBY",
+        ProcessRole::Fetch => "OXCRAWL_FETCH_STANDBY",
+    };
+    let activation = match std::env::var(standby_variable).as_deref() {
+        Ok("1") => Some(
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined2())
+                .expect("standby activation signal registration"),
+        ),
         Ok("0") | Err(std::env::VarError::NotPresent) => None,
         _ => {
-            eprintln!("OXCRAWL_FETCH_STANDBY must be 0 or 1; standby requires Fetch without audit anchoring");
+            eprintln!("{standby_variable} must be 0 or 1");
             std::process::exit(2);
         }
     };
@@ -345,39 +347,38 @@ async fn main() {
     let service = Arc::new(service);
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     tokio::spawn(watch_shutdown(shutdown_tx.clone()));
-    let projection_cleanup = if role == ProcessRole::Admit {
-        let service = Arc::clone(&service);
-        let shutdown = shutdown_rx.clone();
-        Some(tokio::spawn(async move {
-            service.expire_projections(shutdown).await
-        }))
-    } else {
-        None
-    };
-    let anchor = match env("AUDIT_ANCHOR").as_deref() {
-        Ok("1") => Some(crawl4rs_server::spawn_audit_anchor(
-            service.jobs.clone(),
-            request_archive.expect("audit anchor requires regional request archive"),
-            auxiliary,
-            shutdown_rx.clone(),
-        )),
+    let anchor_archive = match env("AUDIT_ANCHOR").as_deref() {
+        Ok("1") => Some(request_archive.expect("audit anchor requires regional request archive")),
         Ok("0") | Err(std::env::VarError::NotPresent) => None,
         _ => panic!("OXCRAWL_AUDIT_ANCHOR must be 0 or 1"),
     };
-    let drain = if role == ProcessRole::Fetch {
-        let replica = new_replica_id();
-        let worker = Arc::clone(&service);
+    let background = {
+        let service = Arc::clone(&service);
         let mut shutdown = shutdown_rx.clone();
-        Some(tokio::spawn(async move {
+        tokio::spawn(async move {
             if let Some(mut activation) = activation {
-                if !wait_for_fetch_activation(activation.recv(), &mut shutdown).await {
+                if !wait_for_activation(activation.recv(), &mut shutdown).await {
                     return;
                 }
             }
-            worker.drain_frontier(replica, shutdown).await;
-        }))
-    } else {
-        None
+            let anchor = anchor_archive.map(|archive| {
+                crawl4rs_server::spawn_audit_anchor(
+                    service.jobs.clone(),
+                    archive,
+                    auxiliary,
+                    shutdown.clone(),
+                )
+            });
+            match role {
+                ProcessRole::Admit => service.expire_projections(shutdown).await,
+                ProcessRole::Fetch => service.drain_frontier(new_replica_id(), shutdown).await,
+            }
+            if let Some(anchor) = anchor {
+                if let Err(error) = anchor.await {
+                    eprintln!("Audit anchor task failed: {error}");
+                }
+            }
+        })
     };
     let served = if role == ProcessRole::Fetch {
         let _token = token;
@@ -393,14 +394,8 @@ async fn main() {
         serve(&bind, state, shutdown_rx).await
     };
     let _ = shutdown_tx.send(true);
-    if let Some(cleanup) = projection_cleanup {
-        let _ = cleanup.await;
-    }
-    if let Some(drain) = drain {
-        let _ = drain.await;
-    }
-    if let Some(anchor) = anchor {
-        let _ = anchor.await;
+    if let Err(error) = background.await {
+        eprintln!("Worker background task failed: {error}");
     }
     served.expect(if role == ProcessRole::Fetch {
         "fetch health"
@@ -496,7 +491,7 @@ fn env(suffix: &str) -> Result<String, std::env::VarError> {
 }
 
 // A pending shutdown takes precedence over a concurrently delivered activation.
-async fn wait_for_fetch_activation(
+async fn wait_for_activation(
     activation: impl std::future::Future<Output = Option<()>>,
     shutdown: &mut tokio::sync::watch::Receiver<bool>,
 ) -> bool {
@@ -508,7 +503,7 @@ async fn wait_for_fetch_activation(
         _ = shutdown.changed() => false,
         signal = activation => {
             if signal.is_none() {
-                eprintln!("Fetch standby activation signal stream closed");
+                eprintln!("Standby activation signal stream closed");
             }
             signal.is_some()
         }
@@ -548,7 +543,7 @@ fn is_loopback(bind: &str) -> bool {
 
 #[cfg(test)]
 mod standby_tests {
-    use super::wait_for_fetch_activation;
+    use super::wait_for_activation;
     use std::future::{pending, ready};
     use tokio::sync::{oneshot, watch};
 
@@ -556,13 +551,13 @@ mod standby_tests {
     async fn standby_only_activates_after_signal() {
         let (_stop, mut shutdown) = watch::channel(false);
         let (activate, signal) = oneshot::channel();
-        let mut waiting = std::pin::pin!(wait_for_fetch_activation(
+        let mut waiting = std::pin::pin!(wait_for_activation(
             async { signal.await.ok() },
             &mut shutdown,
         ));
         tokio::select! {
             biased;
-            _ = &mut waiting => panic!("Fetch activated without a signal"),
+            _ = &mut waiting => panic!("Worker activated without a signal"),
             _ = ready(()) => {}
         }
         activate.send(()).unwrap();
@@ -573,8 +568,8 @@ mod standby_tests {
     async fn shutdown_prevents_activation_even_if_signal_is_ready() {
         let (stop, mut shutdown) = watch::channel(false);
         stop.send(true).unwrap();
-        assert!(!wait_for_fetch_activation(ready(Some(())), &mut shutdown).await);
+        assert!(!wait_for_activation(ready(Some(())), &mut shutdown).await);
         shutdown.borrow_and_update();
-        assert!(!wait_for_fetch_activation(pending(), &mut shutdown).await);
+        assert!(!wait_for_activation(pending(), &mut shutdown).await);
     }
 }
