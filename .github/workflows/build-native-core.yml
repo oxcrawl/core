@@ -10,6 +10,10 @@ on:
           - trixie
           - bookworm
         default: trixie
+      incremental_trial:
+        description: Compare an isolated incremental release build
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -44,6 +48,7 @@ jobs:
         shell: bash
         env:
           RUNTIME_ABI: ${{ inputs.runtime_abi }}
+          INCREMENTAL_TRIAL: ${{ inputs.incremental_trial }}
         run: |
           set -euo pipefail
           export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
@@ -57,6 +62,13 @@ jobs:
             dockerfile="$RUNNER_TEMP/Dockerfile.core-bookworm"
             sed 's/id=crawl4rs-/id=crawl4rs-bookworm-/g' Dockerfile > "$dockerfile"
           fi
+          if [[ "$INCREMENTAL_TRIAL" == true ]]; then
+            [[ "$RUNTIME_ABI" == trixie ]] || exit 2
+            dockerfile="$RUNNER_TEMP/Dockerfile.core-incremental-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+            sed 's/cargo build --release/RUSTC_WRAPPER= CARGO_INCREMENTAL=1 cargo build --release/;s/id=crawl4rs-cargo-target,/id=crawl4rs-cargo-incremental-trial,/' Dockerfile > "$dockerfile"
+            grep -Fq 'RUSTC_WRAPPER= CARGO_INCREMENTAL=1 cargo build --release' "$dockerfile"
+            grep -Fq 'id=crawl4rs-cargo-incremental-trial,' "$dockerfile"
+          fi
           podman build --layers --format docker --target build -f "$dockerfile" \
             --build-arg "CORE_BUILD_IMAGE=rust:1.99.1-$RUNTIME_ABI" -t "$builder" .
           podman run --rm --network none --entrypoint cat "$builder" /out/oxcrawl-worker > "$bundle/oxcrawl-worker"
@@ -68,7 +80,7 @@ jobs:
           sha256sum oxcrawl-worker > SHA256SUMS
 
       - uses: aws-actions/configure-aws-credentials@v6
-        if: inputs.runtime_abi == 'trixie'
+        if: inputs.runtime_abi == 'trixie' && !inputs.incremental_trial
         with:
           role-to-assume: arn:aws:iam::723743794130:role/oxcrawl-core-native-publisher
           aws-region: ap-northeast-1
@@ -76,7 +88,7 @@ jobs:
 
       - name: Publish the shared binary to versioned S3 storage
         id: publish
-        if: inputs.runtime_abi == 'trixie'
+        if: inputs.runtime_abi == 'trixie' && !inputs.incremental_trial
         shell: bash
         run: |
           set -euo pipefail
@@ -94,14 +106,14 @@ jobs:
           printf 'digest=%s\nversion=%s\n' "$digest" "$version" >> "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@v4
-        if: inputs.runtime_abi == 'bookworm'
+        if: inputs.runtime_abi == 'bookworm' || inputs.incremental_trial
         with:
-          name: core-native-${{ github.sha }}
+          name: core-native-${{ github.sha }}${{ inputs.incremental_trial && '-incremental' || '' }}
           path: ${{ runner.temp }}/core-native-${{ github.run_id }}-${{ github.run_attempt }}
           if-no-files-found: error
 
   stage:
-    if: github.ref == 'refs/heads/main' && inputs.runtime_abi == 'trixie'
+    if: github.ref == 'refs/heads/main' && inputs.runtime_abi == 'trixie' && !inputs.incremental_trial
     needs: build
     environment: native-core-stage
     runs-on: ubuntu-24.04
