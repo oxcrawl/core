@@ -780,7 +780,7 @@ mod tests {
 
     #[tokio::test]
     async fn provisional_preview_precedes_durable_page_and_is_opt_in() {
-        let (service, _, id, item) = one_item(
+        let (service, _, _, id, item) = one_item(
             Arc::new(EchoFetch),
             Arc::new(crawl4rs_control::MemoryFrontier::cluster()),
         )
@@ -965,10 +965,11 @@ mod tests {
         }
     }
 
-    /// Counts lease renewals and otherwise behaves like the wrapped frontier.
+    /// Counts lease renewals and acknowledgements on the wrapped frontier.
     struct CountingFrontier {
         inner: crawl4rs_control::MemoryFrontier,
         renewals: AtomicU64,
+        acks: AtomicU64,
     }
 
     #[async_trait]
@@ -988,7 +989,9 @@ mod tests {
             self.inner.pull(partitions, lane, limit).await
         }
         async fn ack(&self, id: &str) -> Result<(), crawl4rs_control::ControlError> {
-            self.inner.ack(id).await
+            self.inner.ack(id).await?;
+            self.acks.fetch_add(1, Ordering::Relaxed);
+            Ok(())
         }
         async fn renew(
             &self,
@@ -1029,16 +1032,17 @@ mod tests {
     ) -> (
         Arc<CrawlService>,
         Arc<Hits>,
+        Arc<crawl4rs_control::PostgresJobs>,
         String,
         crawl4rs_control::FrontierItem,
     ) {
         let hits = Arc::new(Hits(AtomicU64::new(0)));
         let dir = tempfile::tempdir().unwrap().keep();
-        let jobs = crawl4rs_control::PostgresJobs::test_fixture().await;
+        let jobs = Arc::new(crawl4rs_control::PostgresJobs::test_fixture().await);
         let blobs = crawl4rs_control::DirBlob::open(dir.join("objects")).unwrap();
         let mut service = CrawlService::new(
             Arc::new(Crawler::from_pipeline(pipeline_over(fetch))),
-            Arc::new(jobs),
+            jobs.clone(),
             Arc::new(blobs),
             frontier,
             WorkerRole::All,
@@ -1067,7 +1071,7 @@ mod tests {
             .await
             .unwrap()
             .remove(0);
-        (service, hits, crawl_id, item)
+        (service, hits, jobs, crawl_id, item)
     }
 
     const FAR: std::time::Duration = std::time::Duration::from_secs(3600);
@@ -1076,7 +1080,7 @@ mod tests {
     async fn an_item_run_by_two_replicas_leaves_one_page_one_event_one_usage() {
         let frontier = Arc::new(crawl4rs_control::MemoryFrontier::cluster());
         let slow = Arc::new(SlowFetch(std::time::Duration::from_millis(150)));
-        let (service, hits, crawl_id, item) = one_item(slow, frontier).await;
+        let (service, hits, _, crawl_id, item) = one_item(slow, frontier).await;
         // The first replica outlived its lease, so a second one runs the same item at once.
         let (first, second) = tokio::join!(
             service.run_watched(&item, FAR, FAR),
@@ -1099,7 +1103,7 @@ mod tests {
     #[tokio::test]
     async fn an_item_redelivered_past_the_cap_fails_its_page_and_is_dropped() {
         let frontier = Arc::new(crawl4rs_control::MemoryFrontier::cluster());
-        let (service, _hits, crawl_id, mut item) = one_item(Arc::new(EchoFetch), frontier).await;
+        let (service, _, _, crawl_id, mut item) = one_item(Arc::new(EchoFetch), frontier).await;
         item.redelivered = crawl4rs_control::MAX_REDELIVERIES + 1;
         assert_eq!(service.run_watched(&item, FAR, FAR).await, Ok(()));
         let pages = service.pages(&crawl_id, 0, 10).await.unwrap();
@@ -1119,10 +1123,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn exhausted_delivery_acks_only_after_terminal_writes_recover() {
+        let frontier = Arc::new(CountingFrontier {
+            inner: crawl4rs_control::MemoryFrontier::cluster(),
+            renewals: AtomicU64::new(0),
+            acks: AtomicU64::new(0),
+        });
+        let (service, hits, jobs, crawl_id, mut item) =
+            one_item(Arc::new(EchoFetch), frontier.clone()).await;
+        item.redelivered = crawl4rs_control::MAX_REDELIVERIES + 1;
+
+        // Re-enqueue the same item to simulate a lease expiry and redelivery.
+        for (table, expected_pages) in [("pages", 0), ("finished", 1)] {
+            jobs.test_reject_item_writes(table, true).await;
+            service.frontier.enqueue(item.clone()).await.unwrap();
+            assert!(service.drain_once(&[item.shard], "http").await);
+            assert_eq!(frontier.acks.load(Ordering::Relaxed), 0);
+            assert_eq!(
+                service.pages(&crawl_id, 0, 10).await.unwrap().len(),
+                expected_pages
+            );
+            assert_eq!(
+                service
+                    .progress(&crawl_id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .remaining,
+                1
+            );
+            jobs.test_reject_item_writes(table, false).await;
+            item.redelivered += 1;
+        }
+
+        service.frontier.enqueue(item.clone()).await.unwrap();
+        assert!(service.drain_once(&[item.shard], "http").await);
+        assert_eq!(frontier.acks.load(Ordering::Relaxed), 1);
+        assert_eq!(hits.0.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            service
+                .progress(&crawl_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .remaining,
+            0
+        );
+        assert_eq!(
+            service.header(&crawl_id).await.unwrap().unwrap().status,
+            "done"
+        );
+        let pages = service.pages(&crawl_id, 0, 10).await.unwrap();
+        assert_eq!(pages.len(), 1);
+        assert_eq!(pages[0].body["failure"]["code"], "redelivery_exhausted");
+    }
+
+    #[tokio::test]
     async fn cancelling_stops_a_page_that_is_still_fetching() {
         let frontier = Arc::new(crawl4rs_control::MemoryFrontier::cluster());
         let stuck = Arc::new(SlowFetch(std::time::Duration::from_secs(60)));
-        let (service, _hits, crawl_id, item) = one_item(stuck, frontier).await;
+        let (service, _, _, crawl_id, item) = one_item(stuck, frontier).await;
         let canceller = Arc::clone(&service);
         let id = crawl_id.clone();
         tokio::spawn(async move {
@@ -1144,9 +1204,10 @@ mod tests {
         let frontier = Arc::new(CountingFrontier {
             inner: crawl4rs_control::MemoryFrontier::cluster(),
             renewals: AtomicU64::new(0),
+            acks: AtomicU64::new(0),
         });
         let slow = Arc::new(SlowFetch(std::time::Duration::from_millis(400)));
-        let (service, _hits, crawl_id, item) = one_item(slow, frontier.clone()).await;
+        let (service, _, _, crawl_id, item) = one_item(slow, frontier.clone()).await;
         let tick = std::time::Duration::from_millis(50);
         assert_eq!(service.run_watched(&item, tick, tick).await, Ok(()));
         assert!(frontier.renewals.load(Ordering::Relaxed) >= 2);

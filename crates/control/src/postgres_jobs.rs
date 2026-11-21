@@ -49,6 +49,23 @@ impl PostgresJobs {
             .expect("hide isolated fixture job tables");
     }
 
+    #[cfg(feature = "postgres-test-fixtures")]
+    pub async fn test_reject_item_writes(&self, table: &str, reject: bool) {
+        assert!(matches!(table, "pages" | "finished"));
+        let change = if reject {
+            "ADD CONSTRAINT reject_fixture_write CHECK (false) NOT VALID"
+        } else {
+            "DROP CONSTRAINT reject_fixture_write"
+        };
+        self.0
+            .client
+            .lock()
+            .await
+            .batch_execute(&format!("ALTER TABLE {table} {change}"))
+            .await
+            .expect("configure isolated fixture write failure");
+    }
+
     async fn update(
         &self,
         sql: &'static str,

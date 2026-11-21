@@ -1060,19 +1060,19 @@ impl CrawlService {
             return self.complete_item(&item.crawl_id, &item.id).await;
         }
         if item.redelivered > MAX_REDELIVERIES {
-            let result = failed_item_result(
+            // Retry only the terminal writes on later deliveries. ACK requires
+            // both the failure result and item completion to be durable.
+            self.fail_item(
                 item,
                 FailureCode::RedeliveryExhausted,
-                "gave up after repeated redelivery",
-            );
-            let published = self.record_page(item, false, false, &result).await.is_ok();
-            let completed = self.complete_item(&item.crawl_id, &item.id).await.is_ok();
+                "gave up after repeated redelivery".into(),
+            )
+            .await?;
             tracing::warn!(
                 event = "redelivery_exhausted",
                 stage = "queue",
                 reason = "redelivery_exhausted",
-                publication_observed = published,
-                completion_observed = completed,
+                outcome = "committed",
                 "page delivery reached its redelivery limit"
             );
             return Ok(());
