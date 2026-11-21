@@ -257,11 +257,11 @@ async fn check_item_lease(
         .get_for_update(lease_key(item.shard, &item.id))
         .await
         .map_err(|err| ControlError::msg(err.to_string()))?
-        .ok_or_else(|| ControlError::msg("execution lease missing"))?;
+        .ok_or(ControlError::LeaseMissing)?;
     let lease: Lease =
         serde_json::from_slice(&bytes).map_err(|err| ControlError::msg(err.to_string()))?;
     if !lease_matches(&lease, item, unix_ms()) {
-        return Err(ControlError::msg("execution lease expired or superseded"));
+        return Err(ControlError::LeaseSuperseded);
     }
     Ok(lease)
 }

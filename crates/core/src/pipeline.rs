@@ -1,5 +1,5 @@
 use crate::config::{CrawlerRunConfig, FetchMode, FetchRequest};
-use crate::error::CrawlError;
+use crate::error::{CrawlError, FailureCode};
 use crate::latency::Phase;
 use crate::model::{
     CacheStatus, CrawlResult, FetchedPage, access_restriction_reason, block_reason, header_value,
@@ -12,6 +12,46 @@ use tokio::sync::mpsc;
 use url::Url;
 
 const RETRY_BACKOFF: Duration = Duration::from_millis(200);
+
+fn record_failure(cfg: &CrawlerRunConfig, code: FailureCode) {
+    if let Some(context) = &cfg.execution {
+        context.report.lock().unwrap().set_failure(code);
+    }
+}
+
+fn browser_error(error: CrawlError) -> CrawlError {
+    match error.failure_code() {
+        FailureCode::Fetch | FailureCode::TransientFetch | FailureCode::Connect => {
+            error.diagnosed(FailureCode::Browser)
+        }
+        _ => error,
+    }
+}
+
+fn record_attempt(
+    cfg: &CrawlerRunConfig,
+    index: usize,
+    mode: FetchMode,
+    started: Instant,
+    result: &Result<FetchedPage, CrawlError>,
+) {
+    cfg.end_attempt(index, result);
+    let failure = result.as_ref().err().map(CrawlError::failure_code);
+    tracing::info!(
+        event = "fetch_attempt_completed",
+        fetch_attempt = index + 1,
+        mode = if mode == FetchMode::Browser {
+            "browser"
+        } else {
+            "http"
+        },
+        status = result.as_ref().ok().map(|page| page.status),
+        stage = failure.map(FailureCode::stage),
+        reason = failure.map(FailureCode::as_str),
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "page fetch attempt"
+    );
+}
 
 fn deadline_reason(context: &crate::ExecutionContext, budget_ms: u64) -> String {
     let report = context.report.lock().unwrap();
@@ -87,7 +127,21 @@ impl Pipeline {
                 .ok()
         };
         let mut result = attempt.unwrap_or_else(|| {
-            context.report.lock().unwrap().error_code = Some("deadline".into());
+            {
+                let mut report = context.report.lock().unwrap();
+                let code = if report.extraction == "running" {
+                    FailureCode::ExtractionDeadline
+                } else if report.parsing == "running" {
+                    FailureCode::ParsingDeadline
+                } else if report.actual_mode.as_deref() == Some("browser") {
+                    FailureCode::BrowserDeadline
+                } else if report.acquisition == "not_started" {
+                    FailureCode::ValidationDeadline
+                } else {
+                    FailureCode::Deadline
+                };
+                report.set_failure(code);
+            }
             CrawlResult::failure(url, deadline_reason(&context, cfg.page_timeout_ms))
         });
         if result.policy.is_none() {
@@ -111,19 +165,15 @@ impl Pipeline {
         {
             let mut report = context.report.lock().unwrap();
             report.finished_at_ms = now_ms();
-            if !result.success && report.error_stage.is_none() && !result.needs_browser {
-                report.error_stage = Some(
-                    if report.parsing == "running" {
-                        "parsing"
-                    } else if report.extraction == "running" {
-                        "extraction"
-                    } else if report.attempts.is_empty() {
-                        "validation_or_policy"
-                    } else {
-                        "acquisition"
-                    }
-                    .into(),
-                );
+            if !result.success && report.error_code.is_none() && !result.needs_browser {
+                let code = if report.parsing == "running" || report.parsing == "failed" {
+                    FailureCode::Parsing
+                } else if report.attempts.is_empty() && report.acquisition == "not_started" {
+                    FailureCode::InvalidOptions
+                } else {
+                    FailureCode::Fetch
+                };
+                report.set_failure(code);
             }
             if !result.success && report.acquisition == "running" {
                 report.acquisition = "failed".into();
@@ -142,8 +192,9 @@ impl Pipeline {
             return CrawlResult::failure(url, reason);
         }
         if cfg.public_only {
-            if let Err(reason) = crate::public::screen_public_url(url).await {
-                return CrawlResult::failure(url, reason);
+            if let Err(error) = crate::public::screen_public_url_diagnosed(url).await {
+                record_failure(cfg, error.failure_code());
+                return CrawlResult::failure(url, error.to_string());
             }
         }
         if cfg.c4a_script.is_some() {
@@ -168,7 +219,10 @@ impl Pipeline {
         let cache_key = crate::public::cache_key(&cfg.cache_scope, url);
         let parsed = match Url::parse(url) {
             Ok(u) => u,
-            Err(err) => return CrawlResult::failure(url, format!("invalid url: {err}")),
+            Err(err) => {
+                record_failure(cfg, FailureCode::InvalidUrl);
+                return CrawlResult::failure(url, format!("invalid url: {err}"));
+            }
         };
         if cfg
             .host_rps
@@ -210,6 +264,7 @@ impl Pipeline {
         }
         for site in self.site_policies.iter().chain(cfg.site_policies.iter()) {
             if site.prohibited && crate::prefix_matches(&site.url_prefix, url) {
+                record_failure(cfg, FailureCode::PolicyDenied);
                 return CrawlResult::failure(url, "site policy prohibits automated collection");
             }
         }
@@ -222,18 +277,13 @@ impl Pipeline {
                 Ok(true) => {}
                 Ok(false) => {
                     self.cache.remove(&cache_key).await;
-                    if let Some(context) = &cfg.execution {
-                        context.report.lock().unwrap().error_code = Some("robots_denied".into());
-                    }
+                    record_failure(cfg, FailureCode::RobotsDenied);
                     let mut r = CrawlResult::failure(url, "Access denied by robots.txt");
                     r.status_code = Some(403);
                     return r;
                 }
                 Err(e) => {
-                    if let Some(context) = &cfg.execution {
-                        context.report.lock().unwrap().error_code =
-                            Some("robots_unavailable".into());
-                    }
+                    record_failure(cfg, FailureCode::RobotsUnavailable);
                     let mut r = CrawlResult::failure(
                         url,
                         format!("robots.txt verification unavailable: {e}"),
@@ -244,11 +294,13 @@ impl Pipeline {
             }
         }
         if let Err(e) = self.content_decision(url, cfg, &[]).await {
+            record_failure(cfg, e.failure_code());
             return CrawlResult::failure(url, e.to_string());
         }
 
         let host = parsed.origin().ascii_serialization();
         if let Some(remaining) = self.host_pace.restriction_wait(&host) {
+            record_failure(cfg, FailureCode::AccessRestricted);
             let mut result = CrawlResult::failure(
                 url,
                 format!(
@@ -328,7 +380,10 @@ impl Pipeline {
                         .await
                     {
                         Ok(d) => d,
-                        Err(e) => return CrawlResult::failure(url, e.to_string()),
+                        Err(e) => {
+                            record_failure(cfg, e.failure_code());
+                            return CrawlResult::failure(url, e.to_string());
+                        }
                     };
                     let mut result = browser_handoff(url, page, started);
                     crate::restrict_result(&mut result, decision);
@@ -347,21 +402,19 @@ impl Pipeline {
                     .await
             }
             Err(err) => {
-                if let Some(context) = &cfg.execution {
-                    let code = match &err {
-                        CrawlError::PolicyDenied(_) => "policy_denied",
-                        CrawlError::AccessRestricted(_) => "access_restricted",
-                        CrawlError::InvalidUrl(_) => "invalid_url",
-                        CrawlError::Tls(_) => "tls_failure",
-                        CrawlError::Http(_) => "http_protocol_failure",
-                        CrawlError::RobotsDenied(_) => "robots_denied",
-                        CrawlError::RobotsUnavailable(_) => "robots_unavailable",
-                        _ if err.retry_class() == crate::RetryClass::Transient => "transient_fetch",
-                        _ => "fetch_failed",
-                    };
-                    context.report.lock().unwrap().error_code = Some(code.into());
-                }
+                record_failure(cfg, err.failure_code());
                 let mut result = CrawlResult::failure(url, err.to_string());
+                if err.failure_code() == FailureCode::HttpStatus {
+                    result.status_code = cfg.execution.as_ref().and_then(|context| {
+                        context
+                            .report
+                            .lock()
+                            .unwrap()
+                            .attempts
+                            .last()
+                            .and_then(|attempt| attempt.status)
+                    });
+                }
                 result.fetch_us = started.elapsed().as_micros();
                 result
             }
@@ -624,14 +677,16 @@ impl Pipeline {
             req.timeout = cfg.remaining_timeout();
             let mode = cfg.effective_fetch_mode();
             let index = cfg.begin_attempt(&current, mode)?;
+            let started = Instant::now();
             let response = self.dispatch(&req, mode).await;
-            cfg.end_attempt(index, &response);
+            record_attempt(cfg, index, mode, started, &response);
             let mut page = response?;
             if page.status == 304 || page.status == 206 {
                 return Err(CrawlError::fetch(format!(
                     "fresh complete response required; received HTTP {}",
                     page.status
-                )));
+                ))
+                .diagnosed(FailureCode::HttpStatus));
             }
             if access_restriction_reason(page.status, &page.headers, &page.body).is_some() {
                 return Ok(page);
@@ -649,8 +704,10 @@ impl Pipeline {
                 .or_else(|| html_redirect_location(page.status, &page.body, &current));
             if let Some(next) = next {
                 if cfg.public_only {
-                    if let Err(reason) = crate::public::screen_public_url(&next).await {
-                        return Err(CrawlError::fetch(reason));
+                    if let Err(error) = crate::public::screen_public_url_diagnosed(&next).await {
+                        return Err(
+                            CrawlError::fetch(error.to_string()).diagnosed(error.failure_code())
+                        );
                     }
                 }
                 let cookies = response_set_cookies(&page.headers);
@@ -660,7 +717,7 @@ impl Pipeline {
             }
             return Ok(page);
         }
-        Err(CrawlError::fetch("too many redirects"))
+        Err(CrawlError::fetch("too many redirects").diagnosed(FailureCode::Redirect))
     }
 
     /// Both local recovery and distributed handoff use the same CPU-bound decision.
@@ -715,14 +772,16 @@ impl Pipeline {
             }
             let index = cfg.begin_attempt(&rendered.url, FetchMode::Browser)?;
             let phase = Phase::start("browser_fetch");
-            let response = self.browser.fetch(rendered).await;
+            let started = Instant::now();
+            let response = self.browser.fetch(rendered).await.map_err(browser_error);
             phase.complete(response.is_ok());
-            cfg.end_attempt(index, &response);
+            record_attempt(cfg, index, FetchMode::Browser, started, &response);
             let mut next = response.map_err(|error| {
                 CrawlError::fetch(format!(
                     "browser upgrade failed after HTTP {} at {}: {error}",
                     page.status, page.final_url
                 ))
+                .diagnosed(error.failure_code())
             })?;
             {
                 next.headers.extend(
@@ -745,7 +804,7 @@ impl Pipeline {
                 response_block_reason(&next).unwrap_or("no readable document content"),
                 page.status,
                 page.final_url
-            )));
+            )).diagnosed(FailureCode::Browser));
         }
         Ok(page)
     }
@@ -757,7 +816,7 @@ impl Pipeline {
     ) -> Result<FetchedPage, CrawlError> {
         if matches!(mode, FetchMode::Browser) {
             let phase = Phase::start("browser_fetch");
-            let response = self.browser.fetch(req.clone()).await;
+            let response = self.browser.fetch(req.clone()).await.map_err(browser_error);
             phase.complete(response.is_ok());
             return response;
         }
@@ -800,9 +859,7 @@ impl Pipeline {
         candidate: Option<(String, String, String, Vec<u8>)>,
     ) -> CrawlResult {
         if let Some(reason) = access_restriction_reason(page.status, &page.headers, &page.body) {
-            if let Some(context) = &cfg.execution {
-                context.report.lock().unwrap().error_code = Some("access_restricted".into());
-            }
+            record_failure(cfg, FailureCode::AccessRestricted);
             let mut result = CrawlResult::failure(
                 url,
                 format!(
@@ -823,7 +880,10 @@ impl Pipeline {
             .await
         {
             Ok(d) => d,
-            Err(e) => return CrawlResult::failure(url, e.to_string()),
+            Err(e) => {
+                record_failure(cfg, e.failure_code());
+                return CrawlResult::failure(url, e.to_string());
+            }
         };
         if let Some(context) = &cfg.execution {
             let mut report = context.report.lock().unwrap();
@@ -868,7 +928,7 @@ impl Pipeline {
                     if let Some(context) = &cfg.execution {
                         let mut report = context.report.lock().unwrap();
                         report.parsing = "failed".into();
-                        report.error_stage = Some("parsing".into());
+                        report.set_failure(FailureCode::Parsing);
                     }
                     return result;
                 }
@@ -912,6 +972,7 @@ impl Pipeline {
                 if name == page.final_url && page.body.starts_with(&proof) {
                     if let Some(audit) = crate::request_signing::current_request_audit() {
                         if audit.preview(markdown, title).await.is_err() {
+                            record_failure(cfg, FailureCode::Publication);
                             return CrawlResult::failure(url, "preview publication failed");
                         }
                     }
@@ -935,7 +996,11 @@ impl Pipeline {
         let processed = match processed {
             Ok(processed) => processed,
             Err(_) => {
-                tracing::error!("html processing panicked for {url}");
+                tracing::error!(
+                    stage = "parsing",
+                    reason = "parser_panicked",
+                    "HTML processing panicked"
+                );
                 let mut result = CrawlResult::failure(url, "html processing panicked");
                 result.fetch_us = fetch_us;
                 result.status_code = Some(page.status);
@@ -999,6 +1064,11 @@ impl Pipeline {
             if let Some(format) = processed.metadata.get("content_quality.input_format") {
                 quality.input_format = format.clone();
             }
+        }
+        if !(200..300).contains(&page.status) {
+            record_failure(cfg, FailureCode::HttpStatus);
+        } else if blocked.is_some() {
+            record_failure(cfg, FailureCode::ContentRejected);
         }
         let content_error = if let Some(reason) = blocked {
             format!(
@@ -1078,7 +1148,9 @@ impl Pipeline {
             if let Some(context) = &cfg.execution {
                 let mut report = context.report.lock().unwrap();
                 report.extraction = "failed".into();
-                report.error_stage = Some("extraction".into());
+                if report.error_code.is_none() {
+                    report.set_failure(FailureCode::Extraction);
+                }
             }
         } else if let Some(context) = &cfg.execution {
             context.report.lock().unwrap().extraction = "succeeded".into();

@@ -29,7 +29,7 @@ pub use content::{
     sniff_document,
 };
 pub use cpu::{initialize as initialize_cpu, run as run_cpu, try_run as try_run_cpu};
-pub use error::{CrawlError, RetryClass};
+pub use error::{CrawlError, FailureCode, RetryClass};
 pub use model::*;
 pub use pipeline::{decode_bytes, decode_page, header_fingerprint};
 pub use public::*;
@@ -979,6 +979,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_page_keeps_typed_transport_or_browser_diagnostics() {
+        let cases: [(FetchMode, fn() -> CrawlError, FailureCode); 5] = [
+            (
+                FetchMode::Http,
+                || CrawlError::fetch("resolver detail").diagnosed(FailureCode::Dns),
+                FailureCode::Dns,
+            ),
+            (
+                FetchMode::Http,
+                || CrawlError::Io(std::io::ErrorKind::ConnectionRefused.into()),
+                FailureCode::Connect,
+            ),
+            (
+                FetchMode::Http,
+                || CrawlError::Tls("certificate detail".into()),
+                FailureCode::Tls,
+            ),
+            (
+                FetchMode::Http,
+                || CrawlError::Http("protocol detail".into()),
+                FailureCode::HttpProtocol,
+            ),
+            (
+                FetchMode::Browser,
+                || CrawlError::fetch("CDP detail"),
+                FailureCode::Browser,
+            ),
+        ];
+        for (mode, error, code) in cases {
+            let calls = std::sync::Arc::new(AtomicUsize::new(0));
+            let fetch = std::sync::Arc::new(ErrorFetch {
+                calls: calls.clone(),
+                error,
+            });
+            let mut pipeline = pipeline(200, "unused", vec![]);
+            pipeline.http = fetch.clone();
+            pipeline.browser = fetch;
+            let config = CrawlerRunConfig {
+                fetch_mode: mode,
+                max_retries: 0,
+                ..Default::default()
+            };
+            let result = pipeline
+                .arun("https://example.com/?private=token", &config)
+                .await;
+            let failure = PageDocument::from_result(&result, vec![]).failure.unwrap();
+            assert_eq!(failure.stage, code.stage());
+            assert_eq!(failure.code, code.as_str());
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert!(!serde_json::to_string(&failure).unwrap().contains("detail"));
+        }
+    }
+
+    #[tokio::test]
+    async fn http_failures_preserve_the_observed_status_and_reason() {
+        for status in [429, 503] {
+            let pipeline = pipeline(status, "Target unavailable", vec![]);
+            let config = CrawlerRunConfig {
+                fetch_mode: FetchMode::Http,
+                max_retries: 0,
+                ..Default::default()
+            };
+            let result = pipeline.arun("https://example.com/", &config).await;
+            let document = PageDocument::from_result(&result, vec![]);
+            assert_eq!(document.card.status_code, Some(status));
+            assert_eq!(document.failure.unwrap().code, "http_status");
+        }
+    }
+
+    #[tokio::test]
     async fn permanent_acquisition_errors_do_not_spend_retry_budget() {
         for error in [
             (|| CrawlError::InvalidUrl("invalid target".into())) as fn() -> CrawlError,
@@ -1503,6 +1573,35 @@ mod tests {
         assert_eq!(report.error_stage.as_deref(), Some("extraction"));
         assert_eq!(report.acquisition, "succeeded");
     }
+
+    #[tokio::test]
+    async fn page_deadline_during_extraction_reports_the_active_stage() {
+        struct Stalled;
+        #[async_trait]
+        impl Extractor for Stalled {
+            async fn extract(
+                &self,
+                _: &ProcessedPage,
+                _: &str,
+                _: &CrawlerRunConfig,
+            ) -> Result<Option<serde_json::Value>, CrawlError> {
+                std::future::pending().await
+            }
+        }
+        let mut pipeline = pipeline(200, &article("acquired content"), vec![]);
+        pipeline.extract = std::sync::Arc::new(Stalled);
+        let config = CrawlerRunConfig {
+            page_timeout_ms: 800,
+            ..Default::default()
+        };
+        let result = pipeline.arun("https://example.com/", &config).await;
+        let document = PageDocument::from_result(&result, vec![]);
+        assert!(!document.card.success);
+        let failure = document.failure.unwrap();
+        assert_eq!(failure.stage, "extraction");
+        assert_eq!(failure.code, "extraction_deadline");
+    }
+
     #[tokio::test]
     async fn browser_handoff_preserves_attempt_history_and_original_mode() {
         let mut p = pipeline(

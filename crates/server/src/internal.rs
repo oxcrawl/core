@@ -936,7 +936,7 @@ async fn pages(State(state): State<Arc<WorkerState>>, Json(body): Json<PageReque
     let started = std::time::Instant::now();
     let outcome = state
         .service
-        .fetch_page(&body.tenant, body.config, &body.url)
+        .fetch_page_diagnosed(&body.tenant, body.config, &body.url)
         .await;
     let (outcome_code, page_success, has_markdown) = match &outcome {
         Ok(FetchOutcome::Page(document)) => (
@@ -952,13 +952,49 @@ async fn pages(State(state): State<Arc<WorkerState>>, Json(body): Json<PageReque
         outcome = outcome_code,
         page_success,
         has_markdown,
+        crawl_id = match &outcome {
+            Ok(FetchOutcome::Page(document)) => document.request_id.as_deref(),
+            Err(error) => error.crawl_id.as_deref(),
+            _ => None,
+        },
+        stage = match &outcome {
+            Ok(FetchOutcome::Page(document)) => document
+                .failure
+                .as_ref()
+                .map(|failure| failure.stage.as_str()),
+            Err(error) => Some(error.code.stage()),
+            _ => None,
+        },
+        reason = match &outcome {
+            Ok(FetchOutcome::Page(document)) => document
+                .failure
+                .as_ref()
+                .map(|failure| failure.code.as_str()),
+            Err(error) => Some(error.code.as_str()),
+            _ => None,
+        },
         elapsed_ms = started.elapsed().as_millis() as u64,
         "crawl request outcome"
     );
     match outcome {
         Ok(FetchOutcome::Page(document)) => Json(PageResponse::Page { document }).into_response(),
         Ok(FetchOutcome::Remote { peer }) => Json(PageResponse::Remote { peer }).into_response(),
-        Err(err) => (StatusCode::BAD_REQUEST, err).into_response(),
+        Err(error) => {
+            let mut response = (StatusCode::BAD_REQUEST, error.message).into_response();
+            let headers = response.headers_mut();
+            if let Some(id) = error.crawl_id.and_then(|id| id.parse().ok()) {
+                headers.insert("x-oxcrawl-request-id", id);
+            }
+            headers.insert(
+                "x-oxcrawl-failure-stage",
+                axum::http::HeaderValue::from_static(error.code.stage()),
+            );
+            headers.insert(
+                "x-oxcrawl-failure-code",
+                axum::http::HeaderValue::from_static(error.code.as_str()),
+            );
+            response
+        }
     }
 }
 
