@@ -3,13 +3,11 @@
 
 use clap::{Parser, Subcommand};
 use crawl4rs::{Crawler, Options, llm_from_env};
-use crawl4rs_billing::UsageReporter;
 use crawl4rs_control::Plane;
 use crawl4rs_server::{
-    CrawlService, PageObserver, ProcessRole, TenantUsage, WorkerRole, WorkerState,
-    process_role_from_env, replica_id_from_env, serve, serve_health, worker_role_from_env,
+    CrawlService, ProcessRole, TenantUsage, WorkerRole, WorkerState, new_replica_id,
+    process_role_from_env, serve, serve_health, worker_role_from_env,
 };
-use std::path::PathBuf;
 use std::sync::Arc;
 
 #[derive(Parser)]
@@ -50,20 +48,15 @@ enum Cmd {
     },
 }
 
-struct LedgerObserver(UsageReporter);
-
-impl PageObserver for LedgerObserver {
-    fn on_page(&self, tenant: &str, browser: bool, llm: bool, artifact_bytes: u64) {
-        self.0.record(tenant, browser, llm, artifact_bytes);
-    }
-}
-
-struct ForgetUsage(UsageReporter);
+struct ForgetUsage(Arc<dyn crawl4rs_control::UsageLedger>);
 
 #[async_trait::async_trait]
 impl TenantUsage for ForgetUsage {
     async fn forget(&self, tenant: &str) -> Result<(), String> {
-        self.0.forget(tenant).await
+        self.0
+            .delete_tenant(tenant)
+            .await
+            .map_err(|err| err.to_string())
     }
 }
 
@@ -90,7 +83,7 @@ async fn main() {
         let engine = crawl4rs::UringEngine::start(1, *sqpoll)
             .await
             .expect("io_uring probe");
-        let role = process_role_from_env();
+        let role = process_role_from_env().expect("worker process role");
         let browser_startup_probed =
             role != ProcessRole::Admit && configured_worker_role(role) != WorkerRole::Http;
         if browser_startup_probed {
@@ -183,66 +176,57 @@ async fn main() {
         eprintln!("set OXCRAWL_INTERNAL_TOKEN before binding the worker outside localhost");
         std::process::exit(1);
     }
-    let regional_contract =
-        crawl4rs_control::ClusterContract::from_env().expect("regional contract");
-    if io_policy == "strict" && regional_contract.is_none() {
-        eprintln!("strict mode requires OXCRAWL_CLUSTER_REGION");
-        std::process::exit(2);
-    }
-    let role = process_role_from_env();
-    let data = env("DATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from(".crawl4rs"));
-    let plane = Plane::open(&data).await.expect("control plane");
-    let distributed = plane.frontier.is_distributed();
-    // A role split only works when every replica sees the same durable
-    // frontier. Require a shared frontier before starting an admit-only or fetch-only pod.
-    if role != ProcessRole::All && !distributed {
-        eprintln!("OXCRAWL_ROLE={role:?} requires OXCRAWL_TIKV_PD so replicas share the frontier");
-        std::process::exit(2);
-    }
+    let role = process_role_from_env().expect("worker process role");
     let worker_role = configured_worker_role(role);
-    let crawler = if role == ProcessRole::Admit && distributed {
-        // Admission validates names through the same mandatory DNS ring authority.
-        let probe = crawl4rs::UringEngine::start(1, false)
+    let contract =
+        crawl4rs_control::ClusterContract::required_from_env().expect("regional contract");
+    let region = contract.region.clone();
+    let origin_rate = if role == ProcessRole::Fetch {
+        if env("ORIGIN_BURST").is_ok_and(|burst| burst != "2") {
+            panic!("regional fetch requires shared origin admission (OXCRAWL_ORIGIN_BURST=2)");
+        }
+        let rate: u32 = env("ORIGIN_RPS_MILLI")
+            .expect("explicit regional origin allocation required")
+            .parse()
+            .expect("origin milli-rps integer");
+        let ceiling = Options::default().per_host_rps.min(1.0);
+        if !ceiling.is_finite() || rate == 0 || f64::from(rate) > ceiling * 1000.0 {
+            panic!("invalid regional origin allocation");
+        }
+        Some(rate)
+    } else {
+        None
+    };
+    let plane = Plane::open_regional(contract)
+        .await
+        .expect("regional control plane");
+    let (crawler, admission_transport) = if role == ProcessRole::Admit {
+        let transport = crawl4rs::UringEngine::start(1, false)
             .await
-            .expect("admission DNS ring capabilities");
-        probe.shutdown().await.expect("admission probe shutdown");
-        Crawler::idle()
+            .expect("admission ring capabilities");
+        (Crawler::idle(), Some(Arc::new(transport)))
     } else {
         let mut opts = Options::default();
-        opts.require_request_signing = distributed;
-        opts.local_browser = worker_role != WorkerRole::Http;
-        Crawler::bootstrap_async(opts).await.expect("bootstrap")
+        opts.require_request_signing = true;
+        opts.local_browser = worker_role == WorkerRole::Browser;
+        (
+            Crawler::bootstrap_async(opts).await.expect("bootstrap"),
+            None,
+        )
     };
-    match env("ORIGIN_BURST").as_deref() {
-        Ok("2") if role != ProcessRole::Admit => {
-            if !distributed || crawler.signing_key_document().is_none() {
-                panic!("regional origin burst requires distributed signed execution");
-            }
-            let rate: u32 = env("ORIGIN_RPS_MILLI")
-                .expect("explicit regional origin allocation required")
-                .parse()
-                .expect("origin milli-rps integer");
-            let ceiling = Options::default().per_host_rps.min(1.0);
-            if !ceiling.is_finite() || ceiling <= 0.0 || f64::from(rate) > ceiling * 1000.0 {
-                panic!("regional origin allocation exceeds operator rate");
-            }
-            plane
-                .jobs
-                .validate_origin_budget(rate)
-                .await
-                .expect("regional origin allocation");
-            let limiter = crawl4rs_server::RegionalOriginLimiter::new(plane.jobs.clone(), rate)
-                .expect("origin allocation bound");
-            crawler
-                .pipeline()
-                .host_pace
-                .set_regional_limiter(Arc::new(limiter))
-                .expect("origin limiter installation");
-        }
-        Ok("0" | "2") | Err(std::env::VarError::NotPresent) => {}
-        _ => panic!("OXCRAWL_ORIGIN_BURST must be 0 or 2"),
+    if let Some(rate) = origin_rate {
+        plane
+            .jobs
+            .validate_origin_budget(rate)
+            .await
+            .expect("regional origin allocation");
+        let limiter = crawl4rs_server::RegionalOriginLimiter::new(plane.jobs.clone(), rate)
+            .expect("origin allocation bound");
+        crawler
+            .pipeline()
+            .host_pace
+            .set_regional_limiter(Arc::new(limiter))
+            .expect("origin limiter installation");
     }
     if worker_role == WorkerRole::Browser && role != ProcessRole::Admit {
         if let Err(err) = crawler.warm_browser().await {
@@ -252,14 +236,19 @@ async fn main() {
     }
     let request_archive = match env("REQUEST_AUDIT_BUCKET") {
         Ok(bucket) => Some(Arc::new(
-            crawl4rs_control::S3Blob::from_env(&bucket).expect("regional request audit archive"),
+            crawl4rs_control::S3Blob::from_regional_env(&bucket, &region)
+                .expect("regional request audit archive"),
         ) as Arc<dyn crawl4rs_control::BlobStore>),
         Err(_) if crawler.signing_key_document().is_some() => {
             panic!("signed workers require OXCRAWL_REQUEST_AUDIT_BUCKET")
         }
         Err(_) => None,
     };
-    let llm = llm_from_env(crawler.auxiliary_fetcher());
+    let auxiliary: Arc<dyn crawl4rs::Fetcher> = match admission_transport {
+        Some(transport) => transport,
+        None => crawler.auxiliary_fetcher(),
+    };
+    let llm = llm_from_env(auxiliary.clone());
     let frontier = Arc::clone(&plane.frontier);
     let mut service = CrawlService::new(
         Arc::new(crawler),
@@ -272,35 +261,24 @@ async fn main() {
     if let Some(archive) = &request_archive {
         service.set_request_archive(archive.clone());
     }
-    let usage = UsageReporter::new(plane.ledger);
-    let usage_flusher = usage.spawn_flusher(std::time::Duration::from_secs(5));
-    let usage_final = usage.clone();
-    service.set_observer(Arc::new(LedgerObserver(usage.clone())));
+    let usage = Arc::new(ForgetUsage(plane.ledger));
     service.set_max_age(crawl_max_age());
     service.set_board_token(token.clone());
     let service = Arc::new(service);
-    if !distributed {
-        // The frontier is in memory, so a crawl the last process left running cannot resume.
-        match service.fail_interrupted().await {
-            Ok(0) => {}
-            Ok(count) => eprintln!("marked {count} interrupted crawl(s) failed"),
-            Err(err) => eprintln!("could not mark interrupted crawls: {err}"),
-        }
-    }
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     tokio::spawn(watch_shutdown(shutdown_tx.clone()));
     let anchor = match env("AUDIT_ANCHOR").as_deref() {
         Ok("1") => Some(crawl4rs_server::spawn_audit_anchor(
             service.jobs.clone(),
             request_archive.expect("audit anchor requires regional request archive"),
-            service.crawler.auxiliary_fetcher(),
+            auxiliary,
             shutdown_rx.clone(),
         )),
         Ok("0") | Err(std::env::VarError::NotPresent) => None,
         _ => panic!("OXCRAWL_AUDIT_ANCHOR must be 0 or 1"),
     };
-    let drain = if role != ProcessRole::Admit && distributed {
-        let replica = replica_id_from_env();
+    let drain = if role == ProcessRole::Fetch {
+        let replica = new_replica_id();
         let worker = Arc::clone(&service);
         let shutdown = shutdown_rx.clone();
         Some(tokio::spawn(async move {
@@ -311,14 +289,13 @@ async fn main() {
     };
     let served = if role == ProcessRole::Fetch {
         let _token = token;
-        let _usage = usage;
         serve_health(&bind, service, shutdown_rx).await
     } else {
         let state = WorkerState {
             service,
             llm,
             token,
-            usage: Some(Arc::new(ForgetUsage(usage))),
+            usage: Some(usage),
         };
         serve(&bind, state, shutdown_rx).await
     };
@@ -329,8 +306,6 @@ async fn main() {
     if let Some(anchor) = anchor {
         let _ = anchor.await;
     }
-    usage_flusher.abort();
-    usage_final.flush().await;
     served.expect(if role == ProcessRole::Fetch {
         "fetch health"
     } else {
@@ -374,15 +349,9 @@ async fn watch_shutdown(tx: tokio::sync::watch::Sender<bool>) {
 }
 
 fn configured_worker_role(role: ProcessRole) -> WorkerRole {
-    if role == ProcessRole::Fetch
-        && env("WORKER_ROLE")
-            .ok()
-            .filter(|value| !value.is_empty())
-            .is_none()
-    {
-        WorkerRole::Http
-    } else {
-        worker_role_from_env()
+    match role {
+        ProcessRole::Admit => WorkerRole::Http,
+        ProcessRole::Fetch => worker_role_from_env().expect("fetch lane"),
     }
 }
 

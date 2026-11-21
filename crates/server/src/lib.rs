@@ -15,8 +15,8 @@ pub use internal::{
     TenantUsage, WorkerState, probe_worker_ingress, router as worker_router, serve, serve_health,
 };
 pub use service::{
-    CrawlService, PageObserver, ProcessRole, WorkerRole, process_role_from_env,
-    replica_id_from_env, worker_role_from_env,
+    CrawlService, PageObserver, ProcessRole, WorkerRole, new_replica_id, process_role_from_env,
+    worker_role_from_env,
 };
 
 #[cfg(test)]
@@ -1289,7 +1289,10 @@ mod tests {
         assert_eq!(pages.len(), 1);
         assert!(pages[0].body.to_string().contains("repeated redelivery"));
         assert_eq!(pages[0].body["request_id"], crawl_id);
-        assert_eq!(pages[0].body["failure"]["code"], "redelivery_exhausted");
+        assert_eq!(
+            pages[0].body["failure"],
+            serde_json::json!({"stage":"queue","code":"redelivery_exhausted"})
+        );
         assert_eq!(
             service
                 .progress(&crawl_id)

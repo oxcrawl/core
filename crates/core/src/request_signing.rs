@@ -239,21 +239,17 @@ pub trait RequestSigner: Send + Sync {
         base: Vec<u8>,
         lease: Option<SigningLease>,
     ) -> Result<crate::web_bot_auth::SignatureBundle, CrawlError> {
-        let crawl = self.sign_for_request(base.clone(), lease.clone()).await?;
-        let bot = if std::str::from_utf8(&base)
-            .is_ok_and(|s| s.contains("\"oxcrawl-signature-version\": 3\n"))
-        {
-            let copy = base.clone();
-            let identity = self.identity().to_string();
-            let key = self.public_key().to_vec();
-            let (bytes, _) =
-                crate::run_cpu(move || crate::web_bot_auth::companion(&copy, &identity, &key))
-                    .await?;
-            Some(self.sign_for_request(bytes, lease).await?)
-        } else {
-            None
-        };
-        Ok(crate::web_bot_auth::SignatureBundle { crawl, bot })
+        let copy = base.clone();
+        let identity = self.identity().to_string();
+        let key = self.public_key().to_vec();
+        let (bot_base, _) =
+            crate::run_cpu(move || crate::web_bot_auth::companion(&copy, &identity, &key)).await?;
+        let crawl = self.sign_for_request(base, lease.clone()).await?;
+        let bot = self.sign_for_request(bot_base, lease).await?;
+        Ok(crate::web_bot_auth::SignatureBundle {
+            crawl,
+            bot: Some(bot),
+        })
     }
     async fn sign_directory(&self, base: Vec<u8>) -> Result<Vec<u8>, CrawlError> {
         self.sign(base).await
@@ -437,6 +433,10 @@ pub trait RequestAudit: Send + Sync {
         Ok(())
     }
 
+    async fn page_allocation(&self) -> Result<Option<crate::publisher_billing::PageBilling>, CrawlError> {
+        Ok(None)
+    }
+
     async fn billing_for(
         &self,
         _url: &str,
@@ -585,18 +585,10 @@ impl SigningContext {
         let (signature_input, signature) =
             crate::run_cpu(move || crate::web_bot_auth::headers(&copy, &who, &key, &sigs)).await?;
         let sig = bundle.crawl;
-        if billing_version(&billing) == 3 {
-            req.headers.push((
-                "signature-agent".into(),
-                format!(
-                    "\"{}\"",
-                    url::Url::parse(&identity)
-                        .map_err(|_| error("invalid signing identity"))?
-                        .origin()
-                        .ascii_serialization()
-                ),
-            ));
-        }
+        req.headers.push((
+            "signature-agent".into(),
+            crate::web_bot_auth::signature_agent(&identity)?,
+        ));
         let key = self.signer.public_key().to_vec();
         let evidence_hash = crate::run_cpu(move || {
             signature::UnparsedPublicKey::new(&signature::ED25519, key)
@@ -1042,39 +1034,36 @@ pub fn verify_request(
     signature::UnparsedPublicKey::new(&signature::ED25519, public_key)
         .verify(bytes.as_bytes(), &signature)
         .map_err(|_| error("signature verification failed"))?;
-    if billing_version(&billing) == 3 {
-        if let Some(revenue) = billing.as_ref().and_then(|b| b.revenue.as_ref())
-            && revenue.origin != uri.origin().ascii_serialization()
-        {
-            return Err(error("revenue origin mismatch"));
+    if let Some(revenue) = billing.as_ref().and_then(|b| b.revenue.as_ref())
+        && revenue.origin != uri.origin().ascii_serialization()
+    {
+        return Err(error("revenue origin mismatch"));
+    }
+    // Historical crawl-only evidence remains valid. If advertised, the bot
+    // signature must be complete and valid for any crawl signature version.
+    if full_input != input
+        || full_signature.contains(", bot=:")
+        || headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("signature-agent"))
+    {
+        let agent = crate::web_bot_auth::signature_agent(trusted_identity)?;
+        if header(headers, "signature-agent")? != agent {
+            return Err(error("untrusted signature agent"));
         }
-        if full_input.contains(", bot=") || full_signature.contains(", bot=:") {
-            let agent = format!(
-                "\"{}\"",
-                url::Url::parse(trusted_identity)
-                    .map_err(|_| error("invalid signer identity"))?
-                    .origin()
-                    .ascii_serialization()
-            );
-            if header(headers, "signature-agent")? != agent {
-                return Err(error("untrusted signature agent"));
-            }
-            let (bot_base, bot_params) =
-                crate::web_bot_auth::companion(bytes.as_bytes(), trusted_identity, public_key)?;
-            if full_input != format!("{input}, bot={bot_params}") {
-                return Err(error("invalid companion parameters"));
-            }
-            let sig = full_signature
-                .split_once(", bot=:")
-                .and_then(|(_, s)| s.strip_suffix(':'))
-                .ok_or_else(|| error("missing companion signature"))?;
-            let sig = STANDARD
-                .decode(sig)
-                .map_err(|_| error("invalid companion signature"))?;
-            verify_raw_signature(public_key, &bot_base, &sig)?;
+        let (bot_base, bot_params) =
+            crate::web_bot_auth::companion(bytes.as_bytes(), trusted_identity, public_key)?;
+        if full_input != format!("{input}, bot={bot_params}") {
+            return Err(error("invalid companion parameters"));
         }
-    } else if full_input != input || full_signature.contains(", bot=:") {
-        return Err(error("unexpected companion signature"));
+        let sig = full_signature
+            .split_once(", bot=:")
+            .and_then(|(_, s)| s.strip_suffix(':'))
+            .ok_or_else(|| error("missing companion signature"))?;
+        let sig = STANDARD
+            .decode(sig)
+            .map_err(|_| error("invalid signature encoding"))?;
+        verify_raw_signature(public_key, &bot_base, &sig)?;
     }
     Ok(VerifiedRequest {
         billing,
@@ -1317,6 +1306,9 @@ mod tests {
             assert_eq!(a.billing.as_ref().unwrap().price.is_some(), paid);
             let params = header(&first.headers, "signature-input")
                 .unwrap()
+                .split_once(", bot=")
+                .unwrap()
+                .0
                 .strip_prefix("crawl=")
                 .unwrap();
             let bytes = base(&first.method, &first.url, &first.headers, params, true).unwrap();
@@ -1362,6 +1354,9 @@ mod tests {
             let v = verify(&get, &key, None).unwrap();
             let params = header(&get.headers, "signature-input")
                 .unwrap()
+                .split_once(", bot=")
+                .unwrap()
+                .0
                 .strip_prefix("crawl=")
                 .unwrap();
             let bytes = base(&get.method, &get.url, &get.headers, params, false).unwrap();
@@ -1386,6 +1381,9 @@ mod tests {
         let req = ctx.prepare(request()).await.unwrap();
         let params = header(&req.headers, "signature-input")
             .unwrap()
+            .split_once(", bot=")
+            .unwrap()
+            .0
             .strip_prefix("crawl=")
             .unwrap();
         let bytes = base(&req.method, &req.url, &req.headers, params, true).unwrap();
@@ -1398,6 +1396,19 @@ mod tests {
         let record = inspect(&bytes, now).unwrap();
         assert_eq!(record.origin, "https://example.com");
         assert!(record.signature.is_empty());
+        let incomplete = crate::web_bot_auth::SignatureBundle {
+            crawl: key.sign(bytes.as_bytes().to_vec()).await.unwrap(),
+            bot: None,
+        };
+        assert!(
+            crate::web_bot_auth::headers(
+                bytes.as_bytes(),
+                key.identity(),
+                key.public_key(),
+                &incomplete,
+            )
+            .is_err()
+        );
         assert!(authorization_matches_target(&record, &req.url).unwrap());
         assert!(!serde_json::to_string(&record).unwrap().contains("b=%2F"));
         assert!(inspect(&bytes, record.created + 31).is_err());
@@ -1477,6 +1488,7 @@ mod tests {
         for name in [
             "signature-input",
             "signature",
+            "signature-agent",
             "content-digest",
             "oxcrawl-request-id",
             "oxcrawl-signer",
@@ -1508,6 +1520,22 @@ mod tests {
         let other =
             Ed25519Signer::from_seed(&[8; 32], key.key_id().into(), key.identity().into()).unwrap();
         assert!(verify(&original, &other, None).is_err());
+
+        let mut historical = original.clone();
+        for (name, value) in &mut historical.headers {
+            if matches!(name.as_str(), "signature" | "signature-input") {
+                let split = value.find(", bot=").unwrap();
+                value.truncate(split);
+            }
+        }
+        assert!(verify(&historical, &key, None).is_err());
+        historical
+            .headers
+            .retain(|(name, _)| name != "signature-agent");
+        assert_eq!(
+            verify(&historical, &key, None).unwrap(),
+            verify(&original, &key, None).unwrap()
+        );
     }
     #[tokio::test]
     async fn audit_failure_and_reserved_headers_fail_closed() {

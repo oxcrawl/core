@@ -14,13 +14,29 @@ pub struct S3Blob {
 
 impl S3Blob {
     pub fn from_env(bucket: &str) -> Result<Self, ControlError> {
+        let region = Self::configured_region().unwrap_or_else(|_| "us-east-1".to_string());
+        Self::build(bucket, &region)
+    }
+
+    pub fn from_regional_env(bucket: &str, region: &str) -> Result<Self, ControlError> {
+        let configured = Self::configured_region()
+            .map_err(|_| ControlError::msg("regional storage requires OXCRAWL_S3_REGION"))?;
+        if configured != region || bucket.trim().is_empty() {
+            return Err(ControlError::msg(
+                "regional storage bucket or region mismatch",
+            ));
+        }
+        Self::build(bucket, region)
+    }
+
+    fn configured_region() -> Result<String, std::env::VarError> {
+        std::env::var("OXCRAWL_S3_REGION").or_else(|_| std::env::var("CRAWL4RS_S3_REGION"))
+    }
+
+    fn build(bucket: &str, region: &str) -> Result<Self, ControlError> {
         let mut builder = AmazonS3Builder::from_env()
             .with_bucket_name(bucket)
-            .with_region(
-                std::env::var("OXCRAWL_S3_REGION")
-                    .or_else(|_| std::env::var("CRAWL4RS_S3_REGION"))
-                    .unwrap_or_else(|_| "us-east-1".to_string()),
-            );
+            .with_region(region);
         if let Ok(endpoint) =
             std::env::var("OXCRAWL_S3_ENDPOINT").or_else(|_| std::env::var("CRAWL4RS_S3_ENDPOINT"))
         {

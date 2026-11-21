@@ -59,6 +59,14 @@ pub struct PageWrite {
     pub created: bool,
 }
 
+/// Usage recorded once with the page publication transaction.
+#[derive(Debug, Clone, Copy)]
+pub struct PageUsage {
+    pub browser: bool,
+    pub llm: bool,
+    pub artifact_bytes: u64,
+}
+
 /// Result of closing one frontier item. `done` is true once, when remaining hits zero.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ItemFinish {
@@ -79,17 +87,24 @@ pub struct AuditAnchorClaim {
     pub until_ms: u64,
 }
 
-#[derive(Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DepartureEvidence {
+    pub request_id: String,
+    pub signature: String,
+    pub signature_input: String,
+}
+
+#[derive(Debug, Clone)]
 pub struct PublicDeparture {
     pub origin: String,
     pub url: String,
     pub at_ms: u64,
-    pub suffix: String,
+    pub id: String,
     pub crawl_id: String,
+    pub evidence: Option<DepartureEvidence>,
 }
 
-/// Public projection of a fenced request signing record.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PublicSigningRecord {
     pub origin: String,
     pub created: u64,
@@ -175,6 +190,13 @@ pub trait JobStore: Send + Sync {
         Ok(())
     }
 
+    async fn recent_departure_board(
+        &self,
+        _signed: bool,
+    ) -> Result<serde_json::Value, ControlError> {
+        Err(ControlError::msg("regional departure board unavailable"))
+    }
+
     /// Newest-first recent archive. `query` is empty or a website. No request ID, no signature.
     async fn public_recent_archive(
         &self,
@@ -217,6 +239,26 @@ pub trait JobStore: Send + Sync {
         ))
     }
 
+    /// Commit the crawl, idempotency record, page budget and initial queue together.
+    /// Returns the existing crawl ID when another admit replica won the same key.
+    async fn admit_queued(
+        &self,
+        _header: &CrawlHeader,
+        _page_limit: i64,
+        _items: &[crate::FrontierItem],
+    ) -> Result<Option<String>, ControlError> {
+        Err(ControlError::msg("atomic regional admission unavailable"))
+    }
+
+    /// Deduplicate and spend page budget only for items committed to the frontier.
+    async fn enqueue_discovered(
+        &self,
+        _crawl_id: &str,
+        _items: &[crate::FrontierItem],
+    ) -> Result<usize, ControlError> {
+        Err(ControlError::msg("atomic regional discovery unavailable"))
+    }
+
     async fn insert(&self, header: &CrawlHeader) -> Result<(), ControlError>;
     async fn get(&self, id: &str) -> Result<Option<CrawlHeader>, ControlError>;
     async fn find_idempotency(
@@ -239,6 +281,15 @@ pub trait JobStore: Send + Sync {
         item_id: &str,
         body: &serde_json::Value,
     ) -> Result<PageWrite, ControlError>;
+    async fn publish_page(
+        &self,
+        crawl_id: &str,
+        item_id: &str,
+        body: &serde_json::Value,
+        _usage: PageUsage,
+    ) -> Result<PageWrite, ControlError> {
+        self.append_page_once(crawl_id, item_id, body).await
+    }
     async fn list_pages(
         &self,
         crawl_id: &str,

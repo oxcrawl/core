@@ -1,6 +1,5 @@
 //! Regional shared state: TiKV for tasks, ownership and usage; S3 for payloads.
-//! The optional local control plane uses PostgreSQL for jobs and usage.
-//! The default worker never falls back to local state.
+//! Optional PostgreSQL and filesystem adapters support development fixtures.
 
 mod blob;
 mod cluster;
@@ -31,15 +30,16 @@ pub use blob::BlobStore;
 #[cfg(any(test, feature = "local"))]
 pub use blob::DirBlob;
 pub use error::ControlError;
+#[cfg(any(test, feature = "local"))]
+pub use frontier::MemoryFrontier;
 pub use frontier::{
     CLAIM_REFRESH_MS, Frontier, FrontierItem, LEASE_RENEW_MS, LIVE_REFRESH_MS, MAX_REDELIVERIES,
-    MemoryFrontier, PARTITIONS, claim_needs_refresh, live_needs_refresh, partition_of, partitions,
-    unix_ms,
+    PARTITIONS, claim_needs_refresh, live_needs_refresh, partition_of, partitions, unix_ms,
 };
-pub use job::{PublicDeparture, PublicSigningRecord};
+pub use job::PublicSigningRecord;
 pub use job::{
     AuditAnchorClaim, AuditCursor, CrawlEvent, CrawlHeader, CrawlProgress, CrawlSummary,
-    ItemFinish, JobStore, PageWrite, StoredPage,
+    DepartureEvidence, ItemFinish, JobStore, PageUsage, PageWrite, PublicDeparture, StoredPage,
 };
 #[cfg(any(test, feature = "local"))]
 pub use ledger::PostgresLedger;
@@ -50,7 +50,6 @@ pub use s3::S3Blob;
 pub use tikv::TikvStore;
 pub use webhook::{deliver, sign};
 
-use std::path::Path;
 use std::sync::Arc;
 
 pub struct Plane {
@@ -61,75 +60,38 @@ pub struct Plane {
     pub ledger: Arc<dyn UsageLedger>,
 }
 
+#[cfg(all(feature = "tikv", feature = "s3"))]
 impl Plane {
-    pub async fn open(data_dir: &Path) -> std::io::Result<Self> {
-        let regional_blobs = open_regional_blobs()?;
-        #[cfg(feature = "tikv")]
-        if let Ok(pd) =
-            std::env::var("OXCRAWL_TIKV_PD").or_else(|_| std::env::var("CRAWL4RS_TIKV_PD"))
-        {
-            if !pd.is_empty() {
-                let blobs = regional_blobs.ok_or_else(|| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "regional worker requires OXCRAWL_S3_BUCKET",
-                    )
-                })?;
-                let store = TikvStore::connect(&pd)
-                    .await
-                    .map_err(|err| std::io::Error::other(err.to_string()))?;
-                let store = Arc::new(store);
-                let jobs: Arc<dyn JobStore> = store.clone();
-                let frontier: Arc<dyn Frontier> = store.clone();
-                let ledger: Arc<dyn UsageLedger> = store;
-                return Ok(Self {
-                    jobs,
-                    blobs,
-                    frontier,
-                    ledger,
-                });
-            }
-        }
-        #[cfg(any(test, feature = "local"))]
-        {
-            let dsn = std::env::var("OXCRAWL_LOCAL_POSTGRES").map_err(|_| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "local control storage requires OXCRAWL_LOCAL_POSTGRES",
-                )
-            })?;
-            let ledger = Arc::new(PostgresLedger::open(&dsn).await?);
-            return Ok(Self {
-                jobs: Arc::new(PostgresJobs::open(&dsn).await?),
-                blobs: match regional_blobs {
-                    Some(blobs) => blobs,
-                    None => Arc::new(DirBlob::open(data_dir.join("objects"))?),
-                },
-                frontier: Arc::new(MemoryFrontier::new()),
-                ledger,
-            });
-        }
-        #[cfg(not(any(test, feature = "local")))]
-        {
-            let _ = (data_dir, regional_blobs);
-            Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "regional worker requires OXCRAWL_TIKV_PD; local storage is not compiled in",
-            ))
-        }
+    pub async fn open_regional(contract: ClusterContract) -> std::io::Result<Self> {
+        let pd = regional_setting("OXCRAWL_TIKV_PD", "CRAWL4RS_TIKV_PD")?;
+        let bucket = regional_setting("OXCRAWL_S3_BUCKET", "CRAWL4RS_S3_BUCKET")?;
+        let blobs = Arc::new(
+            S3Blob::from_regional_env(&bucket, &contract.region).map_err(std::io::Error::other)?,
+        );
+        let store = Arc::new(
+            TikvStore::connect_regional(&pd, contract)
+                .await
+                .map_err(std::io::Error::other)?,
+        );
+        Ok(Self {
+            jobs: store.clone(),
+            blobs,
+            frontier: store.clone(),
+            ledger: store,
+        })
     }
 }
 
-fn open_regional_blobs() -> std::io::Result<Option<Arc<dyn BlobStore>>> {
-    #[cfg(feature = "s3")]
-    if let Ok(bucket) =
-        std::env::var("OXCRAWL_S3_BUCKET").or_else(|_| std::env::var("CRAWL4RS_S3_BUCKET"))
-    {
-        if !bucket.is_empty() {
-            let blobs =
-                S3Blob::from_env(&bucket).map_err(|err| std::io::Error::other(err.to_string()))?;
-            return Ok(Some(Arc::new(blobs)));
-        }
-    }
-    Ok(None)
+#[cfg(all(feature = "tikv", feature = "s3"))]
+fn regional_setting(name: &str, legacy: &str) -> std::io::Result<String> {
+    std::env::var(name)
+        .or_else(|_| std::env::var(legacy))
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("regional worker requires {name}"),
+            )
+        })
 }
