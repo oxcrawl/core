@@ -50,7 +50,7 @@ jobs:
           builder="localhost/oxcrawl-core-native:$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           bundle="$RUNNER_TEMP/core-native-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           mkdir -p "$bundle"
-          trap 'podman image rm "$builder" >/dev/null 2>&1 || true' EXIT
+          trap 'podman image rm --no-prune "$builder" >/dev/null 2>&1 || true' EXIT
           case "$RUNTIME_ABI" in trixie|bookworm) ;; *) exit 2 ;; esac
           dockerfile=Dockerfile
           if [[ "$RUNTIME_ABI" == bookworm ]]; then
