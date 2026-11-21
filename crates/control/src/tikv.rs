@@ -15,7 +15,7 @@ use crate::frontier::{
 };
 use crate::job::{
     AuditAnchorClaim, AuditCursor, CrawlEvent, CrawlHeader, CrawlProgress, CrawlSummary,
-    ItemFinish, JobStore, PageWrite, StoredPage,
+    ItemFinish, JobStore, PageWrite, PublicSigningRecord, StoredPage,
 };
 use crate::ledger::{UsageLedger, today};
 use async_trait::async_trait;
@@ -866,6 +866,27 @@ impl JobStore for TikvStore {
             Ok(Some(state.claim.clone()))
         })
     }
+    async fn public_signing_record(
+        &self,
+        digest: &str,
+    ) -> Result<Option<PublicSigningRecord>, ControlError> {
+        if !valid_signature_digest(digest) {
+            return Err(ControlError::msg("invalid signature digest"));
+        }
+        let key = format!("{SIGNATURE_LOOKUP}{digest}");
+        let now = unix_ms() / 1000;
+        state_txn!(self, txn, {
+            let Some(bytes) = txn_get(&mut txn, &key).await? else {
+                return Ok(None);
+            };
+            let record: PublicSigningRecord = serde_json::from_slice(&bytes)
+                .map_err(|_| ControlError::msg("invalid signing lookup record"))?;
+            Ok((record.created <= now.saturating_add(30)
+                && now <= record.created.saturating_add(SIGNATURE_LOOKUP_TTL))
+                .then_some(record))
+        })
+    }
+
     async fn audit_proof_link(
         &self,
         id: &str,
@@ -1286,19 +1307,20 @@ impl JobStore for TikvStore {
             let created = stored["created"]
                 .as_u64()
                 .ok_or_else(|| ControlError::msg("request authorization missing time"))?;
-            let value = serde_json::json!({"origin":origin,"last_authorized_at":created});
-            let key = crawl4rs_core::run_cpu(move || {
-                use sha2::{Digest, Sha256};
-                format!(
-                    "{PUBLIC_ORIGINS}{}",
-                    Sha256::digest(origin.as_bytes())
-                        .iter()
-                        .map(|byte| format!("{byte:02x}"))
-                        .collect::<String>()
-                )
+            let signature = stored["signature"].as_str().unwrap_or_default().to_owned();
+            let (key, signature_lookup) = crawl4rs_core::run_cpu(move || {
+                let key = format!("{PUBLIC_ORIGINS}{}", origin_digest(&origin));
+                let lookup = crawl_signature_digest(&signature).map(|digest| {
+                    (digest, PublicSigningRecord { origin, created })
+                });
+                (key, lookup)
             })
             .await;
-            Some((key, value))
+            let value = serde_json::json!({
+                "origin": stored["origin"],
+                "last_authorized_at": created,
+            });
+            Some((key, value, signature_lookup))
         } else {
             None
         };
@@ -1334,8 +1356,20 @@ impl JobStore for TikvStore {
                     txn_put(&mut txn, &key, json.as_bytes()).await?;
                 }
             }
-            if let Some((key, value)) = &public_origin {
+            if let Some((key, value, signature_lookup)) = &public_origin {
                 register_public_origin(&mut txn, key, value).await?;
+                if let Some((digest, record)) = signature_lookup {
+                    let bytes = serde_json::to_vec(record)
+                        .map_err(|_| ControlError::msg("invalid signing lookup record"))?;
+                    let expiry_minute = record.created.saturating_add(SIGNATURE_LOOKUP_TTL) / 60;
+                    txn_put(&mut txn, &format!("{SIGNATURE_LOOKUP}{digest}"), &bytes).await?;
+                    txn_put(
+                        &mut txn,
+                        &format!("{SIGNATURE_LOOKUP_EXPIRY}{expiry_minute:012}/{digest}"),
+                        b"",
+                    )
+                    .await?;
+                }
             }
             let seq = bump_seq(&mut txn, &event_seq_key(&crawl_id), |row| row.event_seq).await?;
             txn_put(&mut txn, &event_key(&crawl_id, seq), json.as_bytes()).await?;
@@ -2655,6 +2689,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn signature_lookup_uses_only_the_crawl_signature() {
+        let signature = format!("crawl=:{}==:", "a".repeat(86));
+        let digest = crawl_signature_digest(&signature).unwrap();
+        assert!(valid_signature_digest(&digest));
+        assert_eq!(crawl_signature_digest(&format!("{signature}, bot=:AA==:")), Some(digest));
+        assert!(crawl_signature_digest("crawl=:AA==:").is_none());
+    }
+
+    #[test]
     fn public_queries_accept_a_website_or_request_id() {
         assert!(matches!(
             parse_public_record_query("").unwrap(),
@@ -2818,6 +2861,34 @@ mod tests {
 }
 
 const PUBLIC_ORIGINS: &str = "c4/audit/public-origins/";
+const SIGNATURE_LOOKUP: &str = "c4/audit/signature/";
+const SIGNATURE_LOOKUP_EXPIRY: &str = "c4/audit/signature-expiry/";
+const SIGNATURE_LOOKUP_TTL: u64 = 90 * 86400;
+
+fn valid_signature_digest(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn crawl_signature_digest(header: &str) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let crawl = header.split_once(", bot=:").map_or(header, |(crawl, _)| crawl);
+    let value = crawl.strip_prefix("crawl=:")?.strip_suffix(':')?;
+    let (encoded, padding) = value.split_at_checked(86)?;
+    if padding != "=="
+        || !encoded
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
+    {
+        return None;
+    }
+    Some(
+        Sha256::digest(value.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect(),
+    )
+}
+
 const PUBLIC_RECORDS: &str = "c4/audit/public-records/";
 const PUBLIC_BY_ID: &str = "c4/audit/public-by-id/";
 const PUBLIC_BY_ORIGIN: &str = "c4/audit/public-by-origin/";
@@ -3158,6 +3229,29 @@ async fn gc_public_origins(txn: &mut Transaction, now: u64) -> Result<(), Contro
         txn.delete(pair.key().clone())
             .await
             .map_err(|_| ControlError::msg("audit event expiry GC failed"))?;
+    }
+    let expired_signatures = txn
+        .scan(
+            SIGNATURE_LOOKUP_EXPIRY.to_string()
+                ..format!("{SIGNATURE_LOOKUP_EXPIRY}{:012}/", now / 60),
+            4096,
+        )
+        .await
+        .map_err(|_| ControlError::msg("signing lookup GC unavailable"))?;
+    for pair in expired_signatures {
+        let marker = key_text(pair.key());
+        let digest = marker
+            .strip_prefix(SIGNATURE_LOOKUP_EXPIRY)
+            .and_then(|value| value.split_once('/'))
+            .map(|(_, digest)| digest)
+            .filter(|digest| valid_signature_digest(digest))
+            .ok_or_else(|| ControlError::msg("invalid signing lookup expiry key"))?;
+        txn.delete(format!("{SIGNATURE_LOOKUP}{digest}"))
+            .await
+            .map_err(|_| ControlError::msg("signing lookup GC delete failed"))?;
+        txn.delete(marker)
+            .await
+            .map_err(|_| ControlError::msg("signing lookup expiry GC delete failed"))?;
     }
     let cutoff = now.saturating_sub(90 * 86400) / 60;
     let expired = txn

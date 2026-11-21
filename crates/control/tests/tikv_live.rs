@@ -564,7 +564,21 @@ async fn stale_delivery_cannot_publish_renew_or_ack() {
     assert!(store.renew(&first).await.is_err());
     assert!(store.ack_item(&first).await.is_err());
     let body = serde_json::json!({"text": "current result"});
-    let authorization = serde_json::json!({"request_id":"fresh-request", "signature_base_sha256":"commitment", "origin":"https://example.com", "created":crawl4rs_control::unix_ms()/1000});
+    let signature = format!("{}{}==", uuid::Uuid::new_v4().simple(), "A".repeat(54));
+    let digest = {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(signature.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    };
+    let authorization = serde_json::json!({
+        "request_id":"fresh-request",
+        "signature_base_sha256":"commitment",
+        "origin":"https://example.com",
+        "created":crawl4rs_control::unix_ms()/1000,
+        "signature":format!("crawl=:{signature}:"),
+    });
     assert!(
         with_item_lease(
             first.clone(),
@@ -573,12 +587,19 @@ async fn stale_delivery_cannot_publish_renew_or_ack() {
         .await
         .is_err()
     );
+    assert!(store.public_signing_record(&digest).await.unwrap().is_none());
     with_item_lease(
         second.clone(),
         store.append_event(&id, "request_authorized", &authorization),
     )
     .await
     .unwrap();
+    let receipt = store.public_signing_record(&digest).await.unwrap().unwrap();
+    assert_eq!(receipt.origin, "https://example.com");
+    assert_eq!(
+        serde_json::to_value(&receipt).unwrap()["created"],
+        authorization["created"]
+    );
     let events = store.events_after(&id, 0).await.unwrap();
     assert_eq!(
         events
@@ -604,7 +625,7 @@ async fn stale_delivery_cannot_publish_renew_or_ack() {
     let records = store.public_crawl_records("", "", 100).await.unwrap();
     assert!(
         !records.to_string().contains("fresh-request"),
-        "an authorization without a signature is not a public crawl record"
+        "signature lookup does not enumerate request records"
     );
 
     assert!(

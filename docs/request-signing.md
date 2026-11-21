@@ -224,6 +224,7 @@ Public publication routes prepared by the nginx template:
 - `GET /v1/crawl-board`: the live board for a signed-in account, including the signature and request ID when the crawl had one.
 - `/crawler-identity.html`: public crawler IP ranges and signing keys, signing record lookup, and browser-local verification of captured request signatures.
 - `/records.html`: the public board and the anonymous recent search. Watching it does not read or wait on crawl tasks.
+- `POST /crawler-auth/lookup` accepts a JSON `digest` containing the lowercase SHA-256 hex of the `crawl` signature’s padded Base64 text. The public response contains the signed origin and creation time. This lookup covers signatures indexed during fenced signing authorization and uses the audit retention period. Existing receipts can still be looked up by request ID and creation time.
 - `/crawler-auth/proof/REQUEST_ID?created=UNIX_SECONDS`: the same public record, plus timestamp status when a receipt exists.
 
 Public crawl records contain the authorized HTTPS origin, method, times, signer,
