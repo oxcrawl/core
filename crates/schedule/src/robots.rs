@@ -330,7 +330,7 @@ impl RobotsCache {
                 .ok_or_else(|| CrawlError::RobotsUnavailable(e.error.clone().unwrap_or_default()));
         }
         let mut headers = Vec::new();
-        if let Some(e) = entry.as_ref().filter(|e| e.error.is_none()) {
+        if let Some(e) = entry.as_ref().filter(|e| e.last_known.is_some()) {
             if let Some(v) = &e.etag {
                 headers.push(("If-None-Match".into(), v.clone()))
             }
@@ -463,12 +463,13 @@ impl RobotsCache {
                 let msg = format!("{key}/robots.txt: {e} (attempts={attempts}, redirects={hop})");
                 let last_known = entry.as_ref().and_then(|cached| cached.last_known.clone());
                 let fallback = use_fallback.then(|| last_known.clone().unwrap_or_default());
+                let previous = entry.take();
                 *entry = Some(Entry {
                     robots: fallback.clone(),
                     last_known,
                     expires: Instant::now() + negative_ttl,
-                    etag: None,
-                    modified: None,
+                    etag: previous.as_ref().and_then(|cached| cached.etag.clone()),
+                    modified: previous.and_then(|cached| cached.modified),
                     error: Some(msg.clone()),
                 });
                 if let Some(robots) = fallback {
@@ -510,10 +511,9 @@ impl RobotsCache {
             None
         };
         let robots = if page.status == 304 {
-            entry
-                .as_ref()
-                .filter(|e| e.error.is_none())
-                .and_then(|e| e.robots.clone())
+            (hop == 0 && !headers.is_empty())
+                .then(|| entry.as_ref().and_then(|cached| cached.last_known.clone()))
+                .flatten()
         } else if parsed.is_some() {
             parsed
         } else {
@@ -541,12 +541,15 @@ impl RobotsCache {
                 page.truncated,
                 page.header("retry-after").is_some()
             );
+            let previous = entry.take();
             *entry = Some(Entry {
                 robots: None,
-                last_known: entry.as_ref().and_then(|cached| cached.last_known.clone()),
+                last_known: previous
+                    .as_ref()
+                    .and_then(|cached| cached.last_known.clone()),
                 expires: Instant::now() + Duration::from_secs(60),
-                etag: None,
-                modified: None,
+                etag: previous.as_ref().and_then(|cached| cached.etag.clone()),
+                modified: previous.and_then(|cached| cached.modified),
                 error: Some(msg.clone()),
             });
             return Err(CrawlError::RobotsUnavailable(msg));
@@ -564,14 +567,20 @@ impl RobotsCache {
             robots: Some(robots.clone()),
             last_known: Some(robots.clone()),
             expires: Instant::now() + Duration::from_secs(3600),
-            etag: page
-                .header("etag")
-                .map(str::to_owned)
-                .or_else(|| old.as_ref().and_then(|e| e.etag.clone())),
-            modified: page
-                .header("last-modified")
-                .map(str::to_owned)
-                .or_else(|| old.and_then(|e| e.modified)),
+            etag: (hop == 0)
+                .then(|| {
+                    page.header("etag")
+                        .map(str::to_owned)
+                        .or_else(|| old.as_ref().and_then(|e| e.etag.clone()))
+                })
+                .flatten(),
+            modified: (hop == 0)
+                .then(|| {
+                    page.header("last-modified")
+                        .map(str::to_owned)
+                        .or_else(|| old.and_then(|e| e.modified))
+                })
+                .flatten(),
             error: None,
         });
         Ok(robots)
@@ -1196,6 +1205,9 @@ mod tests {
                             .any(|(k, v)| k.eq_ignore_ascii_case("if-none-match") && v == "v1")
                     );
                 }
+                if n == 1 {
+                    return Err(CrawlError::Io(std::io::ErrorKind::InvalidData.into()));
+                }
                 Ok(FetchedPage {
                     url: req.url.clone(),
                     final_url: req.url,
@@ -1223,11 +1235,14 @@ mod tests {
             .get("https://example.com")
             .unwrap()
             .clone();
-        cell.lock().await.as_mut().unwrap().expires = Instant::now();
-        assert!(
-            !r.allowed("https://example.com/private", "oxcrawl/1")
-                .await
-                .unwrap()
-        );
+        for _ in 0..2 {
+            cell.lock().await.as_mut().unwrap().expires = Instant::now();
+            assert!(
+                !r.allowed("https://example.com/private", "oxcrawl/1")
+                    .await
+                    .unwrap()
+            );
+        }
+        assert!(cell.lock().await.as_ref().unwrap().error.is_none());
     }
 }
