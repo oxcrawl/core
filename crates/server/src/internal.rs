@@ -3,7 +3,7 @@
 use crate::service::{AdmitOutcome, CrawlService, FetchOutcome};
 use async_trait::async_trait;
 use axum::body::Body;
-use axum::extract::{FromRef, Path, Query, State};
+use axum::extract::{DefaultBodyLimit, FromRef, Path, Query, State};
 use axum::http::{Request, StatusCode};
 use axum::middleware::{Next, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
@@ -52,6 +52,10 @@ pub fn router(state: WorkerState) -> Router {
         .route("/public/signing/records", get(public_signing_records))
         .route("/public/signing/directory", get(public_signing_directory))
         .route("/public/signing/proof/{id}", get(public_signing_proof))
+        .route(
+            "/public/signing/lookup",
+            post(public_signing_lookup).layer(DefaultBodyLimit::max(256)),
+        )
         .route("/internal/pages", post(pages))
         .route("/internal/crawls", get(list_crawls).post(admit))
         .route("/internal/crawl", post(crawl))
@@ -250,6 +254,10 @@ fn fetch_router(service: Arc<CrawlService>) -> Router {
         .route("/internal/signing/board", get(fetch_signing_board))
         .route("/public/signing/directory", get(public_signing_directory))
         .route("/public/signing/proof/{id}", get(public_signing_proof))
+        .route(
+            "/public/signing/lookup",
+            post(public_signing_lookup).layer(DefaultBodyLimit::max(256)),
+        )
         .with_state(service)
 }
 
@@ -466,6 +474,41 @@ async fn search_request_audits(
         Ok(Ok(result)) => Json(result).into_response(),
         _ => StatusCode::BAD_REQUEST.into_response(),
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PublicSigningLookup {
+    digest: String,
+}
+
+async fn public_signing_lookup(
+    State(state): State<PublicSigningService>,
+    Json(query): Json<PublicSigningLookup>,
+) -> Response {
+    if query.digest.len() != 64
+        || !query.digest.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    static SLOTS: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    let Ok(_permit) = SLOTS
+        .get_or_init(|| tokio::sync::Semaphore::new(8))
+        .try_acquire()
+    else {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    };
+    let result = match tokio::time::timeout(
+        Duration::from_secs(2),
+        state.0.jobs.public_signing_record(&query.digest),
+    )
+    .await
+    {
+        Ok(Ok(Some(record))) => Json(record).into_response(),
+        Ok(Ok(None)) => StatusCode::NOT_FOUND.into_response(),
+        _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    ([(axum::http::header::CACHE_CONTROL, "no-store")], result).into_response()
 }
 
 #[derive(Deserialize)]
@@ -906,6 +949,7 @@ async fn authorize(
             | "/public/signing/origins"
             | "/public/signing/records"
             | "/public/signing/directory"
+            | "/public/signing/lookup"
     ) || request
         .uri()
         .path()
