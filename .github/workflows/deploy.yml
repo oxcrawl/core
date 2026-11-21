@@ -32,7 +32,7 @@ jobs:
         run: |
           python3 scripts/test-io-contract.py
           python3 scripts/check-io-contract.py --strict
-          PATH="$HOME/.cargo/bin:$PATH" RUSTUP_TOOLCHAIN=1.99.1 python3 scripts/check-production-deps.py
+          PATH="$HOME/.cargo/bin:$PATH" CARGO_HOME="$HOME/.cache/oxcrawl-dependency-cargo" RUSTUP_TOOLCHAIN=1.99.1 python3 scripts/check-production-deps.py
       - name: Validate release and deployment code
         run: |
           set -euo pipefail
