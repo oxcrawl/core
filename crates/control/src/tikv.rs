@@ -654,7 +654,7 @@ impl JobStore for TikvStore {
     }
     async fn record_public_departures(
         &self,
-        rows: &[(String, String, u64, u64, String)],
+        rows: &[crate::PublicDeparture],
     ) -> Result<(), ControlError> {
         if rows.is_empty() {
             return Ok(());
@@ -664,13 +664,13 @@ impl JobStore for TikvStore {
         }
         let rows = rows.to_vec();
         state_txn!(self, txn, {
-            for (origin, url, crawled_at, crawled_at_ms, suffix) in &rows {
-                let Some(bytes) = archive_bytes(origin, url, *crawled_at, *crawled_at_ms, suffix)?
-                else {
+            for row in &rows {
+                let Some(bytes) = archive_bytes(row)? else {
                     continue;
                 };
-                let inverted = u64::MAX - crawled_at;
-                let digest = origin_digest(origin);
+                let inverted = u64::MAX - row.at_ms / 1000;
+                let digest = origin_digest(&row.origin);
+                let suffix = &row.suffix;
                 txn_put(
                     &mut txn,
                     &format!("{PUBLIC_ARCHIVE}{inverted:020}/{digest}/{suffix}"),
@@ -2678,7 +2678,7 @@ mod tests {
     }
 
     #[test]
-    fn anonymous_archive_is_website_and_time() {
+    fn anonymous_archive_shows_public_crawl_metadata() {
         assert!(matches!(
             parse_archive_query("example.com").unwrap(),
             PublicRecordQuery::Origin(origin) if origin == "https://example.com"
@@ -2706,6 +2706,20 @@ mod tests {
         assert!(!text.contains("signature"));
         assert!(!text.contains("request_id"));
         assert!(!text.contains("customer-hold"));
+        assert!(entry.get("crawl_id").is_none());
+        let id = "ap-northeast-1~7c9d9a51-7149-405a-bfa6-cba4e1b2157e";
+        let bytes = archive_bytes(&crate::PublicDeparture {
+            origin: "https://example.com".into(),
+            url: "https://example.com/docs/intro?q=1".into(),
+            at_ms: 1_700_000_000_123,
+            suffix: "deadbeef".into(),
+            crawl_id: id.into(),
+        })
+        .unwrap()
+        .unwrap();
+        let stored: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let entry = project_archive_entry(&stored, 1_700_000_100).unwrap();
+        assert_eq!(entry["crawl_id"], id);
         assert!(project_archive_entry(&stored, 1_700_000_000 + 90 * 86400 + 1).is_none());
     }
 
@@ -2858,18 +2872,19 @@ fn archive_origin_query(raw: &str) -> Option<String> {
     Some(url.origin().ascii_serialization())
 }
 
-fn archive_bytes(
-    origin: &str,
-    url: &str,
-    crawled_at: u64,
-    crawled_at_ms: u64,
-    suffix: &str,
-) -> Result<Option<Vec<u8>>, ControlError> {
+fn archive_bytes(row: &crate::PublicDeparture) -> Result<Option<Vec<u8>>, ControlError> {
+    let crate::PublicDeparture {
+        origin,
+        url,
+        at_ms,
+        suffix,
+        crawl_id,
+    } = row;
+    let crawled_at = at_ms / 1000;
     if crawled_at == 0
-        || crawled_at_ms / 1000 != crawled_at
         || origin.len() > 512
         || !origin.starts_with("https://")
-        || !url.starts_with(origin)
+        || !url.starts_with(origin.as_str())
         || url.len() > 2048
         || url.contains('#')
         || url.contains('@')
@@ -2879,14 +2894,22 @@ fn archive_bytes(
     {
         return Ok(None);
     }
-    serde_json::to_vec(&serde_json::json!({
+    let mut entry = serde_json::json!({
         "origin": origin,
         "url": url,
         "crawled_at": crawled_at,
-        "crawled_at_ms": crawled_at_ms,
-    }))
-    .map(Some)
-    .map_err(|_| ControlError::msg("public departure encoding failed"))
+        "crawled_at_ms": at_ms,
+    });
+    if let Some(crawl_id) = public_departure_crawl_id(crawl_id) {
+        entry["crawl_id"] = serde_json::json!(crawl_id);
+    }
+    serde_json::to_vec(&entry)
+        .map(Some)
+        .map_err(|_| ControlError::msg("public departure encoding failed"))
+}
+
+fn public_departure_crawl_id(id: &str) -> Option<&str> {
+    (crate::crawl_owner(id).is_some() || uuid::Uuid::parse_str(id).is_ok()).then_some(id)
 }
 
 fn project_archive_entry(value: &serde_json::Value, now: u64) -> Option<serde_json::Value> {
@@ -2917,12 +2940,16 @@ fn project_archive_entry(value: &serde_json::Value, now: u64) -> Option<serde_js
         .and_then(|item| item.as_u64())
         .filter(|millis| millis / 1000 == crawled_at)
         .unwrap_or(crawled_at.saturating_mul(1000));
-    Some(serde_json::json!({
+    let mut entry = serde_json::json!({
         "origin": origin,
         "url": url,
         "crawled_at": crawled_at,
         "crawled_at_ms": crawled_at_ms,
-    }))
+    });
+    if let Some(id) = value["crawl_id"].as_str().and_then(public_departure_crawl_id) {
+        entry["crawl_id"] = serde_json::json!(id);
+    }
+    Some(entry)
 }
 
 fn archive_cursor(after: &str) -> Result<(), ControlError> {

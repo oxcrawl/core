@@ -219,9 +219,10 @@ Public publication routes prepared by the nginx template:
 - `/.well-known/oxcrawl-egress.json`: reserved regional egress address.
 - `/crawler-auth.txt`: deployment status and public policy.
 - `/.well-known/oxcrawl-crawl-origins.json`: paginated observed authorized origins.
-- `/.well-known/oxcrawl-crawl-records.json`: the live departure board. Each entry is a successful crawl's full URL and UTC time in milliseconds. Signatures and request IDs are not in this response.
-- `/.well-known/oxcrawl-crawl-records.json?archive=1`: the recent archive of those same successes, newest first, searchable by website or full URL. Empty `q` lists recent crawls. A request ID is not a search. Each entry is the full crawled URL and the UTC time in milliseconds. The archive is written by the display consumer, not by the crawl transaction.
+- `/.well-known/oxcrawl-crawl-records.json`: the live departure board. Each entry includes the successful crawl's full URL, UTC time in milliseconds, and crawl task ID when available. Signatures and request IDs are not in this response.
+- `/.well-known/oxcrawl-crawl-records.json?archive=1`: the recent archive of those same successes, newest first, searchable by website or full URL. Empty `q` lists recent crawls. A request ID is not a search. Each entry shows the full crawled URL, UTC time in milliseconds, and crawl task ID when available. Older entries omit the task ID. The archive is written by the display consumer, not by the crawl transaction.
 - `GET /v1/crawl-board`: the live board for a signed-in account, including the signature and request ID when the crawl had one.
+- `/crawler-identity.html`: public crawler IP ranges and signing keys, signing record lookup, and browser-local verification of captured request signatures.
 - `/records.html`: the public board and the anonymous recent search. Watching it does not read or wait on crawl tasks.
 - `/crawler-auth/proof/REQUEST_ID?created=UNIX_SECONDS`: the same public record, plus timestamp status when a receipt exists.
 
