@@ -247,9 +247,12 @@ fn request_rate_delay(value: &str) -> Option<f64> {
     let s = s.trim().parse::<f64>().ok()?;
     (r.is_finite() && s.is_finite() && r > 0.0 && s > 0.0).then_some(s / r)
 }
+const MAX_POLICY_BYTES: usize = 1024 * 1024;
+
 #[derive(Clone)]
 struct Entry {
-    robots: Option<RobotsTxt>,
+    robots: Option<Arc<RobotsTxt>>,
+    last_known: Option<Arc<RobotsTxt>>,
     expires: Instant,
     etag: Option<String>,
     modified: Option<String>,
@@ -263,6 +266,16 @@ pub struct RobotsCache {
     cache: Mutex<HashMap<String, Cell>>,
     last: Mutex<HashMap<String, Instant>>,
 }
+fn robots_deadline_error(stage: &str, retry_cause: Option<&str>) -> CrawlError {
+    let mut message =
+        format!("robots acquisition deadline exceeded (10s total budget, stage={stage})");
+    if let Some(cause) = retry_cause {
+        message.push_str("; retry triggered by: ");
+        message.extend(cause.chars().take(256));
+    }
+    CrawlError::Transient(message)
+}
+
 impl RobotsCache {
     pub fn new(fetcher: Arc<dyn Fetcher>, ua: impl Into<String>) -> Self {
         Self {
@@ -294,10 +307,14 @@ impl RobotsCache {
             .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/plain"))
     }
 
-    async fn load(&self, key: &str) -> Result<RobotsTxt, CrawlError> {
+    async fn load(&self, key: &str) -> Result<Arc<RobotsTxt>, CrawlError> {
         self.load_public(key, false).await
     }
-    async fn load_public(&self, key: &str, public_only: bool) -> Result<RobotsTxt, CrawlError> {
+    async fn load_public(
+        &self,
+        key: &str,
+        public_only: bool,
+    ) -> Result<Arc<RobotsTxt>, CrawlError> {
         let cell = {
             let mut map = self.cache.lock().await;
             map.entry(key.into())
@@ -321,19 +338,24 @@ impl RobotsCache {
                 headers.push(("If-Modified-Since".into(), v.clone()))
             }
         }
+        let mut attempts = 0;
+        let mut hop = 0;
+        let mut stage = "publisher_admission";
+        let mut retry_cause = None;
+        let mut redirect_limit_reached = false;
         let fetched = async {
             let mut url = format!("{key}/robots.txt");
             let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-            let mut hop = 0;
             let mut retried = false;
             loop {
+                stage = "publisher_admission";
                 let _slot = self.coordinator.robots_slot(&url).await?;
                 let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
                 if remaining.is_zero() {
-                    return Err(CrawlError::Transient(
-                        "robots acquisition deadline exceeded".into(),
-                    ));
+                    return Err(robots_deadline_error(stage, retry_cause.as_deref()));
                 }
+                attempts += 1;
+                stage = "fetch";
                 let response = self
                     .fetcher
                     .fetch(FetchRequest {
@@ -350,6 +372,7 @@ impl RobotsCache {
                     Ok(page) => page,
                     Err(error) if !retried && error.retry_class() == RetryClass::Transient => {
                         retried = true;
+                        retry_cause = Some(error.to_string());
                         // The next attempt acquires its own policy slot, keeps the
                         // same identity and consumes the original ten-second budget.
                         continue;
@@ -358,6 +381,7 @@ impl RobotsCache {
                 };
                 self.coordinator
                     .robots_response(&url, page.status, &page.headers, &page.body);
+                stage = "regional_policy_update";
                 self.coordinator.defer_regional(&url).await?;
                 if let Some(reason) =
                     access_restriction_reason(page.status, &page.headers, &page.body)
@@ -367,16 +391,20 @@ impl RobotsCache {
                         reason = "access_restricted",
                         "robots response unusable"
                     );
-                    return Err(CrawlError::RobotsUnavailable(reason.into()));
+                    return Err(CrawlError::RobotsUnavailable(format!(
+                        "HTTP {}: {reason}",
+                        page.status
+                    )));
                 }
                 // Preserve any potential restrictive robots document for parsing.
                 // A publisher cooldown or Retry-After must never be shortened.
                 if !retried
-                    && matches!(page.status, 502 | 503 | 504)
+                    && matches!(page.status, 408 | 500 | 502 | 503 | 504)
                     && page.header("retry-after").is_none()
                     && (page.body.is_empty() || !Self::is_plain_text(&page))
                 {
                     retried = true;
+                    retry_cause = Some(format!("HTTP {}", page.status));
                     tracing::info!(
                         status = page.status,
                         reason = "transient_http",
@@ -386,6 +414,7 @@ impl RobotsCache {
                 }
                 if let Some(next) = redirect_location(page.status, &page.headers, &url) {
                     if hop == 5 {
+                        redirect_limit_reached = true;
                         break;
                     }
                     hop += 1;
@@ -401,14 +430,20 @@ impl RobotsCache {
         };
         let fetched = tokio::time::timeout(Duration::from_secs(10), fetched)
             .await
-            .unwrap_or_else(|_| {
-                Err(CrawlError::Transient(
-                    "robots acquisition deadline exceeded (10s total budget)".into(),
-                ))
-            });
-        let page = match fetched {
+            .unwrap_or_else(|_| Err(robots_deadline_error(stage, retry_cause.as_deref())));
+        let mut page = match fetched {
             Ok(page) => page,
             Err(e) => {
+                let use_fallback = redirect_limit_reached
+                    || (stage == "fetch"
+                        && matches!(
+                            e,
+                            CrawlError::Fetch(_)
+                                | CrawlError::Transient(_)
+                                | CrawlError::Io(_)
+                                | CrawlError::Tls(_)
+                                | CrawlError::Http(_)
+                        ));
                 let negative_ttl = if e.retry_class() == RetryClass::Transient {
                     Duration::from_secs(5)
                 } else {
@@ -425,25 +460,40 @@ impl RobotsCache {
                     _ => "acquisition_failed",
                 };
                 tracing::info!(reason, "robots verification failed");
-                let msg = e.to_string();
+                let msg = format!("{key}/robots.txt: {e} (attempts={attempts}, redirects={hop})");
+                let last_known = entry.as_ref().and_then(|cached| cached.last_known.clone());
+                let fallback = use_fallback.then(|| last_known.clone().unwrap_or_default());
                 *entry = Some(Entry {
-                    robots: None,
+                    robots: fallback.clone(),
+                    last_known,
                     expires: Instant::now() + negative_ttl,
                     etag: None,
                     modified: None,
                     error: Some(msg.clone()),
                 });
+                if let Some(robots) = fallback {
+                    tracing::info!(
+                        reason,
+                        "using cached or default robots policy after acquisition failure"
+                    );
+                    return Ok(robots);
+                }
                 return Err(CrawlError::RobotsUnavailable(msg));
             }
         };
-        // Error-status text can only restrict access, never grant it. Some
-        // publishers serve a canonical Disallow-all robots document with 418.
-        let restrictive_error = page.status >= 400 && Self::is_plain_text(&page);
-        let parsed = if ((200..300).contains(&page.status) || restrictive_error)
-            && page.body.len() <= 512_000
+        // Ordinary client errors indicate an unavailable policy file. Still
+        // honor any directives actually returned with that status.
+        let missing_policy = (400..500).contains(&page.status)
+            && !matches!(page.status, 401 | 403 | 407 | 408 | 425 | 429 | 451)
+            && page.header("retry-after").is_none();
+        let restrictive_error = page.status >= 400 && !missing_policy && Self::is_plain_text(&page);
+        let received_bytes = page.body.len();
+        let parsed = if ((200..300).contains(&page.status) || missing_policy || restrictive_error)
+            && page.status != 206
+            && received_bytes <= MAX_POLICY_BYTES
             && !page.truncated
         {
-            let body = page.body.clone();
+            let body = std::mem::take(&mut page.body);
             let ua = self.ua.clone();
             crawl4rs_core::run_cpu(move || {
                 if restrictive_error {
@@ -453,7 +503,7 @@ impl RobotsCache {
                     }
                 }
                 let robots = parse_robots(&String::from_utf8_lossy(&body));
-                (!restrictive_error || robots.denies_every_path(&ua)).then_some(robots)
+                (!restrictive_error || robots.denies_every_path(&ua)).then(|| Arc::new(robots))
             })
             .await
         } else {
@@ -466,8 +516,6 @@ impl RobotsCache {
                 .and_then(|e| e.robots.clone())
         } else if parsed.is_some() {
             parsed
-        } else if matches!(page.status, 404 | 410) {
-            Some(RobotsTxt::default())
         } else {
             None
         };
@@ -475,15 +523,27 @@ impl RobotsCache {
             tracing::info!(
                 status = page.status,
                 truncated = page.truncated,
-                oversized = page.body.len() > 512_000,
+                oversized = received_bytes > MAX_POLICY_BYTES,
                 "robots response unusable"
             );
+            let reason = if page.truncated || page.status == 206 {
+                "incomplete policy response"
+            } else if received_bytes > MAX_POLICY_BYTES {
+                "policy exceeds parsing limit"
+            } else if page.status == 304 {
+                "no cached rules to revalidate"
+            } else {
+                "status does not establish crawl permission"
+            };
             let msg = format!(
-                "robots.txt returned HTTP {} or exceeded parsing limit",
-                page.status
+                "{key}/robots.txt returned HTTP {}: {reason} (attempts={attempts}, redirects={hop}, received_bytes={received_bytes}, limit_bytes={MAX_POLICY_BYTES}, truncated={}, retry_after_present={})",
+                page.status,
+                page.truncated,
+                page.header("retry-after").is_some()
             );
             *entry = Some(Entry {
                 robots: None,
+                last_known: entry.as_ref().and_then(|cached| cached.last_known.clone()),
                 expires: Instant::now() + Duration::from_secs(60),
                 etag: None,
                 modified: None,
@@ -502,6 +562,7 @@ impl RobotsCache {
         };
         *entry = Some(Entry {
             robots: Some(robots.clone()),
+            last_known: Some(robots.clone()),
             expires: Instant::now() + Duration::from_secs(3600),
             etag: page
                 .header("etag")
@@ -524,7 +585,11 @@ impl RobotsPolicy for RobotsCache {
         _ua: &str,
         public_only: bool,
     ) -> Result<Vec<String>, CrawlError> {
-        Ok(self.load_public(&origin(url)?, public_only).await?.sitemaps)
+        Ok(self
+            .load_public(&origin(url)?, public_only)
+            .await?
+            .sitemaps
+            .clone())
     }
     async fn allowed(&self, url: &str, ua: &str) -> Result<bool, CrawlError> {
         let parsed = Url::parse(url).map_err(|e| CrawlError::InvalidUrl(e.to_string()))?;
@@ -700,6 +765,41 @@ mod tests {
         )
     }
     #[tokio::test]
+    async fn large_complete_policy_applies_final_rule_but_partial_policy_never_allows() {
+        struct LargePolicy(usize, bool);
+        #[async_trait]
+        impl Fetcher for LargePolicy {
+            async fn fetch(&self, req: FetchRequest) -> Result<FetchedPage, CrawlError> {
+                let mut body = vec![b'#'; self.0];
+                body.extend_from_slice(b"\nUser-agent: *\nDisallow: /private\n");
+                Ok(FetchedPage {
+                    url: req.url.clone(),
+                    final_url: req.url,
+                    status: 200,
+                    body,
+                    truncated: self.1,
+                    ..Default::default()
+                })
+            }
+        }
+        let url = "https://example.com/private";
+        for (size, truncated) in [(816_285, false), (816_285, true), (MAX_POLICY_BYTES, false)] {
+            let cache = RobotsCache::new(Arc::new(LargePolicy(size, truncated)), "oxcrawl/1");
+            let verdict = cache.allowed(url, "oxcrawl/1").await;
+            if truncated || size >= MAX_POLICY_BYTES {
+                assert!(verdict.is_err());
+            } else {
+                assert!(!verdict.unwrap());
+                assert!(
+                    cache
+                        .allowed("https://example.com/public", "oxcrawl/1")
+                        .await
+                        .unwrap()
+                );
+            }
+        }
+    }
+    #[tokio::test]
     async fn origins_include_ports_and_errors_are_cached() {
         let (r, calls) = cache(200, false);
         assert!(
@@ -786,7 +886,7 @@ mod tests {
                 assert!(
                     r.allowed("https://example.com/", "oxcrawl/1")
                         .await
-                        .is_err()
+                        .unwrap()
                 );
             }
             assert_eq!(
@@ -843,7 +943,14 @@ mod tests {
                 })
             }
         }
-        for (status, retry_after) in [(502, false), (503, false), (504, false), (503, true)] {
+        for (status, retry_after) in [
+            (408, false),
+            (500, false),
+            (502, false),
+            (503, false),
+            (504, false),
+            (503, true),
+        ] {
             let fetcher = Arc::new(GatewayErrorOnce {
                 status,
                 retry_after,
@@ -881,12 +988,25 @@ mod tests {
         let fetcher = Arc::new(SlowReset(AtomicUsize::new(0)));
         let r = RobotsCache::new(fetcher.clone(), "oxcrawl/1");
         let started = tokio::time::Instant::now();
-        let error = r
-            .allowed("https://example.com/", "oxcrawl/1")
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains("10s total budget"), "{error}");
+        assert!(
+            r.allowed("https://example.com/", "oxcrawl/1")
+                .await
+                .unwrap()
+        );
+        let cell = r.cache.lock().await["https://example.com"].clone();
+        let error = cell.lock().await.as_ref().unwrap().error.clone().unwrap();
+        assert!(error.contains("10s total budget"), "{error}");
+        assert!(error.contains("stage=fetch"), "{error}");
+        assert!(
+            error.to_string().contains("retry triggered by: io:"),
+            "{error}"
+        );
         assert_eq!(started.elapsed(), Duration::from_secs(10));
+        assert!(
+            r.allowed("https://example.com/", "oxcrawl/1")
+                .await
+                .unwrap()
+        );
         assert_eq!(fetcher.0.load(Ordering::SeqCst), 2);
     }
     #[tokio::test]
@@ -908,7 +1028,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn error_status_can_only_apply_a_canonical_unconditional_denial() {
+    async fn client_error_applies_available_rules_and_defaults_to_allow() {
         struct Response {
             body: &'static str,
             mime: &'static str,
@@ -951,13 +1071,13 @@ mod tests {
                 false,
             ),
             ("User-agent: *\nAllow: /\n", "text/plain", false, false),
-            ("User-agent: *\nDisallow: /\n", "text/html", false, false),
+            ("User-agent: *\nDisallow: /\n", "text/html", false, true),
             ("User-agent: *\nDisallow: /\n", "text/plain", true, false),
             (
                 "<html><pre>\nUser-agent: *\nDisallow: /\n</pre></html>",
                 "text/plain",
                 false,
-                false,
+                true,
             ),
             ("I'm a teapot", "text/plain", false, false),
         ] {
@@ -970,10 +1090,18 @@ mod tests {
             let r = RobotsCache::new(fetcher.clone(), "oxcrawl/1");
             for _ in 0..2 {
                 let result = r.allowed("https://example.com/public", "oxcrawl/1").await;
-                if denied {
-                    assert!(!result.unwrap());
+                if truncated {
+                    let error = result.unwrap_err().to_string();
+                    for detail in [
+                        "HTTP 418",
+                        "incomplete policy response",
+                        "attempts=1",
+                        "truncated=true",
+                    ] {
+                        assert!(error.contains(detail), "{error}");
+                    }
                 } else {
-                    assert!(result.is_err(), "{body}");
+                    assert_eq!(result.unwrap(), !denied, "{body}");
                 }
             }
             assert_eq!(fetcher.calls.load(Ordering::SeqCst), 1);
@@ -1034,7 +1162,7 @@ mod tests {
         let _ = task.await;
         assert!(
             tokio::time::timeout(
-                Duration::from_secs(1),
+                Duration::from_secs(3), // the cancelled attempt reserved a one-second origin interval
                 r.allowed("https://example.com/", "oxcrawl/1")
             )
             .await

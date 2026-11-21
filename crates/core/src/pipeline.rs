@@ -1000,10 +1000,24 @@ impl Pipeline {
                 quality.input_format = format.clone();
             }
         }
-        let content_error = blocked.map(|reason| format!(
-            "response content rejected: {reason}; HTTP {}; final URL {}; decoded response bytes={}",
-            page.status, page.final_url, html.len()
-        )).unwrap_or_default();
+        let content_error = if let Some(reason) = blocked {
+            format!(
+                "response content rejected: {reason}; HTTP {}; final URL {}; decoded response bytes={}",
+                page.status,
+                page.final_url,
+                html.len()
+            )
+        } else if !(200..300).contains(&page.status) {
+            format!(
+                "http status {}; final URL {}; decoded response bytes={}; truncated={}",
+                page.status,
+                page.final_url,
+                html.len(),
+                page.truncated
+            )
+        } else {
+            String::new()
+        };
         let mut result = CrawlResult {
             execution: None,
             policy: Some(decision.clone()),
@@ -1055,7 +1069,12 @@ impl Pipeline {
         };
         if let Some(error) = extraction_error {
             result.success = false;
-            result.error_message = format!("extraction failed: {error}");
+            if !result.error_message.is_empty() {
+                result.error_message.push_str("; ");
+            }
+            result
+                .error_message
+                .push_str(&format!("extraction failed: {error}"));
             if let Some(context) = &cfg.execution {
                 let mut report = context.report.lock().unwrap();
                 report.extraction = "failed".into();
@@ -1074,10 +1093,6 @@ impl Pipeline {
         let source_html = result.html.clone();
         crate::content::decorate_result(&mut result, cfg, &source_html);
         crate::content::lift_llm(&mut result);
-        if !result.success && result.error_message.is_empty() && page.status >= 400 {
-            result.error_message = format!("http status {}", page.status);
-        }
-        let _ = header_value(&result.response_headers, "content-type");
         if cfg.zero_data_retention {
             result.html.clear();
             result.cleaned_html.clear();
@@ -1201,14 +1216,25 @@ impl HostPace {
         let mut guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
         let previous = guard.get(host).map(|pace| pace.delay).unwrap_or_default();
         let delay = status_delay(previous, headers);
+        let now = Instant::now();
+        let until = now
+            .checked_add(delay)
+            .unwrap_or_else(|| now + Duration::from_secs(100 * 365 * 86400));
+        if guard
+            .get(host)
+            .is_some_and(|pace| pace.until > now && pace.until >= until)
+        {
+            return;
+        }
+        let restricted = guard
+            .get(host)
+            .is_some_and(|pace| pace.until > now && pace.restricted);
         guard.insert(
             host.to_string(),
             HostDelay {
                 delay,
-                until: Instant::now()
-                    .checked_add(delay)
-                    .unwrap_or_else(|| Instant::now() + Duration::from_secs(100 * 365 * 86400)),
-                restricted: false,
+                until,
+                restricted,
             },
         );
     }
@@ -1221,11 +1247,13 @@ impl HostPace {
             return;
         }
         let mut guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        let until = Instant::now() + ACCESS_RESTRICTION_COOLDOWN;
+        let until = guard.get(host).map_or(until, |pace| until.max(pace.until));
         guard.insert(
             host.to_string(),
             HostDelay {
                 delay: ACCESS_RESTRICTION_COOLDOWN,
-                until: Instant::now() + ACCESS_RESTRICTION_COOLDOWN,
+                until,
                 restricted: true,
             },
         );
@@ -1256,6 +1284,9 @@ impl HostPace {
         let Some(pace) = guard.get_mut(host) else {
             return;
         };
+        if pace.until > Instant::now() {
+            return;
+        }
         let delay = eased(pace.delay);
         if delay.is_zero() {
             guard.remove(host);
@@ -1563,6 +1594,20 @@ mod tests {
             retry_after_delay(&date, earlier),
             Some(Duration::from_secs(3))
         );
+    }
+
+    #[test]
+    fn late_responses_preserve_active_publisher_cooldowns() {
+        let pace = HostPace::new();
+        let host = "https://example.test";
+        pace.press(host, &[("Retry-After".into(), "3600".into())]);
+        pace.press(host, &[("Retry-After".into(), "0".into())]);
+        pace.ease(host);
+        assert!(pace.remaining(host) > Duration::from_secs(3590));
+        pace.restrict(host);
+        pace.press(host, &[]);
+        pace.ease(host);
+        assert!(pace.restriction_wait(host).unwrap() > Duration::from_secs(3590));
     }
 
     #[test]

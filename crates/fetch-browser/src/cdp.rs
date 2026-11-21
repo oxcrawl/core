@@ -412,6 +412,15 @@ impl BrowserSession for CdpSession {
             .as_str()
             .filter(|s| !s.is_empty())
         {
+            if error == "net::ERR_BLOCKED_BY_CLIENT"
+                && let Some(frame) = navigation["result"]["frameId"].as_str()
+            {
+                if let Some(denial) = self.socket.pending_document_denial(&self.session_id, frame) {
+                    return Err(CrawlError::fetch(format!(
+                        "browser navigation failed: {error}; document request blocked: {denial}"
+                    )));
+                }
+            }
             return Err(CrawlError::fetch(format!(
                 "browser navigation failed: {}",
                 error.chars().take(256).collect::<String>()
@@ -1077,9 +1086,10 @@ struct PolicySocket {
     tasks: Vec<tokio::task::JoinHandle<()>>,
     leases: HashMap<String, NetworkLease>,
     next_policy_id: i64,
+    recent_policy_commands: VecDeque<(i64, &'static str)>,
     fatal: Option<CrawlError>,
     denied: Vec<Value>,
-    frame_denials: HashMap<i64, (String, String, CrawlError)>,
+    frame_denials: HashMap<i64, (String, String, String, CrawlError)>,
     billing_child_frames: std::collections::HashSet<String>,
     guard_installs: HashMap<i64, String>,
     auxiliary_pending: HashMap<String, usize>,
@@ -1087,6 +1097,15 @@ struct PolicySocket {
     session_parents: HashMap<String, String>,
 }
 impl PolicySocket {
+    fn pending_document_denial(&self, session: &str, frame: &str) -> Option<&CrawlError> {
+        let mut matching = self
+            .frame_denials
+            .values()
+            .filter(|(s, f, _, _)| s == session && f == frame);
+        let (_, _, _, reason) = matching.next()?;
+        matching.next().is_none().then_some(reason)
+    }
+
     /// The caller has already blocked the request. Only a known subresource or
     /// a document proven to be a child may leave the allowed parent usable.
     async fn defer_optional_denial(
@@ -1114,7 +1133,8 @@ impl PolicySocket {
             let id = self
                 .command_id(session, "Page.getFrameTree", json!({}))
                 .await?;
-            self.frame_denials.insert(id, (frame, url, error));
+            self.frame_denials
+                .insert(id, (session.to_owned(), frame, url, error));
             return Ok(true);
         }
         Ok(false)
@@ -1136,6 +1156,7 @@ impl PolicySocket {
             tasks: Vec::new(),
             leases: HashMap::new(),
             next_policy_id: -1,
+            recent_policy_commands: VecDeque::new(),
             fatal: None,
             denied: Vec::new(),
             frame_denials: HashMap::new(),
@@ -1149,10 +1170,15 @@ impl PolicySocket {
     async fn command(
         &mut self,
         session: &str,
-        method: &str,
+        method: &'static str,
         params: Value,
     ) -> Result<(), CrawlError> {
-        self.command_id(session, method, params).await.map(|_| ())
+        let id = self.command_id(session, method, params).await?;
+        if self.recent_policy_commands.len() == 64 {
+            self.recent_policy_commands.pop_front();
+        }
+        self.recent_policy_commands.push_back((id, method));
+        Ok(())
     }
     async fn command_id(
         &mut self,
@@ -1221,7 +1247,7 @@ async fn read_cdp(socket: &mut PolicySocket) -> Result<Value, CrawlError> {
                                 return Err(CrawlError::fetch("browser frame verification capacity exhausted"));
                             }
                             let id = socket.command_id(&authorized.session,"Page.getFrameTree",json!({})).await?;
-                            socket.frame_denials.insert(id,(authorized.document_frame.unwrap(),authorized.url,e));
+                            socket.frame_denials.insert(id,(authorized.session,authorized.document_frame.unwrap(),authorized.url,e));
                         } else {
                             let resource = format!("browser resource URL: {}", authorized.url);
                             socket.fatal=Some(match e {
@@ -1474,7 +1500,9 @@ async fn read_cdp(socket: &mut PolicySocket) -> Result<Value, CrawlError> {
                                 url.clone(),
                                 p["resourceType"].as_str(),
                                 p["frameId"].as_str().map(str::to_string),
-                                CrawlError::AccessRestricted("browser response denied".into()),
+                                CrawlError::AccessRestricted(format!(
+                                    "browser response denied (HTTP {status})"
+                                )),
                             )
                             .await?
                     {
@@ -1656,7 +1684,7 @@ async fn read_cdp(socket: &mut PolicySocket) -> Result<Value, CrawlError> {
                 .await?;
             continue;
         }
-        if let Some((frame, url, error)) = value["id"]
+        if let Some((_, frame, url, error)) = value["id"]
             .as_i64()
             .and_then(|id| socket.frame_denials.remove(&id))
         {
@@ -1745,8 +1773,17 @@ async fn read_cdp(socket: &mut PolicySocket) -> Result<Value, CrawlError> {
                 .await?;
             continue;
         }
-        if value["id"].as_i64().is_some_and(|id| id < 0) {
+        if let Some(id) = value["id"].as_i64().filter(|id| *id < 0) {
             if value.get("error").is_some() {
+                if let Some((_, method)) = socket
+                    .recent_policy_commands
+                    .iter()
+                    .find(|(key, _)| *key == id)
+                {
+                    return Err(CrawlError::Other(format!(
+                        "browser policy command rejected ({method})"
+                    )));
+                }
                 return Err(CrawlError::Other("browser policy command rejected".into()));
             }
             continue;
@@ -2008,6 +2045,87 @@ mod policy_tests {
             gate: Arc::new(tokio::sync::Mutex::new(std::time::Instant::now())),
         })));
         (socket, server)
+    }
+
+    #[tokio::test]
+    async fn rejected_policy_command_reports_only_matching_method() {
+        let (mut socket, mut server) = fixture(false).await;
+        socket
+            .command(
+                "main",
+                "Fetch.continueRequest",
+                json!({"requestId":"private-request"}),
+            )
+            .await
+            .unwrap();
+        let first = command(&mut server).await;
+        socket
+            .command("main", "Network.enable", json!({}))
+            .await
+            .unwrap();
+        let _second = command(&mut server).await;
+        server
+            .send(Message::Text(
+                json!({"id":first["id"],"error":{"message":"private response detail"}})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        let error = read_cdp(&mut socket).await.unwrap_err();
+        assert!(
+            matches!(error, CrawlError::Other(message) if message == "browser policy command rejected (Fetch.continueRequest)")
+        );
+    }
+
+    #[tokio::test]
+    async fn navigation_reply_before_frame_tree_keeps_only_a_unique_matching_denial() {
+        let (mut socket, mut server) = fixture(false).await;
+        let read = tokio::spawn(async move {
+            let reply = cdp_call(
+                &mut socket,
+                &mut 1,
+                &mut VecDeque::new(),
+                Some("main"),
+                "Page.navigate",
+                json!({"url":"https://example.test/"}),
+            )
+            .await
+            .unwrap();
+            let frame = reply["result"]["frameId"].as_str().unwrap();
+            assert!(
+                socket
+                    .pending_document_denial("main", frame)
+                    .unwrap()
+                    .to_string()
+                    .contains("HTTP 403")
+            );
+            assert!(socket.pending_document_denial("other", frame).is_none());
+            assert!(socket.pending_document_denial("main", "child").is_none());
+            socket.frame_denials.insert(
+                -1,
+                (
+                    "main".into(),
+                    frame.into(),
+                    String::new(),
+                    CrawlError::fetch("ambiguous"),
+                ),
+            );
+            assert!(socket.pending_document_denial("main", frame).is_none());
+        });
+        let nav = command(&mut server).await;
+        let mut event = paused("blocked-main");
+        event["params"]["resourceType"] = json!("Document");
+        event["params"]["frameId"] = json!("root");
+        event["params"]["responseStatusCode"] = json!(403);
+        server
+            .send(Message::Text(event.to_string().into()))
+            .await
+            .unwrap();
+        assert_eq!(command(&mut server).await["method"], "Fetch.failRequest");
+        assert_eq!(command(&mut server).await["method"], "Page.getFrameTree");
+        server.send(Message::Text(json!({"id":nav["id"],"sessionId":"main","result":{"frameId":"root","errorText":"net::ERR_BLOCKED_BY_CLIENT"}}).to_string().into())).await.unwrap();
+        read.await.unwrap();
     }
 
     #[tokio::test]

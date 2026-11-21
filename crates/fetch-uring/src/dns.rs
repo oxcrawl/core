@@ -5,6 +5,8 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
+/// End-to-end cold lookup budget, including coalescing and queue time.
+pub(crate) const LOOKUP_BUDGET: Duration = Duration::from_secs(4);
 const A: u16 = 1;
 const AAAA: u16 = 28;
 type Cached = Option<(Instant, Result<Vec<IpAddr>, String>)>;
@@ -68,7 +70,7 @@ impl crawl4rs_core::NameResolver for Authority {
         if host.len() > 253 {
             return Err("DNS name exceeds bound".into());
         }
-        let deadline = Instant::now() + Duration::from_millis(1500);
+        let deadline = Instant::now() + LOOKUP_BUDGET;
         let key = host.trim_end_matches('.').to_ascii_lowercase();
         let cell = {
             let mut cache = self.cache.lock().unwrap();
@@ -113,7 +115,11 @@ impl crawl4rs_core::NameResolver for Authority {
             .map_err(|_| "DNS ring-job admission full")?;
         let (result, ttl) = match self.transport.lookup(&key, deadline).await {
             Ok((ips, ttl)) if !ips.is_empty() => (Ok(ips), ttl.min(60)),
-            Ok(_) => (Err("system DNS returned no addresses".to_string()), 1),
+            Ok(_) => (
+                Err("system DNS returned no addresses (A and AAAA replies received, both rcode=0)"
+                    .to_string()),
+                1,
+            ),
             Err(error) => (Err(format!("system DNS resolution failed: {error}")), 1),
         };
         *cached = Some((
