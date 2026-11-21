@@ -19,6 +19,9 @@ jobs:
     if: github.ref == 'refs/heads/main'
     runs-on: [self-hosted, oxcrawl-tokyo-core]
     timeout-minutes: 45
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@v7
         with:
@@ -46,7 +49,12 @@ jobs:
           mkdir -p "$bundle"
           trap 'podman image rm "$builder" >/dev/null 2>&1 || true' EXIT
           case "$RUNTIME_ABI" in trixie|bookworm) ;; *) exit 2 ;; esac
-          podman build --layers --format docker --target build \
+          dockerfile=Dockerfile
+          if [[ "$RUNTIME_ABI" == bookworm ]]; then
+            dockerfile="$RUNNER_TEMP/Dockerfile.core-bookworm"
+            sed 's/id=crawl4rs-/id=crawl4rs-bookworm-/g' Dockerfile > "$dockerfile"
+          fi
+          podman build --layers --format docker --target build -f "$dockerfile" \
             --build-arg "CORE_BUILD_IMAGE=rust:1.99.1-$RUNTIME_ABI" -t "$builder" .
           podman run --rm --network none --entrypoint cat "$builder" /out/oxcrawl-worker > "$bundle/oxcrawl-worker"
           chmod 0755 "$bundle/oxcrawl-worker"
@@ -55,6 +63,30 @@ jobs:
           cd "$bundle"
           printf '%s\n' "$GITHUB_SHA" > commit
           sha256sum oxcrawl-worker > SHA256SUMS
+
+      - uses: aws-actions/configure-aws-credentials@v6
+        if: inputs.runtime_abi == 'trixie'
+        with:
+          role-to-assume: arn:aws:iam::723743794130:role/oxcrawl-core-native-publisher
+          aws-region: ap-northeast-1
+          retry-max-attempts: 3
+
+      - name: Publish the shared binary to versioned S3 storage
+        if: inputs.runtime_abi == 'trixie'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle="$RUNNER_TEMP/core-native-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          read -r digest file < "$bundle/SHA256SUMS"
+          [[ $digest =~ ^[0-9a-f]{64}$ && $file == oxcrawl-worker ]]
+          bucket=oxcrawl-native-release-723743794130-tokyo
+          key="core/$GITHUB_SHA/$digest"
+          version=$(aws s3api put-object --bucket "$bucket" --key "$key" --body "$bundle/oxcrawl-worker" \
+            --server-side-encryption AES256 --query VersionId --output text)
+          [[ $version =~ ^[A-Za-z0-9._+/-]{1,256}$ && $version != None && $version != null ]]
+          python3 -c 'import json,sys; print(json.dumps(dict(zip(("commit","artifact","version_id"),sys.argv[1:]))))' \
+            "$GITHUB_SHA" "s3://$bucket/$key" "$version" > "$bundle/artifact.json"
+          cat "$bundle/artifact.json" >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@v4
         with:
