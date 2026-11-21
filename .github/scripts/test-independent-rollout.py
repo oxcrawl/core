@@ -109,6 +109,21 @@ class IndependentRolloutTest(unittest.TestCase):
         self.assertEqual(wait.call_count, 2)
         self.assertEqual(len(updated), 1)
 
+    def test_singleton_can_skip_empty_source_deployment_when_allowed(self):
+        state = {
+            'taskDefinition': 'new', 'desiredCount': 1, 'runningCount': 1, 'pendingCount': 0,
+            'deployments': [
+                {'status': 'ACTIVE', 'taskDefinition': 'old', 'desiredCount': 0,
+                 'runningCount': 0, 'pendingCount': 0},
+                {'status': 'PRIMARY', 'taskDefinition': 'new', 'runningCount': 1,
+                 'pendingCount': 0, 'rolloutState': 'IN_PROGRESS'},
+            ],
+        }
+        self.assertFalse(roll.healthy(state, 'new'))
+        self.assertTrue(roll.healthy(state, 'new', allow_retiring=True))
+        state['deployments'][0]['desiredCount'] = 1
+        self.assertFalse(roll.healthy(state, 'new', allow_retiring=True))
+
     def test_running_old_or_unhealthy_tasks_do_not_pass_readiness(self):
         task = {'taskDefinitionArn': 'old', 'lastStatus': 'RUNNING',
                 'desiredStatus': 'RUNNING', 'healthStatus': 'HEALTHY'}

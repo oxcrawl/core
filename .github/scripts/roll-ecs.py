@@ -139,11 +139,23 @@ def service_state(cluster, name):
     return services[0]
 
 
-def healthy(state, arn):
-    return (state['taskDefinition'] == arn and state['desiredCount'] == state['runningCount'] and state['desiredCount'] > 0
-            and state['pendingCount'] == 0 and len(state['deployments']) == 1
-            and state['deployments'][0].get('rolloutState') in {'IN_PROGRESS', 'COMPLETED'})
-
+def healthy(state, arn, *, allow_retiring=False):
+    desired = state['desiredCount']
+    if (state['taskDefinition'] != arn or desired <= 0
+            or state['runningCount'] != desired or state['pendingCount'] != 0):
+        return False
+    deployments = state['deployments']
+    primary = next((item for item in deployments if item['status'] == 'PRIMARY'), {})
+    if (primary.get('taskDefinition') != arn
+            or primary.get('rolloutState') not in {'IN_PROGRESS', 'COMPLETED'}):
+        return False
+    if len(deployments) == 1:
+        return True
+    return (allow_retiring and desired == 1 and primary.get('runningCount') == 1
+            and primary.get('pendingCount') == 0
+            and all(item['status'] in {'ACTIVE', 'INACTIVE'}
+                    and item.get('desiredCount') == item.get('runningCount') == item.get('pendingCount') == 0
+                    for item in deployments if item is not primary))
 
 
 def ready_tasks(cluster, name, arn, expected, approved=False):
@@ -333,7 +345,8 @@ def main():
         elif name in CORE_SERVICES:
             verify_general_core_peer(cluster, name)
         previous = {k: v for k, v in current.items() if k not in READ_ONLY}
-        if (desired == previous and healthy(state, state['taskDefinition'])
+        allow_retiring = name in CORE_SERVICES and not approved
+        if (desired == previous and healthy(state, state['taskDefinition'], allow_retiring=allow_retiring)
                 and ready_tasks(cluster, name, state['taskDefinition'], state['desiredCount'], approved)
                 and smoke_ok()):
             print('Unchanged image and configuration; skipped deployment:', name)
@@ -356,19 +369,19 @@ def main():
                 lease()
                 last_lease = time.monotonic()
             state = service_state(cluster, name)
+            primary = next((d for d in state['deployments'] if d['status'] == 'PRIMARY'), {})
             tasks = (ready_tasks(cluster, name, arn, state['desiredCount'], approved)
-                     if healthy(state, arn) else ())
+                     if healthy(state, arn, allow_retiring=allow_retiring) else ())
             if tasks and smoke_ok():
                 confirmations = confirmations + 1 if tasks == previous_tasks else 1
                 previous_tasks = tasks
                 if confirmations >= 2:
-                    rollout = state['deployments'][0].get('rolloutState')
+                    rollout = primary.get('rolloutState')
                     print(f'Application ready: {name} in {time.monotonic() - started:.0f}s: {arn}; ECS finalization={rollout}')
                     return
             else:
                 confirmations = 0
                 previous_tasks = ()
-            primary = next((d for d in state['deployments'] if d['status'] == 'PRIMARY'), {})
             observed = observed or primary.get('taskDefinition') == arn
             if (primary.get('taskDefinition') == arn and primary.get('rolloutState') == 'FAILED') or (observed and primary.get('taskDefinition') != arn):
                 raise RuntimeError('Deployment failed or rolled back; inspect ECS events')
