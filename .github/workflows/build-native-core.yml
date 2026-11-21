@@ -128,8 +128,19 @@ jobs:
             --document-version 1 --instance-ids "${hosts[@]}" \
             --parameters "Commit=$GITHUB_SHA,Digest=$DIGEST,Version=$VERSION" \
             --query Command.CommandId --output text)
+          pids=()
           for host in "${hosts[@]}"; do
-            aws ssm wait command-executed --instance-id "$host" --command-id "$command"
-            aws ssm get-command-invocation --instance-id "$host" --command-id "$command" \
-              --query '[InstanceId,Status,ExecutionElapsedTime,StandardOutputContent]' --output text
+            (
+              result=0
+              aws ssm wait command-executed --instance-id "$host" --command-id "$command" || result=$?
+              aws ssm get-command-invocation --instance-id "$host" --command-id "$command" \
+                --query '[InstanceId,Status,ExecutionElapsedTime,StandardOutputContent,StandardErrorContent]' --output text
+              exit "$result"
+            ) &
+            pids+=("$!")
           done
+          result=0
+          for pid in "${pids[@]}"; do
+            wait "$pid" || result=1
+          done
+          exit "$result"
