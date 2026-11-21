@@ -856,18 +856,24 @@ impl CrawlService {
         {
             return Ok(());
         }
-        if item.redelivered > MAX_REDELIVERIES {
-            // Its lease expired too many times. Fail the page and drop the item whatever the
-            // store says, so one bad item cannot cycle forever.
-            let result = CrawlResult::failure(&item.url, "gave up after repeated redelivery");
-            let _ = self.record_page(item, false, false, &result).await;
-            let _ = self.complete_item(&item.crawl_id, &item.id).await;
-            return Ok(());
-        }
         let Some(header) = self.header(&item.crawl_id).await? else {
             // The crawl was deleted. Nothing is left to finish.
             return Ok(());
         };
+        if item.redelivered > MAX_REDELIVERIES {
+            // Retry only the terminal writes on later deliveries. ACK requires
+            // both the failure result and item completion to be durable.
+            self.fail_item(item, "gave up after repeated redelivery".into())
+                .await?;
+            tracing::warn!(
+                event = "redelivery_exhausted",
+                stage = "queue",
+                reason = "redelivery_exhausted",
+                outcome = "committed",
+                "page delivery reached its redelivery limit"
+            );
+            return Ok(());
+        }
         if self.halt_if_needed(&header).await {
             return self.complete_item(&item.crawl_id, &item.id).await;
         }

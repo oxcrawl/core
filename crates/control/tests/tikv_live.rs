@@ -351,6 +351,102 @@ async fn claim_splits_and_one_host_budget_is_shared() {
     store.delete_crawl(&crawl_id).await.expect("delete crawl");
 }
 
+#[tokio::test]
+#[ignore = "requires isolated local TiKV; uses OXCRAWL_TEST_TIKV_PD"]
+async fn crashed_worker_lease_is_recovered_past_live_leases() {
+    let pd = std::env::var("OXCRAWL_TEST_TIKV_PD").expect("isolated PD endpoint");
+    assert!(pd.starts_with("127.0.0.1:"), "test requires loopback PD");
+    let live_worker = TikvStore::connect(&pd).await.unwrap();
+    let crashed_worker = TikvStore::connect(&pd).await.unwrap();
+    let crawl_id = format!("recovery-{}", uuid::Uuid::new_v4());
+    let shard = partition_of(&format!("{crawl_id}.example"));
+    let shards = [shard];
+    let items: Vec<_> = (0..100_000)
+        .map(|n| format!("{crawl_id}-{n}.example"))
+        .filter(|host| partition_of(host) == shard)
+        .take(42)
+        .enumerate()
+        .map(|(i, host)| FrontierItem {
+            id: format!("{crawl_id}-{i:03}"),
+            crawl_id: crawl_id.clone(),
+            tenant: "lease-recovery-fixture".into(),
+            url: format!("https://{host}/"),
+            host,
+            shard,
+            attempt: 0,
+            depth: 0,
+            lane: "browser".into(),
+            logical_page_id: String::new(),
+            page_execution: None,
+            redelivered: 0,
+            lease_token: String::new(),
+        })
+        .collect();
+    assert_eq!(items.len(), 42);
+    live_worker
+        .enqueue_many(items[..40].to_vec())
+        .await
+        .unwrap();
+    let live = live_worker.pull(&shards, "browser", 40).await.unwrap();
+    assert_eq!(live.len(), 40);
+    crashed_worker
+        .enqueue_many(items[40..].to_vec())
+        .await
+        .unwrap();
+    let crashed = crashed_worker.pull(&shards, "browser", 2).await.unwrap();
+    assert_eq!(crashed.len(), 2);
+    // Abrupt worker exit leaves the lease behind with no ACK or renewal.
+    drop(crashed_worker);
+
+    // Age the abandoned leases and their rate buckets as if the TTL elapsed.
+    let client = tikv_client::TransactionClient::new(vec![pd.clone()])
+        .await
+        .unwrap();
+    let mut txn = client.begin_optimistic().await.unwrap();
+    for item in &crashed {
+        for (key, timestamp) in [
+            (format!("c4/w/{shard:010}/{}", item.id), "at_ms"),
+            (format!("c4/rate/{}", item.host), "updated_ms"),
+        ] {
+            let bytes = txn.get(key.clone()).await.unwrap().unwrap();
+            let mut row: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            row[timestamp] = 0.into();
+            txn.put(key, serde_json::to_vec(&row).unwrap())
+                .await
+                .unwrap();
+        }
+    }
+    txn.commit().await.unwrap();
+
+    let replacement = TikvStore::connect(&pd).await.unwrap();
+    assert!(
+        replacement
+            .pull(&shards, "browser", 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let mut recovered_ids = HashSet::new();
+    for _ in &crashed {
+        let recovered = replacement.pull(&shards, "browser", 1).await.unwrap();
+        assert_eq!(recovered.len(), 1);
+        let item = &recovered[0];
+        let previous = crashed
+            .iter()
+            .find(|previous| previous.id == item.id)
+            .unwrap();
+        assert!(recovered_ids.insert(item.id.clone()));
+        assert_eq!(item.redelivered, 1);
+        assert_ne!(item.lease_token, previous.lease_token);
+        assert!(replacement.renew(previous).await.is_err());
+        assert!(replacement.ack_item(previous).await.is_err());
+        replacement.ack_item(item).await.unwrap();
+    }
+    for item in live {
+        live_worker.ack_item(&item).await.unwrap();
+    }
+}
+
 /// Run only against an isolated disposable cluster, never a production PD.
 #[tokio::test]
 #[ignore = "requires isolated local TiKV; uses OXCRAWL_TEST_TIKV_PD"]

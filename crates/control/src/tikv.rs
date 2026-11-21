@@ -21,8 +21,10 @@ use crate::ledger::{UsageLedger, today};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::ops::Bound::{Excluded, Included};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tikv_client::{Key, Transaction, TransactionClient};
+use tokio::sync::Mutex;
 use xxhash_rust::xxh3::xxh3_64;
 
 /// Partitions scanned concurrently by one `pull`.
@@ -98,6 +100,8 @@ pub struct TikvStore {
     rps_milli: i64,
     /// Rotates where `pull` starts so a busy low partition cannot starve the rest.
     pull_cursor: AtomicUsize,
+    /// Last lease examined by lane and partition. Recovery scans resume after this key.
+    lease_scan_cursors: Box<[[Mutex<Option<Key>>; 2]]>,
 }
 
 /// Crawl header fields. Counters and sequences live on separate keys so
@@ -190,6 +194,9 @@ impl TikvStore {
             contract,
             rps_milli: rps_milli_from_env(),
             pull_cursor: AtomicUsize::new(0),
+            lease_scan_cursors: (0..partitions())
+                .map(|_| [Mutex::new(None), Mutex::new(None)])
+                .collect(),
         };
         store.register_contract().await?;
         Ok(store)
@@ -1919,21 +1926,31 @@ impl TikvStore {
         limit: usize,
     ) -> Result<Vec<FrontierItem>, ControlError> {
         let rps = self.rps_milli;
-        state_txn!(self, txn, {
+        let cursors = self
+            .lease_scan_cursors
+            .get(partition as usize)
+            .ok_or_else(|| ControlError::msg("invalid frontier partition"))?;
+        let mut cursor = cursors[usize::from(lane == "browser")].lock().await;
+        let lease_prefix = format!("c4/w/{partition:010}/");
+        let lease_start = match cursor.as_ref() {
+            Some(key) => Excluded(key.clone()),
+            None => Included(Key::from(lease_prefix.clone())),
+        };
+        let lease_end = Excluded(Key::from(prefix_end(&lease_prefix)));
+        let lease_window = (limit.clamp(8, 64) * 4) as u32;
+        let (batch, next_cursor) = state_txn!(self, txn, {
             let now = unix_ms();
             let mut batch = Vec::new();
             let mut budgets: HashMap<String, Option<RateRow>> = HashMap::new();
             let mut dirty: HashMap<String, RateRow> = HashMap::new();
-            let leases = scan_prefix(
-                &mut txn,
-                &format!("c4/w/{partition:010}/"),
-                limit.saturating_mul(4).max(limit) as u32,
-            )
-            .await?;
-            for pair in leases {
-                if batch.len() >= limit {
-                    break;
-                }
+            let leases: Vec<_> = txn
+                .scan((lease_start.clone(), lease_end.clone()), lease_window)
+                .await
+                .map_err(|err| ControlError::msg(err.to_string()))?
+                .collect();
+            let mut examined = 0;
+            for (index, pair) in leases.iter().enumerate() {
+                examined = index + 1;
                 let Ok(mut lease) = serde_json::from_slice::<Lease>(pair.value()) else {
                     continue;
                 };
@@ -1972,7 +1989,17 @@ impl TikvStore {
                 )
                 .await?;
                 batch.push(lease.item);
+                if batch.len() == limit {
+                    break;
+                }
             }
+            // Wrap only after examining the whole suffix. A full batch can leave
+            // unexamined leases even when TiKV returned a partial window.
+            let next_cursor = if examined < leases.len() || leases.len() == lease_window as usize {
+                leases[..examined].last().map(|pair| pair.key().clone())
+            } else {
+                None
+            };
             if batch.len() < limit {
                 let lane_prefix = format!("c4/f/{partition:010}/{lane}/");
                 let end = prefix_end(&lane_prefix);
@@ -2057,8 +2084,10 @@ impl TikvStore {
                     serde_json::to_vec(&row).map_err(|err| ControlError::msg(err.to_string()))?;
                 txn_put(&mut txn, &key, &bytes).await?;
             }
-            Ok(batch)
-        })
+            Ok((batch, next_cursor))
+        })?;
+        *cursor = next_cursor;
+        Ok(batch)
     }
 }
 
