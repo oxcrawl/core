@@ -733,7 +733,7 @@ impl Pipeline {
                 }
                 Err(err) => {
                     if cfg.batch_retry_503
-                        && err.failure_code() == FailureCode::Deadline
+                        && matches!(err, CrawlError::OriginWaitDeadline(_))
                         && let Some(page) = last_response.take().filter(|page| page.status == 503)
                     {
                         record_failure(cfg, FailureCode::HttpStatus);

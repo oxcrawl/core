@@ -1247,6 +1247,7 @@ async fn read_cdp(socket: &mut PolicySocket) -> Result<Value, CrawlError> {
                                 | CrawlError::AccessRestricted(_)
                                 | CrawlError::Signing(_)
                                 | CrawlError::OriginBudgetUnavailable
+                                | CrawlError::OriginWaitDeadline(_)
                         );
                         if authorized.subresource && resource_denied {
                             if socket.denied.len() < 128 {
@@ -1267,6 +1268,7 @@ async fn read_cdp(socket: &mut PolicySocket) -> Result<Value, CrawlError> {
                                 CrawlError::RobotsDenied(reason) => CrawlError::RobotsDenied(format!("{reason}; {resource}")),
                                 CrawlError::RobotsUnavailable(reason) => CrawlError::RobotsUnavailable(format!("{reason}; {resource}")),
                                 CrawlError::PolicyDenied(reason) => CrawlError::PolicyDenied(format!("{reason}; {resource}")),
+                                timeout @ CrawlError::OriginWaitDeadline(_) => timeout,
                                 other @ CrawlError::Diagnosed { .. } => {
                                     CrawlError::Other(format!("{other}; {resource}")).diagnosed(other.failure_code())
                                 }
@@ -2713,45 +2715,45 @@ mod policy_tests {
     }
     #[tokio::test]
     async fn unavailable_signature_or_budget_blocks_the_request_and_preserves_other_documents() {
-        for (budget_unavailable, subresource) in
-            [(false, true), (false, false), (true, true), (true, false)]
-        {
-            let (mut socket, mut server) = fixture(false).await;
-            let reason = if budget_unavailable {
-                CrawlError::OriginBudgetUnavailable
-            } else {
-                CrawlError::Signing("regional signer returned HTTP 403".into())
-            };
-            let detail = reason.to_string();
-            socket
-                .tx
-                .send(AuthorizedRequest {
-                    session: "main".into(),
-                    request: "denied".into(),
-                    network: "denied".into(),
-                    url: "https://example.com/asset".into(),
-                    subresource,
-                    document_frame: None,
-                    result: Err(reason),
-                })
-                .await
-                .unwrap();
-            let read = tokio::spawn(async move { read_cdp(&mut socket).await });
-            assert_eq!(command(&mut server).await["method"], "Fetch.failRequest");
-            if subresource {
-                server
-                    .send(Message::Text(json!({"method":"done"}).to_string().into()))
+        let failures: [fn() -> CrawlError; 3] = [
+            || CrawlError::Signing("regional signer returned HTTP 403".into()),
+            || CrawlError::OriginBudgetUnavailable,
+            crawl4rs_core::origin_budget_deadline,
+        ];
+        for failure in failures {
+            for subresource in [true, false] {
+                let (mut socket, mut server) = fixture(false).await;
+                let reason = failure();
+                let detail = reason.to_string();
+                let wait_deadline = matches!(reason, CrawlError::OriginWaitDeadline(_));
+                socket
+                    .tx
+                    .send(AuthorizedRequest {
+                        session: "main".into(),
+                        request: "denied".into(),
+                        network: "denied".into(),
+                        url: "https://example.com/asset".into(),
+                        subresource,
+                        document_frame: None,
+                        result: Err(reason),
+                    })
                     .await
                     .unwrap();
-                assert_eq!(read.await.unwrap().unwrap()["method"], "done");
-            } else {
-                assert!(
-                    read.await
-                        .unwrap()
-                        .unwrap_err()
-                        .to_string()
-                        .contains(&detail)
-                );
+                let read = tokio::spawn(async move { read_cdp(&mut socket).await });
+                assert_eq!(command(&mut server).await["method"], "Fetch.failRequest");
+                if subresource {
+                    server
+                        .send(Message::Text(json!({"method":"done"}).to_string().into()))
+                        .await
+                        .unwrap();
+                    assert_eq!(read.await.unwrap().unwrap()["method"], "done");
+                } else {
+                    let error = read.await.unwrap().unwrap_err();
+                    assert!(error.to_string().contains(&detail));
+                    if wait_deadline {
+                        assert!(matches!(error, CrawlError::OriginWaitDeadline(_)));
+                    }
+                }
             }
         }
     }
