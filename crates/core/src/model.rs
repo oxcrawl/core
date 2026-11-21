@@ -312,6 +312,8 @@ pub struct FetchedPage {
     /// Body was cut at [`MAX_BODY_BYTES`]. The connection is not reused.
     pub truncated: bool,
     pub action_returns: Vec<serde_json::Value>,
+    /// Trusted deadline accumulated by the pipeline across approved source hops.
+    pub approval_expires_at: Option<u64>,
 }
 
 pub const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
@@ -334,6 +336,7 @@ impl Default for FetchedPage {
             set_cookies: Vec::new(),
             truncated: false,
             action_returns: Vec::new(),
+            approval_expires_at: None,
         }
     }
 }

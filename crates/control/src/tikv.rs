@@ -14,8 +14,9 @@ use crate::frontier::{
     item_lane, partitions, take_token, unix_ms,
 };
 use crate::job::{
-    AuditAnchorClaim, AuditCursor, CrawlEvent, CrawlHeader, CrawlProgress, CrawlSummary,
-    ItemFinish, JobStore, PageUsage, PageWrite, PublicDeparture, PublicSigningRecord, StoredPage,
+    AuditAnchorClaim, AuditCursor, CrawlEvent, CrawlHeader, CrawlListingScope, CrawlProgress,
+    CrawlSummary, ItemFinish, JobStore, PageUsage, PageWrite, PublicDeparture, PublicSigningRecord,
+    StoredPage, approved_policy_binding, extracted_expiry, redact_expired_projection,
 };
 use crate::ledger::{UsageLedger, today};
 use async_trait::async_trait;
@@ -33,6 +34,7 @@ const PULL_FANOUT: usize = 16;
 const ENQUEUE_BATCH: usize = 128;
 /// Keys removed by one transaction while deleting a crawl. Keeps each commit small.
 const DELETE_BATCH: u32 = 512;
+const PROJECTION_EXPIRY: &str = "c4/projection-expiry/";
 /// Windows `pull_partition` reads from one partition before it gives up.
 const QUEUE_SCANS: usize = 16;
 
@@ -50,9 +52,7 @@ fn conflict_backoff(attempt: u32) -> std::time::Duration {
 }
 
 macro_rules! state_txn {
-    ($self:expr, $txn:ident, $body:block) => {{
-        state_txn!($self, $txn, true, $body)
-    }};
+    ($self:expr, $txn:ident, $body:block) => {{ state_txn!($self, $txn, true, $body) }};
     ($self:expr, $txn:ident, $fence:literal, $body:block) => {{
         let mut attempt = 0;
         loop {
@@ -183,6 +183,16 @@ impl TikvStore {
         if endpoints.is_empty() {
             return Err(ControlError::msg("OXCRAWL_TIKV_PD is empty"));
         }
+        if endpoints.iter().any(|endpoint| {
+            endpoint
+                .split_once("://")
+                .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("https"))
+        }) {
+            // The default upstream client rewrites endpoint schemes to HTTP.
+            return Err(ControlError::msg(
+                "HTTPS PD endpoints require a configured TiKV TLS client",
+            ));
+        }
         let client = TransactionClient::new(endpoints)
             .await
             .map_err(|err| ControlError::msg(err.to_string()))?;
@@ -257,7 +267,10 @@ async fn check_item_lease(
     decode_current_lease(bytes, item)
 }
 
-fn decode_current_lease(bytes: Option<Vec<u8>>, item: &FrontierItem) -> Result<Lease, ControlError> {
+fn decode_current_lease(
+    bytes: Option<Vec<u8>>,
+    item: &FrontierItem,
+) -> Result<Lease, ControlError> {
     let bytes = bytes.ok_or(ControlError::LeaseMissing)?;
     let lease: Lease =
         serde_json::from_slice(&bytes).map_err(|err| ControlError::msg(err.to_string()))?;
@@ -488,7 +501,8 @@ impl JobStore for TikvStore {
             {
                 return Err(ControlError::msg("regional origin allocation mismatch"));
             }
-            let prior = txn_get(&mut txn, &key).await?
+            let prior = txn_get(&mut txn, &key)
+                .await?
                 .map(|bytes| serde_json::from_slice::<crawl4rs_core::OriginBudgetState>(&bytes))
                 .transpose()
                 .map_err(|e| ControlError::msg(e.to_string()))?;
@@ -657,6 +671,9 @@ impl JobStore for TikvStore {
         })
     }
     async fn record_public_departures(&self, rows: &[PublicDeparture]) -> Result<(), ControlError> {
+        if rows.is_empty() {
+            return Ok(());
+        }
         if rows.len() > 32 {
             return Err(ControlError::msg("public departure batch is too large"));
         }
@@ -939,7 +956,7 @@ impl JobStore for TikvStore {
                 .map_err(|_| ControlError::msg("invalid signing lookup record"))?;
             Ok((record.created <= now.saturating_add(30)
                 && now <= record.created.saturating_add(SIGNATURE_LOOKUP_TTL))
-                .then_some(record))
+            .then_some(record))
         })
     }
 
@@ -1028,12 +1045,21 @@ impl JobStore for TikvStore {
             }
         }
         validate_candidates(&header.id, items)?;
+        let approved_policy = approved_policy_binding(&header.payload_json)?;
         state_txn!(self, txn, {
             if let Some(key) = &header.idempotency_key {
                 let key = idem_key(&header.tenant, key);
                 if let Some(bytes) = txn_get(&mut txn, &key).await? {
                     let id = String::from_utf8(bytes)
                         .map_err(|err| ControlError::msg(err.to_string()))?;
+                    let existing = get_row(&mut txn, &id)
+                        .await?
+                        .ok_or_else(|| ControlError::msg("missing idempotent crawl"))?;
+                    if approved_policy_binding(&existing.payload_json)? != approved_policy {
+                        return Err(ControlError::msg(
+                            "idempotent crawl has a different approved source policy",
+                        ));
+                    }
                     return Ok(Some(id));
                 }
                 txn_put(&mut txn, &key, header.id.as_bytes()).await?;
@@ -1139,7 +1165,9 @@ impl JobStore for TikvStore {
         let id = id.to_string();
         let status = status.to_string();
         state_txn!(self, txn, {
-            if let Some(mut row) = get_row(&mut txn, &id).await? {
+            if let Some(mut row) = get_row(&mut txn, &id).await?
+                && row.status != "purging"
+            {
                 row.status = status.clone();
                 put_row(&mut txn, &row).await?;
             }
@@ -1154,6 +1182,13 @@ impl JobStore for TikvStore {
             if let Some(mut row) = get_row(&mut txn, &id).await? {
                 if billing_budget(&row.payload_json)? != billing_budget(&payload_json)? {
                     return Err(ControlError::msg("billing budget is immutable"));
+                }
+                if approved_policy_binding(&row.payload_json)?
+                    != approved_policy_binding(&payload_json)?
+                {
+                    return Err(ControlError::msg(
+                        "approved source policy fingerprint is immutable",
+                    ));
                 }
                 row.payload_json = payload_json.clone();
                 put_row(&mut txn, &row).await?;
@@ -1171,13 +1206,11 @@ impl JobStore for TikvStore {
             return Err(ControlError::LeaseMissing);
         }
         let crawl_id = crawl_id.to_string();
-        let body = body.to_string();
         state_txn!(self, txn, {
-            if get_row(&mut txn, &crawl_id).await?.is_none() {
-                return Err(ControlError::msg("missing crawl"));
-            }
+            lock_crawl_for_result_write(&mut txn, &crawl_id).await?;
             let seq = bump_seq(&mut txn, &page_seq_key(&crawl_id), |row| row.page_seq).await?;
-            txn_put(&mut txn, &page_key(&crawl_id, seq), body.as_bytes()).await?;
+            write_page_with_retention(&mut txn, page_key(&crawl_id, seq), &mut body.clone())
+                .await?;
             Ok(seq)
         })
     }
@@ -1207,30 +1240,50 @@ impl JobStore for TikvStore {
         after: i64,
         limit: i64,
     ) -> Result<Vec<StoredPage>, ControlError> {
-        let crawl_id = crawl_id.to_string();
+        self.read_pages(crawl_id, after, limit, false).await
+    }
+
+    async fn list_pages_for_purge(
+        &self,
+        crawl_id: &str,
+        after: i64,
+        limit: i64,
+    ) -> Result<Vec<StoredPage>, ControlError> {
+        self.read_pages(crawl_id, after, limit, true).await
+    }
+
+    async fn purge_expired_projections(&self) -> Result<usize, ControlError> {
+        let now = unix_ms() / 1000;
         state_txn!(self, txn, {
-            let pairs = scan_prefix(
-                &mut txn,
-                &format!("c4/p/{crawl_id}/"),
-                (after + limit).max(1) as u32,
-            )
-            .await?;
-            let mut pages = Vec::new();
-            for pair in pairs {
-                let seq = seq_of(pair.key());
-                if seq <= after {
-                    continue;
+            let end = format!("{PROJECTION_EXPIRY}{:020}/", now.saturating_add(1));
+            let rows = txn
+                .scan(PROJECTION_EXPIRY.to_string()..end, 128)
+                .await
+                .map_err(txn_error)?
+                .collect::<Vec<_>>();
+            let count = rows.len();
+            for row in rows {
+                let marker = key_text(row.key());
+                let target = marker
+                    .strip_prefix(PROJECTION_EXPIRY)
+                    .and_then(|rest| rest.split_once('/'))
+                    .map(|(_, target)| target)
+                    .filter(|target| target.starts_with("c4/p/"))
+                    .ok_or_else(|| ControlError::msg("invalid extracted value expiry index"))?;
+                if let Some(bytes) = txn
+                    .get_for_update(target.to_owned())
+                    .await
+                    .map_err(txn_error)?
+                {
+                    let mut body: serde_json::Value = serde_json::from_slice(&bytes)
+                        .map_err(|_| ControlError::msg("invalid indexed page"))?;
+                    if redact_expired_projection(&mut body, now) {
+                        txn_put(&mut txn, target, body.to_string().as_bytes()).await?;
+                    }
                 }
-                let json = String::from_utf8_lossy(pair.value());
-                pages.push(StoredPage {
-                    seq,
-                    body: serde_json::from_str(&json).unwrap_or(serde_json::Value::Null),
-                });
-                if pages.len() as i64 >= limit.max(1) {
-                    break;
-                }
+                txn.delete(marker).await.map_err(txn_error)?;
             }
-            Ok(pages)
+            Ok(count)
         })
     }
 
@@ -1272,9 +1325,8 @@ impl JobStore for TikvStore {
             let signature = stored["signature"].as_str().unwrap_or_default().to_owned();
             let (key, signature_lookup) = crawl4rs_core::run_cpu(move || {
                 let key = format!("{PUBLIC_ORIGINS}{}", origin_digest(&origin));
-                let lookup = crawl_signature_digest(&signature).map(|digest| {
-                    (digest, PublicSigningRecord { origin, created })
-                });
+                let lookup = crawl_signature_digest(&signature)
+                    .map(|digest| (digest, PublicSigningRecord { origin, created }));
                 (key, lookup)
             })
             .await;
@@ -1287,9 +1339,7 @@ impl JobStore for TikvStore {
             None
         };
         state_txn!(self, txn, {
-            if get_row(&mut txn, &crawl_id).await?.is_none() {
-                return Err(ControlError::msg("missing crawl"));
-            }
+            let row = lock_crawl_for_result_write(&mut txn, &crawl_id).await?;
             if kind == "request_authorizing" || kind == "request_authorized" {
                 ensure_credit_running(&mut txn, &crawl_id).await?;
                 if let Some(bytes) = txn_get(&mut txn, AUDIT_ANCHOR_STATE).await? {
@@ -1318,7 +1368,9 @@ impl JobStore for TikvStore {
                     txn_put(&mut txn, &key, json.as_bytes()).await?;
                 }
             }
-            if let Some((key, value, signature_lookup)) = &public_origin {
+            if let Some((key, value, signature_lookup)) = &public_origin
+                && approved_policy_binding(&row.payload_json)?.is_none()
+            {
                 register_public_origin(&mut txn, key, value).await?;
                 if let Some((digest, record)) = signature_lookup {
                     let bytes = serde_json::to_vec(record)
@@ -1336,10 +1388,7 @@ impl JobStore for TikvStore {
             let seq = bump_seq(&mut txn, &event_seq_key(&crawl_id), |row| row.event_seq).await?;
             txn_put(&mut txn, &event_key(&crawl_id, seq), json.as_bytes()).await?;
             if let Some(expires) = stored["expires_at"].as_u64() {
-                let marker = format!(
-                    "c4/audit/event-expiry/{:012}/{crawl_id}/{seq:020}",
-                    expires / 60
-                );
+                let marker = audit_event_expiry_key(expires, &crawl_id, seq);
                 txn_put(&mut txn, &marker, event_key(&crawl_id, seq).as_bytes()).await?;
             }
             let body = serde_json::from_str(&json).unwrap_or(serde_json::Value::Null);
@@ -1358,6 +1407,12 @@ impl JobStore for TikvStore {
     ) -> Result<Vec<CrawlEvent>, ControlError> {
         let crawl_id = crawl_id.to_string();
         state_txn!(self, txn, {
+            if get_row(&mut txn, &crawl_id)
+                .await?
+                .is_none_or(|row| row.status == "purging")
+            {
+                return Ok(Vec::new());
+            }
             let pairs = scan_prefix(&mut txn, &format!("c4/e/{crawl_id}/"), 10_000).await?;
             let mut events = Vec::new();
             for pair in pairs {
@@ -1461,9 +1516,7 @@ impl JobStore for TikvStore {
         let crawl_id = crawl_id.to_string();
         let item_id = item_id.to_string();
         state_txn!(self, txn, {
-            let Some(mut row) = get_row(&mut txn, &crawl_id).await? else {
-                return Err(ControlError::msg("missing crawl"));
-            };
+            let mut row = lock_crawl_for_result_write(&mut txn, &crawl_id).await?;
             let key = done_key(&crawl_id, &item_id);
             let mut counters = load_counters(&mut txn, &crawl_id, &row).await?;
             if txn_get(&mut txn, &key).await?.is_some() {
@@ -1514,7 +1567,11 @@ impl JobStore for TikvStore {
             let pairs = scan_all(&mut txn, &prefix).await?;
             let mut ids = Vec::new();
             for pair in pairs {
-                if let Ok(id) = String::from_utf8(pair.value().to_vec()) {
+                if let Ok(id) = String::from_utf8(pair.value().to_vec())
+                    && get_row(&mut txn, &id)
+                        .await?
+                        .is_some_and(|row| row.tenant == tenant)
+                {
                     ids.push(id);
                 }
             }
@@ -1523,6 +1580,7 @@ impl JobStore for TikvStore {
     }
 
     async fn delete_crawl(&self, id: &str) -> Result<(), ControlError> {
+        self.set_status(id, "purging").await?;
         let id = id.to_string();
         let Some(row) = state_txn!(self, txn, { get_row(&mut txn, &id).await })? else {
             return Ok(());
@@ -1542,9 +1600,10 @@ impl JobStore for TikvStore {
         self.delete_frontier_batched(&id).await?;
         state_txn!(self, txn, {
             if let Some(key) = &row.idempotency_key {
-                txn.delete(idem_key(&row.tenant, key))
-                    .await
-                    .map_err(|err| ControlError::msg(err.to_string()))?;
+                let index = idem_key(&row.tenant, key);
+                if txn_get(&mut txn, &index).await?.as_deref() == Some(id.as_bytes()) {
+                    txn.delete(index).await.map_err(txn_error)?;
+                }
             }
             txn.delete(tenant_index_key(&row.tenant, &id))
                 .await
@@ -1565,10 +1624,11 @@ impl JobStore for TikvStore {
         })
     }
 
-    async fn list_for_tenant(
+    async fn list_for_tenant_scoped(
         &self,
         tenant: &str,
         limit: i64,
+        scope: CrawlListingScope,
     ) -> Result<Vec<CrawlSummary>, ControlError> {
         let tenant = tenant.to_string();
         let limit = usize::try_from(limit.clamp(1, 50)).unwrap_or(50);
@@ -1583,7 +1643,7 @@ impl JobStore for TikvStore {
                 let Some(row) = get_row(&mut txn, &id).await? else {
                     continue;
                 };
-                if row.tenant != tenant {
+                if row.tenant != tenant || !scope.includes(&row.payload_json) {
                     continue;
                 }
                 let counters = load_counters(&mut txn, &id, &row).await?;
@@ -1907,6 +1967,42 @@ impl Frontier for TikvStore {
 }
 
 impl TikvStore {
+    async fn read_pages(
+        &self,
+        crawl_id: &str,
+        after: i64,
+        limit: i64,
+        for_purge: bool,
+    ) -> Result<Vec<StoredPage>, ControlError> {
+        let crawl_id = crawl_id.to_string();
+        state_txn!(self, txn, {
+            let Some(row) = get_row(&mut txn, &crawl_id).await? else {
+                return Ok(Vec::new());
+            };
+            if (row.status == "purging") != for_purge || after == i64::MAX {
+                return Ok(Vec::new());
+            }
+            let start = page_key(&crawl_id, (after + 1).max(1));
+            let end = prefix_end(&format!("c4/p/{crawl_id}/"));
+            let limit = u32::try_from(limit.max(1)).unwrap_or(u32::MAX);
+            let pairs = txn.scan(start..end, limit).await.map_err(txn_error)?;
+            let now = unix_ms() / 1000;
+            Ok(pairs
+                .map(|pair| {
+                    let mut body =
+                        serde_json::from_slice(pair.value()).unwrap_or(serde_json::Value::Null);
+                    if !for_purge {
+                        redact_expired_projection(&mut body, now);
+                    }
+                    StoredPage {
+                        seq: seq_of(pair.key()),
+                        body,
+                    }
+                })
+                .collect())
+        })
+    }
+
     async fn commit_page(
         &self,
         crawl_id: &str,
@@ -1924,6 +2020,7 @@ impl TikvStore {
         }
         let body = body.to_string();
         state_txn!(self, txn, {
+            let row = lock_crawl_for_result_write(&mut txn, &crawl_id).await?;
             let marker = page_item_key(&crawl_id, &item_id);
             if let Some(bytes) = txn_get(&mut txn, &marker).await? {
                 let seq = serde_json::from_slice::<i64>(&bytes).unwrap_or(0);
@@ -1938,27 +2035,13 @@ impl TikvStore {
             {
                 return Err(ControlError::msg("execution item already retired"));
             }
-            let row = if self.contract.is_some() {
-                let key = format!("c4/c/{crawl_id}");
-                let bytes = txn
-                    .get_for_update(key)
-                    .await
-                    .map_err(txn_error)?
-                    .ok_or_else(|| ControlError::msg("missing crawl"))?;
-                let row: CrawlRow = serde_json::from_slice(&bytes)
-                    .map_err(|err| ControlError::msg(err.to_string()))?;
-                if row.status != "running" {
-                    return Err(ControlError::msg("crawl is terminal"));
-                }
-                row
-            } else {
-                get_row(&mut txn, &crawl_id)
-                    .await?
-                    .ok_or_else(|| ControlError::msg("missing crawl"))?
-            };
+            if self.contract.is_some() && row.status != "running" {
+                return Err(ControlError::msg("crawl is terminal"));
+            }
             let requires_billing = billing_budget(&row.payload_json)?.is_some();
-            let value: serde_json::Value =
+            let mut value: serde_json::Value =
                 serde_json::from_str(&body).map_err(|_| ControlError::msg("invalid result"))?;
+            redact_expired_projection(&mut value, unix_ms() / 1000);
             if requires_billing && value.get("billing").is_none_or(|v| v.is_null()) {
                 return Err(ControlError::msg("missing page billing evidence"));
             }
@@ -2083,7 +2166,6 @@ impl TikvStore {
                 .await?;
             }
             let seq = bump_seq(&mut txn, &page_seq_key(&crawl_id), |row| row.page_seq).await?;
-            txn_put(&mut txn, &page_key(&crawl_id, seq), body.as_bytes()).await?;
             put_seq(&mut txn, &marker, seq).await?;
             if let Some(usage) = usage {
                 let event = serde_json::json!({
@@ -2111,6 +2193,7 @@ impl TikvStore {
                 )
                 .await?;
             }
+            write_page_with_retention(&mut txn, page_key(&crawl_id, seq), &mut value).await?;
             Ok(PageWrite { seq, created: true })
         })
     }
@@ -2515,6 +2598,24 @@ async fn get_row(txn: &mut Transaction, id: &str) -> Result<Option<CrawlRow>, Co
         .map_err(|err| ControlError::msg(err.to_string()))
 }
 
+/// Join the crawl header to the same conflict set as result and event writes.
+async fn lock_crawl_for_result_write(
+    txn: &mut Transaction,
+    id: &str,
+) -> Result<CrawlRow, ControlError> {
+    let bytes = txn
+        .get_for_update(format!("c4/c/{id}"))
+        .await
+        .map_err(txn_error)?
+        .ok_or_else(|| ControlError::msg("missing crawl"))?;
+    let row: CrawlRow =
+        serde_json::from_slice(&bytes).map_err(|err| ControlError::msg(err.to_string()))?;
+    if row.status == "purging" {
+        return Err(ControlError::msg("crawl is being purged"));
+    }
+    Ok(row)
+}
+
 /// Join cancellation to the same conflict set as v3 authorization/completion.
 async fn ensure_credit_running(txn: &mut Transaction, id: &str) -> Result<(), ControlError> {
     let row = get_row(txn, id)
@@ -2783,7 +2884,25 @@ impl TikvStore {
                 let pairs = scan_prefix(&mut txn, prefix, DELETE_BATCH).await?;
                 let count = pairs.len() as u32;
                 for pair in pairs {
-                    txn.delete(key_text(pair.key()))
+                    let key = key_text(pair.key());
+                    if key.starts_with("c4/p/")
+                        && let Ok(body) = serde_json::from_slice(pair.value())
+                        && let Some(expiry) = extracted_expiry(&body)
+                    {
+                        txn.delete(projection_expiry_key(expiry, &key))
+                            .await
+                            .map_err(txn_error)?;
+                    }
+                    if let Some((crawl_id, _)) = key
+                        .strip_prefix("c4/e/")
+                        .and_then(|event_path| event_path.rsplit_once('/'))
+                        && let Ok(body) = serde_json::from_slice::<serde_json::Value>(pair.value())
+                        && let Some(expiry) = body["expires_at"].as_u64()
+                    {
+                        let marker = audit_event_expiry_key(expiry, crawl_id, seq_of(pair.key()));
+                        txn.delete(marker).await.map_err(txn_error)?;
+                    }
+                    txn.delete(key)
                         .await
                         .map_err(|err| ControlError::msg(err.to_string()))?;
                 }
@@ -2831,8 +2950,62 @@ fn page_key(crawl_id: &str, seq: i64) -> String {
     format!("c4/p/{crawl_id}/{seq:020}")
 }
 
+fn projection_expiry_key(expires: u64, page_key: &str) -> String {
+    format!("{PROJECTION_EXPIRY}{expires:020}/{page_key}")
+}
+
+async fn write_page_with_retention(
+    txn: &mut Transaction,
+    key: String,
+    body: &mut serde_json::Value,
+) -> Result<(), ControlError> {
+    if let Some(cutoff) = body
+        .pointer("/policy/approval_expires_at")
+        .and_then(serde_json::Value::as_u64)
+    {
+        if body["artifacts"]
+            .as_array()
+            .is_some_and(|refs| !refs.is_empty())
+        {
+            return Err(ControlError::msg(
+                "timed source approvals require inline storage",
+            ));
+        }
+        if std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(true, |now| now.as_secs() >= cutoff)
+        {
+            if let Some(body) = body.as_object_mut() {
+                body.remove("extracted");
+            }
+        }
+    }
+    if let Some(expires) = extracted_expiry(body) {
+        if body["artifacts"]
+            .as_array()
+            .is_some_and(|refs| !refs.is_empty())
+        {
+            return Err(ControlError::msg(
+                "expiring extracted values require inline storage",
+            ));
+        }
+        redact_expired_projection(body, unix_ms() / 1000);
+        if body.get("extracted").is_some_and(|value| !value.is_null()) {
+            txn_put(txn, &projection_expiry_key(expires, &key), b"1").await?;
+        }
+    }
+    txn_put(txn, &key, body.to_string().as_bytes()).await
+}
+
 fn event_key(crawl_id: &str, seq: i64) -> String {
     format!("c4/e/{crawl_id}/{seq:020}")
+}
+
+fn audit_event_expiry_key(expires_at: u64, crawl_id: &str, seq: i64) -> String {
+    format!(
+        "c4/audit/event-expiry/{:012}/{crawl_id}/{seq:020}",
+        expires_at / 60
+    )
 }
 
 fn seen_key(crawl_id: &str, url: &str) -> String {
@@ -3008,6 +3181,18 @@ fn billing_authorized_key(crawl: &str, page: &str, origin: &str) -> String {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn default_client_refuses_to_downgrade_https_endpoints() {
+        let error = TikvStore::connect_configured("127.0.0.1:1, HTTPS://127.0.0.1:2", None)
+            .await
+            .err()
+            .expect("reject HTTPS before opening a connection");
+        assert_eq!(
+            error.to_string(),
+            "HTTPS PD endpoints require a configured TiKV TLS client"
+        );
+    }
+
     #[test]
     fn grouped_tikv_conflicts_retry_without_retrying_terminal_or_unknown_outcomes() {
         use tikv_client::{Error, ProtoKeyError};
@@ -3025,15 +3210,18 @@ mod tests {
             txn_error(Error::MultipleKeyErrors(vec![conflict()])),
             ControlError::TiKvRetryableConflict
         ));
-        assert!(!conflicted(&Error::MultipleKeyErrors(vec![conflict(), aborted])));
+        assert!(!conflicted(&Error::MultipleKeyErrors(vec![
+            conflict(),
+            aborted
+        ])));
         assert!(!conflicted(&Error::UndeterminedError(Box::new(conflict()))));
         assert!(!conflicted(&Error::ExtractedErrors(vec![])));
-        let missing_status = || Error::MultipleKeyErrors(vec![Error::KeyError(Box::new(
-            ProtoKeyError {
+        let missing_status = || {
+            Error::MultipleKeyErrors(vec![Error::KeyError(Box::new(ProtoKeyError {
                 txn_not_found: Some(Default::default()),
                 ..Default::default()
-            },
-        ))]);
+            }))])
+        };
         assert!(matches!(
             txn_read_error(missing_status()),
             ControlError::TiKvRetryableConflict
@@ -3105,6 +3293,18 @@ mod tests {
     }
 
     #[test]
+    fn signature_lookup_uses_only_the_crawl_signature() {
+        let signature = format!("crawl=:{}==:", "a".repeat(86));
+        let digest = crawl_signature_digest(&signature).unwrap();
+        assert!(valid_signature_digest(&digest));
+        assert_eq!(
+            crawl_signature_digest(&format!("{signature}, bot=:AA==:")),
+            Some(digest)
+        );
+        assert!(crawl_signature_digest("crawl=:AA==:").is_none());
+    }
+
+    #[test]
     fn public_queries_accept_a_website_or_request_id() {
         assert!(matches!(
             parse_public_record_query("").unwrap(),
@@ -3162,7 +3362,12 @@ mod tests {
         let entry = project_archive_entry(&stored, 1_700_000_100).unwrap();
         assert_eq!(entry["crawl_id"], id);
         stored["crawl_id"] = serde_json::json!("invalid-task-id");
-        assert!(project_archive_entry(&stored, 1_700_000_100).unwrap().get("crawl_id").is_none());
+        assert!(
+            project_archive_entry(&stored, 1_700_000_100)
+                .unwrap()
+                .get("crawl_id")
+                .is_none()
+        );
         assert!(project_archive_entry(&stored, 1_700_000_000 + 90 * 86400 + 1).is_none());
     }
 
@@ -3266,12 +3471,17 @@ const SIGNATURE_LOOKUP_EXPIRY: &str = "c4/audit/signature-expiry/";
 const SIGNATURE_LOOKUP_TTL: u64 = 90 * 86400;
 
 fn valid_signature_digest(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 fn crawl_signature_digest(header: &str) -> Option<String> {
     use sha2::{Digest, Sha256};
-    let crawl = header.split_once(", bot=:").map_or(header, |(crawl, _)| crawl);
+    let crawl = header
+        .split_once(", bot=:")
+        .map_or(header, |(crawl, _)| crawl);
     let value = crawl.strip_prefix("crawl=:")?.strip_suffix(':')?;
     let (encoded, padding) = value.split_at_checked(86)?;
     if padding != "=="

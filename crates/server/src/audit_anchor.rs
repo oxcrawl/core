@@ -317,6 +317,9 @@ async fn pending_record(
         return Err(error());
     }
     let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| error())?;
+    if value["profile"] == crawl4rs_core::request_signing::PRIVATE_AUDIT_PROFILE {
+        return Ok((None, None));
+    }
     let auth: RequestAuthorization =
         serde_json::from_value(value["authorization"].clone()).map_err(|_| error())?;
     if auth.created.saturating_add(90 * 86400) < now {
@@ -459,6 +462,7 @@ pub(crate) async fn search_audits(
     from: u64,
     to: u64,
     after: String,
+    include_private: bool,
 ) -> Result<serde_json::Value, CrawlError> {
     use futures_util::{StreamExt, TryStreamExt};
     let now = SystemTime::now()
@@ -529,6 +533,11 @@ pub(crate) async fn search_audits(
                 crawl4rs_core::run_cpu(move || {
                     let value: serde_json::Value =
                         serde_json::from_slice(&bytes).map_err(|_| error())?;
+                    if !include_private
+                        && value["profile"] == crawl4rs_core::request_signing::PRIVATE_AUDIT_PROFILE
+                    {
+                        return Ok(None);
+                    }
                     let record: RequestAuthorization =
                         serde_json::from_value(value["authorization"].clone())
                             .map_err(|_| error())?;

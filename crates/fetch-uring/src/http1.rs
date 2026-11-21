@@ -3,12 +3,22 @@ use crawl4rs_html::{BrotliDecoder, ZstdDecoder};
 use crawl4rs_simd::{HttpVersion, harvest_urls, parse_response_head};
 use flate2::write::{DeflateDecoder, GzDecoder};
 
+const APPROVED_HEAD_LIMIT: usize = 64 * 1024;
+const APPROVED_CHUNK_LINE_LIMIT: usize = 8 * 1024;
+
 #[derive(Debug)]
 enum BodyMode {
     Unknown,
     Length(usize),
     Chunked,
     UntilEof,
+}
+
+enum ChunkState {
+    Size,
+    Data(usize),
+    Delimiter,
+    End,
 }
 
 enum Coding {
@@ -28,9 +38,7 @@ pub struct Http1 {
     mode: BodyMode,
     got: usize,
     chunk_buf: Vec<u8>,
-    chunk_need: Option<usize>,
-    chunk_reading_crlf: bool,
-    chunk_done: bool,
+    chunk_state: ChunkState,
     coding: Coding,
     emitted: usize,
     pub decoded: Vec<u8>,
@@ -40,6 +48,7 @@ pub struct Http1 {
     carry: Vec<u8>,
     prefetch: bool,
     head_only: bool,
+    identity_body_limit: Option<usize>,
 }
 
 impl Http1 {
@@ -53,9 +62,7 @@ impl Http1 {
             mode: BodyMode::Unknown,
             got: 0,
             chunk_buf: Vec::new(),
-            chunk_need: None,
-            chunk_reading_crlf: false,
-            chunk_done: false,
+            chunk_state: ChunkState::Size,
             coding: Coding::Identity,
             emitted: 0,
             decoded: Vec::new(),
@@ -65,12 +72,14 @@ impl Http1 {
             carry: Vec::new(),
             prefetch,
             head_only: false,
+            identity_body_limit: None,
         }
     }
 
-    pub fn for_method(prefetch: bool, method: &str) -> Self {
+    pub fn for_method(prefetch: bool, method: &str, identity_body_limit: Option<usize>) -> Self {
         let mut parser = Self::new(prefetch);
         parser.head_only = method.eq_ignore_ascii_case("HEAD");
+        parser.identity_body_limit = identity_body_limit;
         parser
     }
 
@@ -81,8 +90,15 @@ impl Http1 {
         if !self.parsed {
             self.raw.extend_from_slice(data);
             let Some(head) = parse_response_head(&self.raw) else {
+                if self.identity_body_limit.is_some() && self.raw.len() >= APPROVED_HEAD_LIMIT {
+                    self.reject_body();
+                }
                 return;
             };
+            if self.identity_body_limit.is_some() && head.total > APPROVED_HEAD_LIMIT {
+                self.reject_body();
+                return;
+            }
             self.status = head.status;
             self.version = head.version;
             self.headers = head.headers;
@@ -128,7 +144,7 @@ impl Http1 {
         }
         match self.mode {
             BodyMode::Length(n) => self.got < n,
-            BodyMode::Chunked => !self.chunk_done,
+            BodyMode::Chunked => true,
             BodyMode::UntilEof | BodyMode::Unknown => false,
         }
     }
@@ -137,6 +153,10 @@ impl Http1 {
         if self.head_only || matches!(self.status, 204 | 304) {
             self.mode = BodyMode::Length(0);
             self.done = true;
+            return;
+        }
+        if let Some(limit) = self.identity_body_limit {
+            self.choose_identity_mode(limit);
             return;
         }
         let encoding = self
@@ -173,6 +193,48 @@ impl Http1 {
         self.mode = BodyMode::UntilEof;
     }
 
+    fn choose_identity_mode(&mut self, limit: usize) {
+        if !crawl4rs_core::identity_content_encoding(&self.headers) {
+            self.reject_body();
+            return;
+        }
+        let mode = {
+            let mut lengths = self.header_values("content-length");
+            let mut encodings = self.header_values("transfer-encoding");
+            match (lengths.next(), encodings.next()) {
+                (None, None) => Some(BodyMode::UntilEof),
+                (None, Some(encoding))
+                    if encoding.eq_ignore_ascii_case("chunked") && encodings.next().is_none() =>
+                {
+                    Some(BodyMode::Chunked)
+                }
+                (Some(length), None)
+                    if length.bytes().all(|byte| byte.is_ascii_digit())
+                        && lengths.next().is_none() =>
+                {
+                    length
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|&length| length <= limit)
+                        .map(BodyMode::Length)
+                }
+                _ => None,
+            }
+        };
+        let Some(mode) = mode else {
+            self.reject_body();
+            return;
+        };
+        self.done = matches!(mode, BodyMode::Length(0));
+        self.mode = mode;
+    }
+
+    fn header_values<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> {
+        self.headers
+            .iter()
+            .filter_map(move |(key, value)| (key == name).then_some(value.as_str()))
+    }
+
     fn header(&self, name: &str) -> Option<&str> {
         self.headers
             .iter()
@@ -188,6 +250,10 @@ impl Http1 {
             BodyMode::Length(n) => {
                 let room = n.saturating_sub(self.got);
                 let take = room.min(data.len());
+                if self.identity_body_limit.is_some() && take < data.len() {
+                    self.reject_body();
+                    return;
+                }
                 self.emit(&data[..take]);
                 self.got += take;
                 if self.got >= n {
@@ -206,54 +272,94 @@ impl Http1 {
 
     fn push_chunked(&mut self, data: &[u8]) {
         self.chunk_buf.extend_from_slice(data);
-        loop {
-            if self.chunk_done {
-                self.finish_coding();
-                self.done = true;
-                return;
-            }
-            if self.chunk_reading_crlf {
-                if self.chunk_buf.len() < 2 {
-                    return;
+        let approved = self.identity_body_limit.is_some();
+        while !self.done {
+            match self.chunk_state {
+                ChunkState::Size => {
+                    let Some(pos) = find_crlf(&self.chunk_buf) else {
+                        if approved && self.chunk_buf.len() > APPROVED_CHUNK_LINE_LIMIT + 1 {
+                            self.reject_body();
+                        }
+                        return;
+                    };
+                    if approved && pos > APPROVED_CHUNK_LINE_LIMIT {
+                        self.reject_body();
+                        return;
+                    }
+                    let line = String::from_utf8_lossy(&self.chunk_buf[..pos]);
+                    let size_text = if approved {
+                        line.split_once(';').map_or(line.as_ref(), |(size, _)| {
+                            size.trim_end_matches([' ', '\t'])
+                        })
+                    } else {
+                        line.split(';').next().unwrap_or("").trim()
+                    };
+                    let size = usize::from_str_radix(size_text, 16);
+                    if approved
+                        && (!size_text.bytes().all(|byte| byte.is_ascii_hexdigit())
+                            || size.is_err())
+                    {
+                        self.reject_body();
+                        return;
+                    }
+                    let size = size.unwrap_or(0);
+                    self.chunk_buf.drain(..pos + 2);
+                    if self.exceeds_identity_body_limit(size) {
+                        self.reject_body();
+                        return;
+                    }
+                    if size == 0 && !approved {
+                        self.finish_coding();
+                        self.done = true;
+                        return;
+                    }
+                    self.chunk_state = if size == 0 {
+                        ChunkState::End
+                    } else {
+                        ChunkState::Data(size)
+                    };
                 }
-                self.chunk_buf.drain(..2);
-                self.chunk_reading_crlf = false;
-                continue;
-            }
-            if let Some(need) = self.chunk_need {
-                if self.chunk_buf.len() < need {
-                    return;
-                }
-                let piece = self.chunk_buf.drain(..need).collect::<Vec<_>>();
-                self.chunk_need = None;
-                self.chunk_reading_crlf = true;
-                if need == 0 {
-                    self.chunk_done = true;
-                } else {
+                ChunkState::Data(size) => {
+                    if self.chunk_buf.len() < size {
+                        return;
+                    }
+                    let piece = self.chunk_buf.drain(..size).collect::<Vec<_>>();
                     self.emit(&piece);
+                    self.chunk_state = ChunkState::Delimiter;
                 }
-                continue;
+                ChunkState::Delimiter => {
+                    if self.chunk_buf.len() < 2 {
+                        return;
+                    }
+                    if approved && !self.chunk_buf.starts_with(b"\r\n") {
+                        self.reject_body();
+                        return;
+                    }
+                    self.chunk_buf.drain(..2);
+                    self.chunk_state = ChunkState::Size;
+                }
+                ChunkState::End => {
+                    // Approved responses require an empty trailer section.
+                    // A trailer could change permission or framing metadata.
+                    match self.chunk_buf.as_slice() {
+                        b"" | b"\r" => return,
+                        b"\r\n" => {
+                            self.chunk_buf.clear();
+                            self.done = true;
+                        }
+                        _ => self.reject_body(),
+                    }
+                }
             }
-            let Some(pos) = find_crlf(&self.chunk_buf) else {
-                return;
-            };
-            let line = self.chunk_buf[..pos].to_vec();
-            self.chunk_buf.drain(..pos + 2);
-            let line = String::from_utf8_lossy(&line);
-            let size_txt = line.split(';').next().unwrap_or("0").trim();
-            let size = usize::from_str_radix(size_txt, 16).unwrap_or(0);
-            if size == 0 {
-                self.chunk_done = true;
-                self.finish_coding();
-                self.done = true;
-                return;
-            }
-            self.chunk_need = Some(size);
         }
     }
 
     fn emit(&mut self, plain: &[u8]) {
         if self.truncated {
+            return;
+        }
+        if self.exceeds_identity_body_limit(plain.len()) {
+            self.reject_body();
             return;
         }
         match &mut self.coding {
@@ -297,6 +403,19 @@ impl Http1 {
                 .extend(harvest_urls(slice, &mut self.carry));
         }
         self.clip();
+    }
+
+    fn exceeds_identity_body_limit(&self, incoming: usize) -> bool {
+        self.identity_body_limit
+            .is_some_and(|limit| incoming > limit.saturating_sub(self.decoded.len()))
+    }
+
+    fn reject_body(&mut self) {
+        self.raw.clear();
+        self.decoded.clear();
+        self.chunk_buf.clear();
+        self.truncated = true;
+        self.done = true;
     }
 
     fn clip(&mut self) {
@@ -410,8 +529,14 @@ pub fn build_request(
     };
     let method = if method.is_empty() { "GET" } else { method };
     let mut req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: {ua}\r\nAccept-Encoding: gzip, deflate, br, zstd\r\nConnection: keep-alive\r\n"
+        "{method} {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: {ua}\r\nConnection: keep-alive\r\n"
     );
+    if !extra
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("accept-encoding"))
+    {
+        req.push_str("Accept-Encoding: gzip, deflate, br, zstd\r\n");
+    }
     push_document_headers(&mut req, extra);
     if !body.is_empty() {
         req.push_str(&format!("Content-Length: {}\r\n", body.len()));
@@ -457,6 +582,94 @@ mod tests {
     }
 
     #[test]
+    fn identity_budget_rejects_oversized_or_compressed_bodies_from_the_head() {
+        for head in [
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n".as_slice(),
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Encoding: gzip\r\n\r\n",
+        ] {
+            let mut http = Http1::for_method(false, "GET", Some(4));
+            http.push(head);
+            assert!(http.done && http.truncated && !http.reusable());
+            assert!(http.decoded.is_empty());
+        }
+    }
+
+    #[test]
+    fn identity_budget_covers_chunked_and_close_delimited_bodies() {
+        let mut exact = Http1::for_method(false, "GET", Some(4));
+        exact.push(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\n1234\r\n0\r\n\r\n");
+        assert!(exact.done && !exact.truncated);
+        assert_eq!(exact.decoded, b"1234");
+
+        let mut chunked = Http1::for_method(false, "GET", Some(4));
+        chunked.push(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n12\r\n3\r\n");
+        assert!(chunked.done && chunked.truncated && !chunked.reusable());
+        assert!(chunked.decoded.is_empty());
+
+        let mut until_eof = Http1::for_method(false, "GET", Some(4));
+        until_eof.push(b"HTTP/1.1 200 OK\r\n\r\n1234");
+        assert!(!until_eof.done);
+        until_eof.push(b"5");
+        assert!(until_eof.done && until_eof.truncated);
+        assert!(until_eof.decoded.is_empty());
+    }
+
+    #[test]
+    fn approved_chunks_require_an_empty_trailer_section_and_final_crlf() {
+        let head = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+        let mut http = Http1::for_method(false, "GET", Some(4));
+        http.push(head);
+        http.push(b"2;token=value\r\n{}\r\n0\r\n");
+        assert!(http.incomplete() && !http.done);
+        http.push(b"\r");
+        assert!(http.incomplete() && !http.done);
+        http.push(b"\n");
+        assert!(http.done && !http.incomplete() && http.reusable());
+        assert_eq!(http.decoded, b"{}");
+
+        for body in [
+            b"2\r\n{}XX0\r\n\r\n".as_slice(),
+            b"2\r\n{}\r\n+0\r\n\r\n",
+            b"2\r\n{}\r\n0\r\nTDM-Reservation: 1\r\n\r\n",
+        ] {
+            let mut http = Http1::for_method(false, "GET", Some(4));
+            http.push(head);
+            http.push(body);
+            assert!(http.done && http.truncated && !http.reusable());
+            assert!(http.decoded.is_empty());
+        }
+    }
+
+    #[test]
+    fn approved_http1_rejects_ambiguous_body_framing() {
+        for response in [
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n"
+                .as_slice(),
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nContent-Length: +2\r\n\r\n{}",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}extra",
+        ] {
+            let mut http = Http1::for_method(false, "GET", Some(4));
+            http.push(response);
+            assert!(http.done && http.truncated && !http.reusable());
+            assert!(http.decoded.is_empty());
+        }
+    }
+
+    #[test]
+    fn approved_http1_bounds_unfinished_header_and_chunk_lines() {
+        let mut headers = Http1::for_method(false, "GET", Some(4));
+        headers.push(&vec![b'a'; APPROVED_HEAD_LIMIT]);
+        assert!(headers.done && headers.truncated && !headers.reusable());
+
+        let mut chunked = Http1::for_method(false, "GET", Some(4));
+        chunked.push(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n");
+        chunked.push(&vec![b'a'; APPROVED_CHUNK_LINE_LIMIT + 2]);
+        assert!(chunked.done && chunked.truncated && !chunked.reusable());
+    }
+
+    #[test]
     fn http11_without_connection_is_reusable() {
         let http = push(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
         assert!(http.done);
@@ -486,6 +699,17 @@ mod tests {
             "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\n"
         ));
         assert!(text.contains("Accept-Language: en-US,en;q=0.5\r\n"));
+
+        let identity = build_request(
+            &url,
+            "ua",
+            &[("accept-encoding".into(), "identity".into())],
+            "GET",
+            b"",
+        );
+        let identity = String::from_utf8(identity).unwrap().to_ascii_lowercase();
+        assert!(identity.contains("accept-encoding: identity\r\n"));
+        assert_eq!(identity.matches("accept-encoding:").count(), 1);
         assert!(text.contains("Upgrade-Insecure-Requests: 1\r\n"));
         let custom = build_request(
             &url,

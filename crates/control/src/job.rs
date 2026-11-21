@@ -2,6 +2,57 @@ use crate::error::ControlError;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
+pub fn approved_policy_binding(payload: &str) -> Result<Option<String>, ControlError> {
+    let value: serde_json::Value = serde_json::from_str(payload)
+        .map_err(|_| ControlError::msg("invalid crawl policy payload"))?;
+    let envelope = value
+        .pointer("/operation/PolicyBound")
+        .is_some_and(serde_json::Value::is_object);
+    match value.get("approved_policy_fingerprint") {
+        None | Some(serde_json::Value::Null) if !envelope => Ok(None),
+        Some(serde_json::Value::String(value))
+            if envelope
+                && value.len() == 64
+                && value
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')) =>
+        {
+            Ok(Some(value.clone()))
+        }
+        _ => Err(ControlError::msg(
+            "invalid approved source policy fingerprint",
+        )),
+    }
+}
+
+pub enum CrawlListingScope {
+    All,
+    Policy(Option<String>),
+}
+
+impl CrawlListingScope {
+    pub(crate) fn includes(&self, payload: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Policy(expected) => {
+                approved_policy_binding(payload).is_ok_and(|binding| &binding == expected)
+            }
+        }
+    }
+}
+
+pub(crate) fn extracted_expiry(body: &serde_json::Value) -> Option<u64> {
+    body.pointer("/policy/extracted_expires_at")?.as_u64()
+}
+
+pub(crate) fn redact_expired_projection(body: &mut serde_json::Value, now: u64) -> bool {
+    extracted_expiry(body).is_some_and(|expires| expires <= now)
+        && body
+            .as_object_mut()
+            .and_then(|object| object.remove("extracted"))
+            .is_some_and(|value| !value.is_null())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CrawlHeader {
     pub id: String,
@@ -104,7 +155,8 @@ pub struct PublicDeparture {
     pub evidence: Option<DepartureEvidence>,
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+/// Public projection of a fenced request signing record.
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct PublicSigningRecord {
     pub origin: String,
     pub created: u64,
@@ -296,6 +348,17 @@ pub trait JobStore: Send + Sync {
         after: i64,
         limit: i64,
     ) -> Result<Vec<StoredPage>, ControlError>;
+    /// Internal inventory for object deletion after a crawl has been fenced.
+    async fn list_pages_for_purge(
+        &self,
+        crawl_id: &str,
+        after: i64,
+        limit: i64,
+    ) -> Result<Vec<StoredPage>, ControlError>;
+    /// Removes expired extracted values in a bounded batch.
+    async fn purge_expired_projections(&self) -> Result<usize, ControlError> {
+        Ok(0)
+    }
     async fn append_event(
         &self,
         crawl_id: &str,
@@ -323,6 +386,16 @@ pub trait JobStore: Send + Sync {
         &self,
         tenant: &str,
         limit: i64,
+    ) -> Result<Vec<CrawlSummary>, ControlError> {
+        self.list_for_tenant_scoped(tenant, limit, CrawlListingScope::All)
+            .await
+    }
+    /// Restrict the listing to the current policy, general crawls, or all crawls.
+    async fn list_for_tenant_scoped(
+        &self,
+        tenant: &str,
+        limit: i64,
+        scope: CrawlListingScope,
     ) -> Result<Vec<CrawlSummary>, ControlError>;
     async fn set_webhook_result(&self, id: &str, result: &str) -> Result<(), ControlError>;
     /// Marks every `running` crawl failed and returns their ids. For a single process whose

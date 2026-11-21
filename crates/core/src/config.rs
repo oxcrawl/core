@@ -843,7 +843,8 @@ pub struct CrawlerRunConfig {
     pub redact_pii: bool,
     #[serde(default)]
     pub check_prompt_injection: bool,
-    /// Skip the cache write and stored HTML, screenshot, and PDF bytes.
+    /// Omit raw/processed HTML and capture bytes from the regular page result.
+    /// Markdown, extracted data, request metadata, and service records can still be retained.
     #[serde(default)]
     pub zero_data_retention: bool,
     /// Read the cache only. A miss fails the page and does not open a socket.
@@ -991,8 +992,24 @@ impl CrawlerRunConfig {
 }
 
 impl CrawlerRunConfig {
+    pub(crate) fn uses_model_input(&self) -> bool {
+        self.summary
+            || self.question.is_some()
+            || matches!(self.extraction, ExtractionMode::Llm { .. })
+    }
+
+    pub fn validate_model_purpose(&self) -> Result<(), String> {
+        if self.uses_model_input() && self.content_purpose != crate::ContentPurpose::AiInput {
+            return Err(
+                "model extraction, summaries and questions require content_purpose=ai_input".into(),
+            );
+        }
+        Ok(())
+    }
+
     /// Shared by API admission, scheduling and direct SDK calls.
     pub fn validate(&self) -> Result<(), String> {
+        self.validate_model_purpose()?;
         if let Some(budget) = &self.billing {
             budget.validate().map_err(|e| e.to_string())?;
         }
@@ -1194,6 +1211,10 @@ pub struct FetchRequest {
     /// Internal regional wire admission, never accepted from request JSON.
     pub origin_budget: Option<crate::SharedOriginBudget>,
     pub origin_spacing: Duration,
+    /// Exclusive UTC cutoff for approved content or a policy probe.
+    pub approval_expires_at: Option<u64>,
+    /// Internal body limit for approved identity-encoded content requests.
+    pub identity_body_limit: Option<usize>,
     /// Set only by browser interception for child requests.
     pub signing_resource: bool,
     /// Internal signing context; never accepted from crawl API JSON.
@@ -1250,6 +1271,8 @@ impl Default for FetchRequest {
             body_prefix: None,
             origin_budget: None,
             origin_spacing: Duration::ZERO,
+            approval_expires_at: None,
+            identity_body_limit: None,
             signing: None,
             follow_redirects: true,
             network_policy: None,
@@ -1296,6 +1319,24 @@ impl Default for FetchRequest {
 }
 
 impl FetchRequest {
+    pub fn approval_remaining(&self) -> Result<Option<Duration>, crate::CrawlError> {
+        let Some(expires_at) = self.approval_expires_at else {
+            return Ok(None);
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| {
+                crate::CrawlError::PolicyDenied("source approval clock unavailable".into())
+            })?;
+        let remaining = Duration::from_secs(expires_at).saturating_sub(now);
+        if remaining.is_zero() {
+            return Err(crate::CrawlError::PolicyDenied(
+                "source approval has expired".into(),
+            ));
+        }
+        Ok(Some(remaining))
+    }
+
     pub fn from_run(url: &str, cfg: &CrawlerRunConfig, browser: &BrowserConfig) -> Self {
         let mut headers = cfg.headers.clone();
         headers.extend(browser.headers.clone());
@@ -1324,6 +1365,8 @@ impl FetchRequest {
             body_prefix: cfg.body_prefix.clone(),
             origin_budget: None,
             origin_spacing: Duration::ZERO,
+            approval_expires_at: None,
+            identity_body_limit: None,
             signing: None,
             follow_redirects: true,
             network_policy: None,

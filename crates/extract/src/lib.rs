@@ -91,6 +91,8 @@ impl Extractor for StrategyExtractor {
         html: &str,
         cfg: &CrawlerRunConfig,
     ) -> Result<Option<Value>, CrawlError> {
+        cfg.validate_model_purpose()
+            .map_err(CrawlError::PolicyDenied)?;
         let data = match &cfg.extraction {
             ExtractionMode::None => None,
             ExtractionMode::Css(schema) => {
@@ -832,6 +834,11 @@ mod tests {
             chunking: crawl4rs_core::ChunkKind::Words,
             chunk_pattern: String::new(),
         };
+        assert!(matches!(
+            extractor.extract(&page, "", &cfg).await,
+            Err(CrawlError::PolicyDenied(_))
+        ));
+        cfg.content_purpose = crawl4rs_core::ContentPurpose::AiInput;
         let value = extractor.extract(&page, "", &cfg).await.unwrap().unwrap();
         assert_eq!(value.as_array().unwrap().len(), 2);
     }

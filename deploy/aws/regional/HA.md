@@ -99,3 +99,34 @@ RDS Multi-AZ covers an AZ failure in the writer region. Loss of that entire
 region requires a separately approved database recovery and writer promotion
 plan. During writer loss, all Gateway replicas fail admission closed. Core
 queues remain in their owning regions.
+
+### Storage encryption before cutover
+
+Use a KMS key ARN in the deployment region for the quorum volumes and in the
+writer region for the Gateway database. Terraform checks the ARN region during
+planning. Verify that each key is enabled, supports symmetric encryption and
+belongs to the approved account. Check key access for provisioning and restore
+before relying on a backup. Confirm encryption and key identity on the restored
+EBS volumes, RDS instance and resulting backups. See
+[EBS and KMS](https://docs.aws.amazon.com/kms/latest/developerguide/services-ebs.html)
+and [RDS encryption](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/Overview.Encryption.html).
+
+### PD and TiKV transport before cross-host cutover
+
+The legacy Tokyo workers reach PD through a loopback host alias on the shared
+host. In the regional quorum template, PD client and peer addresses use HTTP
+on private ENIs. The current Core TiKV integration uses the SDK default
+transport. Private subnet placement limits network exposure. Verify encrypted
+transport separately before using the cross-host topology for approved sources.
+Core rejects explicit HTTPS PD URLs until TLS is configured because the SDK's
+default client would otherwise select HTTP.
+
+Rehearse the change on an isolated quorum with certificates for PD client and
+peer addresses, TiKV advertised addresses, and each authorized Core client.
+Validate authentication and certificate names on both PD and TiKV connections,
+including endpoints returned after leader changes. Confirm that missing or
+untrusted credentials fail, then repeat lease fencing, restart and restore
+tests with admission closed. A change to the TiKV SDK constructor changes the
+exact integration call site recorded in `scripts/io-contract.json` and must
+be reviewed against the I/O contract. See
+[PingCAP component TLS configuration](https://docs.pingcap.com/tidb/stable/enable-tls-between-components/).

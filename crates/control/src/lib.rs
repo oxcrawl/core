@@ -38,8 +38,9 @@ pub use frontier::{
 };
 pub use job::PublicSigningRecord;
 pub use job::{
-    AuditAnchorClaim, AuditCursor, CrawlEvent, CrawlHeader, CrawlProgress, CrawlSummary,
-    DepartureEvidence, ItemFinish, JobStore, PageUsage, PageWrite, PublicDeparture, StoredPage,
+    AuditAnchorClaim, AuditCursor, CrawlEvent, CrawlHeader, CrawlListingScope, CrawlProgress,
+    CrawlSummary, DepartureEvidence, ItemFinish, JobStore, PageUsage, PageWrite, PublicDeparture,
+    StoredPage, approved_policy_binding,
 };
 #[cfg(any(test, feature = "local"))]
 pub use ledger::PostgresLedger;

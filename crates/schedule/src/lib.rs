@@ -6,7 +6,6 @@ mod deep;
 mod limit;
 mod robots;
 mod seed;
-mod window;
 
 pub use adaptive::adaptive_crawl;
 pub use deep::{Checkpoint, deep_crawl};

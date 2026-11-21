@@ -7,6 +7,252 @@ use crawl4rs_control::{
 use std::collections::HashSet;
 
 #[tokio::test]
+#[ignore = "requires isolated local TiKV; uses OXCRAWL_TEST_TIKV_PD"]
+async fn retained_projection_expires_without_losing_page_sequence() {
+    use crawl4rs_control::unix_ms;
+    use serde_json::json;
+
+    let pd = std::env::var("OXCRAWL_TEST_TIKV_PD").expect("isolated PD endpoint");
+    assert!(pd.starts_with("127.0.0.1:"));
+    let store = TikvStore::connect(&pd).await.unwrap();
+    let id = format!("retention-fixture-{}", uuid::Uuid::new_v4());
+    store
+        .insert(&CrawlHeader {
+            id: id.clone(),
+            tenant: "retention-fixture".into(),
+            status: "running".into(),
+            idempotency_key: None,
+            webhook_url: None,
+            payload_json: "{}".into(),
+            created_at: 0,
+            webhook_result: None,
+        })
+        .await
+        .unwrap();
+    let expiry = unix_ms() / 1000 + 3;
+    let body = json!({
+        "policy": {"extracted_expires_at": expiry},
+        "artifacts": [],
+        "extracted": {"count": 12},
+        "card": {"success": true}
+    });
+    let published = store.append_page_once(&id, "item", &body).await.unwrap();
+    assert!(published.created);
+    assert_eq!(
+        store.list_pages(&id, 0, 1).await.unwrap()[0].body["extracted"]["count"],
+        12
+    );
+    let another_response = json!({
+        "policy": {"extracted_expires_at": expiry},
+        "extracted": {"count": 25},
+        "artifacts": [],
+        "card": {"success": true}
+    });
+    let same_cutoff = store
+        .append_page_once(&id, "same-cutoff-item", &another_response)
+        .await
+        .unwrap();
+    let authorization = json!({
+        "policy": {"approval_expires_at": expiry},
+        "extracted": {"count": 42},
+        "artifacts": [],
+        "card": {"success": true}
+    });
+    let authorized = store
+        .append_page_once(&id, "authorized-item", &authorization)
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(
+        (expiry * 1000).saturating_sub(unix_ms()),
+    ))
+    .await;
+    let hidden = store.list_pages(&id, 0, 1).await.unwrap().remove(0);
+    assert_eq!(hidden.seq, published.seq);
+    assert!(hidden.body.get("extracted").is_none());
+    let second_hidden = store
+        .list_pages(&id, published.seq, 1)
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(second_hidden.seq, same_cutoff.seq);
+    assert!(second_hidden.body.get("extracted").is_none());
+    let delivered = store
+        .list_pages(&id, same_cutoff.seq, 1)
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(delivered.seq, authorized.seq);
+    assert_eq!(delivered.body["extracted"]["count"], 42);
+    assert_eq!(store.purge_expired_projections().await.unwrap(), 2);
+    assert_eq!(store.purge_expired_projections().await.unwrap(), 0);
+    let duplicate = store.append_page_once(&id, "item", &body).await.unwrap();
+    assert!(!duplicate.created);
+    assert_eq!(duplicate.seq, published.seq);
+    store.set_status(&id, "purging").await.unwrap();
+    let stored = store
+        .list_pages_for_purge(&id, 0, 1)
+        .await
+        .unwrap()
+        .remove(0);
+    assert!(stored.body.get("extracted").is_none());
+    assert_eq!(stored.body["card"]["success"], true);
+    store.delete_crawl(&id).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires isolated local TiKV; uses OXCRAWL_TEST_TIKV_PD"]
+async fn purge_fences_worker_writes_and_preserves_internal_inventory() {
+    use crawl4rs_control::with_item_lease;
+    use serde_json::json;
+
+    let pd = std::env::var("OXCRAWL_TEST_TIKV_PD").expect("isolated PD endpoint");
+    assert!(pd.starts_with("127.0.0.1:"));
+    let admin = TikvStore::connect(&pd).await.unwrap();
+    let worker = TikvStore::connect(&pd).await.unwrap();
+    let id = format!("purge-fixture-{}", uuid::Uuid::new_v4());
+    let tenant = "purge-fixture";
+    admin
+        .insert(&CrawlHeader {
+            id: id.clone(),
+            tenant: tenant.into(),
+            status: "running".into(),
+            idempotency_key: Some("purge-key".into()),
+            webhook_url: None,
+            payload_json: "{}".into(),
+            created_at: 0,
+            webhook_result: None,
+        })
+        .await
+        .unwrap();
+    admin
+        .append_page(&id, &json!({"first": true}))
+        .await
+        .unwrap();
+    let last = admin
+        .append_page(&id, &json!({"last": true}))
+        .await
+        .unwrap();
+    admin
+        .append_event(&id, "preview", &json!({}))
+        .await
+        .unwrap();
+    let created = crawl4rs_control::unix_ms() / 1000;
+    let audit = admin
+        .append_event(&id, "request_authorizing", &json!({"created": created}))
+        .await
+        .unwrap();
+    let expiry = (created + 90 * 86400) / 60;
+    let marker = format!("c4/audit/event-expiry/{expiry:012}/{id}/{:020}", audit.seq);
+    let neighboring_id = format!("purge-neighbor-{}", uuid::Uuid::new_v4());
+    admin
+        .insert(&CrawlHeader {
+            id: neighboring_id.clone(),
+            tenant: "purge-neighbor".into(),
+            status: "running".into(),
+            idempotency_key: None,
+            webhook_url: None,
+            payload_json: "{}".into(),
+            created_at: 0,
+            webhook_result: None,
+        })
+        .await
+        .unwrap();
+    let client = tikv_client::TransactionClient::new(vec![pd.clone()])
+        .await
+        .unwrap();
+    let tenant_hash = xxhash_rust::xxh3::xxh3_64(tenant.as_bytes());
+    let wrong_tenant_index = format!("c4/t/{tenant_hash:016x}/{neighboring_id}");
+    let idempotency_hash = xxhash_rust::xxh3::xxh3_64(format!("{tenant}\npurge-key").as_bytes());
+    let replacement_index = format!("c4/i/{idempotency_hash:016x}");
+    let mut check = client.begin_optimistic().await.unwrap();
+    assert!(check.get(marker.clone()).await.unwrap().is_some());
+    assert_eq!(
+        check
+            .get(replacement_index.clone())
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(id.as_bytes())
+    );
+    check
+        .put(wrong_tenant_index, neighboring_id.as_bytes().to_vec())
+        .await
+        .unwrap();
+    check
+        .put(
+            replacement_index.clone(),
+            neighboring_id.as_bytes().to_vec(),
+        )
+        .await
+        .unwrap();
+    check.commit().await.unwrap();
+    assert_eq!(
+        admin.tenant_crawl_ids(tenant).await.unwrap(),
+        vec![id.clone()]
+    );
+    let host = format!("{}.example", uuid::Uuid::new_v4());
+    let shard = partition_of(&host);
+    worker
+        .enqueue(FrontierItem {
+            logical_page_id: String::new(),
+            page_execution: None,
+            id: uuid::Uuid::new_v4().to_string(),
+            crawl_id: id.clone(),
+            tenant: tenant.into(),
+            url: format!("https://{host}/"),
+            host,
+            shard,
+            attempt: 0,
+            depth: 0,
+            lane: "http".into(),
+            redelivered: 0,
+            lease_token: String::new(),
+        })
+        .await
+        .unwrap();
+    let delivery = worker.pull(&[shard], "http", 1).await.unwrap().remove(0);
+    admin.set_status(&id, "purging").await.unwrap();
+    worker.set_status(&id, "running").await.unwrap();
+    assert_eq!(worker.get(&id).await.unwrap().unwrap().status, "purging");
+    assert!(worker.list_pages(&id, 0, 100).await.unwrap().is_empty());
+    assert!(worker.events_after(&id, 0).await.unwrap().is_empty());
+
+    let inventory = admin.list_pages_for_purge(&id, last - 1, 1).await.unwrap();
+    assert_eq!(inventory.len(), 1);
+    assert_eq!(inventory[0].seq, last);
+    assert!(
+        with_item_lease(
+            delivery.clone(),
+            worker.append_page_once(&id, &delivery.id, &json!({"late": true})),
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        with_item_lease(delivery, worker.append_event(&id, "preview", &json!({})))
+            .await
+            .is_err()
+    );
+    admin.delete_crawl(&id).await.unwrap();
+    assert!(worker.get(&id).await.unwrap().is_none());
+    assert!(
+        admin
+            .list_pages_for_purge(&id, 0, 100)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(worker.get(&neighboring_id).await.unwrap().is_some());
+    let mut check = client.begin_optimistic().await.unwrap();
+    assert!(check.get(marker).await.unwrap().is_none());
+    assert_eq!(
+        check.get(replacement_index).await.unwrap().as_deref(),
+        Some(neighboring_id.as_bytes())
+    );
+    check.rollback().await.unwrap();
+}
+
+#[tokio::test]
 #[ignore = "requires explicitly configured isolated TiKV; OXCRAWL_TEST_TIKV_PD"]
 async fn credit_v3_completion_is_once_and_manual_payout_retains_fractional_atoms() {
     use crawl4rs_control::{PublisherCommand, with_item_lease};
@@ -587,7 +833,13 @@ async fn stale_delivery_cannot_publish_renew_or_ack() {
         .await
         .is_err()
     );
-    assert!(store.public_signing_record(&digest).await.unwrap().is_none());
+    assert!(
+        store
+            .public_signing_record(&digest)
+            .await
+            .unwrap()
+            .is_none()
+    );
     with_item_lease(
         second.clone(),
         store.append_event(&id, "request_authorized", &authorization),
@@ -1167,7 +1419,11 @@ async fn atomic_admission_and_publication_survive_replica_replacement() {
         tenant: tenant.clone(),
         idempotency_key: Some("duplicate".into()),
         status: "running".into(),
-        payload_json: "{}".into(),
+        payload_json: serde_json::json!({
+            "approved_policy_fingerprint": "a".repeat(64),
+            "operation": {"PolicyBound": {"operation": null}}
+        })
+        .to_string(),
         webhook_url: None,
         created_at: 0,
         webhook_result: None,
@@ -1206,7 +1462,50 @@ async fn atomic_admission_and_publication_survive_replica_replacement() {
         outcome => panic!("unexpected admission outcome {outcome:?}"),
     };
     drop(first);
+    let replay = CrawlHeader {
+        payload_json: serde_json::json!({
+            "approved_policy_fingerprint": "b".repeat(64),
+            "operation": {"PolicyBound": {"operation": null}}
+        })
+        .to_string(),
+        ..other_header.clone()
+    };
+    assert!(
+        second
+            .admit_queued(&replay, 2, std::slice::from_ref(&other_item))
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("different approved source policy")
+    );
+    assert!(second.set_payload(winner, "{}").await.is_err());
+    let stripped_envelope = serde_json::json!({"approved_policy_fingerprint": "a".repeat(64)});
+    assert!(
+        second
+            .set_payload(winner, &stripped_envelope.to_string())
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        second.get(winner).await.unwrap().unwrap().payload_json,
+        header.payload_json
+    );
     assert!(second.get(loser).await.unwrap().is_none());
+    use crawl4rs_control::CrawlListingScope;
+    let listed = second
+        .list_for_tenant_scoped(&tenant, 1, CrawlListingScope::Policy(Some("a".repeat(64))))
+        .await
+        .unwrap();
+    assert_eq!(&listed[0].id, winner);
+    for fingerprint in [None, Some("b".repeat(64))] {
+        assert!(
+            second
+                .list_for_tenant_scoped(&tenant, 1, CrawlListingScope::Policy(fingerprint))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
     assert_eq!(second.progress(winner).await.unwrap().unwrap().remaining, 1);
     let lease = second
         .pull(&[item.shard], "http", 1)
@@ -1215,10 +1514,13 @@ async fn atomic_admission_and_publication_survive_replica_replacement() {
         .remove(0);
     assert_eq!(&lease.crawl_id, winner);
     assert!(second.ack(&lease.id).await.is_err());
+    let child_host = format!("child-{host}");
     let child = FrontierItem {
         crawl_id: winner.clone(),
         id: uuid::Uuid::new_v4().to_string(),
-        url: format!("https://{host}/child"),
+        url: format!("https://{child_host}/child"),
+        shard: partition_of(&child_host),
+        host: child_host,
         depth: 1,
         ..item.clone()
     };
@@ -1244,7 +1546,11 @@ async fn atomic_admission_and_publication_survive_replica_replacement() {
         llm: false,
         artifact_bytes: 13,
     };
-    let body = serde_json::json!({"card": {"url": lease.url, "success": true}});
+    let body = serde_json::json!({
+        "card": {"url": lease.url, "success": true},
+        "policy": {"approval_expires_at": 1},
+        "extracted": {"count": 73}
+    });
     assert!(
         second
             .publish_page(winner, &lease.id, &body, usage)
@@ -1281,6 +1587,11 @@ async fn atomic_admission_and_publication_survive_replica_replacement() {
     );
     let client = tikv_client::TransactionClient::new(vec![pd]).await.unwrap();
     let mut txn = client.begin_optimistic().await.unwrap();
+    let page_key = format!("c4/p/{winner}/{:020}", 1);
+    let stored: serde_json::Value =
+        serde_json::from_slice(&txn.get(page_key).await.unwrap().unwrap()).unwrap();
+    assert!(stored.get("extracted").is_none());
+    assert_eq!(stored["card"]["success"], true);
     let usage_prefix = format!(
         "c4/u/{:016x}/",
         xxhash_rust::xxh3::xxh3_64(tenant.as_bytes())
@@ -1291,10 +1602,48 @@ async fn atomic_admission_and_publication_survive_replica_replacement() {
         .unwrap()
         .collect::<Vec<_>>();
     assert_eq!(usage_rows.len(), 1);
-    let usage: serde_json::Value = serde_json::from_slice(usage_rows[0].value()).unwrap();
-    assert_eq!(usage["pages"], 1);
-    assert_eq!(usage["artifact_bytes"], 13);
+    let stored_usage: serde_json::Value = serde_json::from_slice(usage_rows[0].value()).unwrap();
+    assert_eq!(stored_usage["pages"], 1);
+    assert_eq!(stored_usage["artifact_bytes"], 13);
     txn.rollback().await.unwrap();
+
+    let pending = second
+        .pull(&[child.shard], "http", 1)
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(pending.id, child.id);
+    second.set_status(winner, "cancelled").await.unwrap();
+    assert!(
+        with_item_lease(
+            pending.clone(),
+            second.publish_page(winner, &pending.id, &body, usage),
+        )
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("crawl is terminal")
+    );
+    let stopped = with_item_lease(pending.clone(), second.finish_item(winner, &pending.id))
+        .await
+        .unwrap();
+    assert!(stopped.applied);
+    assert!(!stopped.done);
+    assert_eq!(stopped.remaining, 0);
+    second.ack_item(&pending).await.unwrap();
+    assert!(
+        second
+            .pull(&[child.shard], "http", 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        second.get(winner).await.unwrap().unwrap().status,
+        "cancelled"
+    );
+    assert_eq!(second.list_pages(winner, 0, 2).await.unwrap().len(), 1);
+
     second.delete_crawl(winner).await.unwrap();
     use crawl4rs_control::UsageLedger;
     second.delete_tenant(&tenant).await.unwrap();

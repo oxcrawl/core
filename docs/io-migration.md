@@ -62,10 +62,9 @@ The source contract records zero remaining owned transport gaps. The raw
 regression baseline retains two exact ring startup and shutdown calls that
 use a blocking worker solely for lifecycle synchronization.
 
-Local job and usage storage uses PostgreSQL when the `local` feature is
-enabled. Set `OXCRAWL_LOCAL_POSTGRES` to a DSN for a dedicated development
-database on a Unix socket or loopback IP. The PostgreSQL client manages its
-transport. The regional worker uses TiKV and S3. Existing local SQLite files
+The control crate exposes PostgreSQL fixture adapters through its `local`
+feature. The worker startup path requires regional TiKV and S3 in every I/O
+policy mode. The PostgreSQL client manages its fixture transport. Existing local SQLite files
 require a separate data import, and application startup leaves those files
 untouched.
 
@@ -104,6 +103,13 @@ bash scripts/test-strict-worker-startup.sh \
 The harness starts a loopback TiKV fixture and an S3 response stub. Its dummy
 signer configuration is used only to initialize the fetch roles. It runs no
 crawl jobs and terminates each worker with SIGTERM.
+Set `OXCRAWL_TEST_APPROVED_SOURCES=1` to rehearse a synthetic manifest and
+verify the loaded policy fingerprint on Admit, HTTP Fetch and Browser Fetch.
+The admission preflight checks the approved URL, a mixed list with an unlisted
+URL, an unapproved purpose and an expired source. These requests never fetch
+content. The harness also starts a second process in each container with a
+different expected fingerprint and an unreachable PD endpoint. Each process
+must exit with the policy mismatch before connecting to the regional plane.
 
 Mandatory capabilities must be checked in the actual deployment container.
 Missing capabilities fail startup; no alternative I/O backend is selected.

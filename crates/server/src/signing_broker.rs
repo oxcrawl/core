@@ -471,6 +471,16 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires disposable loopback TiKV; OXCRAWL_TEST_TIKV_PD"]
     async fn broker_persists_before_release_and_fences_stale_and_failed_archives() {
+        broker_archive_fixture(false).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable loopback TiKV; OXCRAWL_TEST_TIKV_PD"]
+    async fn approved_source_audits_are_absent_from_the_public_origin_index_and_proof_api() {
+        broker_archive_fixture(true).await;
+    }
+
+    async fn broker_archive_fixture(approved: bool) {
         use crawl4rs_control::{ControlError, CrawlHeader, Frontier, TikvStore};
         use crawl4rs_core::{CrawlError, FetchRequest, request_signing::*};
         use std::sync::{
@@ -523,11 +533,11 @@ mod tests {
             pause: AtomicBool,
             reached: tokio::sync::Notify,
             resume: tokio::sync::Notify,
-            records: StdMutex<Vec<Vec<u8>>>,
+            records: StdMutex<Vec<(String, Vec<u8>)>>,
         }
         #[async_trait::async_trait]
         impl BlobStore for Blobs {
-            async fn put(&self, _: &str, bytes: &[u8]) -> Result<(), ControlError> {
+            async fn put(&self, key: &str, bytes: &[u8]) -> Result<(), ControlError> {
                 if self.fail.load(Ordering::SeqCst) {
                     return Err(ControlError::msg("fixture archive failure"));
                 }
@@ -535,14 +545,42 @@ mod tests {
                     self.reached.notify_one();
                     self.resume.notified().await;
                 }
-                self.records.lock().unwrap().push(bytes.to_vec());
+                self.records
+                    .lock()
+                    .unwrap()
+                    .push((key.into(), bytes.to_vec()));
                 Ok(())
             }
-            async fn get(&self, _: &str) -> Result<Option<Vec<u8>>, ControlError> {
-                Ok(None)
+            async fn get(&self, key: &str) -> Result<Option<Vec<u8>>, ControlError> {
+                Ok(self
+                    .records
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|(stored_key, _)| stored_key == key)
+                    .map(|(_, bytes)| bytes.clone()))
             }
             async fn delete(&self, _: &str) -> Result<(), ControlError> {
                 unreachable!()
+            }
+            async fn list_after(
+                &self,
+                prefix: &str,
+                after: &str,
+                limit: usize,
+            ) -> Result<Vec<String>, ControlError> {
+                let mut keys: Vec<_> = self
+                    .records
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|(key, _)| key)
+                    .filter(|key| key.starts_with(prefix) && key.as_str() > after)
+                    .cloned()
+                    .collect();
+                keys.sort_unstable();
+                keys.truncate(limit);
+                Ok(keys)
             }
         }
         let pd = std::env::var("OXCRAWL_TEST_TIKV_PD").expect("isolated fixture PD");
@@ -558,6 +596,11 @@ mod tests {
             bonus: 1,
             prices: vec![],
         };
+        let mut payload = serde_json::json!({"config":{"billing":budget}});
+        if approved {
+            payload["approved_policy_fingerprint"] = serde_json::json!("a".repeat(64));
+            payload["operation"] = serde_json::json!({"PolicyBound":{"operation":null}});
+        }
         store
             .insert(&CrawlHeader {
                 id: crawl_id.clone(),
@@ -565,19 +608,21 @@ mod tests {
                 status: "running".into(),
                 idempotency_key: None,
                 webhook_url: None,
-                payload_json: serde_json::json!({"config":{"billing":budget}}).to_string(),
+                payload_json: payload.to_string(),
                 created_at: 0,
                 webhook_result: None,
             })
             .await
             .unwrap();
+        let host = format!("{}.example", uuid::Uuid::new_v4());
+        let origin = format!("https://{host}");
         let item = FrontierItem {
             logical_page_id: String::new(),
             id: uuid::Uuid::new_v4().to_string(),
             crawl_id: crawl_id.clone(),
-            shard: crawl4rs_control::partition_of("broker-fixture.test"),
-            host: "broker-fixture.test".into(),
-            url: "https://broker-fixture.test/".into(),
+            shard: crawl4rs_control::partition_of(&host),
+            host,
+            url: format!("{origin}/"),
             tenant: "broker-test".into(),
             lease_token: String::new(),
             attempt: 0,
@@ -624,8 +669,13 @@ mod tests {
                     .unwrap(),
             )),
         };
+        let target = if approved {
+            "/must-not-persist"
+        } else {
+            "/private?token=must-not-persist"
+        };
         let request = FetchRequest {
-            url: "https://example.com/private?token=must-not-persist".into(),
+            url: format!("{origin}{target}"),
             ..Default::default()
         };
         let wire_on = |profile: &str, bytes: Vec<u8>, item: &FrontierItem| {
@@ -664,13 +714,51 @@ mod tests {
                 .headers
                 .contains(&("signature".into(), signature.clone()))
         );
-        let stored = blobs.records.lock().unwrap();
-        assert_eq!(stored.len(), 1);
-        assert!(!String::from_utf8_lossy(&stored[0]).contains("must-not-persist"));
-        let evidence: serde_json::Value = serde_json::from_slice(&stored[0]).unwrap();
+        let evidence: serde_json::Value = {
+            let stored = blobs.records.lock().unwrap();
+            assert_eq!(stored.len(), 1);
+            assert!(!String::from_utf8_lossy(&stored[0].1).contains("must-not-persist"));
+            serde_json::from_slice(&stored[0].1).unwrap()
+        };
         assert_eq!(evidence["authorization"]["signature_input"], input);
         assert_eq!(evidence["authorization"]["signature"], signature);
-        drop(stored);
+        let profile = if approved {
+            PRIVATE_AUDIT_PROFILE
+        } else {
+            "oxcrawl-audit-v1"
+        };
+        assert_eq!(evidence["profile"], profile);
+        let registry = store.public_crawl_origins("", 100).await.unwrap();
+        let public_origins = registry["origins"].as_array().unwrap();
+        assert_eq!(
+            public_origins.iter().any(|value| value == &origin),
+            !approved
+        );
+        let proof = crate::audit_anchor::public_request_proof(
+            store.as_ref(),
+            blobs.as_ref(),
+            evidence["authorization"]["request_id"].as_str().unwrap(),
+            evidence["authorization"]["created"].as_u64().unwrap(),
+        )
+        .await;
+        assert_eq!(proof.is_ok(), !approved);
+        let created = evidence["authorization"]["created"].as_u64().unwrap();
+        for include_private in [false, true] {
+            let search = crate::audit_anchor::search_audits(
+                blobs.as_ref(),
+                request.url.clone(),
+                created,
+                created,
+                String::new(),
+                include_private,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                search["matches"].as_array().unwrap().len(),
+                usize::from(!approved || include_private)
+            );
+        }
         struct IdentityOnly;
         #[async_trait::async_trait]
         impl RequestAudit for IdentityOnly {

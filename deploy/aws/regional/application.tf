@@ -46,6 +46,13 @@ variable "application" {
     ]) && (var.application.peer == null ? true : can(regex("^https://[^/?#@]+$", var.application.peer.url)))
     error_message = "Pin both images by digest, run 2–32 replicas per service, and use a private HTTPS origin for the peer."
   }
+  validation {
+    condition = var.application == null ? true : !contains(
+      concat(keys(var.application.environment), keys(var.application.secrets)),
+      "OXCRAWL_GATEWAY_SOURCE_POLICY_FINGERPRINT"
+    )
+    error_message = "Set the Gateway source policy fingerprint through approved_source_manifest.fingerprint."
+  }
 }
 
 locals {
@@ -61,7 +68,11 @@ locals {
     OXCRAWL_DURABLE_MONITORS = "1"
     OXCRAWL_TRUST_ALB        = "1"
     OXCRAWL_PUBLIC           = "1"
-  }, var.application.peer == null ? {} : { OXCRAWL_PEER_WORKER_URL = var.application.peer.url })
+    }, var.application.peer == null ? {} : { OXCRAWL_PEER_WORKER_URL = var.application.peer.url },
+    local.approved_source_fingerprint == null ? {} : {
+      OXCRAWL_GATEWAY_SOURCE_POLICY_FINGERPRINT = local.approved_source_fingerprint
+      OXCRAWL_COMPACT_BILLING_SUBMISSIONS       = "1"
+  })
   gateway_secrets = var.application == null ? {} : merge(var.application.secrets, {
     OXCRAWL_INTERNAL_TOKEN  = var.internal_token_secret_arn
     OXCRAWL_DATABASE_URL    = var.application.database_url_secret_arn
@@ -359,6 +370,15 @@ resource "aws_ecs_task_definition" "application" {
       awslogs-stream-prefix = each.key
     } }
   }])
+  lifecycle {
+    precondition {
+      condition = each.key != "gateway" || local.approved_source_fingerprint == null || (
+        lookup(var.application.environment, "OXCRAWL_COMPACT_BILLING_SUBMISSIONS", "1") == "1" &&
+        !contains(keys(var.application.secrets), "OXCRAWL_COMPACT_BILLING_SUBMISSIONS")
+      )
+      error_message = "An approved-source Gateway requires billing submission cleanup as a plain enabled setting."
+    }
+  }
 }
 
 resource "aws_ecs_service" "application" {

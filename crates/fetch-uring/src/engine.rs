@@ -96,6 +96,7 @@ impl Reply {
 
 struct Job {
     body_prefix: Option<mpsc::Sender<crawl4rs_core::BodyPrefix>>,
+    identity_body_limit: Option<usize>,
     url: Url,
     addrs: Vec<SocketAddr>,
     ua: String,
@@ -135,6 +136,7 @@ struct Pooled {
 
 struct Conn {
     body_prefix: Option<mpsc::Sender<crawl4rs_core::BodyPrefix>>,
+    identity_body_limit: Option<usize>,
     generation: u16,
     fd: RawFd,
     alt_fd: RawFd,
@@ -584,7 +586,10 @@ impl UringEngine {
         url: Url,
         addrs: Vec<SocketAddr>,
     ) -> Result<FetchedPage, CrawlError> {
-        let deadline = tokio::time::Instant::now() + req.timeout;
+        let approval_remaining = req.approval_remaining()?;
+        let timeout =
+            approval_remaining.map_or(req.timeout, |remaining| req.timeout.min(remaining));
+        let deadline = tokio::time::Instant::now() + timeout;
         if let Some(budget) = &req.origin_budget {
             budget
                 .limiter
@@ -594,7 +599,18 @@ impl UringEngine {
                     budget.lease.clone(),
                     deadline,
                 )
-                .await?;
+                .await
+                .map_err(|error| {
+                    if error.failure_code() == FailureCode::Deadline
+                        && approval_remaining.is_some_and(|remaining| remaining <= req.timeout)
+                    {
+                        CrawlError::PolicyDenied(
+                            "regional origin wait exceeds source approval deadline".into(),
+                        )
+                    } else {
+                        error
+                    }
+                })?;
         }
         // Signer RPCs use the same ring. Never hold a ring permit while awaiting a signer:
         // otherwise a full set of signed requests would deadlock its own signer RPCs.
@@ -608,6 +624,7 @@ impl UringEngine {
         } else {
             None
         };
+        req.approval_remaining()?;
         // Sign a fresh copy per round trip; redirect state never carries old signature headers.
         let prepared;
         let req = if let Some(context) = &req.signing {
@@ -620,6 +637,10 @@ impl UringEngine {
             .await
             .map_err(|_| CrawlError::fetch("uring admission timed out"))?
             .map_err(|_| CrawlError::fetch("uring engine shutting down"))?;
+        req.approval_remaining()?;
+        if let Some(policy) = &req.network_policy {
+            policy.0.before_submit(url.as_str())?;
+        }
         let host = url.host_str().unwrap_or("").to_string();
         let idx = Self::shard_for(&host, self.shards.len());
         let (tx, rx) = oneshot::channel();
@@ -630,6 +651,7 @@ impl UringEngine {
         };
         let job = Job {
             body_prefix: req.body_prefix.clone(),
+            identity_body_limit: req.identity_body_limit,
             url,
             addrs,
             ua: req.user_agent.clone(),
@@ -1055,7 +1077,7 @@ fn dial_key(url: &Url) -> String {
 }
 
 fn start_job(shard: &mut Shard, job: Job) -> io::Result<()> {
-    let parser = Http1::for_method(job.prefetch, &job.method);
+    let parser = Http1::for_method(job.prefetch, &job.method, job.identity_body_limit);
     let host_key = job_pool_key(&job);
     if job.coalesce && !requires_http1(&job.method, &job.body) {
         if let Some(slot) = h2_slot(shard, &host_key, job.h2c) {
@@ -1068,6 +1090,7 @@ fn start_job(shard: &mut Shard, job: Job) -> io::Result<()> {
         let slot = alloc_slot(shard);
         let conn = Conn {
             body_prefix: job.body_prefix.clone(),
+            identity_body_limit: job.identity_body_limit,
             generation: bump_generation(shard, slot),
             fd: pooled.fd,
             alt_fd: -1,
@@ -1159,6 +1182,7 @@ fn start_job(shard: &mut Shard, job: Job) -> io::Result<()> {
     let slot = alloc_slot(shard);
     let mut conn = Conn {
         body_prefix: job.body_prefix.clone(),
+        identity_body_limit: job.identity_body_limit,
         generation: bump_generation(shard, slot),
         fd,
         alt_fd: -1,
@@ -1844,6 +1868,7 @@ fn attach_h2(shard: &mut Shard, slot: u32, job: Job) {
             job.headers,
             Some(job.reply),
             job.body_prefix,
+            job.identity_body_limit,
         )
     } else {
         shard.conns[slot as usize]
@@ -1875,12 +1900,17 @@ fn open_h2_stream(
     extra: Vec<(String, String)>,
     reply: Option<Reply>,
     body_prefix: Option<mpsc::Sender<crawl4rs_core::BodyPrefix>>,
+    identity_body_limit: Option<usize>,
 ) -> Result<(), String> {
     crawl4rs_core::request_signing::check_send_window(&extra).map_err(|e| e.to_string())?;
     if conn.h2.is_none() {
         conn.h2 = Some(H2Machine::new());
     }
-    let bytes = conn.h2.as_mut().unwrap().request_bytes(&url, &ua, &extra);
+    let bytes = conn
+        .h2
+        .as_mut()
+        .unwrap()
+        .request_bytes(&url, &ua, &extra, identity_body_limit);
     if let Some(err) = conn.h2.as_ref().unwrap().fatal() {
         let err = err.to_string();
         if let Some(reply) = reply {
@@ -1968,6 +1998,16 @@ fn flush_h2_queue(shard: &mut Shard, slot: u32) {
             let Some(job) = conn.h2_queue.pop() else {
                 return;
             };
+            if job.deadline <= Instant::now() {
+                conn.credited = conn.credited.saturating_sub(1);
+                if let Some(count) = shard.host_inflight.get_mut(&conn.host_key) {
+                    *count = count.saturating_sub(1);
+                }
+                let _ = job.reply.send(Err(CrawlError::fetch(
+                    "uring fetch timed out (deadline exceeded)",
+                )));
+                continue;
+            }
             open_h2_stream(
                 conn,
                 job.url,
@@ -1975,6 +2015,7 @@ fn flush_h2_queue(shard: &mut Shard, slot: u32) {
                 job.headers,
                 Some(job.reply),
                 job.body_prefix,
+                job.identity_body_limit,
             )
         };
         if let Err(err) = opened {
@@ -1985,6 +2026,9 @@ fn flush_h2_queue(shard: &mut Shard, slot: u32) {
 }
 
 fn begin_request(conn: &mut Conn) -> Result<(), String> {
+    if conn.deadline <= Instant::now() {
+        return Err("uring fetch timed out (deadline exceeded)".into());
+    }
     crawl4rs_core::request_signing::check_send_window(&conn.extra).map_err(|e| e.to_string())?;
     let alpn_h2 = conn.tls.as_ref().and_then(|t| t.alpn_protocol()) == Some(b"h2");
     let has_body = !conn.body.is_empty()
@@ -1997,7 +2041,15 @@ fn begin_request(conn: &mut Conn) -> Result<(), String> {
         let ua = conn.ua.clone();
         let extra = conn.extra.clone();
         let prefix = conn.body_prefix.take();
-        return open_h2_stream(conn, url, ua, extra, reply, prefix);
+        return open_h2_stream(
+            conn,
+            url,
+            ua,
+            extra,
+            reply,
+            prefix,
+            conn.identity_body_limit,
+        );
     }
     let bytes = build_request(&conn.url, &conn.ua, &conn.extra, &conn.method, &conn.body);
     queue_app(conn, &bytes)

@@ -16,7 +16,8 @@ and returning links do not by themselves make an operation a crawl.
   deep defaults when omitted (depth 1, 50 pages, subdomains enabled); do not select adaptive search.
   Every fetched page uses the same page processing pipeline as scrape.
 - **Map** (`CrawlService::map_links`): discover URLs and return only links, not
-  page documents. Discovery may fetch the seed page and sitemaps. The current
+  page documents. Admit queues a leased regional HTTP operation. Discovery may
+  fetch the seed page and sitemaps. The current
   implementation is limited to those sources; it does not promise a complete
   site inventory or Firecrawl's search index coverage.
 
@@ -206,21 +207,26 @@ use the existing JSON endpoint. Missing stream endpoints (404/405) allow a
 single pre-admission compatibility fallback to JSON; errors after a stream
 starts never replay the crawl. Roll out core, then gateway, then frontend.
 
-Cross-process event availability is rechecked after at most 100ms of local
-notification waiting instead of waiting 15 seconds on a process-local notify.
-This trades more empty-event reads for earlier cross-replica delivery; verify
-TiKV load and first-preview/completion latency before production enablement.
+The events endpoint rechecks TiKV after a 100 ms poll delay when a crawl is
+still running. Regional page events and final completion commit with their
+corresponding durable state.
+
+Legacy requests enqueue work in the regional frontier. NDJSON streams read
+results from regional TiKV and S3. Follow-up reads use the job's owning region. Adaptive legacy execution
+uses a single renewable delivery with up to 100 pages and restarts the search
+on redelivery. A fetched legacy result has a 16 MiB serialized limit. Legacy
+aggregate reads use the same total limit. The live departure board reads from
+the regional archive and remains a best-effort display of successful pages.
 
 ## Regional burst mode and DNS
 
-`OXCRAWL_ORIGIN_BURST=2` enables shared wire admission on distributed signed
-workers only. `OXCRAWL_ORIGIN_RPS_MILLI` is mandatory (1–1000, and no larger
-than the operator's configured rate). Every region must receive an explicit
-allocation; e.g. one active region may receive 1000, or two regions may receive
-500 each. Never assign the full global budget independently to both regions.
-The regional allocation is stored in TiKV and incompatible worker settings fail
-closed. Altering an existing allocation requires a separate drained migration.
-The default, unset or `0`, retains the legacy strict spacing policy.
+Regional fetch workers use shared wire admission. `OXCRAWL_ORIGIN_RPS_MILLI`
+is mandatory (1–1000, and no larger than the operator's configured rate).
+Allocate each active region an explicit share. A single active region may
+receive 1000 milli-RPS, or two may receive 500 each. TiKV stores the immutable
+allocation and rejects incompatible workers. A configured
+`OXCRAWL_ORIGIN_BURST` must be `2`. Altering an existing allocation requires
+a separate drained migration.
 
 Wire admission uses a two-token regional bucket shared by robots, HTTP,
 redirects, retries and browser resources. Each mutation validates the current
@@ -264,9 +270,10 @@ are negatively cached for five seconds; other failures retain the existing
 60-second cache. Confirmed denials, access challenges and Retry-After cooldowns
 are not overridden. Complete ordinary 4xx responses, including 404, 410 and 418, use any
 applicable rules in the response and otherwise allow the requested path.
-Authentication, access challenges, legal restrictions, rate limits, temporary
-failures and Retry-After responses do not grant permission. On these or server
-errors a canonical plain-text deny-all can still confirm refusal. Partial
+Authentication, access challenges, legal restrictions, rate limits and
+Retry-After responses do not grant permission. Complete 5xx responses without
+Retry-After use parseable robots rules, the last known rules, or the default
+allow policy, in that order. The fallback expires after five seconds. Partial
 responses (including HTTP 206), truncation and oversized policy bodies cannot
 establish permission. Failure details include the policy origin, number of wire
 attempts and redirects, and response status and size when available.
@@ -364,3 +371,230 @@ bootstrap admits conservatively until it arrives. Unavailable or older-than-two-
 second snapshots reduce concurrency instead of assuming zero pressure. Sample
 changes also wake blocked admission checks. These changes remove memory sampling
 and CPU-adapter source debt, not the remaining ingress/browser/local-adapter debt.
+
+## Approved public sources
+
+Set `OXCRAWL_APPROVED_SOURCES_REQUIRED=1` and the same
+`OXCRAWL_APPROVED_SOURCES` on admission and fetch workers in an approved-source
+pool. The manifest is a JSON object keyed by exact HTTPS URL. The required
+flag makes a missing manifest a startup error.
+
+```json
+{
+  "https://publisher.example/status.json": {
+    "review": "source-review-001",
+    "purpose": "collection",
+    "expires_at": 1798761600,
+    "min_interval_ms": 2000,
+    "retention_secs": 3600,
+    "retention_until": 1798761600,
+    "fields": {
+      "station_count": {"integer_range": {"min": 0, "max": 250}},
+      "available": "boolean",
+      "status": {"one_of": ["open", "closed"]}
+    }
+  }
+}
+```
+
+An empty object denies every page URL. Omitting the manifest with the required
+flag unset or set to `0` uses the general crawler policy. Invalid documents,
+duplicate source URLs and duplicate configured fields fail startup. A URL
+mapped directly to a review string remains valid and yields only crawl metadata.
+Use `min_interval_ms` for a publisher's minimum spacing between requests in a
+region. The strictest value across an origin's approved URLs applies to page,
+robots and TDM policy requests, including redirects. Robots or operator limits
+can require wider spacing. Divide any global publisher allowance explicitly
+across regions before running there.
+
+Regional admission binds each queued crawl to the policy fingerprint. It
+covers the source approvals, field rules, trusted site policies and crawler
+identity. Set matching configurations on admission and fetch processes. A
+worker with a different binding declines the delivery before fetching. The
+queue can retry the delivery on a worker with the matching policy. An
+idempotency key stays bound to its original policy. Use a new key for a new
+crawl after a policy change.
+
+The protected queue envelope also causes older workers to reject these jobs
+during decoding. Upgrade all fetch workers to a build that checks the binding
+before admitting approved-source jobs, so old workers cannot fail new jobs
+during a rollout. A policy change can affect pending work. Drain jobs
+under the current policy when its approvals still permit them, or cancel
+affected jobs before enabling the replacement. Existing result retention
+continues according to the policy that applied when the fields were written.
+The redirect-chain cutoff and private audit rules use a new binding version.
+Drain or cancel pending approved-source jobs before switching the pool to it.
+Upgrade the signing broker and audit anchor alongside the admission and fetch
+processes before admitting jobs under the new binding.
+
+Each approval covers one `purpose`, which defaults to `collection`. A
+review-only entry covers `collection`. Set the optional `expires_at` to the
+exclusive expiry in Unix seconds (UTC) when the authorization has an end
+date. An omitted expiry has no automatic cutoff. Admission, dequeued page
+execution and transport submission check the approval. The earliest cutoff in
+the redirect chain also applies before projection and successful page return.
+HTTP transport limits budget waits, signing admission and the queued request
+deadline to the cutoff. Robots and TDM policy probes also carry their approved
+origin cutoff into the HTTP transport.
+The regional publication transaction rechecks that cutoff before staging the
+page write, including after a transaction retry. A late write stores crawl
+metadata without the extracted values. Existing records follow their own
+retention and deletion rules. Rotating the manifest to a different fingerprint
+blocks result and status access to previous-fingerprint crawls in the updated
+pool. Drain or cancel those crawls before rotating. Approved-source pools use
+the page results API. The policy binding version also covers this restriction,
+so workers with different export behavior decline new deliveries.
+
+Approved-source requests use `public_only=true` and `fetch_mode=http` with
+anonymous GET, without a request body, custom headers, cookies, or proxies.
+URLs and redirect targets must match an approved entry after URL parsing.
+Credentials, queries and fragments are excluded, including from traversal seeds.
+The crawler follows HTTP redirects only. HTML refresh elements and links in
+response bodies do not redirect approved-source requests. Robots policy can be retrieved
+from approved HTTPS origins, including redirects within that set of origins.
+Robots rules, publisher throttling and existing access and content checks still
+apply. Page redirects carry no response cookies. Sitemap discovery and raw
+response access are disabled in this mode.
+
+Approved-source admission rejects per-crawl webhook URLs before target
+resolution or task creation. Retrieve results through the scoped results API.
+Previously registered deliveries and downstream copies require separate review.
+The gateway and queue omit unused model questions, extraction settings,
+BM25 queries, change tracking, nested batch options and HTML selector and
+parser settings. Browser-only options and `c4a_script` are rejected before
+task creation. Authorized HTTP requests also omit caller session identifiers
+and the notes and terms URLs on per-request site policies. Site policy URL
+prefixes and prohibitions still apply. The queue holds the approved URL,
+purpose and execution controls needed by the worker.
+
+Configured fields are read from the top-level object of a complete
+`application/json` response of at most 1 MiB. Approved page requests ask for
+`Accept-Encoding: identity`. The HTTP transport stops receiving the body when
+the limit is exceeded and rejects other content encodings. Each configured
+field must occur exactly once. A missing field, duplicate configured field,
+value outside its type or enumeration, or invalid response fails the page.
+For approved HTTP/1.1 responses, chunked framing requires the final empty
+line and an empty trailer section. Conflicting or repeated framing headers
+and chunk delimiters other than CRLF also fail the response.
+On HTTP/2, canceling an oversized body leaves other streams on the connection
+active. Late frames on the canceled stream affect only shared HTTP/2 protocol
+state. The transport limits each HTTP/2 field section to 64 KiB in both
+compressed and decoded form for responses it accepts.
+For approved HTTP/2 responses, any declared Content-Length must match the
+message content in DATA frames. Body data must follow the final response
+headers. Nonempty trailer sections fail the response.
+Use `integer_range` with inclusive `min` and `max` for values such as counts or
+status codes with a documented domain. Decimal, exponent and string values do
+not match this type, even if they represent an integer. The `number` rule
+remains available for reviewed numeric values with other formats.
+Responses with multiple Content-Type headers or a Content-Range header fail
+the projection. Values outside the field list are skipped during parsing.
+Results contain the selected fields in
+`extracted` and crawl metadata. Markdown previews, response headers, cookies,
+raw bodies, and change snapshots are excluded. If the effective saving mode
+is `reference` or `immediate`, results contain only crawl metadata. The
+HTTP transport failure message records a stable failure code in place of raw
+transport diagnostic text. The code and retry policy still apply. The
+general `zero_data_retention` option suppresses raw captures. Set
+`saving_mode=immediate` for a metadata-only approved-source result.
+
+Set `retention_secs` to a positive integer to limit how long extracted fields
+are stored, measured from the page's policy decision. Set `retention_until` to
+an exclusive Unix timestamp in seconds (UTC) for a fixed cutoff shared by
+all crawls of that source. If both settings are supplied, the earlier cutoff
+applies. At the cutoff, new results contain only crawl metadata. These settings
+apply to pages processed with that policy. The admission process
+sweeps expired values from regional TiKV in bounded batches. Ordinary reads
+omit expired values even before the sweep. The page sequence and crawl
+metadata are retained for pagination and replay protection. Legacy, adaptive
+and map operations create separate objects and are disabled in approved-source
+pools. An omitted retention leaves the existing field lifecycle in effect.
+
+This setting clears field values from current TiKV records. Engine MVCC
+history, backups, previous exports, downstream copies and crawl metadata
+remain subject to their own retention and erasure controls.
+
+Record the publisher authorization, its permitted uses and the approved
+fields with each review reference. Verify that the selected values are
+non-personal, including whether numeric values act as personal identifiers.
+Check the original response as transient processing and verify downstream
+delivery, data retention and deletion for the specific use case.
+
+Approved-source crawls stay out of the public crawl board and archive. Their
+signing events and archived authorizations remain available for internal audit.
+Ordinary event polling returns crawl progress and billing events without signing
+events. Audit records do not contribute to the public origin directory or public
+timestamp proofs. Review previously published records and external recipients separately.
+
+The result APIs scope crawl lists, statuses, pages, events and cancellation to
+the policy fingerprint under which the crawl was admitted. General pools serve
+general crawls. Historical approved-source records retain their original
+retention and become unavailable through the result API when a different
+fingerprint is active. Direct object-key downloads and legacy result reads are
+unavailable in approved-source pools. Regional storage and operator access are
+governed separately.
+
+The approved-source pool rejects standalone model requests and document uploads
+before processing their request bodies. It does not initialize external model
+or document-parser clients. General-purpose pools can provide those services
+under their own data processing arrangements.
+
+Model extraction, summaries and questions require `content_purpose=ai_input`.
+The standalone model endpoint assigns `ai_input` when the request uses the
+default `collection` purpose. Its model call requires a successful, complete
+page with a policy decision permitting full AI-input use. The same completeness
+and policy checks apply to model processing inside the crawler.
+
+For `ai_input` and `ai_train` jobs, supplied
+`TDM-Reservation` response headers permit processing only when every value
+is `0`. HTML documents also check `meta[name=tdm-reservation]`. Every
+recognized declaration must have a valid `0` value. A `0` in one location
+does not clear a restriction in another. The HTTP path checks the full
+document before processing, including before following HTML redirects. The
+browser path checks document responses, including error pages, and Fetch/XHR
+response bodies before releasing them to the renderer. AI jobs block partial
+responses that could omit declarations. In the inspected browser paths, they
+also block HTTP 304 responses and enforce an 8 MiB body limit. AI jobs skip
+preview parsing before the full response check.
+
+Before the content request, AI jobs also probe the origin's
+`/.well-known/tdmrep.json`. The probe uses the same crawler identity,
+publisher budget and cooldown as the crawl. Site policies and robots.txt
+apply to the probe. Only same-origin policy redirects are followed, up to
+three. Rules match the case-sensitive URL path using wildcards and the end
+anchor. The first matching rule wins. An origin reservation stops the content
+request. Explicit 404 or 410 responses mean the policy file is absent.
+Other unavailable or malformed responses deny the request. Parsed rules
+are cached per origin, identity and network scope for up to five minutes.
+
+Recognized PDF and EPUB documents are checked before text extraction or
+dispatch to a document parser. PDF uses the catalog XMP stream, with bounded
+reading for uncompressed or Flate-compressed metadata. EPUB checks package
+metadata for both EPUB 2 and EPUB 3 reservations. Reserved, incomplete or
+unverifiable metadata blocks processing. The checks cover HTTP documents and
+recognized formats in inspected browser responses. Other browser resource paths
+and downstream uses still require assessment.
+
+Documents governed by `use=reference` or `use=immediate` use the built-in
+parser. Unsuccessful or incomplete responses also stay on that parser path.
+The configured remote document parser or OCR service can receive only complete
+successful document responses under the full saving mode. Restricted documents
+that require unavailable local parsing return a metadata-only failure.
+
+### Tenant crawl cleanup
+
+The tenant cleanup endpoint marks its crawls `purging` before deleting
+objects. Normal page and event queries hide those records. Workers cannot
+publish new pages or events under a purging crawl. The process keeps stored
+object references available so a later cleanup request can retry failed deletions.
+It also deletes change snapshots that can be identified from the stored page's
+original URL and change tag. Snapshots from writes without a stored page still
+require a separate inventory.
+The crawl header is removed after the object delete calls and indexed-state
+deletion succeed. For a versioned S3 bucket, the ordinary object delete creates
+a delete marker and historical versions remain subject to version-level
+retention or deletion. Verify that lifecycle before reporting physical erasure.
+
+This path acts on the crawls in the cleanup inventory. Retention schedules,
+object-store versions and backups, unmanaged objects, and downstream copies
+have separate lifecycles. Verify those lifecycles before asserting erasure.

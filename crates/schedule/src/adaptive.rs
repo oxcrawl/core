@@ -21,7 +21,7 @@ pub async fn adaptive_crawl(
     let query_terms = terms(&adaptive.query);
     let mut seen_terms: HashSet<String> = HashSet::new();
     let mut results = Vec::new();
-    let mut frontier = vec![(crate::deep::strip_fragment(start), 1.0f64)];
+    let mut frontier = vec![(crate::deep::seed_url(pipeline, start), 1.0f64)];
     let mut visited = HashSet::new();
     let mut prev_coverage = 0.0f64;
     let query_vec = embed(&adaptive.query);

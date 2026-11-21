@@ -63,7 +63,7 @@ impl RegionalOriginLimiter {
         lease: Option<crawl4rs_core::request_signing::SigningLease>,
         deadline: Option<tokio::time::Instant>,
     ) -> Result<(), CrawlError> {
-        let spacing = u64::try_from(spacing.as_millis())
+        let spacing = u64::try_from(spacing.as_nanos().div_ceil(1_000_000))
             .map_err(|_| CrawlError::PolicyDenied("origin spacing overflow".into()))?;
         let item = execution_item(lease)?;
         for _ in 0..64 {
