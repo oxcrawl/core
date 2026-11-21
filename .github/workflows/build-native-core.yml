@@ -2,6 +2,14 @@ name: Build native Core
 
 on:
   workflow_dispatch:
+    inputs:
+      runtime_abi:
+        description: Oldest glibc supported by the executable
+        type: choice
+        options:
+          - trixie
+          - bookworm
+        default: trixie
 
 permissions:
   contents: read
@@ -28,6 +36,8 @@ jobs:
 
       - name: Compile and package the shared Core executable
         shell: bash
+        env:
+          RUNTIME_ABI: ${{ inputs.runtime_abi }}
         run: |
           set -euo pipefail
           export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
@@ -35,7 +45,9 @@ jobs:
           bundle="$RUNNER_TEMP/core-native-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           mkdir -p "$bundle"
           trap 'podman image rm "$builder" >/dev/null 2>&1 || true' EXIT
-          podman build --layers --format docker --target build -t "$builder" .
+          case "$RUNTIME_ABI" in trixie|bookworm) ;; *) exit 2 ;; esac
+          podman build --layers --format docker --target build \
+            --build-arg "CORE_BUILD_IMAGE=rust:1.99.1-$RUNTIME_ABI" -t "$builder" .
           podman run --rm --network none --entrypoint cat "$builder" /out/oxcrawl-worker > "$bundle/oxcrawl-worker"
           chmod 0755 "$bundle/oxcrawl-worker"
           "$bundle/oxcrawl-worker" --help >/dev/null
