@@ -13,8 +13,8 @@ crawl4rs-simd = { workspace = true }
 encoding_rs = { workspace = true }
 flate2 = { workspace = true }
 brotli = { workspace = true }
-htmd = "0.5.6"
-markup5ever_rcdom = "0.38"
+htmd = "0.6.0"
+markup5ever_rcdom = "0.40"
 memchr = { workspace = true }
 ruzstd = { workspace = true }
 scraper = { workspace = true }
