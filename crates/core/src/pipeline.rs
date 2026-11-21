@@ -671,7 +671,7 @@ impl Pipeline {
                 }
                 Err(err) => {
                     if cfg.batch_retry_503
-                        && err.failure_code() == FailureCode::Deadline
+                        && matches!(err, CrawlError::OriginWaitDeadline(_))
                         && let Some(page) = last_response.take().filter(|page| page.status == 503)
                     {
                         record_failure(cfg, FailureCode::HttpStatus);
@@ -733,7 +733,12 @@ impl Pipeline {
         )
         .await
         .map_err(|_| {
-            CrawlError::PolicyDenied(cfg.execution.as_ref().map_or_else(
+            let code = if cfg.effective_fetch_mode() == FetchMode::Browser {
+                FailureCode::BrowserDeadline
+            } else {
+                FailureCode::Deadline
+            };
+            CrawlError::Other(cfg.execution.as_ref().map_or_else(
                 || {
                     format!(
                         "network task deadline exceeded (budget={}ms, URL={url})",
@@ -742,6 +747,7 @@ impl Pipeline {
                 },
                 |context| deadline_reason(context, cfg.page_timeout_ms),
             ))
+            .diagnosed(code)
         })?
     }
     async fn fetch_network_inner(
