@@ -115,11 +115,8 @@ impl crawl4rs_core::NameResolver for Authority {
             .map_err(|_| "DNS ring-job admission full")?;
         let (result, ttl) = match self.transport.lookup(&key, deadline).await {
             Ok((ips, ttl)) if !ips.is_empty() => (Ok(ips), ttl.min(60)),
-            Ok(_) => (
-                Err("system DNS returned no addresses (A and AAAA replies received, both rcode=0)"
-                    .to_string()),
-                1,
-            ),
+            Ok(_) => (Ok(Vec::new()), 1),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (Ok(Vec::new()), 1),
             Err(error) => (Err(format!("system DNS resolution failed: {error}")), 1),
         };
         *cached = Some((
