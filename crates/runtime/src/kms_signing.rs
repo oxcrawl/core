@@ -25,16 +25,21 @@ struct Settings {
     public_key: Vec<u8>,
     region: String,
     role: String,
-    credential_path: String,
+    credential_source: CredentialSource,
     endpoint: Option<String>,
 }
+enum CredentialSource {
+    Ecs(String),
+    Local(String),
+}
+
 struct KmsSigner {
     transport: Arc<UringEngine>,
     settings: Settings,
     credentials: Mutex<Option<Credentials>>,
 }
 
-fn settings(values: &[String; 4], credential_path: String) -> io::Result<Settings> {
+fn settings(values: &[String; 4], credential_source: CredentialSource) -> io::Result<Settings> {
     let invalid = || {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -74,14 +79,21 @@ fn settings(values: &[String; 4], credential_path: String) -> io::Result<Setting
         .ok()
         .filter(|key| key.len() == 32)
         .ok_or_else(invalid)?;
-    if !credential_path.starts_with("/v2/credentials/")
-        || credential_path.len() > 256
-        || !credential_path[16..]
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-        || credential_path.len() <= 16
-    {
-        return Err(invalid());
+    match &credential_source {
+        CredentialSource::Ecs(path) => {
+            let suffix = path.strip_prefix("/v2/credentials/").ok_or_else(invalid)?;
+            if suffix.is_empty()
+                || path.len() > 256
+                || !suffix.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            {
+                return Err(invalid());
+            }
+        }
+        CredentialSource::Local(token) => {
+            if token.len() != 64 || !token.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+                return Err(invalid());
+            }
+        }
     }
     Ok(Settings {
         arn: values[0].clone(),
@@ -89,7 +101,7 @@ fn settings(values: &[String; 4], credential_path: String) -> io::Result<Setting
         public_key,
         region: parts[3].into(),
         role: values[3].clone(),
-        credential_path,
+        credential_source,
         endpoint: None,
     })
 }
@@ -115,13 +127,18 @@ pub(crate) fn from_env(transport: Arc<UringEngine>) -> io::Result<Option<Arc<dyn
         values[i] = std::env::var(name)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, format!("missing {name}")))?;
     }
-    let path = std::env::var("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI").map_err(|_| {
-        io::Error::new(
+    let source = match (
+        std::env::var("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI"),
+        std::env::var("OXCRAWL_KMS_LOCAL_CREDENTIAL_TOKEN"),
+    ) {
+        (Ok(path), Err(std::env::VarError::NotPresent)) => CredentialSource::Ecs(path),
+        (Err(std::env::VarError::NotPresent), Ok(token)) => CredentialSource::Local(token),
+        _ => return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "KMS signing requires an ECS task credential endpoint",
-        )
-    })?;
-    let mut config = settings(&values, path)?;
+            "KMS signing requires exactly one credential source",
+        )),
+    };
+    let mut config = settings(&values, source)?;
     config.endpoint = match std::env::var("OXCRAWL_KMS_VPCE_DNS") {
         Ok(host) => Some(vpce_endpoint(&config.region, &host)?),
         Err(std::env::VarError::NotPresent) => None,
@@ -171,18 +188,26 @@ impl KmsSigner {
                 return Ok(credentials.clone());
             }
         }
+        let (url, headers) = match &self.settings.credential_source {
+            CredentialSource::Ecs(path) => (format!("http://169.254.170.2{path}"), Vec::new()),
+            CredentialSource::Local(token) => (
+                "http://127.0.0.1:19674/credentials".into(),
+                vec![("Authorization".into(), token.clone())],
+            ),
+        };
         let response = self
             .transport
             .fetch(FetchRequest {
-                url: format!("http://169.254.170.2{}", self.settings.credential_path),
+                url,
+                headers,
                 timeout: Duration::from_secs(2),
                 follow_redirects: false,
                 ..Default::default()
             })
             .await
-            .map_err(|_| failure("ECS task credentials unavailable"))?;
+            .map_err(|_| failure("KMS workload credentials unavailable"))?;
         if response.status != 200 || response.truncated || response.body.len() > 16384 {
-            return Err(failure("invalid ECS credential response"));
+            return Err(failure("invalid KMS workload credential response"));
         }
         let role = self.settings.role.clone();
         let credentials =
@@ -193,15 +218,15 @@ impl KmsSigner {
 }
 fn parse_credentials(body: &[u8], expected_role: &str) -> Result<Credentials, CrawlError> {
     let value: serde_json::Value =
-        serde_json::from_slice(body).map_err(|_| failure("invalid ECS task credentials"))?;
+        serde_json::from_slice(body).map_err(|_| failure("invalid KMS workload credentials"))?;
     let field = |name: &str| {
         value[name]
             .as_str()
             .filter(|s| !s.is_empty() && s.len() <= 8192)
-            .ok_or_else(|| failure("invalid ECS task credentials"))
+            .ok_or_else(|| failure("invalid KMS workload credentials"))
     };
     if field("RoleArn")? != expected_role {
-        return Err(failure("unexpected ECS task credential role"));
+        return Err(failure("unexpected KMS workload credential role"));
     }
     let expiry = time::OffsetDateTime::parse(
         field("Expiration")?,
@@ -215,7 +240,7 @@ fn parse_credentials(body: &[u8], expected_role: &str) -> Result<Credentials, Cr
         ))
         .ok_or_else(|| failure("invalid ECS credential expiry"))?;
     if expiry <= SystemTime::now() + Duration::from_secs(60) {
-        return Err(failure("ECS credentials are expiring"));
+        return Err(failure("KMS workload credentials are expiring"));
     }
     Ok(Credentials::new(
         field("AccessKeyId")?,
@@ -341,22 +366,29 @@ mod tests {
     }
     #[test]
     fn kms_configuration_rejects_credential_ssrf_and_cross_account_roles() {
-        assert!(settings(&values(), "/v2/credentials/abcdef-1234".into()).is_ok());
+        assert!(settings(&values(), CredentialSource::Ecs("/v2/credentials/abcdef-1234".into())).is_ok());
         for path in [
             "/v2/credentials/",
             "/v2/credentials/../secret",
             "/v2/credentials/a?b=c",
             "http://evil.example/",
         ] {
-            assert!(settings(&values(), path.into()).is_err());
+            assert!(settings(&values(), CredentialSource::Ecs(path.into())).is_err());
         }
         let mut v = values();
         v[3] = "arn:aws:iam::999999999999:role/test".into();
-        assert!(settings(&v, "/v2/credentials/id".into()).is_err());
+        assert!(settings(&v, CredentialSource::Ecs("/v2/credentials/id".into())).is_err());
         let mut v = values();
         v[0] = "arn:aws:kms:ap-northeast-1:123456789012:alias/key".into();
-        assert!(settings(&v, "/v2/credentials/id".into()).is_err());
+        assert!(settings(&v, CredentialSource::Ecs("/v2/credentials/id".into())).is_err());
     }
+    #[test]
+    fn native_kms_credentials_require_a_header_safe_local_token() {
+        assert!(settings(&values(), CredentialSource::Local("a".repeat(64))).is_ok());
+        assert!(settings(&values(), CredentialSource::Local("x".repeat(64))).is_err());
+        assert!(settings(&values(), CredentialSource::Local("a\r\n".into())).is_err());
+    }
+
     #[test]
     fn sigv4_uses_raw_ed25519_and_never_falls_back_to_prehash() {
         let credentials = Credentials::new(
