@@ -38,7 +38,7 @@ struct Broker {
     token: String,
     region: String,
     migration: bool,
-    regional_rps: u32,
+    workspace_rps: u32,
     probes: Mutex<(Instant, u32)>,
     directories: Mutex<(Instant, u32)>,
 }
@@ -251,7 +251,7 @@ impl Broker {
             self.jobs.reserve_request_signature(
                 &record.request_id,
                 record.created,
-                self.regional_rps,
+                self.workspace_rps,
             ),
         )
         .await
@@ -363,8 +363,16 @@ pub async fn serve_signing_broker(bind: SocketAddr) -> io::Result<()> {
             "invalid signing broker configuration",
         ));
     }
-    let regional_rps = std::env::var("OXCRAWL_SIGNING_RPS")
-        .unwrap_or_else(|_| "32".into())
+    let workspace_rps = std::env::var("OXCRAWL_SIGNING_WORKSPACE_RPS")
+        .or_else(|error| match error {
+            std::env::VarError::NotPresent => std::env::var("OXCRAWL_SIGNING_RPS"),
+            _ => Err(error),
+        })
+        .or_else(|error| match error {
+            std::env::VarError::NotPresent => Ok("32".into()),
+            _ => Err(error),
+        })
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid signing budget"))?
         .parse::<u32>()
         .ok()
         .filter(|v| (1..=128).contains(v))
@@ -399,11 +407,26 @@ pub async fn serve_signing_broker(bind: SocketAddr) -> io::Result<()> {
         token,
         region,
         migration,
-        regional_rps,
+        workspace_rps,
         probes: Mutex::new((Instant::now(), 0)),
         directories: Mutex::new((Instant::now(), 0)),
     });
     let mut ingress = RingHttpIngress::start(bind)?;
+    let cleanup_jobs = broker.jobs.clone();
+    let cleanup = tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            let operation = cleanup_jobs.prune_expired_request_signatures();
+            if !matches!(
+                tokio::time::timeout(Duration::from_secs(5), operation).await,
+                Ok(Ok(()))
+            ) {
+                tracing::warn!("expired signing identity cleanup will retry");
+            }
+        }
+    });
     let mut handlers = JoinSet::new();
     let mut termination =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
@@ -438,6 +461,12 @@ pub async fn serve_signing_broker(bind: SocketAddr) -> io::Result<()> {
     ingress.requests.close();
     // Finite request deadlines drain work; dropping a caller never frees ring-visible memory.
     while handlers.join_next().await.is_some() {}
+    cleanup.abort();
+    if let Err(error) = cleanup.await
+        && !error.is_cancelled()
+    {
+        tracing::warn!(%error, "signing identity cleanup task stopped");
+    }
     ingress.shutdown().await;
     drop(broker);
     Arc::try_unwrap(engine)
@@ -688,7 +717,7 @@ mod tests {
             token: "t".repeat(43),
             region: "ap-northeast-1".into(),
             migration: true,
-            regional_rps: 32,
+            workspace_rps: 32,
             probes: Mutex::new((Instant::now(), 0)),
             directories: Mutex::new((Instant::now(), 0)),
         };

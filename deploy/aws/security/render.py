@@ -158,7 +158,7 @@ def signer_task(worker, pinned_image, secret, signer_instance, pd_endpoints):
     settings = {e["name"]: e["value"] for e in source["environment"]}
     env = {name: settings[name] for name in ["OXCRAWL_KMS_KEY_ARN", "OXCRAWL_KMS_PUBLIC_KEY", "OXCRAWL_KMS_SIGNER_IDENTITY"]}
     env.update({"OXCRAWL_KMS_EXPECTED_ROLE_ARN": SIGNER, "OXCRAWL_IO_POLICY": "migration",
-                "OXCRAWL_SIGNING_REGION": REGION, "OXCRAWL_SIGNING_RPS": "32", "OXCRAWL_TIKV_PD": pd_endpoints,
+                "OXCRAWL_SIGNING_REGION": REGION, "OXCRAWL_SIGNING_WORKSPACE_RPS": "32", "OXCRAWL_TIKV_PD": pd_endpoints,
                 "OXCRAWL_S3_BUCKET": BUCKET, "OXCRAWL_S3_REGION": REGION, "AWS_CHECKSUM_ALGORITHM": "sha256"})
     # Preserve an existing immutable regional contract; never silently create one for legacy state.
     for name in ["OXCRAWL_CLUSTER_REGION", "OXCRAWL_PARTITIONS", "CRAWL4RS_PARTITIONS"]:
