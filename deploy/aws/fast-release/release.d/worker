@@ -1,0 +1,155 @@
+#!/usr/bin/env bash
+# Install as worker, browser and admit. Each uses its own systemd template.
+set -euo pipefail
+case ${0##*/} in
+    worker) lanes=(fetch-0 fetch-1); ecs_ports=(8082 8083); template=oxcrawl-native-fetch; repository=crawl4rs ;;
+    admit) lanes=(admit); ecs_ports=(8081); template=oxcrawl-native-admit; repository=crawl4rs ;;
+    browser) lanes=(browser); ecs_ports=(8084); template=oxcrawl-native-browser; repository=crawl4rs-browser ;;
+    *) exit 2 ;;
+esac
+[[ $# -ge 4 && $# -le 6 ]] || exit 2
+operation=$1
+slot=$2
+artifact=$3
+commit=$4
+[[ $commit =~ ^[a-f0-9]{40}$ ]] || exit 2
+selector=/var/lib/oxcrawl-routing/admit-slot
+[[ $slot == blue || $slot == green ]] || exit 2
+
+ready() {
+    local instance=$1 bind
+    bind=$(sed -n 's/^OXCRAWL_SLOT_BIND=//p' "/etc/oxcrawl/native-fetch/$instance.env")
+    [[ $bind =~ ^127\.0\.0\.1:[0-9]{1,5}$ ]] || return 2
+    case "$instance" in
+        admit-blue) [[ $bind == 127.0.0.1:18181 ]] || return 2 ;;
+        admit-green) [[ $bind == 127.0.0.1:18182 ]] || return 2 ;;
+    esac
+    local end=$((SECONDS + 8))
+    while (( SECONDS < end )); do
+        if curl --noproxy '*' --silent --fail --max-time 1 "http://$bind/ready" >/dev/null; then
+            return 0
+        fi
+        sleep .2
+    done
+    echo "Fetch slot $instance failed readiness" >&2
+    return 1
+}
+
+start_slot() {
+    local instance=$1 unit=$template@$1.service
+    case "$(systemctl show "$unit" --property=ActiveState --value)" in
+        active|activating)
+            [[ $(readlink "$slots/$instance") == "$release" ]] || return 1
+            [[ -z $runtime || $(readlink "$runtime_slots/$instance") == "$runtime" ]] || return 1
+            ;;
+        inactive|failed)
+            ln -sfnT "$release" "$slots/$instance"
+            if [[ -n $runtime ]]; then
+                [[ -f $runtime/usr/local/bin/oxcrawl-worker ]] || return 1
+                install -d -m 0755 "$runtime_slots"
+                ln -sfnT "$runtime" "$runtime_slots/$instance"
+            fi
+            timeout 8 systemctl start "$unit"
+            ;;
+        *)
+            echo "Fetch slot $instance is still transitioning" >&2
+            return 1
+            ;;
+    esac
+    ready "$instance"
+}
+
+switch_admit() (
+    target=$1
+    mapfile -t gateways < /etc/oxcrawl/admit-gateway-probes
+    (( ${#gateways[@]} > 0 && ${#gateways[@]} <= 2 )) || exit 2
+    for gateway in "${gateways[@]}"; do
+        [[ $gateway =~ ^127\.0\.0\.1:[0-9]{1,5}$ ]] || exit 2
+        curl --noproxy '*' --silent --fail --max-time 1 "http://$gateway/internal/deploy/admit-slot" >/dev/null
+    done
+    previous=$(cat "$selector")
+    [[ $previous == ecs || $previous == blue || $previous == green ]] || exit 2
+    next=$(mktemp "$selector.XXXXXXXX")
+    trap 'rm -f "$next"' EXIT
+    update_selector() {
+        printf '%s\n' "$1" > "$next"
+        chmod 0644 "$next"
+        mv -T "$next" "$selector"
+    }
+    update_selector "$target"
+    for gateway in "${gateways[@]}"; do
+        deadline=$((SECONDS + 4))
+        while :; do
+            observed=$(curl --noproxy '*' --silent --fail --max-time 1 "http://$gateway/internal/deploy/admit-slot") || observed=
+            [[ $observed != "$target" ]] || break
+            if (( SECONDS >= deadline )); then
+                update_selector "$previous"
+                echo "Gateway $gateway did not acknowledge Admit slot; restored $previous" >&2
+                exit 1
+            fi
+            sleep .2
+        done
+    done
+)
+
+if [[ $# == 4 ]]; then
+    prefix="723743794130.dkr.ecr.ap-northeast-1.amazonaws.com/$repository@sha256:"
+    [[ $operation == switch && $artifact == "$prefix"* && ${artifact#"$prefix"} =~ ^[a-f0-9]{64}$ ]] || exit 2
+    for index in "${!lanes[@]}"; do
+        legacy=$(docker ps -q --filter "label=com.amazonaws.ecs.container-name=${lanes[index]}")
+        [[ $legacy =~ ^[a-f0-9]{12,64}$ ]]
+        [[ $(docker inspect --format '{{.Config.Image}}' "$legacy") == "$artifact" ]]
+        curl --noproxy '*' -fsS --max-time 2 "http://127.0.0.1:${ecs_ports[index]}/ready" >/dev/null
+    done
+    if [[ $template == oxcrawl-native-admit ]]; then
+        switch_admit ecs
+    fi
+    exit 0
+fi
+
+if [[ $template == oxcrawl-native-browser ]]; then
+    [[ $# == 6 && $6 =~ ^[a-f0-9]{64}$ ]] || exit 2
+else
+    [[ $# == 5 ]] || exit 2
+fi
+version=$5
+[[ $version =~ ^[A-Za-z0-9._+/-]{1,256}$ && $version != null ]] || exit 2
+digest=${artifact##*/}
+[[ $digest =~ ^[a-f0-9]{64}$ &&
+   $artifact == "s3://oxcrawl-native-release-723743794130-tokyo/core/$commit/$digest" ]] || exit 2
+
+release=/opt/oxcrawl/core/releases/$commit
+slots=/opt/oxcrawl/core/fetch-slots
+runtime_slots=/opt/oxcrawl/core/browser-slots
+runtime=
+if [[ $template == oxcrawl-native-browser ]]; then
+    runtime=/opt/oxcrawl/core/browser-runtime/$6
+fi
+other=blue
+[[ $slot != blue ]] || other=green
+
+case "$operation" in
+    prepare|switch|ensure)
+        [[ -x $release/oxcrawl-worker ]] || exit 1
+        printf '%s  %s\n' "$digest" "$release/oxcrawl-worker" | sha256sum --check --status
+        install -d -m 0755 "$slots"
+        for lane in "${lanes[@]}"; do
+            instance=$lane-$slot
+            start_slot "$instance"
+            if [[ $operation != prepare ]]; then
+                systemctl kill --kill-whom=main --signal=SIGUSR2 "$template@$instance.service"
+                if [[ $template == oxcrawl-native-admit ]]; then
+                    switch_admit "$slot"
+                fi
+                systemctl stop --no-block "$template@$lane-$other.service"
+            fi
+        done
+        ;;
+    discard)
+        [[ $template != oxcrawl-native-admit || $(cat "$selector") != "$slot" ]]
+        for lane in "${lanes[@]}"; do
+            systemctl stop --no-block "$template@$lane-$slot.service"
+        done
+        ;;
+    *) exit 2 ;;
+esac

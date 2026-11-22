@@ -379,18 +379,18 @@ pub async fn screen_public_url_diagnosed(url: &str) -> Result<(), crate::CrawlEr
     let addrs = resolve_name(host, port)
         .await
         .map_err(|message| CrawlError::Other(message).diagnosed(FailureCode::Dns))?;
-    let mut any = false;
-    for addr in addrs {
-        any = true;
-        if ip_is_blocked(addr.ip()) {
-            return Err(CrawlError::Other(format!("blocked address {}", addr.ip()))
-                .diagnosed(FailureCode::PolicyDenied));
-        }
+    screen_resolved_addresses(&addrs)
+}
+
+fn screen_resolved_addresses(addrs: &[SocketAddr]) -> Result<(), crate::CrawlError> {
+    use crate::{CrawlError, FailureCode};
+    if addrs.iter().all(|addr| ip_is_blocked(addr.ip())) {
+        return Err(CrawlError::Other("DNS returned no public address".into())
+            .diagnosed(FailureCode::DnsNoPublicAddress));
     }
-    if !any {
-        return Err(
-            CrawlError::Other("dns returned no addresses".into()).diagnosed(FailureCode::Dns)
-        );
+    if let Some(addr) = addrs.iter().find(|addr| ip_is_blocked(addr.ip())) {
+        return Err(CrawlError::Other(format!("blocked address {}", addr.ip()))
+            .diagnosed(FailureCode::PolicyDenied));
     }
     Ok(())
 }
@@ -537,6 +537,27 @@ pub fn socket_is_public(addr: SocketAddr) -> bool {
 mod tests {
     use super::*;
     use crate::model::LinkSet;
+
+    #[test]
+    fn dns_address_absence_is_separate_from_mixed_address_rejection() {
+        let private = "192.168.2.1:443".parse().unwrap();
+        let public = "1.1.1.1:443".parse().unwrap();
+        for answers in [&[][..], &[private][..]] {
+            assert_eq!(
+                screen_resolved_addresses(answers)
+                    .unwrap_err()
+                    .failure_code(),
+                crate::FailureCode::DnsNoPublicAddress,
+            );
+        }
+        assert_eq!(
+            screen_resolved_addresses(&[public, private])
+                .unwrap_err()
+                .failure_code(),
+            crate::FailureCode::PolicyDenied,
+        );
+        assert!(screen_resolved_addresses(&[public]).is_ok());
+    }
 
     #[test]
     fn card_truncates_and_keeps_title() {

@@ -118,8 +118,30 @@ def desired_task(task, service, image, io_policy=None, storage=None, expected_ma
         for c in result['containerDefinitions']:
             configured = {entry['name']: entry['value'] for entry in c.get('environment', [])}
             secret_names = {entry['name'] for entry in c.get('secrets', [])}
-            if not any(configured.get(key) or key in secret_names for key in ['OXCRAWL_S3_BUCKET', 'CRAWL4RS_S3_BUCKET']):
+            def setting(suffix):
+                return configured.get('OXCRAWL_' + suffix, configured.get('CRAWL4RS_' + suffix))
+
+            region = configured.get('OXCRAWL_CLUSTER_REGION')
+            partitions = setting('PARTITIONS')
+            protected = {'OXCRAWL_CLUSTER_REGION', 'OXCRAWL_PARTITIONS', 'CRAWL4RS_PARTITIONS'}
+            if (region not in {'ap-northeast-1', 'ap-southeast-1'}
+                    or partitions not in {None, '256'}
+                    or secret_names.intersection(protected) or setting('S3_REGION') != region):
+                raise ValueError(f"{c['name']} requires an existing explicit 256-partition regional contract and matching S3 region")
+            if not setting('S3_BUCKET') and not secret_names.intersection({'OXCRAWL_S3_BUCKET', 'CRAWL4RS_S3_BUCKET'}):
                 raise ValueError('Production worker requires regional S3 before replacing healthy tasks')
+            if not setting('TIKV_PD') and not secret_names.intersection({'OXCRAWL_TIKV_PD', 'CRAWL4RS_TIKV_PD'}):
+                raise ValueError(f"{c['name']} requires the regional TiKV PD endpoints")
+            process = setting('ROLE')
+            if process not in {'admit', 'fetch'}:
+                raise ValueError(f"{c['name']} requires an explicit admit or fetch role")
+            if process == 'fetch':
+                if setting('WORKER_ROLE') not in {'http', 'browser'}:
+                    raise ValueError(f"{c['name']} requires an explicit HTTP or browser fetch lane")
+                rate = setting('ORIGIN_RPS_MILLI') or ''
+                if (not re.fullmatch(r'[0-9]{1,4}', rate) or not 1 <= int(rate) <= 1000
+                        or setting('ORIGIN_BURST') not in {None, '2'}):
+                    raise ValueError(f"{c['name']} requires the shared regional origin allocation")
         if not result.get('taskRoleArn'):
             raise ValueError('Production worker requires an S3 task role before replacing healthy tasks')
     return result

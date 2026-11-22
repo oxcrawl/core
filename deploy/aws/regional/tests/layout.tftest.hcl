@@ -532,3 +532,28 @@ run "reject_cross_region_data_encryption_keys" {
   }
   expect_failures = [aws_security_group.quorum[0], aws_db_instance.gateway[0]]
 }
+
+run "tokyo_only_preserves_existing_origin_allocation" {
+  command = plan
+  variables {
+    release_verified = true
+    deployment_scope = "tokyo-only"
+    regional_rps     = 1
+  }
+  assert {
+    condition = alltrue([for lane in ["http", "browser"] :
+      contains(jsondecode(aws_ecs_task_definition.worker[lane].container_definitions)[0].environment,
+      { name = "OXCRAWL_ORIGIN_RPS_MILLI", value = "1000" })
+    ])
+    error_message = "Tokyo-only cutover must retain the current 1000 milli-RPS allocation."
+  }
+}
+
+run "reject_unsplit_dual_region_budget" {
+  command = plan
+  variables {
+    release_verified = true
+    regional_rps     = 1
+  }
+  expect_failures = [aws_ecs_cluster.regional]
+}
