@@ -1,0 +1,23 @@
+[Unit]
+Description=Oxcrawl native Fetch slot %i
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+DynamicUser=yes
+EnvironmentFile=/etc/oxcrawl/native-fetch/%i.env
+ExecStart=/usr/bin/env OXCRAWL_ROLE=fetch OXCRAWL_FETCH_STANDBY=1 /opt/oxcrawl/core/fetch-slots/%i/oxcrawl-worker serve --bind ${OXCRAWL_SLOT_BIND}
+RuntimeDirectory=oxcrawl-fetch-%i
+WorkingDirectory=/run/oxcrawl-fetch-%i
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+NoNewPrivileges=yes
+LimitMEMLOCK=8M
+LimitNOFILE=65536
+KillMode=mixed
+TimeoutStopSec=45s
+# Automatic restart would bring the active slot back in standby without a
+# controller decision. The release controller owns activation and recovery.
+Restart=no

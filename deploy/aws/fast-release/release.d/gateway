@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+set -euo pipefail
+[[ $# == 4 || $# == 5 ]] || exit 2
+operation=$1 slot=$2 artifact=$3 commit=$4
+[[ $commit =~ ^[a-f0-9]{40}$ ]] || exit 2
+selector=/var/lib/oxcrawl-routing/gateway-slot
+
+select_gateway() (
+    next=$(mktemp "$selector.XXXXXXXX")
+    trap 'rm -f "$next"' EXIT
+    printf '%s\n' "$1" > "$next"
+    chmod 0644 "$next"
+    mv -T "$next" "$selector"
+)
+
+if [[ $# == 4 ]]; then
+    [[ $operation == switch &&
+       $artifact =~ ^123456789012[.]dkr[.]ecr[.]ap-northeast-1[.]amazonaws[.]com/crawl4rs-gateway@sha256:[a-f0-9]{64}$ ]] || exit 2
+    legacy=$(docker ps -q --filter label=com.amazonaws.ecs.container-name=gateway)
+    [[ $legacy =~ ^[a-f0-9]{12,64}$ ]]
+    [[ $(docker inspect --format '{{.Config.Image}}' "$legacy") == "$artifact" ]]
+    curl --noproxy '*' -fsS --max-time 2 http://127.0.0.1:8080/ready >/dev/null
+    select_gateway ecs
+    exit
+fi
+
+version=$5
+[[ $version =~ ^[A-Za-z0-9._+/-]{1,256}$ && $version != null ]] || exit 2
+case "$slot" in blue) port=18081 ;; green) port=18082 ;; *) exit 2 ;; esac
+bundle=${artifact##*/}
+digest=${bundle%.tar.gz}
+[[ $digest =~ ^[a-f0-9]{64}$ &&
+   $artifact == "s3://oxcrawl-native-release-123456789012-tokyo/gateway/$commit/$digest.tar.gz" ]] || exit 2
+
+unit="oxcrawl-native-gateway@$slot.service"
+root=/opt/oxcrawl/gateway
+release="$root/releases/$commit"
+
+case "$operation" in
+    prepare|switch)
+        envfile="/etc/oxcrawl/native-gateway/$slot.env"
+        [[ $(sed -n 's/^OXCRAWL_SLOT_BIND=//p' "$envfile") == "127.0.0.1:$port" ]]
+        [[ $(sed -n 's/^OXCRAWL_RELEASE_COMMIT=//p' "$envfile") == "$commit" ]]
+        [[ $(cat "$release/bundle.sha256") == "$digest" ]]
+        binary=$(cat "$release/binary.sha256")
+        [[ $binary =~ ^[a-f0-9]{64}$ ]]
+        printf '%s  %s\n' "$binary" "$release/crawl4rs-gateway" | sha256sum --check --status
+        install -d -m 0755 "$root/slots"
+        case "$(systemctl show "$unit" --property=ActiveState --value)" in
+            active|activating) [[ $(readlink "$root/slots/$slot") == "$release" ]] ;;
+            inactive|failed)
+                ln -sfnT "$release" "$root/slots/$slot"
+                timeout 8 systemctl start "$unit"
+                ;;
+            *) exit 1 ;;
+        esac
+        deadline=$((SECONDS + 8))
+        until curl --noproxy '*' -fsS --max-time 1 "http://127.0.0.1:$port/ready" >/dev/null 2>&1; do
+            (( SECONDS < deadline )) || exit 1
+            sleep .2
+        done
+        actual=$(curl --noproxy '*' -fsS --max-time 1 -o /dev/null -w '%header{x-oxcrawl-release}' "http://127.0.0.1:$port/health")
+        [[ $actual == "$commit" ]]
+        if [[ $operation == switch ]]; then
+            systemctl kill --kill-whom=main --signal=SIGUSR2 "$unit"
+            select_gateway "$slot"
+        fi
+        ;;
+    discard)
+        [[ $(cat "$selector") != "$slot" ]]
+        systemctl stop --no-block "$unit"
+        ;;
+    *) exit 2 ;;
+esac

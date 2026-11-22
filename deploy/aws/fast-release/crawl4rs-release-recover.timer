@@ -1,0 +1,10 @@
+[Unit]
+Description=Check for an expired Crawl4rs release
+
+[Timer]
+OnBootSec=2s
+OnUnitInactiveSec=2s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

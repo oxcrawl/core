@@ -19,6 +19,8 @@ pinned Gateway, Web, HTTP and Browser digests. The included topology test
 shows all required object fields. Use the actual ACM names and item values
 for both regions when creating a deployment plan.
 
+For an initial Tokyo-only deployment, use the [Tokyo cutover plan](TOKYO-CUTOVER.md).
+
 ## Provision and rehearse
 
 1. Record the existing Tokyo task definitions, PD member and TiKV store

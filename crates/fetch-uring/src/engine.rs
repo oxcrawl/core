@@ -579,6 +579,66 @@ impl UringEngine {
     }
 }
 
+// A 503 from the regional signer arrives before any bytes can go to the target.
+async fn prepare_http_signature(
+    context: &crawl4rs_core::request_signing::SigningContext,
+    request: &FetchRequest,
+    url: &Url,
+    deadline: tokio::time::Instant,
+) -> Result<FetchRequest, CrawlError> {
+    const RETRY_DELAY: Duration = Duration::from_secs(1);
+    let mut retry = false;
+    loop {
+        request.approval_remaining()?;
+        match tokio::time::timeout_at(deadline, context.prepare(request.clone())).await {
+            Ok(Err(CrawlError::SignerUnavailable)) if !retry => {
+                let next = tokio::time::Instant::now() + RETRY_DELAY;
+                if next >= deadline {
+                    return Err(CrawlError::SignerUnavailable);
+                }
+                tokio::time::sleep_until(next).await;
+                // Recheck publisher pacing after waiting for the signer.
+                request.approval_remaining()?;
+                acquire_http_origin(request, url, deadline).await?;
+                // prepare generates a fresh nonce and request identifier.
+                tracing::info!(
+                    event = "signing_retry_started",
+                    stage = "signing",
+                    reason = "signer_unavailable",
+                    "retrying authorization before HTTP dispatch"
+                );
+                retry = true;
+            }
+            Ok(prepared) => return prepared,
+            Err(_) => {
+                return Err(
+                    CrawlError::Signing("regional signer deadline exceeded".into())
+                        .diagnosed(crawl4rs_core::FailureCode::SignerUnavailable),
+                );
+            }
+        }
+    }
+}
+
+async fn acquire_http_origin(
+    req: &FetchRequest,
+    url: &Url,
+    deadline: tokio::time::Instant,
+) -> Result<(), CrawlError> {
+    if let Some(budget) = &req.origin_budget {
+        budget
+            .limiter
+            .acquire_until(
+                &url.origin().ascii_serialization(),
+                budget.min_spacing,
+                budget.lease.clone(),
+                deadline,
+            )
+            .await?;
+    }
+    Ok(())
+}
+
 impl UringEngine {
     async fn roundtrip(
         &self,
@@ -590,28 +650,19 @@ impl UringEngine {
         let timeout =
             approval_remaining.map_or(req.timeout, |remaining| req.timeout.min(remaining));
         let deadline = tokio::time::Instant::now() + timeout;
-        if let Some(budget) = &req.origin_budget {
-            budget
-                .limiter
-                .acquire_until(
-                    &url.origin().ascii_serialization(),
-                    budget.min_spacing,
-                    budget.lease.clone(),
-                    deadline,
-                )
-                .await
-                .map_err(|error| {
-                    if error.failure_code() == FailureCode::Deadline
-                        && approval_remaining.is_some_and(|remaining| remaining <= req.timeout)
-                    {
-                        CrawlError::PolicyDenied(
-                            "regional origin wait exceeds source approval deadline".into(),
-                        )
-                    } else {
-                        error
-                    }
-                })?;
-        }
+        acquire_http_origin(req, &url, deadline)
+            .await
+            .map_err(|error| {
+                if error.failure_code() == FailureCode::Deadline
+                    && approval_remaining.is_some_and(|remaining| remaining <= req.timeout)
+                {
+                    CrawlError::PolicyDenied(
+                        "regional origin wait exceeds source approval deadline".into(),
+                    )
+                } else {
+                    error
+                }
+            })?;
         // Signer RPCs use the same ring. Never hold a ring permit while awaiting a signer:
         // otherwise a full set of signed requests would deadlock its own signer RPCs.
         let _signing_permit = if req.signing.is_some() {
@@ -628,7 +679,7 @@ impl UringEngine {
         // Sign a fresh copy per round trip; redirect state never carries old signature headers.
         let prepared;
         let req = if let Some(context) = &req.signing {
-            prepared = context.prepare(req.clone()).await?;
+            prepared = prepare_http_signature(context, req, &url, deadline).await?;
             &prepared
         } else {
             req
@@ -3070,3 +3121,122 @@ mod selected_buffer_tests {
 #[cfg(test)]
 #[path = "completion_tests.rs"]
 mod completion_tests;
+
+#[cfg(test)]
+mod signer_retry_tests {
+    use super::*;
+    use crawl4rs_core::request_signing::{
+        Ed25519Signer, RequestAudit, RequestAuthorization, RequestSigner, SigningContext,
+        SigningLease,
+    };
+    use crawl4rs_core::web_bot_auth::SignatureBundle;
+    use std::sync::{Arc, Mutex};
+
+    struct Signer {
+        key: Arc<Ed25519Signer>,
+        failures: usize,
+        bases: Mutex<Vec<Vec<u8>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl RequestSigner for Signer {
+        fn key_id(&self) -> &str {
+            self.key.key_id()
+        }
+        fn identity(&self) -> &str {
+            self.key.identity()
+        }
+        fn public_key(&self) -> &[u8] {
+            self.key.public_key()
+        }
+
+        async fn sign(&self, base: Vec<u8>) -> Result<Vec<u8>, CrawlError> {
+            self.key.sign(base).await
+        }
+
+        async fn sign_bundle(
+            &self,
+            base: Vec<u8>,
+            lease: Option<SigningLease>,
+        ) -> Result<SignatureBundle, CrawlError> {
+            let attempt = {
+                let mut bases = self.bases.lock().unwrap();
+                bases.push(base.clone());
+                bases.len()
+            };
+            if attempt <= self.failures {
+                Err(CrawlError::SignerUnavailable)
+            } else {
+                self.key.sign_bundle(base, lease).await
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct Audit(Mutex<Vec<RequestAuthorization>>);
+
+    #[async_trait::async_trait]
+    impl RequestAudit for Audit {
+        async fn authorize(&self, record: RequestAuthorization) -> Result<(), CrawlError> {
+            self.0.lock().unwrap().push(record);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn signer_503_retries_with_fresh_authorization_inside_the_deadline() {
+        let url = Url::parse("https://example.com/fixture").unwrap();
+        let request = FetchRequest {
+            url: url.to_string(),
+            ..Default::default()
+        };
+        for (failures, timeout, attempts, success) in [
+            (1, Duration::from_secs(5), 2, true),
+            (2, Duration::from_secs(5), 2, false),
+            (1, Duration::from_millis(500), 1, false),
+        ] {
+            let signer = Arc::new(Signer {
+                key: Arc::new(
+                    Ed25519Signer::from_seed(
+                        &[9; 32],
+                        "fixture".into(),
+                        "https://crawler.example/".into(),
+                    )
+                    .unwrap(),
+                ),
+                failures,
+                bases: Mutex::new(Vec::new()),
+            });
+            let audit = Arc::new(Audit::default());
+            let context = SigningContext {
+                signer: signer.clone(),
+                audit: audit.clone(),
+            };
+            let result = prepare_http_signature(
+                &context,
+                &request,
+                &url,
+                tokio::time::Instant::now() + timeout,
+            )
+            .await;
+            assert_eq!(result.is_ok(), success);
+            if let Err(error) = result {
+                assert!(matches!(error, CrawlError::SignerUnavailable));
+            }
+            let bases = signer.bases.lock().unwrap();
+            assert_eq!(bases.len(), attempts);
+            if attempts == 2 {
+                let identity = |base: &[u8]| {
+                    std::str::from_utf8(base)
+                        .unwrap()
+                        .lines()
+                        .find(|line| line.starts_with("\"oxcrawl-request-id\":"))
+                        .unwrap()
+                        .to_owned()
+                };
+                assert_ne!(identity(&bases[0]), identity(&bases[1]));
+            }
+            assert_eq!(audit.0.lock().unwrap().len(), usize::from(success));
+        }
+    }
+}

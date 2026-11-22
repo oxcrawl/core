@@ -82,8 +82,9 @@ reservation/crawl/lot identifiers and the monthly/purchased split stay private.
 An independent `bot` companion covers those same method, full target URI, digest,
 request identity and billing components, plus `@authority` and `signature-agent`.
 It uses tag `web-bot-auth` and the Ed25519 JWK thumbprint as key ID. The two
-signatures share RFC 9421 dictionary headers; neither overwrites the other. The
-isolated broker's `/v1/sign-v3` verifies the allocation and lease, creates both
+signatures share RFC 9421 dictionary headers. The companion also covers v1 and
+v2 requests. The isolated broker's `/v1/sign-v3` verifies the allocation and
+lease, creates both
 signatures, and persists one durable audit record before returning the bundle.
 Neither signature authorizes payment before effective content completion.
 
@@ -98,7 +99,7 @@ existing private signer transport remains on the ring. Cloudflare registration
 and real-provider interoperability are deployment prerequisites, not implied by
 unit tests or by publishing these source routes.
 
-Two signatures now require two KMS Sign calls per v3 network authorization. Measure
+The bundle requires two KMS Sign calls per regional network authorization. Measure
 that cost, KMS quotas, S3/TiKV amplification and TSA backlog before increasing
 capacity. The current TSA batch bounds and existing owned I/O debt are unchanged.
 

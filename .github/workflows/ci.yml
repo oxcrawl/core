@@ -42,6 +42,7 @@ jobs:
         run: |
           python3 .github/scripts/test-rollout-optimization.py
           python3 .github/scripts/test-independent-rollout.py
+          python3 deploy/aws/fast-release/test_fast_release.py
           python3 deploy/aws/independent/test_topology.py
           python3 deploy/aws/independent/test_web_assets.py
           python3 -m unittest discover -s deploy/aws/security -p 'test_*.py'
@@ -163,9 +164,14 @@ jobs:
           terraform_wrapper: false
       - name: Validate regional service and routing plans with mocked AWS
         run: |
+          export TF_PLUGIN_CACHE_DIR="$RUNNER_TEMP/terraform-provider-cache"
+          mkdir -p "$TF_PLUGIN_CACHE_DIR"
           terraform -chdir=deploy/aws/regional init -backend=false -lockfile=readonly
           terraform -chdir=deploy/aws/regional validate
           terraform -chdir=deploy/aws/regional test
           terraform -chdir=deploy/aws/global-routing init -backend=false -lockfile=readonly
           terraform -chdir=deploy/aws/global-routing validate
           terraform -chdir=deploy/aws/global-routing test
+          terraform -chdir=deploy/aws/peer-network init -backend=false -lockfile=readonly
+          terraform -chdir=deploy/aws/peer-network validate
+          terraform -chdir=deploy/aws/peer-network test
