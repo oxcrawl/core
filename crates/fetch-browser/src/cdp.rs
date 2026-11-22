@@ -1246,6 +1246,7 @@ async fn read_cdp(socket: &mut PolicySocket) -> Result<Value, CrawlError> {
                                 | CrawlError::RobotsUnavailable(_)
                                 | CrawlError::AccessRestricted(_)
                                 | CrawlError::Signing(_)
+                                | CrawlError::SignerUnavailable
                                 | CrawlError::OriginBudgetUnavailable
                                 | CrawlError::OriginWaitDeadline(_)
                         );
@@ -1268,7 +1269,7 @@ async fn read_cdp(socket: &mut PolicySocket) -> Result<Value, CrawlError> {
                                 CrawlError::RobotsDenied(reason) => CrawlError::RobotsDenied(format!("{reason}; {resource}")),
                                 CrawlError::RobotsUnavailable(reason) => CrawlError::RobotsUnavailable(format!("{reason}; {resource}")),
                                 CrawlError::PolicyDenied(reason) => CrawlError::PolicyDenied(format!("{reason}; {resource}")),
-                                timeout @ CrawlError::OriginWaitDeadline(_) => timeout,
+                                typed @ (CrawlError::OriginWaitDeadline(_) | CrawlError::SignerUnavailable) => typed,
                                 other @ CrawlError::Diagnosed { .. } => {
                                     CrawlError::Other(format!("{other}; {resource}")).diagnosed(other.failure_code())
                                 }

@@ -39,6 +39,7 @@ failure_codes! {
     Dns => ("dns_failure", "dns"),
     Connect => ("connection_failure", "connection"),
     Tls => ("tls_failure", "tls"),
+    SignerUnavailable => ("signer_unavailable", "signing"),
     HttpProtocol => ("http_protocol_failure", "http"),
     HttpStatus => ("http_status", "http"),
     Redirect => ("redirect_failure", "http"),
@@ -87,6 +88,8 @@ pub enum CrawlError {
     Transient(String),
     #[error("signing: {0}")]
     Signing(String),
+    #[error("regional signer returned HTTP 503")]
+    SignerUnavailable,
     #[error("regional origin budget temporarily unavailable")]
     OriginBudgetUnavailable,
     #[error("{0}")]
@@ -122,6 +125,7 @@ impl CrawlError {
             Self::Diagnosed { code, .. } => *code,
             Self::PolicyDenied(_) => FailureCode::PolicyDenied,
             Self::OriginWaitDeadline(_) => FailureCode::Deadline,
+            Self::SignerUnavailable => FailureCode::SignerUnavailable,
             Self::AccessRestricted(_) => FailureCode::AccessRestricted,
             Self::InvalidUrl(_) => FailureCode::InvalidUrl,
             Self::Tls(_) => FailureCode::Tls,
