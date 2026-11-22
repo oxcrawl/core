@@ -366,6 +366,10 @@ impl Pipeline {
                     r.status_code = Some(403);
                     return r;
                 }
+                Err(e) if e.failure_code() == FailureCode::SignerUnavailable => {
+                    record_failure(cfg, FailureCode::SignerUnavailable);
+                    return CrawlResult::failure(url, e.to_string());
+                }
                 Err(e) => {
                     record_failure(cfg, FailureCode::RobotsUnavailable);
                     let mut r = CrawlResult::failure(

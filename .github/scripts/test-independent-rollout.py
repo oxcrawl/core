@@ -37,7 +37,12 @@ class IndependentRolloutTest(unittest.TestCase):
         task['family'] = 'crawl4rs-worker'
         task['containerDefinitions'] = [
             {'name': name, 'image': IMAGE, 'environment': [
-                {'name': 'KEEP', 'value': 'yes'}, {'name': 'OXCRAWL_IO_POLICY', 'value': 'strict'}]}
+                {'name': 'KEEP', 'value': 'yes'}, {'name': 'OXCRAWL_IO_POLICY', 'value': 'strict'},
+                {'name': 'OXCRAWL_CLUSTER_REGION', 'value': 'ap-northeast-1'},
+                {'name': 'OXCRAWL_TIKV_PD', 'value': 'pd:2379'},
+                {'name': 'OXCRAWL_ROLE', 'value': 'admit' if name == 'admit' else 'fetch'},
+                {'name': 'OXCRAWL_WORKER_ROLE', 'value': 'http'},
+                {'name': 'OXCRAWL_ORIGIN_RPS_MILLI', 'value': '500'}]}
             for name in ['admit', 'fetch-0', 'fetch-1']]
         storage = {'bucket': 'results', 'region': 'ap-northeast-1', 'task_role_arn': 'arn:aws:iam::123456789012:role/worker'}
         with self.assertRaises(ValueError):
@@ -45,15 +50,79 @@ class IndependentRolloutTest(unittest.TestCase):
         desired = roll.desired_task(task, 'crawl4rs-worker', IMAGE, 'migration', storage)
         self.assertEqual(desired['taskRoleArn'], storage['task_role_arn'])
         for container in desired['containerDefinitions']:
-            self.assertEqual(container['environment'], [
-                {'name': 'KEEP', 'value': 'yes'}, {'name': 'OXCRAWL_IO_POLICY', 'value': 'migration'},
-                {'name': 'OXCRAWL_S3_BUCKET', 'value': 'results'}, {'name': 'OXCRAWL_S3_REGION', 'value': 'ap-northeast-1'}])
+            settings = {entry['name']: entry['value'] for entry in container['environment']}
+            self.assertEqual(settings['KEEP'], 'yes')
+            self.assertEqual(settings['OXCRAWL_IO_POLICY'], 'migration')
+            self.assertEqual(settings['OXCRAWL_S3_BUCKET'], 'results')
+            self.assertEqual(settings['OXCRAWL_S3_REGION'], 'ap-northeast-1')
         self.assertEqual(task['containerDefinitions'][0]['environment'][1]['value'], 'strict')
         self.assertEqual(roll.desired_task(task, 'crawl4rs-worker', IMAGE)['containerDefinitions'], task['containerDefinitions'])
         with self.assertRaises(ValueError):
             roll.desired_task(self.task(), 'crawl4rs-web', IMAGE, 'migration')
         with self.assertRaises(ValueError):
             roll.desired_task(task, 'crawl4rs-worker', IMAGE, 'auto')
+
+    def test_strict_rollout_requires_existing_regional_configuration(self):
+        task = self.task()
+        task['family'] = 'crawl4rs-browser'
+        container = task['containerDefinitions'][0]
+        container['name'] = 'browser'
+        container['environment'] = [
+            {'name': 'OXCRAWL_ROLE', 'value': 'fetch'},
+            {'name': 'OXCRAWL_WORKER_ROLE', 'value': 'browser'},
+            {'name': 'OXCRAWL_TIKV_PD', 'value': 'pd:2379'},
+            {'name': 'OXCRAWL_ORIGIN_RPS_MILLI', 'value': '500'},
+            {'name': 'AWS_REGION', 'value': 'ap-northeast-1'},
+            {'name': 'CRAWL4RS_PARTITIONS', 'value': '256'},
+            {'name': 'OXCRAWL_IO_POLICY', 'value': 'migration'},
+        ]
+        storage = {'bucket': 'results', 'region': 'ap-northeast-1', 'task_role_arn': 'arn:aws:iam::123456789012:role/worker'}
+        with self.assertRaisesRegex(ValueError, 'existing explicit 256-partition regional contract'):
+            roll.desired_task(task, 'crawl4rs-browser', IMAGE, 'strict', storage)
+        container['environment'].append({'name': 'OXCRAWL_CLUSTER_REGION', 'value': 'ap-northeast-1'})
+        desired = roll.desired_task(task, 'crawl4rs-browser', IMAGE, 'strict', storage)
+        env = {entry['name']: entry['value'] for entry in desired['containerDefinitions'][0]['environment']}
+        self.assertEqual(env['OXCRAWL_IO_POLICY'], 'strict')
+        self.assertEqual(env['OXCRAWL_CLUSTER_REGION'], 'ap-northeast-1')
+
+    def test_core_image_rollout_preserves_the_expected_pinned_manifest(self):
+        secret = 'arn:aws:secretsmanager:ap-northeast-1:123456789012:secret:manifest-abc123'
+        pinned = secret + ':::' + 'a' * 32
+        for service in ('crawl4rs-worker', 'crawl4rs-browser'):
+            with self.subTest(service=service):
+                task = {'family': service, 'containerDefinitions': [
+                    {'name': name, 'image': 'previous', 'environment': [
+                        {'name': 'OXCRAWL_CLUSTER_REGION', 'value': 'ap-northeast-1'},
+                        {'name': roll.MANIFEST_REQUIRED, 'value': '1'},
+                        {'name': roll.FINGERPRINT, 'value': FINGERPRINT},
+                    ], 'secrets': [{'name': roll.MANIFEST, 'valueFrom': pinned}]}
+                    for name in sorted(roll.TARGETS[service])
+                ]}
+                desired = roll.desired_task(task, service, IMAGE, expected_manifest=pinned)
+                for current, updated in zip(task['containerDefinitions'], desired['containerDefinitions']):
+                    self.assertEqual(updated['image'], IMAGE)
+                    self.assertEqual(current['environment'], updated['environment'])
+                    self.assertEqual(current['secrets'], updated['secrets'])
+
+                entry = task['containerDefinitions'][0]['secrets'][0]
+                for invalid in [secret, secret + '::AWSCURRENT:',
+                                pinned.replace('ap-northeast-1', 'ap-southeast-1')]:
+                    with self.subTest(invalid=invalid):
+                        entry['valueFrom'] = invalid
+                        with self.assertRaisesRegex(ValueError, 'same-region pinned'):
+                            roll.desired_task(task, service, IMAGE)
+                entry['valueFrom'] = secret + ':::' + 'b' * 32
+                with self.assertRaisesRegex(ValueError, 'differs from'):
+                    roll.desired_task(task, service, IMAGE, expected_manifest=pinned)
+                if service == 'crawl4rs-worker':
+                    with self.assertRaisesRegex(ValueError, 'must use the same'):
+                        roll.desired_task(task, service, IMAGE)
+                for container in task['containerDefinitions']:
+                    del container['environment'][1:]
+                    container['secrets'].clear()
+                roll.desired_task(task, service, IMAGE)
+                with self.assertRaisesRegex(ValueError, 'same-region pinned'):
+                    roll.desired_task(task, service, IMAGE, expected_manifest=pinned)
 
     def test_unchanged_release_does_not_register_or_restart(self):
         calls = []

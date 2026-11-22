@@ -385,10 +385,8 @@ pub async fn screen_public_url_diagnosed(url: &str) -> Result<(), crate::CrawlEr
 fn screen_resolved_addresses(addrs: &[SocketAddr]) -> Result<(), crate::CrawlError> {
     use crate::{CrawlError, FailureCode};
     if addrs.iter().all(|addr| ip_is_blocked(addr.ip())) {
-        return Err(
-            CrawlError::Other("DNS returned no public address".into())
-                .diagnosed(FailureCode::DnsNoPublicAddress)
-        );
+        return Err(CrawlError::Other("DNS returned no public address".into())
+            .diagnosed(FailureCode::DnsNoPublicAddress));
     }
     if let Some(addr) = addrs.iter().find(|addr| ip_is_blocked(addr.ip())) {
         return Err(CrawlError::Other(format!("blocked address {}", addr.ip()))
@@ -546,12 +544,16 @@ mod tests {
         let public = "1.1.1.1:443".parse().unwrap();
         for answers in [&[][..], &[private][..]] {
             assert_eq!(
-                screen_resolved_addresses(answers).unwrap_err().failure_code(),
+                screen_resolved_addresses(answers)
+                    .unwrap_err()
+                    .failure_code(),
                 crate::FailureCode::DnsNoPublicAddress,
             );
         }
         assert_eq!(
-            screen_resolved_addresses(&[public, private]).unwrap_err().failure_code(),
+            screen_resolved_addresses(&[public, private])
+                .unwrap_err()
+                .failure_code(),
             crate::FailureCode::PolicyDenied,
         );
         assert!(screen_resolved_addresses(&[public]).is_ok());

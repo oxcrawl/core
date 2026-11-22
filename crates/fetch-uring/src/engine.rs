@@ -589,6 +589,7 @@ async fn prepare_http_signature(
     const RETRY_DELAY: Duration = Duration::from_secs(1);
     let mut retry = false;
     loop {
+        request.approval_remaining()?;
         match tokio::time::timeout_at(deadline, context.prepare(request.clone())).await {
             Ok(Err(CrawlError::SignerUnavailable)) if !retry => {
                 let next = tokio::time::Instant::now() + RETRY_DELAY;
@@ -649,17 +650,19 @@ impl UringEngine {
         let timeout =
             approval_remaining.map_or(req.timeout, |remaining| req.timeout.min(remaining));
         let deadline = tokio::time::Instant::now() + timeout;
-        acquire_http_origin(req, &url, deadline).await.map_err(|error| {
-            if error.failure_code() == FailureCode::Deadline
-                && approval_remaining.is_some_and(|remaining| remaining <= req.timeout)
-            {
-                CrawlError::PolicyDenied(
-                    "regional origin wait exceeds source approval deadline".into(),
-                )
-            } else {
-                error
-            }
-        })?;
+        acquire_http_origin(req, &url, deadline)
+            .await
+            .map_err(|error| {
+                if error.failure_code() == FailureCode::Deadline
+                    && approval_remaining.is_some_and(|remaining| remaining <= req.timeout)
+                {
+                    CrawlError::PolicyDenied(
+                        "regional origin wait exceeds source approval deadline".into(),
+                    )
+                } else {
+                    error
+                }
+            })?;
         // Signer RPCs use the same ring. Never hold a ring permit while awaiting a signer:
         // otherwise a full set of signed requests would deadlock its own signer RPCs.
         let _signing_permit = if req.signing.is_some() {
@@ -3124,7 +3127,9 @@ mod signer_retry_tests {
     use super::*;
     use crawl4rs_core::request_signing::{
         Ed25519Signer, RequestAudit, RequestAuthorization, RequestSigner, SigningContext,
+        SigningLease,
     };
+    use crawl4rs_core::web_bot_auth::SignatureBundle;
     use std::sync::{Arc, Mutex};
 
     struct Signer {
@@ -3146,6 +3151,14 @@ mod signer_retry_tests {
         }
 
         async fn sign(&self, base: Vec<u8>) -> Result<Vec<u8>, CrawlError> {
+            self.key.sign(base).await
+        }
+
+        async fn sign_bundle(
+            &self,
+            base: Vec<u8>,
+            lease: Option<SigningLease>,
+        ) -> Result<SignatureBundle, CrawlError> {
             let attempt = {
                 let mut bases = self.bases.lock().unwrap();
                 bases.push(base.clone());
@@ -3154,7 +3167,7 @@ mod signer_retry_tests {
             if attempt <= self.failures {
                 Err(CrawlError::SignerUnavailable)
             } else {
-                self.key.sign(base).await
+                self.key.sign_bundle(base, lease).await
             }
         }
     }

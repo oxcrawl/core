@@ -169,3 +169,6 @@ jobs:
           terraform -chdir=deploy/aws/global-routing init -backend=false -lockfile=readonly
           terraform -chdir=deploy/aws/global-routing validate
           terraform -chdir=deploy/aws/global-routing test
+          terraform -chdir=deploy/aws/peer-network init -backend=false -lockfile=readonly
+          terraform -chdir=deploy/aws/peer-network validate
+          terraform -chdir=deploy/aws/peer-network test
