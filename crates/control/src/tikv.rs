@@ -1314,7 +1314,10 @@ impl JobStore for TikvStore {
             if origin.len() > 512
                 || url::Url::parse(&origin)
                     .ok()
-                    .filter(|u| u.scheme() == "https" && u.origin().ascii_serialization() == origin)
+                    .filter(|u| {
+                        matches!(u.scheme(), "http" | "https")
+                            && u.origin().ascii_serialization() == origin
+                    })
                     .is_none()
             {
                 return Err(ControlError::msg("invalid request authorization origin"));
@@ -3318,6 +3321,10 @@ mod tests {
             parse_public_record_query("https://example.com/").unwrap(),
             PublicRecordQuery::Origin(origin) if origin == "https://example.com"
         ));
+        assert!(matches!(
+            parse_public_record_query("http://example.com/").unwrap(),
+            PublicRecordQuery::Origin(origin) if origin == "http://example.com"
+        ));
         let id = "ab".repeat(32);
         assert!(matches!(
             parse_public_record_query(&id.to_ascii_uppercase()).unwrap(),
@@ -3532,18 +3539,18 @@ fn archive_origin_query(raw: &str) -> Option<String> {
     if raw.is_empty()
         || raw.len() > 2048
         || raw.contains('@')
-        || raw.contains("://") && !raw.starts_with("https://")
+        || raw.contains("://") && !raw.starts_with("http://") && !raw.starts_with("https://")
     {
         return None;
     }
-    let candidate = if raw.starts_with("https://") {
+    let candidate = if raw.starts_with("http://") || raw.starts_with("https://") {
         raw.to_string()
     } else {
         format!("https://{raw}")
     };
     let url = url::Url::parse(&candidate).ok()?;
     let host = url.host_str()?;
-    if url.scheme() != "https"
+    if !matches!(url.scheme(), "http" | "https")
         || !url.username().is_empty()
         || url.password().is_some()
         || (!host.contains('.') && host.parse::<std::net::IpAddr>().is_err())
@@ -3562,7 +3569,7 @@ fn archive_entry(
 ) -> Option<serde_json::Value> {
     if crawled_at == 0
         || origin.len() > 512
-        || !origin.starts_with("https://")
+        || !(origin.starts_with("http://") || origin.starts_with("https://"))
         || !url.starts_with(origin)
         || url.len() > 2048
         || url.contains('#')
@@ -3590,7 +3597,7 @@ fn project_archive_entry(value: &serde_json::Value, now: u64) -> Option<serde_js
     let crawled_at = value.get("crawled_at")?.as_u64()?;
     if crawled_at == 0
         || origin.len() > 512
-        || !origin.starts_with("https://")
+        || !(origin.starts_with("http://") || origin.starts_with("https://"))
         || crawled_at.saturating_add(90 * 86400) < now
     {
         return None;
@@ -3663,10 +3670,10 @@ fn parse_public_record_query(raw: &str) -> Result<PublicRecordQuery, ControlErro
     if raw.len() == 64 && raw.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Ok(PublicRecordQuery::Id(raw.to_ascii_lowercase()));
     }
-    if raw.contains("://") && !raw.starts_with("https://") {
+    if raw.contains("://") && !raw.starts_with("http://") && !raw.starts_with("https://") {
         return Err(ControlError::msg("invalid public crawl query"));
     }
-    let candidate = if raw.starts_with("https://") {
+    let candidate = if raw.starts_with("http://") || raw.starts_with("https://") {
         raw.to_string()
     } else {
         format!("https://{raw}")
@@ -3676,7 +3683,7 @@ fn parse_public_record_query(raw: &str) -> Result<PublicRecordQuery, ControlErro
     let host = url
         .host_str()
         .ok_or_else(|| ControlError::msg("invalid public crawl query"))?;
-    if url.scheme() != "https"
+    if !matches!(url.scheme(), "http" | "https")
         || !url.username().is_empty()
         || url.password().is_some()
         || url.query().is_some()

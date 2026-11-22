@@ -271,7 +271,7 @@ fn unix_secs() -> u64 {
 
 /// Origin for the index, and the crawled address without credentials or a fragment.
 fn public_crawl_target(page_url: &str) -> Option<(String, String)> {
-    let origin = https_origin(page_url)?;
+    let origin = http_origin(page_url)?;
     let trimmed = page_url.trim();
     let without_fragment = trimmed
         .split_once('#')
@@ -296,9 +296,11 @@ fn public_crawl_target(page_url: &str) -> Option<(String, String)> {
     Some((origin, url))
 }
 
-fn https_origin(page_url: &str) -> Option<String> {
+fn http_origin(page_url: &str) -> Option<String> {
     let origin = crawl4rs_core::origin_of(page_url)?;
-    let host_port = origin.strip_prefix("https://")?;
+    let host_port = origin
+        .strip_prefix("https://")
+        .or_else(|| origin.strip_prefix("http://"))?;
     if host_port.is_empty() || host_port.contains('@') || origin.len() > 512 {
         return None;
     }
