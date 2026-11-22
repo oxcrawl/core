@@ -419,6 +419,9 @@ impl RegionalSigner {
             })
             .await
             .map_err(|_| CrawlError::Signing("regional signer unavailable".into()))?;
+        if page.status == 503 {
+            return Err(CrawlError::SignerUnavailable);
+        }
         if page.status != 200 {
             return Err(CrawlError::Signing(format!(
                 "regional signer returned HTTP {}",
