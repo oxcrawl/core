@@ -24,6 +24,7 @@ mod ring_file;
 pub use ingress::{RingHttpIngress, RingHttpRequest, ephemeral_loopback_port};
 pub use ingress_stream::{RingStreamConnection, RingStreamIngress, STREAM_INGRESS_CONNECTIONS};
 pub use local_objects::RingLocalObjects;
+pub use ring_file::read_credential_token;
 
 pub use engine::{DnsCache, EngineLoad, UringEngine, default_tls_config};
 pub use ktls::probe as ktls_probe;

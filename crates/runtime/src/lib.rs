@@ -10,7 +10,10 @@ use crawl4rs_html::HtmlProcessor;
 use crawl4rs_observe::AdaptiveMemory;
 use crawl4rs_schedule::{RobotsCache, TokenLimiter, adaptive_crawl, deep_crawl};
 
+mod aws_http;
 mod document;
+mod native_credentials;
+pub use native_credentials::{NativeS3Credentials, refresh_native_s3_credentials};
 mod kms_signing;
 mod llm;
 #[cfg(test)]
