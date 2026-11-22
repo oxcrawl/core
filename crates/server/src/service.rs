@@ -174,7 +174,11 @@ impl RequestFailure {
     }
 
     fn from_screen(error: crawl4rs_core::CrawlError) -> Self {
-        Self::new(error.failure_code(), error.to_string())
+        let code = error.failure_code();
+        if code == FailureCode::DnsNoPublicAddress {
+            return Self::new(code, code.as_str());
+        }
+        Self::new(code, error.to_string())
     }
 }
 
