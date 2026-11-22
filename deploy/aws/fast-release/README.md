@@ -131,3 +131,27 @@ For acceptance, pass `--verification-step "JOB/STEP"` with the exact final
 public verification step. Each run must have completed that step successfully.
 Use a separate set for cold dependency or browser runtime releases. Archive
 the actual named step timings, total duration and failed releases.
+
+## Native Core S3 credentials
+
+The optional `oxcrawl-native-s3-credentials.service` runs the
+`native-s3-credentials` worker command. Stage a verified build at
+`/opt/oxcrawl/core/credentials/oxcrawl-worker`. Provision a root-owned 64-byte
+lowercase hexadecimal token with no trailing newline at
+`/etc/oxcrawl/native-core-credentials/token`. Use systemd `LoadCredential` to
+give the helper and each authorized worker unit its own protected copy.
+
+Set `AWS_CONTAINER_CREDENTIALS_FULL_URI=http://127.0.0.1:19673/credentials`
+and `AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE=%d/core-s3-token` in each authorized
+worker unit. Keep the loopback endpoint in the same network namespace. Clear
+higher-priority AWS credential sources and keep `127.0.0.1` in `NO_PROXY`
+when a proxy is configured. The existing
+`object_store` client reads the token and fetches the document through its
+container credential provider.
+
+The helper uses IMDSv2 and Tokyo STS to assume the pinned
+`oxcrawl-native-core-runtime` role for 15 minutes. The instance profile needs
+permission to assume that role, and the role must trust that profile. Verify
+those prerequisites and the actual systemd ring capabilities during rehearsal.
+The listener is loopback-only, serves only authenticated requests and returns
+503 before a session is available or when it is within one minute of expiry.

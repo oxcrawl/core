@@ -113,7 +113,7 @@ pub(crate) fn timed(
 }
 
 /// Return the exact request length. Reject ambiguous framing before accepting payloads.
-fn framed_length(wire: &[u8]) -> io::Result<Option<usize>> {
+fn framed_length(wire: &[u8], credentials: bool) -> io::Result<Option<usize>> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid signer HTTP framing");
     let Some(end) = wire.windows(4).position(|w| w == b"\r\n\r\n") else {
         return if wire.len() >= MAX_HEADERS {
@@ -164,6 +164,7 @@ fn framed_length(wire: &[u8]) -> io::Result<Option<usize>> {
     let length = match length {
         Some(length) => length,
         None if first == "GET /health HTTP/1.1" => 0,
+        None if credentials && first == "GET /credentials HTTP/1.1" => 0,
         None => return Err(invalid()),
     };
     if length > MAX_BODY {
@@ -172,7 +173,7 @@ fn framed_length(wire: &[u8]) -> io::Result<Option<usize>> {
     Ok(Some(end + 4 + length))
 }
 
-fn read_request(ring: &mut IoUring, fd: i32) -> io::Result<Vec<u8>> {
+fn read_request(ring: &mut IoUring, fd: i32, credentials: bool) -> io::Result<Vec<u8>> {
     let deadline = Instant::now() + Duration::from_secs(2);
     let mut wire = Vec::with_capacity(MAX_WIRE);
     let mut buffer = [0u8; 4096];
@@ -198,7 +199,7 @@ fn read_request(ring: &mut IoUring, fd: i32) -> io::Result<Vec<u8>> {
             ));
         }
         wire.extend_from_slice(&buffer[..n]);
-        if let Some(length) = framed_length(&wire)? {
+        if let Some(length) = framed_length(&wire, credentials)? {
             if wire.len() > length {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -217,6 +218,7 @@ fn worker(
     listener: Arc<OwnedFd>,
     stop: Arc<AtomicBool>,
     tx: async_mpsc::Sender<RingHttpRequest>,
+    credentials: bool,
 ) {
     while !stop.load(Ordering::Acquire) {
         let Ok(fd) = timed(
@@ -233,7 +235,7 @@ fn worker(
             continue;
         };
         let fd = fd as i32;
-        if let Ok(wire) = read_request(&mut ring, fd) {
+        if let Ok(wire) = read_request(&mut ring, fd, credentials) {
             let (reply, receive) = mpsc::sync_channel(1);
             if tx.try_send(RingHttpRequest { wire, reply }).is_ok() {
                 if let Ok(response) = receive.recv_timeout(Duration::from_secs(10)) {
@@ -314,6 +316,21 @@ pub fn ephemeral_loopback_port() -> io::Result<u16> {
 impl RingHttpIngress {
     /// Creates all rings and probes capabilities before listening. No backend fallback.
     pub fn start(address: SocketAddr) -> io::Result<Self> {
+        Self::start_at(address, false)
+    }
+
+    /// Container credential clients send GET without Content-Length.
+    pub fn start_credentials(address: SocketAddr) -> io::Result<Self> {
+        if !address.ip().is_loopback() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "credential listener must be loopback",
+            ));
+        }
+        Self::start_at(address, true)
+    }
+
+    fn start_at(address: SocketAddr, credentials: bool) -> io::Result<Self> {
         let mut rings = (0..CONNECTIONS)
             .map(|_| create_ring(16, &[]))
             .collect::<io::Result<Vec<_>>>()?;
@@ -325,7 +342,7 @@ impl RingHttpIngress {
             let (listener, worker_stop, tx) = (listener.clone(), stop.clone(), tx.clone());
             match thread::Builder::new()
                 .name("signer-ring".into())
-                .spawn(move || worker(ring, listener, worker_stop, tx))
+                .spawn(move || worker(ring, listener, worker_stop, tx, credentials))
             {
                 Ok(handle) => workers.push(handle),
                 Err(error) => {
@@ -366,7 +383,7 @@ mod tests {
     #[test]
     fn rejects_ambiguous_or_unbounded_framing() {
         let good = b"POST /v1/sign HTTP/1.1\r\nHost: signer\r\nContent-Length: 2\r\n\r\n{}";
-        assert_eq!(framed_length(good).unwrap(), Some(good.len()));
+        assert_eq!(framed_length(good, false).unwrap(), Some(good.len()));
         for head in [
             "Host: s\r\nContent-Length: 0\r\ncontent-length: 0",
             "Host: s\r\nTransfer-Encoding: chunked\r\nContent-Length: 0",
@@ -377,12 +394,15 @@ mod tests {
             "Content-Length: 0",
         ] {
             assert!(
-                framed_length(format!("POST /v1/sign HTTP/1.1\r\n{head}\r\n\r\n").as_bytes())
-                    .is_err()
+                framed_length(
+                    format!("POST /v1/sign HTTP/1.1\r\n{head}\r\n\r\n").as_bytes(),
+                    false
+                )
+                .is_err()
             );
         }
-        assert!(framed_length(&vec![b'a'; MAX_HEADERS]).is_err());
-        assert!(framed_length(b"GET /health HTTP/1.1\r\nHost: s\r\n\r\n").is_ok());
+        assert!(framed_length(&vec![b'a'; MAX_HEADERS], false).is_err());
+        assert!(framed_length(b"GET /health HTTP/1.1\r\nHost: s\r\n\r\n", false).is_ok());
     }
     #[tokio::test]
     async fn listener_restarts_immediately_after_server_active_close() {
