@@ -1,0 +1,23 @@
+[Unit]
+Description=Oxcrawl native Admit slot %i
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+DynamicUser=yes
+EnvironmentFile=/etc/oxcrawl/native-fetch/%i.env
+ExecStart=/usr/bin/env OXCRAWL_ROLE=admit OXCRAWL_ADMIT_STANDBY=1 /opt/oxcrawl/core/fetch-slots/%i/oxcrawl-worker serve --bind ${OXCRAWL_SLOT_BIND}
+RuntimeDirectory=oxcrawl-admit-%i
+WorkingDirectory=/run/oxcrawl-admit-%i
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+NoNewPrivileges=yes
+LimitMEMLOCK=8M
+LimitNOFILE=65536
+KillMode=mixed
+TimeoutStopSec=45s
+# Automatic restart would bring the active slot back in standby without a
+# controller decision. The release controller owns activation and recovery.
+Restart=no

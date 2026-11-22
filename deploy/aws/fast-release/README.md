@@ -1,0 +1,133 @@
+# Fast application releases
+
+The Core tag workflow builds one binary and packages the Worker and Browser
+images from that exact build. The manual Browser workflow accepts an existing
+tag and builds only its runtime image. Both paths run the strict release gates.
+Compiler caches stay on the runner and the ECR releases are pinned by digest.
+
+The native Core build workflow uses the dedicated Tokyo runner and can stage
+a verified binary without activating it. Keep release runners separate from
+pull-request runner groups. Compare cached and incremental compilation using
+separate Cargo target directories.
+
+## Tokyo builder
+
+The dedicated builder runs in an isolated Tokyo VPC on Ubuntu 26.04. Use
+`bootstrap-runner.sh` as launch-template user data. It installs rootless
+Podman, prepares four independent Unix accounts and protects instance
+metadata from their build jobs. The builder uses an SSM-only instance
+profile and has no inbound security group rules.
+
+After SSM reports online, provision one short-lived GitHub repository
+registration token per lane as a SecureString under
+`/oxcrawl/build-runner/bootstrap/<lane>`. Grant the builder read access only
+to those four parameters during enrollment. Run `register-runner.sh`
+through SSM, then remove the parameter access and delete the tokens.
+Labels are `oxcrawl-tokyo-core`, `oxcrawl-tokyo-gateway`,
+`oxcrawl-tokyo-edge` and `oxcrawl-tokyo-web`. Verify each runner label and its permissions before registering a replacement.
+The bootstrap validation uses a rootless container build with a persistent
+cache mount and verifies the native Edge Rust version.
+
+## Static Web path
+
+Keep the existing Web runtime and read-only static mount during adoption.
+Install `publish_web_assets.py` and register
+`publish-web-static-document.json` as `crawl4rs-publish-web-static`. Put the
+regional bucket name in root-owned `/etc/crawl4rs/web-static-bucket`. The host
+reads only `web-static/<digest>.tar.gz`. Give the build role write access to that
+prefix and the production environment role permission to invoke only this
+document on the Web host and read the command result. Set the Web repository
+variables `WEB_STATIC_BUCKET`, `WEB_STATIC_BUILD_ROLE_ARN` and
+`WEB_STATIC_RELEASE_ROLE_ARN` after verifying these resources in rehearsal.
+An empty `WEB_STATIC_BUCKET` selects the existing image release.
+
+Static bundles are checked against their SHA-256 and bounded before extraction.
+The host switches the existing static symlink only after staging the new files.
+It verifies the local asset hashes and both public hosts, then commits or
+restores the prior pointer. An interrupted publication is reverted before the
+next attempt. Retained content-addressed asset paths serve older clients.
+
+## Host transaction and timed rehearsals
+
+These templates and adapters are for isolated rehearsals. Use the existing
+staging workflow for production artifacts while the activation path is being verified.
+
+The controller is a foundation for service migration. The production host
+requires a root-owned state directory initialized from the verified active
+slots and root-owned per-component adapters in `/usr/local/libexec/crawl4rs/release.d`.
+Copy `host_release.py`, `release_manifest.py` and `ssm_release.sh` to
+`/usr/local/libexec/crawl4rs`. The SSM command reads
+`stack-release/<digest>.json` from the bucket configured in
+`/etc/crawl4rs/stack-release-bucket`. Scope invocation to the reviewed document
+and host. Install the recovery timer on each host before enabling activation.
+
+A manifest uses the digest of the host's current release as `base` and an
+`artifacts` object keyed by component. Each artifact has a full Git `commit` and
+an `artifact` reference pinned by SHA-256. Version 2 supports native binaries
+from the Tokyo release bucket and pins the S3 `version_id`. Native Browser
+also requires a `runtime_digest` for Chromium. Native Worker, Admit, Browser
+and signer entries in a manifest share one Core executable. Gateway and
+Pingora entries share a repository commit. Manifests containing only legacy
+artifact references can continue using version 1.
+
+The controller consumes one manifest per host. Use the seeded `last_release`
+digest for its first transaction. The dedicated signer uses its own manifest
+and retains its separate deployment identity.
+
+Each adapter must implement these operations for the supplied `blue` or
+`green` slot and artifact identity.
+
+- `prepare` starts and verifies the standby without routing traffic or
+  claiming background work. It refuses to reuse a slot still draining.
+- `switch` activates the specified slot. It verifies the exact artifact before
+  switching and is idempotent so it can restore the prior routing after a
+  timeout or crash.
+- `discard` stops a standby after the route has been restored. It is safe to
+  repeat if preparation or rollback was interrupted.
+
+For native Fetch and Browser, launch the candidate with
+`OXCRAWL_FETCH_STANDBY=1` and verify its own readiness before sending
+`SIGUSR2` to the candidate's main process. This starts frontier claims.
+Use the regular shutdown signal to stop claims and drain already leased
+work. A shutdown while waiting for activation does not start claims.
+The Admit process uses its own activation step after Fetch and Browser.
+Set the blue and green binds to `127.0.0.1:18181` and `127.0.0.1:18182`.
+Bootstrap `/var/lib/oxcrawl-routing/admit-slot` with `ecs` plus a newline in a
+root-owned directory readable by Gateway. Configure Gateway's
+`OXCRAWL_ADMIT_SLOT_FILE` with that path. List each live selector-reading
+Gateway's loopback address in root-owned `/etc/oxcrawl/admit-gateway-probes`.
+The Admit adapter confirms all listed readers observed the selector change
+before asking the old native slot to drain.
+The `oxcrawl-native-fetch@.service` template takes one instance per lane
+and slot. Each root-managed slot directory under
+`/opt/oxcrawl/core/fetch-slots` points at a verified staged release.
+Provide a root-only environment file in `/etc/oxcrawl/native-fetch` with
+`OXCRAWL_SLOT_BIND`, the worker lane and its regional dependency settings.
+The unit starts in standby on every launch. With no pending release, the
+recovery timer calls `ensure` for the recorded native Browser, Worker and Admit
+slots. The adapter must start a missing instance, wait for readiness and
+activate it. Repeating `ensure` on an already active slot must be safe.
+During a pending release the controller leaves slot ownership with the
+transaction. Verify adapter recovery before enabling the units in production.
+
+
+Confirm only after the component and public probes pass. An unconfirmed
+activation is reverted by the recovery timer. Component adapters, source
+routing and the Gateway state transfer must pass the production-equivalent
+rehearsal before wiring this controller into production tag jobs. The
+independent signer keeps its own roles, probes and deployment boundary.
+
+The signer validates the role ARN of its rotating credentials. The native build
+can read them from a scoped loopback provider. The production KMS key admits only the signer task role, restricted
+to the dedicated egress IP, and the signing EC2 profile explicitly denies
+`kms:Sign`. A native-binary artifact can be verified using a read-only mount
+in a one-shot ECS signer task. Before moving the service to systemd, verify
+a workload-scoped rotating identity, the pinned key, the mTLS client path and
+lease fencing. Keep the signing deny on the generic instance profile.
+
+Use `python3 deploy/aws/fast-release/measure_releases.py REPO/RUN_ID ...` for
+the baseline and the final set of at least 30 distinct regular release runs.
+For acceptance, pass `--verification-step "JOB/STEP"` with the exact final
+public verification step. Each run must have completed that step successfully.
+Use a separate set for cold dependency or browser runtime releases. Archive
+the actual named step timings, total duration and failed releases.

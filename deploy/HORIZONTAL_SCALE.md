@@ -1,7 +1,7 @@
 # 横向扩展部署模型
 
 区域协议 v2 的部署与迁移流程见 [regional/README.md](aws/regional/README.md)。
-当前严格发布门禁仍因未迁移的 I/O 路径而阻止上线；下文的扩容上限尚未经过规模验收。
+上线需验证实际容器、路由、恢复和发布门禁。副本配置上限尚未经过规模验收。
 区域模式固定 256 分区并校验区域、分区数和协议版本；不能通过修改环境变量在线重分区。
 
 生产集群将请求接入与执行分离。`TiKV` 是任务、去重、分区归属和租约的唯一事实来源；页面正文和二进制产物保存在 S3。任何 worker 都不依赖本地磁盘中的任务状态，因此可以独立地增加、缩减或替换副本。
@@ -24,7 +24,7 @@
 | HTTP fetch | `OXCRAWL_ROLE=fetch`、`OXCRAWL_WORKER_ROLE=http` | HTTP lane 的积压、吞吐、CPU、TiKV 延迟 | 每个副本认领部分逻辑分区；可单独扩容。 |
 | Browser fetch | `OXCRAWL_ROLE=fetch`、`OXCRAWL_WORKER_ROLE=browser` | browser lane 的积压、Chromium CPU/内存 | 使用 `Dockerfile.browser`；不能与 HTTP lane 绑定为相同副本数。 |
 
-不要设定固定的 `OXCRAWL_REPLICA_ID`。在编排器中设为 task/pod UID，或让进程生成唯一 ID；重复 ID 会导致两个副本被当作同一个分区所有者。
+每个 Fetch 进程启动时生成唯一副本 ID。区域 Terraform 默认给 Admit、HTTP 和 Browser 各配置两个副本，可以通过 `replicas` 分别设置。区域生产任务依赖 TiKV 和本区域 S3，启动时校验区域布局。HTTP 与 Browser 共享同一个 TiKV 请求预算，每个地区显式配置分配额度。
 
 ## 分区、租约与缩容
 
@@ -36,7 +36,7 @@
 
 ## ECS 建议
 
-将 admit、HTTP fetch 与 browser fetch 分别建成 ECS service，使用 `awsvpc` 网络模式与 `ip` 类型的 ALB target group。只有 admit service 加入 ALB；fetch service 只暴露 `/health` 给 ECS。为三个 service 分别设置最小/最大 task 数和 target-tracking policy，底层 EC2 capacity provider 启用 managed scaling 与 managed draining。
+将 admit、HTTP fetch 与 browser fetch 分别建成 ECS service，使用 `awsvpc` 网络模式与 `ip` 类型的 ALB target group。只有 admit service 加入 ALB；fetch service 只暴露 `/health` 给 ECS。Terraform 分别配置三个服务的期望副本数。ECS 优先跨可用区放置和重新平衡任务，底层 EC2 capacity provider 启用 managed scaling 与 managed draining。
 
 HTTP fetch 与 browser fetch 的任务定义分别设置 `OXCRAWL_DRAIN_CONCURRENCY`：起始值建议为 `128` 与 `8`，再根据出口带宽、目标站点礼貌限速和 Chromium 内存测量调整。扩容优先按每个 lane 的积压时间，而不是仅按总 CPU；浏览器工作负载与 HTTP 工作负载的资源曲线不同。
 
