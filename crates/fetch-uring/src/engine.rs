@@ -589,6 +589,7 @@ async fn prepare_http_signature(
     const RETRY_DELAY: Duration = Duration::from_secs(1);
     let mut retry = false;
     loop {
+        request.approval_remaining()?;
         match tokio::time::timeout_at(deadline, context.prepare(request.clone())).await {
             Ok(Err(CrawlError::SignerUnavailable)) if !retry => {
                 let next = tokio::time::Instant::now() + RETRY_DELAY;
@@ -3124,7 +3125,9 @@ mod signer_retry_tests {
     use super::*;
     use crawl4rs_core::request_signing::{
         Ed25519Signer, RequestAudit, RequestAuthorization, RequestSigner, SigningContext,
+        SigningLease,
     };
+    use crawl4rs_core::web_bot_auth::SignatureBundle;
     use std::sync::{Arc, Mutex};
 
     struct Signer {
@@ -3146,6 +3149,14 @@ mod signer_retry_tests {
         }
 
         async fn sign(&self, base: Vec<u8>) -> Result<Vec<u8>, CrawlError> {
+            self.key.sign(base).await
+        }
+
+        async fn sign_bundle(
+            &self,
+            base: Vec<u8>,
+            lease: Option<SigningLease>,
+        ) -> Result<SignatureBundle, CrawlError> {
             let attempt = {
                 let mut bases = self.bases.lock().unwrap();
                 bases.push(base.clone());
@@ -3154,7 +3165,7 @@ mod signer_retry_tests {
             if attempt <= self.failures {
                 Err(CrawlError::SignerUnavailable)
             } else {
-                self.key.sign(base).await
+                self.key.sign_bundle(base, lease).await
             }
         }
     }

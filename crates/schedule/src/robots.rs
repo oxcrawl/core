@@ -493,6 +493,11 @@ impl RobotsCache {
             .unwrap_or_else(|_| Err(robots_deadline_error(stage, retry_cause.as_deref())));
         let mut page = match fetched {
             Ok(page) => page,
+            // A signer outage says nothing about this origin's policy. Keep
+            // existing rules and validators so the next refresh can recover.
+            Err(e) if e.failure_code() == crawl4rs_core::FailureCode::SignerUnavailable => {
+                return Err(e);
+            }
             Err(e) => {
                 let use_fallback = redirect_limit_reached
                     || (stage == "fetch"
@@ -1038,6 +1043,34 @@ mod tests {
         );
         assert!(allowed.unwrap());
         assert!(!denied.unwrap());
+        assert_eq!(fetcher.0.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn signer_outage_does_not_cache_a_robots_verdict() {
+        struct FetchAfterSignerRecovery(AtomicUsize);
+        #[async_trait]
+        impl Fetcher for FetchAfterSignerRecovery {
+            async fn fetch(&self, _: FetchRequest) -> Result<FetchedPage, CrawlError> {
+                if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return Err(CrawlError::SignerUnavailable);
+                }
+                Ok(FetchedPage {
+                    status: 200,
+                    body: b"User-agent: *\nDisallow: /private\n".to_vec(),
+                    ..Default::default()
+                })
+            }
+        }
+
+        let fetcher = Arc::new(FetchAfterSignerRecovery(AtomicUsize::new(0)));
+        let robots = RobotsCache::new(fetcher.clone(), "oxcrawl/1");
+        let url = "https://example.com/private";
+        assert!(matches!(
+            robots.allowed(url, "oxcrawl/1").await,
+            Err(CrawlError::SignerUnavailable)
+        ));
+        assert!(!robots.allowed(url, "oxcrawl/1").await.unwrap());
         assert_eq!(fetcher.0.load(Ordering::SeqCst), 2);
     }
 
