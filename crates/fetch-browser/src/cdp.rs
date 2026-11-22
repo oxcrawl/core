@@ -3176,6 +3176,12 @@ fn browser_signing_request(url: &str, request: &Value) -> Result<FetchRequest, C
             Ok((name.clone(), value.to_string()))
         })
         .collect::<Result<Vec<_>, CrawlError>>()?;
+    if url::Url::parse(url).is_ok_and(|url| url.scheme() == "http") {
+        // The continuation replaces Chrome's headers with this public subset.
+        headers.retain(|(name, value)| {
+            crawl4rs_core::request_signing::public_http_header(name, value)
+        });
+    }
     headers.push(("connection".into(), "close".into()));
     Ok(FetchRequest {
         url: url.into(),
