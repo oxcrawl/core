@@ -109,3 +109,31 @@ pub(crate) fn write_all_at(
     }
     Ok(())
 }
+
+/// Read a systemd-provided credential at startup, with a fixed size limit.
+pub fn read_credential_token(path: &std::path::Path) -> io::Result<[u8; 64]> {
+    use std::os::fd::AsFd;
+    use std::os::unix::ffi::OsStrExt;
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid credential token");
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| invalid())?;
+    let mut ring =
+        crate::browser_startup::startup_ring(&[opcode::OpenAt::CODE, opcode::Read::CODE])?;
+    let fd = operation(
+        &mut ring,
+        opcode::OpenAt::new(types::Fd(libc::AT_FDCWD), path.as_ptr())
+            .flags(libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .build(),
+    )?;
+    // OpenAt returned a new descriptor, owned until the read CQEs are drained.
+    let file = unsafe { OwnedFd::from_raw_fd(fd) };
+    let mut bytes = [0u8; 65];
+    let count = read_up_to_at(&mut ring, file.as_fd(), &mut bytes, 0)?;
+    if count != 64
+        || !bytes[..64]
+            .iter()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(invalid());
+    }
+    bytes[..64].try_into().map_err(|_| invalid())
+}
