@@ -22,6 +22,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Serve scoped S3 credentials on Tokyo native Core loopback.
+    NativeS3Credentials,
     /// Probe the isolated broker ingress opcodes without credentials, KMS or regional state.
     ProbeSigningIo,
     /// Private isolated KMS broker; run only on dedicated signer capacity behind TLS.
@@ -163,6 +165,17 @@ async fn main() {
                 .unwrap_or_else(|_| "warn,crawl4rs_server=info,crawl4rs_core=info".into()),
         )
         .init();
+    if let Cmd::NativeS3Credentials = command {
+        let result = match crawl4rs::initialize_cpu() {
+            Ok(()) => crawl4rs_server::serve_native_s3_credentials().await,
+            Err(error) => Err(error),
+        };
+        if let Err(error) = result {
+            eprintln!("native S3 credentials service: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if let Cmd::SigningBroker { bind } = command {
         crawl4rs::initialize_cpu().expect("signer CPU executor startup");
         if let Err(error) = crawl4rs_server::serve_signing_broker(bind).await {
@@ -208,6 +221,7 @@ async fn main() {
         }
         Cmd::ProbeIo { .. }
         | Cmd::ProbeSigning
+        | Cmd::NativeS3Credentials
         | Cmd::SigningBroker { .. }
         | Cmd::SourcePolicyFingerprint
         | Cmd::ProbeSigningIo => unreachable!(),

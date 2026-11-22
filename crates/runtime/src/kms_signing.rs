@@ -3,10 +3,6 @@
 use crate::UringEngine;
 use async_trait::async_trait;
 use aws_credential_types::Credentials;
-use aws_sigv4::{
-    http_request::{SignableBody, SignableRequest, SigningSettings, sign},
-    sign::v4,
-};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use crawl4rs_core::{CrawlError, FetchRequest, Fetcher, request_signing::RequestSigner};
 use std::{
@@ -264,44 +260,20 @@ fn kms_request(
     }
     let body=serde_json::to_vec(&serde_json::json!({"KeyId":arn,"Message":STANDARD.encode(message),"MessageType":"RAW","SigningAlgorithm":"ED25519_SHA_512"})).map_err(|_|failure("KMS request encoding failed"))?;
     let endpoint = endpoint.unwrap_or_else(|| format!("https://kms.{region}.amazonaws.com/"));
-    let identity = credentials.into();
-    let parameters = v4::SigningParams::builder()
-        .identity(&identity)
-        .region(&region)
-        .name("kms")
-        .time(SystemTime::now())
-        .settings(SigningSettings::default())
-        .build()
-        .map_err(|_| failure("KMS authentication failed"))?
-        .into();
-    let headers = vec![
-        ("content-type".into(), "application/x-amz-json-1.1".into()),
-        ("x-amz-target".into(), "TrentService.Sign".into()),
-    ];
-    let request = SignableRequest::new(
-        "POST",
-        &endpoint,
-        headers
-            .iter()
-            .map(|(k, v): &(String, String)| (k.as_str(), v.as_str())),
-        SignableBody::Bytes(&body),
-    )
-    .map_err(|_| failure("KMS authentication failed"))?;
-    let (instructions, _) = sign(request, &parameters)
-        .map_err(|_| failure("KMS authentication failed"))?
-        .into_parts();
-    let mut headers = headers;
-    headers.extend(instructions.headers().map(|(k, v)| (k.into(), v.into())));
-    Ok(FetchRequest {
-        url: endpoint,
-        method: "POST".into(),
-        headers,
+    crate::aws_http::signed_post(
+        endpoint,
+        &region,
+        "kms",
+        credentials,
+        vec![
+            ("content-type".into(), "application/x-amz-json-1.1".into()),
+            ("x-amz-target".into(), "TrentService.Sign".into()),
+        ],
         body,
-        timeout: Duration::from_secs(5),
-        follow_redirects: false,
-        ..Default::default()
-    })
+    )
+    .map_err(|_| failure("KMS authentication failed"))
 }
+
 #[async_trait]
 impl RequestSigner for KmsSigner {
     fn key_id(&self) -> &str {
