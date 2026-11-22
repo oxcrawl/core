@@ -214,6 +214,18 @@ impl Broker {
             return self.signer.sign(bytes).await.map_err(|_| 503);
         }
         let item = lease_item(lease.ok_or(400u16)?, &self.region, self.migration)?;
+        let crawl_id = item.crawl_id.clone();
+        let item_id = item.id.clone();
+        let unavailable = |stage: &'static str| {
+            tracing::warn!(
+                %crawl_id,
+                %item_id,
+                stage,
+                event = "signing_authorization_failed",
+                "regional signer could not authorize request"
+            );
+            503u16
+        };
         let (identity, key_id, copy) = (
             self.signer.identity().to_string(),
             self.signer.key_id().to_string(),
@@ -243,8 +255,16 @@ impl Broker {
             ),
         )
         .await
-        .map_err(|_| 503u16)?;
-        let signature = self.signer.sign(bytes.clone()).await.map_err(|_| 503u16)?;
+        .map_err(|error| match error {
+            crawl4rs_control::ControlError::LeaseMissing
+            | crawl4rs_control::ControlError::LeaseSuperseded => unavailable("delivery_lease"),
+            _ => unavailable("regional_reservation"),
+        })?;
+        let signature = self
+            .signer
+            .sign(bytes.clone())
+            .await
+            .map_err(|_| unavailable("kms_crawl_signature"))?;
         let mut headers = vec![
             ("signature-input".into(), record.signature_input.clone()),
             (
@@ -252,7 +272,8 @@ impl Broker {
                 format!("crawl=:{}:", STANDARD.encode(&signature)),
             ),
         ];
-        crawl4rs_core::request_signing::check_send_window(&headers).map_err(|_| 503u16)?;
+        crawl4rs_core::request_signing::check_send_window(&headers)
+            .map_err(|_| unavailable("signature_send_window"))?;
         // Verify the pinned public key before persisting or exposing a KMS response.
         let (public, sig) = (self.signer.public_key().to_vec(), signature.clone());
         let verification_base = bytes.clone();
@@ -260,7 +281,7 @@ impl Broker {
             crawl4rs_core::request_signing::verify_raw_signature(&public, &verification_base, &sig)
         })
         .await
-        .map_err(|_| 503u16)?;
+        .map_err(|_| unavailable("signature_verification"))?;
         let mut bundle = crawl4rs_core::web_bot_auth::SignatureBundle {
             crawl: signature.clone(),
             bot: None,
@@ -276,7 +297,12 @@ impl Broker {
             })
             .await
             .map_err(|_| 400u16)?;
-            bundle.bot = Some(self.signer.sign(bot_base).await.map_err(|_| 503u16)?);
+            bundle.bot = Some(
+                self.signer
+                    .sign(bot_base)
+                    .await
+                    .map_err(|_| unavailable("kms_bot_signature"))?,
+            );
             let (copy, identity, key, sigs) = (
                 bytes.clone(),
                 self.signer.identity().to_string(),
@@ -287,7 +313,7 @@ impl Broker {
                 crawl4rs_core::web_bot_auth::headers(&copy, &identity, &key, &sigs)
             })
             .await
-            .map_err(|_| 503u16)?;
+            .map_err(|_| unavailable("signature_headers"))?;
             record.signature_input = input;
             record.signature = sig;
         } else {
@@ -303,9 +329,9 @@ impl Broker {
         }
         .authorize(record)
         .await
-        .map_err(|_| 503u16)?;
+        .map_err(|_| unavailable("authorization_audit"))?;
         if bundled {
-            serde_json::to_vec(&bundle).map_err(|_| 503)
+            serde_json::to_vec(&bundle).map_err(|_| unavailable("response_encoding"))
         } else {
             Ok(signature)
         }
@@ -395,7 +421,14 @@ pub async fn serve_signing_broker(bind: SocketAddr) -> io::Result<()> {
                     let wire = match result {
                         Ok(Ok(body)) => response(200, &body),
                         Ok(Err(status)) => response(status, b"request rejected"),
-                        Err(_) => response(503, b"request rejected"),
+                        Err(_) => {
+                            tracing::warn!(
+                                event = "signing_authorization_failed",
+                                stage = "deadline",
+                                "regional signing request timed out"
+                            );
+                            response(503, b"request rejected")
+                        }
                     };
                     let _ = reply.try_send(wire);
                 });

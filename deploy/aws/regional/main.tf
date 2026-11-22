@@ -123,12 +123,21 @@ variable "replicas" {
     error_message = "Each service requires an integer replica count from 2 through 128."
   }
 }
+variable "deployment_scope" {
+  description = "Tokyo-only cutover preserves the existing regional allocation. Dual-region stacks divide the budget."
+  type        = string
+  default     = "dual-region"
+  validation {
+    condition     = contains(["tokyo-only", "dual-region"], var.deployment_scope)
+    error_message = "Choose tokyo-only or dual-region."
+  }
+}
 variable "regional_rps" {
   type    = number
   default = 0.5
   validation {
-    condition     = var.regional_rps >= 0.1 && var.regional_rps <= 0.5 && floor(var.regional_rps * 1000) == var.regional_rps * 1000
-    error_message = "Allocate 0.1 to 0.5 requests per second per region in whole milli-RPS increments."
+    condition     = var.regional_rps >= 0.1 && var.regional_rps <= 1 && floor(var.regional_rps * 1000) == var.regional_rps * 1000
+    error_message = "Allocate 0.1 to 1 request per second in whole milli-RPS increments."
   }
 }
 
@@ -153,6 +162,14 @@ resource "aws_ecs_cluster" "regional" {
     value = "enhanced"
   }
   lifecycle {
+    precondition {
+      condition = var.deployment_scope == "tokyo-only" ? (
+        var.region == "ap-northeast-1" && try(var.application.peer, null) == null &&
+        (var.admit_tls == null ? true : length(var.admit_tls.peer_cidrs) == 0) &&
+        (var.gateway_database == null ? true : length(var.gateway_database.peer_client_cidrs) == 0)
+      ) : var.regional_rps <= 0.5
+      error_message = "Tokyo-only requires ap-northeast-1 with no peer. Dual-region deployments may allocate at most 500 milli-RPS per region."
+    }
     precondition {
       condition     = length(distinct([for s in data.aws_subnet.private : s.availability_zone])) >= 2
       error_message = "Private subnets must span at least two AZs."
