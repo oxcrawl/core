@@ -512,6 +512,7 @@ impl RobotsCache {
                             e.failure_code(),
                             crawl4rs_core::FailureCode::Deadline
                                 | crawl4rs_core::FailureCode::Dns
+                                | crawl4rs_core::FailureCode::DnsNoPublicAddress
                                 | crawl4rs_core::FailureCode::Connect
                                 | crawl4rs_core::FailureCode::Tls
                                 | crawl4rs_core::FailureCode::HttpProtocol
