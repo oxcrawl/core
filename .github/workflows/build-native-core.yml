@@ -105,7 +105,7 @@ jobs:
           cat "$bundle/artifact.json" >> "$GITHUB_STEP_SUMMARY"
           printf 'digest=%s\nversion=%s\n' "$digest" "$version" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: inputs.runtime_abi == 'bookworm' || inputs.incremental_trial
         with:
           name: core-native-${{ github.sha }}${{ inputs.incremental_trial && '-incremental' || '' }}
