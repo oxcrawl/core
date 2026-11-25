@@ -2120,6 +2120,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn browser_shell_without_extracted_content_is_not_successful() {
+        struct EmptyProcess;
+        impl PageProcessor for EmptyProcess {
+            fn process(&self, _: &FetchedPage, _: &CrawlerRunConfig) -> ProcessedPage {
+                ProcessedPage::default()
+            }
+        }
+
+        let mut p = pipeline(
+            200,
+            "<html><body><div id='app'></div><script src='/app.js'></script></body></html>",
+            vec![("content-type".into(), "text/html".into())],
+        );
+        p.process = std::sync::Arc::new(EmptyProcess);
+        p.browser = std::sync::Arc::new(FakeFetch {
+            status: 200,
+            body: article("This test document has enough normal HTML to pass the structural block checks. It exercises a renderer that returns HTML but whose extraction produces no usable output.").into_bytes(),
+            headers: vec![],
+        });
+        let result = p
+            .arun("https://example.com/shell", &CrawlerRunConfig::default())
+            .await;
+        assert!(!result.success);
+        assert_eq!(result.status_code, Some(200));
+        assert_eq!(
+            result.error_message,
+            "automatic browser rendering produced no extracted content"
+        );
+        let execution = result.execution.unwrap();
+        assert_eq!(
+            execution.upgrade_reason.as_deref(),
+            Some("javascript_shell")
+        );
+        assert_eq!(execution.error_code.as_deref(), Some("content_rejected"));
+    }
+
+    #[tokio::test]
     async fn browser_recovery_does_not_retry_challenge() {
         let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let mut p = pipeline(

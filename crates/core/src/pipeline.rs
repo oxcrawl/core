@@ -1376,13 +1376,26 @@ impl Pipeline {
             }
         };
         extraction_phase.complete(extraction_error.is_none());
+        let empty_browser_recovery = (200..300).contains(&page.status)
+            && blocked.is_none()
+            && decision.saving_mode == crate::SavingMode::Full
+            && processed.markdown.raw.trim().is_empty()
+            && extracted.is_none()
+            && page.screenshot.is_none()
+            && !has_pdf
+            && page.mhtml.is_none()
+            && page.js_result.is_none()
+            && cfg.actions.is_empty()
+            && cfg.execution.as_ref().is_some_and(|context| {
+                context.report.lock().unwrap().upgrade_reason.as_deref() == Some("javascript_shell")
+            });
         let process_us = process_started.elapsed().as_micros();
         let etag = page.header("etag").map(|s| s.to_string());
         let last_modified = page.header("last-modified").map(|s| s.to_string());
         let fingerprint = header_fingerprint(html.as_bytes());
         if !(200..300).contains(&page.status) {
             record_failure(cfg, FailureCode::HttpStatus);
-        } else if blocked.is_some() {
+        } else if blocked.is_some() || empty_browser_recovery {
             record_failure(cfg, FailureCode::ContentRejected);
         }
         let content_error = if let Some(reason) = blocked {
@@ -1400,6 +1413,8 @@ impl Pipeline {
                 html.len(),
                 page.truncated
             )
+        } else if empty_browser_recovery {
+            "automatic browser rendering produced no extracted content".into()
         } else {
             String::new()
         };
@@ -1418,7 +1433,9 @@ impl Pipeline {
             metadata: processed.metadata,
             tables: processed.tables,
             extracted,
-            success: (200..300).contains(&page.status) && (has_pdf || blocked.is_none()),
+            success: (200..300).contains(&page.status)
+                && (has_pdf || blocked.is_none())
+                && !empty_browser_recovery,
             status_code: Some(page.status),
             error_message: content_error,
             response_headers: page.headers,
@@ -1493,6 +1510,7 @@ impl Pipeline {
 }
 
 fn configure_browser_recovery(request: &mut FetchRequest) {
+    request.recovery_wait_for_text = request.wait_for.is_none();
     // The automatic JS-shell recovery needs a loaded DOM. Waiting for all
     // subresources can spend the whole page budget on an already usable page.
     if matches!(request.wait_until, crate::WaitUntil::Load) {

@@ -1249,6 +1249,8 @@ pub struct FetchRequest {
     pub remove_overlay_elements: bool,
     /// Two viewport steps before capture. Set on browser recovery, not by callers.
     pub recovery_scroll: bool,
+    /// Briefly wait for visible text after an automatic shell upgrade.
+    pub recovery_wait_for_text: bool,
     pub virtual_scroll: Option<VirtualScrollConfig>,
     pub locale: Option<String>,
     pub timezone_id: Option<String>,
@@ -1302,6 +1304,7 @@ impl Default for FetchRequest {
             flatten_shadow_dom: false,
             remove_overlay_elements: false,
             recovery_scroll: false,
+            recovery_wait_for_text: false,
             virtual_scroll: None,
             locale: None,
             timezone_id: None,
@@ -1404,6 +1407,7 @@ impl FetchRequest {
             flatten_shadow_dom: cfg.flatten_shadow_dom,
             remove_overlay_elements: cfg.remove_overlay_elements,
             recovery_scroll: false,
+            recovery_wait_for_text: false,
             virtual_scroll: cfg.virtual_scroll.clone(),
             locale: cfg.locale.clone(),
             timezone_id: cfg.timezone_id.clone(),
