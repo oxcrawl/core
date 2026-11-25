@@ -1092,6 +1092,12 @@ impl Pipeline {
     ) -> CrawlResult {
         if let Some(reason) = access_restriction_reason(page.status, &page.headers, &page.body) {
             record_failure(cfg, FailureCode::AccessRestricted);
+            tracing::info!(
+                event = "access_restriction_detected",
+                status = page.status,
+                reason,
+                "page response classified as access restricted"
+            );
             let mut result = CrawlResult::failure(
                 url,
                 format!(

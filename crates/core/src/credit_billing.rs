@@ -201,7 +201,8 @@ impl RevenueAuthorization {
         if !valid_id(&self.authorization)
             || !valid_id(&self.agreement)
             || self.policy != "credit-revenue-v3"
-            || crate::publisher_billing::origin(&self.origin)? != self.origin
+            || crate::publisher_billing::target_origin(&self.origin)? != self.origin
+            || (self.billing_mode == BillingMode::Paid && self.origin.starts_with("http://"))
         {
             return Err(invalid());
         }

@@ -400,11 +400,14 @@ fn archive_query_rejected(raw: &str) -> bool {
     if raw.len() > 2048 || (raw.len() == 64 && raw.bytes().all(|byte| byte.is_ascii_hexdigit())) {
         return true;
     }
-    if raw.contains('@') || raw.contains("://") && !raw.starts_with("https://") {
+    if raw.contains('@')
+        || raw.contains("://") && !raw.starts_with("http://") && !raw.starts_with("https://")
+    {
         return true;
     }
     let host = raw
         .strip_prefix("https://")
+        .or_else(|| raw.strip_prefix("http://"))
         .unwrap_or(raw)
         .split(['/', '?', '#'])
         .next()

@@ -1072,6 +1072,81 @@ mod tests {
         drop(engine);
     }
     #[tokio::test]
+    async fn signed_fetch_reads_an_http_only_origin_without_tls() {
+        use crawl4rs_core::request_signing::*;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        struct Audit;
+        #[async_trait::async_trait]
+        impl RequestAudit for Audit {
+            async fn authorize(
+                &self,
+                _: RequestAuthorization,
+            ) -> Result<(), crawl4rs_core::CrawlError> {
+                Ok(())
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/plain", listener.local_addr().unwrap());
+        let key = std::sync::Arc::new(
+            Ed25519Signer::from_seed(
+                &[9; 32],
+                "wire-key".into(),
+                "https://crawler.example/".into(),
+            )
+            .unwrap(),
+        );
+        let server_key = key.clone();
+        let server_url = url.clone();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut wire = BufReader::new(socket);
+            let mut line = String::new();
+            wire.read_line(&mut line).await.unwrap();
+            assert_eq!(line, "GET /plain HTTP/1.1\r\n");
+            let mut headers = Vec::new();
+            loop {
+                line.clear();
+                assert!(wire.read_line(&mut line).await.unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+                let (name, value) = line.trim_end().split_once(':').unwrap();
+                headers.push((name.to_owned(), value.trim().to_owned()));
+            }
+            verify_request(
+                "GET",
+                &server_url,
+                &headers,
+                &[],
+                server_key.identity(),
+                server_key.key_id(),
+                server_key.public_key(),
+                None,
+            )
+            .unwrap();
+            wire.get_mut()
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nplain",
+                )
+                .await
+                .unwrap();
+        });
+        let engine = UringEngine::start(1, false).await.unwrap();
+        let mut request = req(url.clone());
+        request.signing = Some(SigningContext {
+            signer: key,
+            audit: std::sync::Arc::new(Audit),
+        });
+        let page = engine.fetch(request).await.unwrap();
+        assert_eq!(page.status, 200);
+        assert_eq!(page.body, b"plain");
+        assert_eq!(page.final_url, url);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn signed_https_redirects_and_repeated_fetches_have_fresh_wire_identities() {
         use crawl4rs_core::request_signing::*;
         use http_body_util::BodyExt;

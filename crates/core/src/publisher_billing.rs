@@ -77,8 +77,16 @@ fn token(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b))
 }
 pub fn origin(url: &str) -> Result<String, CrawlError> {
+    let origin = target_origin(url)?;
+    if !origin.starts_with("https://") {
+        return Err(invalid());
+    }
+    Ok(origin)
+}
+/// Origin of a crawl target. Publisher agreement origins still require HTTPS.
+pub(crate) fn target_origin(url: &str) -> Result<String, CrawlError> {
     let u = url::Url::parse(url).map_err(|_| invalid())?;
-    if u.scheme() != "https"
+    if !matches!(u.scheme(), "http" | "https")
         || u.host_str().is_none()
         || !u.username().is_empty()
         || u.password().is_some()
@@ -165,7 +173,12 @@ impl BillingBudget {
         if page.reservation != self.reservation || page.entrypoint != self.entrypoint {
             return Err(invalid());
         }
-        let target = origin(url)?;
+        let target = target_origin(url)?;
+        if target.starts_with("http://") && page.funding.paid() {
+            return Err(CrawlError::PolicyDenied(
+                "plain HTTP crawling requires free billing".into(),
+            ));
+        }
         if let Some(contract) = &self.credit_contract {
             let payable = contract.mode == crate::credit_billing::BillingMode::Paid && !resource;
             if page.funding.paid() != (contract.mode == crate::credit_billing::BillingMode::Paid) {

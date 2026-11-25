@@ -209,18 +209,21 @@ The private API is separate from the unchanged public RFC 9421 crawl profile:
   signing/audit transaction will succeed. Use controlled signing canaries for
   end-to-end readiness, and alert on actual failures.
 
-The service validates the exact canonical profile, pinned identity/key, HTTPS
+The service validates the exact canonical profile, pinned identity/key, public HTTP or HTTPS
 target and a narrow freshness window before invoking KMS. It rejects arbitrary
 messages, wrong algorithms, missing leases, known private literal targets and
 oversize inputs. Domain-name checks do not establish where DNS will resolve;
 the crawler's actual transport must still enforce its network policy.
 
 TiKV atomically fences the current delivery and consumes an identity and the
-shared regional signing budget. Default admission is 32 signatures/second,
-bounded to 1–128, shared by all brokers of that region; it does not replace or
-increase publisher crawl budgets. All replicas must use the same limit. Signing
-identities are retained for at least the live freshness window and reclaimed in
-bounded transactions. Broker cancellation, failure or key/audit unavailability
+calling workspace's signing budget. The workspace is read from the durable
+crawl header. Set `OXCRAWL_SIGNING_WORKSPACE_RPS` to the workspace allocation
+(default 32 signatures/second, range 1–128). Regional replicas share the
+workspace counters and must use the same allocation. The legacy environment
+variable `OXCRAWL_SIGNING_RPS` supplies that allocation when the new variable
+is unset. Each publisher still has its own crawl budget. Signing identities
+are retained for at least the live freshness window and reclaimed periodically
+in bounded transactions. Broker cancellation, failure or key/audit unavailability
 does not cause an unsigned send or backend fallback. Reattempts require fresh
 request identities. At most eight connections, eight handlers and eight queued
 requests exist per broker; headers/body are bounded and reads, sends and handlers

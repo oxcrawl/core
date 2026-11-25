@@ -20,8 +20,10 @@ upper bound on evidence existence, separately from the crawler signature.
 
 ## Wire profile
 
-HTTPS is mandatory. URL credentials are rejected and fragments removed. The
-signature base uses the actual case-sensitive method and canonical URL emitted
+HTTPS is required for the signer and key directory. A public crawl target may
+use HTTP for a free GET or HEAD with no credentials or request body. Plain HTTP
+does not authenticate the origin or protect response bytes in transit.
+URL credentials are rejected and fragments removed. The signature base uses the actual case-sensitive method and canonical URL emitted
 by the transport. The implementation accepts uppercase method tokens containing
 letters and hyphens. Header names are case-insensitive; signed field values are
 trimmed for surrounding SP/HTAB as in RFC 9421. Duplicate signed fields are
@@ -229,7 +231,7 @@ Public publication routes prepared by the nginx template:
 - `POST /crawler-auth/lookup` accepts a JSON `digest` containing the lowercase SHA-256 hex of the `crawl` signature’s padded Base64 text. The public response contains the signed origin and creation time. This lookup covers signatures indexed during fenced signing authorization and uses the audit retention period. Existing receipts can still be looked up by request ID and creation time.
 - `/crawler-auth/proof/REQUEST_ID?created=UNIX_SECONDS`: the same public record, plus timestamp status when a receipt exists.
 
-Public crawl records contain the authorized HTTPS origin, method, times, signer,
+Public crawl records contain the authorized HTTP(S) origin, method, times, signer,
 key id, signature, signature input and content digest. They do not contain
 customer or tenant identity, billing, URL paths or queries, or any crawl result.
 The request ID selects one receipt; it is not a search key for customers or page

@@ -271,7 +271,7 @@ fn unix_secs() -> u64 {
 
 /// Origin for the index, and the crawled address without credentials or a fragment.
 fn public_crawl_target(page_url: &str) -> Option<(String, String)> {
-    let origin = https_origin(page_url)?;
+    let origin = http_origin(page_url)?;
     let trimmed = page_url.trim();
     let without_fragment = trimmed
         .split_once('#')
@@ -296,9 +296,11 @@ fn public_crawl_target(page_url: &str) -> Option<(String, String)> {
     Some((origin, url))
 }
 
-fn https_origin(page_url: &str) -> Option<String> {
+fn http_origin(page_url: &str) -> Option<String> {
     let origin = crawl4rs_core::origin_of(page_url)?;
-    let host_port = origin.strip_prefix("https://")?;
+    let host_port = origin
+        .strip_prefix("https://")
+        .or_else(|| origin.strip_prefix("http://"))?;
     if host_port.is_empty() || host_port.contains('@') || origin.len() > 512 {
         return None;
     }
@@ -331,17 +333,24 @@ mod tests {
             Some("item-1"),
             "https://user:secret@example.com/docs/intro?q=1#section",
         );
-        board.arrive(CRAWL_ID, None, "http://example.com/nope");
+        board.arrive(
+            CRAWL_ID,
+            None,
+            "http://user:secret@example.com/http-only#section",
+        );
         board.arrive(CRAWL_ID, None, "https://customer-name/hidden");
         let mut public_text = board.public_json().to_string();
         for _ in 0..40 {
-            if public_text.contains("https://example.com/docs/intro?q=1") {
+            if public_text.contains("https://example.com/docs/intro?q=1")
+                && public_text.contains("http://example.com/http-only")
+            {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             public_text = board.public_json().to_string();
         }
         assert!(public_text.contains("https://example.com/docs/intro?q=1"));
+        assert!(public_text.contains("http://example.com/http-only"));
         assert!(public_text.contains("crawled_at_ms"));
         assert_eq!(board.public_json()["entries"][0]["crawl_id"], CRAWL_ID);
         assert!(!public_text.contains("secret@"));
@@ -349,17 +358,22 @@ mod tests {
         assert!(!public_text.contains("signature"));
         assert!(!public_text.contains("request_id"));
         assert!(!public_text.contains("customer-name"));
-        assert!(!public_text.contains("http://"));
-
         let signed = board.signed_json();
-        assert_eq!(
-            signed["entries"][0]["url"],
-            "https://example.com/docs/intro?q=1"
-        );
-        assert_eq!(signed["entries"][0]["origin"], "https://example.com");
-        assert_eq!(signed["entries"][0]["signature"], "crawl=:c2ln:");
-        assert_eq!(signed["entries"][0]["request_id"], id);
-        assert!(signed["entries"][0].get("billing").is_none());
+        let entries = signed["entries"].as_array().unwrap();
+        let https = entries
+            .iter()
+            .find(|entry| entry["url"] == "https://example.com/docs/intro?q=1")
+            .unwrap();
+        assert_eq!(https["origin"], "https://example.com");
+        assert_eq!(https["signature"], "crawl=:c2ln:");
+        assert_eq!(https["request_id"], id);
+        assert!(https.get("billing").is_none());
+        let http = entries
+            .iter()
+            .find(|entry| entry["url"] == "http://example.com/http-only")
+            .unwrap();
+        assert_eq!(http["origin"], "http://example.com");
+        assert!(http.get("signature").is_none());
     }
 
     #[test]
