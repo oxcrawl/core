@@ -2,6 +2,7 @@ use async_trait::async_trait;
 use crawl4rs_core::{BrowserConfig, CrawlError, FetchRequest, FetchedPage, Fetcher};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, Notify};
 use xxhash_rust::xxh3::xxh3_64;
@@ -36,16 +37,27 @@ struct Inner {
     slots: HashMap<u64, Slot>,
     next_id: u64,
     sessions: HashMap<String, u64>,
-    launching: usize,
 }
 
 pub struct BrowserPool {
     factory: Arc<dyn BrowserFactory>,
     inner: Mutex<Inner>,
     returned: Notify,
+    active: AtomicUsize,
     cold_ttl: Duration,
     hot_ttl: Duration,
     max_sessions: usize,
+}
+
+// This guard sits outside all awaits. Cancellation during launch or
+// navigation releases capacity and wakes callers even if no session returns.
+struct Activity<'a>(&'a BrowserPool);
+
+impl Drop for Activity<'_> {
+    fn drop(&mut self) {
+        self.0.active.fetch_sub(1, Ordering::Relaxed);
+        self.0.returned.notify_waiters();
+    }
 }
 
 impl BrowserPool {
@@ -56,9 +68,9 @@ impl BrowserPool {
                 slots: HashMap::new(),
                 next_id: 1,
                 sessions: HashMap::new(),
-                launching: 0,
             }),
             returned: Notify::new(),
+            active: AtomicUsize::new(0),
             cold_ttl: Duration::from_secs(30),
             hot_ttl: Duration::from_secs(180),
             max_sessions: std::env::var("OXCRAWL_BROWSERS")
@@ -85,15 +97,26 @@ impl BrowserPool {
         xxh3_64(key.as_bytes())
     }
 
+    // Hold inner while changing the count or transferring a session.
+    fn occupy(&self) -> Activity<'_> {
+        self.active.fetch_add(1, Ordering::Relaxed);
+        Activity(self)
+    }
+
+    fn available(&self, inner: &Inner) -> bool {
+        inner.slots.len() + self.active.load(Ordering::Relaxed) < self.max_sessions
+    }
+
     /// Start the resident browser before the first page arrives.
     pub async fn warm(&self, cfg: &BrowserConfig) -> Result<(), CrawlError> {
         let sig = Self::signature(cfg);
-        {
+        let activity = {
             let inner = self.inner.lock().await;
-            if inner.slots.values().any(|slot| slot.sig == sig) {
+            if inner.slots.values().any(|slot| slot.sig == sig) || !self.available(&inner) {
                 return Ok(());
             }
-        }
+            self.occupy()
+        };
         let session = self.factory.launch(cfg).await?;
         let mut inner = self.inner.lock().await;
         if inner.slots.values().any(|slot| slot.sig == sig) {
@@ -117,7 +140,7 @@ impl BrowserPool {
                 session,
             },
         );
-        self.returned.notify_waiters();
+        drop(activity);
         Ok(())
     }
 
@@ -135,25 +158,18 @@ impl BrowserPool {
             ));
         }
         let sig = Self::signature(&req.browser);
-        let (id, mut session, hits, tier, session_id) = loop {
+        let (slot, activity) = loop {
+            let waiter = self.returned.notified();
             let mut inner = self.inner.lock().await;
             self.evict_locked(&mut inner, Instant::now());
             if let Some(ready) = checkout(&mut inner, req, sig, false) {
-                break ready;
+                break (ready, self.occupy());
             }
-            if inner.slots.len() + inner.launching < self.max_sessions {
-                inner.launching += 1;
+            if self.available(&inner) {
+                let activity = self.occupy();
                 drop(inner);
-                let launched = self.factory.launch(&req.browser).await;
+                let session = self.factory.launch(&req.browser).await?;
                 let mut inner = self.inner.lock().await;
-                inner.launching = inner.launching.saturating_sub(1);
-                let session = match launched {
-                    Ok(session) => session,
-                    Err(err) => {
-                        self.returned.notify_waiters();
-                        return Err(err);
-                    }
-                };
                 let id = inner.next_id;
                 inner.next_id += 1;
                 let tier = if inner.slots.is_empty() {
@@ -161,40 +177,28 @@ impl BrowserPool {
                 } else {
                     Tier::Cold
                 };
-                inner.slots.insert(
-                    id,
-                    Slot {
-                        sig,
-                        hits: 0,
-                        tier,
-                        last: Instant::now(),
-                        session_id: None,
-                        session,
-                    },
-                );
-                if let Some(ready) = checkout(&mut inner, req, sig, false) {
-                    break ready;
-                }
-                self.returned.notify_waiters();
-                continue;
+                break ((id, session, 1, tier, req.session_id.clone()), activity);
             }
             let resident = self.max_sessions == 1;
-            let waiter = self.returned.notified();
             if let Some(ready) = checkout(&mut inner, req, sig, resident) {
-                break ready;
+                break (ready, self.occupy());
             }
             drop(inner);
             waiter.await;
         };
+        let (id, mut session, hits, tier, session_id) = slot;
         let page = session.go(req).await;
         // Guarded sessions are disposable: no background page, cookies, storage,
         // or pending authorization survives completion or a failed crawl.
         if req.network_policy.is_some() {
             drop(session);
-            self.returned.notify_waiters();
+            drop(activity);
             return page;
         }
         let mut inner = self.inner.lock().await;
+        if let Some(key) = &session_id {
+            inner.sessions.insert(key.clone(), id);
+        }
         inner.slots.insert(
             id,
             Slot {
@@ -206,7 +210,7 @@ impl BrowserPool {
                 session,
             },
         );
-        self.returned.notify_waiters();
+        drop(activity);
         page
     }
 
@@ -282,9 +286,11 @@ fn checkout(
     if slot.tier != Tier::Permanent && slot.hits >= 3 {
         slot.tier = Tier::Hot;
     }
+    if let Some(session_id) = &slot.session_id {
+        inner.sessions.remove(session_id);
+    }
     if let Some(session_id) = &req.session_id {
         slot.session_id = Some(session_id.clone());
-        inner.sessions.insert(session_id.clone(), id);
     }
     Some((id, slot.session, slot.hits, slot.tier, slot.session_id))
 }
@@ -346,6 +352,40 @@ mod tests {
             self.launches.fetch_add(1, Ordering::SeqCst);
             Ok(Box::new(FakeSession))
         }
+    }
+
+    #[tokio::test]
+    async fn cancelled_browser_launch_releases_the_only_slot() {
+        struct FirstLaunchStalls(AtomicUsize);
+        #[async_trait]
+        impl BrowserFactory for FirstLaunchStalls {
+            async fn launch(
+                &self,
+                _: &BrowserConfig,
+            ) -> Result<Box<dyn BrowserSession>, CrawlError> {
+                if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                    std::future::pending().await
+                } else {
+                    Ok(Box::new(FakeSession))
+                }
+            }
+        }
+
+        let factory = Arc::new(FirstLaunchStalls(AtomicUsize::new(0)));
+        let mut pool = BrowserPool::new(factory.clone());
+        Arc::get_mut(&mut pool).unwrap().max_sessions = 1;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), pool.run(&req()))
+                .await
+                .is_err()
+        );
+        assert_eq!(factory.0.load(Ordering::SeqCst), 1);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), pool.run(&req()))
+                .await
+                .unwrap()
+                .is_ok()
+        );
     }
 
     fn req() -> FetchRequest {
