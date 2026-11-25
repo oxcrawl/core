@@ -1813,23 +1813,25 @@ async fn pages(State(state): State<Arc<WorkerState>>, Json(body): Json<PageReque
     match outcome {
         Ok(FetchOutcome::Page(document)) => Json(PageResponse::Page { document }).into_response(),
         Ok(FetchOutcome::Remote { peer }) => Json(PageResponse::Remote { peer }).into_response(),
-        Err(error) => {
-            let mut response = (StatusCode::BAD_REQUEST, error.message).into_response();
-            let headers = response.headers_mut();
-            if let Some(id) = error.crawl_id.and_then(|id| id.parse().ok()) {
-                headers.insert("x-oxcrawl-request-id", id);
-            }
-            headers.insert(
-                "x-oxcrawl-failure-stage",
-                axum::http::HeaderValue::from_static(error.code.stage()),
-            );
-            headers.insert(
-                "x-oxcrawl-failure-code",
-                axum::http::HeaderValue::from_static(error.code.as_str()),
-            );
-            response
-        }
+        Err(error) => request_failure_response(error),
     }
+}
+
+fn request_failure_response(error: crate::service::RequestFailure) -> Response {
+    let mut response = (StatusCode::BAD_REQUEST, error.message).into_response();
+    let headers = response.headers_mut();
+    if let Some(id) = error.crawl_id.and_then(|id| id.parse().ok()) {
+        headers.insert("x-oxcrawl-request-id", id);
+    }
+    headers.insert(
+        "x-oxcrawl-failure-stage",
+        axum::http::HeaderValue::from_static(error.code.stage()),
+    );
+    headers.insert(
+        "x-oxcrawl-failure-code",
+        axum::http::HeaderValue::from_static(error.code.as_str()),
+    );
+    response
 }
 
 async fn crawl(State(state): State<Arc<WorkerState>>, Json(body): Json<AdmitRequest>) -> Response {
@@ -1888,13 +1890,23 @@ async fn batch_scrape(
         webhook_url,
     } = body;
     config.batch_retry_503 = config.batch || urls.len() > 1;
-    admission_response(
-        "batch_scrape",
-        state
-            .service
-            .admit_scrape(&tenant, urls, config, idempotency_key, webhook_url)
-            .await,
-    )
+    match state
+        .service
+        .admit_scrape_diagnosed(&tenant, urls, config, idempotency_key, webhook_url)
+        .await
+    {
+        Ok(outcome) => admission_response("batch_scrape", Ok(outcome)),
+        Err(error) => {
+            tracing::info!(
+                operation = "batch_scrape",
+                outcome = "rejected",
+                stage = error.code.stage(),
+                reason = error.code.as_str(),
+                "crawl admission outcome"
+            );
+            request_failure_response(error)
+        }
+    }
 }
 
 fn admission_response(operation: &'static str, outcome: Result<AdmitOutcome, String>) -> Response {
