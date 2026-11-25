@@ -619,6 +619,12 @@ impl Pipeline {
         out_rx
     }
 
+    fn acquisition_deadline(cfg: &CrawlerRunConfig) -> tokio::time::Instant {
+        // Keep time for parsing a returned body within the same page deadline.
+        let reserve = (cfg.timeout() / 10).min(Duration::from_secs(2));
+        tokio::time::Instant::now() + cfg.remaining_timeout().saturating_sub(reserve)
+    }
+
     async fn fetch_with_retries(
         &self,
         url: &str,
@@ -639,7 +645,7 @@ impl Pipeline {
         let remaining_retries = cfg.max_retries.saturating_sub(retries_used);
         let mut last_err = CrawlError::fetch("no attempt");
         let host = host_of(url);
-        let deadline = tokio::time::Instant::now() + cfg.remaining_timeout();
+        let deadline = Self::acquisition_deadline(cfg);
         let mut attempt = 0;
         let mut last_response: Option<FetchedPage> = None;
         loop {
@@ -662,9 +668,11 @@ impl Pipeline {
                 if attempt > 0 {
                     return Err(last_err);
                 }
-                return Err(CrawlError::Other(
-                    "policy wait exceeds task timeout; retry later".into(),
-                ));
+                return Err(if remaining.is_zero() {
+                    network_timeout_error(url, cfg)
+                } else {
+                    CrawlError::OriginWaitDeadline("policy wait exceeds task timeout; retry later")
+                });
             }
             if attempt > 0 {
                 if let Some(context) = &cfg.execution {
@@ -680,7 +688,10 @@ impl Pipeline {
                     "page fetch retry started"
                 );
             }
-            match self.fetch_page_network(url, cfg, proxy.clone()).await {
+            match self
+                .fetch_page_network(url, cfg, proxy.clone(), deadline)
+                .await
+            {
                 Ok(page) => {
                     let batch_503 = cfg.batch_retry_503 && page.status == 503;
                     let limited = matches!(page.status, 429 | 503);
@@ -796,7 +807,8 @@ impl Pipeline {
                 "approved source mode permits only projected page output".into(),
             ));
         }
-        self.fetch_page_network(url, cfg, proxy).await
+        let deadline = tokio::time::Instant::now() + cfg.remaining_timeout();
+        self.fetch_page_network(url, cfg, proxy, deadline).await
     }
 
     async fn fetch_page_network(
@@ -804,6 +816,7 @@ impl Pipeline {
         url: &str,
         cfg: &CrawlerRunConfig,
         proxy: Option<crate::config::ProxyConfig>,
+        deadline: tokio::time::Instant,
     ) -> Result<FetchedPage, CrawlError> {
         cfg.validate().map_err(CrawlError::Other)?;
         crate::validate_network_config(self, cfg)?;
@@ -813,41 +826,36 @@ impl Pipeline {
                 "approved source mode forbids proxies".into(),
             ));
         }
-        tokio::time::timeout(
-            cfg.remaining_timeout(),
-            self.fetch_network_inner(url, cfg, proxy),
+        if deadline <= tokio::time::Instant::now() {
+            return Err(network_timeout_error(url, cfg));
+        }
+        tokio::time::timeout_at(
+            deadline,
+            self.fetch_network_inner(url, cfg, proxy, deadline),
         )
         .await
-        .map_err(|_| {
-            let code = if cfg.effective_fetch_mode() == FetchMode::Browser {
-                FailureCode::BrowserDeadline
-            } else {
-                FailureCode::Deadline
-            };
-            CrawlError::Other(cfg.execution.as_ref().map_or_else(
-                || {
-                    format!(
-                        "network task deadline exceeded (budget={}ms, URL={url})",
-                        cfg.page_timeout_ms
-                    )
-                },
-                |context| deadline_reason(context, cfg.page_timeout_ms),
-            ))
-            .diagnosed(code)
-        })?
+        .map_err(|_| network_timeout_error(url, cfg))?
     }
     async fn fetch_network_inner(
         &self,
         url: &str,
         cfg: &CrawlerRunConfig,
         proxy: Option<crate::config::ProxyConfig>,
+        deadline: tokio::time::Instant,
     ) -> Result<FetchedPage, CrawlError> {
         let mut req = FetchRequest::from_run(url, cfg, &self.browser_config);
-        req.timeout = cfg.remaining_timeout();
+        req.timeout = deadline.saturating_duration_since(tokio::time::Instant::now());
         req.proxy = proxy.or(req.proxy);
         req.follow_redirects = false;
         req.hooks = Some(crate::config::SharedHooks(self.hooks.clone()));
         req.network_policy = Some(self.network_policy(cfg));
+        if cfg.effective_fetch_mode() == FetchMode::Browser
+            && cfg.execution.as_ref().is_some_and(|context| {
+                context.report.lock().unwrap().upgrade_reason.as_deref() == Some("javascript_shell")
+            })
+        {
+            configure_browser_recovery(&mut req);
+        }
         if self.approved_sources.is_some() {
             req.identity_body_limit = Some(crate::compliance::APPROVED_JSON_BODY_LIMIT);
             req.body_prefix = None;
@@ -869,7 +877,10 @@ impl Pipeline {
                 req.network_policy = Some(self.network_policy_until(cfg, approval_expires_at));
             }
             req.url = current.clone();
-            req.timeout = cfg.remaining_timeout();
+            req.timeout = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if req.timeout.is_zero() {
+                return Err(network_timeout_error(&current, cfg));
+            }
             let mode = cfg.effective_fetch_mode();
             let index = cfg.begin_attempt(&current, mode)?;
             let started = Instant::now();
@@ -984,14 +995,21 @@ impl Pipeline {
             rendered.url = page.final_url.clone();
             rendered.remove_overlay_elements = true;
             rendered.recovery_scroll = !rendered.scan_full_page;
-            rendered.timeout = cfg.remaining_timeout();
+            configure_browser_recovery(&mut rendered);
+            let deadline = Self::acquisition_deadline(cfg);
+            rendered.timeout = deadline.saturating_duration_since(tokio::time::Instant::now());
             if let Some(context) = &cfg.execution {
                 context.report.lock().unwrap().upgrade_reason = Some("javascript_shell".into());
             }
             let index = cfg.begin_attempt(&rendered.url, FetchMode::Browser)?;
             let phase = Phase::start("browser_fetch");
             let started = Instant::now();
-            let response = self.browser.fetch(rendered).await.map_err(browser_error);
+            let response =
+                match tokio::time::timeout_at(deadline, self.browser.fetch(rendered)).await {
+                    Ok(response) => response.map_err(browser_error),
+                    Err(_) => Err(CrawlError::fetch("browser exceeded its acquisition budget")
+                        .diagnosed(FailureCode::BrowserDeadline)),
+                };
             phase.complete(response.is_ok());
             record_attempt(cfg, index, FetchMode::Browser, started, &response);
             let mut next = response.map_err(|error| {
@@ -1472,6 +1490,32 @@ impl Pipeline {
         }
         result
     }
+}
+
+fn configure_browser_recovery(request: &mut FetchRequest) {
+    // The automatic JS-shell recovery needs a loaded DOM. Waiting for all
+    // subresources can spend the whole page budget on an already usable page.
+    if matches!(request.wait_until, crate::WaitUntil::Load) {
+        request.wait_until = crate::WaitUntil::DomContentLoaded;
+    }
+}
+
+fn network_timeout_error(url: &str, cfg: &CrawlerRunConfig) -> CrawlError {
+    let code = if cfg.effective_fetch_mode() == FetchMode::Browser {
+        FailureCode::BrowserDeadline
+    } else {
+        FailureCode::Deadline
+    };
+    CrawlError::Other(cfg.execution.as_ref().map_or_else(
+        || {
+            format!(
+                "network task deadline exceeded (budget={}ms, URL={url})",
+                cfg.page_timeout_ms
+            )
+        },
+        |context| deadline_reason(context, cfg.page_timeout_ms),
+    ))
+    .diagnosed(code)
 }
 
 fn browser_handoff(url: &str, page: FetchedPage, started: Instant) -> CrawlResult {

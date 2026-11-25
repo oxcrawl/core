@@ -13,6 +13,9 @@ use url::Url;
 
 mod tdm;
 
+const ROBOTS_VERIFICATION_BUDGET: Duration = Duration::from_secs(10);
+const FIRST_FETCH_BUDGET: Duration = Duration::from_secs(7);
+
 #[derive(Debug, Clone)]
 struct Rule {
     allow: bool,
@@ -377,7 +380,7 @@ impl RobotsCache {
         let fetched = async {
             let mut url = format!("{key}/robots.txt");
             let mut approval_expires_at = u64::MAX;
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            let deadline = tokio::time::Instant::now() + ROBOTS_VERIFICATION_BUDGET;
             let mut retried = false;
             loop {
                 stage = "publisher_admission";
@@ -402,22 +405,35 @@ impl RobotsCache {
                 }
                 attempts += 1;
                 stage = "fetch";
-                let response = self
-                    .fetcher
-                    .fetch(FetchRequest {
-                        public_only: public_only || self.approved_sources.is_some(),
-                        follow_redirects: false,
-                        url: url.clone(),
-                        timeout: remaining,
-                        user_agent: self.ua.clone(),
-                        headers: headers.clone(),
-                        origin_budget: budget,
-                        origin_spacing: spacing,
-                        approval_expires_at: (approval_expires_at != u64::MAX)
-                            .then_some(approval_expires_at),
-                        ..FetchRequest::default()
-                    })
-                    .await;
+                let request = FetchRequest {
+                    public_only: public_only || self.approved_sources.is_some(),
+                    follow_redirects: false,
+                    url: url.clone(),
+                    timeout: remaining,
+                    user_agent: self.ua.clone(),
+                    headers: headers.clone(),
+                    origin_budget: budget,
+                    origin_spacing: spacing,
+                    approval_expires_at: (approval_expires_at != u64::MAX)
+                        .then_some(approval_expires_at),
+                    ..FetchRequest::default()
+                };
+                // A slow first exchange should leave time for the existing
+                // transient retry. Both attempts still require a policy slot.
+                let response = if !retried && remaining > FIRST_FETCH_BUDGET {
+                    match tokio::time::timeout(FIRST_FETCH_BUDGET, self.fetcher.fetch(request))
+                        .await
+                    {
+                        Ok(result) => result,
+                        Err(_) => {
+                            retried = true;
+                            retry_cause = Some("first robots.txt fetch timed out".into());
+                            continue;
+                        }
+                    }
+                } else {
+                    self.fetcher.fetch(request).await
+                };
                 let page = match response {
                     Ok(page) => page,
                     Err(error) if !retried && error.retry_class() == RetryClass::Transient => {
@@ -492,7 +508,7 @@ impl RobotsCache {
                 "robots redirect limit exceeded".into(),
             ))
         };
-        let fetched = tokio::time::timeout(Duration::from_secs(10), fetched)
+        let fetched = tokio::time::timeout(ROBOTS_VERIFICATION_BUDGET, fetched)
             .await
             .unwrap_or_else(|_| Err(robots_deadline_error(stage, retry_cause.as_deref())));
         let mut page = match fetched {
@@ -1191,6 +1207,37 @@ mod tests {
                 assert_eq!(fetcher.calls.load(Ordering::SeqCst), 2);
             }
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_first_robots_fetch_leaves_time_for_a_restrictive_reply() {
+        struct StallsOnce(AtomicUsize);
+        #[async_trait]
+        impl Fetcher for StallsOnce {
+            async fn fetch(&self, req: FetchRequest) -> Result<FetchedPage, CrawlError> {
+                if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                    std::future::pending().await
+                } else {
+                    assert!(req.timeout <= Duration::from_secs(3));
+                    Ok(FetchedPage {
+                        final_url: req.url,
+                        status: 200,
+                        headers: vec![("content-type".into(), "text/plain".into())],
+                        body: b"User-agent: *\nDisallow: /private\n".to_vec(),
+                        ..Default::default()
+                    })
+                }
+            }
+        }
+        let fetch = Arc::new(StallsOnce(AtomicUsize::new(0)));
+        let robots = RobotsCache::new(fetch.clone(), "oxcrawl/1");
+        assert!(
+            !robots
+                .allowed("https://example.com/private", "oxcrawl/1")
+                .await
+                .unwrap()
+        );
+        assert_eq!(fetch.0.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test(start_paused = true)]

@@ -51,6 +51,7 @@ failure_codes! {
     TransientFetch => ("transient_fetch", "acquisition"),
     Fetch => ("fetch_failed", "acquisition"),
     Deadline => ("deadline", "acquisition"),
+    OriginWaitDeadline => ("origin_wait_deadline", "policy"),
     ValidationDeadline => ("validation_deadline", "validation"),
     BrowserDeadline => ("browser_deadline", "browser"),
     ParsingDeadline => ("parsing_deadline", "parsing"),
@@ -125,7 +126,7 @@ impl CrawlError {
         match self {
             Self::Diagnosed { code, .. } => *code,
             Self::PolicyDenied(_) => FailureCode::PolicyDenied,
-            Self::OriginWaitDeadline(_) => FailureCode::Deadline,
+            Self::OriginWaitDeadline(_) => FailureCode::OriginWaitDeadline,
             Self::SignerUnavailable => FailureCode::SignerUnavailable,
             Self::AccessRestricted(_) => FailureCode::AccessRestricted,
             Self::InvalidUrl(_) => FailureCode::InvalidUrl,
