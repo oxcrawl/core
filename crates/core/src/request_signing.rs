@@ -142,18 +142,44 @@ fn target(raw: &str) -> Result<url::Url, CrawlError> {
         return Err(error("signed URL too long"));
     }
     let mut url = url::Url::parse(raw).map_err(|_| error("invalid signed URL"))?;
-    if url.scheme() != "https"
+    if !matches!(url.scheme(), "http" | "https")
         || url.host_str().is_none()
         || !url.username().is_empty()
         || url.password().is_some()
     {
         return Err(error(
-            "signed crawling requires HTTPS without URL credentials",
+            "signed crawling requires HTTP or HTTPS without URL credentials",
         ));
     }
     url.set_fragment(None);
     Ok(url)
 }
+pub fn public_http_header(name: &str, value: &str) -> bool {
+    if name.eq_ignore_ascii_case("connection") {
+        return value.eq_ignore_ascii_case("close");
+    }
+    [
+        "accept",
+        "accept-encoding",
+        "accept-language",
+        "cache-control",
+        "if-modified-since",
+        "if-none-match",
+        "pragma",
+        "sec-ch-ua",
+        "sec-ch-ua-mobile",
+        "sec-ch-ua-platform",
+        "sec-fetch-dest",
+        "sec-fetch-mode",
+        "sec-fetch-site",
+        "sec-fetch-user",
+        "upgrade-insecure-requests",
+        "user-agent",
+    ]
+    .iter()
+    .any(|allowed| name.eq_ignore_ascii_case(allowed))
+}
+
 fn parameters(
     created: u64,
     expires: u64,
@@ -298,7 +324,11 @@ impl Ed25519Signer {
             return Err(error("invalid signing key configuration"));
         }
         let url = target(&identity)?;
-        if url.as_str() != identity || url.path() != "/" || url.query().is_some() {
+        if url.scheme() != "https"
+            || url.as_str() != identity
+            || url.path() != "/"
+            || url.query().is_some()
+        {
             return Err(error(
                 "signer identity must be a canonical HTTPS origin ending in /",
             ));
@@ -357,7 +387,7 @@ pub fn public_crawl_record(record: &RequestAuthorization) -> Result<serde_json::
         url::Url::parse(&record.origin).map_err(|_| error("invalid public crawl record"))?;
     if record.request_id.len() != 64
         || !record.request_id.bytes().all(|b| b.is_ascii_hexdigit())
-        || origin.scheme() != "https"
+        || !matches!(origin.scheme(), "http" | "https")
         || origin.origin().ascii_serialization() != record.origin
         || record.method.is_empty()
         || record.method.len() > 32
@@ -514,11 +544,28 @@ impl SigningContext {
         if req.method.is_empty() {
             req.method = "GET".into();
         }
+        if url.scheme() == "http" {
+            // A valid signature does not protect credentials on a plaintext wire.
+            if !matches!(req.method.as_str(), "GET" | "HEAD")
+                || !req.body.is_empty()
+                || !req.cookies.is_empty()
+                || req
+                    .headers
+                    .iter()
+                    .any(|(name, value)| !public_http_header(name, value))
+            {
+                return Err(error(
+                    "plain HTTP crawling requires a public GET or HEAD without credentials or a body",
+                ));
+            }
+        }
         let keyid = self.signer.key_id().to_string();
         let identity = self.signer.identity().to_string();
+        let identity_url = target(&identity)?;
         if !quoted_safe(&keyid)
             || !quoted_safe(&identity)
-            || target(&identity)?.origin().ascii_serialization() + "/" != identity
+            || identity_url.scheme() != "https"
+            || identity_url.origin().ascii_serialization() + "/" != identity
         {
             return Err(error("invalid signer identity"));
         }
@@ -758,6 +805,11 @@ pub fn inspect_signature_base(
         .is_none()
     {
         return Err(error("invalid signing digest"));
+    }
+    if url.scheme() == "http" && (!matches!(method, "GET" | "HEAD") || encoded != hash(&[])) {
+        return Err(error(
+            "plain HTTP signing requires a GET or HEAD without a body",
+        ));
     }
     let request_id = field(3, "oxcrawl-request-id")?;
     let version = field(5, "oxcrawl-signature-version")?;
@@ -1252,6 +1304,26 @@ mod tests {
                     .unwrap();
                 assert_eq!(resource.share_bps, 0);
                 assert!(resource.value.is_none());
+                let plain = ctx
+                    .prepare(FetchRequest {
+                        url: "http://example.com/only-http".into(),
+                        method: "GET".into(),
+                        ..Default::default()
+                    })
+                    .await;
+                if paid {
+                    assert!(plain.is_err());
+                } else {
+                    let revenue = verify(&plain.unwrap(), &key, None)
+                        .unwrap()
+                        .billing
+                        .unwrap()
+                        .revenue
+                        .unwrap();
+                    assert_eq!(revenue.origin, "http://example.com");
+                    assert_eq!(revenue.share_bps, 0);
+                    assert!(revenue.value.is_none());
+                }
                 let again = verify(&ctx.prepare(request()).await.unwrap(), &key, None).unwrap();
                 assert_ne!(verified.request_id, again.request_id);
             }
@@ -1453,6 +1525,69 @@ mod tests {
             now,
         )
     }
+    #[tokio::test]
+    async fn public_http_signs_the_original_url_and_blocks_credential_headers() {
+        let key = signer();
+        let audit = Arc::new(Audit::default());
+        let ctx = SigningContext {
+            signer: key.clone(),
+            audit: audit.clone(),
+        };
+        let target = FetchRequest {
+            url: "http://example.com/only-http?q=1".into(),
+            method: "GET".into(),
+            headers: vec![("Accept".into(), "text/html".into())],
+            ..Default::default()
+        };
+        let signed = ctx.prepare(target.clone()).await.unwrap();
+        assert_eq!(signed.url, target.url);
+        let verified = verify(&signed, &key, None).unwrap();
+        let params = header(&signed.headers, "signature-input")
+            .unwrap()
+            .split_once(", bot=")
+            .unwrap()
+            .0
+            .strip_prefix("crawl=")
+            .unwrap();
+        let bytes = base(&signed.method, &signed.url, &signed.headers, params, false).unwrap();
+        let inspected = inspect_signature_base(
+            bytes.as_bytes(),
+            key.identity(),
+            key.key_id(),
+            verified.created,
+        )
+        .unwrap();
+        assert_eq!(inspected.origin, "http://example.com");
+        assert!(
+            inspect_signature_base(
+                bytes
+                    .replace("http://example.com/only-http?q=1", "http://127.0.0.1/")
+                    .as_bytes(),
+                key.identity(),
+                key.key_id(),
+                verified.created,
+            )
+            .is_err()
+        );
+        for name in ["Authorization", "Cookie", "X-API-Key"] {
+            let mut request = target.clone();
+            request.headers.push((name.into(), "secret".into()));
+            assert!(ctx.prepare(request).await.is_err());
+        }
+        let mut request = target;
+        request.body = b"secret".to_vec();
+        assert!(ctx.prepare(request).await.is_err());
+        let recorded = &audit.0.lock().unwrap()[0];
+        assert_eq!(
+            public_crawl_record(recorded).unwrap()["origin"],
+            "http://example.com"
+        );
+        assert!(
+            Ed25519Signer::from_seed(&[7; 32], "key".into(), "http://crawler.example/".into())
+                .is_err()
+        );
+    }
+
     #[tokio::test]
     async fn binary_body_roundtrip_history_and_fresh_attempts() {
         let key = signer();

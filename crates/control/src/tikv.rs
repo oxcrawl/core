@@ -534,7 +534,7 @@ impl JobStore for TikvStore {
         &self,
         request_id: &str,
         created: u64,
-        regional_rps: u32,
+        workspace_rps: u32,
     ) -> Result<(), ControlError> {
         let item = crate::lease::active_item()
             .ok_or_else(|| ControlError::msg("signing requires a delivery lease"))?;
@@ -542,13 +542,12 @@ impl JobStore for TikvStore {
             || !request_id
                 .bytes()
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            || !(1..=128).contains(&regional_rps)
+            || !(1..=128).contains(&workspace_rps)
         {
             return Err(ControlError::msg("invalid signing admission"));
         }
         let unique = format!("c4/audit/signing-id/{request_id}");
         let expiry = format!("c4/audit/signing-expiry/{created:020}/{request_id}");
-        let budget = "c4/audit/signing-budget-v1";
         state_txn!(self, txn, {
             let now = unix_ms() / 1000;
             if created > now.saturating_add(5) || now.saturating_sub(created) > 30 {
@@ -568,8 +567,14 @@ impl JobStore for TikvStore {
             {
                 return Err(ControlError::msg("signing identity already consumed"));
             }
+            use sha2::{Digest, Sha256};
+            let workspace: String = Sha256::digest(row.tenant.as_bytes())
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            let budget = format!("c4/audit/signing-workspace-budget-v1/{workspace}");
             let prior = txn
-                .get_for_update(budget.to_string())
+                .get_for_update(budget.clone())
                 .await
                 .map_err(|_| ControlError::msg("signing budget read failed"))?;
             let (second, count): (u64, u32) = match prior {
@@ -582,27 +587,33 @@ impl JobStore for TikvStore {
                 return Err(ControlError::msg("signing clock moved backwards"));
             }
             let count = if now == second { count } else { 0 };
-            if count >= regional_rps {
-                return Err(ControlError::msg("regional signing budget exhausted"));
+            if count >= workspace_rps {
+                return Err(ControlError::msg("workspace signing budget exhausted"));
             }
             txn_put(
                 &mut txn,
-                budget,
+                &budget,
                 &serde_json::to_vec(&(now, count + 1))
                     .map_err(|_| ControlError::msg("signing budget encoding failed"))?,
             )
             .await?;
             txn_put(&mut txn, &unique, &created.to_be_bytes()).await?;
             txn_put(&mut txn, &expiry, unique.as_bytes()).await?;
-            // Bounded reclamation is safe: signatures older than this range cannot be admitted.
+            Ok(())
+        })
+    }
+    async fn prune_expired_request_signatures(&self) -> Result<(), ControlError> {
+        state_txn!(self, txn, false, {
+            let now = unix_ms() / 1000;
+            // Signatures older than this range cannot be admitted.
             let expired = txn
                 .scan(
                     "c4/audit/signing-expiry/".to_string()
                         ..format!("c4/audit/signing-expiry/{:020}/", now.saturating_sub(120)),
-                    128,
+                    512,
                 )
                 .await
-                .map_err(|_| ControlError::msg("signing identity GC failed"))?
+                .map_err(txn_error)?
                 .collect::<Vec<_>>();
             for pair in expired {
                 let identity = String::from_utf8(pair.value().clone())
@@ -612,12 +623,8 @@ impl JobStore for TikvStore {
                 {
                     return Err(ControlError::msg("invalid signing expiry pointer"));
                 }
-                txn.delete(identity)
-                    .await
-                    .map_err(|_| ControlError::msg("signing identity GC failed"))?;
-                txn.delete(pair.key().clone())
-                    .await
-                    .map_err(|_| ControlError::msg("signing identity GC failed"))?;
+                txn.delete(identity).await.map_err(txn_error)?;
+                txn.delete(pair.key().clone()).await.map_err(txn_error)?;
             }
             Ok(())
         })
@@ -1314,7 +1321,10 @@ impl JobStore for TikvStore {
             if origin.len() > 512
                 || url::Url::parse(&origin)
                     .ok()
-                    .filter(|u| u.scheme() == "https" && u.origin().ascii_serialization() == origin)
+                    .filter(|u| {
+                        matches!(u.scheme(), "http" | "https")
+                            && u.origin().ascii_serialization() == origin
+                    })
                     .is_none()
             {
                 return Err(ControlError::msg("invalid request authorization origin"));
@@ -3318,6 +3328,10 @@ mod tests {
             parse_public_record_query("https://example.com/").unwrap(),
             PublicRecordQuery::Origin(origin) if origin == "https://example.com"
         ));
+        assert!(matches!(
+            parse_public_record_query("http://example.com/").unwrap(),
+            PublicRecordQuery::Origin(origin) if origin == "http://example.com"
+        ));
         let id = "ab".repeat(32);
         assert!(matches!(
             parse_public_record_query(&id.to_ascii_uppercase()).unwrap(),
@@ -3532,18 +3546,18 @@ fn archive_origin_query(raw: &str) -> Option<String> {
     if raw.is_empty()
         || raw.len() > 2048
         || raw.contains('@')
-        || raw.contains("://") && !raw.starts_with("https://")
+        || raw.contains("://") && !raw.starts_with("http://") && !raw.starts_with("https://")
     {
         return None;
     }
-    let candidate = if raw.starts_with("https://") {
+    let candidate = if raw.starts_with("http://") || raw.starts_with("https://") {
         raw.to_string()
     } else {
         format!("https://{raw}")
     };
     let url = url::Url::parse(&candidate).ok()?;
     let host = url.host_str()?;
-    if url.scheme() != "https"
+    if !matches!(url.scheme(), "http" | "https")
         || !url.username().is_empty()
         || url.password().is_some()
         || (!host.contains('.') && host.parse::<std::net::IpAddr>().is_err())
@@ -3562,7 +3576,7 @@ fn archive_entry(
 ) -> Option<serde_json::Value> {
     if crawled_at == 0
         || origin.len() > 512
-        || !origin.starts_with("https://")
+        || !(origin.starts_with("http://") || origin.starts_with("https://"))
         || !url.starts_with(origin)
         || url.len() > 2048
         || url.contains('#')
@@ -3590,7 +3604,7 @@ fn project_archive_entry(value: &serde_json::Value, now: u64) -> Option<serde_js
     let crawled_at = value.get("crawled_at")?.as_u64()?;
     if crawled_at == 0
         || origin.len() > 512
-        || !origin.starts_with("https://")
+        || !(origin.starts_with("http://") || origin.starts_with("https://"))
         || crawled_at.saturating_add(90 * 86400) < now
     {
         return None;
@@ -3663,10 +3677,10 @@ fn parse_public_record_query(raw: &str) -> Result<PublicRecordQuery, ControlErro
     if raw.len() == 64 && raw.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Ok(PublicRecordQuery::Id(raw.to_ascii_lowercase()));
     }
-    if raw.contains("://") && !raw.starts_with("https://") {
+    if raw.contains("://") && !raw.starts_with("http://") && !raw.starts_with("https://") {
         return Err(ControlError::msg("invalid public crawl query"));
     }
-    let candidate = if raw.starts_with("https://") {
+    let candidate = if raw.starts_with("http://") || raw.starts_with("https://") {
         raw.to_string()
     } else {
         format!("https://{raw}")
@@ -3676,7 +3690,7 @@ fn parse_public_record_query(raw: &str) -> Result<PublicRecordQuery, ControlErro
     let host = url
         .host_str()
         .ok_or_else(|| ControlError::msg("invalid public crawl query"))?;
-    if url.scheme() != "https"
+    if !matches!(url.scheme(), "http" | "https")
         || !url.username().is_empty()
         || url.password().is_some()
         || url.query().is_some()

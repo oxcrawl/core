@@ -207,15 +207,20 @@ pub trait JobStore: Send + Sync {
     ) -> Result<u64, ControlError> {
         Err(ControlError::msg("regional origin budget unavailable"))
     }
-    /// Broker admission must consume an identity and budget in the same transaction as fencing.
+    /// Consume a request identity and its workspace budget in the fenced transaction.
     /// Non-regional stores cannot be used as a production signer authority.
     async fn reserve_request_signature(
         &self,
         _request_id: &str,
         _created: u64,
-        _regional_rps: u32,
+        _workspace_rps: u32,
     ) -> Result<(), ControlError> {
         Err(ControlError::msg("durable signing admission unavailable"))
+    }
+    async fn prune_expired_request_signatures(&self) -> Result<(), ControlError> {
+        Err(ControlError::msg(
+            "durable signing identity cleanup unavailable",
+        ))
     }
     async fn public_crawl_origins(
         &self,

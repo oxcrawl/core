@@ -1651,3 +1651,92 @@ async fn atomic_admission_and_publication_survive_replica_replacement() {
     txn.delete("c4/config/cluster".to_string()).await.unwrap();
     txn.commit().await.unwrap();
 }
+
+#[tokio::test]
+#[ignore = "requires isolated local TiKV; uses OXCRAWL_TEST_TIKV_PD"]
+async fn signing_reservations_share_each_workspaces_budget_only() {
+    use crawl4rs_control::{unix_ms, with_item_lease};
+
+    let pd = std::env::var("OXCRAWL_TEST_TIKV_PD").expect("isolated PD endpoint");
+    assert!(pd.starts_with("127.0.0.1:"));
+    let store = TikvStore::connect(&pd).await.unwrap();
+    let nonce = uuid::Uuid::new_v4().simple().to_string();
+    let mut leases = Vec::new();
+    for (index, tenant) in [
+        format!("{nonce}-a"),
+        format!("{nonce}-a"),
+        format!("{nonce}-b"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let crawl_id = format!("signing-workspace-{nonce}-{index}");
+        store
+            .insert(&CrawlHeader {
+                id: crawl_id.clone(),
+                tenant: tenant.clone(),
+                status: "running".into(),
+                idempotency_key: None,
+                webhook_url: None,
+                payload_json: "{}".into(),
+                created_at: 0,
+                webhook_result: None,
+            })
+            .await
+            .unwrap();
+        let host = format!("workspace-{nonce}-{index}.test");
+        let shard = partition_of(&host);
+        store
+            .enqueue(FrontierItem {
+                logical_page_id: String::new(),
+                page_execution: None,
+                id: crawl_id.clone(),
+                crawl_id,
+                tenant,
+                url: format!("https://{host}/"),
+                host,
+                shard,
+                lane: "http".into(),
+                attempt: 0,
+                depth: 0,
+                redelivered: 0,
+                lease_token: String::new(),
+            })
+            .await
+            .unwrap();
+        leases.push(store.pull(&[shard], "http", 1).await.unwrap().remove(0));
+    }
+
+    let clock = unix_ms();
+    tokio::time::sleep(std::time::Duration::from_millis(1000 - clock % 1000 + 30)).await;
+    let created = unix_ms() / 1000;
+    let ids: Vec<_> = (0..3).map(|index| format!("{nonce}{index:032x}")).collect();
+    let (a, b, c) = tokio::join!(
+        with_item_lease(
+            leases[0].clone(),
+            store.reserve_request_signature(&ids[0], created, 1)
+        ),
+        with_item_lease(
+            leases[1].clone(),
+            store.reserve_request_signature(&ids[1], created, 1)
+        ),
+        with_item_lease(
+            leases[2].clone(),
+            store.reserve_request_signature(&ids[2], created, 1)
+        ),
+    );
+    assert_eq!(usize::from(a.is_ok()) + usize::from(b.is_ok()), 1);
+    c.expect("the other workspace has its own budget");
+    store.prune_expired_request_signatures().await.unwrap();
+    let error = with_item_lease(
+        leases[2].clone(),
+        store.reserve_request_signature(&ids[2], created, 1),
+    )
+    .await
+    .unwrap_err();
+    assert!(error.to_string().contains("already consumed"), "{error}");
+    for lease in leases {
+        store.ack_item(&lease).await.unwrap();
+        store.delete_crawl(&lease.crawl_id).await.unwrap();
+    }
+}
