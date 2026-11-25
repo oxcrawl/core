@@ -275,6 +275,9 @@ pub struct RobotsCache {
     last: Mutex<HashMap<String, Instant>>,
 }
 fn robots_deadline_error(stage: &str, retry_cause: Option<&str>) -> CrawlError {
+    if stage == "publisher_admission" {
+        return CrawlError::OriginWaitDeadline("origin policy wait exceeds robots lookup deadline");
+    }
     let mut message =
         format!("robots acquisition deadline exceeded (10s total budget, stage={stage})");
     if let Some(cause) = retry_cause {
@@ -513,9 +516,16 @@ impl RobotsCache {
             .unwrap_or_else(|_| Err(robots_deadline_error(stage, retry_cause.as_deref())));
         let mut page = match fetched {
             Ok(page) => page,
-            // A signer outage says nothing about this origin's policy. Keep
-            // existing rules and validators so the next refresh can recover.
-            Err(e) if e.failure_code() == crawl4rs_core::FailureCode::SignerUnavailable => {
+            // A signer outage or a publisher wait deadline gives us no new
+            // robots policy. Preserve the typed failure and let the next
+            // request retry the refresh as soon as publisher pacing allows.
+            Err(e)
+                if matches!(
+                    e.failure_code(),
+                    crawl4rs_core::FailureCode::SignerUnavailable
+                        | crawl4rs_core::FailureCode::OriginWaitDeadline
+                ) =>
+            {
                 return Err(e);
             }
             Err(e) => {
@@ -1275,6 +1285,49 @@ mod tests {
         );
         assert_eq!(fetcher.0.load(Ordering::SeqCst), 2);
     }
+    #[tokio::test(start_paused = true)]
+    async fn robots_lookup_reports_the_deadline_while_waiting_for_the_origin_slot() {
+        let (cache, fetches) = cache(404, false);
+        let url = "https://example.com/";
+        let slot = cache.coordinator.robots_slot(url).await.unwrap();
+        assert!(matches!(
+            cache.allowed(url, "oxcrawl/1").await,
+            Err(CrawlError::OriginWaitDeadline(_))
+        ));
+        assert_eq!(fetches.load(Ordering::SeqCst), 0);
+        drop(slot);
+        assert!(cache.allowed(url, "oxcrawl/1").await.unwrap());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn origin_wait_deadline_does_not_cache_missing_policy() {
+        struct Budget(AtomicUsize);
+
+        #[async_trait]
+        impl Fetcher for Budget {
+            async fn fetch(&self, _: FetchRequest) -> Result<FetchedPage, CrawlError> {
+                if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return Err(CrawlError::OriginWaitDeadline(
+                        "regional origin wait exceeds page deadline",
+                    ));
+                }
+                Ok(FetchedPage {
+                    status: 200,
+                    body: b"User-agent: *\nDisallow: /private\n".to_vec(),
+                    ..Default::default()
+                })
+            }
+        }
+
+        let cache = RobotsCache::new(Arc::new(Budget(AtomicUsize::new(0))), "oxcrawl/1");
+        let url = "https://example.com/private";
+        assert!(matches!(
+            cache.allowed(url, "oxcrawl/1").await,
+            Err(CrawlError::OriginWaitDeadline(_))
+        ));
+        assert!(!cache.allowed(url, "oxcrawl/1").await.unwrap());
+    }
+
     #[tokio::test]
     async fn challenged_missing_files_never_allow_content() {
         for status in [200, 401, 403, 404, 410] {
