@@ -431,6 +431,21 @@ impl BrowserSession for CdpSession {
         self.run_js(&req.js_code_before_wait).await?;
         if let Some(selector) = &req.wait_for {
             self.wait_for_condition(selector, req.timeout).await?;
+        } else if req.recovery_wait_for_text {
+            // Reserve time to capture the document even if hydration never finishes.
+            let remaining = self
+                .socket
+                .page_deadline
+                .map(|deadline| deadline.saturating_duration_since(tokio::time::Instant::now()))
+                .unwrap_or_default();
+            let budget = remaining
+                .saturating_sub(Duration::from_millis(500))
+                .min(Duration::from_millis(1500));
+            self.wait_for_expression(
+                "(document.body?.innerText || '').trim().length >= 80",
+                budget,
+            )
+            .await?;
         }
         if !req.delay_before_return_html.is_zero() {
             self.wait_delay(req.delay_before_return_html).await?;
@@ -944,15 +959,28 @@ impl CdpSession {
                 serde_json::to_string(selector).unwrap_or_else(|_| "\"\"".into())
             )
         };
-        let start = std::time::Instant::now();
-        while start.elapsed() < budget {
-            let value = self.eval(&expr, true).await?;
-            if value["result"]["result"]["value"].as_bool() == Some(true) {
-                return Ok(());
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+        if self.wait_for_expression(&expr, budget).await? {
+            Ok(())
+        } else {
+            Err(CrawlError::fetch(format!("wait_for timed out: {spec}")))
         }
-        Err(CrawlError::fetch(format!("wait_for timed out: {spec}")))
+    }
+
+    async fn wait_for_expression(
+        &mut self,
+        expression: &str,
+        budget: Duration,
+    ) -> Result<bool, CrawlError> {
+        let deadline = tokio::time::Instant::now() + budget;
+        while tokio::time::Instant::now() < deadline {
+            let value = self.eval(expression, true).await?;
+            if value["result"]["result"]["value"].as_bool() == Some(true) {
+                return Ok(true);
+            }
+            let next = tokio::time::Instant::now() + Duration::from_millis(50);
+            tokio::time::sleep_until(next.min(deadline)).await;
+        }
+        Ok(false)
     }
 }
 
@@ -1626,6 +1654,14 @@ async fn read_cdp(socket: &mut PolicySocket) -> Result<Value, CrawlError> {
                 let tx = socket.tx.clone();
                 let signing = socket.signing.clone();
                 let wire_request = p["request"].clone();
+                let signing_retry_deadline = if document_frame.is_some()
+                    && !billing_resource
+                    && wire_request["method"].as_str() == Some("GET")
+                {
+                    socket.page_deadline
+                } else {
+                    None
+                };
                 socket.tasks.push(tokio::spawn(async move {
                     let result = async {
                         let lease = policy.0.before(&url).await?;
@@ -1639,7 +1675,25 @@ async fn read_cdp(socket: &mut PolicySocket) -> Result<Value, CrawlError> {
                             .await?;
                             request.signing_resource = billing_resource;
                             policy.0.acquire_origin(&url).await?;
-                            let prepared = signing.prepare(request).await?;
+                            let retry = signing_retry_deadline
+                                .filter(|_| !has_body)
+                                .map(|deadline| (deadline, request.clone()));
+                            let prepared = match (signing.prepare(request).await, retry) {
+                                (Err(CrawlError::SignerUnavailable), Some((deadline, request))) => {
+                                    let next = tokio::time::Instant::now() + Duration::from_secs(1);
+                                    if next >= deadline {
+                                        return Err(CrawlError::SignerUnavailable);
+                                    }
+                                    // The browser is paused. Recheck policy and origin
+                                    // pacing before trying a fresh signature.
+                                    tokio::time::sleep_until(next).await;
+                                    policy.0.before_submit(&url)?;
+                                    policy.0.acquire_origin(&url).await?;
+                                    policy.0.before_submit(&url)?;
+                                    signing.prepare(request).await?
+                                }
+                                (result, _) => result?,
+                            };
                             let body = if has_body {
                                 Some(
                                     crawl4rs_core::run_cpu(move || {
@@ -2067,14 +2121,18 @@ mod tests {
         assert!(!main_document_response(&event, "main", None));
     }
 
-    struct ExamplePolicy(Arc<tokio::sync::Mutex<std::time::Instant>>);
+    struct FixturePolicy {
+        origin: String,
+        gate: Arc<tokio::sync::Mutex<std::time::Instant>>,
+    }
+
     #[async_trait]
-    impl crawl4rs_core::NetworkPolicy for ExamplePolicy {
+    impl crawl4rs_core::NetworkPolicy for FixturePolicy {
         async fn before(&self, url: &str) -> Result<NetworkLease, CrawlError> {
-            if !url.starts_with("https://example.com/") {
+            if crawl4rs_core::origin(url)? != self.origin {
                 return Err(CrawlError::RobotsDenied(url.into()));
             }
-            Ok(NetworkLease::new(self.0.clone().lock_owned().await))
+            Ok(NetworkLease::new(self.gate.clone().lock_owned().await))
         }
         fn after(&self, _: &str, _: u16, _: &[(String, String)], _: &[u8]) {}
     }
@@ -2084,11 +2142,56 @@ mod tests {
             url: url.to_string(),
             timeout: Duration::from_secs(25),
             user_agent: crawl4rs_core::default_user_agent(),
-            network_policy: Some(SharedNetworkPolicy(Arc::new(ExamplePolicy(Arc::new(
-                tokio::sync::Mutex::new(std::time::Instant::now()),
-            ))))),
+            network_policy: Some(SharedNetworkPolicy(Arc::new(FixturePolicy {
+                origin: crawl4rs_core::origin(url).unwrap(),
+                gate: Arc::new(tokio::sync::Mutex::new(std::time::Instant::now())),
+            }))),
             ..FetchRequest::default()
         }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an installed Chromium binary"]
+    async fn automatic_recovery_captures_text_added_after_dom_ready() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        assert!(find_browser().is_some(), "Chromium is required");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let body = r#"<!doctype html><main id="app"></main>
+                <script>
+                    document.addEventListener('DOMContentLoaded', () => {
+                        setTimeout(() => {
+                            document.getElementById('app').textContent =
+                                'Recovered hydration content. This sentence is long enough to represent actual visible article text.';
+                        }, 650);
+                    });
+                </script>"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut request = [0; 2048];
+                if matches!(
+                    timeout(Duration::from_secs(1), stream.read(&mut request)).await,
+                    Ok(Ok(1..))
+                ) {
+                    let _ = stream.write_all(response.as_bytes()).await;
+                }
+            }
+        });
+
+        let pool = BrowserPool::new(Arc::new(CdpFactory));
+        let mut request = request(&format!("http://{address}/hydration"));
+        request.wait_until = crawl4rs_core::WaitUntil::DomContentLoaded;
+        request.recovery_wait_for_text = true;
+        let response = pool.run(&request).await;
+        server.abort();
+        let body = response.expect("render the delayed fixture").body;
+        let html = String::from_utf8_lossy(&body);
+        assert!(html.contains("<main id=\"app\">Recovered hydration content."));
     }
 
     #[tokio::test]
@@ -2614,6 +2717,59 @@ mod policy_tests {
     }
     fn paused(id: &str) -> Value {
         json!({"sessionId":"main","method":"Fetch.requestPaused","params":{"requestId":id,"networkId":id,"request":{"url":"https://example.com/blocked"}}})
+    }
+
+    #[tokio::test]
+    async fn main_browser_get_retries_signer_503_before_dispatch() {
+        use crawl4rs_core::request_signing::*;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Default)]
+        struct Audit(AtomicUsize);
+        #[async_trait]
+        impl RequestAudit for Audit {
+            async fn authorize(&self, _: RequestAuthorization) -> Result<(), CrawlError> {
+                if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Err(CrawlError::SignerUnavailable)
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        let (mut socket, mut server) = fixture(false).await;
+        socket.page_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(5));
+        let audit = Arc::new(Audit::default());
+        socket.signing = Some(SigningContext {
+            signer: Arc::new(
+                Ed25519Signer::from_seed(
+                    &[7; 32],
+                    "browser-key".into(),
+                    "https://crawler.example/".into(),
+                )
+                .unwrap(),
+            ),
+            audit: audit.clone(),
+        });
+        let read = tokio::spawn(async move { read_cdp(&mut socket).await });
+        let mut event = paused("retry");
+        event["params"]["resourceType"] = json!("Document");
+        event["params"]["frameId"] = json!("root");
+        event["params"]["request"]["method"] = json!("GET");
+        event["params"]["request"]["headers"] = json!({"Accept":"text/html"});
+        server
+            .send(Message::Text(event.to_string().into()))
+            .await
+            .unwrap();
+
+        let continued = command(&mut server).await;
+        assert_eq!(continued["method"], "Fetch.continueRequest");
+        assert_eq!(audit.0.load(Ordering::SeqCst), 2);
+        server
+            .send(Message::Text(json!({"method":"done"}).to_string().into()))
+            .await
+            .unwrap();
+        assert_eq!(read.await.unwrap().unwrap()["method"], "done");
     }
 
     #[tokio::test]
