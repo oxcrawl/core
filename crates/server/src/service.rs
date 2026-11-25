@@ -508,12 +508,25 @@ impl CrawlService {
         &self,
         tenant: &str,
         urls: Vec<String>,
-        mut cfg: CrawlerRunConfig,
+        cfg: CrawlerRunConfig,
         idempotency_key: Option<String>,
         webhook_url: Option<String>,
     ) -> Result<AdmitOutcome, String> {
+        self.admit_scrape_diagnosed(tenant, urls, cfg, idempotency_key, webhook_url)
+            .await
+            .map_err(|error| error.message)
+    }
+
+    pub(crate) async fn admit_scrape_diagnosed(
+        &self,
+        tenant: &str,
+        urls: Vec<String>,
+        mut cfg: CrawlerRunConfig,
+        idempotency_key: Option<String>,
+        webhook_url: Option<String>,
+    ) -> Result<AdmitOutcome, RequestFailure> {
         single_page_config(&mut cfg);
-        self.admit(tenant, urls, cfg, idempotency_key, webhook_url)
+        self.admit_diagnosed(tenant, urls, cfg, idempotency_key, webhook_url)
             .await
     }
 

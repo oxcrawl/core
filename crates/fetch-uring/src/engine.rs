@@ -653,7 +653,7 @@ impl UringEngine {
         acquire_http_origin(req, &url, deadline)
             .await
             .map_err(|error| {
-                if error.failure_code() == FailureCode::Deadline
+                if error.failure_code() == FailureCode::OriginWaitDeadline
                     && approval_remaining.is_some_and(|remaining| remaining <= req.timeout)
                 {
                     CrawlError::PolicyDenied(

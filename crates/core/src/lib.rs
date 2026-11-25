@@ -2434,13 +2434,25 @@ mod tests {
         let first = p.arun("https://example.com/", &Default::default()).await;
         assert!(first.needs_browser);
         let original = first.execution.unwrap();
-        p.browser = std::sync::Arc::new(FakeFetch {
-            status: 200,
-            body: article("rendered body").into_bytes(),
-            headers: vec![],
-        });
+        struct RecoveryFetch;
+        #[async_trait]
+        impl Fetcher for RecoveryFetch {
+            async fn fetch(&self, request: FetchRequest) -> Result<FetchedPage, CrawlError> {
+                assert!(matches!(request.wait_until, WaitUntil::DomContentLoaded));
+                assert!(request.timeout <= std::time::Duration::from_secs(58));
+                FakeFetch {
+                    status: 200,
+                    body: article("rendered body").into_bytes(),
+                    headers: vec![],
+                }
+                .fetch(request)
+                .await
+            }
+        }
+        p.browser = std::sync::Arc::new(RecoveryFetch);
         let cfg = CrawlerRunConfig {
             fetch_mode: FetchMode::Browser,
+            page_timeout_ms: 60_000,
             execution: Some(std::sync::Arc::new(ExecutionContext {
                 report: Mutex::new(original.clone()),
             })),
