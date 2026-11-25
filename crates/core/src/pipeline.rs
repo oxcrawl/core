@@ -1606,8 +1606,8 @@ impl HostPace {
             .saturating_duration_since(Instant::now())
             .max(self.remaining(&key));
         if wait > Duration::from_secs(10) {
-            return Err(CrawlError::RobotsUnavailable(
-                "policy wait exceeds robots timeout".into(),
+            return Err(CrawlError::OriginWaitDeadline(
+                "origin policy wait exceeds robots lookup deadline",
             ));
         }
         tokio::time::sleep(wait).await;
