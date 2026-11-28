@@ -143,7 +143,7 @@ jobs:
           pids=()
           for host in "${hosts[@]}"; do
             (
-              deadline=$((SECONDS + 45))
+              deadline=$((SECONDS + 135))
               while (( SECONDS < deadline )); do
                 if invocation=$(aws ssm get-command-invocation --instance-id "$host" --command-id "$command" \
                   --cli-connect-timeout 3 --cli-read-timeout 4 \
