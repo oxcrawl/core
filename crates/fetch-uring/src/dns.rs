@@ -1,6 +1,8 @@
 //! One bounded system-resolver authority shared by URL validation and dialling.
+use crawl4rs_core::{CrawlError, DNS_FAILURE_CACHE_TTL, FailureCode};
 use std::{
     collections::HashMap,
+    io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
@@ -9,7 +11,8 @@ use std::{
 pub(crate) const LOOKUP_BUDGET: Duration = Duration::from_secs(4);
 const A: u16 = 1;
 const AAAA: u16 = 28;
-type Cached = Option<(Instant, Result<Vec<IpAddr>, String>)>;
+type LookupResult = Result<Vec<IpAddr>, (io::ErrorKind, String)>;
+type Cached = Option<(Instant, LookupResult)>;
 type Cell = Arc<tokio::sync::Mutex<Cached>>;
 struct Authority {
     transport: Arc<crate::dns_ring::Resolver>,
@@ -64,11 +67,21 @@ pub(crate) fn rand_id() -> std::io::Result<u16> {
 #[async_trait::async_trait]
 impl crawl4rs_core::NameResolver for Authority {
     async fn resolve(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
+        self.resolve_diagnosed(host, port)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    async fn resolve_diagnosed(
+        &self,
+        host: &str,
+        port: u16,
+    ) -> Result<Vec<SocketAddr>, CrawlError> {
         if let Ok(ip) = host.parse::<IpAddr>() {
             return Ok(vec![SocketAddr::new(ip, port)]);
         }
         if host.len() > 253 {
-            return Err("DNS name exceeds bound".into());
+            return Err(dns_failure(io::Error::other("DNS name exceeds bound")));
         }
         let deadline = Instant::now() + LOOKUP_BUDGET;
         let key = host.trim_end_matches('.').to_ascii_lowercase();
@@ -80,7 +93,7 @@ impl crawl4rs_core::NameResolver for Authority {
                     .filter(|(_, (_, c))| Arc::strong_count(c) == 1)
                     .min_by_key(|(_, (at, _))| *at)
                     .map(|(k, _)| k.clone())
-                    .ok_or("DNS cache admission full")?;
+                    .ok_or_else(|| dns_failure(io::Error::other("DNS cache admission full")))?;
                 cache.remove(&oldest);
             }
             let entry = cache
@@ -99,48 +112,57 @@ impl crawl4rs_core::NameResolver for Authority {
         let _waiter = self
             .waiters
             .try_acquire()
-            .map_err(|_| "DNS cache wait admission full")?;
+            .map_err(|_| dns_failure(io::Error::other("DNS cache wait admission full")))?;
         let mut cached = tokio::time::timeout(
             deadline.saturating_duration_since(Instant::now()),
             cell.lock(),
         )
         .await
-        .map_err(|_| "DNS cache coalescing deadline exceeded")?;
+        .map_err(|_| dns_failure(io::Error::other("DNS cache coalescing deadline exceeded")))?;
         if let Some(result) = cached_result(&cached, port) {
             return result;
         }
         let _permit = self
             .admission
             .try_acquire()
-            .map_err(|_| "DNS ring-job admission full")?;
+            .map_err(|_| dns_failure(io::Error::other("DNS ring-job admission full")))?;
         let (result, ttl) = match self.transport.lookup(&key, deadline).await {
-            Ok((ips, ttl)) if !ips.is_empty() => (Ok(ips), ttl.min(60)),
-            Ok(_) => (Ok(Vec::new()), 1),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (Ok(Vec::new()), 1),
-            Err(error) => (Err(format!("system DNS resolution failed: {error}")), 1),
+            Ok((ips, ttl)) if !ips.is_empty() => {
+                (Ok(ips), Duration::from_secs(u64::from(ttl.min(60))))
+            }
+            Ok(_) => (Ok(Vec::new()), DNS_FAILURE_CACHE_TTL),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                (Ok(Vec::new()), DNS_FAILURE_CACHE_TTL)
+            }
+            Err(error) => (
+                Err((
+                    error.kind(),
+                    format!("system DNS resolution failed: {error}"),
+                )),
+                DNS_FAILURE_CACHE_TTL,
+            ),
         };
-        *cached = Some((
-            Instant::now() + Duration::from_secs(u64::from(ttl)),
-            result.clone(),
-        ));
-        result.map(|ips| {
+        *cached = Some((Instant::now() + ttl, result.clone()));
+        socket_addresses(result, port)
+    }
+}
+fn dns_failure(error: io::Error) -> CrawlError {
+    CrawlError::Io(error).diagnosed(FailureCode::Dns)
+}
+fn socket_addresses(result: LookupResult, port: u16) -> Result<Vec<SocketAddr>, CrawlError> {
+    result
+        .map(|ips| {
             ips.into_iter()
                 .map(|ip| SocketAddr::new(ip, port))
                 .collect()
         })
-    }
+        .map_err(|(kind, message)| dns_failure(io::Error::new(kind, message)))
 }
-fn cached_result(cached: &Cached, port: u16) -> Option<Result<Vec<SocketAddr>, String>> {
+fn cached_result(cached: &Cached, port: u16) -> Option<Result<Vec<SocketAddr>, CrawlError>> {
     cached
         .as_ref()
         .filter(|(expires, _)| *expires > Instant::now())
-        .map(|(_, result)| {
-            result.clone().map(|ips| {
-                ips.into_iter()
-                    .map(|ip| SocketAddr::new(ip, port))
-                    .collect()
-            })
-        })
+        .map(|(_, result)| socket_addresses(result.clone(), port))
 }
 pub async fn lookup(host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
     lookup_with(host, port, true).await
@@ -281,12 +303,15 @@ mod tests {
         );
         *cell.lock().await = Some((
             Instant::now() + Duration::from_secs(1),
-            Err("recorded DNS failure".into()),
+            Err((io::ErrorKind::TimedOut, "recorded DNS failure".into())),
         ));
-        assert_eq!(
-            authority.resolve("fixture.test", 443).await.unwrap_err(),
-            "recorded DNS failure"
-        );
+        let error = authority
+            .resolve_diagnosed("fixture.test", 443)
+            .await
+            .unwrap_err();
+        assert_eq!(error.failure_code(), FailureCode::Dns);
+        assert_eq!(error.retry_class(), crawl4rs_core::RetryClass::Transient);
+        assert!(error.to_string().contains("recorded DNS failure"));
         *cell.lock().await = Some((Instant::now() - Duration::from_secs(1), Ok(vec![])));
         assert!(
             authority

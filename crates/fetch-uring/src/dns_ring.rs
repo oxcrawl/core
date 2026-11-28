@@ -278,9 +278,9 @@ fn query_until(
                 crate::dns::message(id ^ 0xff, host, 28),
             ];
             let mut seen = [false; 2];
-            let mut retransmitted = false;
-            let retry_at =
-                Instant::now() + (remaining(attempt)? / 2).min(Duration::from_millis(750));
+            let mut retransmissions = 0;
+            let mut retry_at =
+                Some(Instant::now() + (remaining(attempt)? / 2).min(Duration::from_millis(750)));
             let mut addresses = Vec::new();
             let mut ttl = 60;
             for packet in &packets {
@@ -295,7 +295,7 @@ fn query_until(
             }
             for _ in 0..8 {
                 let mut bytes = vec![0u8; 4096];
-                let receive_deadline = if retransmitted { attempt } else { retry_at };
+                let receive_deadline = retry_at.unwrap_or(attempt);
                 let received_bytes = remaining(receive_deadline).and_then(|wait| {
                     timed(
                         r,
@@ -307,14 +307,23 @@ fn query_until(
                 let n = match received_bytes {
                     Ok(n) => n,
                     Err(error)
-                        if !retransmitted
+                        if retry_at.is_some()
                             && (error.kind() == io::ErrorKind::TimedOut
                                 || error.raw_os_error() == Some(libc::ECANCELED))
                             && remaining(attempt).is_ok() =>
                     {
-                        // A/AAAA must both finish. Retry only missing questions,
-                        // once, on the same system resolver and within its budget.
-                        retransmitted = true;
+                        // A completed family is evidence that this server is
+                        // responding. Give just the missing family one more
+                        // retry within the same resolver allocation.
+                        retransmissions += 1;
+                        retry_at = if retransmissions == 1 && seen.contains(&true) {
+                            Some(
+                                Instant::now()
+                                    + (remaining(attempt)? / 2).min(Duration::from_secs(1)),
+                            )
+                        } else {
+                            None
+                        };
                         for (index, packet) in packets.iter().enumerate() {
                             if !seen[index] {
                                 send(r, fd, packet.as_ref().unwrap(), attempt)?;
@@ -333,8 +342,8 @@ fn query_until(
                         return Err(io::Error::new(
                             kind,
                             format!(
-                                "DNS receive failed (A_received={}, AAAA_received={}, retransmitted={}): {error}",
-                                seen[0], seen[1], retransmitted
+                                "DNS receive failed (A_received={}, AAAA_received={}, retransmissions={}): {error}",
+                                seen[0], seen[1], retransmissions
                             ),
                         ));
                     }
@@ -368,7 +377,7 @@ fn query_until(
                 let rcode = bytes[3] & 0x0f;
                 // SERVFAIL is temporary. Leave this family incomplete so the
                 // existing retry window backs off and retransmits it once.
-                if rcode == 2 && !retransmitted {
+                if rcode == 2 && retransmissions == 0 {
                     continue;
                 }
                 if rcode != 0 {
@@ -561,6 +570,31 @@ mod tests {
     }
 
     #[test]
+    fn missing_family_can_recover_after_two_lost_replies() {
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let address = server.local_addr().unwrap();
+        let fixture = std::thread::spawn(move || {
+            let mut kinds = Vec::new();
+            for _ in 0..4 {
+                let mut bytes = [0; 512];
+                let (n, peer) = server.recv_from(&mut bytes).unwrap();
+                let kind = u16::from_be_bytes([bytes[n - 4], bytes[n - 3]]);
+                kinds.push(kind);
+                if kind == 1 || kinds.iter().filter(|&&kind| kind == 28).count() == 3 {
+                    server.send_to(&response(&bytes[..n]), peer).unwrap();
+                }
+            }
+            kinds
+        });
+        let (addresses, _) = query(&mut ring().unwrap(), &[address], "second-loss.test").unwrap();
+        assert_eq!(addresses.len(), 2);
+        assert_eq!(fixture.join().unwrap(), [1, 28, 28, 28]);
+    }
+
+    #[test]
     fn partial_answer_never_succeeds_when_other_family_is_missing() {
         let server = UdpSocket::bind("127.0.0.1:0").unwrap();
         server
@@ -568,7 +602,7 @@ mod tests {
             .unwrap();
         let address = server.local_addr().unwrap();
         let fixture = std::thread::spawn(move || {
-            for _ in 0..3 {
+            for _ in 0..4 {
                 let mut bytes = [0; 512];
                 let (n, peer) = server.recv_from(&mut bytes).unwrap();
                 if bytes[n - 3] == 1 {
