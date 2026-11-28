@@ -6,7 +6,7 @@
 
 use crate::capabilities::RingCapabilities;
 use crate::h2::H2Machine;
-use crate::http1::{Http1, build_request};
+use crate::http1::{HEAD_LIMIT, Http1, build_request};
 use crate::ktls::probe as ktls_probe;
 use async_trait::async_trait;
 use base64::Engine;
@@ -18,8 +18,9 @@ use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::net::SocketAddr;
-use std::os::fd::{AsRawFd, IntoRawFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{self, Receiver, Sender};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
@@ -78,16 +79,15 @@ fn unpack(ud: u64) -> (u32, u16, u8) {
 
 /// Admission lives with the shard, including after the awaiting caller is cancelled.
 struct Reply {
-    sender: oneshot::Sender<Result<FetchedPage, CrawlError>>,
+    sender: oneshot::Sender<Result<(RingPage, OwnedSemaphorePermit), CrawlError>>,
     _permit: OwnedSemaphorePermit,
 }
 
 impl Reply {
-    fn send(
-        self,
-        value: Result<FetchedPage, CrawlError>,
-    ) -> Result<(), Result<FetchedPage, CrawlError>> {
-        self.sender.send(value)
+    fn send(self, value: Result<RingPage, CrawlError>) -> bool {
+        self.sender
+            .send(value.map(|page| (page, self._permit)))
+            .is_ok()
     }
     fn is_closed(&self) -> bool {
         self.sender.is_closed()
@@ -124,7 +124,49 @@ struct H2Live {
 
 struct HeldReply {
     reply: Reply,
-    result: Result<FetchedPage, CrawlError>,
+    result: Result<RingPage, CrawlError>,
+}
+
+#[derive(Debug)]
+struct RingPage {
+    page: FetchedPage,
+    decode: bool,
+}
+
+impl RingPage {
+    async fn into_page(self, deadline: tokio::time::Instant) -> Result<FetchedPage, CrawlError> {
+        let Self { mut page, decode } = self;
+        if decode
+            && page.header("content-encoding").is_some_and(|encoding| {
+                ["gzip", "x-gzip", "deflate", "br", "zstd"]
+                    .iter()
+                    .any(|known| known.eq_ignore_ascii_case(encoding.trim()))
+            })
+        {
+            page = tokio::time::timeout_at(
+                deadline,
+                crawl4rs_core::run_cpu(move || {
+                    let limit = crawl4rs_core::MAX_BODY_BYTES;
+                    if let Ok(mut body) = crawl4rs_html::decode_up_to(
+                        page.header("content-encoding"),
+                        &page.body,
+                        limit + 1,
+                    ) {
+                        page.truncated |= body.len() > limit;
+                        body.truncate(limit);
+                        page.body = body;
+                    }
+                    page
+                }),
+            )
+            .await
+            .map_err(|_| {
+                CrawlError::Transient("HTTP/2 response decoding deadline exceeded".into())
+                    .diagnosed(FailureCode::Deadline)
+            })?;
+        }
+        Ok(page)
+    }
 }
 
 struct Pooled {
@@ -252,8 +294,56 @@ pub struct UringEngine {
 
 struct ShardHandle {
     tx: Option<Sender<Job>>,
-    wake: RawFd,
+    wake: Arc<ShardWake>,
     join: Option<std::thread::JoinHandle<()>>,
+}
+
+struct ShardWake {
+    fd: OwnedFd,
+    pending: AtomicBool,
+}
+
+impl ShardWake {
+    fn new() -> io::Result<Self> {
+        // SAFETY: eventfd returns a new, exclusively owned descriptor on success.
+        let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self {
+            fd: unsafe { OwnedFd::from_raw_fd(fd) },
+            pending: AtomicBool::new(false),
+        })
+    }
+
+    fn notify(&self) -> io::Result<()> {
+        if self.pending.swap(true, Ordering::AcqRel) {
+            return Ok(());
+        }
+        let one = 1u64.to_ne_bytes();
+        loop {
+            // SAFETY: the descriptor and the eight-byte eventfd counter live
+            // through this synchronous control-plane notification.
+            let written =
+                unsafe { libc::write(self.fd.as_raw_fd(), one.as_ptr().cast(), one.len()) };
+            if written == one.len() as isize {
+                return Ok(());
+            }
+            let error = io::Error::last_os_error();
+            match error.kind() {
+                io::ErrorKind::Interrupted => continue,
+                io::ErrorKind::WouldBlock => return Ok(()), // Already readable.
+                _ => {
+                    self.consumed();
+                    return Err(error);
+                }
+            }
+        }
+    }
+
+    fn consumed(&self) {
+        self.pending.store(false, Ordering::Release);
+    }
 }
 
 pub struct DnsCache;
@@ -333,35 +423,24 @@ impl UringEngine {
     }
 
     pub fn spawn_with_tls(shards: usize, sqpoll: bool, tls: Arc<ClientConfig>) -> io::Result<Self> {
-        crate::dns::initialize()?;
         if shards == 0 || shards > 64 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "uring shards must be in 1..=64",
             ));
         }
+        crate::dns::initialize()?;
         let mut handles = Vec::with_capacity(shards);
         let mut capabilities = Vec::with_capacity(shards);
         for id in 0..shards {
             let (tx, rx) = mpsc::channel(256);
             let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
-            let wake = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
-            if wake < 0 {
-                return Err(io::Error::last_os_error());
-            }
+            let wake = Arc::new(ShardWake::new()?);
+            let shard_wake = wake.clone();
             let tls = tls.clone();
             let join = std::thread::Builder::new()
                 .name(format!("crawl4rs-uring-{id}"))
-                .spawn(move || shard_main(id, rx, wake, sqpoll, tls, ready_tx));
-            let join = match join {
-                Ok(join) => join,
-                Err(err) => {
-                    unsafe {
-                        libc::close(wake);
-                    }
-                    return Err(err);
-                }
-            };
+                .spawn(move || shard_main(id, rx, shard_wake, sqpoll, tls, ready_tx))?;
             // The ring must be created by its SINGLE_ISSUER thread. Wait for an
             // explicit capability acknowledgement, never report a dead shard ready.
             let initialized = ready_rx.recv_timeout(Duration::from_secs(5));
@@ -380,14 +459,6 @@ impl UringEngine {
                         }
                         _ => unreachable!(),
                     };
-                    drop(Self {
-                        shards: handles,
-                        dns: DnsCache::new(),
-                        admission: Arc::new(Semaphore::new(1)),
-                        signing_admission: Arc::new(Semaphore::new(1)),
-                        capabilities,
-                        capacity: 1,
-                    });
                     return Err(error);
                 }
             }
@@ -452,7 +523,7 @@ impl UringEngine {
         self.signing_admission.close();
         let mut shards = std::mem::take(&mut self.shards);
         for shard in &mut shards {
-            shard.tx.take();
+            shard.stop();
         }
         tokio::task::spawn_blocking(move || drop(shards))
             .await
@@ -464,18 +535,21 @@ impl UringEngine {
     }
 }
 
+impl ShardHandle {
+    fn stop(&mut self) {
+        if self.tx.take().is_some()
+            && let Err(error) = self.wake.notify()
+        {
+            tracing::warn!(%error, "io_uring shard shutdown notification failed");
+        }
+    }
+}
+
 impl Drop for ShardHandle {
     fn drop(&mut self) {
-        self.tx.take();
-        let one = 1u64;
-        unsafe {
-            libc::write(self.wake, &one as *const u64 as *const libc::c_void, 8);
-        }
+        self.stop();
         if let Some(join) = self.join.take() {
             let _ = join.join();
-        }
-        unsafe {
-            libc::close(self.wake);
         }
     }
 }
@@ -488,7 +562,7 @@ impl Drop for UringEngine {
         // on a reaper, never on that executor. Explicit shutdown awaits them.
         let mut shards = std::mem::take(&mut self.shards);
         for shard in &mut shards {
-            shard.tx.take();
+            shard.stop();
         }
         if !shards.is_empty() {
             std::thread::spawn(move || drop(shards));
@@ -731,16 +805,14 @@ impl UringEngine {
             .send(job)
             .await
             .map_err(|_| CrawlError::fetch("uring shard disconnected"))?;
-        let one = 1u64;
-        unsafe {
-            libc::write(
-                self.shards[idx].wake,
-                &one as *const u64 as *const libc::c_void,
-                8,
-            );
+        if let Err(error) = self.shards[idx].wake.notify() {
+            // The job already belongs to the shard. Its timer still drains the inbox.
+            tracing::warn!(%error, shard = idx, "io_uring shard notification failed");
         }
-        rx.await
-            .map_err(|_| CrawlError::fetch("uring reply dropped"))?
+        let (response, _permit) = rx
+            .await
+            .map_err(|_| CrawlError::fetch("uring reply dropped"))??;
+        response.into_page(deadline).await
     }
 
     async fn resolve_proxy(
@@ -768,7 +840,7 @@ impl UringEngine {
 fn shard_main(
     id: usize,
     rx: Receiver<Job>,
-    wake: RawFd,
+    wake: Arc<ShardWake>,
     sqpoll: bool,
     tls: Arc<ClientConfig>,
     ready: std::sync::mpsc::SyncSender<io::Result<RingCapabilities>>,
@@ -806,7 +878,7 @@ fn shard_main(
     let mut shard = Shard {
         id,
         rx,
-        wake,
+        wake: wake.fd.as_raw_fd(),
         ring,
         conns: Vec::new(),
         free: Vec::new(),
@@ -850,6 +922,7 @@ fn shard_main(
     if ready.send(Ok(report)).is_err() {
         return;
     }
+    let mut cqes = Vec::with_capacity(shard.ring.params().cq_entries() as usize);
     loop {
         if shard.shutting_down
             && shard.conns.iter().all(|c| c.is_none())
@@ -871,6 +944,11 @@ fn shard_main(
             }
         }
         if shard.shutting_down {
+            for job in shard.pending.drain(..) {
+                let _ = job
+                    .reply
+                    .send(Err(CrawlError::fetch("uring engine shutting down")));
+            }
             let slots: Vec<u32> = shard
                 .conns
                 .iter()
@@ -887,19 +965,22 @@ fn shard_main(
             if shard.conns.iter().any(|conn| conn.is_some()) {
                 arm_timeout(&mut shard);
             }
+        } else {
+            pump_pending(&mut shard);
+            nudge_second_dial(&mut shard);
+            reap_timeouts(&mut shard);
         }
-        pump_pending(&mut shard);
-        nudge_second_dial(&mut shard);
-        reap_timeouts(&mut shard);
-        let waiting = shard.conns.iter().flatten().count() + 2;
-        if shard.ring.submit_and_wait(waiting.min(1)).is_err() {
+        if shard.ring.submit_and_wait(1).is_err() {
             let _ = shard.ring.submit();
         }
-        let mut cqes = Vec::new();
-        for cqe in shard.ring.completion() {
-            cqes.push((cqe.user_data(), cqe.result(), cqe.flags()));
-        }
-        for (ud, result, flags) in cqes {
+        cqes.extend(shard.ring.completion());
+        for cqe in cqes.drain(..) {
+            let (ud, result, flags) = (cqe.user_data(), cqe.result(), cqe.flags());
+            if unpack(ud).2 == OP_WAKE {
+                // Clear before the next inbox drain. A producer racing this
+                // edge either has its job drained or posts a fresh wake.
+                wake.consumed();
+            }
             handle_cqe(&mut shard, ud, result, flags);
         }
         if !shard.shutting_down {
@@ -2342,7 +2423,7 @@ fn on_recv(shard: &mut Shard, slot: u32, n: usize, flags: u32) {
             .is_some_and(|h| !h.busy() && h.fatal().is_none())
             && conn.h2_live.is_empty();
         if h2_idle {
-            finish_page(shard, slot, None);
+            complete(shard, slot);
             return;
         }
         if conn.h2.is_none() {
@@ -2417,11 +2498,10 @@ fn on_recv(shard: &mut Shard, slot: u32, n: usize, flags: u32) {
         .as_ref()
         .is_some_and(|c| c.phase == Phase::Proxy)
     {
-        let ready = {
-            let conn = shard.conns[slot as usize].as_mut().unwrap();
-            conn.proxy_buf.extend_from_slice(&bytes);
-            crawl4rs_simd::parse_response_head(&conn.proxy_buf)
-        };
+        let conn = shard.conns[slot as usize].as_mut().unwrap();
+        let take = bytes.len().min(HEAD_LIMIT - conn.proxy_buf.len());
+        conn.proxy_buf.extend_from_slice(&bytes[..take]);
+        let ready = crawl4rs_simd::parse_response_head(&conn.proxy_buf);
         if let Some(parsed) = ready {
             if parsed.status != 200 {
                 fail(
@@ -2435,6 +2515,15 @@ fn on_recv(shard: &mut Shard, slot: u32, n: usize, flags: u32) {
             conn.proxy_buf.clear();
             conn.proxy_left = false;
             after_tcp(shard, slot);
+        } else if conn.proxy_buf.len() == HEAD_LIMIT {
+            fail(
+                shard,
+                slot,
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid or oversized proxy response head",
+                ),
+            );
         } else {
             arm_recv(shard, slot);
         }
@@ -2546,28 +2635,22 @@ fn evict_idle(shard: &mut Shard) {
     shard.host_inflight.retain(|_, count| *count > 0);
     let mut remaining = 256usize;
     let now = Instant::now();
-    let hosts: Vec<String> = shard.pool.keys().cloned().collect();
-    for host in hosts {
-        let Some(mut pooled) = shard.pool.remove(&host) else {
-            continue;
-        };
-        while pooled.len() > idle_keep() {
-            let item = pooled.remove(0);
+    shard.pool.retain(|_, pooled| {
+        let excess = pooled.len().saturating_sub(idle_keep());
+        for item in pooled.drain(..excess) {
             unsafe { libc::close(item.fd) };
         }
-        let mut kept = Vec::new();
-        for item in pooled {
+        pooled.retain(|item| {
             if now.duration_since(item.idle_since) > IDLE_TTL || remaining == 0 {
                 unsafe { libc::close(item.fd) };
+                false
             } else {
                 remaining -= 1;
-                kept.push(item);
+                true
             }
-        }
-        if !kept.is_empty() {
-            shard.pool.insert(host, kept);
-        }
-    }
+        });
+        !pooled.is_empty()
+    });
 }
 
 fn accept_plain(shard: &mut Shard, slot: u32, plain: &[u8]) {
@@ -2580,6 +2663,17 @@ fn accept_plain(shard: &mut Shard, slot: u32, plain: &[u8]) {
     }
     let conn = shard.conns[slot as usize].as_mut().unwrap();
     conn.http.push(plain);
+    if conn.identity_body_limit.is_none() && conn.http.malformed_head() {
+        fail(
+            shard,
+            slot,
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid or oversized HTTP/1 response head",
+            ),
+        );
+        return;
+    }
     if conn.http.parsed && (conn.http.decoded.len() >= 4096 || conn.http.done) {
         if let Some(sender) = conn.body_prefix.take() {
             if (200..300).contains(&conn.http.status)
@@ -2712,7 +2806,7 @@ fn settle_h2(shard: &mut Shard, slot: u32, plain: &[u8]) {
         }
         pump_conn(shard, slot);
     } else {
-        finish_page(shard, slot, None);
+        complete(shard, slot);
     }
 }
 
@@ -2747,18 +2841,21 @@ fn take_h2_reply(
         };
         Err(error.diagnosed(FailureCode::HttpProtocol))
     } else {
-        Ok(FetchedPage {
-            url: live.url.to_string(),
-            final_url: live.url.to_string(),
-            status: stream.status,
-            headers: stream.headers,
-            body: stream.body,
-            early_links: Vec::new(),
-            screenshot: None,
-            pdf: None,
-            js_result: None,
-            truncated: stream.truncated,
-            ..FetchedPage::default()
+        Ok(RingPage {
+            decode: !stream.truncated && stream.decode,
+            page: FetchedPage {
+                url: live.url.to_string(),
+                final_url: live.url.to_string(),
+                status: stream.status,
+                headers: stream.headers,
+                body: stream.body,
+                early_links: Vec::new(),
+                screenshot: None,
+                pdf: None,
+                js_result: None,
+                truncated: stream.truncated,
+                ..FetchedPage::default()
+            },
         })
     };
     Some(HeldReply {
@@ -2774,54 +2871,38 @@ fn flush_held(conn: &mut Conn) {
 }
 
 fn complete(shard: &mut Shard, slot: u32) {
-    finish_page(shard, slot, None);
-}
-
-fn finish_page(shard: &mut Shard, slot: u32, replaced: Option<Vec<u8>>) {
     let Some(conn) = shard.conns[slot as usize].as_mut() else {
         return;
     };
-    let (status, headers, mut body, early, protocol_reuse, truncated) =
-        if let Some(h2) = conn.h2.as_ref() {
-            (
-                h2.status,
-                h2.headers.clone(),
-                h2.body.clone(),
-                Vec::new(),
-                h2.can_reuse() && !h2.truncated,
-                h2.truncated,
-            )
-        } else {
-            (
-                conn.http.status,
-                conn.http.headers.clone(),
-                conn.http.decoded.clone(),
-                conn.http.early_links.clone(),
-                conn.http.reusable(),
-                conn.http.truncated,
-            )
+    let protocol_reuse = conn.h2.as_ref().map_or_else(
+        || conn.http.reusable(),
+        |h2| h2.can_reuse() && !h2.truncated,
+    );
+    let completed = conn.reply.take().map(|reply| {
+        debug_assert!(conn.h2.is_none(), "HTTP/2 replies complete per stream");
+        let headers = std::mem::take(&mut conn.http.headers);
+        let set_cookies = crawl4rs_core::response_set_cookies(&headers);
+        let page = RingPage {
+            decode: false,
+            page: FetchedPage {
+                url: conn.url.to_string(),
+                final_url: conn.url.to_string(),
+                status: conn.http.status,
+                headers,
+                body: std::mem::take(&mut conn.http.decoded),
+                early_links: std::mem::take(&mut conn.http.early_links),
+                set_cookies,
+                truncated: conn.http.truncated,
+                ..FetchedPage::default()
+            },
         };
-    if let Some(body2) = replaced {
-        body = body2;
-    }
-    let set_cookies = crawl4rs_core::response_set_cookies(&headers);
-    let page = FetchedPage {
-        url: conn.url.to_string(),
-        final_url: conn.url.to_string(),
-        status,
-        headers,
-        body,
-        early_links: early,
-        screenshot: None,
-        pdf: None,
-        js_result: None,
-        set_cookies,
-        truncated,
-        ..FetchedPage::default()
-    };
+        HeldReply {
+            reply,
+            result: Ok(page),
+        }
+    });
     // Do not answer until the socket is back in the pool. A multishot recv is
     // still posted; the caller would dial again before this fd can be reused.
-    let reply = conn.reply.take();
     conn.phase = Phase::Done;
     // Cancel the live recv and keep the fd until that completion lands, so the
     // next connection cannot inherit the error. The cancel operation and the
@@ -2852,15 +2933,10 @@ fn finish_page(shard: &mut Shard, slot: u32, replaced: Option<Vec<u8>>) {
         });
     }
     if conn.pool_on_idle {
-        if let Some(reply) = reply {
-            conn.held.push(HeldReply {
-                reply,
-                result: Ok(page),
-            });
-        }
+        conn.held.extend(completed);
     } else {
-        if let Some(reply) = reply {
-            let _ = reply.send(Ok(page));
+        if let Some(HeldReply { reply, result }) = completed {
+            let _ = reply.send(result);
         }
         flush_held(conn);
     }

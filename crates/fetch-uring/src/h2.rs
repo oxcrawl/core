@@ -2,8 +2,8 @@
 //! The io_uring shard pushes socket bytes in and pulls frames out. No futures.
 //! Several streams share the connection HPACK encoder and decoder.
 
+use bytes::BytesMut;
 use crawl4rs_core::MAX_BODY_BYTES;
-use crawl4rs_html::decode_full;
 use hpack::{Decoder, Encoder};
 use std::collections::HashMap;
 
@@ -44,7 +44,6 @@ struct StreamState {
     headers: Vec<(String, String)>,
     headers_done: bool,
     stream_done: bool,
-    body_decoded: bool,
     stream_taken: usize,
     error: Option<String>,
     retryable: bool,
@@ -61,7 +60,6 @@ impl StreamState {
             headers: Vec::new(),
             headers_done: false,
             stream_done: false,
-            body_decoded: false,
             stream_taken: 0,
             error: None,
             retryable: false,
@@ -212,16 +210,22 @@ pub struct FinishedStream {
     pub error: Option<String>,
     pub retryable: bool,
     pub truncated: bool,
+    pub decode: bool,
 }
 
 pub struct H2Machine {
-    inbound: Vec<u8>,
+    inbound: BytesMut,
     field_section: Option<FieldSection>,
-    /// Mirrors the most recently opened stream so single-stream callers keep working.
+    // The parser tests inspect the last stream before draining it.
+    #[cfg(test)]
     pub status: u16,
+    #[cfg(test)]
     pub body: Vec<u8>,
+    #[cfg(test)]
     pub headers: Vec<(String, String)>,
+    #[cfg(test)]
     pub headers_done: bool,
+    #[cfg(test)]
     pub stream_done: bool,
     pub truncated: bool,
     pub goaway: bool,
@@ -239,12 +243,17 @@ pub struct H2Machine {
 impl H2Machine {
     pub fn new() -> Self {
         Self {
-            inbound: Vec::new(),
+            inbound: BytesMut::new(),
             field_section: None,
+            #[cfg(test)]
             status: 0,
+            #[cfg(test)]
             body: Vec::new(),
+            #[cfg(test)]
             headers: Vec::new(),
+            #[cfg(test)]
             headers_done: false,
+            #[cfg(test)]
             stream_done: false,
             truncated: false,
             goaway: false,
@@ -395,6 +404,7 @@ impl H2Machine {
                 error: stream.error,
                 retryable: stream.retryable,
                 truncated: stream.truncated,
+                decode: stream.identity_body_limit.is_none() && stream.headers_done,
             });
         }
         self.sync_focus();
@@ -430,8 +440,10 @@ impl H2Machine {
             let ty = self.inbound[3];
             let flags = self.inbound[4];
             let stream = u32::from_be_bytes(self.inbound[5..9].try_into().unwrap()) & 0x7fff_ffff;
-            let payload = self.inbound[9..9 + len].to_vec();
-            self.inbound.drain(..9 + len);
+            // Detach the completed frame while retaining ownership of any
+            // following bytes in the connection's inbound buffer.
+            let frame_bytes = self.inbound.split_to(9 + len);
+            let payload = &frame_bytes[9..];
             if match &self.field_section {
                 Some(section) => ty != 0x9 || stream != section.stream,
                 None => ty == 0x9,
@@ -441,7 +453,7 @@ impl H2Machine {
             }
             match ty {
                 0x0 => {
-                    let Some(data) = data_block(flags, &payload) else {
+                    let Some(data) = data_block(flags, payload) else {
                         self.fail_stream(stream, "http2 bad data padding");
                         control.extend(rst(stream));
                         continue;
@@ -473,7 +485,7 @@ impl H2Machine {
                     self.note_data(stream, payload.len(), &mut control);
                 }
                 0x1 => {
-                    let Some(block) = header_block(flags, &payload) else {
+                    let Some(block) = header_block(flags, payload) else {
                         self.conn_error = Some("invalid http2 headers frame".into());
                         break;
                     };
@@ -491,14 +503,14 @@ impl H2Machine {
                     self.push_field_fragment(flags, block, &mut control);
                 }
                 0x9 => {
-                    self.push_field_fragment(flags, &payload, &mut control);
+                    self.push_field_fragment(flags, payload, &mut control);
                 }
                 0x5 => {
                     self.conn_error = Some("http2 push is disabled".into());
                     break;
                 }
                 0x3 => {
-                    let Ok(bytes) = payload.as_slice().try_into() else {
+                    let Ok(bytes) = payload.try_into() else {
                         self.fail_stream(stream, "invalid http2 stream reset payload");
                         continue;
                     };
@@ -512,13 +524,13 @@ impl H2Machine {
                 }
                 0x4 => {
                     if flags & ACK == 0 {
-                        self.apply_settings(&payload);
+                        self.apply_settings(payload);
                         control.extend(Self::settings_ack());
                     }
                 }
                 0x6 => {
                     if flags & ACK == 0 {
-                        control.extend(frame(0x6, ACK, 0, &payload));
+                        control.extend(frame(0x6, ACK, 0, payload));
                     }
                 }
                 0x7 => {
@@ -541,15 +553,6 @@ impl H2Machine {
                 }
                 _ => {}
             }
-            let done_ids: Vec<u32> = self
-                .streams
-                .iter()
-                .filter(|(_, state)| state.stream_done)
-                .map(|(id, _)| *id)
-                .collect();
-            for id in done_ids {
-                self.finish_body(id);
-            }
             if self.conn_error.is_some() {
                 break;
             }
@@ -569,15 +572,20 @@ impl H2Machine {
 
     fn sync_focus(&mut self) {
         if let Some(state) = self.streams.get(&self.stream_id) {
-            self.status = state.status;
-            self.headers_done = state.headers_done;
-            self.stream_done = state.stream_done;
-            self.headers.clone_from(&state.headers);
             self.truncated = state.truncated;
-            if state.stream_done {
-                self.body.clone_from(&state.body);
+            #[cfg(test)]
+            {
+                self.status = state.status;
+                self.headers_done = state.headers_done;
+                self.stream_done = state.stream_done;
+                self.headers.clone_from(&state.headers);
+                if state.stream_done {
+                    self.body.clone_from(&state.body);
+                }
             }
-        } else {
+        }
+        #[cfg(test)]
+        if !self.streams.contains_key(&self.stream_id) {
             self.stream_done = true;
         }
     }
@@ -756,31 +764,6 @@ impl H2Machine {
             }
         }
         None
-    }
-
-    fn finish_body(&mut self, stream: u32) {
-        let Some(state) = self.streams.get_mut(&stream) else {
-            return;
-        };
-        if state.identity_body_limit.is_some()
-            || state.body_decoded
-            || !state.stream_done
-            || !state.headers_done
-            || state.error.is_some()
-        {
-            return;
-        }
-        state.body_decoded = true;
-        let encoding = state
-            .headers
-            .iter()
-            .find(|(name, _)| name == "content-encoding")
-            .map(|(_, value)| value.clone());
-        if let Some(encoding) = encoding {
-            if let Ok(out) = decode_full(Some(encoding.trim()), &state.body) {
-                state.body = out;
-            }
-        }
     }
 }
 
@@ -1303,7 +1286,7 @@ mod tests {
     }
 
     #[test]
-    fn gzip_body_is_decoded() {
+    fn gzip_body_is_delivered_to_the_fetcher_encoded() {
         let url = url::Url::parse("https://example.com/g").unwrap();
         let mut machine = H2Machine::new();
         let _ = machine.request_bytes(&url, "ua", &[], None);
@@ -1318,7 +1301,7 @@ mod tests {
             false,
         );
         assert_eq!(machine.status, 200);
-        assert_eq!(machine.body, b"gzip-body");
+        assert_eq!(machine.drain_finished()[0].body, gz);
         assert!(
             machine
                 .headers
