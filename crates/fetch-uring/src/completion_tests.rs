@@ -1,5 +1,46 @@
 use super::*;
 
+#[test]
+fn shard_wake_coalesces_notifications_until_the_ring_consumes_them() {
+    let wake = ShardWake::new().unwrap();
+    let mut ring = IoUring::new(8).unwrap();
+    let mut count = 0u64;
+    for burst in [64, 3] {
+        for _ in 0..burst {
+            wake.notify().unwrap();
+        }
+        let read =
+            opcode::Read::new(types::Fd(wake.fd.as_raw_fd()), (&raw mut count).cast(), 8).build();
+        push_sq(&mut ring, &read).unwrap();
+        ring.submit_and_wait(1).unwrap();
+        assert_eq!(ring.completion().next().unwrap().result(), 8);
+        assert_eq!(count, 1);
+        wake.consumed();
+    }
+}
+
+#[tokio::test]
+async fn compressed_h2_completion_is_bounded_after_leaving_the_shard() {
+    let limit = crawl4rs_core::MAX_BODY_BYTES;
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    std::io::Write::write_all(&mut encoder, &vec![b'x'; limit + 4096]).unwrap();
+    let response = RingPage {
+        decode: true,
+        page: FetchedPage {
+            headers: vec![("content-encoding".into(), "gzip".into())],
+            body: encoder.finish().unwrap(),
+            ..FetchedPage::default()
+        },
+    };
+    let page = response
+        .into_page(tokio::time::Instant::now() + Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert!(page.truncated);
+    assert_eq!(page.body.len(), limit);
+    assert!(page.body.iter().all(|&byte| byte == b'x'));
+}
+
 fn completed_fixture() -> (Shard, std::os::unix::net::UnixStream) {
     let (_tx, rx) = mpsc::channel(1);
     let mut shard = Shard {
