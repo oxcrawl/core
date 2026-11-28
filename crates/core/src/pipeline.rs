@@ -1,9 +1,9 @@
-use crate::config::{CrawlerRunConfig, FetchMode, FetchRequest};
+use crate::config::{CrawlerRunConfig, FetchMode, FetchRequest, MAX_PAGE_REDIRECTS};
 use crate::error::{CrawlError, FailureCode};
 use crate::latency::Phase;
 use crate::model::{
-    CacheStatus, CrawlResult, FetchedPage, access_restriction_reason, block_reason, header_value,
-    html_redirect_location, looks_like_shell, meta_charset, response_set_cookies,
+    BrowserUpgrade, CacheStatus, CrawlResult, FetchedPage, access_restriction_reason, block_reason,
+    header_value, html_browser_upgrade, html_redirect_location, meta_charset, response_set_cookies,
 };
 use crate::traits::{BuiltinDocumentParser, DocumentParser, HostDelay, HostPace, Pipeline};
 use std::sync::Arc;
@@ -297,7 +297,7 @@ impl Pipeline {
                 }
             };
             return self
-                .finish(url, cfg, page, started, CacheStatus::Bypassed, None)
+                .finish(url, cfg, page, started, CacheStatus::Bypassed, None, None)
                 .await;
         }
         let cache_key = crate::public::cache_key(&cfg.cache_scope, url);
@@ -453,30 +453,34 @@ impl Pipeline {
         } else {
             (self.fetch_with_retries(url, cfg).await, None)
         };
+        let mut video_summary = None;
         let fetched = match fetched {
             Ok(page) => {
-                let (page, upgrade) = self.browser_upgrade(cfg, page).await;
-                if self.local_browser {
-                    self.recover_unusable(url, cfg, page, upgrade).await
-                } else if upgrade {
+                let (page, upgrade, summary) = self.browser_upgrade(cfg, page).await;
+                video_summary = summary;
+                if let Some(upgrade) = upgrade {
                     if let Some(context) = &cfg.execution {
                         context.report.lock().unwrap().upgrade_reason =
-                            Some("javascript_shell".into());
+                            Some(upgrade.as_str().into());
                     }
-                    drop(permit);
-                    let decision = match self
-                        .content_decision(&page.final_url, cfg, &page.headers)
-                        .await
-                    {
-                        Ok(d) => d,
-                        Err(e) => {
-                            record_failure(cfg, e.failure_code());
-                            return CrawlResult::failure(url, e.to_string());
-                        }
-                    };
-                    let mut result = browser_handoff(url, page, started);
-                    crate::restrict_result(&mut result, decision);
-                    return result;
+                    if self.local_browser {
+                        self.recover_unusable(cfg, page).await
+                    } else {
+                        drop(permit);
+                        let decision = match self
+                            .content_decision(&page.final_url, cfg, &page.headers)
+                            .await
+                        {
+                            Ok(d) => d,
+                            Err(e) => {
+                                record_failure(cfg, e.failure_code());
+                                return CrawlResult::failure(url, e.to_string());
+                            }
+                        };
+                        let mut result = browser_handoff(url, page, upgrade, started);
+                        crate::restrict_result(&mut result, decision);
+                        return result;
+                    }
                 } else {
                     Ok(page)
                 }
@@ -492,8 +496,16 @@ impl Pipeline {
         };
         match fetched {
             Ok(page) => {
-                self.finish(url, cfg, page, started, CacheStatus::Miss, candidate)
-                    .await
+                self.finish(
+                    url,
+                    cfg,
+                    page,
+                    started,
+                    CacheStatus::Miss,
+                    candidate,
+                    video_summary,
+                )
+                .await
             }
             Err(err) => {
                 record_failure(cfg, err.failure_code());
@@ -649,12 +661,9 @@ impl Pipeline {
         let mut attempt = 0;
         let mut last_response: Option<FetchedPage> = None;
         loop {
-            let pending_503 = last_response
-                .as_ref()
-                .filter(|page| cfg.batch_retry_503 && page.status == 503);
-            let wait = match pending_503 {
-                Some(page) => self.batch_retry_wait(&host, page).await,
-                None => self.host_pace.remaining(&host),
+            let wait = match &last_response {
+                Some(page) => self.status_retry_wait(&host, page).await,
+                None => self.host_pace.request_wait(&host)?,
             };
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if wait >= remaining {
@@ -694,14 +703,14 @@ impl Pipeline {
             {
                 Ok(page) => {
                     let batch_503 = cfg.batch_retry_503 && page.status == 503;
-                    let limited = matches!(page.status, 429 | 503);
-                    if limited && !batch_503 {
-                        self.host_pace.press(&host, &page.headers);
-                    }
+                    let transient = retryable_http_status(page.status);
+                    let limited = matches!(page.status, 429 | 503)
+                        || (transient
+                            && retry_after_delay(&page.headers, std::time::SystemTime::now())
+                                .is_some());
                     let restricted =
                         access_restriction_reason(page.status, &page.headers, &page.body).is_some();
                     if restricted {
-                        self.host_pace.restrict(&host);
                         if batch_503 {
                             log_batch_retry_skipped(
                                 "access_restricted",
@@ -724,15 +733,11 @@ impl Pipeline {
                         attempt += 1;
                         continue;
                     }
-                    let transient = matches!(page.status, 408 | 425 | 429 | 500 | 502 | 503 | 504);
-                    let wait = if limited {
-                        self.host_pace.remaining(&host)
-                    } else {
-                        RETRY_BACKOFF
-                    };
                     if transient
                         && attempt < remaining_retries
-                        && wait < deadline.saturating_duration_since(tokio::time::Instant::now())
+                        && (limited
+                            || RETRY_BACKOFF
+                                < deadline.saturating_duration_since(tokio::time::Instant::now()))
                     {
                         if !limited {
                             tokio::time::sleep(RETRY_BACKOFF).await;
@@ -742,21 +747,22 @@ impl Pipeline {
                         continue;
                     }
                     if !limited {
-                        self.host_pace.ease(&host);
+                        self.host_pace.ease(&host_of(&page.final_url));
                     }
                     return Ok(page);
                 }
                 Err(err) => {
-                    if cfg.batch_retry_503
-                        && matches!(err, CrawlError::OriginWaitDeadline(_))
-                        && let Some(page) = last_response.take().filter(|page| page.status == 503)
+                    if err.failure_code() == FailureCode::OriginWaitDeadline
+                        && let Some(page) = last_response.take()
                     {
                         record_failure(cfg, FailureCode::HttpStatus);
-                        log_batch_retry_skipped(
-                            "policy_wait_exceeds_deadline",
-                            None,
-                            cfg.remaining_timeout(),
-                        );
+                        if cfg.batch_retry_503 && page.status == 503 {
+                            log_batch_retry_skipped(
+                                "policy_wait_exceeds_deadline",
+                                None,
+                                cfg.remaining_timeout(),
+                            );
+                        }
                         return Ok(page);
                     }
                     if err.retry_class() == crate::RetryClass::Terminal {
@@ -779,7 +785,7 @@ impl Pipeline {
         Err(last_err)
     }
 
-    async fn batch_retry_wait(&self, host: &str, response: &FetchedPage) -> Duration {
+    async fn status_retry_wait(&self, host: &str, response: &FetchedPage) -> Duration {
         let response_host = host_of(&response.final_url);
         let gates = self.host_pace.gates.lock().await;
         [host, response_host.as_str()]
@@ -847,14 +853,29 @@ impl Pipeline {
         req.timeout = deadline.saturating_duration_since(tokio::time::Instant::now());
         req.proxy = proxy.or(req.proxy);
         req.follow_redirects = false;
+        req.allow_large_pdf = self.approved_sources.is_none() && cfg.parses("pdf");
         req.hooks = Some(crate::config::SharedHooks(self.hooks.clone()));
         req.network_policy = Some(self.network_policy(cfg));
         if cfg.effective_fetch_mode() == FetchMode::Browser
-            && cfg.execution.as_ref().is_some_and(|context| {
-                context.report.lock().unwrap().upgrade_reason.as_deref() == Some("javascript_shell")
-            })
+            && let Some(upgrade) = recorded_browser_upgrade(cfg)
         {
             configure_browser_recovery(&mut req);
+            req.recovery_content_selector = match upgrade {
+                BrowserUpgrade::JavascriptShell => None,
+                BrowserUpgrade::LoadingContent => {
+                    req.recovery_loading_mount = true;
+                    None
+                }
+                BrowserUpgrade::EmbeddedDocument => {
+                    req.process_iframes = true;
+                    None
+                }
+                BrowserUpgrade::MissingContentSelector => cfg.css_selector.clone(),
+                BrowserUpgrade::MissingTargetElements => {
+                    let targets = cfg.target_elements.clone();
+                    crate::run_cpu(move || crate::model::recovery_target_selector(&targets)).await
+                }
+            };
         }
         if self.approved_sources.is_some() {
             req.identity_body_limit = Some(crate::compliance::APPROVED_JSON_BODY_LIMIT);
@@ -866,7 +887,7 @@ impl Pipeline {
         let mut current = req.url.clone();
         let mut signals = crate::ContentSignals::default();
         let mut approval_expires_at = u64::MAX;
-        for _hop in 0..5 {
+        for redirects in 0..=MAX_PAGE_REDIRECTS {
             approval_expires_at = approval_expires_at.min(
                 self.approved_source_expiry(&current, cfg.content_purpose)?
                     .unwrap_or(u64::MAX),
@@ -885,8 +906,14 @@ impl Pipeline {
             let index = cfg.begin_attempt(&current, mode)?;
             let started = Instant::now();
             let response = self.dispatch(&req, mode).await;
+            let response_at = tokio::time::Instant::now();
             record_attempt(cfg, index, mode, started, &response);
             let mut page = response?;
+            let redirect_delay = if (300..400).contains(&page.status) {
+                retry_after_delay(&page.headers, std::time::SystemTime::now())
+            } else {
+                None
+            };
             if page.status == 304 || page.status == 206 {
                 return Err(CrawlError::fetch(format!(
                     "fresh complete response required; received HTTP {}",
@@ -927,7 +954,19 @@ impl Pipeline {
                     html_redirect_location(page.status, &page.body, &current)
                 });
             if let Some(next) = next {
+                if redirects == MAX_PAGE_REDIRECTS {
+                    break;
+                }
                 self.validate_approved_source(&next, cfg.content_purpose)?;
+                if let Some(delay) = redirect_delay {
+                    if delay >= deadline.saturating_duration_since(response_at) {
+                        return Err(CrawlError::OriginWaitDeadline(
+                            "redirect Retry-After exceeds page deadline",
+                        )
+                        .diagnosed(FailureCode::HttpStatus));
+                    }
+                    tokio::time::sleep_until(response_at + delay).await;
+                }
                 if cfg.public_only {
                     if let Err(error) = crate::public::screen_public_url_diagnosed(&next).await {
                         return Err(
@@ -954,16 +993,28 @@ impl Pipeline {
         &self,
         cfg: &CrawlerRunConfig,
         page: FetchedPage,
-    ) -> (FetchedPage, bool) {
-        if cfg.effective_fetch_mode() != FetchMode::Auto {
-            return (page, false);
+    ) -> (FetchedPage, Option<BrowserUpgrade>, Option<String>) {
+        if cfg.effective_fetch_mode() != FetchMode::Auto
+            || !cfg.method.eq_ignore_ascii_case("GET")
+            || cfg.body.as_ref().is_some_and(|body| !body.is_empty())
+        {
+            return (page, None, None);
         }
+        let css_selector = cfg.css_selector.clone();
+        let targets = cfg.target_elements.clone();
+        let allow_video_summary = self.approved_sources.is_none()
+            && css_selector.is_none()
+            && cfg.excluded_selector.is_none()
+            && cfg.excluded_tags.is_empty()
+            && cfg.target_elements.is_empty()
+            && matches!(cfg.extraction, crate::ExtractionMode::None)
+            && !cfg.uses_model_input();
         let phase = Phase::start("browser_classification");
         let result = crate::run_cpu(move || {
             let content_type = page.header("content-type").unwrap_or("");
             let mime = content_type.split(';').next().unwrap_or("").trim();
             let kind = crate::content::sniff_document(&page.body, content_type, &page.final_url);
-            let upgrade = (200..300).contains(&page.status)
+            let eligible = (200..300).contains(&page.status)
                 && kind == "html"
                 && (mime.is_empty()
                     || mime.eq_ignore_ascii_case("text/html")
@@ -971,78 +1022,55 @@ impl Pipeline {
                 && !page.truncated
                 && page.pdf.is_none()
                 && !text_response(&page)
-                && access_restriction_reason(page.status, &page.headers, &page.body).is_none()
-                && looks_like_shell(decode_page(&page).0.as_bytes());
-            (page, upgrade)
+                && access_restriction_reason(page.status, &page.headers, &page.body).is_none();
+            if !eligible {
+                return (page, None, None);
+            }
+            let html = decode_page(&page).0;
+            let upgrade = html_browser_upgrade(
+                html.as_bytes(),
+                css_selector.as_deref(),
+                &targets,
+                Some(&page.final_url),
+            );
+            if allow_video_summary
+                && matches!(upgrade, Some(BrowserUpgrade::JavascriptShell))
+                && let Some(summary) = crate::video::published_summary(&html, &page.final_url)
+            {
+                return (page, None, Some(summary));
+            }
+            (page, upgrade, None)
         })
         .await;
         phase.complete(true);
         result
     }
 
-    /// JavaScript shells get one browser try. Access challenges are terminal.
-    /// Browser mode already rendered, so it is not fetched again.
+    /// The local upgrade uses the same deadline and retry allowance as a worker handoff.
     async fn recover_unusable(
         &self,
-        url: &str,
         cfg: &CrawlerRunConfig,
         page: FetchedPage,
-        upgrade: bool,
     ) -> Result<FetchedPage, CrawlError> {
-        if upgrade {
-            let mut rendered = FetchRequest::from_run(url, cfg, &self.browser_config);
-            rendered.network_policy = Some(self.network_policy(cfg));
-            rendered.url = page.final_url.clone();
-            rendered.remove_overlay_elements = true;
-            rendered.recovery_scroll = !rendered.scan_full_page;
-            configure_browser_recovery(&mut rendered);
-            let deadline = Self::acquisition_deadline(cfg);
-            rendered.timeout = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if let Some(context) = &cfg.execution {
-                context.report.lock().unwrap().upgrade_reason = Some("javascript_shell".into());
-            }
-            let index = cfg.begin_attempt(&rendered.url, FetchMode::Browser)?;
-            let phase = Phase::start("browser_fetch");
-            let started = Instant::now();
-            let response =
-                match tokio::time::timeout_at(deadline, self.browser.fetch(rendered)).await {
-                    Ok(response) => response.map_err(browser_error),
-                    Err(_) => Err(CrawlError::fetch("browser exceeded its acquisition budget")
-                        .diagnosed(FailureCode::BrowserDeadline)),
-                };
-            phase.complete(response.is_ok());
-            record_attempt(cfg, index, FetchMode::Browser, started, &response);
-            let mut next = response.map_err(|error| {
+        let mut cfg = cfg.clone();
+        cfg.fetch_mode = FetchMode::Browser;
+        cfg.remove_overlay_elements = true;
+        let mut rendered = self
+            .fetch_with_retries(&page.final_url, &cfg)
+            .await
+            .map_err(|error| {
                 CrawlError::fetch(format!(
                     "browser upgrade failed after HTTP {} at {}: {error}",
                     page.status, page.final_url
                 ))
                 .diagnosed(error.failure_code())
             })?;
-            {
-                next.headers.extend(
-                    page.headers
-                        .iter()
-                        .filter(|(k, _)| k.eq_ignore_ascii_case("content-signal"))
-                        .cloned(),
-                );
-                let usable = next.pdf.as_ref().is_some_and(|bytes| !bytes.is_empty())
-                    || block_reason(next.status, &next.body).is_none();
-                if usable {
-                    return Ok(next);
-                }
-            }
-            return Err(CrawlError::fetch(format!(
-                "browser upgrade returned unusable content (HTTP {}, final URL {}, bytes={}, reason={}) after HTTP {} at {}",
-                next.status,
-                next.final_url,
-                next.body.len(),
-                response_block_reason(&next).unwrap_or("no readable document content"),
-                page.status,
-                page.final_url
-            )).diagnosed(FailureCode::Browser));
-        }
-        Ok(page)
+        rendered.headers.extend(
+            page.headers
+                .into_iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case("content-signal")),
+        );
+        Ok(rendered)
     }
 
     async fn dispatch(
@@ -1107,6 +1135,7 @@ impl Pipeline {
         started: Instant,
         cache_status: CacheStatus,
         candidate: Option<(String, String, String, Vec<u8>)>,
+        video_summary: Option<String>,
     ) -> CrawlResult {
         if let Some(reason) = access_restriction_reason(page.status, &page.headers, &page.body) {
             record_failure(cfg, FailureCode::AccessRestricted);
@@ -1179,20 +1208,78 @@ impl Pipeline {
             return result;
         }
         if let Some(context) = &cfg.execution {
-            let mut report = context.report.lock().unwrap();
-            report.acquisition = "succeeded".into();
-            report.parsing = "running".into();
+            context.report.lock().unwrap().acquisition = "succeeded".into();
         }
         let fetch_us = started.elapsed().as_micros();
-        let process_started = Instant::now();
-        let parsing_phase = Phase::start("parsing");
         let mut page = page;
         let document_kind = crate::content::sniff_document(
             &page.body,
             page.header("content-type").unwrap_or(""),
             &page.final_url,
         );
-        let is_document = !matches!(document_kind, "html" | "text");
+        let is_json = matches!(document_kind, "json" | "ndjson");
+        let is_document = !matches!(document_kind, "html" | "text") && !is_json;
+        let http_error = !(200..300).contains(&page.status);
+        let ranged = page.header("content-range").is_some();
+        let mut recovered_records = false;
+        if !http_error && !ranged && page.truncated && document_kind == "ndjson" {
+            let mut bytes = std::mem::take(&mut page.body);
+            (page.body, recovered_records) = crate::run_cpu(move || {
+                let end = crate::content::ndjson_prefix_len(&bytes);
+                if let Some(end) = end {
+                    bytes.truncate(end);
+                }
+                (bytes, end.is_some())
+            })
+            .await;
+        }
+        let incomplete_document =
+            ranged || (page.truncated && document_kind != "csv" && !recovered_records);
+        if (is_document || is_json) && (http_error || incomplete_document) {
+            let (code, message) = if http_error {
+                (
+                    FailureCode::HttpStatus,
+                    format!(
+                        "http status {}; final URL {}; decoded response bytes={}; truncated={}",
+                        page.status,
+                        page.final_url,
+                        page.body.len(),
+                        page.truncated
+                    ),
+                )
+            } else {
+                (
+                    FailureCode::IncompleteBody,
+                    format!(
+                        "incomplete {document_kind} response; HTTP {}; received {} decoded bytes",
+                        page.status,
+                        page.body.len()
+                    ),
+                )
+            };
+            record_failure(cfg, code);
+            let mut result = CrawlResult::failure(url, message);
+            if !http_error {
+                result.content_quality = Some(crate::ContentQuality {
+                    input_format: document_kind.into(),
+                    truncated: true,
+                    warnings: vec!["incomplete_body".into()],
+                    ..Default::default()
+                });
+            }
+            result.status_code = Some(page.status);
+            result.final_url = page.final_url;
+            result.response_headers = page.headers;
+            result.fetch_us = fetch_us;
+            result.cache_status = cache_status;
+            crate::restrict_result(&mut result, decision);
+            return result;
+        }
+        if let Some(context) = &cfg.execution {
+            context.report.lock().unwrap().parsing = "running".into();
+        }
+        let process_started = Instant::now();
+        let parsing_phase = Phase::start("parsing");
         if is_document {
             if !cfg.parses(document_kind) {
                 return CrawlResult::failure(
@@ -1203,11 +1290,11 @@ impl Pipeline {
             let content_type = page.header("content-type").unwrap_or("").to_owned();
             let name = page.final_url.clone();
             let bytes = std::mem::take(&mut page.body);
-            let local_only = decision.saving_mode != crate::SavingMode::Full
-                || !(200..300).contains(&page.status)
-                || page.truncated
-                || page.header("content-range").is_some();
-            let parsed = if local_only {
+            let parsed = if page.truncated {
+                crate::run_cpu(move || crate::content::csv_markdown(&bytes, true))
+                    .await
+                    .map_err(CrawlError::Other)
+            } else if decision.saving_mode != crate::SavingMode::Full {
                 BuiltinDocumentParser.parse(bytes, content_type, name).await
             } else {
                 self.extract.parse_document(bytes, content_type, name).await
@@ -1238,7 +1325,11 @@ impl Pipeline {
                     if let Some(context) = &cfg.execution {
                         let mut report = context.report.lock().unwrap();
                         report.parsing = "failed".into();
-                        report.set_failure(FailureCode::Parsing);
+                        report.set_failure(if page.truncated {
+                            FailureCode::IncompleteBody
+                        } else {
+                            FailureCode::Parsing
+                        });
                     }
                     return result;
                 }
@@ -1291,13 +1382,45 @@ impl Pipeline {
         }
         let process = Arc::clone(&self.process);
         let cfg_cpu = cfg.clone();
-        let (html, processed, page) = crate::run_cpu(move || {
-            let processed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                process.process(&page_with_text(&page, &html), &cfg_cpu)
-            }));
-            (html, processed, page)
-        })
-        .await;
+        let video_summary =
+            video_summary.filter(|_| decision.saving_mode == crate::SavingMode::Full);
+        let has_video_summary = video_summary.is_some();
+        let upgrade = recorded_browser_upgrade(cfg);
+        let decoding_errors = quality.decoding_errors;
+        let (html, processed, page, missing_frame_content, loading_content, invalid_json) =
+            crate::run_cpu(move || {
+                let invalid_json = is_json
+                    && (decoding_errors
+                        || !crate::content::valid_json_payload(document_kind, &html));
+                let missing_frame_content =
+                    matches!(upgrade, Some(BrowserUpgrade::EmbeddedDocument))
+                        && !crate::model::projected_main_frame_has_content(&html);
+                let loading_content = matches!(upgrade, Some(BrowserUpgrade::LoadingContent))
+                    && crate::model::still_loading_content(&html);
+                let processed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    if invalid_json {
+                        return crate::ProcessedPage::default();
+                    }
+                    let mut processed = process.process(&page_with_text(&page, &html), &cfg_cpu);
+                    if let Some(summary) = video_summary {
+                        let summary = process.process(&page_with_text(&page, &summary), &cfg_cpu);
+                        processed.markdown = summary.markdown;
+                        processed.plain_text = summary.plain_text;
+                        processed.cleaned_html = summary.cleaned_html;
+                        processed.fit_html = summary.fit_html;
+                    }
+                    processed
+                }));
+                (
+                    html,
+                    processed,
+                    page,
+                    missing_frame_content,
+                    loading_content,
+                    invalid_json,
+                )
+            })
+            .await;
         let mut page = page;
         if page.truncated {
             page.headers
@@ -1327,22 +1450,43 @@ impl Pipeline {
             }
         };
         if let Some(context) = &cfg.execution {
-            context.report.lock().unwrap().parsing = "succeeded".into();
+            context.report.lock().unwrap().parsing =
+                if invalid_json { "failed" } else { "succeeded" }.into();
         }
-        parsing_phase.complete(true);
+        parsing_phase.complete(!invalid_json);
         let has_pdf = page.pdf.as_ref().is_some_and(|bytes| !bytes.is_empty());
         let blocked = if has_pdf {
             None
         } else {
             access_restriction_reason(page.status, &page.headers, html.as_bytes()).or_else(|| {
-                if text_response(&page) {
+                if invalid_json {
+                    Some(if document_kind == "ndjson" {
+                        "Invalid NDJSON record"
+                    } else {
+                        "Invalid JSON document"
+                    })
+                } else if text_response(&page) {
                     response_block_reason(&page)
+                } else if loading_content {
+                    Some("content region was still loading after browser rendering")
                 } else {
-                    block_reason(page.status, html.as_bytes())
+                    block_reason(page.status, html.as_bytes()).filter(|reason| match *reason {
+                        crate::model::STRUCTURAL_NO_BODY => {
+                            processed.plain_text.trim().is_empty()
+                                || processed.markdown.raw.trim().is_empty()
+                        }
+                        "Near-empty content" => {
+                            !has_video_summary || processed.markdown.raw.trim().is_empty()
+                        }
+                        _ => true,
+                    })
                 }
             })
         };
         quality.truncated = page.truncated;
+        if has_video_summary {
+            quality.warnings.push("structured_video_description".into());
+        }
         if let Some(warnings) = processed.metadata.get("content_quality.warnings") {
             quality
                 .warnings
@@ -1354,15 +1498,61 @@ impl Pipeline {
                 quality.input_format = format.clone();
             }
         }
+        let requested_region_missing = match upgrade {
+            Some(BrowserUpgrade::EmbeddedDocument) => missing_frame_content,
+            Some(BrowserUpgrade::MissingContentSelector) => {
+                quality
+                    .warnings
+                    .iter()
+                    .any(|warning| warning == crate::ContentQuality::CSS_SELECTOR_NO_MATCH)
+                    || (processed.markdown.raw.trim().is_empty()
+                        && processed.plain_text.trim().is_empty())
+            }
+            Some(BrowserUpgrade::MissingTargetElements) => quality.warnings.iter().any(|warning| {
+                warning == crate::ContentQuality::TARGET_ELEMENTS_NO_MATCH
+                    || warning == crate::ContentQuality::TARGET_ELEMENTS_EMPTY
+            }),
+            _ => false,
+        };
+        if requested_region_missing
+            && (missing_frame_content || decision.saving_mode == crate::SavingMode::Full)
+            && (200..300).contains(&page.status)
+            && blocked.is_none()
+        {
+            record_failure(cfg, FailureCode::ContentRejected);
+            let mut result = CrawlResult::failure(
+                url,
+                if missing_frame_content {
+                    "embedded document did not contain usable content after browser rendering"
+                } else {
+                    "requested selector did not contain usable content after browser rendering"
+                },
+            );
+            result.status_code = Some(page.status);
+            result.final_url = page.final_url;
+            result.response_headers = page.headers;
+            result.fetch_us = fetch_us;
+            result.process_us = process_started.elapsed().as_micros();
+            result.content_quality = Some(quality);
+            crate::restrict_result(&mut result, decision);
+            return result;
+        }
         if let Some(context) = &cfg.execution {
             context.report.lock().unwrap().extraction = "running".into();
         }
         let mut extraction_error = None;
         let extraction_phase = Phase::start("extraction");
-        let extracted = if decision.saving_mode != crate::SavingMode::Full {
+        // Model input uses the complete Markdown. Fit HTML can reach its
+        // independent output cap even when the fetched source is intact.
+        let model_input_truncated = page.truncated
+            || quality.warnings.iter().any(|warning| {
+                warning != crate::ContentQuality::FIT_HTML_TRUNCATED
+                    && warning.contains("truncated")
+            });
+        let extracted = if decision.saving_mode != crate::SavingMode::Full || invalid_json {
             None
         } else if cfg.uses_model_input()
-            && (!(200..300).contains(&page.status) || blocked.is_some() || quality.truncated)
+            && (!(200..300).contains(&page.status) || blocked.is_some() || model_input_truncated)
         {
             extraction_error = Some("model input requires successful, complete content".into());
             None
@@ -1386,9 +1576,7 @@ impl Pipeline {
             && page.mhtml.is_none()
             && page.js_result.is_none()
             && cfg.actions.is_empty()
-            && cfg.execution.as_ref().is_some_and(|context| {
-                context.report.lock().unwrap().upgrade_reason.as_deref() == Some("javascript_shell")
-            });
+            && recorded_browser_upgrade(cfg).is_some();
         let process_us = process_started.elapsed().as_micros();
         let etag = page.header("etag").map(|s| s.to_string());
         let last_modified = page.header("last-modified").map(|s| s.to_string());
@@ -1511,10 +1699,23 @@ impl Pipeline {
 
 fn configure_browser_recovery(request: &mut FetchRequest) {
     request.recovery_wait_for_text = request.wait_for.is_none();
+    request.recovery_scroll = request.recovery_wait_for_text && !request.scan_full_page;
     // The automatic JS-shell recovery needs a loaded DOM. Waiting for all
     // subresources can spend the whole page budget on an already usable page.
     if matches!(request.wait_until, crate::WaitUntil::Load) {
         request.wait_until = crate::WaitUntil::DomContentLoaded;
+    }
+}
+
+fn recorded_browser_upgrade(cfg: &CrawlerRunConfig) -> Option<BrowserUpgrade> {
+    let report = cfg.execution.as_ref()?.report.lock().unwrap();
+    match report.upgrade_reason.as_deref()? {
+        "javascript_shell" => Some(BrowserUpgrade::JavascriptShell),
+        "loading_content" => Some(BrowserUpgrade::LoadingContent),
+        "embedded_document" => Some(BrowserUpgrade::EmbeddedDocument),
+        "missing_content_selector" => Some(BrowserUpgrade::MissingContentSelector),
+        "missing_target_elements" => Some(BrowserUpgrade::MissingTargetElements),
+        _ => None,
     }
 }
 
@@ -1536,8 +1737,24 @@ fn network_timeout_error(url: &str, cfg: &CrawlerRunConfig) -> CrawlError {
     .diagnosed(code)
 }
 
-fn browser_handoff(url: &str, page: FetchedPage, started: Instant) -> CrawlResult {
-    let mut result = CrawlResult::failure(url, "JavaScript shell requires browser rendering");
+fn browser_handoff(
+    url: &str,
+    page: FetchedPage,
+    upgrade: BrowserUpgrade,
+    started: Instant,
+) -> CrawlResult {
+    let reason = match upgrade {
+        BrowserUpgrade::JavascriptShell => "JavaScript shell requires browser rendering",
+        BrowserUpgrade::LoadingContent => "loading content region requires browser rendering",
+        BrowserUpgrade::EmbeddedDocument => "embedded document requires browser rendering",
+        BrowserUpgrade::MissingContentSelector => {
+            "requested content selector requires browser rendering"
+        }
+        BrowserUpgrade::MissingTargetElements => {
+            "requested target elements require browser rendering"
+        }
+    };
+    let mut result = CrawlResult::failure(url, reason);
     result.needs_browser = true;
     result.status_code = Some(page.status);
     result.final_url = page.final_url;
@@ -1628,25 +1845,58 @@ impl HostPace {
         let Ok(key) = crate::origin(url) else { return };
         if access_restriction_reason(status, headers, body).is_some() {
             self.restrict(&key)
-        } else if matches!(status, 429 | 503) {
-            self.press(&key, headers)
+        } else {
+            self.observe_retry_status(&key, status, headers)
         }
     }
     pub(crate) fn remaining(&self, host: &str) -> Duration {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(host)
-            .map(|p| p.until.saturating_duration_since(Instant::now()))
-            .unwrap_or_default()
+        self.cooldown(host).0
     }
-    pub(crate) fn press(&self, host: &str, headers: &[(String, String)]) {
+
+    /// Read the wait and its cause from the same origin state.
+    pub(crate) fn request_wait(&self, host: &str) -> Result<Duration, CrawlError> {
+        let (remaining, restricted) = self.cooldown(host);
+        if restricted {
+            return Err(CrawlError::AccessRestricted(
+                "origin access restriction cooldown".into(),
+            ));
+        }
+        Ok(remaining)
+    }
+
+    fn cooldown(&self, host: &str) -> (Duration, bool) {
+        let mut guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        let Some(pace) = guard.get(host) else {
+            return (Duration::ZERO, false);
+        };
+        let remaining = pace.until.saturating_duration_since(Instant::now());
+        if pace.restricted && remaining.is_zero() {
+            guard.remove(host);
+            return (remaining, false);
+        }
+        (remaining, pace.restricted)
+    }
+    pub(crate) fn observe_retry_status(
+        &self,
+        host: &str,
+        status: u16,
+        headers: &[(String, String)],
+    ) {
+        if !retryable_http_status(status) {
+            return;
+        }
+        let delay = retry_after_delay(headers, std::time::SystemTime::now());
+        if matches!(status, 429 | 503) || delay.is_some() {
+            self.press(host, delay);
+        }
+    }
+    fn press(&self, host: &str, explicit_delay: Option<Duration>) {
         if host.is_empty() {
             return;
         }
         let mut guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
         let previous = guard.get(host).map(|pace| pace.delay).unwrap_or_default();
-        let delay = status_delay(previous, headers);
+        let delay = explicit_delay.unwrap_or_else(|| status_backoff(previous));
         let now = Instant::now();
         let until = now
             .checked_add(delay)
@@ -1693,18 +1943,8 @@ impl HostPace {
     /// Returns the remaining cooldown without sleeping so the caller can stop
     /// the crawl immediately and avoid any additional request to that host.
     pub(crate) fn restriction_wait(&self, host: &str) -> Option<Duration> {
-        let mut guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
-        let pace = guard.get(host)?;
-        if !pace.restricted {
-            return None;
-        }
-        let remaining = pace.until.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            guard.remove(host);
-            None
-        } else {
-            Some(remaining)
-        }
+        let (remaining, restricted) = self.cooldown(host);
+        restricted.then_some(remaining)
     }
 
     pub(crate) fn ease(&self, host: &str) {
@@ -1728,10 +1968,11 @@ impl HostPace {
     }
 }
 
-fn status_delay(previous: Duration, headers: &[(String, String)]) -> Duration {
-    if let Some(given) = retry_after_delay(headers, std::time::SystemTime::now()) {
-        return given;
-    }
+fn retryable_http_status(status: u16) -> bool {
+    matches!(status, 408 | 425 | 429 | 500 | 502 | 503 | 504)
+}
+
+fn status_backoff(previous: Duration) -> Duration {
     let base = if previous.is_zero() {
         BASE_STATUS_BACKOFF
     } else {
@@ -1769,8 +2010,8 @@ fn retry_after_delay(headers: &[(String, String)], now: std::time::SystemTime) -
     if value.is_empty() {
         return None;
     }
-    if let Ok(seconds) = value.parse::<u64>() {
-        return Some(Duration::from_secs(seconds));
+    if value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Some(Duration::from_secs(value.parse().unwrap_or(u64::MAX)));
     }
     let when = http_date(value)?;
     Some(when.duration_since(now).unwrap_or(Duration::ZERO))
@@ -1864,10 +2105,13 @@ fn page_with_text(page: &FetchedPage, html: &str) -> FetchedPage {
 
 /// Decode once at the pipeline boundary. BOM overrides conflicting declarations.
 pub fn decode_page(page: &FetchedPage) -> (String, crate::ContentQuality) {
-    let http = page
-        .header("content-type")
-        .and_then(charset_from_content_type);
-    let meta = meta_charset(&page.body);
+    let content_type = page.header("content-type").unwrap_or("");
+    let json_format = crate::json_media_format(content_type);
+    let json = json_format.is_some();
+    let http = (!json)
+        .then(|| charset_from_content_type(content_type))
+        .flatten();
+    let meta = (!json).then(|| meta_charset(&page.body)).flatten();
     let (encoding, source) = if let Some((enc, _)) = encoding_rs::Encoding::for_bom(&page.body) {
         (enc, "bom")
     } else if let Some(enc) = http.and_then(|v| encoding_rs::Encoding::for_label(v.as_bytes())) {
@@ -1877,7 +2121,7 @@ pub fn decode_page(page: &FetchedPage) -> (String, crate::ContentQuality) {
         .and_then(|v| encoding_rs::Encoding::for_label(v.as_bytes()))
     {
         (enc, "meta")
-    } else if std::str::from_utf8(&page.body).is_ok() {
+    } else if json || std::str::from_utf8(&page.body).is_ok() {
         (encoding_rs::UTF_8, "utf8")
     } else {
         let mut detector = chardetng::EncodingDetector::new(chardetng::Iso2022JpDetection::Deny);
@@ -1896,7 +2140,7 @@ pub fn decode_page(page: &FetchedPage) -> (String, crate::ContentQuality) {
         warnings.push("decoding_replacement".into());
     }
     let quality = crate::ContentQuality {
-        input_format: "html".into(),
+        input_format: json_format.unwrap_or("html").into(),
         encoding: encoding.name().into(),
         encoding_source: source.into(),
         decoding_errors: errors,
@@ -2013,6 +2257,13 @@ mod tests {
             retry_after_delay(&[("Retry-After".into(), "172800".into())], UNIX_EPOCH),
             Some(Duration::from_secs(172800))
         );
+        assert_eq!(
+            retry_after_delay(
+                &[("Retry-After".into(), "18446744073709551616".into())],
+                UNIX_EPOCH
+            ),
+            Some(Duration::from_secs(u64::MAX))
+        );
         let date = vec![("Retry-After".into(), "Sun, 06 Nov 1994 08:49:37 GMT".into())];
         let stamp = http_date("Sun, 06 Nov 1994 08:49:37 GMT").unwrap();
         assert_eq!(
@@ -2031,28 +2282,26 @@ mod tests {
     fn late_responses_preserve_active_publisher_cooldowns() {
         let pace = HostPace::new();
         let host = "https://example.test";
-        pace.press(host, &[("Retry-After".into(), "3600".into())]);
-        pace.press(host, &[("Retry-After".into(), "0".into())]);
+        pace.observe_retry_status(host, 503, &[("Retry-After".into(), "3600".into())]);
+        pace.observe_retry_status(host, 502, &[("Retry-After".into(), "0".into())]);
         pace.ease(host);
         assert!(pace.remaining(host) > Duration::from_secs(3590));
         pace.restrict(host);
-        pace.press(host, &[]);
+        pace.observe_retry_status(host, 503, &[]);
         pace.ease(host);
         assert!(pace.restriction_wait(host).unwrap() > Duration::from_secs(3590));
     }
 
     #[test]
     fn backoff_grows_then_eases_without_a_base_delay() {
-        let first = status_delay(Duration::ZERO, &[]);
+        let first = status_backoff(Duration::ZERO);
         assert!(first >= Duration::from_millis(150), "{first:?}");
         assert!(first <= Duration::from_millis(250), "{first:?}");
-        let grown = status_delay(Duration::from_secs(5), &[]);
+        let grown = status_backoff(Duration::from_secs(5));
         assert!(grown <= Duration::from_secs(8), "{grown:?}");
         assert!(grown >= Duration::from_secs(5), "{grown:?}");
         assert!(eased(Duration::from_millis(200)) < Duration::from_millis(200));
         assert_eq!(eased(Duration::from_millis(40)), Duration::ZERO);
-        let given = vec![("Retry-After".into(), "0".into())];
-        assert_eq!(status_delay(Duration::from_secs(4), &given), Duration::ZERO);
     }
 
     #[test]
@@ -2148,10 +2397,11 @@ mod quality_tests {
 /// Text documents have no HTML shell; explicit restrictions still take precedence.
 fn text_response(page: &FetchedPage) -> bool {
     let content_type = page.header("content-type").unwrap_or("");
-    content_type
-        .split(';')
-        .next()
-        .is_some_and(|v| v.trim().eq_ignore_ascii_case("text/plain"))
+    crate::json_media_format(content_type).is_some()
+        || content_type
+            .split(';')
+            .next()
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("text/plain"))
         || crate::is_markdown_input(
             content_type,
             &page.final_url,

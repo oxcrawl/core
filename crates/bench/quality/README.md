@@ -6,6 +6,36 @@ credentials. `sites.json` contains the twelve original pages and four explicit
 replacement pages; original failures are retained. Roots describe the reference
 content region, not a production extraction override.
 
+## Firecrawl public scrape-content dataset
+
+Download the CSV export of the
+[public dataset](https://huggingface.co/datasets/firecrawl/scrape-content-dataset-v1)
+with its original `id`, `url`, and `truth_text` columns. The runner requires
+1,000 unique row IDs, preserves the original URL schemes, and uses Core's local
+pipeline with robots checks, zero data retention, cache bypass, a 30-second page
+budget, at most one retry, and at most 12 in-flight page jobs. The publisher
+rate is capped at one request per second per host. Auto uses guarded Chromium.
+Run the two modes sequentially if collecting both.
+
+```sh
+cargo build --locked -p crawl4rs-bench --bin scrape-content
+sha256sum dataset.csv target/debug/scrape-content > target/scrape-content-inputs.sha256
+target/debug/scrape-content auto < dataset.csv \
+  > target/scrape-content-auto-rows.jsonl 2> target/scrape-content-auto.log
+```
+
+The final log line reports the completed run. Stdout records one metrics row per
+input, without retaining crawled bodies. Coverage uses at least 10% recall of the
+reference words. Words are Unicode alphanumeric runs compared case-insensitively
+with multiplicity. Rows without reference words are reported separately and
+excluded from coverage, mean recall and mean F1. Failed deliveries with a
+reference score zero. P95 uses nearest rank and includes failures. The log also
+reports P95 for nonempty deliveries. These are Core's scoring and runtime
+settings. Where `lie_text` is present, the runner also counts exact normalized
+noise-phrase matches among nonempty deliveries.
+Firecrawl's published figures used its own harness and acquisition
+environment on the January 13, 2026 run.
+
 ```sh
 cargo run -p crawl4rs-cli --bin oxcrawl-worker -- probe-io
 cargo build -p crawl4rs-bench --bin crawl4rs-quality
@@ -240,6 +270,11 @@ Each process keeps the existing two-page admission, one request/second per origi
 runner cap. Runs remain resumable with identical manifest/binary hashes; a changed
 binary requires a new directory. Publisher policy skips and pending entries stay
 in the denominators, with no invented latency. Controls remain separate.
+An abnormal exit or site timeout preserves completed captures and continues the
+remaining site/version jobs. The failure ledger records the error and missing
+rows are marked `capture_failed`. The affected group has no technical failure
+rate until capture completes. The command exits nonzero while a failed job
+remains. Reinvoking it with the same frozen inputs fills missing captures.
 
 `summary.json` includes per-URL evidence, nonempty-Markdown acquisition rates,
 success-only and all-completed-request nearest-rank percentiles, plus P95 on the
@@ -248,6 +283,53 @@ latency improvement. These are observational local acquisition measurements;
 they do not test independent body correctness, gateway/queue latency, durable
 TiKV/S3 publication or regional capacity. Use same-input replays for processing
 quality and deployment logs for durable single-page latency.
+
+`both_content_verified_p95_ms` compares annotated pages only when both
+versions pass their content checks and provide a timing. The field
+`both_content_verified_timed_count` records that shared sample size.
+
+Pages can specify `markdown_contains_any` with expected content fragments.
+The report counts verified, failed and pending captures for those pages by mode
+and version. A verified capture succeeds and contains at least one fragment in
+raw Markdown after case folding and whitespace normalization. Each group gives
+the number of pages with configured fragments. To score existing captures with
+new markers, use `--report-only --summary-path /path/to/scored-summary.json`.
+The report records both the capture manifest hash and the scoring manifest hash.
+Keep the original URL and ID when scoring historical captures. When replacing a
+retired page, assign the replacement a new ID and capture it separately. The
+YouTube listing now uses YouTube Charts after the publisher retired Trending.
+Historical reports retain their original listing URL.
+The YouTube home and charts samples require a watch or individual Shorts URL.
+For the home sample, the final destination must also remain the homepage.
+The report counts successful structured video descriptions separately from the
+overall nonempty-Markdown count.
+`usable_after_content_checks` also requires configured markers on annotated
+pages. This excludes pages whose output contains only navigation or a loading
+indicator when the expected content is absent. Unannotated pages use the
+nonempty-Markdown requirement.
+For an identity-sensitive product page, `expected_final_path` checks the exact
+path on the requested origin so a category redirect cannot satisfy that sample.
+Use `markdown_contains_all` for required markers such as a place name and its
+street address. The Google Maps place sample uses Google's documented Place ID
+URL and requires both markers.
+
+## Model input size
+
+To measure model-input size on an existing paired run, use the completed
+content-checked score and its original capture directory.
+
+```sh
+python -m pip install tiktoken==0.12.0
+python crates/bench/quality/token_efficiency.py CAPTURE_ROOT SCORED_SUMMARY TOKEN_SUMMARY
+```
+
+The offline scorer counts retained HTML and raw Markdown using `o200k_base`.
+It compares the same mainstream URLs per mode only when both versions pass
+their configured content checks and have complete source and Markdown.
+It reports total token reduction and the median per-page reduction alongside
+the tokenizer version, the score hash and the excluded pairs. Each version
+uses its own HTML capture. Token counts measure size, while content checks
+remain limited to the selected markers.
 
 ## Technical failure target
 

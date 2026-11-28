@@ -20,13 +20,14 @@ pub mod request_signing;
 mod text;
 pub mod timestamp;
 mod traits;
+mod video;
 pub use text::*;
 
 pub use config::*;
 pub use content::{
-    apply_schema, cache_is_fresh, change_key, change_wants, check_actions, document_markdown,
-    json_diff, line_diff, origin_of, passages, path_allowed, pdf_text, preview_crawl, similar_key,
-    sniff_document,
+    apply_schema, cache_is_fresh, change_key, change_wants, check_actions, discovery_url_key,
+    document_markdown, json_diff, json_media_format, line_diff, origin_of, passages, path_allowed,
+    pdf_text, preview_crawl, similar_key, sniff_document,
 };
 pub use cpu::{initialize as initialize_cpu, run as run_cpu, try_run as try_run_cpu};
 pub use error::{CrawlError, FailureCode, RetryClass};
@@ -39,8 +40,9 @@ pub use traits::*;
 mod tests {
     use super::*;
     use async_trait::async_trait;
-    use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     struct FakeFetch {
         status: u16,
@@ -335,6 +337,9 @@ mod tests {
             async fn allowed(&self, _: &str, _: &str) -> Result<bool, CrawlError> {
                 Ok(true)
             }
+            async fn pace(&self, _: &str, _: &str) -> Duration {
+                panic!("regional wire admission owns publisher spacing")
+            }
             async fn min_interval(&self, _: &str, _: &str) -> Duration {
                 Duration::from_secs(3)
             }
@@ -475,6 +480,38 @@ mod tests {
         assert!(block_reason(403, b"{\"ok\":false}").is_none());
         let missing = b"<html><body><p>That page was not found here.</p></body></html>";
         assert!(block_reason(404, missing).is_none());
+    }
+
+    #[tokio::test]
+    async fn long_turnstile_verification_page_is_a_refusal_before_browser_upgrade() {
+        let css = "/* stylesheet */".repeat(900);
+        let challenge = format!(
+            r#"<html><head><style>{css}</style></head><body><h1>Verify to continue</h1>
+            <p>To continue, please confirm that you're a human (and not a spambot).</p>
+            <h2 id="challenge-running">Checking if the site connection is secure</h2>
+            <script src="https://challenges.cloudflare.com/turnstile/v0/api.js"></script>
+            </body></html>"#
+        );
+        let mut p = pipeline(200, &challenge, vec![]);
+        p.local_browser = false;
+        let result = p
+            .arun("https://example.com/video", &Default::default())
+            .await;
+        assert!(!result.success);
+        assert!(!result.needs_browser);
+        assert_eq!(result.status_code, Some(200));
+        assert!(result.html.is_empty());
+        assert_eq!(
+            result.execution.as_ref().unwrap().error_code.as_deref(),
+            Some("access_restricted")
+        );
+        assert_eq!(result.execution.unwrap().attempts.len(), 1);
+
+        let contact = br#"<html><body><h1>Contact us</h1><p>Please supply your message and email address.</p>
+            <script src="https://challenges.cloudflare.com/turnstile/v0/api.js"></script></body></html>"#;
+        assert!(access_restriction_reason(200, &[], contact).is_none());
+        let quoted = article(&challenge);
+        assert!(access_restriction_reason(200, &[], quoted.as_bytes()).is_none());
     }
 
     #[test]
@@ -700,6 +737,64 @@ mod tests {
         assert!(!cooled_down.success);
         assert!(cooled_down.error_message.contains("cooldown"));
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn queued_crawls_distinguish_a_new_access_restriction_from_rate_limiting() {
+        #[derive(Default)]
+        struct PauseFirstAdmission {
+            calls: AtomicUsize,
+            entered: tokio::sync::Notify,
+            resume: tokio::sync::Notify,
+        }
+
+        #[async_trait]
+        impl MemoryGate for PauseFirstAdmission {
+            async fn enter(&self) {
+                if self.calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                    self.entered.notify_one();
+                    self.resume.notified().await;
+                }
+            }
+
+            fn exit(&self) {}
+        }
+
+        let cfg = CrawlerRunConfig {
+            fetch_mode: FetchMode::Http,
+            max_retries: 0,
+            page_timeout_ms: 2000,
+            ..Default::default()
+        };
+        for (status, header, value, expected) in [
+            (403, "cf-mitigated", "challenge", "access_restricted"),
+            (429, "retry-after", "120", "origin_wait_deadline"),
+        ] {
+            let mut p = pipeline(status, "Publisher response", vec![]);
+            let hits = Arc::new(AtomicUsize::new(0));
+            p.http = Arc::new(TrackingFetch {
+                calls: hits.clone(),
+                status,
+                body: b"Publisher response".to_vec(),
+                headers: vec![(header.into(), value.into())],
+            });
+            let admission = Arc::new(PauseFirstAdmission::default());
+            p.memory = admission.clone();
+            let publish_cooldown = async {
+                admission.entered.notified().await;
+                let first = p.arun("https://example.com/first", &cfg).await;
+                admission.resume.notify_one();
+                first
+            };
+            let (queued, first) =
+                tokio::join!(p.arun("https://example.com/queued", &cfg), publish_cooldown);
+            assert_eq!(first.status_code, Some(status));
+            assert!(!queued.success);
+            let report = queued.execution.unwrap();
+            assert!(report.attempts.is_empty());
+            assert_eq!(report.error_code.as_deref(), Some(expected));
+            assert_eq!(hits.load(Ordering::Relaxed), 1);
+        }
     }
 
     #[tokio::test]
@@ -1692,6 +1787,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn page_redirect_budget_allows_five_hops_and_stops_before_the_sixth() {
+        let mut cfg = CrawlerRunConfig::default();
+        cfg.fetch_mode = FetchMode::Http;
+        cfg.cache_mode = CacheMode::Disabled;
+        cfg.max_retries = 0;
+        for redirects in [5, 6] {
+            let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let mut pages: Vec<_> = (0..redirects)
+                .map(|i| {
+                    (
+                        format!("https://example.test/step/{i}"),
+                        301,
+                        vec![("location".into(), format!("/step/{}", i + 1))],
+                        String::new(),
+                    )
+                })
+                .collect();
+            let final_url = format!("https://example.test/step/{redirects}");
+            pages.push((
+                final_url.clone(),
+                200,
+                vec![],
+                article(
+                    "This is the requested article at the end of the publisher redirect chain.",
+                ),
+            ));
+            let pipeline = map_pipeline(MapFetch {
+                pages,
+                seen: Default::default(),
+                hits: hits.clone(),
+                fail_first: false,
+                first_status: None,
+            });
+            let result = pipeline.arun("https://example.test/step/0", &cfg).await;
+            if redirects == 5 {
+                assert!(result.success, "{}", result.error_message);
+                assert_eq!(result.final_url, final_url);
+            } else {
+                assert!(!result.success);
+                assert_eq!(
+                    result.execution.as_ref().unwrap().error_code.as_deref(),
+                    Some("redirect_failure")
+                );
+            }
+            assert_eq!(result.execution.unwrap().attempts.len(), 6);
+            assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 6);
+        }
+    }
+
+    #[tokio::test]
     async fn redirect_carries_same_host_cookie() {
         let seen = std::sync::Arc::new(Mutex::new(Vec::new()));
         let fetch = MapFetch {
@@ -1935,23 +2080,246 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn retry_after_exceeding_page_budget_returns_observed_response() {
-        let p = pipeline(
-            429,
-            "Rate limited",
-            vec![("retry-after".into(), "300".into())],
+    async fn newly_observed_retry_after_is_enforced_before_dispatch() {
+        #[derive(Default)]
+        struct PausedLimiter {
+            entered: tokio::sync::Notify,
+            resume: tokio::sync::Notify,
+        }
+
+        #[async_trait]
+        impl HostLimiter for PausedLimiter {
+            async fn acquire(&self, _: &str) {
+                self.entered.notify_one();
+                self.resume.notified().await;
+            }
+        }
+
+        let mut p = pipeline(200, "unused", vec![]);
+        let calls = Arc::new(AtomicUsize::new(0));
+        p.http = Arc::new(CountingFetch {
+            status: 200,
+            body: article("Ordinary document").into_bytes(),
+            hits: calls.clone(),
+        });
+        let limiter = Arc::new(PausedLimiter::default());
+        p.limiter = limiter.clone();
+        let cfg = CrawlerRunConfig {
+            page_timeout_ms: 1500,
+            fetch_mode: FetchMode::Http,
+            ..Default::default()
+        };
+        let observe = async {
+            limiter.entered.notified().await;
+            p.host_pace.observe_retry_status(
+                "https://example.com",
+                429,
+                &[("retry-after".into(), "20".into())],
+            );
+            limiter.resume.notify_one();
+        };
+        let (result, ()) = tokio::join!(p.arun("https://example.com/", &cfg), observe);
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            result.execution.unwrap().error_code.as_deref(),
+            Some("origin_wait_deadline")
         );
+    }
+
+    #[tokio::test]
+    async fn retry_after_exceeding_page_budget_returns_observed_response() {
         let cfg = CrawlerRunConfig {
             fetch_mode: FetchMode::Http,
             max_retries: 5,
             page_timeout_ms: 500,
             ..Default::default()
         };
-        let result = p.arun("https://example.com/", &cfg).await;
-        assert!(!result.success);
+        for status in [429, 502, 503, 504] {
+            let p = pipeline(
+                status,
+                "Temporary response",
+                vec![("retry-after".into(), "300".into())],
+            );
+            let result = p.arun("https://example.com/", &cfg).await;
+            assert!(!result.success);
+            assert_eq!(result.status_code, Some(status));
+            assert_eq!(result.execution.unwrap().attempts.len(), 1, "HTTP {status}");
+            assert!(p.host_pace.remaining("https://example.com") > Duration::from_secs(290));
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_after_on_gateway_error_recovers_after_the_publisher_wait() {
+        #[derive(Default)]
+        struct Gateway(Mutex<Vec<std::time::Instant>>);
+        #[async_trait]
+        impl Fetcher for Gateway {
+            async fn fetch(&self, req: FetchRequest) -> Result<FetchedPage, CrawlError> {
+                let initial = {
+                    let mut requests = self.0.lock().unwrap();
+                    requests.push(std::time::Instant::now());
+                    requests.len() == 1
+                };
+                let (status, body, headers) = if initial {
+                    (
+                        502,
+                        "Temporary gateway error".to_owned(),
+                        vec![("Retry-After".into(), "2".into())],
+                    )
+                } else {
+                    (200, article("Gateway recovered"), Vec::new())
+                };
+                FakeFetch {
+                    status,
+                    body: body.into_bytes(),
+                    headers,
+                }
+                .fetch(req)
+                .await
+            }
+        }
+        let gateway = Arc::new(Gateway::default());
+        let mut p = pipeline(200, "", vec![]);
+        p.http = gateway.clone();
+        let config = CrawlerRunConfig {
+            fetch_mode: FetchMode::Http,
+            page_timeout_ms: 5000,
+            max_retries: 1,
+            ..Default::default()
+        };
+        let result = p.arun("https://publisher.test/", &config).await;
+        assert!(result.success, "{}", result.error_message);
+        let requests = gateway.0.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[1].duration_since(requests[0]) >= Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn redirect_retry_after_consumes_the_same_page_budget() {
+        struct DelayedRedirect(&'static str);
+        #[async_trait]
+        impl Fetcher for DelayedRedirect {
+            async fn fetch(&self, req: FetchRequest) -> Result<FetchedPage, CrawlError> {
+                if req.url == "https://entry.test/" {
+                    FakeFetch {
+                        status: 302,
+                        body: Vec::new(),
+                        headers: vec![
+                            ("Location".into(), "https://publisher.test/".into()),
+                            ("Retry-After".into(), self.0.into()),
+                        ],
+                    }
+                    .fetch(req)
+                    .await
+                } else {
+                    assert_eq!(req.url, "https://publisher.test/");
+                    FakeFetch {
+                        status: 200,
+                        body: article("publisher article").into_bytes(),
+                        headers: vec![],
+                    }
+                    .fetch(req)
+                    .await
+                }
+            }
+        }
+        let cfg = CrawlerRunConfig {
+            fetch_mode: FetchMode::Http,
+            page_timeout_ms: 3000,
+            ..Default::default()
+        };
+        let mut p = pipeline(200, "", vec![]);
+        p.http = Arc::new(DelayedRedirect("300"));
+        let denied = p.arun("https://entry.test/", &cfg).await;
+        assert!(!denied.success);
+        assert_eq!(denied.status_code, Some(302));
+        assert!(denied.error_message.contains("Retry-After"));
+        assert_eq!(denied.execution.unwrap().attempts.len(), 1);
+        assert!(p.host_pace.remaining("https://publisher.test").is_zero());
+
+        p.http = Arc::new(DelayedRedirect("1"));
+        let start = std::time::Instant::now();
+        let result = p.arun("https://entry.test/", &cfg).await;
+        assert!(result.success, "{}", result.error_message);
+        assert!(start.elapsed() >= Duration::from_secs(1));
+        assert_eq!(result.execution.unwrap().attempts.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn redirect_target_cooldown_does_not_affect_the_entry_origin() {
+        struct Redirect(u16);
+        #[async_trait]
+        impl Fetcher for Redirect {
+            async fn fetch(&self, req: FetchRequest) -> Result<FetchedPage, CrawlError> {
+                let (status, headers) = if req.url == "https://entry.test/redirect" {
+                    (
+                        302,
+                        vec![("location".into(), "https://publisher.test/".into())],
+                    )
+                } else {
+                    assert_eq!(req.url, "https://publisher.test/");
+                    (self.0, vec![("retry-after".into(), "300".into())])
+                };
+                Ok(FetchedPage {
+                    final_url: req.url.clone(),
+                    url: req.url,
+                    status,
+                    headers,
+                    ..Default::default()
+                })
+            }
+        }
+        for status in [429, 403] {
+            let mut p = pipeline(200, "", vec![]);
+            p.http = Arc::new(Redirect(status));
+            let cfg = CrawlerRunConfig {
+                fetch_mode: FetchMode::Http,
+                max_retries: 2,
+                page_timeout_ms: 500,
+                ..Default::default()
+            };
+            let result = p.arun("https://entry.test/redirect", &cfg).await;
+            assert_eq!(result.status_code, Some(status));
+            assert_eq!(result.execution.unwrap().attempts.len(), 2);
+            assert!(p.host_pace.remaining("https://entry.test").is_zero());
+            assert!(p.host_pace.remaining("https://publisher.test") > Duration::from_secs(290));
+        }
+    }
+
+    #[tokio::test]
+    async fn skipped_status_retry_preserves_the_response_when_wire_admission_declines() {
+        struct WireAdmission(AtomicUsize);
+        #[async_trait]
+        impl Fetcher for WireAdmission {
+            async fn fetch(&self, req: FetchRequest) -> Result<FetchedPage, CrawlError> {
+                if self.0.fetch_add(1, Ordering::Relaxed) > 0 {
+                    return Err(origin_budget_deadline());
+                }
+                Ok(FetchedPage {
+                    final_url: req.url.clone(),
+                    url: req.url,
+                    status: 429,
+                    headers: vec![("retry-after".into(), "0".into())],
+                    ..Default::default()
+                })
+            }
+        }
+        let mut p = pipeline(200, "", vec![]);
+        let wire = Arc::new(WireAdmission(AtomicUsize::new(0)));
+        p.http = wire.clone();
+        let cfg = CrawlerRunConfig {
+            fetch_mode: FetchMode::Http,
+            max_retries: 1,
+            page_timeout_ms: 3000,
+            ..Default::default()
+        };
+        let result = p.arun("https://publisher.test/", &cfg).await;
+        assert_eq!(wire.0.load(Ordering::Relaxed), 2);
         assert_eq!(result.status_code, Some(429));
-        assert_eq!(result.execution.unwrap().attempts.len(), 1);
-        assert!(p.host_pace.remaining("https://example.com") > std::time::Duration::from_secs(290));
+        assert_eq!(
+            result.execution.unwrap().error_code.as_deref(),
+            Some("http_status")
+        );
     }
 
     #[test]
@@ -1978,6 +2346,37 @@ mod tests {
     }
 
     #[test]
+    fn embedded_document_recovery_requires_a_main_same_origin_frame() {
+        use crate::model::{BrowserUpgrade, html_browser_upgrade};
+
+        let classify = |html: &str| {
+            html_browser_upgrade(
+                html.as_bytes(),
+                None,
+                &[],
+                Some("https://example.com/index"),
+            )
+        };
+        let frame = r#"<iframe title="Report" src="/report"></iframe>"#;
+        let html = format!("<main><h1>Report</h1>{frame}</main>");
+        assert!(matches!(
+            classify(&html),
+            Some(BrowserUpgrade::EmbeddedDocument)
+        ));
+        for html in [
+            format!("<main><p>Existing visible article.</p>{frame}</main>"),
+            format!("<main><aside>{frame}</aside></main>"),
+            format!("<main hidden>{frame}</main>"),
+            format!(r#"<head><base href="https://other.example/"></head><main>{frame}</main>"#),
+            r#"<main><iframe title="Report" src="/index#self"></iframe></main>"#.into(),
+            r#"<main><iframe title="Report" sandbox src="/report"></iframe></main>"#.into(),
+            r#"<main><iframe title="Advertisement" src="/report"></iframe></main>"#.into(),
+        ] {
+            assert!(classify(&html).is_none(), "{html}");
+        }
+    }
+
+    #[test]
     fn short_semantic_articles_are_not_shells_and_script_markup_is_not_body_text() {
         let paragraph = "This chapter introduces installation and the first program. It covers the supported operating systems, basic setup and how to run the compiler successfully.";
         for tag in ["main", "article", "div role='main'"] {
@@ -1992,6 +2391,35 @@ mod tests {
             "<article>fake text</article>".repeat(4000)
         );
         assert!(looks_like_shell(html.as_bytes()));
+    }
+
+    #[test]
+    fn short_server_rendered_pages_with_headings_and_prose_do_not_need_a_browser() {
+        let content = concat!(
+            "<h1>Annual reporting and investor resources</h1>",
+            "<a href='/annual-report.pdf'><report-card><div>",
+            "The annual report covers company performance, significant changes to its operations, and a detailed review of the financial year for existing shareholders.",
+            "</div></report-card></a><a href='/filings'><report-card><div>",
+            "The regulatory filings include historical statements and supporting documentation for readers who need to verify the figures in the annual report.",
+            "</div></report-card></a>"
+        );
+        for (body, needs_browser) in [
+            (content.to_owned(), false),
+            (format!("<nav>{content}</nav>"), true),
+            (format!("{content}<div id='app'></div>"), true),
+            (format!("<div aria-hidden='true'>{content}</div>"), true),
+            (
+                format!(
+                    "<h1>Investor resources</h1>{}",
+                    "<a href='/menu'><div>Historical data and archived resources</div></a>"
+                        .repeat(7),
+                ),
+                true,
+            ),
+        ] {
+            let html = format!("<html><body>{body}<script src='/app.js'></script></body></html>");
+            assert_eq!(looks_like_shell(html.as_bytes()), needs_browser, "{body}");
+        }
     }
 
     #[test]
@@ -2033,6 +2461,229 @@ mod tests {
             assert_eq!(report.upgrade_reason.as_deref(), Some("javascript_shell"));
             assert_eq!(report.attempts.len(), if local { 2 } else { 1 });
         }
+    }
+
+    #[tokio::test]
+    async fn local_browser_upgrade_uses_only_the_remaining_retry_allowance() {
+        struct FlakyBrowser(AtomicUsize);
+        #[async_trait]
+        impl Fetcher for FlakyBrowser {
+            async fn fetch(&self, request: FetchRequest) -> Result<FetchedPage, CrawlError> {
+                assert!(request.recovery_scroll && request.recovery_wait_for_text);
+                if self.0.fetch_add(1, Ordering::Relaxed) == 0 {
+                    return Err(CrawlError::Transient(
+                        "fixture browser connection reset".into(),
+                    ));
+                }
+                FakeFetch {
+                    status: 200,
+                    body: article("recovered after transient browser failure").into_bytes(),
+                    headers: vec![],
+                }
+                .fetch(request)
+                .await
+            }
+        }
+        for max_retries in [0, 1] {
+            let mut p = pipeline(
+                200,
+                "<html><body><div id='root'></div><script src='/app.js'></script></body></html>",
+                vec![],
+            );
+            let browser = Arc::new(FlakyBrowser(AtomicUsize::new(0)));
+            p.browser = browser.clone();
+            let cfg = CrawlerRunConfig {
+                max_retries,
+                ..Default::default()
+            };
+            let result = p.arun("https://publisher.test/", &cfg).await;
+            assert_eq!(result.success, max_retries == 1, "{}", result.error_message);
+            assert_eq!(browser.0.load(Ordering::Relaxed), 1 + max_retries as usize);
+            let execution = result.execution.unwrap();
+            assert_eq!(execution.retries_used, max_retries);
+            assert_eq!(execution.attempts.len(), 2 + max_retries as usize);
+        }
+    }
+
+    #[test]
+    fn navigation_only_directory_without_an_app_root_stays_on_http() {
+        let nav = "Documentation and reference section ".repeat(20);
+        let directory =
+            format!("<body><nav>{nav}</nav><script src='/analytics.js'></script></body>");
+        assert!(!looks_like_shell(directory.as_bytes()));
+        let app =
+            format!("<body><nav>{nav}</nav><main id='app'></main><script>start()</script></body>");
+        assert!(looks_like_shell(app.as_bytes()));
+    }
+
+    #[test]
+    fn loading_mount_is_required_to_upgrade_a_text_heavy_page() {
+        use crate::model::{BrowserUpgrade, html_browser_upgrade};
+        let surrounding = "Directory and additional resources. ".repeat(20);
+        let loader = r#"<img src="/images/ajax-loader.gif">"#;
+        let pending = format!("<div id='details'> <!-- pending --> </div>{loader}");
+        let cases = [
+            (pending.clone(), true),
+            (
+                format!("<div id='details'>A rendered profile</div>{loader}"),
+                false,
+            ),
+            (format!("<aside>{pending}</aside>"), false),
+            (
+                format!("<article><p>A rendered report</p></article>{pending}"),
+                false,
+            ),
+        ];
+        for (region, expected) in cases {
+            let html = format!(
+                "<body><div>{surrounding}</div>{region}<script src='/app.js'></script></body>"
+            );
+            assert_eq!(
+                matches!(
+                    html_browser_upgrade(html.as_bytes(), None, &[], None),
+                    Some(BrowserUpgrade::LoadingContent)
+                ),
+                expected,
+                "{region}",
+            );
+        }
+    }
+
+    #[test]
+    fn selector_recovery_keeps_static_pages_and_checks_the_full_document() {
+        use crate::model::html_browser_upgrade;
+
+        let article = article("Static and complete content outside the requested CSS selector");
+        assert!(html_browser_upgrade(article.as_bytes(), Some("#requested"), &[], None).is_none());
+        let html = format!(
+            "{article}<script>{}</script><p id='requested'>Selected content</p>",
+            "x();".repeat(20_000)
+        );
+        assert!(html_browser_upgrade(html.as_bytes(), Some("#requested"), &[], None).is_none());
+    }
+
+    #[test]
+    fn selector_recovery_waits_for_content_inside_existing_placeholders() {
+        use crate::model::{BrowserUpgrade, html_browser_upgrade};
+
+        let outside = article(&"Readable but outside the selector. ".repeat(40));
+        let html = format!(
+            "{outside}<section class='requested'><p hidden>Placeholder text</p><script>hydrate()</script></section><section class='requested'></section>"
+        );
+        assert!(matches!(
+            html_browser_upgrade(html.as_bytes(), Some(".requested"), &[], None),
+            Some(BrowserUpgrade::MissingContentSelector)
+        ));
+        let targets = vec!["#optional".into(), ".requested".into()];
+        assert!(matches!(
+            html_browser_upgrade(html.as_bytes(), None, &targets, None),
+            Some(BrowserUpgrade::MissingTargetElements)
+        ));
+        assert!(html_browser_upgrade(outside.as_bytes(), None, &targets, None).is_none());
+        for ready in ["<p>Ready</p>", "<img src='/cover.webp' alt='Cover'>"] {
+            let html = format!(
+                "{outside}<script>hydrate()</script><section class='requested'></section><section class='requested'>{ready}</section>"
+            );
+            assert!(html_browser_upgrade(html.as_bytes(), Some(".requested"), &[], None).is_none());
+            assert!(html_browser_upgrade(html.as_bytes(), None, &targets, None).is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn browser_handoff_keeps_the_requested_content_selector() {
+        struct Render;
+        #[async_trait]
+        impl Fetcher for Render {
+            async fn fetch(&self, req: FetchRequest) -> Result<FetchedPage, CrawlError> {
+                assert_eq!(req.recovery_content_selector.as_deref(), Some("#requested"));
+                assert!(req.recovery_wait_for_text && req.recovery_scroll);
+                FakeFetch {
+                    status: 200,
+                    body: article("The requested region rendered within the shared budget")
+                        .into_bytes(),
+                    headers: vec![],
+                }
+                .fetch(req)
+                .await
+            }
+        }
+        let mut p = pipeline(
+            200,
+            &format!(
+                "<body><article>{}</article><script>mount()</script></body>",
+                "Unrelated article. ".repeat(40)
+            ),
+            vec![("content-type".into(), "text/html".into())],
+        );
+        p.local_browser = false;
+        p.browser = Arc::new(Render);
+        let mut cfg = CrawlerRunConfig {
+            css_selector: Some("#requested".into()),
+            ..Default::default()
+        };
+        let url = "https://example.com/";
+        let first = p.arun(url, &cfg).await;
+        assert!(first.needs_browser);
+        let execution = first.execution.unwrap();
+        assert_eq!(
+            execution.upgrade_reason.as_deref(),
+            Some("missing_content_selector")
+        );
+        cfg.fetch_mode = FetchMode::Browser;
+        cfg.execution = Some(Arc::new(ExecutionContext {
+            report: Mutex::new(execution),
+        }));
+        let result = p.arun(url, &cfg).await;
+        assert!(result.success, "{}", result.error_message);
+        let execution = result.execution.unwrap();
+        assert_eq!(execution.attempts.len(), 2);
+        assert_eq!(execution.attempts[1].mode, "browser");
+    }
+
+    #[tokio::test]
+    async fn browser_handoff_preserves_embedded_document_recovery() {
+        struct Render;
+        #[async_trait]
+        impl Fetcher for Render {
+            async fn fetch(&self, req: FetchRequest) -> Result<FetchedPage, CrawlError> {
+                assert!(req.process_iframes && req.recovery_wait_for_text);
+                FakeFetch {
+                    status: 200,
+                    body: br#"<html><body><main><div title="Report" data-crawl4rs-iframe="/report"><p>The requested publisher report is readable inside its embedded document.</p></div></main></body></html>"#.to_vec(),
+                    headers: vec![],
+                }
+                .fetch(req)
+                .await
+            }
+        }
+        let mut p = pipeline(
+            200,
+            r#"<html><body><main><iframe title="Report" src="/report"></iframe></main></body></html>"#,
+            vec![("content-type".into(), "text/html".into())],
+        );
+        p.local_browser = false;
+        p.browser = Arc::new(Render);
+        let url = "https://example.com/";
+        let first = p.arun(url, &CrawlerRunConfig::default()).await;
+        assert!(first.needs_browser);
+        let execution = first.execution.unwrap();
+        assert_eq!(
+            execution.upgrade_reason.as_deref(),
+            Some("embedded_document")
+        );
+
+        let cfg = CrawlerRunConfig {
+            fetch_mode: FetchMode::Browser,
+            execution: Some(Arc::new(ExecutionContext {
+                report: Mutex::new(execution),
+            })),
+            ..Default::default()
+        };
+        let result = p.arun(url, &cfg).await;
+        assert!(result.success, "{}", result.error_message);
+        let execution = result.execution.unwrap();
+        assert_eq!(execution.attempts.len(), 2);
+        assert_eq!(execution.attempts[1].mode, "browser");
     }
 
     #[tokio::test]

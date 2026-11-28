@@ -384,6 +384,9 @@ pub async fn screen_public_url_diagnosed(url: &str) -> Result<(), crate::CrawlEr
 
 fn screen_resolved_addresses(addrs: &[SocketAddr]) -> Result<(), crate::CrawlError> {
     use crate::{CrawlError, FailureCode};
+    if addrs.is_empty() {
+        return Err(CrawlError::DnsNoRecords);
+    }
     if addrs.iter().all(|addr| ip_is_blocked(addr.ip())) {
         return Err(CrawlError::Other("DNS returned no public address".into())
             .diagnosed(FailureCode::DnsNoPublicAddress));
@@ -542,14 +545,15 @@ mod tests {
     fn dns_address_absence_is_separate_from_mixed_address_rejection() {
         let private = "192.168.2.1:443".parse().unwrap();
         let public = "1.1.1.1:443".parse().unwrap();
-        for answers in [&[][..], &[private][..]] {
-            assert_eq!(
-                screen_resolved_addresses(answers)
-                    .unwrap_err()
-                    .failure_code(),
-                crate::FailureCode::DnsNoPublicAddress,
-            );
-        }
+        let empty = screen_resolved_addresses(&[]).unwrap_err();
+        assert!(matches!(empty, crate::CrawlError::DnsNoRecords));
+        assert_eq!(empty.failure_code(), crate::FailureCode::DnsNoPublicAddress);
+        let prohibited = screen_resolved_addresses(&[private]).unwrap_err();
+        assert!(matches!(prohibited, crate::CrawlError::Diagnosed { .. }));
+        assert_eq!(
+            prohibited.failure_code(),
+            crate::FailureCode::DnsNoPublicAddress
+        );
         assert_eq!(
             screen_resolved_addresses(&[public, private])
                 .unwrap_err()

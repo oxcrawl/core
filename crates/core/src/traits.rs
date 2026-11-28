@@ -25,6 +25,8 @@ pub trait Extractor: Send + Sync {
     ) -> Result<String, CrawlError> {
         BuiltinDocumentParser.parse(bytes, content_type, name).await
     }
+    /// Model-backed extraction uses the complete Markdown. The optional
+    /// `fit_html` artifact has its own size cap.
     async fn extract(
         &self,
         page: &ProcessedPage,

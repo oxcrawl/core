@@ -8,6 +8,109 @@ use std::collections::HashSet;
 
 #[tokio::test]
 #[ignore = "requires isolated local TiKV; uses OXCRAWL_TEST_TIKV_PD"]
+async fn regional_discovery_deduplicates_query_variants_across_workers() {
+    use crawl4rs_control::{ClusterContract, with_item_lease};
+
+    let pd = std::env::var("OXCRAWL_TEST_TIKV_PD").expect("isolated PD endpoint");
+    assert!(pd.starts_with("127.0.0.1:"));
+    let contract = ClusterContract::new("ap-northeast-1".into(), 256).unwrap();
+    let first = TikvStore::connect_regional(&pd, contract.clone())
+        .await
+        .unwrap();
+    let second = TikvStore::connect_regional(&pd, contract).await.unwrap();
+    let id = format!("ap-northeast-1~{}", uuid::Uuid::new_v4());
+    let host = format!("{}.example", uuid::Uuid::new_v4());
+    let header = CrawlHeader {
+        id: id.clone(),
+        tenant: "discovery-fixture".into(),
+        status: "running".into(),
+        payload_json: r#"{"ignore_query":true,"deduplicate_similar":false,"batch":false}"#.into(),
+        idempotency_key: None,
+        webhook_url: None,
+        created_at: 0,
+        webhook_result: None,
+    };
+    let item = |path: &str, depth| FrontierItem {
+        id: uuid::Uuid::new_v4().to_string(),
+        crawl_id: id.clone(),
+        tenant: header.tenant.clone(),
+        url: format!("https://{host}{path}"),
+        host: host.clone(),
+        shard: partition_of(&host),
+        attempt: 0,
+        depth,
+        lane: "http".into(),
+        redelivered: 0,
+        lease_token: String::new(),
+        logical_page_id: String::new(),
+        page_execution: None,
+    };
+    let seed = item("/root?source=seed", 0);
+    first
+        .admit_queued(&header, 3, std::slice::from_ref(&seed))
+        .await
+        .unwrap();
+    let lease = first
+        .pull(&[seed.shard], "http", 1)
+        .await
+        .unwrap()
+        .remove(0);
+    let left = [
+        item("/root?source=variant", 1),
+        item("/next?source=left", 1),
+    ];
+    let right = [item("/next?source=right", 1)];
+    assert!(first.enqueue_discovered(&id, &left).await.is_err());
+    let mut stale = lease.clone();
+    stale.lease_token.push('x');
+    assert!(
+        with_item_lease(stale, first.enqueue_discovered(&id, &left))
+            .await
+            .is_err()
+    );
+    let (left_count, right_count) = tokio::try_join!(
+        with_item_lease(lease.clone(), first.enqueue_discovered(&id, &left)),
+        with_item_lease(lease.clone(), second.enqueue_discovered(&id, &right)),
+    )
+    .unwrap();
+    assert_eq!(left_count + right_count, 1);
+    let distinct = [item("/different?keep=original", 1)];
+    assert_eq!(
+        with_item_lease(lease, second.enqueue_discovered(&id, &distinct))
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(first.progress(&id).await.unwrap().unwrap().enqueued, 3);
+
+    // All three pages share one publisher, so its rate limit still governs pulls.
+    let urls = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let mut urls = HashSet::new();
+        while urls.len() < 2 {
+            urls.extend(
+                second
+                    .pull(&[seed.shard], "http", 2)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|queued| queued.url),
+            );
+            if urls.len() < 2 {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        }
+        urls
+    })
+    .await
+    .expect("accepted URLs should become eligible for delivery");
+    assert_eq!(urls.len(), 2);
+    assert!(urls.contains(&distinct[0].url));
+    assert!(urls.contains(&left[1].url) || urls.contains(&right[0].url));
+    first.delete_crawl(&id).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires isolated local TiKV; uses OXCRAWL_TEST_TIKV_PD"]
 async fn retained_projection_expires_without_losing_page_sequence() {
     use crawl4rs_control::unix_ms;
     use serde_json::json;
