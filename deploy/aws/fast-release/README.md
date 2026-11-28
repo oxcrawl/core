@@ -1,12 +1,11 @@
 # Fast application releases
 
-The Core tag workflow builds one binary and packages the Worker and Browser
-images from that exact build. The manual Browser workflow accepts an existing
-tag and builds only its runtime image. Both paths run the strict release gates.
-Compiler caches stay on the runner and the ECR releases are pinned by digest.
-
 The native Core build workflow uses the dedicated Tokyo runner and can stage
-a verified binary without activating it. Keep release runners separate from
+a verified binary without activating it. The application host probes the
+candidate in the Chromium runtime used by a running native Browser slot.
+That probe uses the installed root-owned `smoke-native-browser.sh` referenced
+by the `oxcrawl-stage-native-core` Systems Manager document. Update that
+script in place when changing the probe. Keep release runners separate from
 pull-request runner groups. Compare cached and incremental compilation using
 separate Cargo target directories.
 
@@ -39,7 +38,7 @@ prefix and the production environment role permission to invoke only this
 document on the Web host and read the command result. Set the Web repository
 variables `WEB_STATIC_BUCKET`, `WEB_STATIC_BUILD_ROLE_ARN` and
 `WEB_STATIC_RELEASE_ROLE_ARN` after verifying these resources in rehearsal.
-An empty `WEB_STATIC_BUCKET` selects the existing image release.
+The Web workflow requires the static bucket and publishes to the native Edge.
 
 Static bundles are checked against their SHA-256 and bounded before extraction.
 The host switches the existing static symlink only after staging the new files.
