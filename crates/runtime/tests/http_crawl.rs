@@ -138,15 +138,30 @@ async fn serve_with_policy(policy_status: u16, robots: &'static [u8]) -> u16 {
                         "/slow-hydration" => ("text/html", br#"<!doctype html><html><body><main id="app"></main><script>
                             const root = document.querySelector('main');
                             root.innerHTML = '<div role="toolbar"><button>Filter results by location and category</button><button>Sort results by date, availability, popularity or distance</button><button>Save search preferences to your account</button></div>';
-                            fetch('/slow-hydration-api').then(r => r.text()).then(t => setTimeout(() => { root.innerHTML = t; }, 150));
+                            fetch('/slow-hydration-api').then(r => r.text()).then(t => {
+                                root.dataset.result = t;
+                                const renderer = document.createElement('script');
+                                renderer.src = '/slow-hydration-render.js';
+                                document.head.append(renderer);
+                            });
                             </script></body></html>"#.to_vec()),
                         "/slow-hydration-api" => {
-                            tokio::time::sleep(std::time::Duration::from_millis(2600)).await;
+                            tokio::time::sleep(std::time::Duration::from_millis(6800)).await;
                             ("text/plain", br#"<article><h1>Delayed search results are available</h1><p>This is the actual result list supplied by the page API after the initial interface appeared.</p></article>"#.to_vec())
+                        }
+                        "/slow-hydration-render.js" => {
+                            tokio::time::sleep(std::time::Duration::from_millis(1600)).await;
+                            ("text/javascript", br#"const target = document.querySelector('main'); target.innerHTML = target.dataset.result;"#.to_vec())
                         }
                         "/idle-hydration" => ("text/html", br#"<!doctype html><html><body><main id="app"></main><script>
                             setTimeout(() => { document.querySelector('main').innerHTML = '<article><h1>Article available without a network request</h1><p>The client renders this complete article after a timer. The browser network has already been idle since the document loaded.</p></article>'; }, 2700);
                             </script></body></html>"#.to_vec()),
+                        "/article-after-index" => ("text/html", br#"<!doctype html><main id="app"></main><script>
+                            document.querySelector('main').innerHTML = '<header><h1>Documentation for the example provider and all integrations, ordered by availability, edition, and release version</h1></header><nav>Resource index</nav><article><div id="document-content"></div></article>';
+                            setTimeout(() => {
+                                document.querySelector('#document-content').innerHTML = '<h2>Recovered resource documentation</h2><p>The resource configures a stable address assignment and publishes it for consumers of the provider.</p>';
+                            }, 900);
+                            </script>"#.to_vec()),
                         "/deferred-shell" => ("text/html", br#"<!doctype html><html><head><script defer src="/slow-defer.js"></script></head><body><main id="app"></main><script>document.querySelector('main').innerHTML = '<article><h1>Article available before the load event</h1><p>The main document already contains the full article while an unrelated deferred script has not returned.</p></article>';</script></body></html>"#.to_vec()),
                         "/alternative-main-shell" => ("text/html", br#"<!doctype html><html><head><script defer src="/slow-defer.js"></script></head><body><main hidden></main><main id="app"></main><script>document.querySelector('#app').innerHTML = '<article><h1>Second visible region</h1><p>The full report has arrived in the visible content region while an unrelated deferred script is still pending.</p></article>';</script></body></html>"#.to_vec()),
                         "/slow-defer.js" => {
@@ -1784,7 +1799,44 @@ async fn browser_captures_nested_open_shadow_content_with_composed_slots() {
 
 #[tokio::test]
 #[ignore = "requires installed Chromium"]
-async fn auto_waits_for_pending_hydration_past_the_initial_content_window() {
+async fn auto_waits_for_nested_article_after_the_index_is_visible() {
+    let port = serve_with_policy_status(200).await;
+    let crawler = Crawler::bootstrap_async(Options {
+        shards: 1,
+        sqpoll: false,
+        local_browser: true,
+        ..Options::default()
+    })
+    .await
+    .unwrap();
+    let result = crawler
+        .arun(
+            &format!("http://127.0.0.1:{port}/article-after-index"),
+            CrawlerRunConfig {
+                page_timeout_ms: 8_000,
+                ..Default::default()
+            },
+        )
+        .await
+        .remove(0);
+    assert!(result.success, "{}", result.error_message);
+    assert!(
+        result
+            .markdown
+            .raw
+            .contains("Recovered resource documentation"),
+        "{}",
+        result.markdown.raw
+    );
+    assert_eq!(
+        result.execution.unwrap().upgrade_reason.as_deref(),
+        Some("javascript_shell")
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires installed Chromium"]
+async fn auto_waits_for_renderer_requested_after_the_data_response() {
     let port = serve_with_policy_status(200).await;
     let crawler = Crawler::bootstrap_async(Options {
         shards: 1,
@@ -1795,7 +1847,7 @@ async fn auto_waits_for_pending_hydration_past_the_initial_content_window() {
     .await
     .unwrap();
     let config = CrawlerRunConfig {
-        page_timeout_ms: 8000,
+        page_timeout_ms: 17_000,
         ..Default::default()
     };
     let result = crawler
