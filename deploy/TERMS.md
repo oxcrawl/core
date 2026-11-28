@@ -1,26 +1,26 @@
-# 使用条款
+# Terms of Use
 
-使用 OXCRAWL 的 HTTP API 即表示你同意以下条款。
+By using the OXCRAWL HTTP API, you agree to these terms.
 
-## 你可以做什么
+## Permitted use
 
-你可以用分配给你的 API 密钥抓取你有权访问的公开网页，并取回 Markdown、抽取结果，以及你自己请求生成的 HTML、截图和 PDF。
+Use your assigned API key to crawl public pages you are authorized to access and retrieve Markdown, extracted data, and any HTML, screenshots, or PDFs you requested.
 
-## 你不能做什么
+## Prohibited use
 
-- 把密钥交给其他租户，或用它读取、取消、删除不属于该密钥的任务和产物。
-- 抓取你无权访问的系统，包括云实例元数据、内网地址和回环地址。服务会拒绝这些目标。
-- 绕过目标网站的 `robots.txt`，或用本服务去破坏、淹没、欺骗某个网站。
-- 把抓到的内容用于侵害他人版权、隐私或其他权利的用途。你对提交的 URL 和之后对内容的使用负责。
+- Sharing your key with other tenants or using it to read, cancel, or delete tasks or artifacts outside its scope.
+- Crawling systems you are unauthorized to access, including cloud instance metadata, private addresses, and loopback addresses. The service rejects these targets.
+- Bypassing a site's `robots.txt` or using the service to disrupt, flood, or impersonate a site.
+- Using collected content to infringe copyright, privacy, or other rights. You are responsible for the URLs you submit and how you use the content.
 
-## 限额
+## Limits
 
-每个密钥有并发任务数和每分钟页数上限。单次爬取的 URL 数和 `max_pages` 也有上限。超过限额的请求会被拒绝。浏览器渲染和 LLM 抽取按用量另行计费，未开通的密钥不能使用这些通道。
+Each key has limits for concurrent jobs and pages per minute. Individual crawls also have URL count and `max_pages` limits. Requests that exceed these limits are rejected. Browser rendering and LLM extraction are billed separately by usage and require enabled access on the key.
 
-## 数据保留
+## Data retention
 
-任务状态和页面元数据存在 TiKV。Markdown、HTML、截图和 PDF 存在对象存储，并按桶上的生命周期过期。你可以调用 `DELETE /v1/tenant` 删除该密钥所属租户的任务、用量和产物。删除密钥或关闭账户时，运营方会删除该租户的剩余数据。
+TiKV stores task state and page metadata. Object storage holds Markdown, HTML, screenshots, and PDFs until the bucket lifecycle expires them. Use `DELETE /v1/tenant` to delete the tenant's tasks, usage, and artifacts. The operator deletes the tenant's remaining data when you delete the key or close the account.
 
-## 停止服务
+## Suspension
 
-滥用、欠费，或请求把服务用于攻击，运营方可以停用密钥并删除对应数据。
+The operator may disable a key and delete its associated data in cases of abuse, nonpayment, or requests to use the service for attacks.

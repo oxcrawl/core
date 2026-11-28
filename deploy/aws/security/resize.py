@@ -14,7 +14,7 @@ def main():
  assert before['InstanceType']=='c7i-flex.large' and before['RootDeviceType']=='ebs'
  assert all('Ebs' in m for m in before['BlockDeviceMappings'])
  assert not aws('autoscaling','describe-auto-scaling-instances','--instance-ids',SOURCE_INSTANCE)['AutoScalingInstances']
- save('resize-plan.json',{'approval':'User: 你可以扩容，或者买新的ECS','instance':SOURCE_INSTANCE,'from':'c7i-flex.large','to':'m7i-flex.large','memory_mib':[4096,8192],
+ save('resize-plan.json',{'approval':'User: You can scale up or provision new ECS capacity','instance':SOURCE_INSTANCE,'from':'c7i-flex.large','to':'m7i-flex.large','memory_mib':[4096,8192],
   'hourly_usd':0.12369,'steps':['pause admission','stop ECS services gracefully','stop EC2','snapshot stopped EBS volumes','change compatible x86 instance type','start same instance','verify identity/volumes/kernel/rings','restore data, gateway, web, then isolated-signing workers'],
   'rollback':'stop same instance, restore c7i-flex.large, start it, restore captured ECS task definitions/counts and signing policies; retain all volumes/backups/logs',
   'unchanged':['instance ID','EBS volume identities','private IP','reserved crawl EIP','kernel','regional contract','database schema']})
