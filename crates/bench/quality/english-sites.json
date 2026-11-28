@@ -24,7 +24,8 @@
     "url": "https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Array/map",
     "root": "main",
     "dynamic": false,
-    "role": "representative"
+    "role": "representative",
+    "markdown_contains_all": ["Array.prototype.map()", "creates a new array populated"]
   },
   {
     "id": "python-1",
@@ -51,7 +52,8 @@
     "url": "https://docs.python.org/3/tutorial/introduction.html",
     "root": "main, [role=main]",
     "dynamic": false,
-    "role": "representative"
+    "role": "representative",
+    "markdown_contains_all": ["An Informal Introduction to Python", "Using Python as a Calculator"]
   },
   {
     "id": "rust-1",
@@ -78,7 +80,8 @@
     "url": "https://doc.rust-lang.org/book/ch01-00-getting-started.html",
     "root": "main",
     "dynamic": false,
-    "role": "representative"
+    "role": "representative",
+    "markdown_contains_all": ["Getting Started", "Let’s start your Rust journey"]
   },
   {
     "id": "react-1",
@@ -105,7 +108,8 @@
     "url": "https://react.dev/learn/thinking-in-react",
     "root": "main",
     "dynamic": true,
-    "role": "representative"
+    "role": "representative",
+    "markdown_contains_all": ["Thinking in React", "Break the UI into a component hierarchy"]
   },
   {
     "id": "nodejs-1",
@@ -132,7 +136,8 @@
     "url": "https://nodejs.org/api/fs.html",
     "root": "main, #apicontent",
     "dynamic": false,
-    "role": "representative"
+    "role": "representative",
+    "markdown_contains_all": ["File system", "Retrieves the files matching the specified pattern"]
   },
   {
     "id": "wikipedia-1",
@@ -159,7 +164,8 @@
     "url": "https://en.wikipedia.org/wiki/Web_scraping",
     "root": "#mw-content-text",
     "dynamic": false,
-    "role": "representative"
+    "role": "representative",
+    "markdown_contains_all": ["Web scraping", "Scraping a web page involves fetching it"]
   },
   {
     "id": "britannica-1",
@@ -267,7 +273,8 @@
     "url": "https://www.wikihow.com/Take-a-Screenshot-in-Microsoft-Windows",
     "root": "#content",
     "dynamic": false,
-    "role": "representative"
+    "role": "representative",
+    "markdown_contains_all": ["Taking a Screenshot in Windows", "Take a One-Window Screenshot"]
   },
   {
     "id": "bbc-1",
@@ -429,7 +436,8 @@
     "url": "https://github.com/rust-lang/rust",
     "root": "main",
     "dynamic": true,
-    "role": "representative"
+    "role": "representative",
+    "markdown_contains_all": ["Empowering everyone to build reliable and efficient software", "This is the main source code repository for"]
   },
   {
     "id": "hackernews-1",
@@ -459,7 +467,8 @@
     "root": "#hnmain",
     "dynamic": false,
     "role": "representative",
-    "page_timeout_ms": 90000
+    "page_timeout_ms": 90000,
+    "markdown_contains_all": ["My YC app: Dropbox", "I have a few qualms with this app"]
   },
   {
     "id": "reddit-1",
@@ -513,7 +522,8 @@
     "url": "https://dev.to/t/javascript",
     "root": "main",
     "dynamic": false,
-    "role": "representative"
+    "role": "representative",
+    "markdown_contains_all": ["Once relegated to the browser", "How should the tag be written"]
   },
   {
     "id": "huggingface-1",
@@ -540,7 +550,8 @@
     "url": "https://huggingface.co/bert-base-uncased",
     "root": "main",
     "dynamic": true,
-    "role": "representative"
+    "role": "representative",
+    "markdown_contains_all": ["BERT base model (uncased)", "masked language modeling"]
   },
   {
     "id": "amazon-1",
@@ -567,7 +578,8 @@
     "url": "https://www.amazon.com/dp/0132350882",
     "root": "main, #dp, #zg, #a-page",
     "dynamic": true,
-    "role": "representative"
+    "role": "representative",
+    "markdown_contains_all": ["A Handbook of Agile Software Craftsmanship", "Robert C. Martin"]
   },
   {
     "id": "ebay-1",
@@ -648,7 +660,8 @@
     "url": "https://www.ikea.com/us/en/p/billy-bookcase-white-00263850/",
     "root": "main",
     "dynamic": true,
-    "role": "representative"
+    "role": "representative",
+    "expected_final_path": "/us/en/p/billy-bookcase-white-00263850/"
   },
   {
     "id": "imdb-1",
@@ -729,7 +742,8 @@
     "url": "https://www.pexels.com/search/mountains/",
     "root": "main",
     "dynamic": true,
-    "role": "representative"
+    "role": "representative",
+    "markdown_contains_all": ["Free Mountains Photos", "mountain landscape"]
   },
   {
     "id": "youtube-1",
@@ -738,16 +752,19 @@
     "url": "https://www.youtube.com/",
     "root": "ytd-page-manager, main",
     "dynamic": true,
-    "role": "entry"
+    "role": "entry",
+    "expected_final_path": "/",
+    "markdown_contains_any": ["https://www.youtube.com/watch?v=", "https://www.youtube.com/shorts/"]
   },
   {
-    "id": "youtube-2",
+    "id": "youtube-charts-1",
     "site": "youtube",
     "kind": "media",
-    "url": "https://www.youtube.com/feed/trending",
-    "root": "ytd-page-manager, main",
+    "url": "https://charts.youtube.com/charts/TrendingVideos/us/RightNow",
+    "root": "main, [role=main]",
     "dynamic": true,
-    "role": "listing"
+    "role": "listing",
+    "markdown_contains_any": ["https://www.youtube.com/watch?v=", "https://www.youtube.com/shorts/"]
   },
   {
     "id": "youtube-3",
@@ -756,7 +773,8 @@
     "url": "https://www.youtube.com/watch?v=jNQXAC9IVRw",
     "root": "ytd-page-manager, main",
     "dynamic": true,
-    "role": "representative"
+    "role": "representative",
+    "markdown_contains_any": ["Me at the zoo"]
   },
   {
     "id": "vimeo-1",
@@ -783,7 +801,8 @@
     "url": "https://vimeo.com/76979871",
     "root": "main, [role=main]",
     "dynamic": true,
-    "role": "representative"
+    "role": "representative",
+    "markdown_contains_all": ["The New Vimeo Player"]
   },
   {
     "id": "googlemaps-1",
@@ -801,16 +820,18 @@
     "url": "https://www.google.com/maps/search/museums+in+London/",
     "root": "main, [role=main]",
     "dynamic": true,
-    "role": "listing"
+    "role": "listing",
+    "markdown_contains_any": ["British Museum", "Natural History Museum"]
   },
   {
-    "id": "googlemaps-3",
+    "id": "googlemaps-place-id",
     "site": "googlemaps",
     "kind": "media",
-    "url": "https://www.google.com/maps/place/British+Museum/",
+    "url": "https://www.google.com/maps/search/?api=1&query=The+British+Museum%2C+London&query_place_id=ChIJB9OTMDIbdkgRp0JWbQGZsS8",
     "root": "main, [role=main]",
     "dynamic": true,
-    "role": "representative"
+    "role": "representative",
+    "markdown_contains_all": ["British Museum", "Great Russell St"]
   },
   {
     "id": "control-books",
@@ -819,7 +840,8 @@
     "url": "https://books.toscrape.com/",
     "root": ".page_inner",
     "dynamic": false,
-    "role": "control"
+    "role": "control",
+    "markdown_contains_any": ["A Light in the Attic"]
   },
   {
     "id": "control-quotes",
@@ -828,7 +850,8 @@
     "url": "https://quotes.toscrape.com/",
     "root": ".container",
     "dynamic": false,
-    "role": "control"
+    "role": "control",
+    "markdown_contains_any": ["Albert Einstein"]
   },
   {
     "id": "control-quotes-js",
@@ -837,6 +860,7 @@
     "url": "https://quotes.toscrape.com/js/",
     "root": ".container",
     "dynamic": true,
-    "role": "control"
+    "role": "control",
+    "markdown_contains_any": ["Albert Einstein"]
   }
 ]

@@ -487,6 +487,20 @@ pub fn similar_key(url: &str, ignore_query: bool) -> String {
     parsed.to_string()
 }
 
+pub fn discovery_url_key(url: &str, deduplicate_similar: bool, ignore_query: bool) -> String {
+    if deduplicate_similar {
+        return similar_key(url, ignore_query);
+    }
+    let Ok(mut parsed) = url::Url::parse(url) else {
+        return url.to_owned();
+    };
+    parsed.set_fragment(None);
+    if ignore_query {
+        parsed.set_query(None);
+    }
+    parsed.into()
+}
+
 pub fn preview_crawl(prompt: &str) -> Value {
     let lower = prompt.to_ascii_lowercase();
     let mut include = Vec::new();
@@ -538,22 +552,87 @@ pub fn change_wants(change: &ChangeTracking, mode: &str) -> bool {
     change.modes.is_empty() || change.modes.iter().any(|item| item == mode)
 }
 
+pub fn json_media_format(content_type: &str) -> Option<&'static str> {
+    let mime = content_type.split(';').next().unwrap_or("").trim();
+    let (kind, subtype) = mime.split_once('/')?;
+    if kind.eq_ignore_ascii_case("application") {
+        if subtype.eq_ignore_ascii_case("ndjson") || subtype.eq_ignore_ascii_case("x-ndjson") {
+            return Some("ndjson");
+        }
+        (subtype.eq_ignore_ascii_case("json")
+            || subtype.rsplit_once('+').is_some_and(|(prefix, suffix)| {
+                !prefix.is_empty() && suffix.eq_ignore_ascii_case("json")
+            }))
+        .then_some("json")
+    } else {
+        (kind.eq_ignore_ascii_case("text") && subtype.eq_ignore_ascii_case("json"))
+            .then_some("json")
+    }
+}
+
+pub(crate) fn ndjson_prefix_len(body: &[u8]) -> Option<usize> {
+    if encoding_rs::Encoding::for_bom(body)
+        .is_some_and(|(encoding, _)| encoding != encoding_rs::UTF_8)
+    {
+        return None;
+    }
+    let end = body.iter().rposition(|&byte| byte == b'\n')? + 1;
+    let prefix = &body[..end];
+    let text = prefix.strip_prefix(b"\xef\xbb\xbf").unwrap_or(prefix);
+    text.iter()
+        .any(|byte| !byte.is_ascii_whitespace())
+        .then_some(end)
+}
+
+pub(crate) fn valid_json_payload(format: &str, text: &str) -> bool {
+    let valid_value = |value: &str| serde_json::from_str::<serde::de::IgnoredAny>(value).is_ok();
+    if format == "ndjson" {
+        let mut records = text
+            .lines()
+            .filter(|line| !line.bytes().all(|byte| byte.is_ascii_whitespace()))
+            .peekable();
+        records.peek().is_some() && records.all(valid_value)
+    } else {
+        valid_value(text)
+    }
+}
+
 pub fn sniff_document(bytes: &[u8], content_type: &str, name: &str) -> &'static str {
-    let kind = content_type.to_ascii_lowercase();
-    let name = name.to_ascii_lowercase();
-    if bytes.starts_with(b"%PDF") || kind.contains("pdf") || name.ends_with(".pdf") {
+    let kind = content_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    if bytes.starts_with(b"%PDF") {
         return "pdf";
     }
-    if bytes.starts_with(b"PK") && (name.ends_with(".docx") || kind.contains("wordprocessingml")) {
-        return "docx";
+    if let Some(format) = json_media_format(&kind) {
+        return format;
     }
-    if bytes.starts_with(b"PK") && (name.ends_with(".pptx") || kind.contains("presentationml")) {
-        return "pptx";
+    if kind.contains("pdf") {
+        return "pdf";
     }
-    if bytes.starts_with(b"PK") && (name.ends_with(".xlsx") || kind.contains("spreadsheetml")) {
-        return "xlsx";
+    let html_type = matches!(kind.as_str(), "text/html" | "application/xhtml+xml");
+    let zip_prefix = bytes.starts_with(b"PK");
+    if html_type && !zip_prefix {
+        return "html";
     }
-    if bytes.starts_with(b"PK") {
+    let url = url::Url::parse(name).ok().filter(url::Url::has_host);
+    let name = url
+        .as_ref()
+        .map_or(name, url::Url::path)
+        .to_ascii_lowercase();
+    if zip_prefix {
+        if name.ends_with(".docx") || kind.contains("wordprocessingml") {
+            return "docx";
+        }
+        if name.ends_with(".pptx") || kind.contains("presentationml") {
+            return "pptx";
+        }
+        if name.ends_with(".xlsx") || kind.contains("spreadsheetml") {
+            return "xlsx";
+        }
         if name.ends_with(".epub") || kind.contains("epub") {
             return "epub";
         }
@@ -566,6 +645,12 @@ pub fn sniff_document(bytes: &[u8], content_type: &str, name: &str) -> &'static 
         if name.ends_with(".ods") || kind.contains("opendocument.spreadsheet") {
             return "ods";
         }
+    }
+    if html_type {
+        return "html";
+    }
+    if name.ends_with(".pdf") {
+        return "pdf";
     }
     if name.ends_with(".xls") || kind.contains("application/vnd.ms-excel") {
         return "xls";
@@ -604,8 +689,16 @@ const DOCUMENT_OUTPUT_LIMIT: usize = 8 * 1024 * 1024;
 const ARCHIVE_LIMIT: u64 = 64 * 1024 * 1024;
 
 pub fn document_markdown(bytes: &[u8], content_type: &str, name: &str) -> Result<String, String> {
-    if bytes.len() > DOCUMENT_INPUT_LIMIT {
-        return Err("document exceeds 10MB input limit".into());
+    let limit = if bytes.starts_with(b"%PDF-") {
+        crate::MAX_PDF_BODY_BYTES
+    } else {
+        DOCUMENT_INPUT_LIMIT
+    };
+    if bytes.len() > limit {
+        return Err(format!(
+            "document exceeds {} MiB input limit",
+            limit / (1024 * 1024)
+        ));
     }
     if bytes.starts_with(b"PK") {
         checked_archive(bytes)?;
@@ -624,7 +717,7 @@ pub fn document_markdown(bytes: &[u8], content_type: &str, name: &str) -> Result
         "odt" | "odp" => office_xml(bytes, "content.xml")?,
         "xlsx" | "xls" | "xlsb" | "ods" => spreadsheet_markdown(bytes)?,
         "epub" => epub_markdown(bytes)?,
-        "csv" => csv_markdown(bytes)?,
+        "csv" => csv_markdown(bytes, false)?,
         "legacy_office" => {
             return Err("legacy Word/PowerPoint parser unavailable; convert to DOCX/PPTX".into());
         }
@@ -702,27 +795,39 @@ fn spreadsheet_markdown(bytes: &[u8]) -> Result<String, String> {
     Ok(output)
 }
 
-fn csv_markdown(bytes: &[u8]) -> Result<String, String> {
+pub(crate) fn csv_markdown(bytes: &[u8], truncated: bool) -> Result<String, String> {
     let mut reader = csv::ReaderBuilder::new()
         .has_headers(false)
         .from_reader(bytes);
     let mut output = String::new();
-    for (index, record) in reader.records().enumerate() {
+    let mut record = csv::ByteRecord::new();
+    for index in 0.. {
+        let read = reader.read_byte_record(&mut record);
+        // CSV accepts a final record at EOF, including one whose quoted field
+        // was cut off. Only keep rows that ended before the known cutoff.
+        if truncated && reader.position().byte() >= bytes.len() as u64 {
+            break;
+        }
+        if !read.map_err(|error| error.to_string())? {
+            break;
+        }
         if index >= 100_000 {
             return Err("CSV exceeds 100000 rows".into());
         }
-        let record = record.map_err(|error| error.to_string())?;
-        output.push_str(
-            &record
-                .iter()
-                .map(|cell| cell.replace('|', "\\|").replace('\n', " "))
-                .collect::<Vec<_>>()
-                .join(" | "),
-        );
+        for (column, cell) in record.iter().enumerate() {
+            let cell = std::str::from_utf8(cell).map_err(|error| error.to_string())?;
+            if column > 0 {
+                output.push_str(" | ");
+            }
+            output.push_str(&cell.replace('|', "\\|").replace('\n', " "));
+        }
         output.push('\n');
         if output.len() > DOCUMENT_OUTPUT_LIMIT {
             return Err("CSV output exceeds limit".into());
         }
+    }
+    if truncated && output.is_empty() {
+        return Err("CSV body ended before a complete record could be verified".into());
     }
     Ok(output)
 }
@@ -1019,6 +1124,32 @@ mod tests {
         assert_eq!(preview["max_depth"], 2);
         assert!(preview["include_paths"].to_string().contains("docs"));
     }
+
+    #[test]
+    fn document_routing_prefers_format_evidence_and_uses_the_url_path() {
+        let html = b"<!doctype html><html><body>Readable</body></html>";
+        assert_eq!(
+            sniff_document(html, "text/html; charset=utf-8", "page.pdf"),
+            "html"
+        );
+        assert_eq!(sniff_document(b"%PDF-1.4", "text/html", "page.pdf"), "pdf");
+        assert_eq!(
+            sniff_document(
+                b"a,b\nx,y",
+                "application/octet-stream",
+                "https://example.test/records.csv?download=1"
+            ),
+            "csv"
+        );
+        assert_eq!(
+            sniff_document(
+                b"Summary",
+                "text/plain",
+                "https://example.test/summary?next=records.csv"
+            ),
+            "text"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1158,6 +1289,32 @@ mod document_tests {
         let error = document_markdown(b"image", "image/png", "image.png").unwrap_err();
         assert!(error.contains("OCR unavailable"));
     }
+
+    #[test]
+    fn csv_prefix_excludes_the_unverified_record_at_the_cutoff() {
+        let body = b"Label,Count\r\n\"Complete\nmultiline\",2\r\n\"Unfinished\nrow";
+        assert_eq!(
+            csv_markdown(body, true).unwrap(),
+            "Label | Count\nComplete multiline | 2\n"
+        );
+        assert!(csv_markdown(b"\"incomplete", true).is_err());
+        assert_eq!(
+            csv_markdown(b"Label,Count\nLast,2", false).unwrap(),
+            "Label | Count\nLast | 2\n"
+        );
+    }
+
+    #[test]
+    fn ndjson_crop_and_validation_follow_record_boundaries() {
+        let complete = b"\xef\xbb\xbf{\"x\":1}\r\n";
+        let mut body = complete.to_vec();
+        body.extend_from_slice(b"{\"x\":\"\xe5");
+        assert_eq!(ndjson_prefix_len(&body), Some(complete.len()));
+        assert_eq!(ndjson_prefix_len(b"\xef\xbb\xbf \r\n{"), None);
+        assert!(valid_json_payload("ndjson", "{\"x\":1}\r\n\ntrue"));
+        assert!(!valid_json_payload("ndjson", "{\"x\":1}\n{"));
+        assert!(!valid_json_payload("ndjson", " \n\r\n"));
+    }
 }
 
 /// Best-effort prefix decompression over in-memory slices, only on the CPU executor.
@@ -1174,8 +1331,15 @@ pub(crate) fn decode_body_prefix(bytes: &[u8], coding: &str) -> Option<Vec<u8>> 
         decoded
     }
     let decoded = match coding.trim() {
-        "gzip" => inflate(flate2::read::GzDecoder::new(bytes)),
-        "deflate" => inflate(flate2::read::ZlibDecoder::new(bytes)),
+        "gzip" | "x-gzip" => inflate(flate2::read::MultiGzDecoder::new(bytes)),
+        "deflate" => {
+            let zlib = inflate(flate2::read::ZlibDecoder::new(bytes));
+            if zlib.is_empty() {
+                inflate(flate2::read::DeflateDecoder::new(bytes))
+            } else {
+                zlib
+            }
+        }
         "br" => inflate(brotli::Decompressor::new(bytes, 4096)),
         "zstd" => inflate(ruzstd::decoding::StreamingDecoder::new(bytes).ok()?),
         "" | "identity" => bytes.to_vec(),

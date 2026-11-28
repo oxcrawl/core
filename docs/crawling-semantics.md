@@ -21,6 +21,13 @@ and returning links do not by themselves make an operation a crawl.
   implementation is limited to those sources; it does not promise a complete
   site inventory or Firecrawl's search index coverage.
 
+Discovery accepts XML sitemap indexes, XML URL sets, and one-URL-per-line
+sitemaps, including gzip files. XML locations retain escaped query delimiters.
+Each fetched sitemap must be complete. Discovery logs individual failures and
+keeps URLs collected from other sitemaps within the same deadline and size
+limits. A local recursive crawl at frontier capacity continues with the pages
+already queued.
+
 ## Synchronous page latency
 
 Single-page requests return the document, not an admission receipt. Distributed
@@ -61,11 +68,67 @@ decoded DOM text and executable scripts. Classification builds the DOM in
 geometrically increasing chunks and stops once it establishes enough visible
 text (400 alphanumeric characters, or 120 inside `main`/`article`/`role=main`).
 Only a shell decision requires inspecting the entire document. It considers content after large
-hydration payloads rather than rejecting pages above 32KiB or looking only at
-their first 64KiB. Long visible articles stay on HTTP; data scripts, JSON/PDF,
+hydration payloads. Navigation and footer text cannot make an empty app mount
+or main region count as readable content. A standalone navigation directory
+can still stay on HTTP. Long visible articles stay on HTTP; data scripts, JSON/PDF,
 non-HTML MIME types and access denials do not trigger browser recovery. Inputs
 above the existing body bound are not classified. Local recovery and distributed
-handoff use the same decision, with at most one upgrade per logical page.
+handoff use the same decision, with at most one upgrade per logical page. In
+automatic browser recovery, two short scrolls can trigger lazy loading before
+Core waits for readable text. The readiness check prefers the main region and
+excludes controls and progress indicators when estimating text readiness.
+When a page has several main regions, readiness can come from a later visible
+region after hidden placeholders are skipped.
+Auto allows up to three seconds for timers to render content even if the
+network is idle. If requests remain in progress, the wait can continue for up
+to six seconds total, with time reserved to capture the DOM. A parsed main
+document with visible content can
+be captured after a short grace period while a deferred script still delays
+DOMContentLoaded. An explicit `wait_for` can use a CSS selector,
+a JavaScript boolean expression, or a zero-argument JavaScript predicate.
+If every match for the requested CSS selector is missing or lacks usable text
+and media on a complete HTTP page with executable scripts, Auto can spend its
+one browser upgrade waiting for matching content. Readiness can come from a
+later match as well as the first. If the selector is still missing or the
+extracted region is empty after rendering, the result reports `content_rejected`
+without returning unrelated Markdown.
+When `target_elements` supplies the requested scope without `css_selector`, Auto
+can use the same upgrade if all usable targets are absent or empty and the HTTP
+page has executable scripts. It waits for any valid target and rejects a rendered
+result that still has no usable target content. The combined browser readiness
+selector is bounded to 8 KiB. Explicit `css_selector` keeps precedence when set.
+
+For a video page with no readable document body, default Auto can use the
+publisher's Schema.org `VideoObject` microdata when it uniquely names the final
+URL and provides a substantial description. The result records
+`structured_video_description` in its content-quality warnings. It contains
+the published description and available duration or upload date. On a public
+YouTube watch page, a bounded player payload can expand an ellipsized preview
+when its video ID, title and description prefix match the page metadata. Browser-only
+options, explicitly scoped extraction and pages marked as subscription-only
+follow their normal acquisition path.
+
+Automatic browser recovery and explicit `flatten_shadow_dom` capture include
+open shadow roots in the HTML snapshot. Slot assignments are included once in
+their rendered positions, and nested open roots are included. The snapshot is
+built in a detached document, leaving the live page available for scripts and
+visual artifacts. Shadow capture is bounded and falls back to ordinary HTML if
+the snapshot traversal reaches its limits. During Auto recovery, an extraction
+CSS selector can match within an open shadow root.
+With `process_iframes`, the same detached snapshot includes loaded, accessible
+same-origin frames and their nested frames. Relative links and common media
+URLs resolve against the child document's base URL. Scripts and actions
+continue to see the live page and its original frame elements.
+For an unscoped Auto request, a thin HTML page with a titled same-origin
+iframe in its main content can use its one browser upgrade to load the frame.
+The browser waits for embedded content within the page budget. A missing or
+empty frame records `content_rejected`.
+
+Markdown and plain-text extraction omit SVG definitions such as countdown
+templates while retaining visible SVG labels. Image URLs identified as loading
+placeholders are omitted, with an available lazy-load source used for Markdown
+and media extraction. A browser recovery that extracts no content reports
+`content_rejected` even when the document response has HTTP status 200.
 
 Retries distinguish typed transient transport errors from terminal errors.
 Connection resets/refusals, premature EOF, timeouts, HTTP/2 REFUSED_STREAM and
@@ -77,10 +140,80 @@ transport implementations must preserve an I/O error kind or explicitly use
 choose retry behavior. Waiting and per-dispatch transport timeouts consume the
 shared page deadline, including time spent on a previous worker lane. If a
 retry's known wait cannot fit, return the last error or observed HTTP response;
-retain its Retry-After cooldown for other requests.
+retain its Retry-After cooldown for other requests to the origin that sent it,
+including when a different origin initiated the redirect chain.
+A queued request checks the origin cooldown before dispatch. An active
+access-restriction cooldown records an access refusal. A publisher wait that
+exceeds the remaining page budget records a wait deadline.
+Admission rechecks publisher cooldowns after waiting on a local rate limiter.
+Tracing separates origin-lock wait from publisher pacing wait within policy
+admission.
+Page fetching follows up to five redirect hops under the same request policy
+and deadline. HTTP redirects honor Retry-After within that deadline. If the wait
+cannot fit, the result retains the observed redirect status and explains why
+the target could not be requested.
+HTTP/1 and HTTP/2 discard informational responses such as 103 Early Hints and
+wait for the final status, headers and body. Each request accepts up to 16
+informational responses.
+HTTP/2 request headers use static HPACK indices and literals without dynamic
+indexing, including when a server advertises a zero-sized request table.
+The response decoder retains its independent connection state. Request field
+sections larger than 16 KiB use continuation frames within the default peer
+frame limit.
+An unsuccessful HTTP response for a document retains its HTTP failure status
+and skips document conversion. For successful responses, detected PDF or
+supported ZIP document formats still take precedence, and an explicit HTML
+media type takes precedence over a document suffix in the URL path.
+When the response body cap cuts off a CSV, the built-in parser returns records
+that ended before the cutoff and marks the content truncated. Downloads for
+formats that need a complete file, such as PDF, report `incomplete_body`
+before invoking a parser. Partial documents stay ineligible for model input.
+Ordinary page downloads with PDF parsing enabled accept up to 12 MiB for a
+complete HTTP 200 response with PDF media type, PDF signature and identity
+encoding. The standard 8 MiB cap still applies to HTML and other ordinary
+responses. Approved sources use their own existing identity-body cap.
+HTTP/1 and HTTP/2 preserve all members of a gzip response. A decoding failure
+on a successful response can retry a read-only request within the existing
+page budget. An unsuccessful response retains its HTTP status and headers when
+decoding fails.
+Regular HTTP/1 and HTTP/2 requests decode zlib-wrapped or raw deflate on the
+bounded CPU executor. Complete responses require the decoder to reach the end
+of the stream. Encoded and decoded body caps still apply.
+Regular HTTP/1 and HTTP/2 requests also decode Brotli and Zstandard on that
+executor. Zstandard reads concatenated frames, verifies supplied checksums,
+and caps the response at 4096 compressed or skippable frames.
+Both HTTP versions decode comma-separated or repeated Content-Encoding fields
+in reverse application order. The response can have up to four encoding layers,
+each intermediate decoded value is capped at 16 MiB, and unsupported codings
+report a terminal HTTP protocol error for a successful response.
+An HTTP/2 response that exceeds its wire body cap cancels only that stream.
+The result remains marked truncated and compressed bytes still go through
+bounded decoding before text extraction. An empty end-of-stream frame at the
+exact cap leaves the response complete.
 
 HTTP and the browser lane share the page deadline and retry allowance. The
 first browser attempt following a confirmed JavaScript shell is an upgrade.
+Browser admission, launch and navigation share the browser request deadline.
+Navigation receives the time left after queueing and launch. A timed-out launch
+or navigation releases the browser pool slot.
+When all pool slots are accounted for, an idle browser without a named session
+can be replaced to make room for a different configuration.
+Default headless sessions use Chromium-owned temporary profiles. Closing a
+session starts a bounded DevTools shutdown so Chromium can remove the profile.
+Up to four graceful closes run concurrently, each with a one-second deadline.
+If graceful close cannot finish, Core terminates the process.
+Chromium stderr stays drained through session shutdown. The io_uring reader
+keeps at most 64 KiB while looking for the DevTools advertisement, and discards
+later stderr using a fixed buffer. Each process admits up to 32 such readers.
+Short server-rendered indexes can stay on HTTP when a visible primary heading
+and multiple visible prose blocks outside navigation and controls establish
+readable content. Pages with an empty application mount follow the regular
+browser recovery checks.
+A contentless response titled “Redirecting” with an inline call to
+`location.replace` or `location.assign` can use that upgrade. The browser
+authorizes navigations through the usual network policy. HTML fragments without
+an explicit body tag can be delivered when the processor extracts visible text
+and Markdown from them.
 Any browser retries consume only the allowance left by HTTP. TiKV publishes
 the browser queue entry and retires the source item in one transaction fenced
 by the source delivery token. The outstanding logical page transfers to the
@@ -113,6 +246,25 @@ failed page or a request that ended before a page was available.
 Recursive workers enqueue links from a completed page before waiting for seed
 sitemap discovery. The seed stays outstanding and lease-fenced until discovery
 finishes, so parallel child execution cannot finish the crawl prematurely.
+
+The local deep crawler always fetches the requested seed first and can stream
+its result before sitemap discovery. It then discovers links and sitemaps
+within the same frontier limits. URL deduplication applies to the seed as well
+as discovered URLs. A directly queued URL already fetched as the successful
+destination of a redirect does not consume another page slot. Closing the
+result receiver cancels the local traversal, including in-flight discovery.
+
+HTML links declared as `<link rel="next">` in the document head contribute to
+link discovery, including when a CSS selector scopes extracted content. They
+resolve against the document base URL and are ordered before ordinary links
+within their link group. A matching body link keeps its original label. The
+usual domain, path, publisher policy, depth and page limits apply.
+
+For regional recursive crawls that opt into `ignore_query` or
+`deduplicate_similar`, a fenced TiKV transaction applies the same comparison
+rules to the crawl's already admitted URLs and new candidates. The first
+admitted URL retains its original query for fetches. Explicit batches continue
+to use exact URLs. Existing seen-index entries remain readable.
 
 ## Compatibility
 
@@ -243,13 +395,14 @@ and a four-second query deadline. Only configured system resolvers are used;
 there is no system/blocking/Tokio fallback. UDP truncation uses bounded TCP DNS.
 Positive entries honor the smallest returned TTL, capped at 60 seconds; failures
 are cached for one second. Mixed public/private answers are rejected as a set.
-Caller cancellation cannot release worker-owned query buffers or job admission
+Caller cancellation or expiry stops the wait. The worker skips canceled jobs
+still in the queue and retains submitted buffers and the job's admission slot
 until the kernel operations drain. Missing DNS ring capabilities/configuration
 fail startup, including the admit process. The workers are bounded and retained
 for the process lifetime rather than recreated for individual requests.
 
-The four-second DNS deadline starts when the ring job is admitted, including its
-queue wait. Each configured system resolver can retransmit unanswered A/AAAA
+The four-second DNS deadline includes cache coalescing and the ring job's queue
+wait. Each configured system resolver can retransmit unanswered A/AAAA
 questions once inside its existing time allocation, including a temporary
 SERVFAIL response. A completed family is never
 resent and a partial address set never authorizes a public URL. Negative DNS
@@ -258,6 +411,16 @@ dial path; no alternate resolver or I/O backend is selected.
 Cache hits do not occupy ring-job admission. Misses can coalesce behind one
 per-name lookup with at most 256 cache waiters, sharing the same four-second
 deadline; actual ring jobs remain bounded at 64. Cache expiry is still honored.
+The HTTP transport can try up to four distinct addresses from one validated
+DNS answer, with at most two simultaneous TCP connects and the existing request
+deadline. It selects the first connected socket before sending the HTTP request.
+If a request fails while both connects are outstanding, the ring cancels both.
+Failure handling similarly cancels outstanding sends and receives. Socket
+addresses, I/O buffers and admission permits stay owned until their completion
+events arrive.
+One transport deadline covers DNS, redirects and wire admission. When HTTP/2
+multiplexing is enabled, each stream has its own deadline. A canceled or expired
+stream sends a stream reset and leaves an in-progress sibling on the same socket.
 
 Robots acquisition permits one retry for typed temporary connection errors
 or an eligible HTTP 408, 500, 502, 503 or 504. Responses with Retry-After, confirmed
@@ -288,10 +451,11 @@ the fallback for general crawls. The page request independently acquires
 regional capacity. Lease validation errors and access restrictions still stop
 the request.
 
-Publisher reservations use an absolute ready time. Time spent waiting for the
-origin mutex consumes the reserved delay instead of starting it again after
-acquiring the mutex. The publisher interval and regional wire admission remain
-binding.
+Regional wire admission enforces the publisher interval for each request. Local
+admission checks spacing from the last verified robots response and advances the
+origin slot only after it admits a request. A page whose budget is too short
+does not reserve a future slot. Time spent waiting for the origin mutex counts
+toward the publisher wait.
 
 Long publisher waits require an explicit larger `page_timeout_ms` from the caller;
 the default remains 30000. The reliability corpus uses 90000 for Hacker News,
@@ -310,6 +474,12 @@ and last network event and are bounded by the remaining request budget and the
 existing 20-second command cap. These changes do not certify Chromium or remove
 the owned CDP transport debt.
 
+Each Chromium session submits at most one optional subresource authorization
+per origin to the shared policy at a time. Document requests enter that policy
+directly, so another page's resource burst cannot occupy every earlier position
+in the origin wait queue. All requests still pass the same authorization and
+publisher spacing checks.
+
 Markdown acquisition defaults to text mode: Image, Media and Font requests are
 omitted before network authorization. Fetch/XHR/Other requests with an explicit
 image/audio/video `mime` query parameter are also omitted. Scripts, documents
@@ -319,10 +489,18 @@ network/console capture, visual actions, custom JavaScript, explicit waits,
 full-page scans and virtual scrolling force full loading. This does not promise
 that dynamically undiscovered media URLs will be present.
 
+Browser navigation readiness uses Chromium lifecycle events for the current
+main document loader. A new main document resets readiness. DOM, load and
+`networkidle` waits use the remaining page deadline. CDP events buffered during
+a command are consumed once, preserving space for later network diagnostics.
+
 Denied optional subresources remain blocked. A denied child document may leave
 its parent usable only after the live frame tree proves it is a child; primary,
 unknown or detached documents fail closed. Content-use restrictions and generic
-policy failures remain fatal. Only the primary session's root-frame Document
+policy failures remain fatal. A DNS resolution failure for a known optional
+resource leaves the parent running and records the failed resource. DNS answers
+that violate the public-address policy remain fatal. Only the primary session's
+root-frame Document
 response updates the returned URL, status and response headers. The CDP event
 queue is bounded at 4096 entries.
 

@@ -1,7 +1,8 @@
+use crate::MAX_INFORMATIONAL_RESPONSES;
 use crawl4rs_core::MAX_BODY_BYTES;
 use crawl4rs_html::{BodyOutput, BrotliDecoder, ZstdDecoder};
 use crawl4rs_simd::{HttpVersion, harvest_urls, parse_response_head};
-use flate2::write::{DeflateDecoder, GzDecoder};
+use flate2::write::{DeflateDecoder, MultiGzDecoder};
 
 pub(crate) const HEAD_LIMIT: usize = 64 * 1024;
 const CHUNK_LINE_LIMIT: usize = 8 * 1024;
@@ -24,14 +25,16 @@ enum ChunkState {
 
 enum Coding {
     Identity,
-    Gzip(GzDecoder<BodyOutput>),
+    Gzip(MultiGzDecoder<BodyOutput>),
     Deflate(DeflateDecoder<BodyOutput>),
+    Deferred,
     Brotli(BrotliDecoder),
     Zstd(ZstdDecoder),
 }
 
 pub struct Http1 {
     raw: Vec<u8>,
+    informational_responses: u8,
     pub parsed: bool,
     pub status: u16,
     pub version: HttpVersion,
@@ -46,17 +49,20 @@ pub struct Http1 {
     pub decoded: Vec<u8>,
     pub done: bool,
     pub truncated: bool,
+    pub(crate) invalid_gzip: bool,
     pub early_links: Vec<String>,
     carry: Vec<u8>,
     prefetch: bool,
     head_only: bool,
     identity_body_limit: Option<usize>,
+    pub(crate) allow_large_pdf: bool,
 }
 
 impl Http1 {
     pub fn new(prefetch: bool) -> Self {
         Self {
             raw: Vec::new(),
+            informational_responses: 0,
             parsed: false,
             status: 0,
             version: HttpVersion::Other,
@@ -71,11 +77,13 @@ impl Http1 {
             decoded: Vec::new(),
             done: false,
             truncated: false,
+            invalid_gzip: false,
             early_links: Vec::new(),
             carry: Vec::new(),
             prefetch,
             head_only: false,
             identity_body_limit: None,
+            allow_large_pdf: false,
         }
     }
 
@@ -86,11 +94,11 @@ impl Http1 {
         parser
     }
 
-    pub fn push(&mut self, data: &[u8]) {
+    pub fn push(&mut self, mut data: &[u8]) {
         if self.done {
             return;
         }
-        if !self.parsed {
+        while !self.parsed {
             let take = data.len().min(HEAD_LIMIT - self.raw.len());
             self.raw.extend_from_slice(&data[..take]);
             let Some(head) = parse_response_head(&self.raw) else {
@@ -99,11 +107,22 @@ impl Http1 {
                 }
                 return;
             };
+            data = &data[take..];
+            if (100..200).contains(&head.status) {
+                if head.status == 101 || self.informational_responses == MAX_INFORMATIONAL_RESPONSES
+                {
+                    self.reject_body();
+                    return;
+                }
+                self.informational_responses += 1;
+                self.raw.drain(..head.total);
+                continue;
+            }
             self.status = head.status;
             self.version = head.version;
             self.headers = head.headers;
             let mut raw = std::mem::take(&mut self.raw);
-            raw.extend_from_slice(&data[take..]);
+            raw.extend_from_slice(data);
             self.parsed = true;
             self.choose_mode();
             self.push_body(&raw[head.total..]);
@@ -120,6 +139,10 @@ impl Http1 {
             return false;
         }
         connection_reusable(self.version, &self.headers)
+    }
+
+    pub(crate) fn needs_body_decode(&self) -> bool {
+        matches!(self.coding, Coding::Deferred)
     }
 
     pub fn eof(&mut self) {
@@ -159,20 +182,22 @@ impl Http1 {
             self.choose_identity_mode(limit);
             return;
         }
-        let encoding = self
-            .header("content-encoding")
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        self.coding = if encoding.contains("gzip") {
-            Coding::Gzip(GzDecoder::new(BodyOutput::default()))
-        } else if encoding.contains("deflate") {
-            Coding::Deflate(DeflateDecoder::new(BodyOutput::default()))
-        } else if encoding.contains("br") {
-            Coding::Brotli(BrotliDecoder::new())
-        } else if encoding.contains("zstd") {
-            Coding::Zstd(ZstdDecoder::new())
-        } else {
-            Coding::Identity
+        let (encoding, stacked) = {
+            let mut encodings = self.header_values("content-encoding");
+            let encoding = encodings.next().unwrap_or("").trim().to_ascii_lowercase();
+            let stacked = encoding.contains(',') || encodings.next().is_some();
+            (encoding, stacked)
+        };
+        self.coding = match encoding.as_str() {
+            _ if stacked => Coding::Deferred,
+            "" | "identity" => Coding::Identity,
+            "gzip" | "x-gzip" => Coding::Gzip(MultiGzDecoder::new(BodyOutput::default())),
+            "deflate" if self.prefetch => {
+                Coding::Deflate(DeflateDecoder::new(BodyOutput::default()))
+            }
+            "br" if self.prefetch => Coding::Brotli(BrotliDecoder::new()),
+            "zstd" if self.prefetch => Coding::Zstd(ZstdDecoder::new()),
+            _ => Coding::Deferred,
         };
         let te = self
             .header("transfer-encoding")
@@ -373,10 +398,11 @@ impl Http1 {
         let input_clipped = plain.len() > remaining;
         let plain = &plain[..plain.len().min(remaining)];
         self.encoded += plain.len();
+        let mut invalid_gzip = false;
         match &mut self.coding {
-            Coding::Identity => self.decoded.extend_from_slice(plain),
+            Coding::Identity | Coding::Deferred => self.decoded.extend_from_slice(plain),
             Coding::Gzip(dec) => {
-                let _ = std::io::Write::write_all(dec, plain);
+                invalid_gzip = std::io::Write::write_all(dec, plain).is_err();
                 let all = dec.get_ref().bytes();
                 if all.len() > self.emitted {
                     self.decoded.extend_from_slice(&all[self.emitted..]);
@@ -408,7 +434,7 @@ impl Http1 {
             .decoded
             .len()
             .saturating_sub(plain.len().saturating_add(64));
-        if self.prefetch {
+        if self.prefetch && !self.needs_body_decode() {
             let slice = &self.decoded[start..];
             self.early_links
                 .extend(harvest_urls(slice, &mut self.carry));
@@ -417,6 +443,9 @@ impl Http1 {
         if input_clipped {
             self.truncated = true;
             self.done = true;
+        }
+        if invalid_gzip && !self.truncated {
+            self.reject_gzip();
         }
     }
 
@@ -434,17 +463,36 @@ impl Http1 {
     }
 
     fn clip(&mut self) {
-        if self.decoded.len() > MAX_BODY_BYTES {
-            self.decoded.truncate(MAX_BODY_BYTES);
-            self.truncated = true;
-            self.done = true;
+        if !self.needs_body_decode() && self.decoded.len() > MAX_BODY_BYTES {
+            let limit = if self.allow_large_pdf
+                && crate::permits_large_pdf(
+                    self.status,
+                    &self.headers,
+                    self.decoded.iter().copied(),
+                ) {
+                crawl4rs_core::MAX_PDF_BODY_BYTES
+            } else {
+                MAX_BODY_BYTES
+            };
+            if self.decoded.len() > limit {
+                self.decoded.truncate(limit);
+                self.truncated = true;
+                self.done = true;
+            }
         }
     }
 
+    fn reject_gzip(&mut self) {
+        self.reject_body();
+        self.invalid_gzip = true;
+        self.early_links.clear();
+    }
+
     fn finish_coding(&mut self) {
+        let mut invalid_gzip = false;
         match &mut self.coding {
             Coding::Gzip(dec) => {
-                let _ = dec.try_finish();
+                invalid_gzip = self.encoded > 0 && dec.try_finish().is_err();
                 let finished = dec.get_ref().bytes();
                 self.decoded.extend_from_slice(&finished[self.emitted..]);
             }
@@ -463,13 +511,17 @@ impl Http1 {
                 let tail = dec.finish();
                 self.decoded.extend_from_slice(&tail);
             }
-            Coding::Identity => {}
+            Coding::Identity | Coding::Deferred => {}
         }
-        if self.prefetch {
+        self.clip();
+        if invalid_gzip && !self.truncated {
+            self.reject_gzip();
+            return;
+        }
+        if self.prefetch && !self.needs_body_decode() {
             self.early_links
                 .extend(harvest_urls(&self.decoded, &mut self.carry));
         }
-        self.clip();
     }
 }
 
@@ -588,6 +640,32 @@ mod tests {
         let http = push(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
         assert!(http.done);
         assert!(!http.incomplete());
+    }
+
+    #[test]
+    fn informational_responses_leave_the_final_head_and_body_intact() {
+        let mut http = Http1::new(false);
+        http.push(b"HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\n");
+        http.push(b"\r\nHTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\n");
+        assert!(!http.parsed && !http.done);
+        http.push(b"Content-Length: 2\r\n\r\nok");
+        assert_eq!(http.status, 200);
+        assert_eq!(http.headers, vec![("content-length".into(), "2".into())]);
+        assert_eq!(http.decoded, b"ok");
+        assert!(http.done && http.reusable());
+    }
+
+    #[test]
+    fn informational_responses_are_bounded_and_cannot_upgrade() {
+        let mut http = Http1::new(false);
+        let hint = b"HTTP/1.1 103 Early Hints\r\n\r\n";
+        http.push(&hint.repeat(MAX_INFORMATIONAL_RESPONSES.into()));
+        assert!(!http.parsed && !http.done);
+        http.push(hint);
+        assert!(http.done && http.malformed_head() && !http.reusable());
+
+        let upgrade = push(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n");
+        assert!(upgrade.done && upgrade.malformed_head() && !upgrade.reusable());
     }
 
     #[test]

@@ -13,9 +13,11 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 use tokio::process::{Child, Command};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, Semaphore, SemaphorePermit, mpsc};
 use tokio::time::timeout;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::{Error as WebSocketError, Message};
@@ -25,6 +27,8 @@ const BLOCK_STREAMING_TRANSPORTS: &str = "for (const key of ['WebSocket','WebTra
 // Persistent or nested workers cannot inherit a separately verified Fetch guard.
 const BLOCK_PERSISTENT_WORKERS: &str = "for(const key of ['SharedWorker']){Object.defineProperty(globalThis,key,{value:class{constructor(){throw new Error('Persistent workers disabled by crawler policy')}},writable:false,configurable:false});} if(typeof ServiceWorkerContainer!=='undefined'){Object.defineProperty(ServiceWorkerContainer.prototype,'register',{value:function(){return Promise.reject(new Error('Service workers disabled by crawler policy'))},writable:false,configurable:false});}";
 const BLOCK_NESTED_WORKERS: &str = "Object.defineProperty(globalThis,'Worker',{value:class{constructor(){throw new Error('Nested workers disabled by crawler policy')}},writable:false,configurable:false});";
+
+static BROWSER_SHUTDOWNS: Semaphore = Semaphore::const_new(4);
 
 pub fn find_browser() -> Option<PathBuf> {
     crawl4rs_fetch_uring::find_chromium_on_path().ok().flatten()
@@ -52,16 +56,19 @@ impl BrowserFactory for CdpFactory {
         let binary = crawl4rs_fetch_uring::find_chromium_on_path()?
             .ok_or_else(|| CrawlError::fetch("chromium not found on PATH; use fetch_mode=http"))?;
         let port = crawl4rs_fetch_uring::ephemeral_loopback_port().map_err(CrawlError::Io)?;
-        let profile = cfg
-            .user_data_dir
-            .as_ref()
-            .map(PathBuf::from)
-            .unwrap_or_else(|| std::env::temp_dir().join(format!("crawl4rs-chrome-{port}")));
-        crawl4rs_fetch_uring::create_browser_profile(profile.clone())
-            .await
-            .map_err(|err| CrawlError::fetch(format!("chrome profile: {err}")))?;
+        // Chromium owns and removes the implicit headless profile on Browser.close.
+        // Preserve explicitly configured profiles and the existing headed path.
+        let profile = cfg.user_data_dir.as_ref().map(PathBuf::from).or_else(|| {
+            (!cfg.headless).then(|| std::env::temp_dir().join(format!("crawl4rs-chrome-{port}")))
+        });
         let (stderr, child_stderr) = std::io::pipe()?;
         let mut cmd = Command::new(&binary);
+        if let Some(profile) = profile {
+            crawl4rs_fetch_uring::create_browser_profile(profile.clone())
+                .await
+                .map_err(|err| CrawlError::fetch(format!("chrome profile: {err}")))?;
+            cmd.arg(format!("--user-data-dir={}", profile.display()));
+        }
         // Chromium executes untrusted website content. Never inherit AWS credentials,
         // signer bearer tokens, database credentials, or loader/proxy overrides.
         cmd.env_clear()
@@ -80,7 +87,6 @@ impl BrowserFactory for CdpFactory {
             .arg("--incognito")
             .arg("--no-first-run")
             .arg("--no-default-browser-check")
-            .arg(format!("--user-data-dir={}", profile.display()))
             .arg(format!(
                 "--window-size={},{}",
                 cfg.viewport_width, cfg.viewport_height
@@ -122,49 +128,21 @@ impl BrowserFactory for CdpFactory {
             .map_err(|err| CrawlError::fetch(format!("spawn chromium: {err}")))?;
         // The Command retains its configured stderr descriptor for future spawns.
         drop(cmd);
-        let advertised =
+        let (advertised, stderr) =
             crawl4rs_fetch_uring::browser_devtools_advertisement(stderr.into()).await?;
         let browser_ws = devtools_endpoint(&advertised, port)?.to_string();
         let (wire, _) = connect_async(&browser_ws)
             .await
             .map_err(|err| CrawlError::fetch(format!("cdp websocket: {err}")))?;
-        let mut socket = PolicySocket::new(wire);
-        let mut next_id = 1i64;
-        let mut events = VecDeque::new();
-        let created = cdp_call(
-            &mut socket,
-            &mut next_id,
-            &mut events,
-            None,
-            "Target.createTarget",
-            json!({"url": "about:blank"}),
-        )
-        .await?;
-        let target_id = created["result"]["targetId"]
-            .as_str()
-            .ok_or_else(|| CrawlError::fetch("cdp createTarget missing targetId"))?
-            .to_string();
-        let attached = cdp_call(
-            &mut socket,
-            &mut next_id,
-            &mut events,
-            None,
-            "Target.attachToTarget",
-            json!({"targetId": target_id, "flatten": true}),
-        )
-        .await?;
-        let session_id = attached["result"]["sessionId"]
-            .as_str()
-            .ok_or_else(|| CrawlError::fetch("cdp attachToTarget missing sessionId"))?
-            .to_string();
-        Ok(Box::new(CdpSession {
+        let mut owned = ClosingSession(Some(CdpSession {
             main_frame: None,
             signed_transport: cfg.signed_transport,
             child,
-            socket,
-            next_id,
-            session_id,
-            events,
+            _stderr: stderr,
+            socket: PolicySocket::new(wire),
+            next_id: 1,
+            session_id: String::new(),
+            events: VecDeque::new(),
             readiness: NavigationReadiness::default(),
             status: 0,
             final_url: String::new(),
@@ -175,7 +153,35 @@ impl BrowserFactory for CdpFactory {
             action_returns: Vec::new(),
             action_shot: None,
             action_pdf: None,
-        }))
+        }));
+        let session = owned.0.as_mut().expect("active Chromium session");
+        let created = cdp_call(
+            &mut session.socket,
+            &mut session.next_id,
+            &mut session.events,
+            None,
+            "Target.createTarget",
+            json!({"url": "about:blank"}),
+        )
+        .await?;
+        let target_id = created["result"]["targetId"]
+            .as_str()
+            .ok_or_else(|| CrawlError::fetch("cdp createTarget missing targetId"))?
+            .to_string();
+        let attached = cdp_call(
+            &mut session.socket,
+            &mut session.next_id,
+            &mut session.events,
+            None,
+            "Target.attachToTarget",
+            json!({"targetId": target_id, "flatten": true}),
+        )
+        .await?;
+        session.session_id = attached["result"]["sessionId"]
+            .as_str()
+            .ok_or_else(|| CrawlError::fetch("cdp attachToTarget missing sessionId"))?
+            .to_string();
+        Ok(Box::new(owned))
     }
 }
 
@@ -208,24 +214,53 @@ fn browser_environment(
 struct NavigationReadiness {
     dom: bool,
     load: bool,
+    loader: Option<String>,
+    network_idle: bool,
 }
 
 impl NavigationReadiness {
-    fn note(&mut self, method: &str) {
-        match method {
-            "Page.domContentEventFired" => self.dom = true,
-            "Page.loadEventFired" => {
-                self.dom = true;
-                self.load = true;
-            }
-            _ => {}
-        }
-    }
-
     fn ready(&self, until: crawl4rs_core::WaitUntil) -> bool {
         match until {
             crawl4rs_core::WaitUntil::DomContentLoaded => self.dom,
-            crawl4rs_core::WaitUntil::Load | crawl4rs_core::WaitUntil::NetworkIdle => self.load,
+            crawl4rs_core::WaitUntil::Load => self.load,
+            crawl4rs_core::WaitUntil::NetworkIdle => self.network_idle,
+        }
+    }
+
+    fn note(&mut self, method: &str, params: &Value, main_frame: Option<&str>) {
+        if self.loader.is_none() || main_frame.is_none() {
+            return;
+        }
+        match method {
+            "Page.frameNavigated" if params["frame"]["id"].as_str() == main_frame => {
+                let frame = &params["frame"];
+                if frame["url"].as_str() == Some("about:blank") {
+                    return;
+                }
+                if let Some(loader) = frame["loaderId"].as_str().filter(|id| !id.is_empty())
+                    && self.loader.as_deref() != Some(loader)
+                {
+                    *self = Self {
+                        loader: Some(loader.into()),
+                        ..Default::default()
+                    };
+                }
+            }
+            "Page.lifecycleEvent"
+                if params["frameId"].as_str() == main_frame
+                    && params["loaderId"].as_str() == self.loader.as_deref() =>
+            {
+                match params["name"].as_str() {
+                    Some("DOMContentLoaded") => self.dom = true,
+                    Some("load") => {
+                        self.dom = true;
+                        self.load = true;
+                    }
+                    Some("networkIdle") => self.network_idle = true,
+                    _ => {}
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -234,6 +269,7 @@ struct CdpSession {
     main_frame: Option<String>,
     signed_transport: bool,
     child: Child,
+    _stderr: crawl4rs_fetch_uring::BrowserStderr,
     socket: PolicySocket,
     next_id: i64,
     session_id: String,
@@ -250,33 +286,132 @@ struct CdpSession {
     action_pdf: Option<Vec<u8>>,
 }
 
-const FLATTEN_SHADOW: &str = r#"(() => {
-  const visit = (root) => {
-    root.querySelectorAll('*').forEach((el) => {
-      if (el.shadowRoot) {
-        const wrap = document.createElement('div');
-        wrap.setAttribute('data-crawl4rs-shadow', el.tagName.toLowerCase());
-        wrap.innerHTML = el.shadowRoot.innerHTML;
-        el.appendChild(wrap);
-        visit(el.shadowRoot);
-      }
-    });
-  };
-  visit(document);
-})()"#;
+struct ClosingSession(Option<CdpSession>);
 
-const INLINE_IFRAMES: &str = r#"(() => {
-  document.querySelectorAll('iframe').forEach((frame) => {
-    try {
-      const body = frame.contentDocument && frame.contentDocument.body;
-      if (!body) return;
-      const wrap = document.createElement('div');
-      wrap.setAttribute('data-crawl4rs-iframe', frame.src || '');
-      wrap.innerHTML = body.innerHTML;
-      frame.replaceWith(wrap);
-    } catch (err) {}
-  });
-})()"#;
+#[async_trait]
+impl BrowserSession for ClosingSession {
+    async fn go(&mut self, req: &FetchRequest) -> Result<FetchedPage, CrawlError> {
+        self.0
+            .as_mut()
+            .expect("active Chromium session")
+            .go(req)
+            .await
+    }
+}
+
+impl Drop for ClosingSession {
+    fn drop(&mut self) {
+        let Some(mut session) = self.0.take() else {
+            return;
+        };
+        let (Ok(handle), Ok(permit)) = (
+            tokio::runtime::Handle::try_current(),
+            BROWSER_SHUTDOWNS.try_acquire(),
+        ) else {
+            // CdpSession drops here and kills the browser.
+            return;
+        };
+        handle.spawn(async move {
+            for task in &session.socket.tasks {
+                task.abort();
+            }
+            // Do not service additional policy requests. Keep existing
+            // network leases in the socket until Chromium has stopped.
+            let _ = timeout(Duration::from_secs(1), async {
+                let close = json!({"id": session.next_id, "method": "Browser.close"});
+                if session
+                    .socket
+                    .wire
+                    .send(Message::Text(close.to_string().into()))
+                    .await
+                    .is_ok()
+                {
+                    let _ = session.child.wait().await;
+                }
+            })
+            .await;
+            drop(session);
+            drop(permit);
+        });
+    }
+}
+
+const CAPTURE_PROJECTED_DOM: &str = r#"((flattenShadow, inlineFrames) => {
+    const root = document.documentElement;
+    if (!root) return '';
+    let projectShadow = false;
+    if (flattenShadow) {
+        const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+        let element = root;
+        for (let i = 0; element && !element.shadowRoot && i < 8192; i++) {
+            element = walker.nextNode();
+        }
+        projectShadow = Boolean(element?.shadowRoot);
+    }
+    if (!projectShadow && !(inlineFrames && root.querySelector('iframe'))) return root.outerHTML;
+    // Import into an inert document so custom elements and resources cannot run again.
+    const output = document.implementation.createHTMLDocument();
+    let visited = 0;
+    const project = (source, depth, base) => {
+        if (++visited > 50000 || depth > 128) throw new Error('DOM snapshot capacity');
+        if (source.nodeType !== Node.ELEMENT_NODE) return output.importNode(source, false);
+        if (inlineFrames && source.localName === 'iframe') {
+            const frame = source.contentDocument;
+            if (frame?.body && (frame.URL !== 'about:blank' || !source.hasAttribute('src')
+                || frame.body.firstChild)) {
+                const wrapper = output.createElement('div');
+                wrapper.setAttribute('data-crawl4rs-iframe', source.src || '');
+                for (const attr of ['id', 'class', 'title', 'role', 'hidden', 'aria-hidden']) {
+                    if (source.hasAttribute(attr)) wrapper.setAttribute(attr, source.getAttribute(attr));
+                }
+                for (const child of frame.body.childNodes) {
+                    wrapper.appendChild(project(child, depth + 1, frame.baseURI));
+                }
+                return wrapper;
+            }
+        }
+        if (base && source.localName === 'base') return output.createDocumentFragment();
+        if (flattenShadow && source.localName === 'slot' && source.getRootNode().host) {
+            const fragment = output.createDocumentFragment();
+            const assigned = source.assignedNodes({flatten: true});
+            for (const child of assigned.length ? assigned : source.childNodes) {
+                fragment.appendChild(project(child, depth + 1, base));
+            }
+            return fragment;
+        }
+        const clone = output.importNode(source, false);
+        if (base) {
+            for (const attr of ['href', 'src', 'poster', 'data-src', 'data-original', 'data-lazy-src']) {
+                const value = source.getAttribute(attr);
+                if (!value?.trim()) continue;
+                try {
+                    const url = new URL(value, base);
+                    if (url.protocol === 'https:' || url.protocol === 'http:') {
+                        clone.setAttribute(attr, url.href);
+                    }
+                } catch (_) {}
+            }
+        }
+        if (source.localName === 'template' && source.content) {
+            for (const child of source.content.childNodes) {
+                clone.content.appendChild(project(child, depth + 1, base));
+            }
+            return clone;
+        }
+        const shadow = flattenShadow ? source.shadowRoot : null;
+        let container = clone;
+        if (shadow) {
+            container = output.createElement('div');
+            container.setAttribute('data-crawl4rs-shadow', source.localName);
+            clone.appendChild(container);
+        }
+        for (const child of (shadow || source).childNodes) {
+            container.appendChild(project(child, depth + 1, base));
+        }
+        return clone;
+    };
+    try { return project(root, 0, null).outerHTML; } catch (_) { return root.outerHTML; }
+})"#;
 
 const REMOVE_OVERLAYS: &str = r#"(() => {
   const selectors = [
@@ -286,6 +421,84 @@ const REMOVE_OVERLAYS: &str = r#"(() => {
   ];
   selectors.forEach((sel) => document.querySelectorAll(sel).forEach((el) => el.remove()));
 })()"#;
+
+const RECOVERY_CONTENT_READY: &str = r#"(() => {
+    const main = document.querySelectorAll('main, [role="main" i]');
+    const landmarks = main.length ? main : document.querySelectorAll('article');
+    const regions = landmarks.length ? landmarks : [document.body];
+    const skip = 'nav, footer, button, [role="navigation"], [role="contentinfo"], ' +
+        '[role="toolbar"], [role="button"], [role="progressbar"], [hidden], ' +
+        '[aria-hidden="true" i], script, style, template, noscript';
+    let count = 0;
+    let visited = 0;
+    const visit = (node, parent, depth) => {
+        if (++visited > 2048 || depth > 128) return;
+        if (node.nodeType === Node.TEXT_NODE) {
+            if (parent.checkVisibility?.({checkOpacity: true, checkVisibilityCSS: true}) !== false) {
+                count += node.data.trim().length;
+            }
+        } else if (node.nodeType === Node.ELEMENT_NODE && !node.matches(skip)) {
+            const assigned = node instanceof HTMLSlotElement && node.getRootNode() instanceof ShadowRoot
+                ? node.assignedNodes({flatten: true}) : [];
+            const children = assigned.length ? assigned : (node.shadowRoot || node).childNodes;
+            for (const child of children) {
+                visit(child, node, depth + 1);
+                if (count >= 80 || visited >= 2048) break;
+            }
+        }
+    };
+    for (let index = 0; index < Math.min(32, regions.length) && visited < 2048; index++) {
+        const root = regions[index];
+        if (!root || root.closest(skip) || getComputedStyle(root).display === 'none') continue;
+        count = 0;
+        visit(root, root, 0);
+        if (count >= 80) return true;
+    }
+    return false;
+})()"#;
+
+const RECOVERY_FRAME_READY: &str = r#"(() => {
+    const frames = document.querySelectorAll('main iframe[title], article iframe[title], [role="main" i] iframe[title]');
+    for (let i = 0; i < Math.min(frames.length, 32); i++) {
+        const frame = frames[i];
+        if (!frame.checkVisibility({checkOpacity: true, checkVisibilityCSS: true})) continue;
+        const doc = frame.contentDocument;
+        const root = doc?.querySelector('main, article, [role="main" i]') || doc?.body;
+        if (root?.innerText?.trim().length || root?.querySelector('img[src], video[src], audio[src]')) {
+            return true;
+        }
+    }
+    return false;
+})()"#;
+
+fn recovery_content_ready(selector: &str) -> String {
+    let selector = serde_json::to_string(selector).expect("CSS selector string");
+    format!(
+        r#"(() => {{
+            try {{
+                const media = 'img[src], img[srcset], video[src], audio[src], video source[src], audio source[src]';
+                const hidden = '[hidden], [aria-hidden="true" i]';
+                const ready = (target) => !!target && !target.closest(hidden) &&
+                    getComputedStyle(target).display !== 'none' && (!!target.innerText?.trim() ||
+                    target.matches(media) || !!target.querySelector(media));
+                if (ready(document.querySelector({selector}))) return true;
+                const roots = [document];
+                let visited = 0;
+                while (roots.length && visited < 2048) {{
+                    const walker = document.createTreeWalker(roots.pop(), NodeFilter.SHOW_ELEMENT);
+                    for (let el; visited < 2048 && (el = walker.nextNode()); visited++) {{
+                        if (el.matches({selector}) && ready(el)) return true;
+                        if (el.shadowRoot && !el.closest(hidden)) {{
+                            if (ready(el.shadowRoot.querySelector({selector}))) return true;
+                            roots.push(el.shadowRoot);
+                        }}
+                    }}
+                }}
+                return false;
+            }} catch (_) {{ return false; }}
+        }})()"#
+    )
+}
 
 impl Drop for CdpSession {
     fn drop(&mut self) {
@@ -309,6 +522,7 @@ impl BrowserSession for CdpSession {
         self.socket.identity = req.user_agent.clone();
         self.socket.primary_session = Some(self.session_id.clone());
         self.socket.text_mode = req.text_mode;
+        self.socket.prioritize_content = req.recovery_wait_for_text;
         self.socket.page_deadline = Some(tokio::time::Instant::now() + req.timeout);
         self.socket.signing = req.signing.clone();
         self.socket.fatal = None;
@@ -325,6 +539,8 @@ impl BrowserSession for CdpSession {
         self.action_shot = None;
         self.action_pdf = None;
         self.call("Page.enable", json!({})).await?;
+        self.call("Page.setLifecycleEventsEnabled", json!({"enabled": true}))
+            .await?;
         let tree = self.call("Page.getFrameTree", json!({})).await?;
         self.main_frame = Some(
             tree["result"]["frameTree"]["frame"]["id"]
@@ -426,43 +642,59 @@ impl BrowserSession for CdpSession {
                 error.chars().take(256).collect::<String>()
             )));
         }
-        self.wait_until(req).await?;
+        if self.readiness.loader.is_none() {
+            return Err(CrawlError::fetch(
+                "browser navigation returned no document loader",
+            ));
+        }
+        let target_ready = req
+            .recovery_content_selector
+            .as_deref()
+            .map(recovery_content_ready);
+        let loading_ready = req.recovery_loading_mount.then(|| {
+            format!(
+                r#"(() => {{
+                    const markers = document.querySelectorAll("{marker}");
+                    for (let i = 0; i < Math.min(markers.length, 32); i++) {{
+                        const loader = markers[i];
+                        if (loader.closest("{chrome}")) continue;
+                        const mount = loader.previousElementSibling;
+                        if (mount.childElementCount === 0 && !mount.textContent.trim()) return false;
+                    }}
+                    return {RECOVERY_CONTENT_READY};
+                }})()"#,
+                marker = crawl4rs_core::LOADING_MOUNT_MARKER,
+                chrome = crawl4rs_core::LOADING_MOUNT_CHROME,
+            )
+        });
+        let ready_expression = target_ready
+            .as_deref()
+            .or(loading_ready.as_deref())
+            .unwrap_or(if req.process_iframes {
+                RECOVERY_FRAME_READY
+            } else {
+                RECOVERY_CONTENT_READY
+            });
+        self.wait_until(req, ready_expression).await?;
         self.run_hook(req, "after").await?;
         self.run_js(&req.js_code_before_wait).await?;
+        if req.recovery_scroll && !req.scan_full_page {
+            self.scroll_limited().await;
+        }
         if let Some(selector) = &req.wait_for {
             self.wait_for_condition(selector, req.timeout).await?;
         } else if req.recovery_wait_for_text {
-            // Reserve time to capture the document even if hydration never finishes.
-            let remaining = self
-                .socket
-                .page_deadline
-                .map(|deadline| deadline.saturating_duration_since(tokio::time::Instant::now()))
-                .unwrap_or_default();
-            let budget = remaining
-                .saturating_sub(Duration::from_millis(500))
-                .min(Duration::from_millis(1500));
-            self.wait_for_expression(
-                "(document.body?.innerText || '').trim().length >= 80",
-                budget,
-            )
-            .await?;
+            self.wait_for_recovery_content(ready_expression, req.recovery_loading_mount)
+                .await?;
         }
         if !req.delay_before_return_html.is_zero() {
             self.wait_delay(req.delay_before_return_html).await?;
         }
         if req.scan_full_page {
             self.scroll_document(req.scroll_delay).await;
-        } else if req.recovery_scroll {
-            self.scroll_limited().await;
         }
         if let Some(scroll) = &req.virtual_scroll {
             self.virtual_scroll(scroll).await;
-        }
-        if req.flatten_shadow_dom {
-            let _ = self.eval(FLATTEN_SHADOW, false).await;
-        }
-        if req.process_iframes {
-            let _ = self.eval(INLINE_IFRAMES, false).await;
         }
         if req.remove_overlay_elements {
             let _ = self.eval(REMOVE_OVERLAYS, false).await;
@@ -473,10 +705,19 @@ impl BrowserSession for CdpSession {
         }
         let mut js_result = self.last_js.clone();
         self.run_hook(req, "retrieve").await?;
+        let flatten_shadow = req.flatten_shadow_dom || req.recovery_wait_for_text;
+        let capture = if flatten_shadow || req.process_iframes {
+            format!(
+                "{CAPTURE_PROJECTED_DOM}({flatten_shadow}, {})",
+                req.process_iframes
+            )
+        } else {
+            "document.documentElement ? document.documentElement.outerHTML : ''".to_owned()
+        };
         let eval = self
             .call(
                 "Runtime.evaluate",
-                json!({"expression": "document.documentElement ? document.documentElement.outerHTML : ''", "returnByValue": true}),
+                json!({"expression": capture, "returnByValue": true}),
             )
             .await?;
         let mut html = eval["result"]["result"]["value"]
@@ -578,13 +819,24 @@ impl CdpSession {
             params,
         )
         .await?;
+        if method == "Page.navigate" {
+            if let Some(frame) = value["result"]["frameId"]
+                .as_str()
+                .filter(|frame| !frame.is_empty())
+            {
+                self.main_frame = Some(frame.to_owned());
+            }
+            self.readiness.loader = value["result"]["loaderId"]
+                .as_str()
+                .filter(|loader| !loader.is_empty())
+                .map(str::to_owned);
+        }
         self.drain_notes();
         Ok(value)
     }
 
     fn drain_notes(&mut self) {
-        let pending: Vec<Value> = self.events.iter().cloned().collect();
-        for value in pending {
+        while let Some(value) = self.events.pop_front() {
             self.note(&value);
         }
     }
@@ -592,7 +844,8 @@ impl CdpSession {
     fn note(&mut self, value: &Value) {
         let method = value.get("method").and_then(|m| m.as_str()).unwrap_or("");
         if value.get("sessionId").and_then(Value::as_str) == Some(self.session_id.as_str()) {
-            self.readiness.note(method);
+            self.readiness
+                .note(method, &value["params"], self.main_frame.as_deref());
         }
         if method == "Network.requestWillBeSent"
             || method == "Network.responseReceived"
@@ -662,13 +915,6 @@ impl CdpSession {
         let session = self.session_id.clone();
         timeout(budget, async {
             loop {
-                if let Some(value) = self.events.pop_front() {
-                    self.note(&value);
-                    if self.readiness.ready(until) {
-                        return Ok(());
-                    }
-                    continue;
-                }
                 let value = read_cdp(&mut self.socket).await?;
                 if value.get("id").is_some() {
                     continue;
@@ -768,10 +1014,94 @@ impl CdpSession {
         self.run_js(&action.js).await
     }
 
-    async fn wait_until(&mut self, req: &FetchRequest) -> Result<(), CrawlError> {
-        self.wait_load(req.timeout, req.wait_until).await?;
-        if matches!(req.wait_until, crawl4rs_core::WaitUntil::NetworkIdle) {
-            self.wait_delay(Duration::from_millis(500)).await?;
+    async fn wait_until(&mut self, req: &FetchRequest, expression: &str) -> Result<(), CrawlError> {
+        if req.recovery_wait_for_text
+            && matches!(req.wait_until, crawl4rs_core::WaitUntil::DomContentLoaded)
+        {
+            return self.wait_for_recovery_navigation(req, expression).await;
+        }
+        let remaining = self
+            .socket
+            .page_deadline
+            .map(|deadline| deadline.saturating_duration_since(tokio::time::Instant::now()))
+            .unwrap_or(req.timeout);
+        self.wait_load(remaining, req.wait_until).await
+    }
+
+    async fn wait_for_recovery_navigation(
+        &mut self,
+        req: &FetchRequest,
+        expression: &str,
+    ) -> Result<(), CrawlError> {
+        let deadline = self
+            .socket
+            .page_deadline
+            .unwrap_or_else(|| tokio::time::Instant::now() + req.timeout);
+        // Interactive means the document parser has finished, even when a
+        // deferred script still holds the DOMContentLoaded event.
+        let parsed_and_ready = format!("document.readyState !== 'loading' && ({expression})");
+        let mut ready_since = None;
+        loop {
+            self.drain_notes();
+            if self.readiness.ready(req.wait_until) {
+                return Ok(());
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(CrawlError::fetch("browser recovery navigation timed out")
+                    .diagnosed(crawl4rs_core::FailureCode::BrowserDeadline));
+            }
+            if (200..300).contains(&self.status)
+                && self.expression_is_ready(&parsed_and_ready).await?
+            {
+                // Let ordinary deferred scripts finish before preferring the
+                // available content to a delayed lifecycle event.
+                let since = ready_since.get_or_insert_with(tokio::time::Instant::now);
+                if since.elapsed() >= Duration::from_millis(300) {
+                    return Ok(());
+                }
+            } else {
+                ready_since = None;
+            }
+            self.wait_delay(remaining.min(Duration::from_millis(100)))
+                .await?;
+        }
+    }
+
+    async fn wait_for_recovery_content(
+        &mut self,
+        expression: &str,
+        loading_mount: bool,
+    ) -> Result<(), CrawlError> {
+        let now = tokio::time::Instant::now();
+        // Leave time to serialize the DOM even if the last request never finishes.
+        let available = self
+            .socket
+            .page_deadline
+            .map(|deadline| deadline.saturating_duration_since(now))
+            .unwrap_or_default()
+            .saturating_sub(Duration::from_millis(500));
+        let end = now + available.min(Duration::from_secs(if loading_mount { 12 } else { 6 }));
+        // Hydration can be scheduled by a local timer after the last network
+        // request completed. Give the DOM a short grace period before using
+        // network activity to decide whether to keep waiting.
+        if self
+            .wait_for_expression(expression, available.min(Duration::from_secs(3)))
+            .await?
+        {
+            return Ok(());
+        }
+        while let Some(remaining) = end.checked_duration_since(tokio::time::Instant::now()) {
+            // Includes requests paused for origin admission and authorized requests on the wire.
+            let busy = !self.socket.rx.is_empty()
+                || self.socket.tasks.iter().any(|task| !task.is_finished())
+                || !self.socket.leases.is_empty();
+            let ready = self
+                .wait_for_expression(expression, remaining.min(Duration::from_millis(400)))
+                .await?;
+            if ready || !busy {
+                break;
+            }
         }
         Ok(())
     }
@@ -951,7 +1281,25 @@ impl CdpSession {
 
     async fn wait_for_condition(&mut self, spec: &str, budget: Duration) -> Result<(), CrawlError> {
         let expr = if let Some(js) = spec.strip_prefix("js:") {
-            js.to_string()
+            let js = js.trim();
+            let start = js.trim_start_matches('(').trim_start();
+            let arrow = start.split_once("=>").is_some_and(|(args, _)| {
+                let args = args.trim().strip_prefix("async").unwrap_or(args);
+                args.chars()
+                    .all(|ch| matches!(ch, '(' | ')') || ch.is_whitespace())
+            });
+            if arrow
+                || ["function(", "function ", "async function"]
+                    .iter()
+                    .any(|prefix| start.starts_with(prefix))
+            {
+                let predicate = js.trim_end_matches(';');
+                format!(
+                    "(() => {{ const condition = ({predicate}\n); return typeof condition === 'function' ? condition() : condition; }})()"
+                )
+            } else {
+                js.to_owned()
+            }
         } else {
             let selector = spec.strip_prefix("css:").unwrap_or(spec);
             format!(
@@ -973,14 +1321,18 @@ impl CdpSession {
     ) -> Result<bool, CrawlError> {
         let deadline = tokio::time::Instant::now() + budget;
         while tokio::time::Instant::now() < deadline {
-            let value = self.eval(expression, true).await?;
-            if value["result"]["result"]["value"].as_bool() == Some(true) {
+            if self.expression_is_ready(expression).await? {
                 return Ok(true);
             }
-            let next = tokio::time::Instant::now() + Duration::from_millis(50);
-            tokio::time::sleep_until(next.min(deadline)).await;
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            self.wait_delay(remaining.min(Duration::from_millis(50)))
+                .await?;
         }
         Ok(false)
+    }
+    async fn expression_is_ready(&mut self, expression: &str) -> Result<bool, CrawlError> {
+        let value = self.eval(expression, true).await?;
+        Ok(value["result"]["result"]["value"].as_bool() == Some(true))
     }
 }
 
@@ -1012,22 +1364,6 @@ async fn cdp_call(
         })
         .unwrap_or(Duration::from_secs(20));
     timeout(deadline, async {
-        let mut held = VecDeque::new();
-        while let Some(value) = events.pop_front() {
-            if value.get("id").and_then(|v| v.as_i64()) == Some(id) {
-                while let Some(item) = held.pop_back() {
-                    events.push_front(item);
-                }
-                if let Some(error) = value.get("error") {
-                    return Err(CrawlError::fetch(error.to_string()));
-                }
-                return Ok(value);
-            }
-            held.push_back(value);
-        }
-        while let Some(item) = held.pop_back() {
-            events.push_front(item);
-        }
         loop {
             let value = read_cdp(socket).await?;
             if value.get("id").and_then(|v| v.as_i64()) == Some(id) {
@@ -1100,9 +1436,59 @@ impl<T> CdpWire for T where
 {
 }
 
+struct ResourceGate {
+    permit: Semaphore,
+    preferred: AtomicUsize,
+    changed: Notify,
+}
+
+impl ResourceGate {
+    fn new() -> Self {
+        Self {
+            permit: Semaphore::new(1),
+            preferred: AtomicUsize::new(0),
+            changed: Notify::new(),
+        }
+    }
+
+    fn prioritize(self: &Arc<Self>) -> ResourcePriority {
+        self.preferred.fetch_add(1, Ordering::AcqRel);
+        ResourcePriority(self.clone())
+    }
+
+    async fn acquire(&self, preferred: bool) -> SemaphorePermit<'_> {
+        loop {
+            let permit = self
+                .permit
+                .acquire()
+                .await
+                .expect("resource gate is never closed");
+            if preferred || self.preferred.load(Ordering::Acquire) == 0 {
+                return permit;
+            }
+            drop(permit);
+            let changed = self.changed.notified();
+            if self.preferred.load(Ordering::Acquire) != 0 {
+                changed.await;
+            }
+        }
+    }
+}
+
+struct ResourcePriority(Arc<ResourceGate>);
+
+impl Drop for ResourcePriority {
+    fn drop(&mut self) {
+        if self.0.preferred.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.0.changed.notify_waiters();
+        }
+    }
+}
+
 struct PolicySocket {
     primary_session: Option<String>,
     text_mode: bool,
+    prioritize_content: bool,
     page_deadline: Option<tokio::time::Instant>,
     signing: Option<crawl4rs_core::request_signing::SigningContext>,
     signals: crawl4rs_core::ContentSignals,
@@ -1113,6 +1499,7 @@ struct PolicySocket {
     tx: mpsc::Sender<AuthorizedRequest>,
     rx: mpsc::Receiver<AuthorizedRequest>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
+    resource_gates: HashMap<String, Weak<ResourceGate>>,
     leases: HashMap<String, NetworkLease>,
     next_policy_id: i64,
     recent_policy_commands: VecDeque<(i64, &'static str, bool)>,
@@ -1173,6 +1560,7 @@ impl PolicySocket {
         Self {
             primary_session: None,
             text_mode: false,
+            prioritize_content: false,
             page_deadline: None,
             signing: None,
             signals: Default::default(),
@@ -1183,6 +1571,7 @@ impl PolicySocket {
             tx,
             rx,
             tasks: Vec::new(),
+            resource_gates: HashMap::new(),
             leases: HashMap::new(),
             next_policy_id: -1,
             recent_policy_commands: VecDeque::new(),
@@ -1196,6 +1585,18 @@ impl PolicySocket {
             session_parents: HashMap::new(),
         }
     }
+    fn resource_gate(&mut self, url: &str) -> Option<Arc<ResourceGate>> {
+        let origin = crawl4rs_core::origin(url).ok()?;
+        if let Some(gate) = self.resource_gates.get(&origin).and_then(Weak::upgrade) {
+            return Some(gate);
+        }
+        self.resource_gates
+            .retain(|_, gate| gate.strong_count() > 0);
+        let gate = Arc::new(ResourceGate::new());
+        self.resource_gates.insert(origin, Arc::downgrade(&gate));
+        Some(gate)
+    }
+
     async fn command(
         &mut self,
         session: &str,
@@ -1278,9 +1679,14 @@ async fn read_cdp(socket: &mut PolicySocket) -> Result<Value, CrawlError> {
                                 | CrawlError::OriginBudgetUnavailable
                                 | CrawlError::OriginWaitDeadline(_)
                         );
-                        if authorized.subresource && resource_denied {
+                        let code = e.failure_code();
+                        if authorized.subresource
+                            && (resource_denied
+                                || matches!(e, CrawlError::DnsNoRecords)
+                                || code == crawl4rs_core::FailureCode::Dns)
+                        {
                             if socket.denied.len() < 128 {
-                                socket.denied.push(json!({"type":"policy_denied_subresource","url":authorized.url,"reason":e.to_string()}));
+                                socket.denied.push(json!({"type":"policy_denied_subresource","url":authorized.url,"reason":e.to_string(),"error_code":code.as_str()}));
                             }
                         } else if resource_denied && authorized.document_frame.is_some() {
                             // Fetch/frame lifecycle events can race. The request is
@@ -1298,7 +1704,7 @@ async fn read_cdp(socket: &mut PolicySocket) -> Result<Value, CrawlError> {
                                 CrawlError::RobotsUnavailable(reason) => CrawlError::RobotsUnavailable(format!("{reason}; {resource}")),
                                 CrawlError::PolicyDenied(reason) => CrawlError::PolicyDenied(format!("{reason}; {resource}")),
                                 typed @ (CrawlError::OriginWaitDeadline(_) | CrawlError::SignerUnavailable) => typed,
-                                other @ CrawlError::Diagnosed { .. } => {
+                                other @ (CrawlError::Diagnosed { .. } | CrawlError::DnsNoRecords) => {
                                     CrawlError::Other(format!("{other}; {resource}")).diagnosed(other.failure_code())
                                 }
                                 other => CrawlError::Other(format!("{other}; {resource}")),
@@ -1639,7 +2045,8 @@ async fn read_cdp(socket: &mut PolicySocket) -> Result<Value, CrawlError> {
                             .map(str::to_string)
                     })
                     .flatten();
-                let subresource = p["resourceType"].as_str().is_some_and(optional_resource);
+                let resource_type = p["resourceType"].as_str();
+                let subresource = resource_type.is_some_and(optional_resource);
                 let billing_resource = subresource
                     || socket.session_parents.contains_key(&session)
                     || p["frameId"]
@@ -1652,8 +2059,19 @@ async fn read_cdp(socket: &mut PolicySocket) -> Result<Value, CrawlError> {
                     ));
                 }
                 let tx = socket.tx.clone();
+                let resource_gate = subresource.then(|| socket.resource_gate(&url)).flatten();
                 let signing = socket.signing.clone();
                 let wire_request = p["request"].clone();
+                let priority = if socket.prioritize_content
+                    && content_resource_priority(
+                        resource_type,
+                        wire_request["initialPriority"].as_str(),
+                    ) {
+                    // Register before spawning so an already queued request can yield.
+                    resource_gate.as_ref().map(ResourceGate::prioritize)
+                } else {
+                    None
+                };
                 let signing_retry_deadline = if document_frame.is_some()
                     && !billing_resource
                     && wire_request["method"].as_str() == Some("GET")
@@ -1664,6 +2082,15 @@ async fn read_cdp(socket: &mut PolicySocket) -> Result<Value, CrawlError> {
                 };
                 socket.tasks.push(tokio::spawn(async move {
                     let result = async {
+                        // One session may wait on the shared origin policy with
+                        // only one optional request at a time. Document requests
+                        // enter the shared policy directly.
+                        let _slot = if let Some(gate) = &resource_gate {
+                            Some(gate.acquire(priority.is_some()).await)
+                        } else {
+                            None
+                        };
+                        drop(priority);
                         let lease = policy.0.before(&url).await?;
                         let headers = if let Some(signing) = signing {
                             let has_body = wire_request["hasPostData"].as_bool() == Some(true)
@@ -1710,6 +2137,7 @@ async fn read_cdp(socket: &mut PolicySocket) -> Result<Value, CrawlError> {
                                 body,
                             })
                         } else {
+                            policy.0.acquire_origin(&url).await?;
                             None
                         };
                         Ok((lease, headers))
@@ -1978,6 +2406,14 @@ fn omitted_media(kind: Option<&str>, address: &str) -> bool {
     })
 }
 
+fn content_resource_priority(kind: Option<&str>, initial_priority: Option<&str>) -> bool {
+    match initial_priority {
+        Some("High" | "VeryHigh") => true,
+        Some("Low" | "VeryLow") => false,
+        _ => matches!(kind, Some("Script" | "Stylesheet" | "XHR" | "Fetch")),
+    }
+}
+
 fn optional_resource(kind: &str) -> bool {
     matches!(
         kind,
@@ -2097,16 +2533,62 @@ mod tests {
     #[test]
     fn document_readiness_distinguishes_dom_load_and_frame_events() {
         use crawl4rs_core::WaitUntil;
-        let mut state = NavigationReadiness::default();
-        state.note("Page.frameStoppedLoading");
+        let mut state = NavigationReadiness {
+            loader: Some("main-loader".into()),
+            ..Default::default()
+        };
+        let lifecycle =
+            |frame, loader, name| json!({"name":name,"frameId":frame,"loaderId":loader});
+        state.note("Page.domContentEventFired", &Value::Null, Some("main"));
         assert!(!state.ready(WaitUntil::DomContentLoaded));
-        state.note("Page.domContentEventFired");
+        for (frame, loader) in [("child", "main-loader"), ("main", "old-loader")] {
+            for name in ["DOMContentLoaded", "load", "networkIdle"] {
+                state.note(
+                    "Page.lifecycleEvent",
+                    &lifecycle(frame, loader, name),
+                    Some("main"),
+                );
+            }
+            assert!(!state.ready(WaitUntil::DomContentLoaded));
+            assert!(!state.ready(WaitUntil::Load));
+            assert!(!state.ready(WaitUntil::NetworkIdle));
+        }
+        state.note(
+            "Page.lifecycleEvent",
+            &lifecycle("main", "main-loader", "DOMContentLoaded"),
+            Some("main"),
+        );
         assert!(state.ready(WaitUntil::DomContentLoaded));
         assert!(!state.ready(WaitUntil::Load));
         assert!(!state.ready(WaitUntil::NetworkIdle));
-        state.note("Page.loadEventFired");
+        state.note(
+            "Page.lifecycleEvent",
+            &lifecycle("main", "main-loader", "load"),
+            Some("main"),
+        );
         assert!(state.ready(WaitUntil::Load));
+        assert!(!state.ready(WaitUntil::NetworkIdle));
+        state.note(
+            "Page.lifecycleEvent",
+            &json!({"name":"networkIdle","frameId":"main","loaderId":"main-loader"}),
+            Some("main"),
+        );
         assert!(state.ready(WaitUntil::NetworkIdle));
+        state.note("Page.frameNavigated", &json!({"frame":{"id":"main","url":"https://example.com/next","loaderId":"next-loader"}}), Some("main"));
+        assert!(!state.ready(WaitUntil::NetworkIdle));
+        assert!(!state.ready(WaitUntil::DomContentLoaded));
+        state.note(
+            "Page.lifecycleEvent",
+            &lifecycle("main", "main-loader", "load"),
+            Some("main"),
+        );
+        assert!(!state.ready(WaitUntil::Load));
+        state.note(
+            "Page.lifecycleEvent",
+            &lifecycle("main", "next-loader", "load"),
+            Some("main"),
+        );
+        assert!(state.ready(WaitUntil::Load));
     }
 
     #[test]
@@ -2119,6 +2601,37 @@ mod tests {
         event["sessionId"] = json!("other");
         assert!(!main_document_response(&event, "main", Some("root")));
         assert!(!main_document_response(&event, "main", None));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires installed Chromium and an isolated TMPDIR"]
+    async fn chromium_reclaims_its_headless_profile_after_session_drop() {
+        let temp = std::env::temp_dir();
+        let profiles = || {
+            std::fs::read_dir(&temp)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| path.is_dir())
+                .collect::<std::collections::HashSet<_>>()
+        };
+        let before = profiles();
+        let mut sessions = Vec::new();
+        for _ in 0..4 {
+            sessions.push(CdpFactory.launch(&BrowserConfig::default()).await.unwrap());
+        }
+        let created: Vec<_> = profiles().difference(&before).cloned().collect();
+        assert!(
+            created.len() >= sessions.len(),
+            "Chromium did not create its temporary profiles"
+        );
+        drop(sessions);
+        timeout(Duration::from_secs(4), async {
+            while created.iter().any(|path| path.exists()) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("Chromium did not remove its temporary profile");
     }
 
     struct FixturePolicy {
@@ -2720,6 +3233,37 @@ mod policy_tests {
     }
 
     #[tokio::test]
+    async fn unsigned_browser_request_cannot_skip_regional_origin_admission() {
+        struct DeniedBudget(Policy);
+        #[async_trait]
+        impl NetworkPolicy for DeniedBudget {
+            async fn before(&self, url: &str) -> Result<NetworkLease, CrawlError> {
+                self.0.before(url).await
+            }
+            async fn acquire_origin(&self, _: &str) -> Result<(), CrawlError> {
+                Err(crawl4rs_core::origin_budget_deadline())
+            }
+            fn after(&self, _: &str, _: u16, _: &[(String, String)], _: &[u8]) {}
+        }
+        let (mut socket, mut server) = fixture(false).await;
+        socket.policy = Some(SharedNetworkPolicy(Arc::new(DeniedBudget(Policy {
+            denied: false,
+            unavailable: false,
+            gate: Arc::new(tokio::sync::Mutex::new(std::time::Instant::now())),
+        }))));
+        let read = tokio::spawn(async move { read_cdp(&mut socket).await });
+        server
+            .send(Message::Text(paused("budget").to_string().into()))
+            .await
+            .unwrap();
+        assert_eq!(command(&mut server).await["method"], "Fetch.failRequest");
+        assert_eq!(
+            read.await.unwrap().unwrap_err().failure_code(),
+            crawl4rs_core::FailureCode::OriginWaitDeadline,
+        );
+    }
+
+    #[tokio::test]
     async fn main_browser_get_retries_signer_503_before_dispatch() {
         use crawl4rs_core::request_signing::*;
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2871,18 +3415,30 @@ mod policy_tests {
         assert!(error.to_string().contains("https://example.com/blocked"));
     }
     #[tokio::test]
-    async fn unavailable_signature_or_budget_blocks_the_request_and_preserves_other_documents() {
-        let failures: [fn() -> CrawlError; 3] = [
+    async fn unavailable_optional_resources_do_not_discard_the_document() {
+        let failures: [fn() -> CrawlError; 6] = [
             || CrawlError::Signing("regional signer returned HTTP 403".into()),
             || CrawlError::OriginBudgetUnavailable,
             crawl4rs_core::origin_budget_deadline,
+            || {
+                CrawlError::Other("fixture DNS outage".into())
+                    .diagnosed(crawl4rs_core::FailureCode::Dns)
+            },
+            || {
+                CrawlError::Other("fixture DNS returned no public address".into())
+                    .diagnosed(crawl4rs_core::FailureCode::DnsNoPublicAddress)
+            },
+            || CrawlError::DnsNoRecords,
         ];
         for failure in failures {
             for subresource in [true, false] {
                 let (mut socket, mut server) = fixture(false).await;
                 let reason = failure();
                 let detail = reason.to_string();
+                let code = reason.failure_code();
                 let wait_deadline = matches!(reason, CrawlError::OriginWaitDeadline(_));
+                let blocked_address = code == crawl4rs_core::FailureCode::DnsNoPublicAddress
+                    && !matches!(reason, CrawlError::DnsNoRecords);
                 socket
                     .tx
                     .send(AuthorizedRequest {
@@ -2898,7 +3454,7 @@ mod policy_tests {
                     .unwrap();
                 let read = tokio::spawn(async move { read_cdp(&mut socket).await });
                 assert_eq!(command(&mut server).await["method"], "Fetch.failRequest");
-                if subresource {
+                if subresource && !blocked_address {
                     server
                         .send(Message::Text(json!({"method":"done"}).to_string().into()))
                         .await
@@ -2907,6 +3463,7 @@ mod policy_tests {
                 } else {
                     let error = read.await.unwrap().unwrap_err();
                     assert!(error.to_string().contains(&detail));
+                    assert_eq!(error.failure_code(), code);
                     if wait_deadline {
                         assert!(matches!(error, CrawlError::OriginWaitDeadline(_)));
                     }
@@ -3270,6 +3827,132 @@ mod policy_tests {
             .await
             .unwrap();
         assert!(read.await.unwrap().is_ok());
+    }
+
+    #[tokio::test]
+    async fn content_recovery_prefers_chromium_priority_within_an_origin() {
+        let (mut socket, mut server) = fixture(false).await;
+        socket.prioritize_content = true;
+        let gate = socket.resource_gate("https://example.com/blocked").unwrap();
+        let held = gate.acquire(false).await;
+        let (queued, ready) = tokio::sync::oneshot::channel();
+        let read = tokio::spawn(async move {
+            assert_eq!(read_cdp(&mut socket).await.unwrap()["method"], "queued");
+            queued.send(()).unwrap();
+            loop {
+                if read_cdp(&mut socket).await.unwrap()["method"] == "done" {
+                    break;
+                }
+            }
+        });
+        for (id, priority) in [("preload", "Low"), ("render", "High")] {
+            let mut event = paused(id);
+            event["params"]["resourceType"] = json!("Script");
+            event["params"]["request"]["initialPriority"] = json!(priority);
+            server
+                .send(Message::Text(event.to_string().into()))
+                .await
+                .unwrap();
+            tokio::task::yield_now().await;
+        }
+        server
+            .send(Message::Text(json!({"method":"queued"}).to_string().into()))
+            .await
+            .unwrap();
+        ready.await.unwrap();
+        drop(held);
+        let first = command(&mut server).await;
+        assert_eq!(first["params"]["requestId"], "render");
+        server.send(Message::Text(json!({"method":"Network.loadingFinished","sessionId":"main","params":{"requestId":"render"}}).to_string().into())).await.unwrap();
+        assert_eq!(command(&mut server).await["params"]["requestId"], "preload");
+        server
+            .send(Message::Text(json!({"method":"done"}).to_string().into()))
+            .await
+            .unwrap();
+        read.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn one_page_cannot_queue_a_burst_of_subresources_ahead_of_another_document() {
+        struct ObservedPolicy {
+            gate: Arc<tokio::sync::Mutex<std::time::Instant>>,
+            entered: mpsc::UnboundedSender<String>,
+        }
+        #[async_trait]
+        impl NetworkPolicy for ObservedPolicy {
+            async fn before(&self, url: &str) -> Result<NetworkLease, CrawlError> {
+                self.entered.send(url.to_owned()).unwrap();
+                Ok(NetworkLease::new(self.gate.clone().lock_owned().await))
+            }
+
+            fn after(&self, _: &str, _: u16, _: &[(String, String)], _: &[u8]) {}
+        }
+        let (mut busy, mut busy_server) = fixture(false).await;
+        let (mut next, mut next_server) = fixture(false).await;
+        busy.prioritize_content = true;
+        let (entered, mut arrivals) = mpsc::unbounded_channel();
+        let gate = Arc::new(tokio::sync::Mutex::new(std::time::Instant::now()));
+        let held = gate.clone().lock_owned().await;
+        let policy = SharedNetworkPolicy(Arc::new(ObservedPolicy { gate, entered }));
+        busy.policy = Some(policy.clone());
+        next.policy = Some(policy);
+        let busy_read = tokio::spawn(async move { read_cdp(&mut busy).await });
+        let next_read = tokio::spawn(async move { read_cdp(&mut next).await });
+        for id in ["script-a", "script-b", "script-c", "script-d"] {
+            let mut event = paused(id);
+            event["params"]["resourceType"] = json!("Script");
+            busy_server
+                .send(Message::Text(event.to_string().into()))
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            timeout(Duration::from_secs(2), arrivals.recv())
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("https://example.com/blocked")
+        );
+        assert!(
+            timeout(Duration::from_millis(100), arrivals.recv())
+                .await
+                .is_err()
+        );
+
+        let mut root = paused("next-document");
+        root["params"]["resourceType"] = json!("Document");
+        root["params"]["frameId"] = json!("root");
+        root["params"]["request"]["url"] = json!("https://example.com/next");
+        next_server
+            .send(Message::Text(root.to_string().into()))
+            .await
+            .unwrap();
+        assert_eq!(
+            timeout(Duration::from_secs(2), arrivals.recv())
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("https://example.com/next")
+        );
+        drop(held);
+        let script = command(&mut busy_server).await;
+        busy_server
+            .send(Message::Text(
+                json!({
+                    "method":"Network.loadingFinished","sessionId":"main",
+                    "params":{"requestId":script["params"]["requestId"]}
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            command(&mut next_server).await["params"]["requestId"],
+            "next-document"
+        );
+        busy_read.abort();
+        next_read.abort();
     }
 }
 

@@ -129,6 +129,7 @@ impl Resolver {
         host: &str,
         deadline: Instant,
     ) -> io::Result<(Vec<IpAddr>, u32)> {
+        remaining(deadline)?;
         let permit = self
             .slots
             .clone()
@@ -143,7 +144,12 @@ impl Resolver {
                 _permit: permit,
             })
             .map_err(|_| io::Error::other("DNS queue unavailable"))?;
-        rx.await.map_err(io::Error::other)?
+        // The job retains its admission permit and any kernel-visible buffers
+        // after the caller stops waiting. A queued job with no reader is skipped.
+        tokio::time::timeout_at(deadline.into(), rx)
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "DNS deadline"))?
+            .map_err(io::Error::other)?
     }
 }
 fn socket(r: &mut IoUring, address: SocketAddr, tcp: bool, deadline: Instant) -> io::Result<i32> {
@@ -421,6 +427,38 @@ fn query(r: &mut IoUring, servers: &[SocketAddr], host: &str) -> io::Result<(Vec
 mod tests {
     use super::*;
     use std::net::{Ipv4Addr, UdpSocket};
+
+    #[tokio::test]
+    async fn queued_lookup_expires_without_releasing_worker_admission() {
+        let (sender, queued) = mpsc::sync_channel(1);
+        let slots = Arc::new(Semaphore::new(1));
+        let resolver = Resolver {
+            sender,
+            slots: slots.clone(),
+        };
+
+        let deadline = Instant::now() + Duration::from_millis(50);
+        let error = tokio::time::timeout(
+            Duration::from_secs(1),
+            resolver.lookup("queued.test", deadline),
+        )
+        .await
+        .expect("caller stopped waiting before worker admission")
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(slots.available_permits(), 0);
+
+        let job = queued.try_recv().unwrap();
+        assert!(job.reply.is_closed());
+        assert_eq!(job.deadline, deadline);
+        drop(job);
+        assert_eq!(slots.available_permits(), 1);
+
+        let error = resolver.lookup("expired.test", deadline).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(matches!(queued.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    }
+
     #[test]
     fn ring_dns_collects_both_families_and_respects_ttl() {
         fixture_lookup(Duration::ZERO);
@@ -623,10 +661,14 @@ mod tests {
         let address = server.local_addr().unwrap();
         let fixture = std::thread::spawn(move || {
             let mut bytes = [0; 512];
-            let (n, peer) = server.recv_from(&mut bytes).unwrap();
-            bytes[2] = 0x81;
-            bytes[3] = 0x83;
-            server.send_to(&bytes[..n], peer).unwrap();
+            // The client submits both families before reading. Keep the port
+            // open for the second send so ICMP cannot race the NXDOMAIN reply.
+            for _ in 0..2 {
+                let (n, peer) = server.recv_from(&mut bytes).unwrap();
+                bytes[2] = 0x81;
+                bytes[3] = 0x83;
+                server.send_to(&bytes[..n], peer).unwrap();
+            }
         });
         let mut ring = ring().unwrap();
         let error = query(&mut ring, &[address], "missing.test").unwrap_err();

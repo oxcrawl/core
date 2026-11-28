@@ -2,6 +2,41 @@
 import json
 import sys
 from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
+
+
+def browser_resource_failures(events):
+    requests = {}
+    failures = []
+    for event in events:
+        params = event.get("params") or {}
+        request_id = params.get("requestId")
+        if not request_id:
+            continue
+        key = (event.get("sessionId"), request_id)
+        method = event.get("method")
+        if method == "Network.requestWillBeSent":
+            requests[key] = (params.get("request") or {}).get("url")
+        elif method == "Network.loadingFailed" and params.get("type") in ("Document", "Script", "XHR", "Fetch"):
+            url = requests.pop(key, None)
+            if url:
+                try:
+                    parts = urlsplit(url)
+                    authority = parts.netloc.rsplit("@", 1)[-1]
+                    url = (urlunsplit((parts.scheme, authority, parts.path, "", ""))
+                           if parts.scheme in ("http", "https") else None)
+                except ValueError:
+                    url = None
+            failures.append({
+                "resource_type": params["type"],
+                "url": url,
+                "error": params.get("errorText"),
+                "blocked_reason": params.get("blockedReason"),
+                "canceled": params.get("canceled") is True,
+            })
+            if len(failures) == 32:
+                break
+    return failures
 
 
 def diagnose(result, directory):
@@ -10,7 +45,9 @@ def diagnose(result, directory):
     error = result.get('error_message', '')
     previous = [a['error'] for a in attempts if a.get('error')]
     evidence = '\n'.join([error, *previous]).lower()
-    if 'robots' in evidence:
+    if execution.get('error_code') == 'incomplete_body':
+        category = 'incomplete_body'
+    elif 'robots' in evidence:
         category = 'robots_denied' if 'denied' in evidence and 'unavailable' not in evidence else 'robots_unavailable'
     elif 'cooldown' in evidence:
         category = 'access_restriction_cooldown'
@@ -53,6 +90,7 @@ def diagnose(result, directory):
         'requested_mode':execution.get('requested_mode'), 'actual_mode':execution.get('actual_mode'),
         'upgrade_reason':execution.get('upgrade_reason'),
         'attempts':attempts, 'captured_responses':captures,
+        'browser_resource_failures': browser_resource_failures(result.get('network_requests') or []),
         'html_bytes_returned':len(result.get('html','').encode()),
         'markdown_characters':len(markdown),
         'quality':result.get('content_quality'),
