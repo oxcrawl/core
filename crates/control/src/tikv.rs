@@ -24,7 +24,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::ops::Bound::{Excluded, Included};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use tikv_client::{CheckLevel, Key, Transaction, TransactionClient, TransactionOptions};
+use tikv_client::transaction::ResolveLocksOptions;
+use tikv_client::{
+    CheckLevel, Key, Timestamp, TimestampExt, Transaction, TransactionClient, TransactionOptions,
+};
 use tokio::sync::Mutex;
 use xxhash_rust::xxh3::xxh3_64;
 
@@ -38,6 +41,8 @@ const DELETE_BATCH: u32 = 512;
 const PROJECTION_EXPIRY: &str = "c4/projection-expiry/";
 /// Windows `pull_partition` reads from one partition before it gives up.
 const QUEUE_SCANS: usize = 16;
+/// Only inspect locks at least this far past the usual TiKV transaction TTL.
+const STOPPED_LOCK_MIN_AGE_MS: i64 = 5 * 60 * 1000;
 
 /// Wait before retrying a conflicted transaction: exponential, capped, with jitter so
 /// replicas that collided on one key do not collide again together.
@@ -65,7 +70,7 @@ macro_rules! state_txn {
                     TransactionOptions::new_optimistic().drop_check(CheckLevel::Warn),
                 )
                 .await
-                .map_err(|err| ControlError::msg(err.to_string()))?;
+                .map_err(txn_error)?;
             let outcome = async {
                 if $fence && let Some(item) = crate::lease::active_item() {
                     check_item_lease(&mut $txn, &item).await?;
@@ -76,11 +81,15 @@ macro_rules! state_txn {
             let error = match outcome {
                 Ok(value) => match $txn.commit().await {
                     Ok(_) => break Ok(value),
-                    Err(error) => txn_error(error),
+                    Err(error) => txn_commit_error(error),
                 },
                 Err(error) => error,
             };
-            let _ = $txn.rollback().await;
+            // A lost commit response may describe a successful transaction.
+            // Leave any locks for TiKV to resolve before the fenced retry.
+            if !matches!(error, ControlError::TiKvCommitUnknown) {
+                let _ = $txn.rollback().await;
+            }
             // The lease read itself can conflict. Retry with a fresh timestamp
             // and check ownership again before writing.
             if !matches!(error, ControlError::TiKvRetryableConflict) || attempt == 7 {
@@ -1980,7 +1989,9 @@ impl Frontier for TikvStore {
         }
         let key = done_key(&item.crawl_id, &item.id);
         let receipt = format!("stopped:{}", item.lease_token);
-        state_txn!(self, txn, false, {
+        let mut phase = "lease";
+        let result = state_txn!(self, txn, false, {
+            phase = "lease";
             match check_item_lease(&mut txn, item).await {
                 Ok(_) => {}
                 Err(ControlError::LeaseMissing)
@@ -1991,6 +2002,7 @@ impl Frontier for TikvStore {
                 Err(error) => return Err(error),
             }
             let mut outcome = StoppedDelivery::Acknowledged;
+            phase = "crawl_header";
             if let Some(mut row) = lock_crawl(&mut txn, &item.crawl_id).await?
                 && row.status != "purging"
             {
@@ -2001,7 +2013,7 @@ impl Frontier for TikvStore {
                         return Err(ControlError::msg("crawl is still running"));
                     }
                     row.status = "failed".into();
-                    put_row(&mut txn, &row).await?;
+                    phase = "expiration_event";
                     write_event(
                         &mut txn,
                         &item.crawl_id,
@@ -2011,21 +2023,58 @@ impl Frontier for TikvStore {
                         }),
                     )
                     .await?;
+                    phase = "crawl_status";
+                    put_row(&mut txn, &row).await?;
                     outcome = StoppedDelivery::Expired;
                 }
+                phase = "completion_receipt";
                 if txn_get(&mut txn, &key).await?.is_none() {
+                    phase = "crawl_counters";
                     let mut counters = load_counters(&mut txn, &item.crawl_id, &row).await?;
                     if counters.remaining > 0 {
                         counters.remaining -= 1;
                     }
                     put_counters(&mut txn, &item.crawl_id, &counters).await?;
                 }
+                phase = "completion_receipt";
                 // Older workers only check for presence of this completion key.
                 txn_put(&mut txn, &key, receipt.as_bytes()).await?;
             }
+            phase = "retire_lease";
             retire_lease(&mut txn, item).await?;
+            phase = "commit";
             Ok(Some(outcome))
-        })
+        });
+        if let Err(error) = &result {
+            if !matches!(
+                error,
+                ControlError::LeaseMissing | ControlError::LeaseSuperseded
+            ) {
+                tracing::warn!(
+                    phase,
+                    error_class = error.diagnostic_code(),
+                    "TiKV stopped delivery failed"
+                );
+            }
+            if phase == "commit" && matches!(error, ControlError::TiKvFailure("tikv_txn_not_found"))
+            {
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(4),
+                    recover_stopped_header_lock(&self.client, item),
+                )
+                .await
+                {
+                    Ok(Ok(true)) => tracing::info!("resolved stale TiKV crawl header lock"),
+                    Ok(Ok(false)) => {}
+                    Ok(Err(error)) => tracing::warn!(
+                        error_class = error.diagnostic_code(),
+                        "TiKV crawl header lock recovery failed"
+                    ),
+                    Err(_) => tracing::warn!("TiKV crawl header lock recovery timed out"),
+                }
+            }
+        }
+        result
     }
 
     async fn validate_cluster(&self) -> Result<(), ControlError> {
@@ -2726,6 +2775,63 @@ async fn lock_crawl(txn: &mut Transaction, id: &str) -> Result<Option<CrawlRow>,
         .transpose()
 }
 
+/// tikv-client can surface a missing primary without retrying its status check
+/// after the lock expires. Use TiKV's targeted cleanup to establish the outcome
+/// of that old transaction, then let the next delivery attempt fence again.
+async fn recover_stopped_header_lock(
+    client: &TransactionClient,
+    item: &FrontierItem,
+) -> Result<bool, ControlError> {
+    let now = client.current_timestamp().await.map_err(txn_error)?;
+    let cutoff = Timestamp {
+        physical: now.physical.saturating_sub(STOPPED_LOCK_MIN_AGE_MS).max(0),
+        ..Default::default()
+    };
+    let header = format!("c4/c/{}", item.crawl_id);
+    // [key, key+NUL) covers just the header.
+    let range = Key::from(header.clone())..Key::from(format!("{header}\0"));
+    let locks = client
+        .scan_locks(&cutoff, range.clone(), 1)
+        .await
+        .map_err(txn_error)?;
+    let Some(lock) = locks.first() else {
+        return Ok(false);
+    };
+    let primary = lease_key(item.shard, &item.id);
+    if !recoverable_header_lock(lock, &header, &primary, &now) {
+        return Ok(false);
+    }
+    let options = ResolveLocksOptions {
+        batch_size: 1,
+        ..Default::default()
+    };
+    client
+        .cleanup_locks(range, &Timestamp::from_version(lock.lock_version), options)
+        .await
+        .map(|result| result.resolved_locks > 0)
+        .map_err(txn_error)
+}
+
+fn recoverable_header_lock(
+    lock: &tikv_client::ProtoLockInfo,
+    header: &str,
+    primary: &str,
+    now: &Timestamp,
+) -> bool {
+    // 2 is TiKV's optimistic Lock mutation, used for fenced reads.
+    const LOCK_MUTATION: i32 = 2;
+    let written = Timestamp::from_version(lock.lock_version);
+    lock.lock_type == LOCK_MUTATION
+        && !lock.use_async_commit
+        && !lock.is_txn_file
+        && lock.key == header.as_bytes()
+        && lock.primary_lock == primary.as_bytes()
+        && now.physical.saturating_sub(written.physical)
+            > i64::try_from(lock.lock_ttl)
+                .unwrap_or(i64::MAX)
+                .saturating_add(STOPPED_LOCK_MIN_AGE_MS)
+}
+
 async fn lock_crawl_for_result_write(
     txn: &mut Transaction,
     id: &str,
@@ -2847,7 +2953,7 @@ async fn txn_get(txn: &mut Transaction, key: &str) -> Result<Option<Vec<u8>>, Co
 async fn txn_put(txn: &mut Transaction, key: &str, value: &[u8]) -> Result<(), ControlError> {
     txn.put(key.to_string(), value.to_vec())
         .await
-        .map_err(|err| ControlError::msg(err.to_string()))
+        .map_err(txn_error)
 }
 
 async fn scan_prefix(
@@ -3244,7 +3350,52 @@ fn txn_error(error: tikv_client::Error) -> ControlError {
     } else if conflicted(&error) {
         ControlError::TiKvRetryableConflict
     } else {
-        ControlError::msg(error.to_string())
+        ControlError::TiKvFailure(tikv_error_category(&error))
+    }
+}
+
+fn txn_commit_error(error: tikv_client::Error) -> ControlError {
+    match error {
+        tikv_client::Error::Grpc(_) | tikv_client::Error::GrpcAPI(_) => {
+            ControlError::TiKvCommitUnknown
+        }
+        error => txn_error(error),
+    }
+}
+
+fn tikv_error_category(error: &tikv_client::Error) -> &'static str {
+    use tikv_client::Error;
+    match error {
+        Error::KeyError(key) if key.commit_ts_expired.is_some() => "tikv_commit_ts_expired",
+        Error::KeyError(key) if key.commit_ts_too_large.is_some() => "tikv_commit_ts_too_large",
+        Error::KeyError(key) if key.primary_mismatch.is_some() => "tikv_primary_mismatch",
+        Error::KeyError(key) if key.assertion_failed.is_some() => "tikv_assertion_failed",
+        Error::KeyError(key) if key.txn_not_found.is_some() => "tikv_txn_not_found",
+        Error::KeyError(key) if !key.abort.is_empty() => "tikv_key_abort",
+        Error::KeyError(_) => "tikv_key_error",
+        Error::ExtractedErrors(errors) | Error::MultipleKeyErrors(errors) => {
+            let mut categories = errors.iter().map(tikv_error_category);
+            match categories.next() {
+                Some(category) if categories.all(|other| other == category) => category,
+                _ => "tikv_grouped_errors",
+            }
+        }
+        Error::TxnNotFound(_) => "tikv_txn_not_found",
+        Error::RegionError(_)
+        | Error::RegionForKeyNotFound { .. }
+        | Error::RegionForRangeNotFound { .. }
+        | Error::RegionNotFoundInResponse { .. }
+        | Error::LeaderNotFound { .. } => "tikv_region_error",
+        Error::Grpc(_) | Error::GrpcAPI(_) => "tikv_transport_error",
+        Error::KvError { .. } => "tikv_server_error",
+        Error::StringError(message) if message.starts_with("2PC min_commit_ts is too large") => {
+            "tikv_min_commit_ts_too_large"
+        }
+        Error::StringError(message) if message.contains("but the key is not the primary key") => {
+            "tikv_primary_mismatch"
+        }
+        Error::InternalError { .. } | Error::StringError(_) => "tikv_client_error",
+        _ => "tikv_operation_error",
     }
 }
 
@@ -3341,6 +3492,14 @@ mod tests {
         ])));
         assert!(!conflicted(&Error::UndeterminedError(Box::new(conflict()))));
         assert!(!conflicted(&Error::ExtractedErrors(vec![])));
+        let error = txn_error(Error::ExtractedErrors(vec![Error::KeyError(Box::new(
+            ProtoKeyError {
+                abort: "internal fields must not be logged".into(),
+                ..Default::default()
+            },
+        ))]));
+        assert_eq!(error.diagnostic_code(), "tikv_key_abort");
+        assert_eq!(error.to_string(), "TiKV operation failed (tikv_key_abort)");
         let missing_status = || {
             Error::MultipleKeyErrors(vec![Error::KeyError(Box::new(ProtoKeyError {
                 txn_not_found: Some(Default::default()),
@@ -3352,6 +3511,46 @@ mod tests {
             ControlError::TiKvRetryableConflict
         ));
         assert!(!conflicted(&missing_status()));
+    }
+
+    #[test]
+    fn stopped_delivery_recovery_only_accepts_the_expired_header_lock() {
+        let header = "c4/c/crawl";
+        let primary = "c4/w/0000000001/delivery";
+        let started = Timestamp {
+            physical: 10_000,
+            ..Default::default()
+        };
+        let mut now = started.clone();
+        let mut lock = tikv_client::ProtoLockInfo {
+            key: header.as_bytes().to_vec(),
+            primary_lock: primary.as_bytes().to_vec(),
+            lock_version: started.version(),
+            lock_type: 2,
+            lock_ttl: 3_000,
+            ..Default::default()
+        };
+        now.physical += 3_000 + STOPPED_LOCK_MIN_AGE_MS;
+        assert!(!recoverable_header_lock(&lock, header, primary, &now));
+        now.physical += 1;
+        assert!(recoverable_header_lock(&lock, header, primary, &now));
+        assert!(!recoverable_header_lock(
+            &lock,
+            header,
+            "another lease",
+            &now
+        ));
+        assert!(!recoverable_header_lock(
+            &lock,
+            "another crawl",
+            primary,
+            &now
+        ));
+        lock.use_async_commit = true;
+        assert!(!recoverable_header_lock(&lock, header, primary, &now));
+        lock.use_async_commit = false;
+        lock.lock_type = 0;
+        assert!(!recoverable_header_lock(&lock, header, primary, &now));
     }
 
     #[tokio::test]
@@ -3449,6 +3648,20 @@ mod tests {
                 .admit_queued(&header, 1, std::slice::from_ref(&seed))
                 .await
                 .unwrap();
+            if !cancelled {
+                // Older rows keep the event sequence in the crawl header.
+                state_txn!(&first, txn, {
+                    let mut row = get_row(&mut txn, &id).await?.unwrap();
+                    row.event_seq = 7;
+                    txn_put(
+                        &mut txn,
+                        &format!("c4/c/{id}"),
+                        &serde_json::to_vec(&row).unwrap(),
+                    )
+                    .await?;
+                    txn.delete(event_seq_key(&id)).await.map_err(txn_error)
+                })?;
+            }
             let previous = first
                 .pull(&[seed.shard], "browser", 1)
                 .await
@@ -3531,16 +3744,13 @@ mod tests {
             let status = if cancelled { "cancelled" } else { "failed" };
             assert_eq!(first.get(&id).await.unwrap().unwrap().status, status);
             assert_eq!(first.progress(&id).await.unwrap().unwrap().remaining, 0);
-            assert_eq!(
-                first
-                    .events_after(&id, 0)
-                    .await
-                    .unwrap()
-                    .iter()
-                    .filter(|event| event.kind == "failed")
-                    .count(),
-                usize::from(!cancelled)
-            );
+            let events = first.events_after(&id, 0).await.unwrap();
+            let failures: Vec<_> = events
+                .iter()
+                .filter(|event| event.kind == "failed")
+                .map(|event| event.seq)
+                .collect();
+            assert_eq!(failures.as_slice(), if cancelled { &[][..] } else { &[8] });
             assert!(
                 second
                     .pull(&[seed.shard], "browser", 1)

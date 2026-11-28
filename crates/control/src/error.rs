@@ -12,6 +12,9 @@ pub enum ControlError {
     #[cfg(feature = "tikv")]
     #[error("TiKV transaction commit outcome is unknown")]
     TiKvCommitUnknown,
+    #[cfg(feature = "tikv")]
+    #[error("TiKV operation failed ({0})")]
+    TiKvFailure(&'static str),
     #[error("{0}")]
     Message(String),
     #[error("io: {0}")]
@@ -27,6 +30,8 @@ impl ControlError {
             Self::TiKvRetryableConflict => "tikv_conflict",
             #[cfg(feature = "tikv")]
             Self::TiKvCommitUnknown => "tikv_commit_unknown",
+            #[cfg(feature = "tikv")]
+            Self::TiKvFailure(category) => category,
             Self::Message(_) => "store_error",
             Self::Io(_) => "io_error",
         }
