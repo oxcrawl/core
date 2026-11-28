@@ -32,6 +32,7 @@ use xxhash_rust::xxh3::xxh3_64;
 const PULL_FANOUT: usize = 16;
 /// Items written by one `enqueue_many` transaction.
 const ENQUEUE_BATCH: usize = 128;
+const MAX_ADMITTED_PAGES: u32 = 100;
 /// Keys removed by one transaction while deleting a crawl. Keeps each commit small.
 const DELETE_BATCH: u32 = 512;
 const PROJECTION_EXPIRY: &str = "c4/projection-expiry/";
@@ -133,6 +134,20 @@ struct CrawlCounters {
     remaining: i64,
     enqueued: i64,
     page_limit: i64,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct DiscoveryDeduplication {
+    batch: bool,
+    deduplicate_similar: bool,
+    ignore_query: bool,
+}
+
+impl DiscoveryDeduplication {
+    fn key(&self, url: &str) -> String {
+        crawl4rs_core::discovery_url_key(url, self.deduplicate_similar, self.ignore_query)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1043,7 +1058,10 @@ impl JobStore for TikvStore {
         page_limit: i64,
         items: &[FrontierItem],
     ) -> Result<Option<String>, ControlError> {
-        if header.status != "running" || !(1..=100).contains(&page_limit) || items.is_empty() {
+        if header.status != "running"
+            || !(1..=i64::from(MAX_ADMITTED_PAGES)).contains(&page_limit)
+            || items.is_empty()
+        {
             return Err(ControlError::msg("invalid crawl admission"));
         }
         if let Some(contract) = &self.contract {
@@ -2565,10 +2583,43 @@ async fn enqueue_candidates(
 ) -> Result<usize, ControlError> {
     let mut counters = load_counters(txn, &row.id, row).await?;
     let room = counters.page_limit.saturating_sub(counters.enqueued).max(0) as usize;
+    if room == 0 {
+        return Ok(0);
+    }
+    let policy: DiscoveryDeduplication =
+        serde_json::from_str(&row.payload_json).unwrap_or_default();
+    let mut aliases = None;
+    if !policy.batch && (policy.deduplicate_similar || policy.ignore_query) {
+        let mut keys = HashSet::new();
+        if counters.enqueued > 0 {
+            // Reuse the exact-URL index, including rows written by older workers.
+            // Admission bounds each regional crawl to 100 pages.
+            let prefix = format!("c4/s/{}/", row.id);
+            let pairs = txn
+                .scan(prefix.clone()..prefix_end(&prefix), MAX_ADMITTED_PAGES + 1)
+                .await
+                .map_err(txn_read_error)?;
+            for (index, pair) in pairs.enumerate() {
+                if index == MAX_ADMITTED_PAGES as usize {
+                    return Err(ControlError::msg("crawl seen index exceeds page limit"));
+                }
+                let url = std::str::from_utf8(&pair.1)
+                    .map_err(|_| ControlError::msg("invalid seen URL in crawl index"))?;
+                keys.insert(policy.key(url));
+            }
+        }
+        aliases = Some(keys);
+    }
     let mut added = 0;
     for item in items {
         if added == room {
             break;
+        }
+        if aliases
+            .as_mut()
+            .is_some_and(|keys| !keys.insert(policy.key(&item.url)))
+        {
+            continue;
         }
         let seen = seen_key(&row.id, &item.url);
         if txn_get(txn, &seen).await?.is_some() {

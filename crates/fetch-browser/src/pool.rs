@@ -145,6 +145,22 @@ impl BrowserPool {
     }
 
     pub async fn run(&self, req: &FetchRequest) -> Result<FetchedPage, CrawlError> {
+        let deadline = tokio::time::Instant::now() + req.timeout;
+        let mut stage = "admission";
+        tokio::time::timeout_at(deadline, self.run_until(req, deadline, &mut stage))
+            .await
+            .map_err(|_| {
+                CrawlError::fetch(format!("browser {stage} exceeded the request deadline"))
+                    .diagnosed(crawl4rs_core::FailureCode::BrowserDeadline)
+            })?
+    }
+
+    async fn run_until(
+        &self,
+        req: &FetchRequest,
+        deadline: tokio::time::Instant,
+        stage: &mut &'static str,
+    ) -> Result<FetchedPage, CrawlError> {
         if req.signing.is_some()
             && (!req.browser.signed_transport
                 || req.browser.ignore_https_errors
@@ -165,9 +181,34 @@ impl BrowserPool {
             if let Some(ready) = checkout(&mut inner, req, sig, false) {
                 break (ready, self.occupy());
             }
+            let retired = if self.available(&inner) {
+                None
+            } else {
+                if self.max_sessions == 1
+                    && let Some(ready) = checkout(&mut inner, req, sig, true)
+                {
+                    break (ready, self.occupy());
+                }
+                let idle = inner
+                    .slots
+                    .iter()
+                    .filter(|(_, slot)| slot.session_id.is_none())
+                    .min_by_key(|(_, slot)| {
+                        let reuse = match slot.tier {
+                            Tier::Cold => 0,
+                            Tier::Hot => 1,
+                            Tier::Permanent => 2,
+                        };
+                        (reuse, slot.last)
+                    })
+                    .map(|(id, _)| *id);
+                idle.and_then(|id| inner.slots.remove(&id))
+            };
             if self.available(&inner) {
                 let activity = self.occupy();
                 drop(inner);
+                drop(retired);
+                *stage = "launch";
                 let session = self.factory.launch(&req.browser).await?;
                 let mut inner = self.inner.lock().await;
                 let id = inner.next_id;
@@ -179,15 +220,14 @@ impl BrowserPool {
                 };
                 break ((id, session, 1, tier, req.session_id.clone()), activity);
             }
-            let resident = self.max_sessions == 1;
-            if let Some(ready) = checkout(&mut inner, req, sig, resident) {
-                break (ready, self.occupy());
-            }
             drop(inner);
             waiter.await;
         };
         let (id, mut session, hits, tier, session_id) = slot;
-        let page = session.go(req).await;
+        *stage = "navigation";
+        let mut request = req.clone();
+        request.timeout = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let page = session.go(&request).await;
         // Guarded sessions are disposable: no background page, cookies, storage,
         // or pending authorization survives completion or a failed crawl.
         if req.network_policy.is_some() {
@@ -352,6 +392,103 @@ mod tests {
             self.launches.fetch_add(1, Ordering::SeqCst);
             Ok(Box::new(FakeSession))
         }
+    }
+
+    #[tokio::test]
+    async fn browser_launch_consumes_the_navigation_budget() {
+        struct DelayedLaunch;
+        struct ReportBudget;
+        #[async_trait]
+        impl BrowserFactory for DelayedLaunch {
+            async fn launch(
+                &self,
+                _: &BrowserConfig,
+            ) -> Result<Box<dyn BrowserSession>, CrawlError> {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                Ok(Box::new(ReportBudget))
+            }
+        }
+        #[async_trait]
+        impl BrowserSession for ReportBudget {
+            async fn go(&mut self, req: &FetchRequest) -> Result<FetchedPage, CrawlError> {
+                assert!(req.timeout <= Duration::from_millis(475));
+                Ok(FetchedPage {
+                    status: 200,
+                    ..Default::default()
+                })
+            }
+        }
+        let pool = BrowserPool::new(Arc::new(DelayedLaunch));
+        let req = FetchRequest {
+            timeout: Duration::from_millis(500),
+            ..req()
+        };
+        assert_eq!(pool.run(&req).await.unwrap().status, 200);
+    }
+
+    #[tokio::test]
+    async fn native_browser_deadline_cancels_a_stuck_launch_and_releases_capacity() {
+        struct StuckLaunch(AtomicUsize);
+        #[async_trait]
+        impl BrowserFactory for StuckLaunch {
+            async fn launch(
+                &self,
+                _: &BrowserConfig,
+            ) -> Result<Box<dyn BrowserSession>, CrawlError> {
+                if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                    std::future::pending().await
+                } else {
+                    Ok(Box::new(FakeSession))
+                }
+            }
+        }
+        let mut pool = BrowserPool::new(Arc::new(StuckLaunch(AtomicUsize::new(0))));
+        Arc::get_mut(&mut pool).unwrap().max_sessions = 1;
+        let first = FetchRequest {
+            timeout: Duration::from_millis(15),
+            ..req()
+        };
+        let error = tokio::time::timeout(Duration::from_secs(1), pool.run(&first))
+            .await
+            .expect("the pool must enforce its own deadline")
+            .unwrap_err();
+        assert_eq!(
+            error.failure_code(),
+            crawl4rs_core::FailureCode::BrowserDeadline
+        );
+        assert!(error.to_string().contains("launch"));
+        assert_eq!(pool.run(&req()).await.unwrap().status, 200);
+    }
+
+    #[tokio::test]
+    async fn browser_pool_replaces_an_idle_incompatible_browser() {
+        let factory = Arc::new(FakeFactory {
+            launches: AtomicUsize::new(0),
+        });
+        let mut pool = BrowserPool::new(factory.clone());
+        Arc::get_mut(&mut pool).unwrap().max_sessions = 2;
+        let resident = BrowserConfig::default();
+        let idle = BrowserConfig {
+            viewport_width: 1000,
+            ..resident.clone()
+        };
+        pool.warm(&resident).await.unwrap();
+        pool.warm(&idle).await.unwrap();
+        let req = FetchRequest {
+            browser: BrowserConfig {
+                viewport_width: 1100,
+                ..resident.clone()
+            },
+            timeout: Duration::from_millis(100),
+            ..req()
+        };
+        assert_eq!(pool.run(&req).await.unwrap().status, 200);
+        assert_eq!(factory.launches.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            pool.tier_of_sig(BrowserPool::signature(&resident)).await,
+            Some(Tier::Permanent)
+        );
+        assert_eq!(pool.tier_of_sig(BrowserPool::signature(&idle)).await, None);
     }
 
     #[tokio::test]

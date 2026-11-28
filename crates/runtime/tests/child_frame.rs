@@ -77,15 +77,18 @@ async fn denied_iframe_never_reaches_server_and_parent_remains_readable() {
         ..Default::default()
     };
     for run in 0..3 {
+        let mut config = cfg.clone();
+        config.process_iframes = run > 0;
         let result = crawler
             .arun(
                 &format!("http://127.0.0.1:{port}/article?run={run}"),
-                cfg.clone(),
+                config,
             )
             .await
             .remove(0);
         assert!(result.success, "{}", result.error_message);
         assert!(result.markdown.raw.contains("Allowed parent article"));
+        assert!(!result.markdown.raw.contains("Must never be fetched"));
         assert_eq!(
             result.final_url,
             format!("http://127.0.0.1:{port}/article?run={run}")

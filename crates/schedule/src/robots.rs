@@ -479,7 +479,7 @@ impl RobotsCache {
                 // Preserve any potential restrictive robots document for parsing.
                 // A publisher cooldown or Retry-After must never be shortened.
                 if !retried
-                    && matches!(page.status, 408 | 500 | 502 | 503 | 504)
+                    && matches!(page.status, 408 | 429 | 500 | 502 | 503 | 504)
                     && page.header("retry-after").is_none()
                     && (page.body.is_empty() || !Self::is_plain_text(&page))
                 {
@@ -845,17 +845,14 @@ impl RobotsPolicy for RobotsCache {
         let Ok(delay) = Duration::try_from_secs_f64(robots.delay_secs(ua)) else {
             return Duration::MAX;
         };
-        let mut last = self.last.lock().await;
+        let last = self.last.lock().await;
         let now = Instant::now();
-        let next = match last.get(&key) {
-            Some(x) => match x.checked_add(delay) {
-                Some(next) => next.max(now),
-                None => return Duration::MAX,
-            },
-            None => now,
-        };
-        last.insert(key, next);
-        next.saturating_duration_since(now)
+        match last.get(&key) {
+            Some(at) => at
+                .checked_add(delay)
+                .map_or(Duration::MAX, |ready| ready.saturating_duration_since(now)),
+            None => Duration::ZERO,
+        }
     }
 }
 
@@ -946,6 +943,33 @@ mod tests {
             )),
             calls,
         )
+    }
+
+    #[tokio::test]
+    async fn reading_robots_spacing_does_not_reserve_a_future_request() {
+        let (cache, _) = cache(200, false);
+        let key = "https://publisher.test";
+        let robots = Arc::new(parse_robots("User-agent: *\nCrawl-delay: 30\n"));
+        let observed = Instant::now();
+        let entry = Entry {
+            robots: Some(robots.clone()),
+            last_known: Some(robots),
+            expires: observed + Duration::from_secs(60),
+            etag: None,
+            modified: None,
+            error: None,
+        };
+        cache
+            .cache
+            .lock()
+            .await
+            .insert(key.into(), Arc::new(Mutex::new(Some(entry))));
+        cache.last.lock().await.insert(key.into(), observed);
+        for _ in 0..3 {
+            let wait = cache.pace(key, "oxcrawl/1").await;
+            assert!(wait > Duration::from_secs(29) && wait <= Duration::from_secs(30));
+        }
+        assert_eq!(cache.last.lock().await.get(key), Some(&observed));
     }
     #[tokio::test]
     async fn approved_robots_probe_does_not_follow_an_unapproved_origin() {
@@ -1176,10 +1200,14 @@ mod tests {
                     status: if first { self.status } else { 200 },
                     headers: if first && self.retry_after {
                         vec![("retry-after".into(), "30".into())]
+                    } else if first && self.status == 429 {
+                        vec![("content-type".into(), "text/html".into())]
                     } else {
                         vec![]
                     },
-                    body: if first {
+                    body: if first && self.status == 429 {
+                        b"<html><title>Too Many Requests</title></html>".to_vec()
+                    } else if first {
                         Vec::new()
                     } else {
                         b"User-agent: *\nDisallow: /private\n".to_vec()
@@ -1190,6 +1218,8 @@ mod tests {
         }
         for (status, retry_after) in [
             (408, false),
+            (429, false),
+            (429, true),
             (500, false),
             (502, false),
             (503, false),

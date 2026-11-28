@@ -4,6 +4,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+pub(crate) const MAX_PAGE_REDIRECTS: usize = 5;
+
 pub fn default_user_agent() -> String {
     // Crawlers must identify themselves truthfully. Operators may override
     // this with a stable, documented identity and contact URL, but it must
@@ -765,6 +767,7 @@ pub struct CrawlerRunConfig {
     pub scroll_delay_ms: u64,
     #[serde(default)]
     pub process_iframes: bool,
+    /// Include composed content from open shadow roots in the captured HTML.
     #[serde(default)]
     pub flatten_shadow_dom: bool,
     #[serde(default)]
@@ -1132,7 +1135,7 @@ impl CrawlerRunConfig {
         let mut report = context.report.lock().unwrap();
         // A bounded redirect/retry allowance, plus at most one browser upgrade.
         let retries = self.max_retries.max(u32::from(self.batch_retry_503));
-        let budget = (retries as usize + 1) * 5 + 1;
+        let budget = (retries as usize + 1) * (MAX_PAGE_REDIRECTS + 1) + 1;
         if report.attempts.len() >= budget {
             return Err(crate::CrawlError::fetch(
                 "shared page attempt budget exhausted",
@@ -1215,6 +1218,8 @@ pub struct FetchRequest {
     pub approval_expires_at: Option<u64>,
     /// Internal body limit for approved identity-encoded content requests.
     pub identity_body_limit: Option<usize>,
+    /// Permit the larger identity-encoded PDF budget for a document fetch.
+    pub allow_large_pdf: bool,
     /// Set only by browser interception for child requests.
     pub signing_resource: bool,
     /// Internal signing context; never accepted from crawl API JSON.
@@ -1251,6 +1256,9 @@ pub struct FetchRequest {
     pub recovery_scroll: bool,
     /// Briefly wait for visible text after an automatic shell upgrade.
     pub recovery_wait_for_text: bool,
+    /// Wait for an empty content mount beside a loading image to be populated.
+    pub recovery_loading_mount: bool,
+    pub recovery_content_selector: Option<String>,
     pub virtual_scroll: Option<VirtualScrollConfig>,
     pub locale: Option<String>,
     pub timezone_id: Option<String>,
@@ -1275,6 +1283,7 @@ impl Default for FetchRequest {
             origin_spacing: Duration::ZERO,
             approval_expires_at: None,
             identity_body_limit: None,
+            allow_large_pdf: false,
             signing: None,
             follow_redirects: true,
             network_policy: None,
@@ -1305,6 +1314,8 @@ impl Default for FetchRequest {
             remove_overlay_elements: false,
             recovery_scroll: false,
             recovery_wait_for_text: false,
+            recovery_loading_mount: false,
+            recovery_content_selector: None,
             virtual_scroll: None,
             locale: None,
             timezone_id: None,
@@ -1370,6 +1381,7 @@ impl FetchRequest {
             origin_spacing: Duration::ZERO,
             approval_expires_at: None,
             identity_body_limit: None,
+            allow_large_pdf: false,
             signing: None,
             follow_redirects: true,
             network_policy: None,
@@ -1408,6 +1420,8 @@ impl FetchRequest {
             remove_overlay_elements: cfg.remove_overlay_elements,
             recovery_scroll: false,
             recovery_wait_for_text: false,
+            recovery_loading_mount: false,
+            recovery_content_selector: None,
             virtual_scroll: cfg.virtual_scroll.clone(),
             locale: cfg.locale.clone(),
             timezone_id: cfg.timezone_id.clone(),

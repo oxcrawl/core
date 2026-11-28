@@ -31,10 +31,17 @@ view used for cleaning/extraction. A narrow compatibility pass preserves literal
 unknown tags inside legacy preformatted code. Orphaned `noscript` handling and
 GitHub repository extraction remain supported. CSS exclusions detach actual DOM
 nodes instead of matching reserialized snippets against source strings.
+Unscoped cleaned Markdown omits a header outline when it exactly duplicates
+the ordered labels and same-page targets of a navigation landmark.
 
 Markdown output uses GFM with existing math, footnotes, alerts, and diagram
-fences. Complex tables retain safe HTML instead of flattening spans or nested
-blocks. Code keeps indentation, blank lines, and literal entity spellings.
+fences. A layout table that only wraps another table in one cell is unwrapped so
+the inner table can produce native Markdown links. A legacy zero-spacing
+single-column page layout with nested tables is rendered as ordered content
+blocks. Repeated borderless discussion rows also render their prose as Markdown
+with working links and quotes. Empty column spacers can use blank Markdown cells. Complex data tables
+retain safe HTML for meaningful spans or nested blocks. Code keeps indentation,
+blank lines, and literal entity spellings.
 Citations and `only_text` use Markdown parser events, so code links and literal
 punctuation are not rewritten as prose links or removed as formatting.
 
@@ -46,6 +53,14 @@ its cleaned HTML is sanitized, while text, links, images, tables, and fit output
 are derived from its parsed structure. Plain text is preserved literally.
 Text documents do not need an HTML body tag to be successful. HTTP restrictions
 are still checked.
+JSON media types, including `application/*+json`, retain the decoded payload
+in default Markdown output. JSON defaults to UTF-8, and literal HTML inside a
+string remains text. Invalid and truncated JSON report a failure before
+extraction.
+NDJSON validates each nonblank record and retains the original line separators.
+When the response cap cuts off a stream, it keeps records through the last
+line break and marks the result truncated. A response without a complete
+record reports `incomplete_body`.
 
 `markdown_source` continues to choose raw, cleaned, or fit output. For native
 Markdown, raw/cleaned selection returns the original Markdown; fit selection
@@ -60,15 +75,26 @@ extraction retains responsive and lazy-load candidates and associates `source`
 with picture, video, or audio parents. Canonical URLs are metadata, not implicit
 redirects. Metadata also contains Open Graph values and JSON-encoded `json_ld`.
 
-Content selection preserves document context: `css_selector` and
-`excluded_selector` affect extracted content, while base URL, title, meta tags,
-language, canonical, alternates, and JSON-LD remain sourced from the original
-document. Selector-enabled processing retains an additional DOM; ordinary
-processing does not. A missing content selector retains the full document and
-reports `css_selector_no_match_fallback`. Invalid selectors report
+`css_selector` retains all matching regions in document order, including the
+table or list structure around them. Overlapping regions appear once.
+`excluded_selector` matches against the original document, so it can refer to
+ancestors of the excluded element. Base URL, title, meta tags, language,
+canonical, alternates, and JSON-LD remain sourced from the original document.
+Processing retains an additional DOM when selection changes the document.
+A missing content selector retains the document scope and reports
+`css_selector_no_match_fallback`. Invalid selectors report
 `invalid_css_selector` or `invalid_excluded_selector`. Responsive media URL
 tokens retain embedded commas; data URL payload fragments are not treated as
 relative image URLs.
+
+For HTML, `target_elements` focuses Markdown and fit HTML on all matching
+regions in document order. Overlapping matches appear once. Cleaned and fit
+Markdown apply the usual exclusions inside the selected regions. Cleaned HTML,
+links, media, tables, and document metadata retain the existing page scope.
+Invalid entries emit `invalid_target_element_selector`. If no selector matches,
+Markdown uses the usual source and emits `target_elements_no_match_fallback`.
+Empty matched regions emit `empty_target_elements`. Automatic browser recovery
+uses these warnings to reject a render that has no requested target content.
 
 Further quality work should be driven by representative site fixtures. Encoding,
 Markdown structure, selection context, URL resolution, media candidates, and
@@ -101,6 +127,10 @@ A present quality object contains:
 - `warnings`: recoverable issues such as `unknown_http_charset`,
   `decoding_replacement`, `filter_empty_fallback`, `fit_html_truncated`,
   `invalid_json_ld`, or Markdown conversion fallback.
+
+Model-backed extraction uses the complete Markdown when the source response
+is complete and the publisher permits AI input. The independent fit HTML cap
+still reports `fit_html_truncated` in the result.
 
 Conversion errors fall back to readable text with a warning rather than silently
 returning an empty Markdown result. Processing metadata exposes input format and

@@ -11,6 +11,160 @@ fn page(text: &str, content_type: &str, url: &str) -> FetchedPage {
 }
 
 #[test]
+fn single_cell_table_wrapper_allows_native_markdown_links() {
+    use pulldown_cmark::{Event, Options, Parser, Tag};
+
+    let p = page(
+        r#"<table><tr><td><table><tr><th>Rank</th><th></th><th>Story</th></tr>
+        <tr><td>1</td><td><a href="vote"><div title="upvote"></div></a></td>
+        <td><a href="first">First story</a></td></tr>
+        <tr><td>2</td><td></td><td><a href="second">Second story</a></td></tr>
+        </table></td></tr></table>"#,
+        "text/html",
+        "https://example.com/",
+    );
+    let md = HtmlProcessor.process(&p, &Default::default()).markdown.raw;
+    let links: Vec<_> = Parser::new_ext(&md, Options::ENABLE_TABLES)
+        .filter_map(|event| match event {
+            Event::Start(Tag::Link { dest_url, .. }) => Some(dest_url.into_string()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        links,
+        ["https://example.com/first", "https://example.com/second"],
+        "{md}"
+    );
+}
+
+#[test]
+fn nested_data_table_retains_its_caption_and_spans() {
+    let p = page(
+        r#"<table><caption>Quarterly totals</caption><tr><td><table>
+        <tr><th rowspan="2">Quarter</th><td>First</td></tr><tr><td>Second</td></tr>
+        </table></td></tr></table>"#,
+        "text/html",
+        "https://example.com/",
+    );
+    let md = HtmlProcessor.process(&p, &Default::default()).markdown.raw;
+    assert!(md.contains("<caption>Quarterly totals</caption>"), "{md}");
+    assert!(md.contains("<th rowspan=\"2\">Quarter</th>"), "{md}");
+}
+
+#[test]
+fn legacy_layout_rows_preserve_story_and_navigation_links_as_markdown() {
+    use pulldown_cmark::{Event, Options, Parser, Tag};
+
+    let p = page(
+        r#"<table border="0" cellpadding="0" cellspacing="0"><tr><td><a href="home">Home</a></td></tr>
+        <tr></tr><tr><td><table><tr><td>1.</td><td><a href="story">Story</a></td></tr>
+        <tr><td colspan="2"></td><td><a href="discussion">Discussion</a></td></tr>
+        </table></td></tr><tr><td><a href="next">Next</a></td></tr></table>"#,
+        "text/html",
+        "https://example.com/",
+    );
+    let md = HtmlProcessor.process(&p, &Default::default()).markdown.raw;
+    let links: Vec<_> = Parser::new_ext(&md, Options::ENABLE_TABLES)
+        .filter_map(|event| match event {
+            Event::Start(Tag::Link { dest_url, .. }) => Some(dest_url.into_string()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        links,
+        [
+            "https://example.com/home",
+            "https://example.com/story",
+            "https://example.com/discussion",
+            "https://example.com/next"
+        ],
+        "{md}"
+    );
+}
+
+#[test]
+fn nested_borderless_discussions_convert_comments_without_html_tables() {
+    let page = page(
+        r#"<table border="0" cellpadding="0" cellspacing="0">
+        <tr><td><h1>Project discussion</h1></td></tr>
+        <tr><td><table border="0">
+        <tr><td><table border="0"><tr><td><img src="/spacer.gif" width="1" height="1"></td>
+        <td><a href="/vote"><span></span></a></td>
+        <td><div><a href="/first-author">First author</a></div>
+        <div><p>First comment.</p><blockquote>Important quoted text.</blockquote>
+        <p><a href="/example">Example code</a></p></div></td></tr></table></td></tr>
+        <tr><td><table border="0"><tr><td></td><td></td>
+        <td><div><p>Second comment.</p></div></td></tr></table></td></tr>
+        </table></td></tr></table>"#,
+        "text/html",
+        "https://example.com/",
+    );
+    let markdown = HtmlProcessor
+        .process(&page, &Default::default())
+        .markdown
+        .raw;
+    assert!(!markdown.contains("<table"), "{markdown}");
+    assert!(markdown.contains("[First author](https://example.com/first-author)"));
+    assert!(markdown.contains("[Example code](https://example.com/example)"));
+    assert!(markdown.contains("> Important quoted text."));
+    assert!(markdown.find("First comment.").unwrap() < markdown.find("Second comment.").unwrap());
+}
+
+#[test]
+fn cleaned_document_omits_a_duplicate_header_toc_and_keeps_explicit_selection() {
+    let outline = (1..=5)
+        .map(|n| format!(r#"<li><a href="guide.html#part{n}">Outline {n}</a></li>"#))
+        .collect::<String>();
+    let html = format!(
+        r#"<header><h1>API Guide</h1><ul id="outline">{outline}</ul>
+        <ul><li><a href="/downloads">Download examples</a></li></ul></header>
+        <details role="navigation"><summary>Table of contents</summary><ul>{outline}</ul></details>
+        <main><article><h2 id="part1">Part 1</h2>
+        <p>Complete API prose with an <a href="guide.html#part2">inline cross-reference</a>.</p>
+        </article></main>"#
+    );
+    let p = page(&html, "text/html", "https://example.com/path/guide.html");
+    let cleaned = HtmlProcessor.process(&p, &Default::default()).markdown.raw;
+    assert!(!cleaned.contains("Outline 1"), "{cleaned}");
+    assert!(cleaned.contains("Download examples"));
+    assert!(
+        cleaned.contains("[inline cross-reference](https://example.com/path/guide.html#part2)")
+    );
+
+    let different_label = page(
+        &html.replacen("Outline 1", "Custom header label", 1),
+        "text/html",
+        "https://example.com/path/guide.html",
+    );
+    assert!(
+        HtmlProcessor
+            .process(&different_label, &Default::default())
+            .markdown
+            .raw
+            .contains("Custom header label")
+    );
+
+    for config in [
+        CrawlerRunConfig {
+            css_selector: Some("#outline".into()),
+            ..Default::default()
+        },
+        CrawlerRunConfig {
+            markdown_source: crawl4rs_core::MarkdownSource::Raw,
+            ..Default::default()
+        },
+    ] {
+        assert!(
+            HtmlProcessor
+                .process(&p, &config)
+                .markdown
+                .raw
+                .contains("Outline 1")
+        );
+    }
+}
+
+#[test]
 fn definition_lists_preserve_renderable_links_and_nested_structure() {
     let p = page(
         include_str!("fixtures/definition-navigation.html"),

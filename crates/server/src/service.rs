@@ -2893,8 +2893,8 @@ fn discovery_urls<'a>(
         ) {
             continue;
         }
-        let key = if spec.deduplicate_similar {
-            similar_key(&url, spec.ignore_query)
+        let key = if spec.deduplicate_similar || spec.ignore_query {
+            crawl4rs_core::discovery_url_key(&url, spec.deduplicate_similar, spec.ignore_query)
         } else {
             url.clone()
         };
@@ -3966,6 +3966,30 @@ mod tests {
             vec!["https://www.example.com/next".to_string()]
         );
         assert!(child_urls("https://example.com/a", &links, &spec, 1).is_empty());
+    }
+
+    #[test]
+    fn regional_discovery_ignores_queries_without_rewriting_the_fetch_url() {
+        let mut cfg = CrawlerRunConfig {
+            deep: Some(crawl4rs_core::DeepCrawlConfig {
+                ignore_query: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let (spec, _) = spec_from(&mut cfg);
+        let links = [
+            "https://example.com/item?from=first#intro",
+            "https://example.com/item?from=second",
+            "https://example.com/other?from=third",
+        ];
+        assert_eq!(
+            discovery_urls("https://example.com/", links, &spec),
+            [
+                "https://example.com/item?from=first",
+                "https://example.com/other?from=third"
+            ]
+        );
     }
 }
 
