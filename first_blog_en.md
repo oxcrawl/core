@@ -55,4 +55,14 @@ curl -sS -X POST 'https://oxcrawl.com/api/v1/pages' \
   -d '{"url":"https://example.com","fetch_mode":"auto"}'
 ```
 
+## Try a guest scrape
+
+Try any public HTTP or HTTPS URL without an account or API key. The trial follows the playground’s quota rules and defaults to 20 total pages per source IP, with no daily refill. The response uses the standard page JSON format, with the extracted content in `markdown`.
+
+```sh
+curl -sS -X POST 'https://oxcrawl.com/api/v1/trial/pages' \
+  -H 'Content-Type: application/json' \
+  -d '{"url":"https://example.com","fetch_mode":"auto"}'
+```
+
 oxcrawl is in active development. The [API reference](https://oxcrawl.com/docs.html) covers request options and response fields. If you run a site, [For publishers](https://oxcrawl.com/publishers.html) explains how to verify a domain and where to ask about crawler access or revenue sharing.
