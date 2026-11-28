@@ -165,7 +165,8 @@ jobs:
       - name: Validate regional service and routing plans with mocked AWS
         run: |
           export TF_PLUGIN_CACHE_DIR="$RUNNER_TEMP/terraform-provider-cache"
-          mkdir -p "$TF_PLUGIN_CACHE_DIR"
+          export TMPDIR="$RUNNER_TEMP/terraform-provider-temp"
+          mkdir -p "$TF_PLUGIN_CACHE_DIR" "$TMPDIR"
           terraform -chdir=deploy/aws/regional init -backend=false -lockfile=readonly
           terraform -chdir=deploy/aws/regional validate
           terraform -chdir=deploy/aws/regional test
