@@ -395,6 +395,12 @@ impl H2Machine {
         out
     }
 
+    pub(crate) fn has_response_head(&self, id: u32) -> bool {
+        self.streams
+            .get(&id)
+            .is_some_and(|stream| stream.headers_done)
+    }
+
     pub fn body_prefix(&self, id: u32) -> Option<crawl4rs_core::BodyPrefix> {
         let stream = self.streams.get(&id)?;
         if !stream.headers_done

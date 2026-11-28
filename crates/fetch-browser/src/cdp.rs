@@ -4,6 +4,7 @@
 use crate::pool::{BrowserFactory, BrowserSession};
 use async_trait::async_trait;
 use base64::Engine;
+use crawl4rs_core::latency::Phase;
 use crawl4rs_core::{
     BrowserConfig, BrowserKind, CrawlError, FetchRequest, FetchedPage, VirtualScrollConfig,
 };
@@ -264,7 +265,7 @@ impl NavigationReadiness {
     fn ready(&self, until: crawl4rs_core::WaitUntil) -> bool {
         match until {
             crawl4rs_core::WaitUntil::DomContentLoaded => self.dom,
-            crawl4rs_core::WaitUntil::Load => self.load,
+            crawl4rs_core::WaitUntil::Default | crawl4rs_core::WaitUntil::Load => self.load,
             crawl4rs_core::WaitUntil::NetworkIdle => self.network_idle,
         }
     }
@@ -678,6 +679,7 @@ impl BrowserSession for CdpSession {
                 "js_only conflicts with mandatory fresh navigation",
             ));
         }
+        let main_navigation = Phase::start("browser_main_navigation");
         let navigation = self.call("Page.navigate", json!({"url": req.url})).await?;
         if let Some(error) = navigation["result"]["errorText"]
             .as_str()
@@ -730,18 +732,21 @@ impl BrowserSession for CdpSession {
             } else {
                 RECOVERY_CONTENT_READY
             });
-        self.wait_until(req, ready_expression).await?;
+        let stable = self.wait_until(req, ready_expression).await?;
+        main_navigation.complete(true);
         self.run_hook(req, "after").await?;
         self.run_js(&req.js_code_before_wait).await?;
-        if req.recovery_scroll && !req.scan_full_page {
+        let content_ready = Phase::start("browser_content_ready");
+        if !stable && req.recovery_scroll && !req.scan_full_page {
             self.scroll_limited().await;
         }
         if let Some(selector) = &req.wait_for {
             self.wait_for_condition(selector, req.timeout).await?;
-        } else if req.recovery_wait_for_text {
+        } else if !stable && req.recovery_wait_for_text {
             self.wait_for_recovery_content(ready_expression, req.recovery_loading_mount)
                 .await?;
         }
+        content_ready.complete(true);
         if !req.delay_before_return_html.is_zero() {
             self.wait_delay(req.delay_before_return_html).await?;
         }
@@ -769,6 +774,7 @@ impl BrowserSession for CdpSession {
         } else {
             "document.documentElement ? document.documentElement.outerHTML : ''".to_owned()
         };
+        let serialization = Phase::start("browser_dom_serialization");
         let eval = self
             .call(
                 "Runtime.evaluate",
@@ -779,6 +785,7 @@ impl BrowserSession for CdpSession {
             .as_str()
             .unwrap_or("")
             .to_string();
+        serialization.complete(true);
         if let Some(hooks) = &req.hooks {
             html = hooks.0.before_return_html(&req.url, &html).await;
         }
@@ -1077,8 +1084,13 @@ impl CdpSession {
         self.run_js(&action.js).await
     }
 
-    async fn wait_until(&mut self, req: &FetchRequest, expression: &str) -> Result<(), CrawlError> {
-        if req.recovery_wait_for_text
+    async fn wait_until(
+        &mut self,
+        req: &FetchRequest,
+        expression: &str,
+    ) -> Result<bool, CrawlError> {
+        if req.recovery_early_capture
+            && req.wait_for.is_none()
             && matches!(req.wait_until, crawl4rs_core::WaitUntil::DomContentLoaded)
         {
             return self.wait_for_recovery_navigation(req, expression).await;
@@ -1088,26 +1100,57 @@ impl CdpSession {
             .page_deadline
             .map(|deadline| deadline.saturating_duration_since(tokio::time::Instant::now()))
             .unwrap_or(req.timeout);
-        self.wait_load(remaining, req.wait_until).await
+        self.wait_load(remaining, req.wait_until)
+            .await
+            .map(|()| false)
     }
 
     async fn wait_for_recovery_navigation(
         &mut self,
         req: &FetchRequest,
         expression: &str,
-    ) -> Result<(), CrawlError> {
+    ) -> Result<bool, CrawlError> {
         let deadline = self
             .socket
             .page_deadline
             .unwrap_or_else(|| tokio::time::Instant::now() + req.timeout);
         // Interactive means the document parser has finished, even when a
         // deferred script still holds the DOMContentLoaded event.
-        let parsed_and_ready = format!("document.readyState !== 'loading' && ({expression})");
-        let mut ready_since = None;
+        let selector = serde_json::to_string(
+            req.recovery_content_selector
+                .as_deref()
+                .unwrap_or("main, [role=main], article"),
+        )
+        .expect("CSS selector string");
+        let sample = format!(
+            r#"(() => {{
+            if (document.readyState === 'loading' || !({expression})) return null;
+            const landmarks = document.querySelectorAll({selector});
+            const roots = landmarks.length ? landmarks : [document.body];
+            const skip = 'script, style, nav, footer, [hidden], [aria-hidden="true" i]';
+            let hash = 2166136261, chars = 0, visited = 0;
+            for (let i = 0; i < Math.min(roots.length, 32) && visited < 256 && chars < 2048; i++) {{
+                const root = roots[i];
+                if (!root || root.closest(skip) || root.checkVisibility?.() === false) continue;
+                const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+                while (visited++ < 256 && chars < 2048) {{
+                    const node = walker.nextNode();
+                    if (!node) break;
+                    if (node.parentElement?.closest(skip)) continue;
+                    for (const char of node.data.slice(0, 2048 - chars)) {{
+                        hash = Math.imul(hash ^ char.codePointAt(0), 16777619);
+                        chars++;
+                    }}
+                }}
+            }}
+            return chars ? hash >>> 0 : null;
+        }})()"#
+        );
+        let mut stable = None;
         loop {
             self.drain_notes();
             if self.readiness.ready(req.wait_until) {
-                return Ok(());
+                return Ok(false);
             }
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
@@ -1115,18 +1158,33 @@ impl CdpSession {
                     .diagnosed(crawl4rs_core::FailureCode::BrowserDeadline));
             }
             if (200..300).contains(&self.status)
-                && self.expression_is_ready(&parsed_and_ready).await?
+                && self.readiness.pending_content_requests.is_empty()
             {
-                // Let ordinary deferred scripts finish before preferring the
-                // available content to a delayed lifecycle event.
-                let since = ready_since.get_or_insert_with(tokio::time::Instant::now);
-                if since.elapsed() >= Duration::from_millis(300) {
-                    return Ok(());
+                let value = self.eval(&sample, true).await?;
+                self.drain_notes();
+                if self.readiness.ready(req.wait_until) {
+                    return Ok(false);
+                }
+                if let Some(hash) = value["result"]["result"]["value"].as_u64()
+                    && self.readiness.pending_content_requests.is_empty()
+                {
+                    match stable {
+                        Some((previous, since)) if previous == hash => {
+                            if tokio::time::Instant::now().duration_since(since)
+                                >= Duration::from_millis(200)
+                            {
+                                return Ok(true);
+                            }
+                        }
+                        _ => stable = Some((hash, tokio::time::Instant::now())),
+                    }
+                } else {
+                    stable = None;
                 }
             } else {
-                ready_since = None;
+                stable = None;
             }
-            self.wait_delay(remaining.min(Duration::from_millis(100)))
+            self.wait_delay(remaining.min(Duration::from_millis(50)))
                 .await?;
         }
     }

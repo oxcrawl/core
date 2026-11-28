@@ -5,7 +5,7 @@ use crawl4rs::Crawler;
 use crawl4rs_control::{
     BlobStore, CLAIM_REFRESH_MS, ControlError, CrawlEvent, CrawlHeader, CrawlListingScope,
     CrawlProgress, CrawlSummary, Frontier, FrontierItem, JobStore, LEASE_RENEW_MS, LIVE_REFRESH_MS,
-    MAX_REDELIVERIES, PageUsage, StoredPage, partition_of, unix_ms,
+    MAX_REDELIVERIES, PageUsage, StoppedDelivery, StoredPage, partition_of, unix_ms,
 };
 use crawl4rs_core::{
     ArtifactRef, ChangeTracking, CrawlResult, CrawlerRunConfig, DNS_FAILURE_CACHE_TTL, FailureCode,
@@ -82,13 +82,24 @@ const STORE_ATTEMPTS: u32 = 5;
 /// How often a running page checks its crawl for cancellation and renews its lease.
 const WATCH_EVERY: Duration = Duration::from_secs(15);
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum DeliveryAck {
+    Required,
+    Committed,
+}
+
+enum StopReason {
+    Terminal,
+    Expired { before: i64 },
+}
+
 /// True when a crawl created at `created_at` (unix seconds) is older than `max_age`.
 /// A zero limit, or a crawl with no creation time, never expires.
 fn crawl_expired(created_at: i64, now: i64, max_age: Duration) -> bool {
     if max_age.is_zero() || created_at <= 0 {
         return false;
     }
-    now.saturating_sub(created_at) as u64 > max_age.as_secs()
+    u64::try_from(now.saturating_sub(created_at)).is_ok_and(|age| age > max_age.as_secs())
 }
 
 /// Retries a store write with doubling delays. The writes it wraps decide whether a page is
@@ -106,6 +117,7 @@ where
                 tracing::warn!(
                     what,
                     attempt,
+                    error_class = err.diagnostic_code(),
                     outcome = if lease_rejected(&err) {
                         "rejected"
                     } else {
@@ -1342,15 +1354,20 @@ impl CrawlService {
         };
         async {
             let started = Instant::now();
-            if self.run_guarded(item).await.is_err() {
-                tracing::warn!(
-                    event = "redelivery_pending",
-                    stage = "queue",
-                    outcome = "unacknowledged",
-                    elapsed_ms = started.elapsed().as_millis() as u64,
-                    "item left for redelivery"
-                );
-                return;
+            match self.run_guarded(item).await {
+                Ok(DeliveryAck::Required) => {}
+                Ok(DeliveryAck::Committed) => return,
+                Err(_) => {
+                    tracing::warn!(
+                        event = "redelivery_pending",
+                        stage = "queue",
+                        outcome = "unacknowledged",
+                        redelivered = item.redelivered,
+                        elapsed_ms = started.elapsed().as_millis() as u64,
+                        "item left for redelivery"
+                    );
+                    return;
+                }
             }
             match self.frontier.ack_item(item).await {
                 Ok(()) => tracing::info!(
@@ -1383,7 +1400,7 @@ impl CrawlService {
 
     /// Runs one item while renewing its lease and watching for cancellation. A page can take
     /// longer than the lease, and a cancelled crawl should not keep fetching.
-    async fn run_guarded(&self, item: &FrontierItem) -> Result<(), String> {
+    async fn run_guarded(&self, item: &FrontierItem) -> Result<DeliveryAck, String> {
         let audit = Arc::new(ExecutionRequestAudit {
             jobs: self.jobs.clone(),
             blobs: self.request_archive.clone(),
@@ -1407,7 +1424,7 @@ impl CrawlService {
         item: &FrontierItem,
         watch_every: Duration,
         renew_every: Duration,
-    ) -> Result<(), String> {
+    ) -> Result<DeliveryAck, String> {
         let logical_page_id = if item.logical_page_id.is_empty() {
             &item.id
         } else {
@@ -1438,18 +1455,19 @@ impl CrawlService {
                     }
                     if let Ok(header) = self.jobs.get(&item.crawl_id).await {
                         let Some(header) = header else {
-                            return Ok(());
+                            return Ok(DeliveryAck::Required);
                         };
                         if header.status == "purging" {
-                            return Ok(());
+                            return Ok(DeliveryAck::Required);
                         }
-                        if !self.halt_if_needed(item, &header).await? {
+                        let Some(reason) = self.stop_reason(item, &header)? else {
                             continue;
-                        }
+                        };
+                        drop(run);
                         tracing::info!(crawl_id = %item.crawl_id, item_id = %item.id,
                             %logical_page_id, lane = %item.lane, reason = "crawl_halted",
                             "page execution interrupted");
-                        return self.complete_item(&item.crawl_id, &item.id).await;
+                        return self.finish_stopped(item, reason).await;
                     }
                 }
             }
@@ -1477,14 +1495,14 @@ impl CrawlService {
 
     /// `Ok` means the item is finished and may be acked. `Err` means a store write kept
     /// failing; the item stays leased so another pull retries it.
-    async fn run_frontier_item(&self, item: &FrontierItem) -> Result<(), String> {
+    async fn run_frontier_item(&self, item: &FrontierItem) -> Result<DeliveryAck, String> {
         if self
             .jobs
             .item_finished(&item.crawl_id, &item.id)
             .await
             .map_err(|err| err.to_string())?
         {
-            return Ok(());
+            return Ok(DeliveryAck::Required);
         }
         // Worker delivery must distinguish a missing crawl from a policy mismatch.
         let Some(header) = self
@@ -1494,14 +1512,30 @@ impl CrawlService {
             .map_err(|err| err.to_string())?
         else {
             // The crawl was deleted. Nothing is left to finish.
-            return Ok(());
+            return Ok(DeliveryAck::Required);
         };
+        if let Ok(created_at) = u64::try_from(header.created_at)
+            && created_at > 0
+        {
+            tracing::info!(event = "pending_crawl_age", lane = %item.lane,
+                pending_crawl_age_ms = unix_ms().saturating_sub(created_at.saturating_mul(1000)),
+                redelivered = item.redelivered, "frontier delivery age");
+        }
         if header.status == "purging" {
-            return Ok(());
+            return Ok(DeliveryAck::Required);
         }
-        if self.halt_if_needed(item, &header).await? {
-            return self.complete_item(&item.crawl_id, &item.id).await;
+        if let Some(reason) = self.stop_reason(item, &header)? {
+            return self.finish_stopped(item, reason).await;
         }
+        self.execute_frontier_item(item, &header).await?;
+        Ok(DeliveryAck::Required)
+    }
+
+    async fn execute_frontier_item(
+        &self,
+        item: &FrontierItem,
+        header: &CrawlHeader,
+    ) -> Result<(), String> {
         if item.redelivered > MAX_REDELIVERIES {
             // Further deliveries only retry writing the terminal state. Keep the
             // lease available for redelivery until both writes have committed.
@@ -2227,41 +2261,65 @@ impl CrawlService {
             .is_some_and(|header| header.status == "cancelled")
     }
 
-    async fn halt_if_needed(
+    fn stop_reason(
         &self,
         item: &FrontierItem,
         header: &CrawlHeader,
-    ) -> Result<bool, String> {
+    ) -> Result<Option<StopReason>, String> {
         // A committed stop remains authoritative after a policy rotation. A
         // mismatched worker may drain stopped work but may not change live work.
         if matches!(header.status.as_str(), "cancelled" | "failed") {
-            return Ok(true);
+            return Ok(Some(StopReason::Terminal));
         }
         self.check_execution_policy(item, header)?;
-        match header.status.as_str() {
-            "running" if self.is_expired(header) => {
-                let committed = self.jobs.set_status(&header.id, "failed").await.is_ok();
-                tracing::warn!(crawl_id = %header.id, event = "crawl_expired", stage = "execution",
-                    reason = "crawl_max_age", outcome = if committed { "committed" } else { "unknown" },
-                    "crawl exceeded its maximum age");
-                self.emit(
-                    &header.id,
-                    "failed",
-                    json!({"error": "crawl exceeded its maximum age"}),
-                )
-                .await;
-                Ok(true)
-            }
-            _ => Ok(false),
-        }
+        let now = (unix_ms() / 1000) as i64;
+        Ok(
+            (header.status == "running" && crawl_expired(header.created_at, now, self.max_age))
+                .then(|| StopReason::Expired {
+                    before: now - self.max_age.as_secs() as i64,
+                }),
+        )
     }
 
-    fn is_expired(&self, header: &CrawlHeader) -> bool {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|elapsed| elapsed.as_secs() as i64)
-            .unwrap_or(0);
-        crawl_expired(header.created_at, now, self.max_age)
+    async fn finish_stopped(
+        &self,
+        item: &FrontierItem,
+        reason: StopReason,
+    ) -> Result<DeliveryAck, String> {
+        let expire_before = match reason {
+            StopReason::Terminal => None,
+            StopReason::Expired { before } => Some(before),
+        };
+        let outcome = with_retry("finish stopped delivery", || {
+            self.frontier.finish_stopped(item, expire_before)
+        })
+        .await?;
+        if let Some(outcome) = outcome {
+            if outcome == StoppedDelivery::Expired {
+                tracing::warn!(crawl_id = %item.crawl_id, event = "crawl_expired", stage = "execution",
+                    reason = "crawl_max_age", outcome = "committed", "crawl exceeded its maximum age");
+            }
+            tracing::info!(
+                event = "ack_committed",
+                outcome = "committed",
+                "stopped delivery completed"
+            );
+            return Ok(DeliveryAck::Committed);
+        }
+        if expire_before.is_some() {
+            with_retry("expire crawl", || {
+                self.jobs.set_status(&item.crawl_id, "failed")
+            })
+            .await?;
+            self.emit(
+                &item.crawl_id,
+                "failed",
+                json!({"error": "crawl exceeded its maximum age"}),
+            )
+            .await;
+        }
+        self.complete_item(&item.crawl_id, &item.id).await?;
+        Ok(DeliveryAck::Required)
     }
 
     /// Fails every crawl the previous process left `running`. Only for a process whose

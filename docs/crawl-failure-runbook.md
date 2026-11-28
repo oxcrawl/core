@@ -15,7 +15,8 @@ failure description.
 Use the region before `~` in the ID. For a legacy ID without a region prefix,
 use the region that accepted the request. Select the Core log group
 `/ecs/<regional-stack-name>` for a regional stack, or the configured worker
-log group for an older deployment. Include the admit, HTTP and browser log
+log group for an older deployment. On native Tokyo, query the systemd journal
+for the active Admit, Fetch, Browser and Gateway units. Include the admit, HTTP and browser log
 streams. Include the Gateway log group for errors that occurred while Gateway
 was waiting for or reading the result. Select a narrow time window around the
 request and expand it to cover queue delays and redelivery if needed.
@@ -88,6 +89,66 @@ records. A worker can exit before it emits its final line. An event write can
 also fail after the page commits. Use the TiKV-backed job and page APIs to
 confirm durable state, and treat an absent log or a commit outcome of
 `unknown` as incomplete evidence.
+
+## Measure crawl latency
+
+- Group successful publications by requested and actual mode, and compare the
+  result against failures and timeouts for the same request mix. Use Gateway
+  timestamps for the first usable result and complete response. A transport
+  first byte measures origin response time and can precede usable content.
+- Compare `public_dns_validation`, `robots_cache_hit`/`robots_cache_miss`,
+  `tdm_cache_hit`/`tdm_cache_miss`, their network probes, and
+  `http_origin_budget_wait`. For `http_wire_latency`, include
+  `crawl4rs_fetch_uring=info` in the existing filter. `connection` identifies
+  a new socket, an idle pooled socket or a shared H2 socket. Missing TCP or
+  TLS time on a reused socket is expected. `first_response_us` starts when
+  the request is queued on the connection and ends at the first HTTP/1
+  response bytes or the decoded final H2 response head. `transfer_us` ends
+  when the parsed response completes. These measurements can overlap other
+  phases, including the robots and TDM probes.
+- For Browser, compare `browser_pool_wait`, `browser_launch`,
+  `browser_main_navigation`, `browser_content_ready`, and
+  `browser_dom_serialization`. Earlier persisted `wait_until: load` values
+  are treated as explicit because the stored payload carries no indication
+  of whether the client supplied them.
+- Key `redelivered` by crawl ID and item ID. By lane, alert on the maximum
+  `pending_crawl_age_ms` in each observation window. This is the oldest age
+  among observed deliveries and does not require scanning the frontier.
+  An empty window provides no age measurement. For stopped-delivery
+  failures, check `error_class` before deciding whether a lease was rejected
+  or the commit outcome is unknown. Confirm the outcome via the stored crawl.
+
+### Tokyo latency canary and rollback
+
+1. Run the strict source and dependency gates, the isolated regional TiKV
+   test suite, the ring syscall scripts, and the loopback fixture below.
+   Compare a pinned baseline and candidate with the same fixtures, Chromium,
+   request options and publisher budget. Probe mandatory ring capabilities
+   in the actual deployment runtime before activation.
+
+   ```sh
+   cargo test --locked -p crawl4rs --test http_crawl crawl_latency_fixtures -- --ignored --exact --nocapture
+   ```
+
+2. Record the SHA-256 of the running Admit, HTTP, Browser and Gateway
+   executables, the Chromium runtime, the current slot selectors and the
+   version-pinned rollback artifacts. Verify that the rollback slots start
+   with their existing credentials. Record the current recovery point for
+   regional TiKV and S3 and verify the restore procedure before requesting
+   production approval. Use the existing native staging and slot procedure.
+3. After approval, choose a low-traffic Tokyo window and activate Browser
+   first. Submit serial, approved fixtures using an operator tenant. Compare
+   first result and complete response with the baseline, including terminal
+   outcomes, markdown completeness and content quality. Watch the affected
+   expired crawl IDs for one full lease window and verify that repeat
+   deliveries cease as their outstanding leases are recovered. Roll out
+   HTTP Fetch, then Admit, after their standby probes pass. Continue only
+   if the matched browser P95 improves by at least 20% with no drop in
+   successful or complete results.
+4. Roll back the active slots if correctness, readiness, or the latency
+   gate fails. Restore the recorded selectors and verified executables
+   using the native rollback procedure and drain the candidate. Keep
+   committed regional job state and verify it through the result APIs.
 
 ## Verify before release
 

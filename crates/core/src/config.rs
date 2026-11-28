@@ -492,10 +492,18 @@ fn default_scroll_by() -> String {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum WaitUntil {
-    DomContentLoaded,
     #[default]
+    #[serde(rename = "load", skip_deserializing)]
+    Default,
+    DomContentLoaded,
     Load,
     NetworkIdle,
+}
+
+impl WaitUntil {
+    fn is_default(&self) -> bool {
+        *self == Self::Default
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -757,7 +765,7 @@ pub struct CrawlerRunConfig {
     #[serde(default)]
     pub js_only: bool,
     pub wait_for: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "WaitUntil::is_default")]
     pub wait_until: WaitUntil,
     #[serde(default)]
     pub delay_before_return_html_ms: u64,
@@ -917,7 +925,7 @@ impl Default for CrawlerRunConfig {
             js_code_before_wait: Vec::new(),
             js_only: false,
             wait_for: None,
-            wait_until: WaitUntil::Load,
+            wait_until: WaitUntil::Default,
             delay_before_return_html_ms: 0,
             scan_full_page: false,
             scroll_delay_ms: default_scroll_delay(),
@@ -1256,6 +1264,8 @@ pub struct FetchRequest {
     pub recovery_scroll: bool,
     /// Briefly wait for visible text after an automatic shell upgrade.
     pub recovery_wait_for_text: bool,
+    /// Allow early capture only when an automatic recovery uses default text settings.
+    pub recovery_early_capture: bool,
     /// Wait for an empty content mount beside a loading image to be populated.
     pub recovery_loading_mount: bool,
     pub recovery_content_selector: Option<String>,
@@ -1314,6 +1324,7 @@ impl Default for FetchRequest {
             remove_overlay_elements: false,
             recovery_scroll: false,
             recovery_wait_for_text: false,
+            recovery_early_capture: false,
             recovery_loading_mount: false,
             recovery_content_selector: None,
             virtual_scroll: None,
@@ -1411,7 +1422,11 @@ impl FetchRequest {
             js_code_before_wait: cfg.js_code_before_wait.clone(),
             js_only: cfg.js_only,
             wait_for: cfg.wait_for.clone(),
-            wait_until: cfg.wait_until,
+            wait_until: if cfg.wait_until.is_default() {
+                WaitUntil::Load
+            } else {
+                cfg.wait_until
+            },
             delay_before_return_html: Duration::from_millis(cfg.delay_before_return_html_ms),
             scan_full_page: cfg.scan_full_page,
             scroll_delay: Duration::from_millis(cfg.scroll_delay_ms),
@@ -1420,6 +1435,7 @@ impl FetchRequest {
             remove_overlay_elements: cfg.remove_overlay_elements,
             recovery_scroll: false,
             recovery_wait_for_text: false,
+            recovery_early_capture: false,
             recovery_loading_mount: false,
             recovery_content_selector: None,
             virtual_scroll: cfg.virtual_scroll.clone(),
@@ -1560,6 +1576,28 @@ mod crawl_wire_tests {
             let bytes = serde_json::to_vec(&cfg).unwrap();
             let decoded: DeepCrawlConfig = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(decoded.score_threshold, score_threshold);
+        }
+    }
+
+    #[test]
+    fn default_wait_is_distinct_from_explicit_navigation_waits_after_queueing() {
+        let config: CrawlerRunConfig = serde_json::from_value(serde_json::json!({})).unwrap();
+        let serialized = serde_json::to_value(&config).unwrap();
+        assert!(serialized.get("wait_until").is_none());
+        assert_eq!(config.wait_until, WaitUntil::Default);
+        let request =
+            FetchRequest::from_run("https://example.test", &config, &BrowserConfig::default());
+        assert_eq!(request.wait_until, WaitUntil::Load);
+
+        for (value, wait) in [
+            ("load", WaitUntil::Load),
+            ("dom_content_loaded", WaitUntil::DomContentLoaded),
+            ("network_idle", WaitUntil::NetworkIdle),
+        ] {
+            let config: CrawlerRunConfig =
+                serde_json::from_value(serde_json::json!({"wait_until": value})).unwrap();
+            assert_eq!(config.wait_until, wait);
+            assert_eq!(serde_json::to_value(config).unwrap()["wait_until"], value);
         }
     }
 }

@@ -174,6 +174,7 @@ impl BrowserPool {
             ));
         }
         let sig = Self::signature(&req.browser);
+        let mut pool_wait = Some(crawl4rs_core::latency::Phase::start("browser_pool_wait"));
         let (slot, activity) = loop {
             let waiter = self.returned.notified();
             let mut inner = self.inner.lock().await;
@@ -208,8 +209,12 @@ impl BrowserPool {
                 let activity = self.occupy();
                 drop(inner);
                 drop(retired);
+                pool_wait.take().unwrap().complete(true);
                 *stage = "launch";
-                let session = self.factory.launch(&req.browser).await?;
+                let launch = crawl4rs_core::latency::Phase::start("browser_launch");
+                let session = self.factory.launch(&req.browser).await;
+                launch.complete(session.is_ok());
+                let session = session?;
                 let mut inner = self.inner.lock().await;
                 let id = inner.next_id;
                 inner.next_id += 1;
@@ -223,6 +228,9 @@ impl BrowserPool {
             drop(inner);
             waiter.await;
         };
+        if let Some(wait) = pool_wait {
+            wait.complete(true);
+        }
         let (id, mut session, hits, tier, session_id) = slot;
         *stage = "navigation";
         let mut request = req.clone();

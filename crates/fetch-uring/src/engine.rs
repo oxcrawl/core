@@ -79,18 +79,94 @@ fn unpack(ud: u64) -> (u32, u16, u8) {
 
 /// Admission lives with the shard, including after the awaiting caller is cancelled.
 struct Reply {
-    sender: oneshot::Sender<Result<(RingPage, OwnedSemaphorePermit), CrawlError>>,
+    sender: oneshot::Sender<WireReply>,
     _permit: OwnedSemaphorePermit,
+    timing: Option<WireTiming>,
+}
+
+struct WireReply {
+    result: Result<(RingPage, OwnedSemaphorePermit), CrawlError>,
+    timing: Option<(WireTiming, Instant)>,
 }
 
 impl Reply {
     fn send(self, value: Result<RingPage, CrawlError>) -> bool {
         self.sender
-            .send(value.map(|page| (page, self._permit)))
+            .send(WireReply {
+                result: value.map(|page| (page, self._permit)),
+                timing: self.timing.map(|timing| (timing, Instant::now())),
+            })
             .is_ok()
     }
     fn is_closed(&self) -> bool {
         self.sender.is_closed()
+    }
+}
+
+struct WireTiming {
+    submitted: Instant,
+    kind: &'static str,
+    connection: &'static str,
+    protocol: Option<&'static str>,
+    tcp_us: Option<u64>,
+    tls_started: Option<Instant>,
+    tls_us: Option<u64>,
+    request_started: Option<Instant>,
+    first_response: Option<Instant>,
+    response_complete: Option<Instant>,
+}
+
+impl WireTiming {
+    fn new(url: &Url) -> Option<Self> {
+        tracing::enabled!(tracing::Level::INFO).then(|| Self {
+            submitted: Instant::now(),
+            kind: match url.path() {
+                "/robots.txt" => "robots",
+                "/.well-known/tdmrep.json" => "tdm",
+                _ => "http",
+            },
+            connection: "unassigned",
+            protocol: None,
+            tcp_us: None,
+            tls_started: None,
+            tls_us: None,
+            request_started: None,
+            first_response: None,
+            response_complete: None,
+        })
+    }
+
+    fn request(&mut self, protocol: &'static str) {
+        self.protocol = Some(protocol);
+        self.request_started = Some(Instant::now());
+    }
+
+    fn record(self, reported_at: Instant, failure: Option<FailureCode>) {
+        let micros =
+            |start: Instant, end: Instant| end.saturating_duration_since(start).as_micros() as u64;
+        tracing::info!(
+            event = "http_wire_latency",
+            request_kind = self.kind,
+            connection = self.connection,
+            protocol = self.protocol,
+            tcp_us = self.tcp_us,
+            tls_us = self.tls_us,
+            before_request_us = self
+                .request_started
+                .map(|start| micros(self.submitted, start)),
+            first_response_us = self
+                .request_started
+                .zip(self.first_response)
+                .map(|(start, end)| micros(start, end)),
+            transfer_us = self
+                .first_response
+                .zip(self.response_complete)
+                .map(|(start, end)| micros(start, end)),
+            wire_elapsed_us = micros(self.submitted, reported_at),
+            success = failure.is_none(),
+            reason = failure.map(FailureCode::as_str),
+            "HTTP wire timing"
+        );
     }
 }
 
@@ -656,15 +732,17 @@ impl UringEngine {
                 .host_str()
                 .ok_or_else(|| CrawlError::InvalidUrl(current.clone()))?;
             let port = url.port_or_known_default().unwrap_or(80);
+            let dns = crawl4rs_core::latency::Phase::start("http_dns_lookup");
             let addrs = if req.public_only {
-                self.dns.resolve_public(host, port).await?
+                self.dns.resolve_public(host, port).await
             } else {
-                self.dns.resolve(host, port).await?
+                self.dns.resolve(host, port).await
             };
+            dns.complete(addrs.is_ok());
             // QUIC's current runtime-tokio transport is not an io_uring path.
             // HTTP/1.1 and HTTP/2 both stay on the ring, including policy round trips.
             let page = self
-                .roundtrip(&req, url, race_addrs(&addrs), deadline)
+                .roundtrip(&req, url, race_addrs(&addrs?), deadline)
                 .await?;
             if !req.follow_redirects {
                 return Ok(page);
@@ -761,19 +839,20 @@ impl UringEngine {
             .map(|remaining| tokio::time::Instant::now() + remaining);
         let deadline =
             approval_deadline.map_or(request_deadline, |until| until.min(request_deadline));
-        acquire_http_origin(req, &url, deadline)
-            .await
-            .map_err(|error| {
-                if error.failure_code() == FailureCode::OriginWaitDeadline
-                    && approval_deadline.is_some_and(|until| until <= request_deadline)
-                {
-                    CrawlError::PolicyDenied(
-                        "regional origin wait exceeds source approval deadline".into(),
-                    )
-                } else {
-                    error
-                }
-            })?;
+        let budget = crawl4rs_core::latency::Phase::start("http_origin_budget_wait");
+        let admission = acquire_http_origin(req, &url, deadline).await;
+        budget.complete(admission.is_ok());
+        admission.map_err(|error| {
+            if error.failure_code() == FailureCode::OriginWaitDeadline
+                && approval_deadline.is_some_and(|until| until <= request_deadline)
+            {
+                CrawlError::PolicyDenied(
+                    "regional origin wait exceeds source approval deadline".into(),
+                )
+            } else {
+                error
+            }
+        })?;
         // Signer RPCs use the same ring. Never hold a ring permit while awaiting a signer:
         // otherwise a full set of signed requests would deadlock its own signer RPCs.
         let _signing_permit = if req.signing.is_some() {
@@ -811,6 +890,7 @@ impl UringEngine {
         } else {
             deadline
         };
+        let timing = WireTiming::new(&url);
         let job = Job {
             body_prefix: req.body_prefix.clone(),
             identity_body_limit: req.identity_body_limit,
@@ -831,6 +911,7 @@ impl UringEngine {
             reply: Reply {
                 sender: tx,
                 _permit: permit,
+                timing,
             },
             coalesce: true,
             proxy_addr: match req.proxy.as_ref() {
@@ -850,9 +931,13 @@ impl UringEngine {
             // The job already belongs to the shard. Its timer still drains the inbox.
             tracing::warn!(%error, shard = idx, "io_uring shard notification failed");
         }
-        let (response, _permit) = rx
+        let WireReply { result, timing } = rx
             .await
-            .map_err(|_| CrawlError::fetch("uring reply dropped"))??;
+            .map_err(|_| CrawlError::fetch("uring reply dropped"))?;
+        if let Some((timing, at)) = timing {
+            timing.record(at, result.as_ref().err().map(CrawlError::failure_code));
+        }
+        let (response, _permit) = result?;
         response
             .into_page(deadline, read_only_method(&req.method))
             .await
@@ -1258,7 +1343,7 @@ fn dial_key(url: &Url) -> String {
     )
 }
 
-fn start_job(shard: &mut Shard, job: Job) -> io::Result<()> {
+fn start_job(shard: &mut Shard, mut job: Job) -> io::Result<()> {
     let mut parser = Http1::for_method(job.prefetch, &job.method, job.identity_body_limit);
     parser.allow_large_pdf = job.allow_large_pdf;
     let host_key = job_pool_key(&job);
@@ -1270,6 +1355,9 @@ fn start_job(shard: &mut Shard, job: Job) -> io::Result<()> {
     }
     let dkey = dial_key(&job.url);
     if let Some(mut pooled) = shard.pool.get_mut(&host_key).and_then(|v| v.pop()) {
+        if let Some(timing) = job.reply.timing.as_mut() {
+            timing.connection = "pooled";
+        }
         let slot = alloc_slot(shard);
         let conn = Conn {
             body_prefix: job.body_prefix.clone(),
@@ -1334,6 +1422,9 @@ fn start_job(shard: &mut Shard, job: Job) -> io::Result<()> {
         flush_h2_queue(shard, slot);
         pump_conn(shard, slot);
         return Ok(());
+    }
+    if let Some(timing) = job.reply.timing.as_mut() {
+        timing.connection = "new";
     }
     let Some(first) = job.addrs.first().copied() else {
         let _ = job.reply.send(Err(CrawlError::fetch("no address")));
@@ -1909,6 +2000,9 @@ fn on_connect(shard: &mut Shard, slot: u32, ud: u64) {
     let Some(conn) = shard.conns[slot as usize].as_mut() else {
         return;
     };
+    if let Some(timing) = conn.reply.as_mut().and_then(|reply| reply.timing.as_mut()) {
+        timing.tcp_us = Some(conn.started.elapsed().as_micros() as u64);
+    }
     let loser = if ud == conn.alt_ud {
         std::mem::swap(&mut conn.fd, &mut conn.alt_fd);
         pack(slot, conn.generation, OP_CONNECT)
@@ -1971,6 +2065,11 @@ fn after_tcp(shard: &mut Shard, slot: u32) {
                     tls.set_buffer_limit(Some(crawl4rs_core::MAX_BODY_BYTES + 128 * 1024));
                     conn.tls = Some(tls);
                     conn.phase = Phase::Tls;
+                    if let Some(timing) =
+                        conn.reply.as_mut().and_then(|reply| reply.timing.as_mut())
+                    {
+                        timing.tls_started = Some(Instant::now());
+                    }
                 }
                 Err(err) => {
                     fail(shard, slot, io::Error::other(err.to_string()));
@@ -2027,7 +2126,10 @@ fn h2_slot(shard: &Shard, host_key: &str, job: &Job) -> Option<u32> {
     })
 }
 
-fn attach_h2(shard: &mut Shard, slot: u32, job: Job) {
+fn attach_h2(shard: &mut Shard, slot: u32, mut job: Job) {
+    if let Some(timing) = job.reply.timing.as_mut() {
+        timing.connection = "shared_h2";
+    }
     let host_key = shard.conns[slot as usize]
         .as_ref()
         .unwrap()
@@ -2104,7 +2206,10 @@ fn open_h2_stream(
     if allow_large_pdf {
         conn.h2.as_mut().unwrap().enable_large_pdf(id);
     }
-    if let Some((reply, deadline)) = reply {
+    if let Some((mut reply, deadline)) = reply {
+        if let Some(timing) = reply.timing.as_mut() {
+            timing.request("h2");
+        }
         conn.h2_live.push(H2Live {
             id,
             url,
@@ -2238,6 +2343,9 @@ fn begin_request(conn: &mut Conn) -> Result<(), String> {
         );
     }
     let bytes = build_request(&conn.url, &conn.ua, &conn.extra, &conn.method, &conn.body);
+    if let Some(timing) = conn.reply.as_mut().and_then(|reply| reply.timing.as_mut()) {
+        timing.request("http1");
+    }
     queue_app(conn, &bytes)
 }
 
@@ -2611,6 +2719,15 @@ fn on_recv(shard: &mut Shard, slot: u32, n: usize, flags: u32) {
     };
     let phase = shard.conns[slot as usize].as_ref().unwrap().phase;
     if phase == Phase::Tls && handshake_done {
+        if let Some(timing) = shard.conns[slot as usize]
+            .as_mut()
+            .and_then(|conn| conn.reply.as_mut())
+            .and_then(|reply| reply.timing.as_mut())
+        {
+            timing.tls_us = timing
+                .tls_started
+                .map(|started| started.elapsed().as_micros() as u64);
+        }
         if maybe_ktls(shard, slot) {
             return;
         }
@@ -2732,6 +2849,9 @@ fn accept_plain(shard: &mut Shard, slot: u32, plain: &[u8]) {
         return;
     }
     let conn = shard.conns[slot as usize].as_mut().unwrap();
+    if let Some(timing) = conn.reply.as_mut().and_then(|reply| reply.timing.as_mut()) {
+        timing.first_response.get_or_insert_with(Instant::now);
+    }
     conn.http.push(plain);
     if let Some(error) = http1_gzip_error(conn) {
         fail(shard, slot, error);
@@ -2773,6 +2893,9 @@ fn accept_plain(shard: &mut Shard, slot: u32, plain: &[u8]) {
 
     let done = conn.http.done;
     if done {
+        if let Some(timing) = conn.reply.as_mut().and_then(|reply| reply.timing.as_mut()) {
+            timing.response_complete.get_or_insert_with(Instant::now);
+        }
         let pending = shard.conns[slot as usize].as_ref().is_some_and(|conn| {
             conn.send_on
                 || conn.out_off < conn.out_buf.len()
@@ -2799,6 +2922,12 @@ fn settle_h2(shard: &mut Shard, slot: u32, plain: &[u8]) {
         let h2 = conn.h2.as_mut().unwrap();
         let control = h2.push(plain);
         for live in &mut conn.h2_live {
+            if let Some(timing) = live.reply.timing.as_mut()
+                && timing.first_response.is_none()
+                && h2.has_response_head(live.id)
+            {
+                timing.first_response = Some(Instant::now());
+            }
             if live.body_prefix.is_some() {
                 if let Some(mut prefix) = h2.body_prefix(live.id) {
                     prefix.page.url = live.url.to_string();
@@ -2889,7 +3018,7 @@ fn take_h2_reply(
     slot: u32,
     stream: crate::h2::FinishedStream,
 ) -> Option<HeldReply> {
-    let Some((live, host)) = ({
+    let Some((mut live, host)) = ({
         let Some(conn) = shard.conns[slot as usize].as_mut() else {
             return None;
         };
@@ -2906,6 +3035,11 @@ fn take_h2_reply(
     };
     if let Some(count) = shard.host_inflight.get_mut(&host) {
         *count = count.saturating_sub(1);
+    }
+    if stream.error.is_none()
+        && let Some(timing) = live.reply.timing.as_mut()
+    {
+        timing.response_complete = Some(Instant::now());
     }
     let result = if live.deadline <= Instant::now() {
         Err(h2_request_deadline())
@@ -2954,8 +3088,11 @@ fn complete(shard: &mut Shard, slot: u32) {
         || conn.http.reusable(),
         |h2| h2.can_reuse() && !h2.truncated,
     );
-    let completed = conn.reply.take().map(|reply| {
+    let completed = conn.reply.take().map(|mut reply| {
         debug_assert!(conn.h2.is_none(), "HTTP/2 replies complete per stream");
+        if let Some(timing) = reply.timing.as_mut() {
+            timing.response_complete.get_or_insert_with(Instant::now);
+        }
         let headers = std::mem::take(&mut conn.http.headers);
         let set_cookies = crawl4rs_core::response_set_cookies(&headers);
         let page = RingPage {

@@ -10,8 +10,8 @@
 mod publisher;
 use crate::error::ControlError;
 use crate::frontier::{
-    Frontier, FrontierItem, HeldClaim, LEASE_MS, RateRow, claim_needs_refresh, classify_claims,
-    item_lane, partitions, take_token, unix_ms,
+    Frontier, FrontierItem, HeldClaim, LEASE_MS, RateRow, StoppedDelivery, claim_needs_refresh,
+    classify_claims, item_lane, partitions, take_token, unix_ms,
 };
 use crate::job::{
     AuditAnchorClaim, AuditCursor, CrawlEvent, CrawlHeader, CrawlListingScope, CrawlProgress,
@@ -293,6 +293,22 @@ fn decode_current_lease(
         return Err(ControlError::LeaseSuperseded);
     }
     Ok(lease)
+}
+
+async fn retire_lease(txn: &mut Transaction, item: &FrontierItem) -> Result<(), ControlError> {
+    let key = lease_key(item.shard, &item.id);
+    txn.delete(key.clone()).await.map_err(txn_error)?;
+    txn.delete(ack_key(&item.id)).await.map_err(txn_error)?;
+    // A retry may already have created a new queued index under the same id.
+    let index = frontier_index_key(&item.crawl_id, &item.id);
+    if let Some(bytes) = txn_get(txn, &index).await? {
+        let entry: FrontierRef =
+            serde_json::from_slice(&bytes).map_err(|err| ControlError::msg(err.to_string()))?;
+        if entry.key == key {
+            txn.delete(index).await.map_err(txn_error)?;
+        }
+    }
+    Ok(())
 }
 
 fn rps_milli_from_env() -> i64 {
@@ -1950,25 +1966,65 @@ impl Frontier for TikvStore {
     async fn ack_item(&self, item: &FrontierItem) -> Result<(), ControlError> {
         state_txn!(self, txn, {
             check_item_lease(&mut txn, item).await?;
-            let key = lease_key(item.shard, &item.id);
-            txn.delete(key.clone())
-                .await
-                .map_err(|err| ControlError::msg(err.to_string()))?;
-            txn.delete(ack_key(&item.id))
-                .await
-                .map_err(|err| ControlError::msg(err.to_string()))?;
-            // A retry may already have created a new queued index under the same id.
-            let index = frontier_index_key(&item.crawl_id, &item.id);
-            if let Some(bytes) = txn_get(&mut txn, &index).await? {
-                let entry: FrontierRef = serde_json::from_slice(&bytes)
-                    .map_err(|err| ControlError::msg(err.to_string()))?;
-                if entry.key == key {
-                    txn.delete(index)
-                        .await
-                        .map_err(|err| ControlError::msg(err.to_string()))?;
+            retire_lease(&mut txn, item).await
+        })
+    }
+
+    async fn finish_stopped(
+        &self,
+        item: &FrontierItem,
+        expire_before: Option<i64>,
+    ) -> Result<Option<StoppedDelivery>, ControlError> {
+        if item.lease_token.is_empty() {
+            return Err(ControlError::LeaseMissing);
+        }
+        let key = done_key(&item.crawl_id, &item.id);
+        let receipt = format!("stopped:{}", item.lease_token);
+        state_txn!(self, txn, false, {
+            match check_item_lease(&mut txn, item).await {
+                Ok(_) => {}
+                Err(ControlError::LeaseMissing)
+                    if txn_get(&mut txn, &key).await?.as_deref() == Some(receipt.as_bytes()) =>
+                {
+                    return Ok(Some(StoppedDelivery::AlreadyAcknowledged));
                 }
+                Err(error) => return Err(error),
             }
-            Ok(())
+            let mut outcome = StoppedDelivery::Acknowledged;
+            if let Some(mut row) = lock_crawl(&mut txn, &item.crawl_id).await?
+                && row.status != "purging"
+            {
+                if row.status == "running" {
+                    if row.created_at <= 0
+                        || expire_before.is_none_or(|before| row.created_at >= before)
+                    {
+                        return Err(ControlError::msg("crawl is still running"));
+                    }
+                    row.status = "failed".into();
+                    put_row(&mut txn, &row).await?;
+                    write_event(
+                        &mut txn,
+                        &item.crawl_id,
+                        &serde_json::json!({
+                            "kind": "failed",
+                            "error": "crawl exceeded its maximum age",
+                        }),
+                    )
+                    .await?;
+                    outcome = StoppedDelivery::Expired;
+                }
+                if txn_get(&mut txn, &key).await?.is_none() {
+                    let mut counters = load_counters(&mut txn, &item.crawl_id, &row).await?;
+                    if counters.remaining > 0 {
+                        counters.remaining -= 1;
+                    }
+                    put_counters(&mut txn, &item.crawl_id, &counters).await?;
+                }
+                // Older workers only check for presence of this completion key.
+                txn_put(&mut txn, &key, receipt.as_bytes()).await?;
+            }
+            retire_lease(&mut txn, item).await?;
+            Ok(Some(outcome))
         })
     }
 
@@ -2660,17 +2716,23 @@ async fn get_row(txn: &mut Transaction, id: &str) -> Result<Option<CrawlRow>, Co
 }
 
 /// Join the crawl header to the same conflict set as result and event writes.
+async fn lock_crawl(txn: &mut Transaction, id: &str) -> Result<Option<CrawlRow>, ControlError> {
+    txn.get_for_update(format!("c4/c/{id}"))
+        .await
+        .map_err(txn_read_error)?
+        .map(|bytes| {
+            serde_json::from_slice(&bytes).map_err(|err| ControlError::msg(err.to_string()))
+        })
+        .transpose()
+}
+
 async fn lock_crawl_for_result_write(
     txn: &mut Transaction,
     id: &str,
 ) -> Result<CrawlRow, ControlError> {
-    let bytes = txn
-        .get_for_update(format!("c4/c/{id}"))
-        .await
-        .map_err(txn_error)?
+    let row = lock_crawl(txn, id)
+        .await?
         .ok_or_else(|| ControlError::msg("missing crawl"))?;
-    let row: CrawlRow =
-        serde_json::from_slice(&bytes).map_err(|err| ControlError::msg(err.to_string()))?;
     if row.status == "purging" {
         return Err(ControlError::msg("crawl is being purged"));
     }
@@ -3177,7 +3239,9 @@ fn conflicted(err: &tikv_client::Error) -> bool {
 }
 
 fn txn_error(error: tikv_client::Error) -> ControlError {
-    if conflicted(&error) {
+    if matches!(error, tikv_client::Error::UndeterminedError(_)) {
+        ControlError::TiKvCommitUnknown
+    } else if conflicted(&error) {
         ControlError::TiKvRetryableConflict
     } else {
         ControlError::msg(error.to_string())
@@ -3351,6 +3415,148 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated local TiKV; uses OXCRAWL_TEST_TIKV_PD"]
+    async fn stopped_delivery_is_atomic_across_redelivery_and_lost_commit_reply()
+    -> Result<(), ControlError> {
+        let pd = std::env::var("OXCRAWL_TEST_TIKV_PD").expect("isolated TiKV required");
+        assert!(pd.starts_with("127.0.0.1:"));
+        let contract = crate::ClusterContract::new("ap-northeast-1".into(), 256).unwrap();
+        let first = TikvStore::connect_regional(&pd, contract.clone())
+            .await
+            .unwrap();
+        let second = TikvStore::connect_regional(&pd, contract).await.unwrap();
+        for cancelled in [false, true] {
+            let id = format!("ap-northeast-1~{}", uuid::Uuid::new_v4());
+            let host = format!("{}.example", uuid::Uuid::new_v4());
+            let mut seed = queued(&host, &uuid::Uuid::new_v4().to_string());
+            seed.shard = crate::partition_of(&host);
+            seed.crawl_id = id.clone();
+            seed.lane = "browser".into();
+            let header = CrawlHeader {
+                id: id.clone(),
+                tenant: seed.tenant.clone(),
+                status: "running".into(),
+                idempotency_key: None,
+                webhook_url: None,
+                payload_json: "{}".into(),
+                created_at: 0,
+                webhook_result: None,
+            };
+            first
+                .admit_queued(&header, 1, std::slice::from_ref(&seed))
+                .await
+                .unwrap();
+            let previous = first
+                .pull(&[seed.shard], "browser", 1)
+                .await
+                .unwrap()
+                .remove(0);
+            let created = first.get(&id).await.unwrap().unwrap().created_at;
+            assert!(
+                first
+                    .finish_stopped(&previous, Some(created))
+                    .await
+                    .is_err()
+            );
+            assert_eq!(first.progress(&id).await.unwrap().unwrap().remaining, 1);
+
+            // Model a dead worker and force its lease past expiry without waiting
+            // for the full reclaim interval. Both workers use the real TiKV API.
+            let key = lease_key(seed.shard, &seed.id);
+            state_txn!(&first, txn, {
+                let mut lease = check_item_lease(&mut txn, &previous).await?;
+                lease.at_ms = unix_ms() - LEASE_MS;
+                txn_put(&mut txn, &key, &serde_json::to_vec(&lease).unwrap()).await
+            })?;
+            let next = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    if let Some(item) = second
+                        .pull(&[seed.shard], "browser", 1)
+                        .await
+                        .unwrap()
+                        .pop()
+                    {
+                        break item;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(next.redelivered, 1);
+            assert!(matches!(
+                first.finish_stopped(&previous, Some(created + 1)).await,
+                Err(ControlError::LeaseSuperseded)
+            ));
+            assert!(
+                crate::with_item_lease(
+                    previous.clone(),
+                    first.append_page_once(&id, &seed.id, &serde_json::json!({}))
+                )
+                .await
+                .is_err()
+            );
+            if cancelled {
+                first.set_status(&id, "cancelled").await.unwrap();
+            }
+            let expected = if cancelled {
+                StoppedDelivery::Acknowledged
+            } else {
+                StoppedDelivery::Expired
+            };
+            assert_eq!(
+                second
+                    .finish_stopped(&next, Some(created + 1))
+                    .await
+                    .unwrap(),
+                Some(expected)
+            );
+
+            // Replay after the caller lost the commit reply. Completion and the
+            // failure event are durable and an older token cannot reuse the receipt.
+            assert_eq!(
+                first
+                    .finish_stopped(&next, Some(created + 1))
+                    .await
+                    .unwrap(),
+                Some(StoppedDelivery::AlreadyAcknowledged)
+            );
+            assert!(matches!(
+                first.finish_stopped(&previous, Some(created + 1)).await,
+                Err(ControlError::LeaseMissing)
+            ));
+            let status = if cancelled { "cancelled" } else { "failed" };
+            assert_eq!(first.get(&id).await.unwrap().unwrap().status, status);
+            assert_eq!(first.progress(&id).await.unwrap().unwrap().remaining, 0);
+            assert_eq!(
+                first
+                    .events_after(&id, 0)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .filter(|event| event.kind == "failed")
+                    .count(),
+                usize::from(!cancelled)
+            );
+            assert!(
+                second
+                    .pull(&[seed.shard], "browser", 1)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            first.delete_crawl(&id).await.unwrap();
+        }
+        // This disposable fixture also runs the legacy-cluster tests.
+        let mut txn = first.client.begin_optimistic().await.unwrap();
+        txn.delete(crate::cluster::CLUSTER_KEY.to_string())
+            .await
+            .unwrap();
+        txn.commit().await.unwrap();
+        Ok(())
     }
 
     #[test]
