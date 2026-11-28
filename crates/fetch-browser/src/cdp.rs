@@ -10,7 +10,7 @@ use crawl4rs_core::{
 use crawl4rs_core::{NetworkLease, SharedNetworkPolicy};
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use serde_json::{Value, json};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -216,9 +216,51 @@ struct NavigationReadiness {
     load: bool,
     loader: Option<String>,
     network_idle: bool,
+    saw_data_request: bool,
+    pending_content_requests: HashSet<String>,
 }
 
 impl NavigationReadiness {
+    fn note_recovery_request(
+        &mut self,
+        method: &str,
+        params: &Value,
+        main_frame: Option<&str>,
+        page_url: &str,
+    ) {
+        let Some(id) = params["requestId"].as_str() else {
+            return;
+        };
+        match method {
+            "Network.loadingFinished" | "Network.loadingFailed" => {
+                self.pending_content_requests.remove(id);
+            }
+            "Network.requestWillBeSent" => {
+                // A redirect reuses the network ID. Reclassify each hop.
+                self.pending_content_requests.remove(id);
+                let kind = params["type"].as_str();
+                let data = matches!(kind, Some("Fetch" | "XHR"));
+                let renderer = self.saw_data_request && kind == Some("Script");
+                if main_frame.is_some()
+                    && params["frameId"].as_str() == main_frame
+                    && self.loader.is_some()
+                    && params["loaderId"].as_str() == self.loader.as_deref()
+                    && (data || renderer)
+                    && self.pending_content_requests.len() < 128
+                    && let Some(url) = params["request"]["url"].as_str()
+                    && crawl4rs_core::origin(url)
+                        .ok()
+                        .zip(crawl4rs_core::origin(page_url).ok())
+                        .is_some_and(|(resource, document)| resource == document)
+                {
+                    self.saw_data_request |= data;
+                    self.pending_content_requests.insert(id.to_owned());
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn ready(&self, until: crawl4rs_core::WaitUntil) -> bool {
         match until {
             crawl4rs_core::WaitUntil::DomContentLoaded => self.dom,
@@ -450,6 +492,19 @@ const RECOVERY_CONTENT_READY: &str = r#"(() => {
     for (let index = 0; index < Math.min(32, regions.length) && visited < 2048; index++) {
         const root = regions[index];
         if (!root || root.closest(skip) || getComputedStyle(root).display === 'none') continue;
+        if (main.length) {
+            // A documentation shell can render its index and heading before filling
+            // the single article. Wait for text inside that visible mount first.
+            const articles = root.querySelectorAll('article, [role="article" i]');
+            const article = articles.length === 1 ? articles[0] : null;
+            if (article && !article.closest(skip)
+                && article.checkVisibility?.({checkOpacity: true, checkVisibilityCSS: true}) !== false) {
+                count = 0;
+                visit(article, article, 0);
+                if (count >= 80) return true;
+                if (count === 0) continue;
+            }
+        }
         count = 0;
         visit(root, root, 0);
         if (count >= 80) return true;
@@ -846,6 +901,14 @@ impl CdpSession {
         if value.get("sessionId").and_then(Value::as_str) == Some(self.session_id.as_str()) {
             self.readiness
                 .note(method, &value["params"], self.main_frame.as_deref());
+            if self.socket.prioritize_content {
+                self.readiness.note_recovery_request(
+                    method,
+                    &value["params"],
+                    self.main_frame.as_deref(),
+                    &self.final_url,
+                );
+            }
         }
         if method == "Network.requestWillBeSent"
             || method == "Network.responseReceived"
@@ -1082,6 +1145,7 @@ impl CdpSession {
             .unwrap_or_default()
             .saturating_sub(Duration::from_millis(500));
         let end = now + available.min(Duration::from_secs(if loading_mount { 12 } else { 6 }));
+        let content_end = now + available.min(Duration::from_secs(18));
         // Hydration can be scheduled by a local timer after the last network
         // request completed. Give the DOM a short grace period before using
         // network activity to decide whether to keep waiting.
@@ -1091,7 +1155,22 @@ impl CdpSession {
         {
             return Ok(());
         }
-        while let Some(remaining) = end.checked_duration_since(tokio::time::Instant::now()) {
+        let mut extended = false;
+        loop {
+            let now = tokio::time::Instant::now();
+            let content_active = !self.readiness.pending_content_requests.is_empty();
+            let deadline = if now >= end && (content_active || extended) {
+                // Same-origin data and scripts it triggers can be queued by the
+                // publisher's request spacing. Poll the DOM after they complete.
+                extended = true;
+                content_end
+            } else {
+                end
+            };
+            let remaining = deadline.saturating_duration_since(now);
+            if remaining.is_zero() {
+                break;
+            }
             // Includes requests paused for origin admission and authorized requests on the wire.
             let busy = !self.socket.rx.is_empty()
                 || self.socket.tasks.iter().any(|task| !task.is_finished())
@@ -1099,7 +1178,7 @@ impl CdpSession {
             let ready = self
                 .wait_for_expression(expression, remaining.min(Duration::from_millis(400)))
                 .await?;
-            if ready || !busy {
+            if ready || (!content_active && (!busy || extended)) {
                 break;
             }
         }
@@ -1436,9 +1515,16 @@ impl<T> CdpWire for T where
 {
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResourcePriority {
+    Normal,
+    High,
+    Urgent,
+}
+
 struct ResourceGate {
     permit: Semaphore,
-    preferred: AtomicUsize,
+    waiting: [AtomicUsize; 3],
     changed: Notify,
 }
 
@@ -1446,40 +1532,46 @@ impl ResourceGate {
     fn new() -> Self {
         Self {
             permit: Semaphore::new(1),
-            preferred: AtomicUsize::new(0),
+            waiting: Default::default(),
             changed: Notify::new(),
         }
     }
 
-    fn prioritize(self: &Arc<Self>) -> ResourcePriority {
-        self.preferred.fetch_add(1, Ordering::AcqRel);
-        ResourcePriority(self.clone())
+    fn prioritize(self: &Arc<Self>, priority: ResourcePriority) -> ResourcePriorityTicket {
+        self.waiting[priority as usize].fetch_add(1, Ordering::AcqRel);
+        ResourcePriorityTicket(self.clone(), priority)
     }
 
-    async fn acquire(&self, preferred: bool) -> SemaphorePermit<'_> {
+    fn higher_priority_waiting(&self, priority: ResourcePriority) -> bool {
+        self.waiting[priority as usize + 1..]
+            .iter()
+            .any(|waiting| waiting.load(Ordering::Acquire) > 0)
+    }
+
+    async fn acquire(&self, priority: ResourcePriority) -> SemaphorePermit<'_> {
         loop {
             let permit = self
                 .permit
                 .acquire()
                 .await
                 .expect("resource gate is never closed");
-            if preferred || self.preferred.load(Ordering::Acquire) == 0 {
+            if !self.higher_priority_waiting(priority) {
                 return permit;
             }
             drop(permit);
             let changed = self.changed.notified();
-            if self.preferred.load(Ordering::Acquire) != 0 {
+            if self.higher_priority_waiting(priority) {
                 changed.await;
             }
         }
     }
 }
 
-struct ResourcePriority(Arc<ResourceGate>);
+struct ResourcePriorityTicket(Arc<ResourceGate>, ResourcePriority);
 
-impl Drop for ResourcePriority {
+impl Drop for ResourcePriorityTicket {
     fn drop(&mut self) {
-        if self.0.preferred.fetch_sub(1, Ordering::AcqRel) == 1 {
+        if self.0.waiting[self.1 as usize].fetch_sub(1, Ordering::AcqRel) == 1 {
             self.0.changed.notify_waiters();
         }
     }
@@ -1488,6 +1580,7 @@ impl Drop for ResourcePriority {
 struct PolicySocket {
     primary_session: Option<String>,
     text_mode: bool,
+    browser_manifests: VecDeque<(String, String)>,
     prioritize_content: bool,
     page_deadline: Option<tokio::time::Instant>,
     signing: Option<crawl4rs_core::request_signing::SigningContext>,
@@ -1560,6 +1653,7 @@ impl PolicySocket {
         Self {
             primary_session: None,
             text_mode: false,
+            browser_manifests: VecDeque::new(),
             prioritize_content: false,
             page_deadline: None,
             signing: None,
@@ -1729,6 +1823,18 @@ async fn read_cdp(socket: &mut PolicySocket) -> Result<Value, CrawlError> {
         let method = value["method"].as_str().unwrap_or("");
         let session = value["sessionId"].as_str().unwrap_or("").to_string();
         let p = &value["params"];
+        if socket.text_mode
+            && method == "Network.requestWillBeSent"
+            && p["type"].as_str() == Some("Manifest")
+            && let Some(id) = p["requestId"].as_str()
+        {
+            if socket.browser_manifests.len() == 32 {
+                socket.browser_manifests.pop_front();
+            }
+            socket
+                .browser_manifests
+                .push_back((session.clone(), id.to_owned()));
+        }
         if method == "Page.frameAttached" {
             if let Some(frame) = p["frameId"].as_str() {
                 if socket.billing_child_frames.len() >= 128 {
@@ -1870,24 +1976,42 @@ async fn read_cdp(socket: &mut PolicySocket) -> Result<Value, CrawlError> {
             let request = p["requestId"].as_str().unwrap_or("").to_string();
             let network = p["networkId"].as_str().unwrap_or(&request).to_string();
             let url = p["request"]["url"].as_str().unwrap_or("").to_string();
+            let resource_type = p["resourceType"].as_str();
             if socket.text_mode
                 && p.get("responseStatusCode").is_none()
                 && p.get("responseErrorReason").is_none()
-                && omitted_media(p["resourceType"].as_str(), &url)
             {
-                socket
-                    .command(
-                        &session,
-                        "Fetch.failRequest",
-                        json!({"requestId":request,"errorReason":"BlockedByClient"}),
-                    )
-                    .await?;
-                if socket.denied.len() < 128 {
+                // Chromium sometimes reports a browser-managed manifest as Other in Fetch.
+                let manifest = if resource_type == Some("Other")
+                    && let Some(id) = p["networkId"].as_str()
+                    && let Some(index) = socket
+                        .browser_manifests
+                        .iter()
+                        .position(|(owner, request)| owner == &session && request == id)
+                {
+                    socket.browser_manifests.remove(index);
+                    true
+                } else {
+                    resource_type == Some("Manifest")
+                };
+                if manifest || omitted_text_resource(resource_type, &url) {
                     socket
-                        .denied
-                        .push(json!({"type":"media_not_requested","url":url}));
+                        .command(
+                            &session,
+                            "Fetch.failRequest",
+                            json!({"requestId":request,"errorReason":"BlockedByClient"}),
+                        )
+                        .await?;
+                    if socket.denied.len() < 128 {
+                        let kind = if manifest {
+                            "manifest_not_requested"
+                        } else {
+                            "media_not_requested"
+                        };
+                        socket.denied.push(json!({"type":kind,"url":url}));
+                    }
+                    continue;
                 }
-                continue;
             }
             let Some(policy) = socket.policy.clone() else {
                 return Err(CrawlError::Other("unguarded browser request".into()));
@@ -2045,7 +2169,6 @@ async fn read_cdp(socket: &mut PolicySocket) -> Result<Value, CrawlError> {
                             .map(str::to_string)
                     })
                     .flatten();
-                let resource_type = p["resourceType"].as_str();
                 let subresource = resource_type.is_some_and(optional_resource);
                 let billing_resource = subresource
                     || socket.session_parents.contains_key(&session)
@@ -2062,13 +2185,17 @@ async fn read_cdp(socket: &mut PolicySocket) -> Result<Value, CrawlError> {
                 let resource_gate = subresource.then(|| socket.resource_gate(&url)).flatten();
                 let signing = socket.signing.clone();
                 let wire_request = p["request"].clone();
-                let priority = if socket.prioritize_content
-                    && content_resource_priority(
+                let priority = if socket.prioritize_content {
+                    content_resource_priority(
                         resource_type,
                         wire_request["initialPriority"].as_str(),
-                    ) {
+                    )
+                } else {
+                    ResourcePriority::Normal
+                };
+                let ticket = if priority != ResourcePriority::Normal {
                     // Register before spawning so an already queued request can yield.
-                    resource_gate.as_ref().map(ResourceGate::prioritize)
+                    resource_gate.as_ref().map(|gate| gate.prioritize(priority))
                 } else {
                     None
                 };
@@ -2086,11 +2213,11 @@ async fn read_cdp(socket: &mut PolicySocket) -> Result<Value, CrawlError> {
                         // only one optional request at a time. Document requests
                         // enter the shared policy directly.
                         let _slot = if let Some(gate) = &resource_gate {
-                            Some(gate.acquire(priority.is_some()).await)
+                            Some(gate.acquire(priority).await)
                         } else {
                             None
                         };
-                        drop(priority);
+                        drop(ticket);
                         let lease = policy.0.before(&url).await?;
                         let headers = if let Some(signing) = signing {
                             let has_body = wire_request["hasPostData"].as_bool() == Some(true)
@@ -2388,8 +2515,8 @@ async fn read_cdp(socket: &mut PolicySocket) -> Result<Value, CrawlError> {
     }
 }
 
-fn omitted_media(kind: Option<&str>, address: &str) -> bool {
-    if matches!(kind, Some("Image" | "Media" | "Font")) {
+fn omitted_text_resource(kind: Option<&str>, address: &str) -> bool {
+    if matches!(kind, Some("Image" | "Media" | "Font" | "Manifest")) {
         return true;
     }
     if !matches!(kind, Some("Fetch" | "XHR" | "Other")) || address.len() > 8192 {
@@ -2406,11 +2533,17 @@ fn omitted_media(kind: Option<&str>, address: &str) -> bool {
     })
 }
 
-fn content_resource_priority(kind: Option<&str>, initial_priority: Option<&str>) -> bool {
+fn content_resource_priority(
+    kind: Option<&str>,
+    initial_priority: Option<&str>,
+) -> ResourcePriority {
     match initial_priority {
-        Some("High" | "VeryHigh") => true,
-        Some("Low" | "VeryLow") => false,
-        _ => matches!(kind, Some("Script" | "Stylesheet" | "XHR" | "Fetch")),
+        Some("VeryHigh") => ResourcePriority::Urgent,
+        Some("Low" | "VeryLow") => ResourcePriority::Normal,
+        _ if matches!(kind, Some("XHR" | "Fetch")) => ResourcePriority::Urgent,
+        Some("High") => ResourcePriority::High,
+        _ if matches!(kind, Some("Script" | "Stylesheet")) => ResourcePriority::High,
+        _ => ResourcePriority::Normal,
     }
 }
 
@@ -2529,6 +2662,40 @@ mod tests {
     use super::*;
     use crate::pool::BrowserPool;
     use std::sync::Arc;
+
+    #[test]
+    fn recovery_tracks_same_origin_data_from_the_active_main_document() {
+        let mut state = NavigationReadiness {
+            loader: Some("current".into()),
+            ..Default::default()
+        };
+        let page = "https://example.com/report";
+        let event = |frame, loader, kind, url| {
+            json!({
+                "requestId": "one", "frameId": frame, "loaderId": loader,
+                "type": kind, "request": {"url": url}
+            })
+        };
+        for request in [
+            event("child", "current", "Fetch", page),
+            event("main", "old", "Fetch", page),
+            event("main", "current", "Script", page),
+            event("main", "current", "XHR", "https://other.example/api"),
+        ] {
+            state.note_recovery_request("Network.requestWillBeSent", &request, Some("main"), page);
+            assert!(state.pending_content_requests.is_empty());
+        }
+        let request = event("main", "current", "Fetch", "https://example.com/api");
+        state.note_recovery_request("Network.requestWillBeSent", &request, Some("main"), page);
+        assert_eq!(state.pending_content_requests.len(), 1);
+        state.note_recovery_request("Network.loadingFinished", &request, Some("main"), page);
+        assert!(state.pending_content_requests.is_empty());
+        let script = event("main", "current", "Script", "https://example.com/render.js");
+        state.note_recovery_request("Network.requestWillBeSent", &script, Some("main"), page);
+        assert_eq!(state.pending_content_requests.len(), 1);
+        state.note_recovery_request("Network.loadingFailed", &script, Some("main"), page);
+        assert!(state.pending_content_requests.is_empty());
+    }
 
     #[test]
     fn document_readiness_distinguishes_dom_load_and_frame_events() {
@@ -3051,42 +3218,86 @@ mod policy_tests {
     }
 
     #[test]
+    fn text_mode_omits_browser_manifests_but_not_application_manifest_fetches() {
+        assert!(omitted_text_resource(
+            Some("Manifest"),
+            "https://example.test/app.webmanifest"
+        ));
+        assert!(!omitted_text_resource(
+            Some("Fetch"),
+            "https://example.test/app.webmanifest"
+        ));
+    }
+
+    #[test]
     fn text_mode_identifies_explicit_media_fetches_only() {
-        assert!(omitted_media(
+        assert!(omitted_text_resource(
             Some("Fetch"),
             "https://example.test/v?mime=video%2Fmp4"
         ));
-        assert!(omitted_media(
+        assert!(omitted_text_resource(
             Some("XHR"),
             "https://example.test/v?MIME=Audio%2Fwebm"
         ));
-        assert!(!omitted_media(
+        assert!(!omitted_text_resource(
             Some("Script"),
             "https://example.test/v?mime=video%2Fmp4"
         ));
-        assert!(!omitted_media(
+        assert!(!omitted_text_resource(
             Some("Document"),
             "https://example.test/v?mime=image%2Fpng"
         ));
-        assert!(!omitted_media(
+        assert!(!omitted_text_resource(
             Some("Fetch"),
             "https://example.test/v?mime=application%2Fjson"
         ));
-        assert!(!omitted_media(Some("XHR"), "https://example.test/video"));
+        assert!(!omitted_text_resource(
+            Some("XHR"),
+            "https://example.test/video"
+        ));
     }
 
     #[tokio::test]
-    async fn text_mode_blocks_media_before_policy_authorization() {
+    async fn text_mode_blocks_media_and_manifests_before_policy_authorization() {
         let (mut socket, mut server) = fixture(false).await;
         socket.text_mode = true;
         let read = tokio::spawn(async move {
+            assert_eq!(
+                read_cdp(&mut socket).await?["method"],
+                "Network.requestWillBeSent"
+            );
             let value = read_cdp(&mut socket).await?;
-            Ok::<_, CrawlError>((value, socket.leases.len(), socket.tasks.len()))
+            Ok::<_, CrawlError>((
+                value,
+                socket.leases.len(),
+                socket.tasks.len(),
+                std::mem::take(&mut socket.denied),
+            ))
         });
-        for kind in ["Image", "Fetch", "XHR"] {
+        server
+            .send(Message::Text(
+                json!({
+                    "method":"Network.requestWillBeSent","sessionId":"main",
+                    "params":{"type":"Manifest","requestId":"browser-manifest"}
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        for (kind, url) in [
+            ("Image", "https://example.test/cover.png"),
+            ("Manifest", "https://example.test/app.webmanifest"),
+            ("Other", "https://example.test/second.webmanifest"),
+            ("Fetch", "https://example.test/v?mime=video%2Fmp4"),
+            ("XHR", "https://example.test/v?mime=video%2Fmp4"),
+        ] {
             let mut event = paused(kind);
             event["params"]["resourceType"] = json!(kind);
-            event["params"]["request"]["url"] = json!("https://example.test/v?mime=video%2Fmp4");
+            event["params"]["request"]["url"] = json!(url);
+            if kind == "Other" {
+                event["params"]["networkId"] = json!("browser-manifest");
+            }
             server
                 .send(Message::Text(event.to_string().into()))
                 .await
@@ -3097,9 +3308,11 @@ mod policy_tests {
             .send(Message::Text(json!({"method":"done"}).to_string().into()))
             .await
             .unwrap();
-        let (event, leases, tasks) = read.await.unwrap().unwrap();
+        let (event, leases, tasks, omitted) = read.await.unwrap().unwrap();
         assert_eq!(event["method"], "done");
         assert_eq!((leases, tasks), (0, 0));
+        assert_eq!(omitted[1]["type"], "manifest_not_requested");
+        assert_eq!(omitted[2]["type"], "manifest_not_requested");
     }
 
     #[tokio::test]
@@ -3834,7 +4047,7 @@ mod policy_tests {
         let (mut socket, mut server) = fixture(false).await;
         socket.prioritize_content = true;
         let gate = socket.resource_gate("https://example.com/blocked").unwrap();
-        let held = gate.acquire(false).await;
+        let held = gate.acquire(ResourcePriority::Normal).await;
         let (queued, ready) = tokio::sync::oneshot::channel();
         let read = tokio::spawn(async move {
             assert_eq!(read_cdp(&mut socket).await.unwrap()["method"], "queued");
@@ -3845,9 +4058,14 @@ mod policy_tests {
                 }
             }
         });
-        for (id, priority) in [("preload", "Low"), ("render", "High")] {
+        for (id, kind, priority) in [
+            ("preload", "Script", "Low"),
+            ("render", "Script", "High"),
+            ("style", "Stylesheet", "VeryHigh"),
+            ("data", "Fetch", "High"),
+        ] {
             let mut event = paused(id);
-            event["params"]["resourceType"] = json!("Script");
+            event["params"]["resourceType"] = json!(kind);
             event["params"]["request"]["initialPriority"] = json!(priority);
             server
                 .send(Message::Text(event.to_string().into()))
@@ -3861,10 +4079,10 @@ mod policy_tests {
             .unwrap();
         ready.await.unwrap();
         drop(held);
-        let first = command(&mut server).await;
-        assert_eq!(first["params"]["requestId"], "render");
-        server.send(Message::Text(json!({"method":"Network.loadingFinished","sessionId":"main","params":{"requestId":"render"}}).to_string().into())).await.unwrap();
-        assert_eq!(command(&mut server).await["params"]["requestId"], "preload");
+        for id in ["style", "data", "render", "preload"] {
+            assert_eq!(command(&mut server).await["params"]["requestId"], id);
+            server.send(Message::Text(json!({"method":"Network.loadingFinished","sessionId":"main","params":{"requestId":id}}).to_string().into())).await.unwrap();
+        }
         server
             .send(Message::Text(json!({"method":"done"}).to_string().into()))
             .await
