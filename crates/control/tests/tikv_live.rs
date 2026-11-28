@@ -107,6 +107,12 @@ async fn regional_discovery_deduplicates_query_variants_across_workers() {
     assert!(urls.contains(&distinct[0].url));
     assert!(urls.contains(&left[1].url) || urls.contains(&right[0].url));
     first.delete_crawl(&id).await.unwrap();
+
+    // The isolated fixture is shared with tests of pre-contract clusters.
+    let client = tikv_client::TransactionClient::new(vec![pd]).await.unwrap();
+    let mut txn = client.begin_optimistic().await.unwrap();
+    txn.delete("c4/config/cluster".to_string()).await.unwrap();
+    txn.commit().await.unwrap();
 }
 
 #[tokio::test]
