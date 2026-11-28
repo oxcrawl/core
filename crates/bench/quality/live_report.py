@@ -377,44 +377,44 @@ def analyze(manifest, folder, pilot=False):
 
 def markdown(report):
     def rate(value):
-        return "待测" if value is None else f"{value:.2f}%"
+        return "Pending" if value is None else f"{value:.2f}%"
 
     sites = report["robots_sites"]
     lines = [
-        f"# {report['sites']:,} 站配对抓取结果",
+        f"# {report['sites']:,} sites in the paired crawl benchmark",
         "",
-        f"已完成 {report['completed_cells']:,} / {report['planned_cells']:,} 次采集。明确 robots 拒绝涉及 {sites['union_confirmed']:,} 个不同站点，其中两版都确认 {sites['both_confirmed']:,} 个。配对保护触发于 {sites['paired_protection_observed']:,} 个站点。",
+        f"Completed {report['completed_cells']:,} of {report['planned_cells']:,} crawl attempts. At least one version confirmed a robots.txt denial on {sites['union_confirmed']:,} unique sites, and both versions confirmed a denial on {sites['both_confirmed']:,}. Paired protection was triggered on {sites['paired_protection_observed']:,} sites.",
         "",
-        "| 模式 | 可比较站数 | 基线成功率 | 候选成功率 | 差值（百分点） | 配对 95% 区间（百分点） |",
+        "| Mode | Eligible sites | Baseline success rate | Candidate success rate | Difference (pp) | Paired 95% interval (pp) |",
         "|---|---:|---:|---:|---:|---:|",
     ]
     for mode in ("auto", "http"):
         lane = report["modes"][mode]
         delta = lane["delta_pp"]
-        diff = "待测" if delta is None else f"{delta:+.2f}"
+        diff = "Pending" if delta is None else f"{delta:+.2f}"
         ci = lane["paired_95ci_pp"]
-        interval = "待测" if ci is None else f"{ci[0]:+.2f} 至 {ci[1]:+.2f}"
+        interval = "Pending" if ci is None else f"{ci[0]:+.2f} to {ci[1]:+.2f}"
         lines.append(
             f"| {mode.upper()} | {lane['eligible_completed_pairs']:,} | {rate(lane['baseline']['common_eligible_success_pct'])} | {rate(lane['candidate']['common_eligible_success_pct'])} | {diff} | {interval} |"
         )
     lines.extend(
         [
             "",
-            "表内采用两版共同完成的站点，排除任一版确认 robots 拒绝或触发配对保护的站点。",
+            "The table covers sites completed by both versions and excludes any site with a confirmed robots.txt denial or paired protection from either version.",
             "",
-            "## 全部已配对站点与全样本进度",
+            "## All completed pairs and full-sample progress",
             "",
         ]
     )
     for mode, lane in report["modes"].items():
         lines.append(
-            f"- {mode.upper()} 全部已配对 {lane['all_completed_pairs']:,} 站（含拒绝），"
-            f"基线成功率 {rate(lane['baseline']['all_paired_success_pct'])}，"
-            f"候选成功率 {rate(lane['candidate']['all_paired_success_pct'])}。"
-            f"其中交付非空完整正文的基线为 {lane['baseline']['all_paired_full_body_deliveries']:,} 站"
-            f"（{rate(lane['baseline']['all_paired_full_body_pct'])}），"
-            f"候选为 {lane['candidate']['all_paired_full_body_deliveries']:,} 站"
-            f"（{rate(lane['candidate']['all_paired_full_body_pct'])}）。"
+            f"- {mode.upper()} had {lane['all_completed_pairs']:,} completed pairs, including denials. "
+            f"The baseline success rate was {rate(lane['baseline']['all_paired_success_pct'])} "
+            f"and the candidate success rate was {rate(lane['candidate']['all_paired_success_pct'])}. "
+            f"The baseline delivered a complete nonempty body for {lane['baseline']['all_paired_full_body_deliveries']:,} sites "
+            f"({rate(lane['baseline']['all_paired_full_body_pct'])}), "
+            f"and the candidate did so for {lane['candidate']['all_paired_full_body_deliveries']:,} sites "
+            f"({rate(lane['candidate']['all_paired_full_body_pct'])})."
         )
     auto = report["modes"]["auto"]
     for mode, lane in report["modes"].items():
@@ -422,21 +422,21 @@ def markdown(report):
         difference = latency["median_candidate_minus_baseline_ms"]
         if difference is not None:
             lines.append(
-                f"- {mode.upper()} 两版均成功且符合配对条件的 {latency['pairs']:,} 站中，"
-                f"候选更快 {latency['candidate_faster']:,} 站，基线更快 {latency['baseline_faster']:,} 站，"
-                f"两版相同 {latency['equal']:,} 站。逐站耗时差（候选减基线）的中位数为 {difference:+g} 毫秒。"
+                f"- {mode.upper()} had {latency['pairs']:,} eligible sites where both versions succeeded. "
+                f"The candidate was faster on {latency['candidate_faster']:,} sites, the baseline on {latency['baseline_faster']:,}, "
+                f"and {latency['equal']:,} were tied. The median per-site latency difference (candidate minus baseline) was {difference:+g} ms."
             )
-    for key, label in (("baseline", "基线"), ("candidate", "候选")):
+    for key, label in (("baseline", "Baseline"), ("candidate", "Candidate")):
         lane = auto[key]
         lines.append(
-            f"- {label}成功 {lane['outcomes'].get('success', 0):,} 站，全样本成功率 {rate(lane['full_sample_success_pct'])}，待测 {lane['pending']:,} 站。"
+            f"- {label} succeeded on {lane['outcomes'].get('success', 0):,} sites, for a full-sample success rate of {rate(lane['full_sample_success_pct'])}. {lane['pending']:,} sites are pending."
         )
     lines.extend(
         [
             "",
-            "## 候选版 Auto 剩余失败",
+            "## Remaining candidate failures in Auto mode",
             "",
-            "| 阶段或类别 | 原因 | 站数 |",
+            "| Stage or category | Cause | Sites |",
             "|---|---|---:|",
         ]
     )

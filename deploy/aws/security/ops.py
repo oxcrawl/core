@@ -119,7 +119,7 @@ def initialize():
             raise RuntimeError("service baseline drift")
         save(name+"-service-before.json",service)
         save(name+"-task-before.json",aws("ecs","describe-task-definition","--task-definition",service["taskDefinition"]))
-    save("plan.json",{"approval":"User: 直接部署并推送", "account":ACCOUNT,"region":REGION,
+    save("plan.json",{"approval":"User: Deploy and push directly", "account":ACCOUNT,"region":REGION,
         "mode":"migration with existing 60 owned findings; mandatory capabilities still required",
         "source_instance":SOURCE_INSTANCE,"signer_compute":"one dedicated c7i-flex.large, encrypted 32GiB gp3, IMDSv2 hop 1, no inbound SSH",
         "transport":"dedicated host TLS on 443 with pinned private CA; loopback broker; source PD/TiKV only through mutual TLS on 9444/9445 restricted to signer private IP",

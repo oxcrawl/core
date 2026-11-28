@@ -1,38 +1,54 @@
-oxcrawl 实时爬取请求身份协议 v1
+oxcrawl Live Crawl Request Identity Protocol v1
 
-状态：preparing。只有状态切换为 active 后签发的请求，才适用下列生产承诺。
+Status: preparing. The production commitments below apply only to requests
+issued after the status changes to active.
 
-发布方可以用 robots.txt 中的 User-agent: oxcrawl 分组声明允许或禁止抓取的路径。
-如需核对抓取身份、报告误抓或撤回授权，请联系 support@oxcrawl.com。请提供站点
-域名、受影响的路径和大致 UTC 时间，或提供已收到的请求 ID。请避免发送带密钥的 URL、
-账号凭据或第三方个人数据。涉及个人数据的权利请求也可通过此邮箱联系。
+Publishers can use the User-agent: oxcrawl group in robots.txt to allow or
+disallow paths. To verify a crawler identity, report an incorrect crawl, or
+withdraw authorization, email support@oxcrawl.com. Provide the site domain,
+affected paths, and approximate UTC time or the request ID you received.
+Avoid sending URLs containing secrets, credentials, or third-party personal
+data. You can also use this address to exercise personal data rights.
 
-每次对外爬取都即时生成新的请求 ID、nonce、时间和 Ed25519 签名。
-超时重试、重定向及对同一 URL 的后续访问使用新的身份。我们不主动再次
-发送同一份已签请求。重复身份表示同一份授权被重复使用，应视为疑似重放
-或传输异常；它不能证明我们新签发了一次爬取，也不能证明重放者是谁。
+Each outbound crawl request gets a fresh request ID, nonce, timestamp, and
+Ed25519 signature. Timeout retries, redirects, and later visits to the same
+URL use fresh identities. We do not intentionally resend a signed request.
+Repeated identities indicate reuse of the same authorization and should be
+treated as a suspected replay or transport anomaly. A repeat neither proves
+that oxcrawl issued another request nor identifies whoever replayed it.
 
-网站无需在接收时验签。事后可用保存的原始请求字段、正文及历史公钥独立
-验签，或使用请求 ID 和 created 时间获取审计证据。请求签名证明授权内容，
-不证明送达、精确网络发送次数、精确到达时间或未被签名的身份/权限字段。
+Websites can verify signatures after receipt using the original request
+fields, body, and historical public key, or use the request ID and created
+time to obtain audit evidence. A signature proves the authorized content.
+It does not prove delivery, the exact number of transmissions, precise
+arrival time, or any unsigned identity or permission fields.
 
-公钥目录：/.well-known/oxcrawl-signing-keys.json
-出口目录：/.well-known/oxcrawl-egress.json
-授权站点：/.well-known/oxcrawl-crawl-origins.json
-公开记录：/.well-known/oxcrawl-crawl-records.json
-审计证据：/crawler-auth/proof/{request_id}?created={unix_seconds}
+Public keys: /.well-known/oxcrawl-signing-keys.json
+Egress addresses: /.well-known/oxcrawl-egress.json
+Authorized origins: /.well-known/oxcrawl-crawl-origins.json
+Public records: /.well-known/oxcrawl-crawl-records.json
+Audit evidence: /crawler-auth/proof/{request_id}?created={unix_seconds}
 
-公开看板列出成功爬取的完整 URL，以及精确到毫秒的 UTC 时间。未登录也可以
-检索最近全部记录，每一行仍然是完整 URL 和时间。未登录不能查看签名或请求 ID，
-也不能用请求 ID 检索。登录后的实时看板可以打开该次爬取的签名和请求 ID。
-看板上没有客户身份、账单、任务编号，也没有页面正文或抽取结果。
-采用逐条授权来源清单的采集也不进入公开看板、来源目录或公开签名证明。其请求签名
-证据仅供获授权的运维人员在区域内部查询。
+The public board lists the full URL and millisecond-precision UTC time for
+successful crawls. Anyone can search recent records by URL and time.
+Signatures and request IDs, including request-ID lookup, require a signed-in
+session. The signed-in live board exposes signatures and request IDs for
+individual crawls. The board contains no customer identity, billing details,
+job ID, page body, or extraction results.
 
-独立 RFC 3161 时间戳异步生成，只证明审计承诺最晚在其签名时间已经存在，
-不等于精确爬取时间。尚未生成、验证失败或已过保留期限的证据不会宣称已获
-独立时间证明。证据默认保留 90 天，公开历史公钥长期保留。
+Crawls authorized through a per-source allowlist are excluded from the public
+board, origin directory, and public signature proofs. Only authorized
+operators can query their signing evidence within the region.
 
-实时防重放需要网站或其入口原子消费 nonce；签名有效期 60 秒，时钟偏差
-最多 30 秒。网站未启用入口验签去重时，不能阻止第三方复制请求发送给它。
-我们不会把第二次出现的请求自动归因于网站自身的恶意行为。
+Independent RFC 3161 timestamps are generated asynchronously. They show
+that an audit commitment existed by the timestamp authority's signing time.
+Precise crawl time is outside that guarantee. Missing, unverified, or
+expired evidence does not claim independent timestamp validation. Evidence
+is retained for 90 days by default, and historical public keys are retained
+long term.
+
+Real-time replay protection requires the website or its ingress to consume
+each nonce atomically. Signatures are valid for 60 seconds, with up to
+30 seconds of clock skew. Without ingress verification and deduplication,
+a third party can copy and resend a request. We do not automatically
+attribute a repeated request to malicious activity by the website.
