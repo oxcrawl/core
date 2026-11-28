@@ -2,7 +2,7 @@
 
 Give oxcrawl a URL. It fetches the page live and returns the readable content as Markdown. Use **Scrape** for a single page. Use **Crawl** to start from a URL and follow links within the depth, path, domain, and page limits you set. Each page goes through the same conversion.
 
-We built oxcrawl for developers who want to put live web content into an application or a model without maintaining their own browser fleet and content extraction pipeline. We also wanted website owners to know who was requesting their pages, control how often those requests arrived, and receive a share of eligible paid crawls.
+We built oxcrawl for developers who want to put live web content into an application or a model without maintaining their own browser fleet and content extraction pipeline. We also wanted website owners to know who was requesting their pages, control how often those requests arrived, and receive a share of the revenue from eligible paid crawls.
 
 ## Markdown that keeps the page's structure
 
@@ -12,7 +12,7 @@ oxcrawl preserves headings, lists, links, code blocks, and supported math, footn
 
 The default Markdown conversion runs without a language model, so the extracted text stays in the source's own words. You can pass it to a model as context and keep the final URL alongside it for attribution. Structured extraction, HTML, screenshots, and PDFs are available as separate outputs when supported by the request.
 
-Some pages need JavaScript to reveal their content. In Auto mode, oxcrawl starts with HTTP. If the response is a JavaScript shell, the same request can hand off the page to a browser once. The rendered snapshot can capture content in open shadow roots. If Markdown conversion fails and readable text is available, the fallback includes a warning. Empty responses and challenge pages do not count as usable content.
+Some pages need JavaScript to reveal their content. In Auto mode, oxcrawl starts with HTTP. If the response is a JavaScript shell, oxcrawl can render the page once in a browser as part of the same request. The rendered snapshot can capture content in open shadow roots. If Markdown conversion fails and readable text is available, the fallback includes a warning. Empty responses and challenge pages do not count as usable content.
 
 ## A short path from the live web to the API
 
@@ -24,7 +24,7 @@ Core uses Linux `io_uring` for its direct HTTP and DNS I/O. The kernel can handl
 
 ## Parallel across sites, paced at each origin
 
-We get parallelism by working across different sites. Our default crawler policy allows one in-flight request per origin within a crawler process, with at least one second between request starts. Regional deployments can coordinate request budgets across workers. The applicable budget covers robots requests, page fetches, redirects, retries, and browser resources. A slower publisher or caller limit takes precedence.
+We get parallelism by working across different sites. Our default crawler policy allows one in-flight request per origin within a crawler process, with at least one second between request starts. Regional deployments can coordinate request budgets across workers. The applicable budget covers robots requests, page fetches, redirects, retries, and browser resources. If the site owner or API caller sets a stricter rate limit, we follow it.
 
 Network crawls check `robots.txt`, and content requests to disallowed paths are blocked. We revalidate cached robots rules with the origin. Publisher content-use signals also help determine what we can return and retain for the requested purpose.
 
