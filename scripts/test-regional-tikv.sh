@@ -6,8 +6,15 @@ command -v curl >/dev/null
 fixture_suffix="$$-$(date +%s)"
 pd_name="core-contract-pd-$fixture_suffix"
 kv_name="core-contract-kv-$fixture_suffix"
-cleanup() { podman rm -f --time 1 --volumes "$kv_name" "$pd_name" >/dev/null 2>&1 || true; }
+fixture_dir=$(mktemp -d)
+cleanup() {
+  podman rm -f --time 1 --volumes "$kv_name" "$pd_name" >/dev/null 2>&1 || true
+  rm -f -- "$fixture_dir/tikv.toml"
+  rmdir -- "$fixture_dir"
+}
 trap cleanup EXIT
+# Keep this disposable fixture independent of the runner's free disk space.
+printf '[storage]\nreserve-space = "0MB"\n' > "$fixture_dir/tikv.toml"
 read -r pd_port peer_port kv_port status_port < <(python3 - <<'PY'
 import socket
 sockets = [socket.socket() for _ in range(4)]
@@ -24,7 +31,9 @@ podman run -d --name "$pd_name" --network host --memory 512m \
   --advertise-client-urls="http://127.0.0.1:$pd_port" --advertise-peer-urls="http://127.0.0.1:$peer_port" \
   --initial-cluster="local=http://127.0.0.1:$peer_port" >/dev/null
 podman run -d --name "$kv_name" --network host --memory 1536m \
+  --tmpfs /fixture:rw,size=768m -v "$fixture_dir/tikv.toml:/fixture-config.toml:ro,Z" \
   docker.io/pingcap/tikv@sha256:cdb681d570c490424d69ecc1ecda6865999f2b86ae3b2d2cb070989bf4d2701d \
+  --data-dir=/fixture --config=/fixture-config.toml \
   --addr="127.0.0.1:$kv_port" --advertise-addr="127.0.0.1:$kv_port" \
   --status-addr="127.0.0.1:$status_port" --pd="127.0.0.1:$pd_port" >/dev/null
 fixture_ready=0
