@@ -97,6 +97,7 @@ impl Reply {
 struct Job {
     body_prefix: Option<mpsc::Sender<crawl4rs_core::BodyPrefix>>,
     identity_body_limit: Option<usize>,
+    allow_large_pdf: bool,
     url: Url,
     addrs: Vec<SocketAddr>,
     ua: String,
@@ -119,6 +120,7 @@ struct H2Live {
     body_prefix: Option<mpsc::Sender<crawl4rs_core::BodyPrefix>>,
     id: u32,
     url: Url,
+    deadline: Instant,
     reply: Reply,
 }
 
@@ -134,36 +136,62 @@ struct RingPage {
 }
 
 impl RingPage {
-    async fn into_page(self, deadline: tokio::time::Instant) -> Result<FetchedPage, CrawlError> {
+    async fn into_page(
+        self,
+        deadline: tokio::time::Instant,
+        replayable: bool,
+    ) -> Result<FetchedPage, CrawlError> {
         let Self { mut page, decode } = self;
         if decode
-            && page.header("content-encoding").is_some_and(|encoding| {
-                ["gzip", "x-gzip", "deflate", "br", "zstd"]
-                    .iter()
-                    .any(|known| known.eq_ignore_ascii_case(encoding.trim()))
+            && !page.body.is_empty()
+            && page.headers.iter().any(|(name, value)| {
+                name.eq_ignore_ascii_case("content-encoding")
+                    && !value.trim().is_empty()
+                    && !value.trim().eq_ignore_ascii_case("identity")
             })
         {
             page = tokio::time::timeout_at(
                 deadline,
                 crawl4rs_core::run_cpu(move || {
                     let limit = crawl4rs_core::MAX_BODY_BYTES;
-                    if let Ok(mut body) = crawl4rs_html::decode_up_to(
-                        page.header("content-encoding"),
-                        &page.body,
-                        limit + 1,
-                    ) {
-                        page.truncated |= body.len() > limit;
-                        body.truncate(limit);
-                        page.body = body;
+                    let encodings = page.headers.iter().filter_map(|(name, value)| {
+                        name.eq_ignore_ascii_case("content-encoding")
+                            .then_some(value.as_str())
+                    });
+                    match crawl4rs_html::decode_content_encodings(encodings, &page.body, limit + 1)
+                    {
+                        Ok(mut body) => {
+                            page.truncated |= body.len() > limit;
+                            body.truncate(limit);
+                            page.body = body;
+                        }
+                        Err(error) if !page.truncated && (200..300).contains(&page.status) => {
+                            let corrupt = matches!(error, crawl4rs_html::DecodeError::Invalid(_));
+                            let message = if corrupt {
+                                "HTTP response content decoding failed".into()
+                            } else {
+                                error.to_string()
+                            };
+                            let error = if replayable && corrupt {
+                                CrawlError::Transient(message)
+                            } else {
+                                CrawlError::Http(message)
+                            };
+                            return Err(error.diagnosed(FailureCode::HttpProtocol));
+                        }
+                        Err(_) => {
+                            page.truncated = true;
+                            page.body.clear();
+                        }
                     }
-                    page
+                    Ok(page)
                 }),
             )
             .await
             .map_err(|_| {
-                CrawlError::Transient("HTTP/2 response decoding deadline exceeded".into())
+                CrawlError::Transient("HTTP response decoding deadline exceeded".into())
                     .diagnosed(FailureCode::Deadline)
-            })?;
+            })??;
         }
         Ok(page)
     }
@@ -206,13 +234,13 @@ struct Conn {
     send_on: bool,
     recv_on: bool,
     inflight: u32,
-    last_ud: u64,
+    send_ud: u64,
     recv_ud: u64,
     proxy_left: bool,
     sock_addr: Option<SockAddr>,
     alt_addr: Option<SockAddr>,
-    /// Second address, dialed only if the first connect is still pending.
-    second: Option<SocketAddr>,
+    /// Untried addresses from this resolution. At most two connects run at a time.
+    remaining_addrs: VecDeque<SocketAddr>,
     started: Instant,
     /// Park only after all send, receive and cancel CQEs release ownership.
     pool_on_idle: bool,
@@ -601,7 +629,8 @@ impl Fetcher for UringEngine {
                 "io_uring HTTP/2 request bodies and non-GET methods are not supported",
             ));
         }
-        tokio::time::timeout(req.timeout, self.fetch_inner(req))
+        let deadline = tokio::time::Instant::now() + req.timeout;
+        tokio::time::timeout_at(deadline, self.fetch_inner(req, deadline))
             .await
             .map_err(|_| {
                 CrawlError::Transient("uring fetch timed out (deadline exceeded)".into())
@@ -610,7 +639,11 @@ impl Fetcher for UringEngine {
 }
 
 impl UringEngine {
-    async fn fetch_inner(&self, mut req: FetchRequest) -> Result<FetchedPage, CrawlError> {
+    async fn fetch_inner(
+        &self,
+        mut req: FetchRequest,
+        deadline: tokio::time::Instant,
+    ) -> Result<FetchedPage, CrawlError> {
         let mut current = req.url.clone();
         for _hop in 0..5 {
             req.url = current.clone();
@@ -630,7 +663,9 @@ impl UringEngine {
             };
             // QUIC's current runtime-tokio transport is not an io_uring path.
             // HTTP/1.1 and HTTP/2 both stay on the ring, including policy round trips.
-            let page = self.roundtrip(&req, url, race_addrs(&addrs)).await?;
+            let page = self
+                .roundtrip(&req, url, race_addrs(&addrs), deadline)
+                .await?;
             if !req.follow_redirects {
                 return Ok(page);
             }
@@ -719,16 +754,18 @@ impl UringEngine {
         req: &FetchRequest,
         url: Url,
         addrs: Vec<SocketAddr>,
+        request_deadline: tokio::time::Instant,
     ) -> Result<FetchedPage, CrawlError> {
-        let approval_remaining = req.approval_remaining()?;
-        let timeout =
-            approval_remaining.map_or(req.timeout, |remaining| req.timeout.min(remaining));
-        let deadline = tokio::time::Instant::now() + timeout;
+        let approval_deadline = req
+            .approval_remaining()?
+            .map(|remaining| tokio::time::Instant::now() + remaining);
+        let deadline =
+            approval_deadline.map_or(request_deadline, |until| until.min(request_deadline));
         acquire_http_origin(req, &url, deadline)
             .await
             .map_err(|error| {
                 if error.failure_code() == FailureCode::OriginWaitDeadline
-                    && approval_remaining.is_some_and(|remaining| remaining <= req.timeout)
+                    && approval_deadline.is_some_and(|until| until <= request_deadline)
                 {
                     CrawlError::PolicyDenied(
                         "regional origin wait exceeds source approval deadline".into(),
@@ -777,6 +814,10 @@ impl UringEngine {
         let job = Job {
             body_prefix: req.body_prefix.clone(),
             identity_body_limit: req.identity_body_limit,
+            allow_large_pdf: req.allow_large_pdf
+                && req.identity_body_limit.is_none()
+                && !req.prefetch
+                && !requires_http1(&req.method, &req.body),
             url,
             addrs,
             ua: req.user_agent.clone(),
@@ -812,7 +853,9 @@ impl UringEngine {
         let (response, _permit) = rx
             .await
             .map_err(|_| CrawlError::fetch("uring reply dropped"))??;
-        response.into_page(deadline).await
+        response
+            .into_page(deadline, read_only_method(&req.method))
+            .await
     }
 
     async fn resolve_proxy(
@@ -1160,15 +1203,22 @@ fn pump_pending(shard: &mut Shard) {
     shard.pending.append(&mut deferred);
 }
 
-/// Race one IPv4 and one IPv6 address. The first two DNS answers are often the
-/// same family, which leaves the fast one unused.
+/// Start with one address per family, then allow more already-vetted addresses
+/// to recover from a bad endpoint without replaying an HTTP request.
 fn race_addrs(addrs: &[SocketAddr]) -> Vec<SocketAddr> {
-    let v4 = addrs.iter().copied().find(|addr| addr.is_ipv4());
-    let v6 = addrs.iter().copied().find(|addr| addr.is_ipv6());
-    match (v4, v6) {
-        (Some(v4), Some(v6)) => vec![v4, v6],
-        _ => addrs.iter().copied().take(2).collect(),
+    const LIMIT: usize = 4;
+    let mut selected = Vec::with_capacity(addrs.len().min(LIMIT));
+    selected.extend(addrs.iter().copied().find(SocketAddr::is_ipv4));
+    selected.extend(addrs.iter().copied().find(SocketAddr::is_ipv6));
+    for &addr in addrs {
+        if selected.len() == LIMIT {
+            break;
+        }
+        if !selected.contains(&addr) {
+            selected.push(addr);
+        }
     }
+    selected
 }
 
 fn pool_key(url: &Url, h2c: bool) -> String {
@@ -1209,10 +1259,11 @@ fn dial_key(url: &Url) -> String {
 }
 
 fn start_job(shard: &mut Shard, job: Job) -> io::Result<()> {
-    let parser = Http1::for_method(job.prefetch, &job.method, job.identity_body_limit);
+    let mut parser = Http1::for_method(job.prefetch, &job.method, job.identity_body_limit);
+    parser.allow_large_pdf = job.allow_large_pdf;
     let host_key = job_pool_key(&job);
     if job.coalesce && !requires_http1(&job.method, &job.body) {
-        if let Some(slot) = h2_slot(shard, &host_key, job.h2c) {
+        if let Some(slot) = h2_slot(shard, &host_key, &job) {
             attach_h2(shard, slot, job);
             return Ok(());
         }
@@ -1250,12 +1301,12 @@ fn start_job(shard: &mut Shard, job: Job) -> io::Result<()> {
             send_on: false,
             recv_on: false,
             inflight: 0,
-            last_ud: 0,
+            send_ud: 0,
             recv_ud: 0,
             proxy_left: false,
             sock_addr: None,
             alt_addr: None,
-            second: None,
+            remaining_addrs: VecDeque::new(),
             started: Instant::now(),
             pool_on_idle: false,
             h2c: job.h2c,
@@ -1306,10 +1357,10 @@ fn start_job(shard: &mut Shard, job: Job) -> io::Result<()> {
         !signed && job.proxy.is_none() && shard.seen_tcp.contains(&dkey) && enable_fastopen(fd);
     // The second family waits 200ms. Dialing it immediately leaves its fd
     // attached for the whole response, and that blocks keep-alive reuse.
-    let second = if job.proxy.is_none() {
-        job.addrs.get(1).copied()
+    let remaining_addrs = if job.proxy.is_none() {
+        job.addrs.into_iter().skip(1).collect()
     } else {
-        None
+        VecDeque::new()
     };
     let slot = alloc_slot(shard);
     let mut conn = Conn {
@@ -1342,12 +1393,12 @@ fn start_job(shard: &mut Shard, job: Job) -> io::Result<()> {
         send_on: false,
         recv_on: false,
         inflight: 0,
-        last_ud: 0,
+        send_ud: 0,
         recv_ud: 0,
         proxy_left: job.proxy.is_some(),
         sock_addr: Some(sock_addr),
         alt_addr: None,
-        second,
+        remaining_addrs,
         started: Instant::now(),
         pool_on_idle: false,
         h2c: job.h2c,
@@ -1402,7 +1453,8 @@ fn nudge_second_dial(shard: &mut Shard) {
             let conn = conn.as_ref()?;
             if conn.phase == Phase::Connect
                 && conn.alt_fd < 0
-                && conn.second.is_some()
+                && !conn.remaining_addrs.is_empty()
+                && Instant::now() < conn.deadline
                 && conn.started.elapsed() >= Duration::from_millis(200)
             {
                 Some(i as u32)
@@ -1414,7 +1466,7 @@ fn nudge_second_dial(shard: &mut Shard) {
     for slot in due {
         let Some(addr) = shard.conns[slot as usize]
             .as_mut()
-            .and_then(|conn| conn.second.take())
+            .and_then(|conn| conn.remaining_addrs.pop_front())
         else {
             continue;
         };
@@ -1638,8 +1690,6 @@ fn arm_connect(shard: &mut Shard, slot: u32, alt: bool) {
     );
     if alt {
         conn.alt_ud = ud;
-    } else {
-        conn.last_ud = ud;
     }
     conn.inflight += 1;
     let op = opcode::Connect::new(types::Fd(fd), addr.as_ptr() as *const _, addr.len())
@@ -1763,20 +1813,21 @@ fn handle_cqe(shard: &mut Shard, ud: u64, result: i32, flags: u32) {
                     conn.fd = -1;
                 }
                 if conn.alt_fd >= 0 {
-                    conn.last_ud = conn.alt_ud;
                     return;
                 }
-                if let Some(next) = conn.second.take() {
-                    match dial(next) {
-                        Ok((fd, addr)) => {
-                            conn.fd = fd;
-                            conn.sock_addr = Some(addr);
-                            conn.peer = Some(next);
-                            conn.tfo = false;
-                            arm_connect(shard, slot, false);
-                        }
-                        Err(err) => fail(shard, slot, err),
-                    }
+            }
+            // Both connects have completed. The primary sockaddr is free to
+            // reuse even if the alternate reported the final failure.
+            while Instant::now() < conn.deadline
+                && let Some(next) = conn.remaining_addrs.pop_front()
+            {
+                if let Ok((fd, addr)) = dial(next) {
+                    conn.fd = fd;
+                    conn.sock_addr = Some(addr);
+                    conn.peer = Some(next);
+                    conn.tfo = false;
+                    conn.started = Instant::now();
+                    arm_connect(shard, slot, false);
                     return;
                 }
             }
@@ -1874,7 +1925,7 @@ fn on_connect(shard: &mut Shard, slot: u32, ud: u64) {
         conn.inflight += 1;
         let _ = push_sq(&mut shard.ring, &cancel);
     }
-    conn.second = None;
+    conn.remaining_addrs.clear();
     let remember = !conn.proxy_left;
     let dkey = conn.dial_key.clone();
     if conn.proxy_left {
@@ -1952,25 +2003,25 @@ fn conn_load(conn: &Conn) -> usize {
     usize::from(conn.reply.is_some()) + conn.h2_live.len() + conn.h2_queue.len()
 }
 
-fn h2_slot(shard: &Shard, host_key: &str, h2c: bool) -> Option<u32> {
+fn h2_slot(shard: &Shard, host_key: &str, job: &Job) -> Option<u32> {
     shard.conns.iter().enumerate().find_map(|(index, conn)| {
         let conn = conn.as_ref()?;
         if conn.host_key != host_key
             || conn.saw_eof
             || conn.phase == Phase::Done
+            || conn.finish_after_flush
             || conn_load(conn) >= streams_per_conn()
         {
             return None;
         }
         let join = if let Some(h2) = &conn.h2 {
             h2.accepting()
-        } else if h2c && conn.h2c {
-            true
         } else {
-            // HTTPS to this host is already dialing. Share that handshake and
-            // turn the queued requests into streams once ALPN is known.
-            conn.url.scheme() == "https"
-                && matches!(conn.phase, Phase::Connect | Phase::Tls | Phase::Proxy)
+            // An unfinished handshake is still owned by its original request.
+            job.deadline <= conn.deadline
+                && (job.h2c && conn.h2c
+                    || (conn.url.scheme() == "https"
+                        && matches!(conn.phase, Phase::Connect | Phase::Tls | Phase::Proxy)))
         };
         join.then_some(index as u32)
     })
@@ -1985,9 +2036,6 @@ fn attach_h2(shard: &mut Shard, slot: u32, job: Job) {
     let open_now = {
         let conn = shard.conns[slot as usize].as_mut().unwrap();
         conn.credited = conn.credited.saturating_add(1);
-        if job.deadline < conn.deadline {
-            conn.deadline = job.deadline;
-        }
         conn.phase == Phase::Body && conn.h2.as_ref().is_some_and(|h2| h2.can_open())
     };
     *shard.host_inflight.entry(host_key).or_insert(0) += 1;
@@ -1998,9 +2046,10 @@ fn attach_h2(shard: &mut Shard, slot: u32, job: Job) {
             job.url,
             job.ua,
             job.headers,
-            Some(job.reply),
+            Some((job.reply, job.deadline)),
             job.body_prefix,
             job.identity_body_limit,
+            job.allow_large_pdf,
         )
     } else {
         shard.conns[slot as usize]
@@ -2030,9 +2079,10 @@ fn open_h2_stream(
     url: Url,
     ua: String,
     extra: Vec<(String, String)>,
-    reply: Option<Reply>,
+    reply: Option<(Reply, Instant)>,
     body_prefix: Option<mpsc::Sender<crawl4rs_core::BodyPrefix>>,
     identity_body_limit: Option<usize>,
+    allow_large_pdf: bool,
 ) -> Result<(), String> {
     crawl4rs_core::request_signing::check_send_window(&extra).map_err(|e| e.to_string())?;
     if conn.h2.is_none() {
@@ -2045,16 +2095,20 @@ fn open_h2_stream(
         .request_bytes(&url, &ua, &extra, identity_body_limit);
     if let Some(err) = conn.h2.as_ref().unwrap().fatal() {
         let err = err.to_string();
-        if let Some(reply) = reply {
+        if let Some((reply, _)) = reply {
             let _ = reply.send(Err(CrawlError::fetch(err.clone())));
         }
         return Err(err);
     }
     let id = conn.h2.as_ref().unwrap().opened_stream();
-    if let Some(reply) = reply {
+    if allow_large_pdf {
+        conn.h2.as_mut().unwrap().enable_large_pdf(id);
+    }
+    if let Some((reply, deadline)) = reply {
         conn.h2_live.push(H2Live {
             id,
             url,
+            deadline,
             reply,
             body_prefix,
         });
@@ -2130,14 +2184,12 @@ fn flush_h2_queue(shard: &mut Shard, slot: u32) {
             let Some(job) = conn.h2_queue.pop() else {
                 return;
             };
-            if job.deadline <= Instant::now() {
+            if job.reply.is_closed() || job.deadline <= Instant::now() {
                 conn.credited = conn.credited.saturating_sub(1);
                 if let Some(count) = shard.host_inflight.get_mut(&conn.host_key) {
                     *count = count.saturating_sub(1);
                 }
-                let _ = job.reply.send(Err(CrawlError::fetch(
-                    "uring fetch timed out (deadline exceeded)",
-                )));
+                let _ = job.reply.send(Err(h2_request_deadline()));
                 continue;
             }
             open_h2_stream(
@@ -2145,9 +2197,10 @@ fn flush_h2_queue(shard: &mut Shard, slot: u32) {
                 job.url,
                 job.ua,
                 job.headers,
-                Some(job.reply),
+                Some((job.reply, job.deadline)),
                 job.body_prefix,
                 job.identity_body_limit,
+                job.allow_large_pdf,
             )
         };
         if let Err(err) = opened {
@@ -2168,7 +2221,7 @@ fn begin_request(conn: &mut Conn) -> Result<(), String> {
             || conn.method.eq_ignore_ascii_case("HEAD")
             || conn.method.is_empty());
     if !has_body && (conn.h2.is_some() || conn.h2c || alpn_h2) {
-        let reply = conn.reply.take();
+        let reply = conn.reply.take().map(|reply| (reply, conn.deadline));
         let url = conn.url.clone();
         let ua = conn.ua.clone();
         let extra = conn.extra.clone();
@@ -2181,6 +2234,7 @@ fn begin_request(conn: &mut Conn) -> Result<(), String> {
             reply,
             prefix,
             conn.identity_body_limit,
+            conn.http.allow_large_pdf,
         );
     }
     let bytes = build_request(&conn.url, &conn.ua, &conn.extra, &conn.method, &conn.body);
@@ -2307,7 +2361,7 @@ fn arm_send_buf(shard: &mut Shard, slot: u32) {
         let ud = pack(slot, generation, OP_SEND_ZC);
         {
             let conn = shard.conns[slot as usize].as_mut().unwrap();
-            conn.last_ud = ud;
+            conn.send_ud = ud;
             conn.send_on = true;
             conn.inflight += 1;
         }
@@ -2334,7 +2388,7 @@ fn arm_send_buf(shard: &mut Shard, slot: u32) {
         return;
     }
     let ud = pack(slot, conn.generation, OP_SEND);
-    conn.last_ud = ud;
+    conn.send_ud = ud;
     conn.send_on = true;
     conn.inflight += 1;
     let ptr = unsafe { conn.out_buf.as_ptr().add(conn.out_off) };
@@ -2365,7 +2419,6 @@ fn arm_recv(shard: &mut Shard, slot: u32) {
         conn.generation,
         if use_multi { OP_RECV_MULTI } else { OP_RECV },
     );
-    conn.last_ud = ud;
     conn.recv_ud = ud;
     conn.recv_on = true;
     conn.inflight += 1;
@@ -2428,7 +2481,9 @@ fn on_recv(shard: &mut Shard, slot: u32, n: usize, flags: u32) {
         }
         if conn.h2.is_none() {
             conn.http.eof();
-            if conn.http.incomplete() {
+            if let Some(error) = http1_gzip_error(conn) {
+                fail(shard, slot, error);
+            } else if conn.http.incomplete() {
                 fail(
                     shard,
                     slot,
@@ -2653,6 +2708,21 @@ fn evict_idle(shard: &mut Shard) {
     });
 }
 
+fn read_only_method(method: &str) -> bool {
+    method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD")
+}
+
+fn http1_gzip_error(conn: &Conn) -> Option<io::Error> {
+    (conn.http.invalid_gzip && (200..300).contains(&conn.http.status)).then(|| {
+        let kind = if read_only_method(&conn.method) {
+            io::ErrorKind::UnexpectedEof
+        } else {
+            io::ErrorKind::InvalidData
+        };
+        io::Error::new(kind, "HTTP/1 gzip response failed integrity verification")
+    })
+}
+
 fn accept_plain(shard: &mut Shard, slot: u32, plain: &[u8]) {
     let is_h2 = shard.conns[slot as usize]
         .as_ref()
@@ -2663,6 +2733,10 @@ fn accept_plain(shard: &mut Shard, slot: u32, plain: &[u8]) {
     }
     let conn = shard.conns[slot as usize].as_mut().unwrap();
     conn.http.push(plain);
+    if let Some(error) = http1_gzip_error(conn) {
+        fail(shard, slot, error);
+        return;
+    }
     if conn.identity_body_limit.is_none() && conn.http.malformed_head() {
         fail(
             shard,
@@ -2683,7 +2757,7 @@ fn accept_plain(shard: &mut Shard, slot: u32, plain: &[u8]) {
                 })
             {
                 let _ = sender.try_send(crawl4rs_core::BodyPrefix {
-                    encoded: false,
+                    encoded: conn.http.needs_body_decode(),
                     page: FetchedPage {
                         url: conn.url.to_string(),
                         final_url: conn.url.to_string(),
@@ -2777,10 +2851,7 @@ fn settle_h2(shard: &mut Shard, slot: u32, plain: &[u8]) {
         .is_some_and(|conn| {
             conn.h2_live.is_empty()
                 && conn.h2_queue.is_empty()
-                && conn
-                    .h2
-                    .as_ref()
-                    .is_some_and(|h2| !h2.busy() && h2.can_reuse())
+                && conn.h2.as_ref().is_some_and(|h2| !h2.busy())
         });
     if !idle {
         for reply in held {
@@ -2802,6 +2873,9 @@ fn settle_h2(shard: &mut Shard, slot: u32, plain: &[u8]) {
     });
     if pending {
         if let Some(conn) = shard.conns[slot as usize].as_mut() {
+            if !conn.finish_after_flush {
+                conn.deadline = Instant::now() + Duration::from_secs(1);
+            }
             conn.finish_after_flush = true;
         }
         pump_conn(shard, slot);
@@ -2833,7 +2907,9 @@ fn take_h2_reply(
     if let Some(count) = shard.host_inflight.get_mut(&host) {
         *count = count.saturating_sub(1);
     }
-    let result = if let Some(err) = stream.error {
+    let result = if live.deadline <= Instant::now() {
+        Err(h2_request_deadline())
+    } else if let Some(err) = stream.error {
         let error = if stream.retryable {
             CrawlError::Transient(err)
         } else {
@@ -2842,7 +2918,7 @@ fn take_h2_reply(
         Err(error.diagnosed(FailureCode::HttpProtocol))
     } else {
         Ok(RingPage {
-            decode: !stream.truncated && stream.decode,
+            decode: stream.decode,
             page: FetchedPage {
                 url: live.url.to_string(),
                 final_url: live.url.to_string(),
@@ -2883,7 +2959,7 @@ fn complete(shard: &mut Shard, slot: u32) {
         let headers = std::mem::take(&mut conn.http.headers);
         let set_cookies = crawl4rs_core::response_set_cookies(&headers);
         let page = RingPage {
-            decode: false,
+            decode: conn.http.needs_body_decode(),
             page: FetchedPage {
                 url: conn.url.to_string(),
                 final_url: conn.url.to_string(),
@@ -2982,6 +3058,7 @@ fn fail(shard: &mut Shard, slot: u32, err: io::Error) {
             }
             Phase::Body
                 if conn.http.malformed_head()
+                    || conn.http.invalid_gzip
                     || conn.h2.as_ref().is_some_and(|h2| h2.fatal().is_some()) =>
             {
                 Some(FailureCode::HttpProtocol)
@@ -3019,23 +3096,37 @@ fn fail(shard: &mut Shard, slot: u32, err: io::Error) {
                 )),
             });
         }
+        let cancel_ids = match conn.phase {
+            // Each dial has its own CQE. Leave both socket addresses and the
+            // admission permit owned by the slot until both operations retire.
+            Phase::Connect => [
+                if conn.fd >= 0 {
+                    pack(slot, conn.generation, OP_CONNECT)
+                } else {
+                    0
+                },
+                if conn.alt_fd >= 0 { conn.alt_ud } else { 0 },
+            ],
+            _ => [
+                if conn.recv_on { conn.recv_ud } else { 0 },
+                if conn.send_on { conn.send_ud } else { 0 },
+            ],
+        };
         conn.phase = Phase::Done;
         conn.pool_on_idle = false;
-        let cancel_ud = if conn.recv_on {
-            conn.recv_ud
-        } else {
-            conn.last_ud
-        };
-        if conn.inflight > 0 && cancel_ud != 0 {
-            let cancel = opcode::AsyncCancel::new(cancel_ud).build().user_data(pack(
-                slot,
-                conn.generation,
-                OP_CANCEL,
-            ));
-            conn.inflight += 1;
+        if conn.inflight > 0 {
             conn.recv_on = false;
             conn.send_on = false;
-            let _ = push_sq(&mut shard.ring, &cancel);
+            for id in cancel_ids.into_iter().filter(|&id| id != 0) {
+                let cancel = opcode::AsyncCancel::new(id).build().user_data(pack(
+                    slot,
+                    conn.generation,
+                    OP_CANCEL,
+                ));
+                if push_sq(&mut shard.ring, &cancel).is_ok() {
+                    conn.inflight += 1;
+                }
+            }
         }
     }
     release(shard, slot);
@@ -3068,29 +3159,78 @@ fn release(shard: &mut Shard, slot: u32) {
 
 fn reap_timeouts(shard: &mut Shard) {
     let now = Instant::now();
-    let expired: Vec<u32> = shard
-        .conns
-        .iter()
-        .enumerate()
-        .filter_map(|(i, c)| {
-            c.as_ref()
-                .filter(|c| {
-                    c.phase != Phase::Done
-                        && (c.deadline <= now
-                            || (c.reply.as_ref().is_some_and(Reply::is_closed)
-                                && c.h2_live.is_empty()
-                                && c.h2_queue.is_empty()))
-                })
-                .map(|_| i as u32)
-        })
-        .collect();
-    for slot in expired {
-        fail(
-            shard,
-            slot,
-            io::Error::new(io::ErrorKind::TimedOut, "page timed out"),
-        );
+    for index in 0..shard.conns.len() {
+        let Some(conn) = shard.conns[index].as_ref() else {
+            continue;
+        };
+        if conn.phase == Phase::Done {
+            continue;
+        }
+        let body_h2 = conn.phase == Phase::Body && conn.h2.is_some();
+        let slot = index as u32;
+        if ((!body_h2 || conn.finish_after_flush) && conn.deadline <= now)
+            || (!body_h2
+                && conn.reply.as_ref().is_some_and(Reply::is_closed)
+                && conn.h2_queue.is_empty())
+        {
+            fail(
+                shard,
+                slot,
+                io::Error::new(io::ErrorKind::TimedOut, "page timed out"),
+            );
+        } else if conn
+            .h2_live
+            .iter()
+            .any(|stream| stream.deadline <= now || stream.reply.is_closed())
+            || conn
+                .h2_queue
+                .iter()
+                .any(|job| job.deadline <= now || job.reply.is_closed())
+        {
+            reap_h2_requests(shard, slot, now, body_h2);
+        }
     }
+}
+
+fn reap_h2_requests(shard: &mut Shard, slot: u32, now: Instant, body_h2: bool) {
+    let conn = shard.conns[slot as usize].as_mut().unwrap();
+    let mut retired = 0;
+    for job in conn
+        .h2_queue
+        .extract_if(.., |job| job.deadline <= now || job.reply.is_closed())
+    {
+        retired += 1;
+        let _ = job.reply.send(Err(h2_request_deadline()));
+    }
+    let mut control = Vec::new();
+    for live in conn
+        .h2_live
+        .extract_if(.., |live| live.deadline <= now || live.reply.is_closed())
+    {
+        retired += 1;
+        control.extend(
+            conn.h2
+                .as_mut()
+                .expect("open HTTP/2 stream")
+                .cancel_stream(live.id),
+        );
+        let _ = live.reply.send(Err(h2_request_deadline()));
+    }
+    conn.credited = conn.credited.saturating_sub(retired);
+    if let Some(count) = shard.host_inflight.get_mut(&conn.host_key) {
+        *count = count.saturating_sub(retired);
+    }
+    if let Err(error) = queue_app(conn, &control) {
+        fail(shard, slot, io::Error::other(error));
+    } else if body_h2 {
+        settle_h2(shard, slot, &[]);
+        pump_conn(shard, slot);
+    }
+}
+
+fn h2_request_deadline() -> CrawlError {
+    CrawlError::Transient("HTTP/2 request deadline exceeded".into())
+        .diagnosed(FailureCode::Deadline)
 }
 
 fn recycle_provided(shard: &mut Shard, id: u16) {

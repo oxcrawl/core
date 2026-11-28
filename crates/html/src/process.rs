@@ -4,7 +4,8 @@ use crawl4rs_core::{
     ContentFilterKind, CrawlerRunConfig, FetchedPage, Link, LinkSet, MarkdownBody, MarkdownSource,
     MediaItem, MediaSet, PageProcessor, ProcessedPage, TableData,
 };
-use std::collections::BTreeMap;
+use ego_tree::iter::Edge;
+use std::collections::{BTreeMap, HashSet};
 use url::Url;
 
 pub struct HtmlProcessor;
@@ -17,13 +18,16 @@ impl PageProcessor for HtmlProcessor {
             &page.final_url,
             &input,
         );
-        let plain_input = !native_markdown
-            && page
-                .header("content-type")
-                .unwrap_or("")
-                .split(';')
-                .next()
-                .is_some_and(|v| v.trim().eq_ignore_ascii_case("text/plain"));
+        let json_input =
+            crawl4rs_core::json_media_format(page.header("content-type").unwrap_or(""));
+        let plain_input = json_input.is_some()
+            || (!native_markdown
+                && page
+                    .header("content-type")
+                    .unwrap_or("")
+                    .split(';')
+                    .next()
+                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("text/plain")));
         let body = if native_markdown {
             crawl4rs_core::markdown_html(&input)
         } else if plain_input {
@@ -32,45 +36,64 @@ impl PageProcessor for HtmlProcessor {
             input.to_string()
         };
         let body = protect_pre_literals(body);
-        // Content selection must not change the document's URL context or
-        // discard head metadata. Only retain a second DOM when selection can
-        // remove nodes; ordinary pages still parse once.
-        let source_doc = (cfg.css_selector.is_some() || cfg.excluded_selector.is_some())
-            .then(|| scraper::Html::parse_document(&body));
-        let html = prepare_html(body, cfg);
-        let doc = scraper::Html::parse_document(&html);
-        let toks = dom_tokens(&doc);
+        let html = if noscript_unbalanced(&body) {
+            strip_noscript_tags(&body)
+        } else {
+            body
+        };
         let mut warnings = Vec::new();
-        let context_doc = source_doc.as_ref().unwrap_or(&doc);
-        if let Some(selector) = cfg.css_selector.as_deref() {
-            match scraper::Selector::parse(selector) {
-                Err(_) => warnings.push("invalid_css_selector".into()),
-                Ok(selector) if context_doc.select(&selector).next().is_none() => {
-                    warnings.push("css_selector_no_match_fallback".into());
-                }
-                Ok(_) => {}
-            }
-        }
-        if cfg
-            .excluded_selector
-            .as_deref()
-            .is_some_and(|selector| scraper::Selector::parse(selector).is_err())
-        {
-            warnings.push("invalid_excluded_selector".into());
-        }
-        let base = if source_doc.is_some() {
-            base_from_tokens(&dom_tokens(context_doc), &page.final_url)
+        // Keep URL context and metadata from the original DOM. Parse a second
+        // document only when a selector changes the extraction scope.
+        let context_doc = scraper::Html::parse_document(&html);
+        let scoped_html = scope_html(&context_doc, cfg, &mut warnings);
+        let scoped_doc = scoped_html.as_deref().map(scraper::Html::parse_document);
+        let doc = scoped_doc.as_ref().unwrap_or(&context_doc);
+        let mut toks = dom_tokens(doc);
+        let base = if scoped_doc.is_some() {
+            base_from_tokens(&dom_tokens(&context_doc), &page.final_url)
         } else {
             base_from_tokens(&toks, &page.final_url)
         };
+        if cfg.css_selector.is_none()
+            && cfg.target_elements.is_empty()
+            && !matches!(cfg.markdown_source, MarkdownSource::Raw)
+        {
+            let duplicates = duplicate_header_outlines(doc, &base, &page.final_url);
+            if !duplicates.is_empty() {
+                let mut skipped = None;
+                toks = dom_tokens_where(doc, |edge| {
+                    if let Some(id) = skipped {
+                        if matches!(edge, Edge::Close(node) if node.id() == id) {
+                            skipped = None;
+                        }
+                        return false;
+                    }
+                    if let Edge::Open(node) = edge
+                        && duplicates.contains(&node.id())
+                    {
+                        skipped = Some(node.id());
+                        return false;
+                    }
+                    true
+                });
+            }
+        }
         let (filtered, mut meta, mut links, mut media, tables) =
             walk(&toks, &base, cfg, &page.final_url);
-        capture_document_meta(context_doc, page, &base, &mut meta);
-        enrich_media(&doc, &base, &page.final_url, cfg, &mut media);
+        let target_tokens = markdown_target_tokens(doc, cfg, &mut warnings);
+        let target_filtered = target_tokens
+            .as_ref()
+            .map(|tokens| walk(tokens, &base, cfg, &page.final_url).0);
+        let markdown_tokens = target_filtered.as_deref().unwrap_or(&filtered);
+        capture_document_meta(&context_doc, page, &base, &mut meta);
+        collect_next_links(&context_doc, &base, &page.final_url, cfg, &mut links);
+        enrich_media(doc, &base, &page.final_url, cfg, &mut media);
         meta.insert(
             "content_quality.input_format".into(),
             if native_markdown {
                 "markdown"
+            } else if let Some(format) = json_input {
+                format
             } else if plain_input {
                 "text"
             } else {
@@ -79,10 +102,13 @@ impl PageProcessor for HtmlProcessor {
             .into(),
         );
         let mut cleaned_html = serialize(&filtered, cfg.keep_data_attributes);
-        let repo = crate::github::repo_view(&html, &page.final_url).map(|mut view| {
-            view.markdown = apply_only_text(std::mem::take(&mut view.markdown), cfg);
-            view
-        });
+        let repo =
+            crate::github::repo_view(scoped_html.as_deref().unwrap_or(&html), &page.final_url).map(
+                |mut view| {
+                    view.markdown = apply_only_text(std::mem::take(&mut view.markdown), cfg);
+                    view
+                },
+            );
         if let Some(view) = &repo {
             for (href, text) in &view.links {
                 if links.internal.iter().any(|link| link.href == *href) {
@@ -96,16 +122,23 @@ impl PageProcessor for HtmlProcessor {
                 });
             }
         }
-        let markdown_raw = if let Some(view) = &repo {
+        let markdown_repo = repo.as_ref().filter(|_| target_tokens.is_none());
+        let markdown_raw = if let Some(view) = markdown_repo {
             view.markdown.clone()
         } else {
-            markdown_for_targets(&html, &filtered, cfg, &base, &mut warnings)
+            render_markdown(markdown_tokens, cfg, &base, &mut warnings)
         };
+        if target_tokens.is_some() && markdown_raw.trim().is_empty() {
+            warnings.push(crawl4rs_core::ContentQuality::TARGET_ELEMENTS_EMPTY.into());
+        }
         let filtered_on = !matches!(cfg.content_filter, ContentFilterKind::None);
         let (fit_html, fit_md) = if !filtered_on {
-            let mut fit_html = cleaned_html.clone();
+            let mut fit_html = match &target_filtered {
+                Some(tokens) => serialize(tokens, cfg.keep_data_attributes),
+                None => cleaned_html.clone(),
+            };
             if fit_html.len() > 300_000 {
-                warnings.push("fit_html_truncated".into());
+                warnings.push(crawl4rs_core::ContentQuality::FIT_HTML_TRUNCATED.into());
             }
             truncate_utf8(&mut fit_html, 300_000);
             (fit_html, markdown_raw.clone())
@@ -113,11 +146,12 @@ impl PageProcessor for HtmlProcessor {
             let mut fit_blocks = match cfg.content_filter {
                 ContentFilterKind::Bm25 => {
                     let query = cfg.bm25_query.clone().unwrap_or_default();
-                    bm25(split_blocks(&filtered), &query)
+                    bm25(split_blocks(markdown_tokens), &query)
                 }
-                ContentFilterKind::Pruning => {
-                    prune(split_blocks(&filtered), cfg.word_count_threshold.max(1))
-                }
+                ContentFilterKind::Pruning => prune(
+                    split_blocks(markdown_tokens),
+                    cfg.word_count_threshold.max(1),
+                ),
                 ContentFilterKind::None => Vec::new(),
             };
             if fit_blocks.is_empty()
@@ -126,17 +160,17 @@ impl PageProcessor for HtmlProcessor {
                         .bm25_query
                         .as_deref()
                         .is_none_or(|q| crawl4rs_core::search_terms(q).is_empty()))
-                && filtered
+                && markdown_tokens
                     .iter()
                     .any(|t| matches!(t, Tok::Text(v) if !v.trim().is_empty()))
             {
-                fit_blocks = split_blocks(&filtered);
+                fit_blocks = split_blocks(markdown_tokens);
                 warnings.push("filter_empty_fallback".into());
             }
             let fit_toks = flatten_blocks(&fit_blocks);
             let mut fit_html = serialize(&fit_toks, cfg.keep_data_attributes);
             if fit_html.len() > 300_000 {
-                warnings.push("fit_html_truncated".into());
+                warnings.push(crawl4rs_core::ContentQuality::FIT_HTML_TRUNCATED.into());
             }
             truncate_utf8(&mut fit_html, 300_000);
             (
@@ -144,15 +178,19 @@ impl PageProcessor for HtmlProcessor {
                 render_markdown(&fit_toks, cfg, &base, &mut warnings),
             )
         };
-        let fit_md = repo
-            .as_ref()
+        let fit_md = markdown_repo
             .map(|view| view.markdown.clone())
             .unwrap_or(fit_md);
-        let chosen = if let Some(view) = &repo {
+        let chosen = if let Some(view) = markdown_repo {
             view.markdown.clone()
         } else {
             match cfg.markdown_source {
-                MarkdownSource::Raw => render_markdown(&toks, cfg, &base, &mut warnings),
+                MarkdownSource::Raw => render_markdown(
+                    target_tokens.as_deref().unwrap_or(&toks),
+                    cfg,
+                    &base,
+                    &mut warnings,
+                ),
                 MarkdownSource::Cleaned => markdown_raw,
                 MarkdownSource::Fit => fit_md.clone(),
             }
@@ -214,7 +252,7 @@ fn render_markdown(
     base: &str,
     warnings: &mut Vec<String>,
 ) -> String {
-    let html = serialize(toks, true);
+    let html = serialize(without_svg_definitions(toks), true);
     let md = match crate::markdown::convert_markdown(&html, base) {
         Ok(md) if md.trim().is_empty() && !plain_from_tokens(toks).is_empty() => {
             warnings.push("markdown_empty_plain_text_fallback".into());
@@ -234,49 +272,6 @@ fn apply_only_text(md: String, cfg: &CrawlerRunConfig) -> String {
         crawl4rs_core::markdown_text(&md)
     } else {
         md
-    }
-}
-
-fn markdown_for_targets(
-    html: &str,
-    filtered: &[Tok<'_>],
-    cfg: &CrawlerRunConfig,
-    base: &str,
-    warnings: &mut Vec<String>,
-) -> String {
-    if cfg.target_elements.is_empty() {
-        return render_markdown(filtered, cfg, base, warnings);
-    }
-    let doc = scraper::Html::parse_document(html);
-    let mut combined = String::new();
-    for selector in &cfg.target_elements {
-        combined.push_str(&region_from(&doc, selector, html));
-    }
-    let doc = scraper::Html::parse_document(&combined);
-    let toks = dom_tokens(&doc);
-    render_markdown(&toks, cfg, base, warnings)
-}
-
-fn prepare_html(body: String, cfg: &CrawlerRunConfig) -> String {
-    let text = if noscript_unbalanced(&body) {
-        strip_noscript_tags(&body)
-    } else {
-        body
-    };
-    match (
-        cfg.css_selector.as_deref(),
-        cfg.excluded_selector.as_deref(),
-    ) {
-        (None, None) => text,
-        (Some(selector), excluded) => {
-            let doc = scraper::Html::parse_document(text.as_ref());
-            let html = region_from(&doc, selector, text.as_ref());
-            match excluded {
-                Some(excluded) => strip_selector(&html, excluded),
-                None => html,
-            }
-        }
-        (None, Some(excluded)) => strip_selector(&text, excluded),
     }
 }
 
@@ -364,28 +359,69 @@ fn strip_noscript_tags(html: &str) -> String {
     out
 }
 
-fn region_from(doc: &scraper::Html, selector: &str, fallback: &str) -> String {
-    let Ok(sel) = scraper::Selector::parse(selector) else {
-        return fallback.to_string();
-    };
-    doc.select(&sel)
-        .next()
-        .map(|el| el.inner_html())
-        .unwrap_or_else(|| fallback.to_string())
-}
-
-fn strip_selector(html: &str, selector: &str) -> String {
-    let Ok(sel) = scraper::Selector::parse(selector) else {
-        return html.to_string();
-    };
-    let mut doc = scraper::Html::parse_document(html);
-    let nodes: Vec<_> = doc.select(&sel).map(|el| el.id()).collect();
-    for id in nodes {
-        if let Some(mut node) = doc.tree.get_mut(id) {
-            node.detach();
+fn scope_html(
+    doc: &scraper::Html,
+    cfg: &CrawlerRunConfig,
+    warnings: &mut Vec<String>,
+) -> Option<String> {
+    let mut removed = Vec::new();
+    if let Some(input) = cfg.css_selector.as_deref() {
+        match scraper::Selector::parse(input) {
+            Ok(selector) => {
+                let matches: Vec<_> = doc.select(&selector).collect();
+                if matches.is_empty() {
+                    warnings.push(crawl4rs_core::ContentQuality::CSS_SELECTOR_NO_MATCH.into());
+                } else {
+                    let roots: HashSet<_> = matches.iter().map(|node| node.id()).collect();
+                    let mut ancestors = HashSet::new();
+                    for node in matches {
+                        for parent in node.ancestors() {
+                            if !ancestors.insert(parent.id()) {
+                                break;
+                            }
+                        }
+                    }
+                    // Keep ancestor elements for context, including table and list
+                    // structure. A selected subtree is kept intact once.
+                    let mut subtree = None;
+                    for edge in doc.tree.root().traverse() {
+                        if let Some(root) = subtree {
+                            if matches!(edge, Edge::Close(node) if node.id() == root) {
+                                subtree = None;
+                            }
+                        } else if let Edge::Open(node) = edge {
+                            let id = node.id();
+                            if roots.contains(&id) {
+                                subtree = Some(id);
+                            } else if !ancestors.contains(&id) {
+                                removed.push(id);
+                                subtree = Some(id);
+                            }
+                        }
+                    }
+                }
+            }
+            Err(_) => warnings.push("invalid_css_selector".into()),
         }
     }
-    doc.html()
+    if let Some(input) = cfg.excluded_selector.as_deref() {
+        match scraper::Selector::parse(input) {
+            Ok(selector) => removed.extend(doc.select(&selector).map(|node| node.id())),
+            Err(_) => warnings.push("invalid_excluded_selector".into()),
+        }
+    }
+    if removed.is_empty() {
+        return None;
+    }
+    let mut scoped = doc.clone();
+    for id in removed {
+        scoped
+            .tree
+            .get_mut(id)
+            .expect("node id from source DOM")
+            .detach();
+    }
+    Some(scoped.html())
 }
 
 fn flatten_blocks<'a>(blocks: &[Block<'a>]) -> Vec<Tok<'a>> {
@@ -458,8 +494,7 @@ fn walk<'a>(
                     }
                     continue;
                 }
-                let math_script = lname == "script" && crate::token::is_math_script(attrs);
-                if !math_script && (dropped_tag(&lname, cfg) || is_chrome(&lname, attrs)) {
+                if drop_element(&lname, attrs, cfg) {
                     if !*self_closing && !is_void(&lname) {
                         skip.push(lname);
                     }
@@ -490,7 +525,9 @@ fn walk<'a>(
                     }
                 }
                 if matches!(lname.as_str(), "img" | "video" | "audio") {
+                    let alt = attr(attrs, "alt").unwrap_or("");
                     if let Some(src) = attr(attrs, "src")
+                        .filter(|src| lname != "img" || !loading_image(src, alt))
                         .or_else(|| attr(attrs, "data-src"))
                         .or_else(|| attr(attrs, "data-original"))
                         .map(std::borrow::Cow::Borrowed)
@@ -500,8 +537,7 @@ fn walk<'a>(
                             Url::parse(s).is_ok_and(|u| matches!(u.scheme(), "http" | "https"))
                         })
                     {
-                        let alt = std::borrow::Cow::Borrowed(attr(attrs, "alt").unwrap_or(""))
-                            .into_owned();
+                        let alt = alt.to_owned();
                         let srcset =
                             std::borrow::Cow::Borrowed(attr(attrs, "srcset").unwrap_or(""))
                                 .into_owned();
@@ -725,6 +761,11 @@ fn dropped_tag(name: &str, cfg: &CrawlerRunConfig) -> bool {
         || (cfg.remove_forms && name == "form")
 }
 
+fn drop_element(name: &str, attrs: &[(&str, &str)], cfg: &CrawlerRunConfig) -> bool {
+    (dropped_tag(name, cfg) || is_chrome(name, attrs))
+        && !(name == "script" && crate::token::is_math_script(attrs))
+}
+
 fn is_void(name: &str) -> bool {
     matches!(
         name,
@@ -800,7 +841,26 @@ fn image_score(src: &str, alt: &str, desc: &str) -> i32 {
     score
 }
 
-fn serialize(toks: &[Tok<'_>], keep_data: bool) -> String {
+pub(crate) fn loading_image(src: &str, alt: &str) -> bool {
+    let alt = alt.trim().trim_end_matches(['.', '…']).trim_end();
+    if !alt.eq_ignore_ascii_case("loading") && !alt.eq_ignore_ascii_case("please wait") {
+        return false;
+    }
+    let path = src.split(['?', '#']).next().unwrap_or("");
+    path.rsplit('/').next().is_some_and(|name| {
+        name.split(|ch: char| !ch.is_ascii_alphanumeric())
+            .any(|part| {
+                ["loading", "loader", "spinner"]
+                    .iter()
+                    .any(|word| part.eq_ignore_ascii_case(word))
+            })
+    })
+}
+
+fn serialize<'a, 'source: 'a>(
+    toks: impl IntoIterator<Item = &'a Tok<'source>>,
+    keep_data: bool,
+) -> String {
     let mut out = String::new();
     let mut in_raw = false;
     for tok in toks {
@@ -893,6 +953,84 @@ fn is_chrome(name: &str, attrs: &[(&str, &str)]) -> bool {
     site_footer
         || attr(attrs, "id").is_some_and(chrome_attr)
         || attr(attrs, "class").is_some_and(chrome_attr)
+}
+
+fn duplicate_header_outlines(
+    doc: &scraper::Html,
+    base: &str,
+    page_url: &str,
+) -> HashSet<ego_tree::NodeId> {
+    use scraper::{ElementRef, Selector};
+    use std::sync::LazyLock;
+
+    static HEADERS: LazyLock<Selector> =
+        LazyLock::new(|| Selector::parse("header :is(ul, ol)[id]").expect("static selector"));
+    static NAVIGATION: LazyLock<Selector> =
+        LazyLock::new(|| Selector::parse(r#"[role="navigation"]"#).expect("static selector"));
+    static LINKS: LazyLock<Selector> =
+        LazyLock::new(|| Selector::parse("a[href]").expect("static selector"));
+
+    let headers: Vec<_> = doc.select(&HEADERS).take(16).collect();
+    if headers.is_empty() {
+        return HashSet::new();
+    }
+    let (Ok(base), Ok(mut page)) = (Url::parse(base), Url::parse(page_url)) else {
+        return HashSet::new();
+    };
+    page.set_fragment(None);
+    let outline = |region: ElementRef<'_>| {
+        let mut items = Vec::new();
+        for link in region.select(&LINKS).take(513) {
+            let mut target = base.join(link.attr("href")?).ok()?;
+            let fragment = target
+                .fragment()
+                .filter(|fragment| !fragment.is_empty())?
+                .to_owned();
+            target.set_fragment(None);
+            if target != page || items.len() == 512 {
+                return None;
+            }
+            let label = link
+                .text()
+                .flat_map(str::split_whitespace)
+                .collect::<Vec<_>>()
+                .join(" ");
+            if label.is_empty() {
+                return None;
+            }
+            items.push((fragment, label));
+        }
+        (items.len() >= 5).then_some(items)
+    };
+    let known: HashSet<_> = doc
+        .select(&NAVIGATION)
+        .take(16)
+        .filter_map(outline)
+        .collect();
+    if known.is_empty() {
+        return HashSet::new();
+    }
+    headers
+        .into_iter()
+        .filter_map(|list| {
+            let items = outline(list)?;
+            if !known.contains(&items)
+                || !list.descendants().filter_map(ElementRef::wrap).all(|node| {
+                    matches!(
+                        node.value().name(),
+                        "ul" | "ol" | "li" | "a" | "span" | "code" | "em" | "strong"
+                    )
+                })
+                || !list
+                    .text()
+                    .flat_map(str::split_whitespace)
+                    .eq(items.iter().flat_map(|(_, label)| label.split_whitespace()))
+            {
+                return None;
+            }
+            Some(list.id())
+        })
+        .collect()
 }
 
 fn is_pagination(attrs: &[(&str, &str)]) -> bool {
@@ -1018,6 +1156,74 @@ mod tests {
         markdown
             .match_indices("[](")
             .any(|(idx, _)| !markdown[..idx].ends_with('!'))
+    }
+
+    #[test]
+    fn extraction_omits_loading_images_and_hidden_svg_definitions() {
+        let page = FetchedPage {
+            final_url: "https://example.com/chart".into(),
+            body: br#"<html><body><a href="/chart"><svg><defs><g id="countdown"><text>Placeholder countdown</text></g></defs><text>Visible chart label</text></svg></a>
+              <img src="/loader_beige_2x.gif" alt="Loading">
+              <img src="/spinner.gif" data-src="/actual-figure.jpg" alt="Loading&#x2026;">
+              <img src="/loader.jpg" alt="Wheeled front loader">
+              </body></html>"#.to_vec(),
+            ..FetchedPage::default()
+        };
+        for markdown_source in [MarkdownSource::Raw, MarkdownSource::Cleaned] {
+            let cfg = CrawlerRunConfig {
+                markdown_source,
+                ..Default::default()
+            };
+            let result = HtmlProcessor.process(&page, &cfg);
+            assert!(!result.markdown.raw.contains("Placeholder countdown"));
+            assert!(!result.plain_text.contains("Placeholder countdown"));
+            assert!(result.markdown.raw.contains("Visible chart label"));
+            assert!(result.cleaned_html.contains("<defs>"));
+            assert!(result.markdown.raw.contains("/actual-figure.jpg"));
+            assert!(result.markdown.raw.contains("/loader.jpg"));
+            assert!(!result.markdown.raw.contains("/loader_beige_2x.gif"));
+            assert!(!result.markdown.raw.contains("/spinner.gif"));
+            assert_eq!(result.media.images.len(), 2);
+        }
+    }
+
+    #[test]
+    fn head_pagination_preserves_the_base_and_reuses_matching_article_links() {
+        let page = page_of(
+            r##"<html><head><base href="/chapters/">
+            <link rel="NeXt" href="?page=2#intro" title="Second chapter">
+            <link rel="next alternate" href="third.html">
+            <link rel="next" href="?page=2">
+            <link rel="next" class="ignore" href="/excluded">
+            <link rel="next" href="/post#self">
+            <link rel="next" href="https://other.example/elsewhere">
+            <link rel="next" href="https://user:pass@example.com/credentials">
+            <link rel="prev" href="/previous">
+            </head><body><article><a href="/ordinary">Ordinary</a>
+            <a href="?page=2#intro">Read chapter two</a></article></body></html>"##,
+        );
+        let cfg = CrawlerRunConfig {
+            css_selector: Some("article".into()),
+            excluded_selector: Some(".ignore".into()),
+            exclude_external_links: true,
+            ..Default::default()
+        };
+        let result = HtmlProcessor.process(&page, &cfg);
+        let links = &result.links.internal;
+        assert_eq!(
+            links
+                .iter()
+                .map(|link| link.href.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "https://example.com/chapters/?page=2#intro",
+                "https://example.com/chapters/third.html",
+                "https://example.com/ordinary",
+            ]
+        );
+        assert_eq!(links[0].text, "Read chapter two");
+        assert!(result.links.external.is_empty());
+        assert!(!result.markdown.raw.contains("third.html"));
     }
 
     #[test]
@@ -1335,6 +1541,105 @@ mod tests {
     }
 
     #[test]
+    fn css_selector_keeps_repeated_rows_and_their_table_context() {
+        let page = page_of(
+            r#"<html><head><title>Published listings</title><base href="https://example.com/news/"></head>
+            <body><nav><a href="/unrelated">Unrelated page</a></nav><table id="listings">
+              <tr class="listing"><td><a href="first">First listing</a></td></tr>
+              <tr class="listing sponsor"><td>Sponsored slot</td></tr>
+              <tr class="listing"><td><a href="second"><span>Second listing</span></a></td></tr>
+            </table></body></html>"#,
+        );
+        let cfg = CrawlerRunConfig {
+            css_selector: Some(".listing, .listing span".into()),
+            excluded_selector: Some("#listings .sponsor".into()),
+            ..Default::default()
+        };
+        let processed = HtmlProcessor.process(&page, &cfg);
+        let markdown = &processed.markdown.raw;
+        assert!(markdown.contains("First listing"), "{markdown}");
+        assert_eq!(markdown.matches("Second listing").count(), 1, "{markdown}");
+        assert!(!markdown.contains("Sponsored slot"), "{markdown}");
+        assert!(!markdown.contains("Unrelated page"), "{markdown}");
+        assert_eq!(processed.metadata["title"], "Published listings");
+        assert_eq!(processed.tables.len(), 1);
+        assert_eq!(processed.links.internal.len(), 2);
+        assert_eq!(
+            processed.links.internal[1].href,
+            "https://example.com/news/second"
+        );
+    }
+
+    #[test]
+    fn markdown_targets_keep_all_matching_sections_once_and_preserve_page_links() {
+        let page = page_of(
+            r#"<html><body>
+            <p><a href="/outside">Outside content</a></p>
+            <article class="result"><h2>First result</h2><p class="inner">Nested result</p>
+              <aside>Excluded sidebar</aside></article>
+            <article class="result"><h2>Second result</h2><p>Second body</p></article>
+            <aside><p class="result">Excluded ancestor</p></aside>
+            </body></html>"#,
+        );
+        for (source, content_filter) in [
+            (MarkdownSource::Cleaned, ContentFilterKind::None),
+            (MarkdownSource::Fit, ContentFilterKind::None),
+            (MarkdownSource::Fit, ContentFilterKind::Pruning),
+        ] {
+            let cfg = CrawlerRunConfig {
+                markdown_source: source,
+                content_filter,
+                target_elements: vec![
+                    ".inner".into(),
+                    ".absent".into(),
+                    ":".into(),
+                    ".result".into(),
+                ],
+                excluded_tags: vec!["aside".into()],
+                word_count_threshold: 0,
+                ..Default::default()
+            };
+            let processed = HtmlProcessor.process(&page, &cfg);
+            let markdown = &processed.markdown.raw;
+            assert!(markdown.contains("## First result"), "{markdown}");
+            assert!(markdown.contains("## Second result"), "{markdown}");
+            assert_eq!(markdown.matches("Nested result").count(), 1, "{markdown}");
+            assert!(!markdown.contains("Outside content"), "{markdown}");
+            assert!(!markdown.contains("Excluded"), "{markdown}");
+            assert!(markdown.find("First result") < markdown.find("Second result"));
+            assert!(processed.cleaned_html.contains("Outside content"));
+            assert!(!processed.fit_html.contains("Outside content"));
+            assert_eq!(
+                processed.metadata["content_quality.warnings"],
+                "invalid_target_element_selector"
+            );
+            assert!(
+                processed
+                    .links
+                    .internal
+                    .iter()
+                    .any(|link| link.href.ends_with("/outside"))
+            );
+        }
+    }
+
+    #[test]
+    fn markdown_target_misses_fall_back_to_cleaned_content_once() {
+        let page = page_of("<p>Keep this text</p><aside>Exclude this text</aside>");
+        let cfg = CrawlerRunConfig {
+            target_elements: vec![".missing".into(), "#absent".into()],
+            excluded_tags: vec!["aside".into()],
+            ..Default::default()
+        };
+        let processed = HtmlProcessor.process(&page, &cfg);
+        assert_eq!(processed.markdown.raw.trim(), "Keep this text");
+        assert_eq!(
+            processed.metadata["content_quality.warnings"],
+            "target_elements_no_match_fallback"
+        );
+    }
+
+    #[test]
     fn markdown_keeps_tables_lists_quotes_and_code() {
         let html = r#"<html><body>
             <table><tr><th>H</th><th>I</th></tr><tr><td>C</td><td>D|E</td></tr></table>
@@ -1588,9 +1893,15 @@ fn escape_text(text: &str) -> String {
 
 /// Borrow tokens directly from the HTML5 DOM, including its repaired structure.
 fn dom_tokens(doc: &scraper::Html) -> Vec<Tok<'_>> {
-    use ego_tree::iter::Edge;
+    dom_tokens_where(doc, |_| true)
+}
+
+fn dom_tokens_where<'a>(
+    doc: &'a scraper::Html,
+    mut include: impl FnMut(Edge<'a, scraper::Node>) -> bool,
+) -> Vec<Tok<'a>> {
     let mut toks = Vec::new();
-    for edge in doc.tree.root().traverse() {
+    for edge in doc.tree.root().traverse().filter(|edge| include(*edge)) {
         match edge {
             Edge::Open(node) => match node.value() {
                 scraper::Node::Element(el) => toks.push(Tok::Start {
@@ -1611,6 +1922,57 @@ fn dom_tokens(doc: &scraper::Html) -> Vec<Tok<'_>> {
         }
     }
     toks
+}
+
+fn markdown_target_tokens<'a>(
+    doc: &'a scraper::Html,
+    cfg: &CrawlerRunConfig,
+    warnings: &mut Vec<String>,
+) -> Option<Vec<Tok<'a>>> {
+    if cfg.target_elements.is_empty() {
+        return None;
+    }
+    let mut roots = HashSet::new();
+    let mut invalid = false;
+    for input in &cfg.target_elements {
+        match scraper::Selector::parse(input) {
+            Ok(selector) => roots.extend(doc.select(&selector).map(|element| element.id())),
+            Err(_) => invalid = true,
+        }
+    }
+    if invalid {
+        warnings.push("invalid_target_element_selector".into());
+    }
+    if roots.is_empty() {
+        warnings.push(crawl4rs_core::ContentQuality::TARGET_ELEMENTS_NO_MATCH.into());
+        return None;
+    }
+
+    let mut region = None;
+    let mut attrs = Vec::new();
+    Some(dom_tokens_where(doc, |edge| {
+        if let Some((root, include)) = region {
+            if matches!(edge, Edge::Close(node) if node.id() == root) {
+                region = None;
+            }
+            return include;
+        }
+        if let Edge::Open(node) = edge
+            && let scraper::Node::Element(element) = node.value()
+        {
+            // A target inside a discarded ancestor must stay discarded.
+            // Traverse selected subtrees once, even if nested roots also match.
+            attrs.clear();
+            attrs.extend(element.attrs());
+            if drop_element(element.name(), &attrs, cfg) {
+                region = Some((node.id(), false));
+            } else if roots.contains(&node.id()) {
+                region = Some((node.id(), true));
+                return true;
+            }
+        }
+        false
+    }))
 }
 
 fn capture_document_meta(
@@ -1672,6 +2034,88 @@ fn capture_document_meta(
     }
     if !data.is_empty() {
         meta.insert("json_ld".into(), serde_json::to_string(&data).unwrap());
+    }
+}
+
+fn collect_next_links(
+    doc: &scraper::Html,
+    base: &str,
+    page_url: &str,
+    cfg: &CrawlerRunConfig,
+    links: &mut LinkSet,
+) {
+    if dropped_tag("head", cfg) || dropped_tag("link", cfg) {
+        return;
+    }
+    let (Ok(base), Ok(mut page)) = (Url::parse(base), Url::parse(page_url)) else {
+        return;
+    };
+    page.set_fragment(None);
+    let selected =
+        scraper::Selector::parse("head link[rel~='next' i][href]").expect("static selector");
+    let excluded = cfg
+        .excluded_selector
+        .as_deref()
+        .and_then(|selector| scraper::Selector::parse(selector).ok());
+    let (mut internal_next, mut external_next) = (0, 0);
+    for el in doc.select(&selected).take(16) {
+        if excluded.as_ref().is_some_and(|selector| {
+            selector.matches(&el)
+                || el
+                    .ancestors()
+                    .filter_map(scraper::ElementRef::wrap)
+                    .any(|ancestor| selector.matches(&ancestor))
+        }) {
+            continue;
+        }
+        let href = el.value().attr("href").unwrap_or("").trim();
+        if href.is_empty() || href.starts_with('#') || href.len() > 8192 {
+            continue;
+        }
+        let Ok(mut url) = base.join(href) else {
+            continue;
+        };
+        url.set_fragment(None);
+        if url == page
+            || !matches!(url.scheme(), "http" | "https")
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || is_infrastructure_url(url.as_str())
+            || social_or_blocked(url.host_str(), cfg)
+        {
+            continue;
+        }
+        let external = url.host_str() != page.host_str();
+        if external && cfg.exclude_external_links {
+            continue;
+        }
+        let (group, next_index) = if external {
+            (&mut links.external, &mut external_next)
+        } else {
+            (&mut links.internal, &mut internal_next)
+        };
+        if let Some(index) = group
+            .iter()
+            .position(|link| link.href.split('#').next() == Some(url.as_str()))
+        {
+            if index < *next_index {
+                continue;
+            }
+            group[*next_index..=index].rotate_right(1);
+        } else {
+            let title = el.value().attr("title").unwrap_or("").trim();
+            group.insert(
+                *next_index,
+                Link {
+                    href: url.to_string(),
+                    domain: url.host_str().unwrap_or_default().into(),
+                    text: title.into(),
+                    title: title.into(),
+                    ..Default::default()
+                },
+            );
+        }
+        *next_index += 1;
     }
 }
 
@@ -1774,10 +2218,48 @@ pub(crate) fn escape_markdown_title(title: &str) -> String {
     out
 }
 
+fn without_svg_definitions<'a, 'source>(
+    toks: &'a [Tok<'source>],
+) -> impl Iterator<Item = &'a Tok<'source>> {
+    let mut svg_depth = 0usize;
+    let mut skipped_depth = 0usize;
+    toks.iter().filter(move |tok| match tok {
+        Tok::Start {
+            name, self_closing, ..
+        } if skipped_depth > 0
+            || (svg_depth > 0
+                && matches!(
+                    *name,
+                    "defs" | "symbol" | "clipPath" | "mask" | "pattern" | "marker" | "filter"
+                )) =>
+        {
+            skipped_depth += usize::from(!self_closing);
+            false
+        }
+        Tok::End { .. } if skipped_depth > 0 => {
+            skipped_depth -= 1;
+            false
+        }
+        Tok::Start {
+            name: "svg",
+            self_closing: false,
+            ..
+        } => {
+            svg_depth += 1;
+            true
+        }
+        Tok::End { name: "svg" } => {
+            svg_depth = svg_depth.saturating_sub(1);
+            true
+        }
+        _ => skipped_depth == 0,
+    })
+}
+
 fn plain_from_tokens(toks: &[Tok<'_>]) -> String {
     let mut text = String::new();
     let mut skipped = 0usize;
-    for tok in toks {
+    for tok in without_svg_definitions(toks) {
         match tok {
             Tok::Start {
                 self_closing: false,
@@ -1881,6 +2363,9 @@ fn enrich_media(
         let srcset = sets.join(", ");
         for src in candidates {
             if !url::Url::parse(&src).is_ok_and(|u| matches!(u.scheme(), "http" | "https")) {
+                continue;
+            }
+            if attrs.name() == "img" && loading_image(&src, &alt) {
                 continue;
             }
             let (list, positions) = match parent_tag {

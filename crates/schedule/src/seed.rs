@@ -1,19 +1,14 @@
-use crawl4rs_core::{CrawlError, CrawlerRunConfig, Pipeline};
-use memchr::memmem::find;
+use crawl4rs_core::{CrawlError, CrawlerRunConfig, FailureCode, Pipeline};
+use quick_xml::{Reader, events::Event};
+use std::collections::{HashSet, VecDeque};
+use tokio::time::{Instant, timeout_at};
+
+const MAX_SITEMAPS: usize = 100;
+const MAX_PENDING: usize = 1_000;
+const MAX_URLS: usize = 100_000;
+const MAX_URL_BYTES: usize = 8192;
 
 pub async fn seed_sitemaps(
-    pipeline: &Pipeline,
-    origin: &str,
-    config: &CrawlerRunConfig,
-) -> Result<Vec<String>, CrawlError> {
-    tokio::time::timeout(
-        config.timeout(),
-        seed_sitemaps_inner(pipeline, origin, config),
-    )
-    .await
-    .map_err(|_| CrawlError::PolicyDenied("sitemap task deadline exceeded; retry later".into()))?
-}
-async fn seed_sitemaps_inner(
     pipeline: &Pipeline,
     origin: &str,
     config: &CrawlerRunConfig,
@@ -22,58 +17,90 @@ async fn seed_sitemaps_inner(
         return Ok(Vec::new());
     }
     crawl4rs_core::validate_network_config(pipeline, config)?;
-    pipeline.validate_approved_origin(origin)?;
-    if !config.check_robots_txt {
-        return Err(CrawlError::PolicyDenied(
-            "check_robots_txt=false is forbidden for sitemap discovery".into(),
-        ));
-    }
+
+    let deadline = Instant::now() + config.timeout();
     let user_agent = config.user_agent_or(&pipeline.default_user_agent);
-    let mut maps = pipeline
-        .robots
-        .sitemaps(origin, user_agent, config.public_only)
-        .await?;
-    if maps.is_empty() {
-        maps.push(format!("{origin}/sitemap.xml"));
+    let maps = timeout_at(
+        deadline,
+        pipeline
+            .robots
+            .sitemaps(origin, user_agent, config.public_only),
+    )
+    .await
+    .map_err(|_| sitemap_deadline())??;
+    let mut pending: VecDeque<_> = maps
+        .into_iter()
+        .filter(|map| valid_location(map))
+        .take(MAX_PENDING)
+        .collect();
+    if pending.is_empty() {
+        pending.push_back(format!("{origin}/sitemap.xml"));
     }
-    let mut urls = Vec::new();
-    let mut pending = maps;
-    let mut seen = std::collections::HashSet::new();
-    while let Some(map) = pending.pop() {
-        if seen.len() >= 100 || pending.len() > 1000 {
-            return Err(CrawlError::Other("sitemap discovery limit exceeded".into()));
-        }
-        if !seen.insert(map.clone()) {
+    let mut urls = HashSet::new();
+    let mut visited = HashSet::new();
+    let mut first_error = None;
+    while let Some(map) = pending.pop_front() {
+        if !valid_location(&map) || !visited.insert(map.clone()) {
             continue;
         }
-        let body = fetch_text(pipeline, &map, config).await?;
-        let locs = extract_locs(&body);
-        if locs.len().saturating_add(urls.len()) > 100_000 {
-            return Err(CrawlError::Other("sitemap URL capacity exceeded".into()));
+        let result = timeout_at(deadline, fetch_sitemap(pipeline, &map, config, deadline))
+            .await
+            .map_err(|_| sitemap_deadline())
+            .and_then(|result| result);
+        match result {
+            Ok((Kind::Index, children)) => {
+                let space = MAX_PENDING - pending.len();
+                pending.extend(children.into_iter().take(space));
+            }
+            Ok((Kind::Pages, pages)) => {
+                urls = crawl4rs_core::run_cpu(move || {
+                    for page in pages {
+                        urls.insert(page);
+                        if urls.len() == MAX_URLS {
+                            break;
+                        }
+                    }
+                    urls
+                })
+                .await;
+            }
+            Err(error) => {
+                tracing::info!(
+                    code = error.failure_code().as_str(),
+                    "sitemap document unavailable"
+                );
+                first_error.get_or_insert(error);
+            }
         }
-        if body.to_ascii_lowercase().contains("<sitemapindex") {
-            pending.extend(locs);
-        } else {
-            urls.extend(locs);
+        if visited.len() == MAX_SITEMAPS || urls.len() == MAX_URLS || Instant::now() >= deadline {
+            break;
         }
     }
-    urls.sort();
-    urls.dedup();
-    Ok(urls)
+    if urls.is_empty()
+        && let Some(error) = first_error
+    {
+        return Err(error);
+    }
+    Ok(crawl4rs_core::run_cpu(move || {
+        let mut urls: Vec<_> = urls.into_iter().collect();
+        urls.sort();
+        urls
+    })
+    .await)
 }
 
-async fn fetch_text(
+fn sitemap_deadline() -> CrawlError {
+    CrawlError::fetch("sitemap discovery deadline exceeded").diagnosed(FailureCode::Deadline)
+}
+
+async fn fetch_sitemap(
     pipeline: &Pipeline,
     url: &str,
     config: &CrawlerRunConfig,
-) -> Result<String, CrawlError> {
-    if config.user_agent_or(&pipeline.default_user_agent) != pipeline.default_user_agent {
-        return Err(CrawlError::Other(
-            "sitemap identity must match crawler identity".into(),
-        ));
-    }
+    deadline: Instant,
+) -> Result<(Kind, Vec<String>), CrawlError> {
     // Discovery is a control fetch, independent of page rendering options.
-    let mut cfg = CrawlerRunConfig {
+    let cfg = CrawlerRunConfig {
         public_only: config.public_only,
         user_agent: config.user_agent.clone(),
         headers: config.headers.clone(),
@@ -82,47 +109,245 @@ async fn fetch_text(
         host_rps: config.host_rps,
         site_policies: config.site_policies.clone(),
         content_purpose: config.content_purpose,
-        page_timeout_ms: config.page_timeout_ms,
+        page_timeout_ms: deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis()
+            .max(1) as u64,
+        fetch_mode: crawl4rs_core::FetchMode::Http,
         ..Default::default()
     };
-    cfg.fetch_mode = crawl4rs_core::FetchMode::Http;
-    cfg.method = "GET".into();
-    cfg.body = None;
     let page = pipeline.fetch_network(url, &cfg, None).await?;
     if !(200..300).contains(&page.status) {
         return Err(CrawlError::fetch(format!("sitemap HTTP {}", page.status))
-            .diagnosed(crawl4rs_core::FailureCode::HttpStatus));
+            .diagnosed(FailureCode::HttpStatus));
     }
-    Ok(String::from_utf8_lossy(&page.body).into_owned())
+    if page.truncated || page.header("content-range").is_some() {
+        return Err(sitemap_parse_error("incomplete sitemap body"));
+    }
+    crawl4rs_core::run_cpu(move || decode_sitemap(&page.body)).await
 }
 
-pub fn extract_locs(xml: &str) -> Vec<String> {
-    let bytes = xml.as_bytes();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while let Some(rel) = find(&bytes[i..], b"<loc>") {
-        let start = i + rel + 5;
-        if let Some(end_rel) = find(&bytes[start..], b"</loc>") {
-            let text = &xml[start..start + end_rel];
-            let text = text.trim();
-            if text.starts_with("http://") || text.starts_with("https://") {
-                out.push(text.to_string());
-            }
-            i = start + end_rel + 6;
-        } else {
-            break;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Index,
+    Pages,
+}
+impl Kind {
+    fn from_root(name: &str) -> Option<Self> {
+        match name {
+            "sitemapindex" => Some(Self::Index),
+            "urlset" => Some(Self::Pages),
+            _ => None,
         }
     }
-    out
+
+    fn entry(self) -> &'static str {
+        match self {
+            Self::Index => "sitemap",
+            Self::Pages => "url",
+        }
+    }
+
+    fn limit(self) -> usize {
+        match self {
+            Self::Index => MAX_PENDING,
+            Self::Pages => MAX_URLS,
+        }
+    }
+}
+
+fn sitemap_parse_error(reason: impl std::fmt::Display) -> CrawlError {
+    CrawlError::fetch(format!("invalid sitemap: {reason}")).diagnosed(FailureCode::Parsing)
+}
+
+fn decode_sitemap(body: &[u8]) -> Result<(Kind, Vec<String>), CrawlError> {
+    let limit = crawl4rs_core::MAX_BODY_BYTES;
+    if body.len() > limit {
+        return Err(sitemap_parse_error("body exceeds size limit"));
+    }
+    let decoded;
+    let bytes = if body.starts_with(&[0x1f, 0x8b]) {
+        let gzip = flate2::read::MultiGzDecoder::new(body);
+        let mut reader = std::io::Read::take(gzip, (limit + 1) as u64);
+        let mut expanded = Vec::new();
+        std::io::Read::read_to_end(&mut reader, &mut expanded).map_err(sitemap_parse_error)?;
+        if expanded.len() > limit {
+            return Err(sitemap_parse_error("expanded gzip exceeds size limit"));
+        }
+        decoded = expanded;
+        &decoded
+    } else {
+        body
+    };
+    let input = std::str::from_utf8(bytes)
+        .map_err(sitemap_parse_error)?
+        .trim_start_matches('\u{feff}')
+        .trim();
+    if input.starts_with('<') {
+        parse_sitemap_xml(input)
+    } else {
+        let mut urls = Vec::new();
+        for line in input.lines().map(str::trim).filter(|line| !line.is_empty()) {
+            if !valid_location(line) {
+                return Err(sitemap_parse_error(
+                    "expected an HTTP URL on each text line",
+                ));
+            }
+            if urls.len() < MAX_URLS {
+                urls.push(line.to_owned());
+            }
+        }
+        Ok((Kind::Pages, urls))
+    }
+}
+
+fn valid_location(value: &str) -> bool {
+    value.len() <= MAX_URL_BYTES
+        && url::Url::parse(value).is_ok_and(|url| {
+            matches!(url.scheme(), "http" | "https")
+                && url.host_str().is_some()
+                && url.username().is_empty()
+                && url.password().is_none()
+        })
+}
+
+fn parse_sitemap_xml(input: &str) -> Result<(Kind, Vec<String>), CrawlError> {
+    let mut reader = Reader::from_str(input);
+    let mut kind = None;
+    let mut depth = 0usize;
+    let mut entry = false;
+    let mut location = None;
+    let mut urls = Vec::new();
+    loop {
+        match reader.read_event().map_err(sitemap_parse_error)? {
+            Event::Start(tag) => {
+                let name = tag.local_name();
+                match depth {
+                    0 => read_root(&mut kind, name.as_ref())?,
+                    1 => entry = kind.is_some_and(|kind| name.as_ref() == kind.entry()),
+                    2 if entry && name.as_ref() == "loc" => location = Some(String::new()),
+                    3 => location = None, // A location is text, never nested markup.
+                    64.. => return Err(sitemap_parse_error("XML nesting exceeds limit")),
+                    _ => {}
+                }
+                depth += 1;
+            }
+            Event::Empty(tag) if depth == 0 => read_root(&mut kind, tag.local_name().as_ref())?,
+            Event::Empty(_) if depth == 3 => location = None,
+            Event::End(_) => {
+                depth = depth
+                    .checked_sub(1)
+                    .ok_or_else(|| sitemap_parse_error("unmatched closing tag"))?;
+                if depth == 2
+                    && let Some(value) = location.take()
+                    && let Some(kind) = kind
+                    && urls.len() < kind.limit()
+                    && valid_location(value.trim())
+                {
+                    urls.push(value.trim().to_owned());
+                }
+            }
+            Event::Text(text) if location.is_some() => {
+                append_location(&mut location, text.as_ref());
+            }
+            Event::CData(text) if location.is_some() => {
+                append_location(&mut location, text.as_ref());
+            }
+            Event::GeneralRef(reference) if location.is_some() => {
+                let entity = format!("&{};", reference.as_ref());
+                let decoded = quick_xml::escape::unescape(&entity).map_err(sitemap_parse_error)?;
+                append_location(&mut location, &decoded);
+            }
+            Event::Text(text) if depth == 0 && !text.as_ref().trim().is_empty() => {
+                return Err(sitemap_parse_error("unexpected text outside XML root"));
+            }
+            Event::DocType(_) => {
+                return Err(sitemap_parse_error("XML document types are unsupported"));
+            }
+            Event::Eof if depth == 0 => break,
+            Event::Eof => return Err(sitemap_parse_error("unclosed XML element")),
+            _ => {}
+        }
+    }
+    Ok((
+        kind.ok_or_else(|| sitemap_parse_error("missing XML root"))?,
+        urls,
+    ))
+}
+
+fn read_root(kind: &mut Option<Kind>, name: &str) -> Result<(), CrawlError> {
+    if kind.is_some() {
+        return Err(sitemap_parse_error("multiple XML roots"));
+    }
+    *kind = Some(Kind::from_root(name).ok_or_else(|| sitemap_parse_error("unexpected XML root"))?);
+    Ok(())
+}
+
+fn append_location(location: &mut Option<String>, text: &str) {
+    if let Some(value) = location {
+        if value.len().saturating_add(text.len()) <= MAX_URL_BYTES {
+            value.push_str(text);
+        } else {
+            *location = None;
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
 
     #[test]
-    fn locs_from_sitemap() {
-        let xml = "<urlset><url><loc>https://example.com/a</loc></url><url><loc>https://example.com/b</loc></url></urlset>";
-        assert_eq!(extract_locs(xml).len(), 2);
+    fn sitemap_xml_decodes_only_page_locations_and_preserves_query_delimiters() {
+        let body = br#"<?xml version="1.0"?>
+          <sm:urlset xmlns:sm="http://www.sitemaps.org/schemas/sitemap/0.9" xmlns:image="http://www.google.com/schemas/sitemap-image/1.1">
+            <sm:url><sm:loc>https://example.com/a?a=1&amp;b=2&#35;section</sm:loc>
+              <image:image><image:loc>https://example.com/image.png</image:loc></image:image>
+            </sm:url>
+            <sm:url><sm:loc><![CDATA[https://example.com/b]]></sm:loc></sm:url>
+            <sm:url><sm:loc>https://example.com/nested<invalid/></sm:loc></sm:url>
+          </sm:urlset>"#;
+        assert_eq!(
+            decode_sitemap(body).unwrap(),
+            (
+                Kind::Pages,
+                vec![
+                    "https://example.com/a?a=1&b=2#section".into(),
+                    "https://example.com/b".into(),
+                ]
+            )
+        );
+        for bad in [
+            "<urlset><url>",
+            "<html><loc>https://example.com</loc></html>",
+            "<!DOCTYPE urlset SYSTEM 'file:///local'><urlset/>",
+        ] {
+            assert!(decode_sitemap(bad.as_bytes()).is_err());
+        }
+    }
+
+    #[test]
+    fn gzip_sitemaps_validate_the_trailer_and_bound_expansion() {
+        fn gzip(body: &[u8]) -> Vec<u8> {
+            let mut encoder =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            encoder.write_all(body).unwrap();
+            encoder.finish().unwrap()
+        }
+        let mut body = gzip(b"https://example.com/plain\n");
+        assert_eq!(
+            decode_sitemap(&body).unwrap(),
+            (Kind::Pages, vec!["https://example.com/plain".into()])
+        );
+        body.pop();
+        assert!(decode_sitemap(&body).is_err());
+        let oversized = gzip(&vec![b' '; crawl4rs_core::MAX_BODY_BYTES + 1]);
+        assert!(
+            decode_sitemap(&oversized)
+                .unwrap_err()
+                .to_string()
+                .contains("expanded gzip exceeds size limit")
+        );
     }
 }

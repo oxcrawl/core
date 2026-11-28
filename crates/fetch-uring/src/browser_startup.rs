@@ -9,12 +9,18 @@ use std::{
         unix::ffi::OsStrExt,
     },
     path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::sync::{Semaphore, oneshot};
 
 static STARTUP_SLOTS: Semaphore = Semaphore::const_new(8);
+static STDERR_SLOTS: Semaphore = Semaphore::const_new(32);
 const STDERR_LIMIT: usize = 64 * 1024;
+const STDERR_CHECK_INTERVAL: Duration = Duration::from_millis(500);
 
 async fn run<T: Send + 'static>(
     required: &'static [u8],
@@ -184,67 +190,146 @@ pub async fn create_browser_profile(path: PathBuf) -> io::Result<()> {
     .await
 }
 
-/// Read the advertisement from Chromium itself. The worker owns the pipe and
-/// buffers until completion even when the caller drops its startup future.
-pub async fn browser_devtools_advertisement(pipe: OwnedFd) -> io::Result<String> {
-    run(
-        &[opcode::Read::CODE, opcode::LinkTimeout::CODE],
-        move |ring| {
-            let deadline = Instant::now() + Duration::from_secs(10);
-            let mut output = Vec::new();
+/// Keeps the browser's stderr reader alive until its session finishes.
+pub struct BrowserStderr(Arc<AtomicBool>);
+
+impl Drop for BrowserStderr {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Return the DevTools advertisement and keep draining stderr with fixed storage.
+pub async fn browser_devtools_advertisement(pipe: OwnedFd) -> io::Result<(String, BrowserStderr)> {
+    let permit = STDERR_SLOTS.try_acquire().map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "Chromium stderr readers at capacity",
+        )
+    })?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let guard = BrowserStderr(stop.clone());
+    let (reply, result) = oneshot::channel();
+    std::thread::Builder::new()
+        .name("chrome-stderr".into())
+        .spawn(move || {
+            let _permit = permit;
             let mut buffer = [0u8; 4096];
-            loop {
-                let remaining =
-                    deadline
-                        .checked_duration_since(Instant::now())
-                        .ok_or_else(|| {
-                            io::Error::new(
-                                io::ErrorKind::TimedOut,
-                                "Chromium DevTools startup timed out",
-                            )
-                        })?;
-                let entry = opcode::Read::new(
-                    types::Fd(pipe.as_raw_fd()),
-                    buffer.as_mut_ptr(),
-                    buffer.len() as u32,
-                )
-                .offset(u64::MAX)
-                .build();
-                let count = timed(ring, entry, remaining).map_err(|error| {
-                    if error.raw_os_error() == Some(libc::ECANCELED) {
-                        io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            "Chromium DevTools startup timed out",
-                        )
-                    } else {
-                        error
-                    }
-                })?;
-                if count == 0 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "Chromium exited before DevTools",
-                    ));
+            let setup = startup_ring(&[opcode::Read::CODE, opcode::LinkTimeout::CODE]).and_then(
+                |mut ring| {
+                    read_advertisement(&mut ring, &pipe, &mut buffer, &stop)
+                        .map(|endpoint| (ring, endpoint))
+                },
+            );
+            let (mut ring, endpoint) = match setup {
+                Ok(value) => value,
+                Err(error) => {
+                    let _ = reply.send(Err(error));
+                    return;
                 }
-                if output.len() + count > STDERR_LIMIT {
-                    return Err(io::Error::other("Chromium startup stderr exceeded limit"));
-                }
-                output.extend_from_slice(&buffer[..count]);
-                if let Some(endpoint) =
-                    output
-                        .split_inclusive(|&byte| byte == b'\n')
-                        .find_map(|line| {
-                            let line = line.strip_suffix(b"\n")?;
-                            let url = line.strip_prefix(b"DevTools listening on ")?;
-                            std::str::from_utf8(url)
-                                .ok()
-                                .map(|url| url.trim_end_matches('\r').to_owned())
-                        })
-                {
-                    return Ok(endpoint);
+            };
+            if reply.send(Ok(endpoint)).is_err() {
+                return;
+            }
+            while !stop.load(Ordering::Relaxed) {
+                match read_stderr(&mut ring, &pipe, &mut buffer, STDERR_CHECK_INTERVAL) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(error) if error.raw_os_error() == Some(libc::ECANCELED) => {}
+                    Err(_) => break,
                 }
             }
-        },
+            // The linked read and timeout both complete before the pipe and buffer drop.
+        })?;
+    let endpoint = result
+        .await
+        .map_err(|_| io::Error::other("Chromium stderr reader stopped"))??;
+    Ok((endpoint, guard))
+}
+
+fn read_stderr(
+    ring: &mut IoUring,
+    pipe: &OwnedFd,
+    buffer: &mut [u8],
+    timeout: Duration,
+) -> io::Result<usize> {
+    let entry = opcode::Read::new(
+        types::Fd(pipe.as_raw_fd()),
+        buffer.as_mut_ptr(),
+        buffer.len() as u32,
     )
-    .await
+    .offset(u64::MAX)
+    .build();
+    timed(ring, entry, timeout)
+}
+
+fn read_advertisement(
+    ring: &mut IoUring,
+    pipe: &OwnedFd,
+    buffer: &mut [u8],
+    stop: &AtomicBool,
+) -> io::Result<String> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut output = Vec::with_capacity(STDERR_LIMIT);
+    while !stop.load(Ordering::Relaxed) {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        let count = match read_stderr(ring, pipe, buffer, remaining.min(STDERR_CHECK_INTERVAL)) {
+            Err(error) if error.raw_os_error() == Some(libc::ECANCELED) => continue,
+            result => result?,
+        };
+        if count == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "Chromium exited before DevTools",
+            ));
+        }
+        if output.len() + count > STDERR_LIMIT {
+            return Err(io::Error::other("Chromium startup stderr exceeded limit"));
+        }
+        output.extend_from_slice(&buffer[..count]);
+        if let Some(endpoint) = output
+            .split_inclusive(|&byte| byte == b'\n')
+            .find_map(|line| {
+                let line = line.strip_suffix(b"\n")?;
+                let url = line.strip_prefix(b"DevTools listening on ")?;
+                std::str::from_utf8(url)
+                    .ok()
+                    .map(|url| url.trim_end_matches('\r').to_owned())
+            })
+        {
+            return Ok(endpoint);
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::TimedOut,
+        "Chromium DevTools startup timed out",
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[tokio::test]
+    async fn devtools_advertisement_keeps_draining_stderr() {
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        writer
+            .write_all(b"DevTools listening on ws://127.0.0.1:9222/devtools/browser/test\n")
+            .unwrap();
+        let (endpoint, _reader) = browser_devtools_advertisement(reader.into()).await.unwrap();
+        assert!(endpoint.ends_with("/devtools/browser/test"));
+        tokio::time::sleep(STDERR_CHECK_INTERVAL + Duration::from_millis(100)).await;
+        let (reply, result) = oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = reply.send(writer.write_all(&vec![b'x'; 128 * 1024]));
+        });
+        tokio::time::timeout(Duration::from_secs(3), result)
+            .await
+            .expect("Chromium stderr filled its pipe")
+            .unwrap()
+            .expect("Chromium stderr reader closed after the advertisement");
+    }
 }

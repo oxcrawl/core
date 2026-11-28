@@ -42,6 +42,7 @@ failure_codes! {
     Tls => ("tls_failure", "tls"),
     SignerUnavailable => ("signer_unavailable", "signing"),
     HttpProtocol => ("http_protocol_failure", "http"),
+    IncompleteBody => ("incomplete_body", "http"),
     HttpStatus => ("http_status", "http"),
     Redirect => ("redirect_failure", "http"),
     Browser => ("browser_render_failed", "browser"),
@@ -84,6 +85,8 @@ pub enum CrawlError {
     AccessRestricted(String),
     #[error("invalid url: {0}")]
     InvalidUrl(String),
+    #[error("DNS returned no address records")]
+    DnsNoRecords,
     #[error("fetch: {0}")]
     Fetch(String),
     #[error("fetch: {0}")]
@@ -130,6 +133,7 @@ impl CrawlError {
             Self::SignerUnavailable => FailureCode::SignerUnavailable,
             Self::AccessRestricted(_) => FailureCode::AccessRestricted,
             Self::InvalidUrl(_) => FailureCode::InvalidUrl,
+            Self::DnsNoRecords => FailureCode::DnsNoPublicAddress,
             Self::Tls(_) => FailureCode::Tls,
             Self::Http(_) => FailureCode::HttpProtocol,
             Self::RobotsDenied(_) => FailureCode::RobotsDenied,

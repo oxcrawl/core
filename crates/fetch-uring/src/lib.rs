@@ -13,7 +13,7 @@ mod h2;
 mod browser_startup;
 mod http1;
 pub use browser_startup::{
-    browser_devtools_advertisement, create_browser_profile, create_directory,
+    BrowserStderr, browser_devtools_advertisement, create_browser_profile, create_directory,
     find_chromium_on_path, probe_browser_startup,
 };
 mod ingress;
@@ -28,6 +28,27 @@ pub use ring_file::read_credential_token;
 
 pub use engine::{DnsCache, EngineLoad, UringEngine, default_tls_config};
 pub use ktls::probe as ktls_probe;
+
+const MAX_INFORMATIONAL_RESPONSES: u8 = 16;
+
+fn permits_large_pdf(
+    status: u16,
+    headers: &[(String, String)],
+    prefix: impl Iterator<Item = u8>,
+) -> bool {
+    status == 200
+        && prefix.take(5).eq(*b"%PDF-")
+        && crawl4rs_core::header_value(headers, "content-type").is_some_and(|value| {
+            value
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .eq_ignore_ascii_case("application/pdf")
+        })
+        && crawl4rs_core::header_value(headers, "content-range").is_none()
+        && crawl4rs_core::identity_content_encoding(headers)
+}
 
 #[cfg(test)]
 mod tests {
@@ -257,6 +278,119 @@ mod tests {
             .unwrap();
         assert_eq!(page.status, 200);
         assert!(page.body.windows(6).any(|w| w == b"<html>"));
+    }
+
+    #[tokio::test]
+    async fn early_hints_preserve_the_final_document_over_both_protocols() {
+        let engine = UringEngine::spawn(1, false).unwrap();
+        for h2 in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut request = req(format!("http://{}/", listener.local_addr().unwrap()));
+            request.http2_prior_knowledge = h2;
+            let fixture = thread::spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut request_bytes = [0u8; 2048];
+                assert!(socket.read(&mut request_bytes).unwrap() > 0);
+                if h2 {
+                    use crate::h2::frame;
+
+                    let mut encoder = hpack::Encoder::new();
+                    let hint = encoder.encode([
+                        (b":status".as_slice(), b"103".as_slice()),
+                        (b"link".as_slice(), b"</style.css>; rel=preload".as_slice()),
+                    ]);
+                    let head = encoder.encode([
+                        (b":status".as_slice(), b"200".as_slice()),
+                        (b"content-type".as_slice(), b"text/html".as_slice()),
+                    ]);
+                    let mut response = frame(0x4, 0, 0, &[]);
+                    response.extend(frame(0x1, 0x4, 1, &hint));
+                    response.extend(frame(0x1, 0x4, 1, &head));
+                    response.extend(frame(0x0, 0x1, 1, b"<p>Final article.</p>"));
+                    socket.write_all(&response).unwrap();
+                    // Allow the client to send its SETTINGS acknowledgment.
+                    let _ = socket.read(&mut request_bytes);
+                } else {
+                    socket
+                        .write_all(
+                            b"HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\n\r\n\
+                              HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 21\r\n\
+                              Connection: close\r\n\r\n<p>Final article.</p>",
+                        )
+                        .unwrap();
+                }
+            });
+            let page = engine.fetch(request).await.unwrap();
+            assert_eq!(page.status, 200);
+            assert_eq!(page.body, b"<p>Final article.</p>");
+            assert!(
+                page.headers
+                    .iter()
+                    .any(|(name, value)| { name == "content-type" && value == "text/html" })
+            );
+            assert!(!page.headers.iter().any(|(name, _)| name == "link"));
+            assert!(!page.truncated);
+            fixture.join().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn gzip_integrity_failure_is_reported_and_only_get_can_retry() {
+        fn compress(text: &[u8]) -> Vec<u8> {
+            let mut encoder =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            encoder.write_all(text).unwrap();
+            encoder.finish().unwrap()
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = format!("http://{}/", listener.local_addr().unwrap());
+        let fixture = std::thread::spawn(move || {
+            let mut content = compress(b"complete first member ");
+            content.extend(compress(b"and second member"));
+            for (complete, content_length) in [(false, true), (false, false), (true, true)] {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut request = [0u8; 4096];
+                assert!(socket.read(&mut request).unwrap() > 0);
+                let body = if complete {
+                    &content[..]
+                } else {
+                    &content[..content.len() - 4]
+                };
+                write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nConnection: close\r\n"
+                )
+                .unwrap();
+                if content_length {
+                    write!(socket, "Content-Length: {}\r\n", body.len()).unwrap();
+                }
+                socket.write_all(b"\r\n").unwrap();
+                socket.write_all(body).unwrap();
+            }
+        });
+        let engine = UringEngine::spawn(1, false).unwrap();
+        for (method, retry_class) in [
+            ("GET", crawl4rs_core::RetryClass::Transient),
+            ("POST", crawl4rs_core::RetryClass::Terminal),
+        ] {
+            let mut request = req(target.clone());
+            request.method = method.into();
+            let error = engine.fetch(request).await.unwrap_err();
+            assert_eq!(
+                error.failure_code(),
+                crawl4rs_core::FailureCode::HttpProtocol
+            );
+            assert_eq!(error.retry_class(), retry_class);
+        }
+        let page = engine.fetch(req(target)).await.unwrap();
+        assert_eq!(page.body, b"complete first member and second member");
+        fixture.join().unwrap();
     }
 
     #[tokio::test]
@@ -866,6 +1000,80 @@ mod tests {
         assert_eq!(again.body, b"plain-tls");
         assert_eq!(accepts.load(std::sync::atomic::Ordering::SeqCst), 1);
         drop(engine);
+    }
+
+    #[tokio::test]
+    #[ignore = "run with CRAWL4RS_STREAMS=2"]
+    async fn h2_timeout_preserves_a_live_sibling_on_the_same_socket() {
+        use std::sync::Arc;
+        use tokio::sync::Notify;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let healthy_seen = Arc::new(Notify::new());
+        let slow_seen = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let fixture = tokio::spawn({
+            let (healthy_seen, slow_seen, release) =
+                (healthy_seen.clone(), slow_seen.clone(), release.clone());
+            async move {
+                let (socket, _) = listener.accept().await.unwrap();
+                // Accept exactly one connection. Both requests must arrive here.
+                let _listener = listener;
+                hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
+                    .serve_connection(
+                        hyper_util::rt::TokioIo::new(socket),
+                        hyper::service::service_fn(
+                            move |req: hyper::Request<hyper::body::Incoming>| {
+                                let (healthy_seen, slow_seen, release) =
+                                    (healthy_seen.clone(), slow_seen.clone(), release.clone());
+                                async move {
+                                    if req.uri().path() == "/slow" {
+                                        slow_seen.notify_one();
+                                        std::future::pending::<()>().await;
+                                    }
+                                    healthy_seen.notify_one();
+                                    release.notified().await;
+                                    Ok::<_, std::convert::Infallible>(hyper::Response::new(
+                                        http_body_util::Full::new(hyper::body::Bytes::from_static(
+                                            b"healthy sibling",
+                                        )),
+                                    ))
+                                }
+                            },
+                        ),
+                    )
+                    .await
+            }
+        });
+        let engine = Arc::new(UringEngine::start(1, false).await.unwrap());
+        let request = |path: &str, timeout| FetchRequest {
+            url: format!("http://{addr}{path}"),
+            timeout,
+            http2_prior_knowledge: true,
+            ..Default::default()
+        };
+        let healthy = {
+            let engine = engine.clone();
+            let req = request("/healthy", Duration::from_secs(3));
+            tokio::spawn(async move { engine.fetch(req).await })
+        };
+        tokio::time::timeout(Duration::from_secs(1), healthy_seen.notified())
+            .await
+            .unwrap();
+        let slow = {
+            let engine = engine.clone();
+            let req = request("/slow", Duration::from_millis(250));
+            tokio::spawn(async move { engine.fetch(req).await })
+        };
+        tokio::time::timeout(Duration::from_secs(1), slow_seen.notified())
+            .await
+            .unwrap();
+        assert!(slow.await.unwrap().is_err());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        release.notify_one();
+        assert_eq!(healthy.await.unwrap().unwrap().body, b"healthy sibling");
+        fixture.abort();
     }
 
     #[tokio::test]

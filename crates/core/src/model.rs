@@ -106,6 +106,13 @@ pub struct ContentQuality {
     pub warnings: Vec<String>,
 }
 
+impl ContentQuality {
+    pub const CSS_SELECTOR_NO_MATCH: &str = "css_selector_no_match_fallback";
+    pub const TARGET_ELEMENTS_NO_MATCH: &str = "target_elements_no_match_fallback";
+    pub const TARGET_ELEMENTS_EMPTY: &str = "empty_target_elements";
+    pub const FIT_HTML_TRUNCATED: &str = "fit_html_truncated";
+}
+
 /// One page after fetch plus HTML processing and optional extraction.
 /// Bounded diagnostics for one logical page acquisition, including browser upgrades.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, utoipa::ToSchema)]
@@ -309,7 +316,7 @@ pub struct FetchedPage {
     pub network_requests: Vec<serde_json::Value>,
     pub console_messages: Vec<serde_json::Value>,
     pub set_cookies: Vec<(String, String)>,
-    /// Body was cut at [`MAX_BODY_BYTES`]. The connection is not reused.
+    /// Body was cut at its transport limit.
     pub truncated: bool,
     pub action_returns: Vec<serde_json::Value>,
     /// Trusted deadline accumulated by the pipeline across approved source hops.
@@ -317,6 +324,7 @@ pub struct FetchedPage {
 }
 
 pub const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_PDF_BODY_BYTES: usize = 12 * 1024 * 1024;
 
 impl Default for FetchedPage {
     fn default() -> Self {
@@ -637,7 +645,7 @@ pub fn block_reason(status: u16, body: &[u8]) -> Option<&'static str> {
         return Some(reason);
     }
     if structural_shell(body) {
-        return Some("Structural: no body tag");
+        return Some(STRUCTURAL_NO_BODY);
     }
     if looks_like_data(body) || usable_content(body) {
         return None;
@@ -668,6 +676,7 @@ pub fn access_restriction_reason(
 
 const SHORT_PAGE_BYTES: usize = 10_000;
 const STRUCTURAL_MAX_BYTES: usize = 50_000;
+pub(crate) const STRUCTURAL_NO_BODY: &str = "Structural: no body tag";
 
 /// Crawl4AI tier-2 phrases. They show up in real articles, so they only count
 /// on a short page that is not itself a substantial article.
@@ -812,6 +821,22 @@ fn challenge_signature(sample: &[u8]) -> Option<&'static str> {
         && find_ci(sample, b"orchestrate").is_some()
     {
         return Some("Cloudflare JS challenge");
+    }
+    // Turnstile also appears in legitimate forms. Require the interstitial's
+    // verification copy and progress heading in the document markup.
+    if find_ci(sample, b"challenges.cloudflare.com/turnstile/v0/api.js").is_some()
+        && find_ci(sample, b"Verify to continue").is_some()
+        && find_ci(sample, b"Checking if the site connection is secure").is_some()
+    {
+        let markup = strip_embedded(sample);
+        if find_ci(&markup, b"Verify to continue").is_some()
+            && find_ci(&markup, b"confirm that you're a human").is_some()
+            && (find_ci(&markup, b"id=\"challenge-running\"").is_some()
+                || find_ci(&markup, b"id='challenge-running'").is_some())
+            && find_ci(&markup, b"Checking if the site connection is secure").is_some()
+        {
+            return Some("Cloudflare human verification interstitial");
+        }
     }
     if find_ci(sample, b"window._pxAppId").is_some() {
         return Some("PerimeterX block");
@@ -998,14 +1023,68 @@ fn trim_ascii(body: &[u8]) -> &[u8] {
 
 /// Heuristic used by `FetchMode::Auto`: SPA shells and thin client-hydrated pages.
 pub fn looks_like_shell(body: &[u8]) -> bool {
+    html_browser_upgrade(body, None, &[], None).is_some()
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum BrowserUpgrade {
+    JavascriptShell,
+    LoadingContent,
+    EmbeddedDocument,
+    MissingContentSelector,
+    MissingTargetElements,
+}
+
+impl BrowserUpgrade {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::JavascriptShell => "javascript_shell",
+            Self::LoadingContent => "loading_content",
+            Self::EmbeddedDocument => "embedded_document",
+            Self::MissingContentSelector => "missing_content_selector",
+            Self::MissingTargetElements => "missing_target_elements",
+        }
+    }
+}
+
+pub(crate) fn recovery_target_selector(targets: &[String]) -> Option<String> {
+    // Bound the combined selector sent to Chromium for repeated readiness probes.
+    let mut remaining = 8192usize;
+    let mut valid = Vec::new();
+    for target in targets {
+        remaining = remaining.checked_sub(target.len().saturating_add(2))?;
+        if scraper::Selector::parse(target).is_ok() {
+            valid.push(target.as_str());
+        }
+    }
+    (!valid.is_empty()).then(|| valid.join(", "))
+}
+
+pub(crate) fn html_browser_upgrade(
+    body: &[u8],
+    selector: Option<&str>,
+    targets: &[String],
+    page_url: Option<&str>,
+) -> Option<BrowserUpgrade> {
     // Inspect the complete, bounded document. A head full of hydration data can
     // precede either an empty app root or a perfectly usable server-rendered article.
     // Prefix sampling cannot distinguish those cases. Call on the CPU executor.
     if body.len() > crate::MAX_BODY_BYTES {
-        return false;
+        return None;
     }
     use html5ever::tendril::TendrilSink;
     let html = String::from_utf8_lossy(body);
+    let check_loading_mount = selector.is_none()
+        && targets.is_empty()
+        && memchr::memmem::find(body, b"ajax-loader.").is_some();
+    let requested = match selector {
+        Some(value) => scraper::Selector::parse(value)
+            .ok()
+            .map(|selector| (selector, BrowserUpgrade::MissingContentSelector)),
+        None => recovery_target_selector(targets)
+            .and_then(|value| scraper::Selector::parse(&value).ok())
+            .map(|selector| (selector, BrowserUpgrade::MissingTargetElements)),
+    };
     let mut parser = html5ever::parse_document(
         scraper::HtmlTreeSink::new(scraper::Html::new_document()),
         Default::default(),
@@ -1023,81 +1102,385 @@ pub fn looks_like_shell(body: &[u8]) -> bool {
         parser.process(html5ever::tendril::StrTendril::from_slice(
             &html[start..end],
         ));
-        if shell_signals(&parser.tokenizer.sink.sink.0.borrow()).0 {
-            return false;
+        let doc = parser.tokenizer.sink.sink.0.borrow();
+        if !check_loading_mount
+            && shell_signals(&doc, false).0
+            && requested
+                .as_ref()
+                .is_none_or(|(selector, _)| selector_has_content(&doc, selector))
+        {
+            return None;
         }
         start = end;
         checkpoint = checkpoint.saturating_mul(4);
     }
-    let (readable, scripts) = shell_signals(&parser.finish());
-    !readable && scripts
+    let doc = parser.finish();
+    if let Some((selector, upgrade)) = requested
+        && !selector_has_content(&doc, &selector)
+        && has_executable_script(&doc)
+    {
+        return Some(upgrade);
+    }
+    if check_loading_mount && loading_content_pending(&doc) && has_executable_script(&doc) {
+        return Some(BrowserUpgrade::LoadingContent);
+    }
+    let (readable, scripts) = shell_signals(&doc, true);
+    if !readable
+        && selector.is_none()
+        && targets.is_empty()
+        && let Some(url) = page_url
+        && has_embedded_main_frame(&doc, url)
+    {
+        return Some(BrowserUpgrade::EmbeddedDocument);
+    }
+    (!readable && scripts).then_some(BrowserUpgrade::JavascriptShell)
+}
+
+fn has_executable_script(doc: &scraper::Html) -> bool {
+    doc.tree.nodes().any(|node| {
+        scraper::ElementRef::wrap(node).is_some_and(|el| {
+            executable_script(el.value()) && (script_source(el.value()) || inline_script(el))
+        })
+    })
+}
+
+#[doc(hidden)]
+pub const LOADING_MOUNT_MARKER: &str =
+    "div[id] + img:is([src^='ajax-loader.'], [src*='/ajax-loader.'])";
+#[doc(hidden)]
+pub const LOADING_MOUNT_CHROME: &str = "nav, header, footer, aside, [role='navigation' i], [role='contentinfo' i], [hidden], [aria-hidden='true' i]";
+
+fn loading_content_pending(doc: &scraper::Html) -> bool {
+    use scraper::{ElementRef, Selector};
+    use std::sync::LazyLock;
+
+    static MARKER: LazyLock<Selector> =
+        LazyLock::new(|| Selector::parse(LOADING_MOUNT_MARKER).expect("static selector"));
+    static CHROME: LazyLock<Selector> =
+        LazyLock::new(|| Selector::parse(LOADING_MOUNT_CHROME).expect("static selector"));
+    static LANDMARKS: LazyLock<Selector> = LazyLock::new(|| {
+        Selector::parse("main, article, [role='main' i]").expect("static selector")
+    });
+
+    doc.select(&MARKER).any(|loader| {
+        !CHROME.matches(&loader)
+            && !loader
+                .ancestors()
+                .filter_map(ElementRef::wrap)
+                .any(|element| CHROME.matches(&element))
+            && loader
+                .prev_siblings()
+                .find_map(ElementRef::wrap)
+                .is_some_and(|mount| {
+                    mount.children().all(|child| {
+                        child.value().as_comment().is_some()
+                            || child
+                                .value()
+                                .as_text()
+                                .is_some_and(|text| text.trim().is_empty())
+                    })
+                })
+    }) && !selector_has_content(doc, &LANDMARKS)
+}
+
+pub(crate) fn still_loading_content(html: &str) -> bool {
+    memchr::memmem::find(html.as_bytes(), b"ajax-loader.").is_some()
+        && loading_content_pending(&scraper::Html::parse_document(html))
+}
+
+fn has_embedded_main_frame(doc: &scraper::Html, url: &str) -> bool {
+    use scraper::{ElementRef, Selector};
+    use std::sync::LazyLock;
+
+    static FRAMES: LazyLock<Selector> = LazyLock::new(|| {
+        Selector::parse(r#":is(main, article, [role="main" i]) iframe[title][src]:not([srcdoc])"#)
+            .expect("static selector")
+    });
+    static BASE: LazyLock<Selector> =
+        LazyLock::new(|| Selector::parse("base[href]").expect("static selector"));
+    static CONTENT: LazyLock<Selector> = LazyLock::new(|| {
+        Selector::parse(
+            r#":is(main, article, [role="main" i]) :is(p, li, table, img, video, audio)"#,
+        )
+        .expect("static selector")
+    });
+
+    let Ok(page) = url::Url::parse(url) else {
+        return false;
+    };
+    let base = doc
+        .select(&BASE)
+        .next()
+        .and_then(|tag| page.join(tag.attr("href")?).ok())
+        .unwrap_or_else(|| page.clone());
+    doc.select(&FRAMES).any(|frame| {
+        let title = frame.attr("title").unwrap_or_default().trim();
+        if title.is_empty()
+            || ["ad", "ads", "advertisement", "tracking"]
+                .iter()
+                .any(|label| title.eq_ignore_ascii_case(label))
+            || frame.attr("sandbox").is_some_and(|value| {
+                !value
+                    .split_ascii_whitespace()
+                    .any(|token| token.eq_ignore_ascii_case("allow-same-origin"))
+            })
+            || frame
+                .ancestors()
+                .filter_map(ElementRef::wrap)
+                .any(|element| {
+                    hidden_element(element.value())
+                        || matches!(element.value().name(), "nav" | "footer" | "aside")
+                })
+        {
+            return false;
+        }
+        let source = frame.attr("src").unwrap_or_default().trim();
+        !source.is_empty()
+            && base.join(source).is_ok_and(|embedded| {
+                matches!(embedded.scheme(), "http" | "https")
+                    && embedded.origin() == page.origin()
+                    && (embedded.path(), embedded.query()) != (page.path(), page.query())
+            })
+    }) && !selector_has_content(doc, &CONTENT)
+}
+
+pub(crate) fn projected_main_frame_has_content(html: &str) -> bool {
+    use std::sync::LazyLock;
+    static FRAMES: LazyLock<scraper::Selector> = LazyLock::new(|| {
+        scraper::Selector::parse(
+            r#":is(main, article, [role="main" i]) [data-crawl4rs-iframe][title]"#,
+        )
+        .expect("static selector")
+    });
+    html.contains("data-crawl4rs-iframe")
+        && selector_has_content(&scraper::Html::parse_document(html), &FRAMES)
+}
+
+fn selector_has_content(doc: &scraper::Html, selector: &scraper::Selector) -> bool {
+    let mut pending = vec![(doc.tree.root(), false)];
+    while let Some((node, selected_ancestor)) = pending.pop() {
+        if let Some(sibling) = node.next_sibling() {
+            pending.push((sibling, selected_ancestor));
+        }
+        let mut selected = selected_ancestor;
+        if let Some(element) = scraper::ElementRef::wrap(node) {
+            let value = element.value();
+            if hidden_element(value) {
+                continue;
+            }
+            selected = selected || selector.matches(&element);
+            if selected {
+                let has = |key| {
+                    value
+                        .attr(key)
+                        .is_some_and(|source| !source.trim().is_empty())
+                };
+                let media = match value.name() {
+                    "img" => has("src") || has("srcset"),
+                    "video" | "audio" => has("src"),
+                    "source" => {
+                        has("src")
+                            && node
+                                .parent()
+                                .and_then(scraper::ElementRef::wrap)
+                                .is_some_and(|parent| {
+                                    matches!(parent.value().name(), "video" | "audio")
+                                })
+                    }
+                    _ => false,
+                };
+                if media {
+                    return true;
+                }
+            }
+        } else if selected
+            && node
+                .value()
+                .as_text()
+                .is_some_and(|text| !text.trim().is_empty())
+        {
+            return true;
+        }
+        if let Some(child) = node.first_child() {
+            pending.push((child, selected));
+        }
+    }
+    false
+}
+
+fn hidden_element(element: &scraper::node::Element) -> bool {
+    matches!(
+        element.name(),
+        "head" | "script" | "style" | "template" | "noscript"
+    ) || element.attr("hidden").is_some()
+        || element
+            .attr("aria-hidden")
+            .is_some_and(|value| value.eq_ignore_ascii_case("true"))
 }
 
 /// (Enough visible text, executable-script evidence). No script text counts.
-fn shell_signals(doc: &scraper::Html) -> (bool, bool) {
+fn shell_signals(doc: &scraper::Html, complete: bool) -> (bool, bool) {
     let mut scripts = 0;
+    let mut script_content = false;
     let mut external = false;
+    let mut redirect_title = false;
+    let mut inline_navigation = false;
+    let mut empty_mount = false;
+    let mut main_region = false;
+    let mut boilerplate = 0usize;
     let mut visible = 0usize;
     let mut content_text = 0usize;
+    let mut visible_headline = false;
+    let mut first_prose_block = None;
+    let mut multiple_prose_blocks = false;
     for node in doc.tree.nodes() {
-        if let Some(element) = node.value().as_element() {
-            if element.name() == "script" {
-                let kind = element.attr("type").unwrap_or("").trim();
-                if kind.is_empty()
-                    || kind.eq_ignore_ascii_case("module")
-                    || kind.eq_ignore_ascii_case("text/javascript")
-                    || kind.eq_ignore_ascii_case("application/javascript")
-                {
-                    scripts += 1;
-                    external |= element
-                        .attr("src")
-                        .is_some_and(|src| !src.trim().is_empty());
+        if let Some(element_ref) = scraper::ElementRef::wrap(node) {
+            let element = element_ref.value();
+            main_region |= main_region_element(element);
+            empty_mount |= element.attr("id").is_some_and(|id| {
+                matches!(id, "app" | "root" | "__next" | "__nuxt" | "svelte")
+                    && node.children().all(|child| {
+                        child.value().as_comment().is_some()
+                            || child
+                                .value()
+                                .as_text()
+                                .is_some_and(|text| text.trim().is_empty())
+                    })
+            });
+            if executable_script(element) {
+                scripts += 1;
+                external |= script_source(element);
+                script_content |= inline_script(element_ref);
+                if complete && !inline_navigation && !script_source(element) {
+                    inline_navigation = element_ref.text().any(|text| {
+                        text.contains("location.replace(") || text.contains("location.assign(")
+                    });
                 }
+            } else if complete && element.name() == "title" {
+                redirect_title |= element_ref.text().any(|text| {
+                    text.trim()
+                        .trim_end_matches(['.', '…'])
+                        .trim_end()
+                        .eq_ignore_ascii_case("redirecting")
+                });
             }
         }
-        if let Some(text) = node.value().as_text() {
-            let hidden = node
-                .ancestors()
-                .filter_map(scraper::ElementRef::wrap)
-                .any(|el| {
-                    matches!(
-                        el.value().name(),
-                        "head" | "script" | "style" | "template" | "noscript"
-                    ) || el.value().attr("hidden").is_some()
-                        || el
-                            .value()
-                            .attr("aria-hidden")
-                            .is_some_and(|value| value.eq_ignore_ascii_case("true"))
-                });
-            if !hidden {
-                let count = text
-                    .chars()
-                    .filter(|c| c.is_alphanumeric())
-                    .take(400 - visible)
-                    .count();
-                visible += count;
-                if node
-                    .ancestors()
-                    .filter_map(scraper::ElementRef::wrap)
-                    .any(|el| {
-                        matches!(el.value().name(), "main" | "article")
-                            || el
-                                .value()
-                                .attr("role")
-                                .is_some_and(|role| role.eq_ignore_ascii_case("main"))
-                    })
-                {
-                    content_text += count;
+        let Some(text) = node.value().as_text() else {
+            continue;
+        };
+        let mut navigation = false;
+        let mut chrome = false;
+        let mut semantic = false;
+        let mut headline = false;
+        let mut control = false;
+        let mut linked = false;
+        let hidden = node
+            .ancestors()
+            .filter_map(scraper::ElementRef::wrap)
+            .any(|el| {
+                let element = el.value();
+                semantic |= main_region_element(element);
+                chrome |= matches!(element.name(), "header" | "aside")
+                    || element.attr("role").is_some_and(|role| {
+                        role.eq_ignore_ascii_case("banner")
+                            || role.eq_ignore_ascii_case("complementary")
+                    });
+                navigation |= matches!(element.name(), "nav" | "footer")
+                    || element.attr("role").is_some_and(|role| {
+                        role.eq_ignore_ascii_case("navigation")
+                            || role.eq_ignore_ascii_case("contentinfo")
+                    });
+                if complete {
+                    headline |= element.name() == "h1"
+                        || (element
+                            .attr("role")
+                            .is_some_and(|role| role.eq_ignore_ascii_case("heading"))
+                            && element.attr("aria-level") == Some("1"));
+                    let role = element.attr("role").unwrap_or("");
+                    control |= matches!(element.name(), "button" | "form")
+                        || role.eq_ignore_ascii_case("button");
+                    linked |= element.name() == "a" || role.eq_ignore_ascii_case("link");
                 }
-                // Short server-rendered chapters/articles can be complete. Do not
-                // render them merely because analytics or navigation needs JS.
-                if visible >= 400 || content_text >= 120 {
-                    return (true, external || scripts >= 3);
-                }
+                hidden_element(element)
+            });
+        if hidden {
+            continue;
+        }
+        navigation |= chrome && !semantic;
+        let total = if navigation {
+            &mut boilerplate
+        } else {
+            &mut visible
+        };
+        let count = text
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .take(400 - *total)
+            .count();
+        *total += count;
+        if semantic && !navigation {
+            content_text += count;
+        }
+        if complete && !navigation && count > 0 {
+            visible_headline |= headline;
+            if !headline
+                && !control
+                && count >= if linked { 48 } else { 24 }
+                && !multiple_prose_blocks
+                && let Some(parent) = node.parent().and_then(scraper::ElementRef::wrap)
+                && matches!(parent.value().name(), "p" | "div")
+            {
+                let first = first_prose_block.get_or_insert(parent.id());
+                multiple_prose_blocks = *first != parent.id();
             }
+        }
+        // Short server-rendered chapters/articles can be complete even with scripts.
+        if visible >= 400 || content_text >= 120 {
+            return (true, false);
         }
     }
-    (false, external || scripts >= 3)
+    (
+        complete
+            && !empty_mount
+            && ((!main_region && visible + boilerplate >= 400)
+                // Some server-rendered indexes use layout divs or custom elements.
+                || (visible_headline && multiple_prose_blocks && visible >= 250)),
+        external
+            || scripts >= 3
+            || (empty_mount && script_content)
+            || (visible == 0 && boilerplate == 0 && redirect_title && inline_navigation),
+    )
+}
+
+fn executable_script(element: &scraper::node::Element) -> bool {
+    let kind = element.attr("type").unwrap_or("").trim();
+    element.name() == "script"
+        && (kind.is_empty()
+            || ["module", "text/javascript", "application/javascript"]
+                .iter()
+                .any(|name| kind.eq_ignore_ascii_case(name)))
+}
+
+fn script_source(element: &scraper::node::Element) -> bool {
+    element
+        .attr("src")
+        .is_some_and(|src| !src.trim().is_empty())
+}
+
+fn inline_script(node: scraper::ElementRef<'_>) -> bool {
+    node.children().any(|child| {
+        child
+            .value()
+            .as_text()
+            .is_some_and(|text| !text.trim().is_empty())
+    })
+}
+
+fn main_region_element(element: &scraper::node::Element) -> bool {
+    matches!(element.name(), "main" | "article")
+        || element
+            .attr("role")
+            .is_some_and(|role| role.eq_ignore_ascii_case("main"))
 }
 
 /// Turn inline markdown links into numbered citations plus a reference list.

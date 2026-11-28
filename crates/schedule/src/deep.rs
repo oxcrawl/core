@@ -28,6 +28,22 @@ pub async fn deep_crawl(
     cfg: CrawlerRunConfig,
     tx: Option<Sender<CrawlResult>>,
 ) -> Vec<CrawlResult> {
+    let Some(cancellation) = tx.clone() else {
+        return deep_crawl_inner(pipeline, start, cfg, None).await;
+    };
+    tokio::select! {
+        biased;
+        _ = cancellation.closed() => Vec::new(),
+        results = deep_crawl_inner(pipeline, start, cfg, tx) => results,
+    }
+}
+
+async fn deep_crawl_inner(
+    pipeline: &Pipeline,
+    start: &str,
+    cfg: CrawlerRunConfig,
+    tx: Option<Sender<CrawlResult>>,
+) -> Vec<CrawlResult> {
     if let Err(error) = cfg.validate() {
         return deliver_failure(start, error, tx).await;
     }
@@ -47,44 +63,14 @@ pub async fn deep_crawl(
     };
     let mut queue = VecDeque::new();
     let mut seen = HashSet::new();
+    let mut redirect_targets = HashSet::new();
     let root = seed_url(pipeline, start);
-    seen.insert(root.clone());
+    seen.insert(discovery_key(&root, &deep));
     queue.push_back(Queued {
         url: root,
         depth: 0,
         score: 1.0,
     });
-    if deep.seed_sitemap && deep.sitemap != crawl4rs_core::SitemapMode::Skip {
-        if let Ok(origin) = Url::parse(start) {
-            if let Ok(urls) =
-                crate::seed_sitemaps(pipeline, &origin.origin().ascii_serialization(), &cfg).await
-            {
-                for url in urls {
-                    let link = Link {
-                        href: url,
-                        ..Default::default()
-                    };
-                    if in_scope(start, &link, &deep) && deep.max_depth >= 1 {
-                        let key = discovery_key(&link.href, &deep);
-                        if seen.len() < FRONTIER_CAPACITY && seen.insert(key) {
-                            queue.push_back(Queued {
-                                url: strip_fragment(&link.href),
-                                depth: 1,
-                                score: 0.5,
-                            });
-                        } else if seen.len() >= FRONTIER_CAPACITY {
-                            return deliver_failure(
-                                start,
-                                "frontier capacity exceeded during sitemap discovery".into(),
-                                tx,
-                            )
-                            .await;
-                        }
-                    }
-                }
-            }
-        }
-    }
     let mut results = Vec::new();
     let mut completed = 0usize;
     let mut one = cfg.clone();
@@ -104,17 +90,24 @@ pub async fn deep_crawl(
                 queue.remove(index).unwrap()
             }
         };
-        if tx.as_ref().is_some_and(|sender| sender.is_closed()) {
-            break;
+        if !redirect_targets.is_empty()
+            && redirect_targets.contains(&discovery_key(&item.url, &deep))
+        {
+            continue;
         }
         let mut result = pipeline.arun(&item.url, &one).await;
         result.depth = item.depth;
         result.score = item.score;
         completed += 1;
-        let mut overflow = false;
+        if result.success && result.final_url != item.url {
+            // A destination already fetched through this redirect may also be queued directly.
+            let key = discovery_key(&result.final_url, &deep);
+            redirect_targets.insert(key);
+        }
         if result.success
             && item.depth < deep.max_depth
             && deep.sitemap != crawl4rs_core::SitemapMode::Only
+            && seen.len() < FRONTIER_CAPACITY
         {
             for link in result.links.internal.iter().chain(&result.links.external) {
                 if !in_scope(start, link, &deep) {
@@ -125,25 +118,21 @@ pub async fn deep_crawl(
                     continue;
                 }
                 let key = discovery_key(&link.href, &deep);
-                if seen.contains(&key) {
+                if redirect_targets.contains(&key) || !seen.insert(key) {
                     continue;
                 }
-                if seen.len() >= FRONTIER_CAPACITY {
-                    overflow = true;
-                    break;
-                }
-                seen.insert(key);
                 queue.push_back(Queued {
                     url: strip_fragment(&link.href),
                     depth: item.depth + 1,
                     score,
                 });
+                if seen.len() == FRONTIER_CAPACITY {
+                    tracing::info!(
+                        "local crawl reached the frontier capacity during link discovery"
+                    );
+                    break;
+                }
             }
-        }
-        if overflow {
-            result.success = false;
-            result.error_message =
-                "frontier capacity exceeded; narrow crawl scope or use regional task API".into();
         }
         if let Some(sender) = &tx {
             if sender.send(result).await.is_err() {
@@ -152,8 +141,45 @@ pub async fn deep_crawl(
         } else {
             results.push(result);
         }
-        if overflow {
-            break;
+        if item.depth == 0
+            && completed < deep.max_pages
+            && seen.len() < FRONTIER_CAPACITY
+            && deep.seed_sitemap
+            && deep.max_depth > 0
+            && deep.sitemap != crawl4rs_core::SitemapMode::Skip
+            && let Ok(origin) = Url::parse(start)
+            && let Ok(urls) =
+                crate::seed_sitemaps(pipeline, &origin.origin().ascii_serialization(), &cfg).await
+        {
+            for url in urls {
+                let link = Link {
+                    href: url,
+                    ..Default::default()
+                };
+                if !in_scope(start, &link, &deep) {
+                    continue;
+                }
+                let key = discovery_key(&link.href, &deep);
+                if redirect_targets.contains(&key) || !seen.insert(key) {
+                    continue;
+                }
+                let item = Queued {
+                    url: strip_fragment(&link.href),
+                    depth: 1,
+                    score: 0.5,
+                };
+                if matches!(deep.strategy, DeepStrategy::Dfs) {
+                    queue.push_front(item);
+                } else {
+                    queue.push_back(item);
+                }
+                if seen.len() == FRONTIER_CAPACITY {
+                    tracing::info!(
+                        "local crawl reached the frontier capacity during sitemap discovery"
+                    );
+                    break;
+                }
+            }
         }
         if deep.delay_ms > 0 {
             tokio::time::sleep(std::time::Duration::from_millis(deep.delay_ms)).await;
@@ -177,18 +203,7 @@ async fn deliver_failure(
 }
 
 fn discovery_key(url: &str, deep: &crawl4rs_core::DeepCrawlConfig) -> String {
-    if deep.deduplicate_similar {
-        return crawl4rs_core::similar_key(url, deep.ignore_query);
-    }
-    let mut parsed = match Url::parse(url) {
-        Ok(url) => url,
-        Err(_) => return url.into(),
-    };
-    parsed.set_fragment(None);
-    if deep.ignore_query {
-        parsed.set_query(None);
-    }
-    parsed.into()
+    crawl4rs_core::discovery_url_key(url, deep.deduplicate_similar, deep.ignore_query)
 }
 
 fn domain_matches(host: &str, domain: &str) -> bool {

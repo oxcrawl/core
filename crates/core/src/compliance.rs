@@ -75,7 +75,12 @@ impl ContentPurpose {
         } else {
             return Ok(page);
         };
-        if page.truncated || page.body.len() > crate::MAX_BODY_BYTES {
+        let limit = if format == "PDF" && page.body.starts_with(b"%PDF-") {
+            crate::MAX_PDF_BODY_BYTES
+        } else {
+            crate::MAX_BODY_BYTES
+        };
+        if page.truncated || page.body.len() > limit {
             return Err(CrawlError::PolicyDenied(format!(
                 "incomplete {format} document prevents TDM metadata verification"
             )));
@@ -651,6 +656,30 @@ pub struct CrawlNetworkPolicy {
     pub pipeline: Pipeline,
     pub config: CrawlerRunConfig,
 }
+
+impl CrawlNetworkPolicy {
+    async fn wait_for_publisher(&self, origin: &str, earliest: Instant) -> Result<(), CrawlError> {
+        let phase = crate::latency::Phase::start("publisher_pacing_wait");
+        loop {
+            let wait = self
+                .pipeline
+                .host_pace
+                .request_wait(origin)?
+                .max(earliest.saturating_duration_since(Instant::now()));
+            if wait >= self.config.remaining_timeout() {
+                return Err(CrawlError::OriginWaitDeadline(
+                    "policy wait exceeds task timeout; retry later",
+                ));
+            }
+            if wait.is_zero() {
+                phase.complete(true);
+                return Ok(());
+            }
+            tokio::time::sleep(wait).await;
+        }
+    }
+}
+
 #[async_trait]
 impl NetworkPolicy for CrawlNetworkPolicy {
     fn requires_complete_document_inspection(&self) -> bool {
@@ -747,7 +776,13 @@ impl NetworkPolicy for CrawlNetworkPolicy {
                 "content purpose denied by origin TDM reservation".into(),
             ));
         }
-        let robots_delay = self.pipeline.robots.pace(url, ua).await;
+        let shared = self.pipeline.host_pace.regional.get().is_some();
+        let robots_interval = self.pipeline.robots.min_interval(url, ua).await;
+        let robots_delay = if shared {
+            Duration::ZERO
+        } else {
+            self.pipeline.robots.pace(url, ua).await
+        };
         let robots_ready = Instant::now().checked_add(robots_delay).ok_or_else(|| {
             CrawlError::PolicyDenied("publisher interval exceeds supported clock range".into())
         })?;
@@ -758,31 +793,15 @@ impl NetworkPolicy for CrawlNetworkPolicy {
                 .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(Instant::now())))
                 .clone()
         };
+        let lock_phase = crate::latency::Phase::start("origin_lock_wait");
         let mut guard = gate.lock_owned().await;
-        if self.pipeline.host_pace.restriction_wait(&key).is_some() {
-            return Err(CrawlError::AccessRestricted(
-                "origin access restriction cooldown".into(),
-            ));
-        }
-        let wait = guard
-            .saturating_duration_since(Instant::now())
-            .max(robots_ready.saturating_duration_since(Instant::now()));
-        let remaining = self.pipeline.host_pace.remaining(&key).max(wait);
-        if remaining >= self.config.remaining_timeout() {
-            return Err(CrawlError::OriginWaitDeadline(
-                "policy wait exceeds task timeout; retry later",
-            ));
-        }
-        tokio::time::sleep(remaining).await;
-        if self.pipeline.host_pace.restriction_wait(&key).is_some() {
-            return Err(CrawlError::AccessRestricted(
-                "origin access restriction cooldown".into(),
-            ));
-        }
-        let shared = self.pipeline.host_pace.regional.get().is_some();
+        lock_phase.complete(true);
+        let earliest = (*guard).max(robots_ready);
+        self.wait_for_publisher(&key, earliest).await?;
         let rps = self.config.host_rps.unwrap_or(1.0).min(1.0);
         if !shared || self.config.host_rps.is_some() {
             self.pipeline.limiter.acquire_at(&key, Some(rps)).await;
+            self.wait_for_publisher(&key, earliest).await?;
         }
         self.before_submit(url)?;
         let interval = if shared && self.config.host_rps.is_none() {
@@ -796,17 +815,17 @@ impl NetworkPolicy for CrawlNetworkPolicy {
                 .as_ref()
                 .map_or(Duration::ZERO, |sources| sources.origin_min_interval(&key)),
         );
-        *guard = Instant::now().checked_add(interval).ok_or_else(|| {
+        let local_spacing = if shared {
+            interval
+        } else {
+            interval.max(robots_interval)
+        };
+        *guard = Instant::now().checked_add(local_spacing).ok_or_else(|| {
             CrawlError::PolicyDenied("request interval exceeds supported clock range".into())
         })?;
         phase.complete(true);
         Ok(NetworkLease {
-            min_spacing: self
-                .pipeline
-                .robots
-                .min_interval(url, ua)
-                .await
-                .max(interval),
+            min_spacing: robots_interval.max(interval),
             _guard: guard,
             signals,
         })
@@ -875,8 +894,10 @@ impl NetworkPolicy for CrawlNetworkPolicy {
         let Ok(key) = origin(url) else { return };
         if crate::access_restriction_reason(status, headers, body).is_some() {
             self.pipeline.host_pace.restrict(&key);
-        } else if matches!(status, 429 | 503) {
-            self.pipeline.host_pace.press(&key, headers);
+        } else {
+            self.pipeline
+                .host_pace
+                .observe_retry_status(&key, status, headers);
         }
     }
 }

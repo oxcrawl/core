@@ -11,6 +11,9 @@ mod markdown;
 mod process;
 mod token;
 
-pub use coding::{BodyOutput, BrotliDecoder, DecodeError, ZstdDecoder, decode_full, decode_up_to};
+pub use coding::{
+    BodyOutput, BrotliDecoder, DecodeError, ZstdDecoder, decode_content_encodings, decode_full,
+    decode_up_to,
+};
 pub use process::HtmlProcessor;
 pub use token::{Tok, tokenize};

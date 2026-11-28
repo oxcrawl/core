@@ -1,10 +1,11 @@
 //! One HTTP/2 connection, driven by plaintext bytes.
 //! The io_uring shard pushes socket bytes in and pulls frames out. No futures.
-//! Several streams share the connection HPACK encoder and decoder.
+//! Streams share a response HPACK decoder. Requests use the static table.
 
+use crate::MAX_INFORMATIONAL_RESPONSES;
 use bytes::BytesMut;
 use crawl4rs_core::MAX_BODY_BYTES;
-use hpack::{Decoder, Encoder};
+use hpack::{Decoder, encoder::encode_integer_into};
 use std::collections::HashMap;
 
 pub const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
@@ -17,6 +18,7 @@ const PRIORITY: u8 = 0x20;
 const WINDOW_STEP: usize = 32 * 1024;
 const LOCAL_STREAM_CAP: usize = 8;
 const MAX_FIELD_SECTION_BYTES: usize = 64 * 1024;
+const DEFAULT_MAX_FRAME_PAYLOAD: usize = 16 * 1024;
 
 struct FieldSection {
     stream: u32,
@@ -38,7 +40,9 @@ impl ResponseReset {
 
 struct StreamState {
     status: u16,
+    informational_responses: u8,
     identity_body_limit: Option<usize>,
+    allow_large_pdf: bool,
     expected_body_len: Option<usize>,
     body: Vec<u8>,
     headers: Vec<(String, String)>,
@@ -54,7 +58,9 @@ impl StreamState {
     fn new(identity_body_limit: Option<usize>) -> Self {
         Self {
             status: 0,
+            informational_responses: 0,
             identity_body_limit,
+            allow_large_pdf: false,
             expected_body_len: None,
             body: Vec::new(),
             headers: Vec::new(),
@@ -74,6 +80,17 @@ impl StreamState {
         if matches!(reason, ResponseReset::Protocol) {
             self.error = Some("invalid http2 response framing".into());
         }
+    }
+
+    fn accept_informational(&mut self, status: u16, end_stream: bool) -> Result<(), ResponseReset> {
+        if status == 101
+            || end_stream
+            || self.informational_responses == MAX_INFORMATIONAL_RESPONSES
+        {
+            return Err(ResponseReset::Protocol);
+        }
+        self.informational_responses += 1;
+        Ok(())
     }
 
     fn approved_headers(
@@ -129,14 +146,10 @@ impl StreamState {
             return Err(Protocol);
         }
         if status.is_informational() {
-            return if end_stream
-                || length.is_some()
-                || status == http::StatusCode::SWITCHING_PROTOCOLS
-            {
-                Err(Protocol)
-            } else {
-                Ok(())
-            };
+            if length.is_some() {
+                return Err(Protocol);
+            }
+            return self.accept_informational(status.as_u16(), end_stream);
         }
         self.status = status.as_u16();
         self.headers = fields
@@ -231,7 +244,6 @@ pub struct H2Machine {
     pub goaway: bool,
     conn_error: Option<String>,
     decoder: Decoder<'static>,
-    encoder: Encoder<'static>,
     next_stream: u32,
     stream_id: u32,
     preface_sent: bool,
@@ -259,7 +271,6 @@ impl H2Machine {
             goaway: false,
             conn_error: None,
             decoder: Decoder::new(),
-            encoder: Encoder::new(),
             next_stream: 1,
             stream_id: 0,
             preface_sent: false,
@@ -275,6 +286,15 @@ impl H2Machine {
 
     pub fn opened_stream(&self) -> u32 {
         self.stream_id
+    }
+
+    pub fn cancel_stream(&mut self, id: u32) -> Vec<u8> {
+        if self.streams.remove(&id).is_none() {
+            return Vec::new();
+        }
+        self.sync_focus();
+        // Late frames still update connection flow control and HPACK state.
+        ResponseReset::Cancel.frame(id)
     }
 
     /// Another request can share this connection.
@@ -316,7 +336,7 @@ impl H2Machine {
 
     /// Bytes for the next request. The first call on a connection includes the
     /// preface, SETTINGS, and a connection-level WINDOW_UPDATE. Later calls
-    /// only send HEADERS on the next odd stream id.
+    /// send the field section on the next odd stream ID.
     pub fn request_bytes(
         &mut self,
         url: &url::Url,
@@ -353,8 +373,24 @@ impl H2Machine {
             out.extend(frame(0x8, 0, 0, &16_777_215u32.to_be_bytes()));
             self.preface_sent = true;
         }
-        let block = self.encode_request(url, ua, extra);
-        out.extend(frame(0x1, END_HEADERS | END_STREAM, stream, &block));
+        let block = Self::encode_request(url, ua, extra);
+        let mut parts = block.chunks(DEFAULT_MAX_FRAME_PAYLOAD).peekable();
+        let first = parts.next().expect("request includes pseudo-headers");
+        let flags = END_STREAM
+            | if parts.peek().is_none() {
+                END_HEADERS
+            } else {
+                0
+            };
+        out.extend(frame(0x1, flags, stream, first));
+        while let Some(part) = parts.next() {
+            let flags = if parts.peek().is_none() {
+                END_HEADERS
+            } else {
+                0
+            };
+            out.extend(frame(0x9, flags, stream, part));
+        }
         self.sync_focus();
         out
     }
@@ -382,6 +418,13 @@ impl H2Machine {
                 ..Default::default()
             },
         })
+    }
+
+    pub(crate) fn enable_large_pdf(&mut self, id: u32) {
+        self.streams
+            .get_mut(&id)
+            .expect("stream just opened")
+            .allow_large_pdf = true;
     }
     /// Finished streams, removed so the connection can carry more.
     pub fn drain_finished(&mut self) -> Vec<FinishedStream> {
@@ -465,20 +508,29 @@ impl H2Machine {
                                 state.reject_body(reason);
                                 control.extend(reason.frame(stream));
                             }
+                        } else if !state.headers_done {
+                            let reason = ResponseReset::Protocol;
+                            state.reject_body(reason);
+                            control.extend(reason.frame(stream));
                         } else {
-                            if state.body.len() < MAX_BODY_BYTES {
-                                let room = MAX_BODY_BYTES - state.body.len();
-                                if data.len() > room {
-                                    state.body.extend_from_slice(&data[..room]);
-                                    state.truncated = true;
-                                } else {
-                                    state.body.extend_from_slice(data);
-                                }
+                            let limit = if data.len()
+                                > MAX_BODY_BYTES.saturating_sub(state.body.len())
+                                && state.allow_large_pdf
+                                && crate::permits_large_pdf(
+                                    state.status,
+                                    &state.headers,
+                                    state.body.iter().chain(data).copied(),
+                                ) {
+                                crawl4rs_core::MAX_PDF_BODY_BYTES
                             } else {
-                                state.truncated = true;
-                            }
-                            if end_stream {
-                                state.stream_done = true;
+                                MAX_BODY_BYTES
+                            };
+                            let room = limit.saturating_sub(state.body.len());
+                            state.body.extend_from_slice(&data[..data.len().min(room)]);
+                            state.truncated = data.len() > room;
+                            state.stream_done = end_stream || state.truncated;
+                            if state.truncated && !end_stream {
+                                control.extend(ResponseReset::Cancel.frame(stream));
                             }
                         }
                     }
@@ -590,7 +642,7 @@ impl H2Machine {
         }
     }
 
-    fn encode_request(&mut self, url: &url::Url, ua: &str, extra: &[(String, String)]) -> Vec<u8> {
+    fn encode_request(url: &url::Url, ua: &str, extra: &[(String, String)]) -> Vec<u8> {
         let mut path = url.path().to_string();
         if path.is_empty() {
             path = "/".into();
@@ -609,35 +661,40 @@ impl H2Machine {
                 }
             })
             .unwrap_or_default();
-        let mut owned = Vec::with_capacity(8 + extra.len());
-        owned.push((b":method".to_vec(), b"GET".to_vec()));
-        owned.push((b":scheme".to_vec(), url.scheme().as_bytes().to_vec()));
-        owned.push((b":authority".to_vec(), authority.into_bytes()));
-        owned.push((b":path".to_vec(), path.into_bytes()));
-        owned.push((b"user-agent".to_vec(), ua.as_bytes().to_vec()));
+        // A zero-sized request table satisfies every peer limit. Static
+        // indices are from RFC 7541 Appendix A. Request SETTINGS never
+        // change the response decoder's table.
+        let mut block = vec![0x20, 0x82]; // Table size 0, then :method GET.
+        block.push(if url.scheme() == "https" { 0x87 } else { 0x86 });
+        literal_field(&mut block, 1, b":authority", authority.as_bytes());
+        literal_field(&mut block, 4, b":path", path.as_bytes());
+        literal_field(&mut block, 58, b"user-agent", ua.as_bytes());
         if !extra
             .iter()
             .any(|(name, _)| name.eq_ignore_ascii_case("accept-encoding"))
         {
-            owned.push((
-                b"accept-encoding".to_vec(),
-                b"gzip, deflate, br, zstd".to_vec(),
-            ));
+            literal_field(
+                &mut block,
+                16,
+                b"accept-encoding",
+                b"gzip, deflate, br, zstd",
+            );
         }
         for (name, value) in crawl4rs_core::document_request_headers(extra) {
-            owned.push((name.as_bytes().to_vec(), value.as_bytes().to_vec()));
+            literal_field(&mut block, 0, name.as_bytes(), value.as_bytes());
         }
         for (name, value) in extra {
             if hop_by_hop(name) {
                 continue;
             }
-            owned.push((
-                name.as_bytes().to_ascii_lowercase(),
-                value.as_bytes().to_vec(),
-            ));
+            literal_field(
+                &mut block,
+                0,
+                &name.as_bytes().to_ascii_lowercase(),
+                value.as_bytes(),
+            );
         }
-        self.encoder
-            .encode(owned.iter().map(|(k, v)| (k.as_slice(), v.as_slice())))
+        block
     }
 
     fn apply_settings(&mut self, payload: &[u8]) {
@@ -650,9 +707,7 @@ impl H2Machine {
                 payload[i + 4],
                 payload[i + 5],
             ]);
-            if id == 1 {
-                self.decoder.set_max_table_size(val as usize);
-            } else if id == 3 {
+            if id == 3 {
                 self.max_streams = (val as usize).min(LOCAL_STREAM_CAP);
             }
             i += 6;
@@ -734,19 +789,29 @@ impl H2Machine {
                     }
                     return None;
                 }
-                state.headers_done = true;
+                let status = list
+                    .iter()
+                    .find(|(name, _)| name == b":status")
+                    .and_then(|(_, value)| http::StatusCode::from_bytes(value).ok());
+                if let Some(status) = status {
+                    if state.headers_done {
+                        state.reject_body(ResponseReset::Protocol);
+                        return Some(ResponseReset::Protocol);
+                    }
+                    if status.is_informational() {
+                        let result =
+                            state.accept_informational(status.as_u16(), section.end_stream);
+                        if let Err(reason) = result {
+                            state.reject_body(reason);
+                            return Some(reason);
+                        }
+                        return None;
+                    }
+                    state.status = status.as_u16();
+                    state.headers_done = true;
+                }
                 state.stream_done = section.end_stream;
                 for (name, value) in list {
-                    if name.as_slice() == b":status" {
-                        if state.status == 0 {
-                            if let Ok(text) = std::str::from_utf8(&value) {
-                                if let Ok(code) = text.parse::<u16>() {
-                                    state.status = code;
-                                }
-                            }
-                        }
-                        continue;
-                    }
                     if name.first() == Some(&b':') {
                         continue;
                     }
@@ -792,6 +857,17 @@ fn hop_by_hop(name: &str) -> bool {
 }
 
 /// HEADERS payload with the optional pad length and priority prefix removed.
+fn literal_field(block: &mut Vec<u8>, name_index: usize, name: &[u8], value: &[u8]) {
+    // Literal field without indexing, using raw HPACK strings.
+    encode_integer_into(name_index, 4, 0, block).expect("writing to a Vec");
+    if name_index == 0 {
+        encode_integer_into(name.len(), 7, 0, block).expect("writing to a Vec");
+        block.extend_from_slice(name);
+    }
+    encode_integer_into(value.len(), 7, 0, block).expect("writing to a Vec");
+    block.extend_from_slice(value);
+}
+
 fn header_block(flags: u8, payload: &[u8]) -> Option<&[u8]> {
     let mut rest = payload;
     let mut pad = 0usize;
@@ -827,6 +903,7 @@ mod tests {
     use super::*;
     use flate2::Compression;
     use flate2::write::GzEncoder;
+    use hpack::Encoder;
     use std::io::Write;
 
     fn frames_of(bytes: &[u8]) -> Vec<(u8, u32)> {
@@ -895,6 +972,70 @@ mod tests {
     }
 
     #[test]
+    fn peer_header_table_limit_applies_only_to_requests() {
+        let url = url::Url::parse("https://example.com/a").unwrap();
+        let mut machine = H2Machine::new();
+        machine.request_bytes(&url, "ua", &[], None);
+        let zero_table_size = [0, 1, 0, 0, 0, 0];
+        assert_eq!(
+            machine.push(&frame(0x4, 0, 0, &zero_table_size)),
+            H2Machine::settings_ack()
+        );
+        let second = machine.request_bytes(&url, "ua", &[], None);
+        let mut peer_decoder = Decoder::new();
+        peer_decoder.set_max_table_size(0);
+        let decoded = peer_decoder.decode(&second[9..]).unwrap();
+        assert!(
+            decoded
+                .iter()
+                .any(|(name, value)| name == b"user-agent" && value == b"ua")
+        );
+
+        let mut peer_encoder = Encoder::new();
+        for id in [1, 3] {
+            let block = peer_encoder.encode([
+                (&b":status"[..], &b"200"[..]),
+                (&b"x-peer"[..], &b"dynamic-response-field"[..]),
+            ]);
+            machine.push(&frame(0x1, END_HEADERS | END_STREAM, id, &block));
+            let response = machine.drain_finished().pop().unwrap();
+            assert_eq!(response.status, 200);
+            assert_eq!(
+                response.headers,
+                vec![("x-peer".into(), "dynamic-response-field".into())]
+            );
+        }
+        assert!(machine.fatal().is_none());
+    }
+
+    #[test]
+    fn large_request_headers_use_default_sized_continuation_frames() {
+        let url = url::Url::parse("https://example.com/a").unwrap();
+        let mut machine = H2Machine::new();
+        machine.request_bytes(&url, "ua", &[], None);
+        let long_value = "x".repeat(33_000);
+        let bytes =
+            machine.request_bytes(&url, "ua", &[("x-long".into(), long_value.clone())], None);
+        assert_eq!(frames_of(&bytes), vec![(0x1, 3), (0x9, 3), (0x9, 3)]);
+        let mut remaining = bytes.as_slice();
+        let mut block = Vec::new();
+        for expected_flags in [END_STREAM, 0, END_HEADERS] {
+            let len = u32::from_be_bytes([0, remaining[0], remaining[1], remaining[2]]) as usize;
+            assert!(len <= 16 * 1024);
+            assert_eq!(remaining[4], expected_flags);
+            block.extend_from_slice(&remaining[9..9 + len]);
+            remaining = &remaining[9 + len..];
+        }
+        assert!(remaining.is_empty());
+        let decoded = Decoder::new().decode(&block).unwrap();
+        assert!(
+            decoded
+                .iter()
+                .any(|(name, value)| name == b"x-long" && value == long_value.as_bytes())
+        );
+    }
+
+    #[test]
     fn status_headers_and_padded_priority() {
         let url = url::Url::parse("https://example.com/a").unwrap();
         let mut machine = H2Machine::new();
@@ -924,6 +1065,74 @@ mod tests {
     }
 
     #[test]
+    fn informational_responses_leave_the_final_head_and_body_intact() {
+        let url = url::Url::parse("https://example.com/a").unwrap();
+        let mut machine = H2Machine::new();
+        machine.request_bytes(&url, "ua", &[], None);
+        let mut encoder = Encoder::new();
+        let hint = encoder.encode([
+            (b":status".as_slice(), b"103".as_slice()),
+            (b"link".as_slice(), b"</style.css>; rel=preload".as_slice()),
+        ]);
+        machine.push(&frame(0x1, END_HEADERS, 1, &hint));
+        assert!(!machine.headers_done);
+
+        let head = encoder.encode([
+            (b":status".as_slice(), b"200".as_slice()),
+            (b"content-type".as_slice(), b"text/html".as_slice()),
+        ]);
+        machine.push(&frame(0x1, END_HEADERS, 1, &head));
+        machine.push(&frame(0x0, END_STREAM, 1, b"hello"));
+        let finished = machine.drain_finished().pop().unwrap();
+        assert_eq!(finished.status, 200);
+        assert_eq!(
+            finished.headers,
+            vec![("content-type".into(), "text/html".into())]
+        );
+        assert_eq!(finished.body, b"hello");
+    }
+
+    #[test]
+    fn excessive_or_terminal_informational_responses_only_reset_the_affected_stream() {
+        let url = url::Url::parse("https://example.com/a").unwrap();
+        let mut machine = H2Machine::new();
+        for limit in [None, Some(16), None] {
+            machine.request_bytes(&url, "ua", &[], limit);
+        }
+        let mut encoder = Encoder::new();
+        for _ in 0..MAX_INFORMATIONAL_RESPONSES {
+            let hint = encoder.encode([(b":status".as_slice(), b"103".as_slice())]);
+            assert!(machine.push(&frame(0x1, END_HEADERS, 1, &hint)).is_empty());
+        }
+        let hint = encoder.encode([(b":status".as_slice(), b"103".as_slice())]);
+        assert_eq!(
+            machine.push(&frame(0x1, END_HEADERS, 1, &hint)),
+            ResponseReset::Protocol.frame(1)
+        );
+        let hint = encoder.encode([(b":status".as_slice(), b"103".as_slice())]);
+        assert_eq!(
+            machine.push(&frame(0x1, END_HEADERS | END_STREAM, 3, &hint)),
+            ResponseReset::Protocol.frame(3)
+        );
+        let head = encoder.encode([(b":status".as_slice(), b"200".as_slice())]);
+        machine.push(&frame(0x1, END_HEADERS, 5, &head));
+        machine.push(&frame(0x0, END_STREAM, 5, b"ok"));
+        let results = machine.drain_finished();
+        assert_eq!(
+            results
+                .iter()
+                .filter(|stream| stream.error.is_some())
+                .count(),
+            2
+        );
+        assert_eq!(
+            results.iter().find(|stream| stream.id == 5).unwrap().body,
+            b"ok"
+        );
+        assert!(machine.fatal().is_none());
+    }
+
+    #[test]
     fn identity_budget_cancels_only_the_oversized_stream() {
         let url = url::Url::parse("https://example.com/a").unwrap();
         let mut machine = H2Machine::new();
@@ -949,6 +1158,83 @@ mod tests {
         assert_eq!(finished.id, 3);
         assert!(!finished.truncated);
         assert_eq!(finished.body, b"12345678");
+    }
+
+    #[test]
+    fn regular_body_cap_cancels_only_overflow_and_keeps_exact_limit_complete() {
+        let url = url::Url::parse("https://example.com/a").unwrap();
+        let mut machine = H2Machine::new();
+        machine.request_bytes(&url, "ua", &[], None);
+        machine.request_bytes(&url, "ua", &[], None);
+        let mut encoder = Encoder::new();
+        for id in [1, 3] {
+            let block = encoder.encode([(&b":status"[..], &b"200"[..])]);
+            machine.push(&frame(0x1, END_HEADERS, id, &block));
+            machine
+                .streams
+                .get_mut(&id)
+                .unwrap()
+                .body
+                .resize(MAX_BODY_BYTES, b'x');
+        }
+        assert_eq!(
+            machine.push(&frame(0x0, 0, 1, b"extra")),
+            ResponseReset::Cancel.frame(1)
+        );
+        let capped = machine.drain_finished().pop().unwrap();
+        assert_eq!(capped.id, 1);
+        assert_eq!(capped.body.len(), MAX_BODY_BYTES);
+        assert!(capped.truncated);
+        assert!(machine.busy());
+
+        assert!(machine.push(&frame(0x0, END_STREAM, 3, b"")).is_empty());
+        let exact = machine.drain_finished().pop().unwrap();
+        assert_eq!(exact.id, 3);
+        assert_eq!(exact.body.len(), MAX_BODY_BYTES);
+        assert!(!exact.truncated);
+        assert!(machine.can_reuse());
+    }
+
+    #[test]
+    fn larger_pdf_budget_uses_both_media_type_and_signature_and_stays_bounded() {
+        let url = url::Url::parse("https://example.com/report").unwrap();
+        for (enable, signature, cap) in [
+            (true, b"%PDF-", crawl4rs_core::MAX_PDF_BODY_BYTES),
+            (true, b"<html", MAX_BODY_BYTES),
+            (false, b"%PDF-", MAX_BODY_BYTES),
+        ] {
+            let mut machine = H2Machine::new();
+            machine.request_bytes(&url, "ua", &[], None);
+            if enable {
+                machine.enable_large_pdf(1);
+            }
+            let block = Encoder::new().encode([
+                (&b":status"[..], &b"200"[..]),
+                (&b"content-type"[..], &b"application/pdf"[..]),
+            ]);
+            machine.push(&frame(0x1, END_HEADERS, 1, &block));
+            let body = &mut machine.streams.get_mut(&1).unwrap().body;
+            body.extend_from_slice(signature);
+            body.resize(MAX_BODY_BYTES, b'x');
+            if cap > MAX_BODY_BYTES {
+                assert!(
+                    machine
+                        .push(&frame(0x0, 0, 1, b"past generic cap"))
+                        .is_empty()
+                );
+                assert!(machine.drain_finished().is_empty());
+                let body = &mut machine.streams.get_mut(&1).unwrap().body;
+                assert_eq!(body.len(), MAX_BODY_BYTES + b"past generic cap".len());
+                body.resize(cap, b'x');
+            }
+            assert_eq!(
+                machine.push(&frame(0x0, 0, 1, b"overflow")),
+                ResponseReset::Cancel.frame(1)
+            );
+            let finished = machine.drain_finished().pop().unwrap();
+            assert_eq!(finished.body.len(), cap);
+            assert!(finished.truncated);
+        }
     }
 
     #[test]
@@ -1124,6 +1410,8 @@ mod tests {
         let ping = frame(0x6, 0, 0, b"01234567");
         let ack = machine.push(&ping);
         assert_eq!(ack, frame(0x6, ACK, 0, b"01234567"));
+        let head = Encoder::new().encode([(b":status".as_slice(), b"200".as_slice())]);
+        machine.push(&frame(0x1, END_HEADERS, 1, &head));
         let chunk = vec![0u8; WINDOW_STEP];
         let control = machine.push(&frame(0x0, 0, 1, &chunk));
         let frames = frames_of(&control);

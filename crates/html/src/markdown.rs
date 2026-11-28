@@ -15,8 +15,8 @@ use htmd::{Element, HtmlToMarkdown};
 use url::Url;
 
 use crate::process::{
-    absolute, escape_markdown_title, is_formula_atom, is_infrastructure_url, map_script,
-    markdown_link, unwrap_citation,
+    absolute, escape_markdown_title, is_formula_atom, is_infrastructure_url, loading_image,
+    map_script, markdown_link, unwrap_citation,
 };
 use crate::token::is_math_type;
 
@@ -190,7 +190,7 @@ fn image(element: &Element<'_>, base: &str) -> Option<HandlerResult> {
         return Some(alt.to_string().into());
     }
     let candidate = attr(element, "src")
-        .filter(|v| !v.is_empty())
+        .filter(|v| !v.is_empty() && !loading_image(v, alt))
         .or_else(|| attr(element, "data-src"))
         .or_else(|| attr(element, "data-original"))
         .or_else(|| attr(element, "data-lazy-src"));
@@ -322,21 +322,44 @@ fn table_element(
     element: &Element<'_>,
     base: &str,
 ) -> Option<HandlerResult> {
-    if complex_table(element.node) {
-        return Some(format!("\n\n{}\n\n", safe_table_html(element.node, base)).into());
+    let mut table = element.node.clone();
+    while let Some(nested) = nested_table_in_layout_cell(&table) {
+        table = nested;
+    }
+    let nested_in_cell = inside_cell(element.node);
+    if element.context.is_block()
+        && let Some(cells) = legacy_layout_cells(&table).or_else(|| {
+            nested_in_cell
+                .then(|| legacy_text_row_cells(&table))
+                .flatten()
+        })
+    {
+        let mut output = String::new();
+        for cell in cells {
+            let content = handlers.walk_children_content(&cell, Context::BLOCK);
+            if !content.trim().is_empty() {
+                output.push_str("\n\n");
+                output.push_str(content.trim_matches('\n'));
+            }
+        }
+        output.push_str("\n\n");
+        return Some(output.into());
+    }
+    if complex_table(&table) {
+        return Some(format!("\n\n{}\n\n", safe_table_html(&table, base)).into());
     }
 
-    if inside_cell(element.node) {
+    if table == *element.node && element.context.is_inline() && nested_in_cell {
         let text = one_line(&handlers.walk_children_content(element.node, element.context));
         return Some(text.into());
     }
-    let col_align = column_aligns(element.node);
+    let col_align = column_aligns(&table);
     let mut caption = String::new();
     let mut header: Vec<Cell> = Vec::new();
     let mut rows: Vec<Vec<Cell>> = Vec::new();
     let mut header_done = false;
 
-    for child in element_children(&element.node.children()) {
+    for child in element_children(&table.children()) {
         match child.tag_name() {
             Some("caption") => {
                 if let Some(result) = handlers.handle(&child, Context::INLINE) {
@@ -1490,6 +1513,146 @@ fn element_children<'a>(children: &'a NodeChildren<'_>) -> impl Iterator<Item = 
     children.iter().filter(|child| child.tag_name().is_some())
 }
 
+fn only_element<'a>(node: &Node<'a>) -> Option<Node<'a>> {
+    let mut found = None;
+    let mut child = node.first_child();
+    while let Some(current) = child {
+        child = current.next_sibling();
+        if current.tag_name().is_some() {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(current);
+        } else if current.text().is_some_and(|text| !text.trim().is_empty()) {
+            return None;
+        }
+    }
+    found
+}
+
+fn has_table_semantics(table: &Node<'_>) -> bool {
+    table.attrs().iter().any(|(name, value)| {
+        matches!(
+            name,
+            "summary" | "title" | "aria-label" | "aria-labelledby" | "aria-describedby"
+        ) || (name == "role" && !matches!(value, "none" | "presentation"))
+    })
+}
+
+fn has_cell_semantics(cell: &Node<'_>) -> bool {
+    cell.attrs().iter().any(|(name, _)| {
+        matches!(
+            name,
+            "headers" | "scope" | "aria-label" | "aria-labelledby" | "aria-describedby" | "abbr"
+        )
+    })
+}
+
+fn plain_layout_cell(cell: &Node<'_>) -> bool {
+    cell.tag_name() == Some("td")
+        && !has_cell_semantics(cell)
+        && !cell
+            .attrs()
+            .iter()
+            .any(|(name, value)| matches!(name, "rowspan" | "colspan") && value != "1")
+}
+
+/// A legacy layout table can wrap an entire listing in one otherwise empty cell.
+fn nested_table_in_layout_cell<'a>(table: &Node<'a>) -> Option<Node<'a>> {
+    if has_table_semantics(table) {
+        return None;
+    }
+    let mut row = only_element(table)?;
+    if row.tag_name() == Some("tbody") {
+        row = only_element(&row)?;
+    }
+    if row.tag_name() != Some("tr") {
+        return None;
+    }
+    let cell = only_element(&row)?;
+    if !plain_layout_cell(&cell) {
+        return None;
+    }
+    let nested = only_element(&cell)?;
+    (nested.tag_name() == Some("table")).then_some(nested)
+}
+
+fn legacy_layout_cells<'a>(table: &Node<'a>) -> Option<Vec<Node<'a>>> {
+    if has_table_semantics(table) || node_attr(table, "border").as_deref() != Some("0") {
+        return None;
+    }
+    let explicit_spacing = ["cellpadding", "cellspacing"]
+        .into_iter()
+        .all(|name| node_attr(table, name).as_deref() == Some("0"));
+    let section = only_element(table)?;
+    if section.tag_name() != Some("tbody") {
+        return None;
+    }
+    let mut cells = Vec::new();
+    let mut nested = false;
+    let mut only_nested = true;
+    let mut next = section.first_child();
+    while let Some(row) = next {
+        next = row.next_sibling();
+        if row.tag_name().is_none() {
+            continue;
+        }
+        if row.tag_name() != Some("tr") {
+            return None;
+        }
+        if let Some(cell) = only_element(&row) {
+            if !plain_layout_cell(&cell) {
+                return None;
+            }
+            nested |=
+                element_children(&cell.children()).any(|child| child.tag_name() == Some("table"));
+            only_nested &=
+                only_element(&cell).is_some_and(|child| child.tag_name() == Some("table"));
+            cells.push(cell);
+        } else if !row.children().iter().all(|node| {
+            node.tag_name().is_none() && node.text().is_none_or(|text| text.trim().is_empty())
+        }) {
+            return None;
+        }
+    }
+    (nested && (explicit_spacing || (only_nested && cells.len() >= 2))).then_some(cells)
+}
+
+fn legacy_text_row_cells<'a>(table: &Node<'a>) -> Option<Vec<Node<'a>>> {
+    if has_table_semantics(table) || node_attr(table, "border").as_deref() != Some("0") {
+        return None;
+    }
+    let section = only_element(table)?;
+    if section.tag_name() != Some("tbody") {
+        return None;
+    }
+    let row = only_element(&section)?;
+    if row.tag_name() != Some("tr") {
+        return None;
+    }
+    let mut cells = Vec::new();
+    let mut next = row.first_child();
+    while let Some(cell) = next {
+        next = cell.next_sibling();
+        if cell.tag_name().is_some() {
+            cells.push(cell);
+        }
+    }
+    let (content, decorations) = cells.split_last()?;
+    // Borderless nested rows often use empty/icon cells for layout and place
+    // the only prose in the last cell. Leave actual data columns as tables.
+    if decorations.is_empty()
+        || !cells.iter().all(plain_layout_cell)
+        || !decorations
+            .iter()
+            .all(|cell| plain_text(cell).trim().is_empty())
+        || !complex_table(content)
+    {
+        return None;
+    }
+    Some(cells)
+}
+
 fn inside_cell(node: &Node<'_>) -> bool {
     let mut current = node.parent();
     while let Some(parent) = current {
@@ -1574,20 +1737,42 @@ fn append_text(node: &Node<'_>, out: &mut String) {
 
 fn complex_table(node: &Node<'_>) -> bool {
     if node_attr(node, "rowspan").is_some_and(|v| v != "1")
-        || node_attr(node, "colspan").is_some_and(|v| v != "1")
+        || node_attr(node, "colspan").is_some_and(|v| v != "1" && !empty_spanning_cell(node, &v))
     {
         return true;
     }
     for child in node.children().iter() {
-        if child
-            .tag_name()
-            .is_some_and(|t| matches!(t, "table" | "pre" | "ul" | "ol" | "blockquote" | "div"))
-            || complex_table(&child)
-        {
+        let block = match child.tag_name() {
+            Some("table" | "pre" | "ul" | "ol" | "blockquote") => true,
+            // Empty layout decorations do not require HTML table cells.
+            Some("div") => {
+                child
+                    .attrs()
+                    .iter()
+                    .any(|(name, _)| matches!(name, "aria-label" | "aria-labelledby"))
+                    || child.children().iter().any(|node| {
+                        node.tag_name().is_some()
+                            || node.text().is_some_and(|text| !text.trim().is_empty())
+                    })
+            }
+            _ => false,
+        };
+        if block || complex_table(&child) {
             return true;
         }
     }
     false
+}
+
+fn empty_spanning_cell(node: &Node<'_>, span: &str) -> bool {
+    node.tag_name() == Some("td")
+        && span
+            .parse::<usize>()
+            .is_ok_and(|span| (2..=20).contains(&span))
+        && !has_cell_semantics(node)
+        && node.children().iter().all(|child| {
+            child.tag_name().is_none() && child.text().is_none_or(|text| text.trim().is_empty())
+        })
 }
 fn safe_table_html(node: &Node<'_>, base: &str) -> String {
     if let Some(text) = node.text() {
