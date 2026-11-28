@@ -1,10 +1,11 @@
 use crawl4rs_core::MAX_BODY_BYTES;
-use crawl4rs_html::{BrotliDecoder, ZstdDecoder};
+use crawl4rs_html::{BodyOutput, BrotliDecoder, ZstdDecoder};
 use crawl4rs_simd::{HttpVersion, harvest_urls, parse_response_head};
 use flate2::write::{DeflateDecoder, GzDecoder};
 
-const APPROVED_HEAD_LIMIT: usize = 64 * 1024;
-const APPROVED_CHUNK_LINE_LIMIT: usize = 8 * 1024;
+pub(crate) const HEAD_LIMIT: usize = 64 * 1024;
+const CHUNK_LINE_LIMIT: usize = 8 * 1024;
+const ENCODED_BODY_LIMIT: usize = 2 * MAX_BODY_BYTES;
 
 #[derive(Debug)]
 enum BodyMode {
@@ -23,8 +24,8 @@ enum ChunkState {
 
 enum Coding {
     Identity,
-    Gzip(GzDecoder<Vec<u8>>),
-    Deflate(DeflateDecoder<Vec<u8>>),
+    Gzip(GzDecoder<BodyOutput>),
+    Deflate(DeflateDecoder<BodyOutput>),
     Brotli(BrotliDecoder),
     Zstd(ZstdDecoder),
 }
@@ -40,6 +41,7 @@ pub struct Http1 {
     chunk_buf: Vec<u8>,
     chunk_state: ChunkState,
     coding: Coding,
+    encoded: usize,
     emitted: usize,
     pub decoded: Vec<u8>,
     pub done: bool,
@@ -64,6 +66,7 @@ impl Http1 {
             chunk_buf: Vec::new(),
             chunk_state: ChunkState::Size,
             coding: Coding::Identity,
+            encoded: 0,
             emitted: 0,
             decoded: Vec::new(),
             done: false,
@@ -88,25 +91,22 @@ impl Http1 {
             return;
         }
         if !self.parsed {
-            self.raw.extend_from_slice(data);
+            let take = data.len().min(HEAD_LIMIT - self.raw.len());
+            self.raw.extend_from_slice(&data[..take]);
             let Some(head) = parse_response_head(&self.raw) else {
-                if self.identity_body_limit.is_some() && self.raw.len() >= APPROVED_HEAD_LIMIT {
+                if self.raw.len() == HEAD_LIMIT {
                     self.reject_body();
                 }
                 return;
             };
-            if self.identity_body_limit.is_some() && head.total > APPROVED_HEAD_LIMIT {
-                self.reject_body();
-                return;
-            }
             self.status = head.status;
             self.version = head.version;
             self.headers = head.headers;
-            let rest = self.raw[head.total..].to_vec();
-            self.raw.clear();
+            let mut raw = std::mem::take(&mut self.raw);
+            raw.extend_from_slice(&data[take..]);
             self.parsed = true;
             self.choose_mode();
-            self.push_body(&rest);
+            self.push_body(&raw[head.total..]);
             return;
         }
         self.push_body(data);
@@ -134,7 +134,7 @@ impl Http1 {
 
     /// A complete header block was received but could not be parsed.
     pub(crate) fn malformed_head(&self) -> bool {
-        !self.parsed && crawl4rs_simd::find_header_end(&self.raw).is_some()
+        !self.parsed && (self.truncated || crawl4rs_simd::find_header_end(&self.raw).is_some())
     }
 
     /// `Content-Length` or chunked framing ended before the body was finished.
@@ -164,9 +164,9 @@ impl Http1 {
             .unwrap_or("")
             .to_ascii_lowercase();
         self.coding = if encoding.contains("gzip") {
-            Coding::Gzip(GzDecoder::new(Vec::new()))
+            Coding::Gzip(GzDecoder::new(BodyOutput::default()))
         } else if encoding.contains("deflate") {
-            Coding::Deflate(DeflateDecoder::new(Vec::new()))
+            Coding::Deflate(DeflateDecoder::new(BodyOutput::default()))
         } else if encoding.contains("br") {
             Coding::Brotli(BrotliDecoder::new())
         } else if encoding.contains("zstd") {
@@ -256,7 +256,7 @@ impl Http1 {
                 }
                 self.emit(&data[..take]);
                 self.got += take;
-                if self.got >= n {
+                if self.got >= n && !self.done {
                     self.finish_coding();
                     self.done = true;
                 }
@@ -277,12 +277,12 @@ impl Http1 {
             match self.chunk_state {
                 ChunkState::Size => {
                     let Some(pos) = find_crlf(&self.chunk_buf) else {
-                        if approved && self.chunk_buf.len() > APPROVED_CHUNK_LINE_LIMIT + 1 {
+                        if self.chunk_buf.len() > CHUNK_LINE_LIMIT + 1 {
                             self.reject_body();
                         }
                         return;
                     };
-                    if approved && pos > APPROVED_CHUNK_LINE_LIMIT {
+                    if pos > CHUNK_LINE_LIMIT {
                         self.reject_body();
                         return;
                     }
@@ -320,12 +320,19 @@ impl Http1 {
                     };
                 }
                 ChunkState::Data(size) => {
-                    if self.chunk_buf.len() < size {
+                    let take = self.chunk_buf.len().min(size);
+                    if take == 0 {
                         return;
                     }
-                    let piece = self.chunk_buf.drain(..size).collect::<Vec<_>>();
-                    self.emit(&piece);
-                    self.chunk_state = ChunkState::Delimiter;
+                    let mut buffered = std::mem::take(&mut self.chunk_buf);
+                    self.emit(&buffered[..take]);
+                    buffered.drain(..take);
+                    self.chunk_buf = buffered;
+                    self.chunk_state = if take == size {
+                        ChunkState::Delimiter
+                    } else {
+                        ChunkState::Data(size - take)
+                    };
                 }
                 ChunkState::Delimiter => {
                     if self.chunk_buf.len() < 2 {
@@ -362,11 +369,15 @@ impl Http1 {
             self.reject_body();
             return;
         }
+        let remaining = ENCODED_BODY_LIMIT - self.encoded;
+        let input_clipped = plain.len() > remaining;
+        let plain = &plain[..plain.len().min(remaining)];
+        self.encoded += plain.len();
         match &mut self.coding {
             Coding::Identity => self.decoded.extend_from_slice(plain),
             Coding::Gzip(dec) => {
                 let _ = std::io::Write::write_all(dec, plain);
-                let all = dec.get_ref();
+                let all = dec.get_ref().bytes();
                 if all.len() > self.emitted {
                     self.decoded.extend_from_slice(&all[self.emitted..]);
                     self.emitted = all.len();
@@ -374,7 +385,7 @@ impl Http1 {
             }
             Coding::Deflate(dec) => {
                 let _ = std::io::Write::write_all(dec, plain);
-                let all = dec.get_ref();
+                let all = dec.get_ref().bytes();
                 if all.len() > self.emitted {
                     self.decoded.extend_from_slice(&all[self.emitted..]);
                     self.emitted = all.len();
@@ -403,6 +414,10 @@ impl Http1 {
                 .extend(harvest_urls(slice, &mut self.carry));
         }
         self.clip();
+        if input_clipped {
+            self.truncated = true;
+            self.done = true;
+        }
     }
 
     fn exceeds_identity_body_limit(&self, incoming: usize) -> bool {
@@ -429,20 +444,14 @@ impl Http1 {
     fn finish_coding(&mut self) {
         match &mut self.coding {
             Coding::Gzip(dec) => {
-                if let Ok(finished) = std::mem::replace(dec, GzDecoder::new(Vec::new())).finish() {
-                    if finished.len() > self.emitted {
-                        self.decoded.extend_from_slice(&finished[self.emitted..]);
-                    }
-                }
+                let _ = dec.try_finish();
+                let finished = dec.get_ref().bytes();
+                self.decoded.extend_from_slice(&finished[self.emitted..]);
             }
             Coding::Deflate(dec) => {
-                if let Ok(finished) =
-                    std::mem::replace(dec, DeflateDecoder::new(Vec::new())).finish()
-                {
-                    if finished.len() > self.emitted {
-                        self.decoded.extend_from_slice(&finished[self.emitted..]);
-                    }
-                }
+                let _ = dec.try_finish();
+                let finished = dec.get_ref().bytes();
+                self.decoded.extend_from_slice(&finished[self.emitted..]);
             }
             Coding::Brotli(dec) => {
                 let finished = std::mem::replace(dec, BrotliDecoder::new()).finish();
@@ -660,13 +669,50 @@ mod tests {
     #[test]
     fn approved_http1_bounds_unfinished_header_and_chunk_lines() {
         let mut headers = Http1::for_method(false, "GET", Some(4));
-        headers.push(&vec![b'a'; APPROVED_HEAD_LIMIT]);
+        headers.push(&vec![b'a'; HEAD_LIMIT]);
         assert!(headers.done && headers.truncated && !headers.reusable());
 
         let mut chunked = Http1::for_method(false, "GET", Some(4));
         chunked.push(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n");
-        chunked.push(&vec![b'a'; APPROVED_CHUNK_LINE_LIMIT + 2]);
+        chunked.push(&vec![b'a'; CHUNK_LINE_LIMIT + 2]);
         assert!(chunked.done && chunked.truncated && !chunked.reusable());
+    }
+
+    #[test]
+    fn a_large_chunk_is_consumed_incrementally_and_capped() {
+        let mut response = Http1::new(false);
+        response.push(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1000000\r\n");
+        let block = [b'x'; 8192];
+        response.push(&block);
+        assert_eq!(response.decoded.len(), block.len());
+        assert!(response.chunk_buf.is_empty());
+        for _ in 0..MAX_BODY_BYTES / block.len() {
+            response.push(&block);
+        }
+        assert_eq!(response.decoded.len(), MAX_BODY_BYTES);
+        assert!(response.done && response.truncated && !response.reusable());
+    }
+
+    #[test]
+    fn a_compressed_response_cannot_exceed_the_decoded_body_limit() {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        std::io::Write::write_all(&mut encoder, &vec![b'x'; MAX_BODY_BYTES + 4096]).unwrap();
+        let compressed = encoder.finish().unwrap();
+        let mut response = Http1::new(false);
+        response.push(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n",
+                compressed.len()
+            )
+            .as_bytes(),
+        );
+        response.push(&compressed);
+        assert_eq!(response.decoded.len(), MAX_BODY_BYTES);
+        assert!(response.done && response.truncated && !response.reusable());
+        let Coding::Gzip(decoder) = &response.coding else {
+            unreachable!()
+        };
+        assert_eq!(decoder.get_ref().bytes().len(), MAX_BODY_BYTES + 1);
     }
 
     #[test]

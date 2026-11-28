@@ -1,6 +1,37 @@
 use flate2::bufread::{DeflateDecoder, GzDecoder};
 use std::io;
 
+// Keep one extra byte so the fetcher can distinguish a body at the exact limit.
+const STREAM_OUTPUT_LIMIT: usize = crawl4rs_core::MAX_BODY_BYTES + 1;
+
+/// In-memory sink for streaming response decoders.
+#[derive(Default)]
+pub struct BodyOutput(Vec<u8>);
+
+impl BodyOutput {
+    pub fn bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl io::Write for BodyOutput {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if data.is_empty() {
+            return Ok(0);
+        }
+        let take = data.len().min(STREAM_OUTPUT_LIMIT - self.0.len());
+        if take == 0 {
+            return Err(io::Error::other("decoded response body limit reached"));
+        }
+        self.0.extend_from_slice(&data[..take]);
+        Ok(take)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 #[derive(Debug)]
 pub struct DecodeError(pub String);
 
@@ -14,40 +45,39 @@ impl std::error::Error for DecodeError {}
 
 /// Decode a finished body. Gzip is also inflated incrementally inside the uring engine.
 pub fn decode_full(encoding: Option<&str>, body: &[u8]) -> Result<Vec<u8>, DecodeError> {
+    decode_up_to(encoding, body, usize::MAX)
+}
+
+/// Decode at most `limit` bytes. Callers can read one extra byte to detect truncation.
+pub fn decode_up_to(
+    encoding: Option<&str>,
+    body: &[u8],
+    limit: usize,
+) -> Result<Vec<u8>, DecodeError> {
     let enc = encoding.unwrap_or("").trim();
-    if enc.is_empty() || enc.eq_ignore_ascii_case("identity") {
-        return Ok(body.to_vec());
-    }
     if enc.eq_ignore_ascii_case("gzip") || enc.eq_ignore_ascii_case("x-gzip") {
-        let mut out = Vec::new();
-        io::Read::read_to_end(&mut GzDecoder::new(body), &mut out)
-            .map_err(|err| DecodeError(err.to_string()))?;
-        return Ok(out);
+        return read_up_to(GzDecoder::new(body), limit);
     }
     if enc.eq_ignore_ascii_case("deflate") {
-        let mut out = Vec::new();
-        io::Read::read_to_end(&mut DeflateDecoder::new(body), &mut out)
-            .or_else(|_| {
-                out.clear();
-                io::Read::read_to_end(&mut flate2::bufread::ZlibDecoder::new(body), &mut out)
-            })
-            .map_err(|err: io::Error| DecodeError(err.to_string()))?;
-        return Ok(out);
+        return read_up_to(DeflateDecoder::new(body), limit)
+            .or_else(|_| read_up_to(flate2::bufread::ZlibDecoder::new(body), limit));
     }
     if enc.eq_ignore_ascii_case("br") {
-        let mut out = Vec::new();
-        let mut reader = brotli::Decompressor::new(body, 4096);
-        io::Read::read_to_end(&mut reader, &mut out).map_err(|err| DecodeError(err.to_string()))?;
-        return Ok(out);
+        return read_up_to(brotli::Decompressor::new(body, 4096), limit);
     }
     if enc.eq_ignore_ascii_case("zstd") {
-        let mut reader = ruzstd::decoding::StreamingDecoder::new(body)
+        let reader = ruzstd::decoding::StreamingDecoder::new(body)
             .map_err(|err| DecodeError(err.to_string()))?;
-        let mut out = Vec::new();
-        io::Read::read_to_end(&mut reader, &mut out).map_err(|err| DecodeError(err.to_string()))?;
-        return Ok(out);
+        return read_up_to(reader, limit);
     }
-    Ok(body.to_vec())
+    Ok(body[..body.len().min(limit)].to_vec())
+}
+
+fn read_up_to(reader: impl io::Read, limit: usize) -> Result<Vec<u8>, DecodeError> {
+    let mut out = Vec::new();
+    io::Read::read_to_end(&mut io::Read::take(reader, limit as u64), &mut out)
+        .map_err(|err| DecodeError(err.to_string()))?;
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -96,13 +126,13 @@ mod tests {
 
 /// Incremental brotli. `output` grows as compressed bytes are written.
 pub struct BrotliDecoder {
-    inner: brotli::DecompressorWriter<Vec<u8>>,
+    inner: brotli::DecompressorWriter<BodyOutput>,
 }
 
 impl BrotliDecoder {
     pub fn new() -> Self {
         Self {
-            inner: brotli::DecompressorWriter::new(Vec::new(), 4096),
+            inner: brotli::DecompressorWriter::new(BodyOutput::default(), 4096),
         }
     }
 
@@ -111,13 +141,12 @@ impl BrotliDecoder {
     }
 
     pub fn output(&self) -> &[u8] {
-        self.inner.get_ref()
+        self.inner.get_ref().bytes()
     }
 
     pub fn finish(self) -> Vec<u8> {
         match self.inner.into_inner() {
-            Ok(buf) => buf,
-            Err(buf) => buf,
+            Ok(buf) | Err(buf) => buf.0,
         }
     }
 }
@@ -126,6 +155,7 @@ impl BrotliDecoder {
 pub struct ZstdDecoder {
     dec: ruzstd::decoding::FrameDecoder,
     pending: Vec<u8>,
+    produced: usize,
 }
 
 impl ZstdDecoder {
@@ -133,6 +163,7 @@ impl ZstdDecoder {
         Self {
             dec: ruzstd::decoding::FrameDecoder::new(),
             pending: Vec::new(),
+            produced: 0,
         }
     }
 
@@ -141,15 +172,17 @@ impl ZstdDecoder {
             self.pending.extend_from_slice(data);
         }
         let mut out = Vec::new();
-        let mut buf = vec![0u8; 64 * 1024];
-        loop {
+        let mut buf = [0u8; 8 * 1024];
+        while self.produced < STREAM_OUTPUT_LIMIT {
             if self.pending.is_empty() && self.dec.can_collect() == 0 {
                 break;
             }
-            match self.dec.decode_from_to(&self.pending, &mut buf) {
+            let room = buf.len().min(STREAM_OUTPUT_LIMIT - self.produced);
+            match self.dec.decode_from_to(&self.pending, &mut buf[..room]) {
                 Ok((read, written)) => {
                     if written > 0 {
                         out.extend_from_slice(&buf[..written]);
+                        self.produced += written;
                     }
                     // ruzstd reports a 4-byte content checksum as read even when the
                     // source is still short of those bytes. Wait until they arrive.
@@ -159,7 +192,7 @@ impl ZstdDecoder {
                     if read > 0 {
                         self.pending.drain(..read);
                     }
-                    if read == 0 || written < buf.len() {
+                    if written < room {
                         break;
                     }
                 }
