@@ -322,22 +322,40 @@ pub fn canonical_http_url(raw: &str) -> Option<String> {
 #[async_trait::async_trait]
 pub trait NameResolver: Send + Sync {
     async fn resolve(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>, String>;
+
+    async fn resolve_diagnosed(
+        &self,
+        host: &str,
+        port: u16,
+    ) -> Result<Vec<SocketAddr>, crate::CrawlError> {
+        self.resolve(host, port)
+            .await
+            .map_err(|message| crate::CrawlError::Other(message).diagnosed(crate::FailureCode::Dns))
+    }
 }
+
+/// Time before the shared resolver may requery a transient negative result.
+pub const DNS_FAILURE_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(1);
 static NAME_RESOLVER: std::sync::OnceLock<std::sync::Arc<dyn NameResolver>> =
     std::sync::OnceLock::new();
 pub fn install_name_resolver(resolver: std::sync::Arc<dyn NameResolver>) {
     let _ = NAME_RESOLVER.set(resolver);
 }
-async fn resolve_name(host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
+async fn resolve_name(host: &str, port: u16) -> Result<Vec<SocketAddr>, crate::CrawlError> {
     if let Some(resolver) = NAME_RESOLVER.get() {
-        return resolver.resolve(host, port).await;
+        return resolver.resolve_diagnosed(host, port).await;
     }
     #[cfg(test)]
     {
-        return dns_test_fixture::resolve(host, port).await;
+        return dns_test_fixture::resolve(host, port)
+            .await
+            .map_err(|error| crate::CrawlError::Other(error).diagnosed(crate::FailureCode::Dns));
     }
     #[cfg(not(test))]
-    Err("mandatory io_uring name resolver is not initialized".into())
+    Err(
+        crate::CrawlError::Other("mandatory io_uring name resolver is not initialized".into())
+            .diagnosed(crate::FailureCode::Dns),
+    )
 }
 #[cfg(test)]
 mod dns_test_fixture {
@@ -376,9 +394,7 @@ pub async fn screen_public_url_diagnosed(url: &str) -> Result<(), crate::CrawlEr
         return Ok(());
     }
     let port = parsed.port_or_known_default().unwrap_or(80);
-    let addrs = resolve_name(host, port)
-        .await
-        .map_err(|message| CrawlError::Other(message).diagnosed(FailureCode::Dns))?;
+    let addrs = resolve_name(host, port).await?;
     screen_resolved_addresses(&addrs)
 }
 
@@ -643,8 +659,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn shared_resolver_rejects_mixed_public_and_private_answers() {
-        struct Fixture;
+    async fn shared_resolver_preserves_public_screening_and_retry_budget() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Fixture(AtomicUsize);
         #[async_trait::async_trait]
         impl NameResolver for Fixture {
             async fn resolve(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
@@ -654,8 +671,21 @@ mod tests {
                 }
                 Ok(addresses)
             }
+            async fn resolve_diagnosed(
+                &self,
+                host: &str,
+                port: u16,
+            ) -> Result<Vec<SocketAddr>, crate::CrawlError> {
+                if host == "no-retry-dns.test"
+                    || (host == "transient-dns.test" && self.0.fetch_add(1, Ordering::SeqCst) == 0)
+                {
+                    return Err(crate::CrawlError::Io(std::io::ErrorKind::TimedOut.into())
+                        .diagnosed(crate::FailureCode::Dns));
+                }
+                Ok(self.resolve(host, port).await.unwrap())
+            }
         }
-        install_name_resolver(std::sync::Arc::new(Fixture));
+        install_name_resolver(std::sync::Arc::new(Fixture(AtomicUsize::new(0))));
         assert!(
             screen_public_url("https://mixed-dns.test/")
                 .await
@@ -663,6 +693,38 @@ mod tests {
                 .contains("blocked")
         );
         assert!(screen_public_url("https://public-dns.test/").await.is_ok());
+        let pipeline = crate::tests::pipeline(
+            200,
+            "<html><body><p>This publisher document includes enough text to be accepted by the local crawl fixture.</p></body></html>",
+            Vec::new(),
+        );
+        let config = crate::CrawlerRunConfig {
+            public_only: true,
+            max_retries: 1,
+            ..Default::default()
+        };
+        let result = pipeline.arun("https://transient-dns.test/", &config).await;
+        assert!(result.success, "{}", result.error_message);
+        let report = result.execution.unwrap();
+        assert_eq!(report.retries_used, 1);
+        assert_eq!(report.attempts.len(), 1);
+        let result = pipeline.arun("https://mixed-dns.test/", &config).await;
+        let report = result.execution.unwrap();
+        assert!(!result.success);
+        assert_eq!(report.error_code.as_deref(), Some("policy_denied"));
+        assert_eq!(report.retries_used, 0);
+        assert!(report.attempts.is_empty());
+
+        let config = crate::CrawlerRunConfig {
+            max_retries: 0,
+            ..config
+        };
+        let result = pipeline.arun("https://no-retry-dns.test/", &config).await;
+        let report = result.execution.unwrap();
+        assert!(!result.success);
+        assert_eq!(report.error_code.as_deref(), Some("dns_failure"));
+        assert_eq!(report.retries_used, 0);
+        assert!(report.attempts.is_empty());
     }
     #[tokio::test]
     async fn literal_metadata_address_never_fetches() {

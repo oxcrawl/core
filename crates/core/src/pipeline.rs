@@ -269,7 +269,7 @@ impl Pipeline {
             return CrawlResult::failure(url, reason);
         }
         if cfg.public_only {
-            if let Err(error) = crate::public::screen_public_url_diagnosed(url).await {
+            if let Err(error) = screen_initial_public_url(url, cfg).await {
                 record_failure(cfg, error.failure_code());
                 return CrawlResult::failure(url, error.to_string());
             }
@@ -1695,6 +1695,32 @@ impl Pipeline {
         }
         result
     }
+}
+
+async fn screen_initial_public_url(url: &str, cfg: &CrawlerRunConfig) -> Result<(), CrawlError> {
+    use crate::public::{DNS_FAILURE_CACHE_TTL, screen_public_url_diagnosed};
+    let Err(error) = screen_public_url_diagnosed(url).await else {
+        return Ok(());
+    };
+    if error.failure_code() != FailureCode::Dns
+        || error.retry_class() != crate::RetryClass::Transient
+        || cfg.remaining_timeout() <= DNS_FAILURE_CACHE_TTL
+    {
+        return Err(error);
+    }
+    let Some(context) = &cfg.execution else {
+        return Err(error);
+    };
+    {
+        let mut report = context.report.lock().unwrap();
+        if report.retries_used >= cfg.max_retries {
+            return Err(error);
+        }
+        report.retries_used += 1;
+    }
+    // The resolver coalesces callers behind the recently failed lookup.
+    tokio::time::sleep(DNS_FAILURE_CACHE_TTL).await;
+    screen_public_url_diagnosed(url).await
 }
 
 fn configure_browser_recovery(request: &mut FetchRequest) {

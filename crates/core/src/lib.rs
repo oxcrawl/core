@@ -187,7 +187,7 @@ mod tests {
         }
     }
 
-    fn pipeline(status: u16, body: &str, headers: Vec<(String, String)>) -> Pipeline {
+    pub(super) fn pipeline(status: u16, body: &str, headers: Vec<(String, String)>) -> Pipeline {
         Pipeline {
             approved_sources: None,
             site_policies: std::sync::Arc::new(Vec::new()),

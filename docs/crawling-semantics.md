@@ -404,10 +404,15 @@ for the process lifetime rather than recreated for individual requests.
 The four-second DNS deadline includes cache coalescing and the ring job's queue
 wait. Each configured system resolver can retransmit unanswered A/AAAA
 questions once inside its existing time allocation, including a temporary
-SERVFAIL response. A completed family is never
+SERVFAIL response. If one address family completed before that retry, a
+second receive timeout permits one more retransmission of the missing family.
+A completed family is never
 resent and a partial address set never authorizes a public URL. Negative DNS
 response codes and family-completion/deadline evidence survive the cache and
 dial path; no alternate resolver or I/O backend is selected.
+An initial public URL check can spend one page retry on a typed temporary DNS
+error after the one-second negative cache expires. It uses the original page
+deadline and rechecks the full address set before acquisition.
 Cache hits do not occupy ring-job admission. Misses can coalesce behind one
 per-name lookup with at most 256 cache waiters, sharing the same four-second
 deadline; actual ring jobs remain bounded at 64. Cache expiry is still honored.
