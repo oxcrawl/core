@@ -18,33 +18,34 @@ buckets subject to application permissions and backup verification. Both
 buckets reported versioning enabled. Leave S3 lifecycle ownership with the
 current owner.
 
-## Inventory checked on 2026-11-21 SGT
+## Inventory checked on 2026-11-28 SGT
 
-- Tokyo application services each had one desired and running task. The
-  observed rollback candidates were `crawl4rs-worker:39`,
-  `crawl4rs-browser:41`, `crawl4rs-gateway:29` and `crawl4rs-web:21`;
-  Data was `crawl4rs-data:1` and the signer was
-  `oxcrawl-request-signer:11`. Re-read the active revisions and record their
-  immutable image digests and ingress settings at the change window.
+- The historical ECS Worker, Browser, Gateway, Web and signer services
+  all report zero desired and running tasks. `crawl4rs-data:1` reports one
+  desired and running task. The SSM command history includes a successful
+  native Core staging operation. Before planning traffic movement, verify
+  the current ingress, active application units, release manifests and
+  artifact digests on the source and signer hosts. Capture that live baseline
+  for rollback.
 - The account has a Tokyo Standard On-Demand EC2 quota of 16 vCPUs. The
-  running instances accounted for 6 vCPUs. Default target ECS reservations
+  two running instances accounted for 4 vCPUs and were both in
+  `ap-northeast-1d`. Default target ECS reservations
   total 18.5 vCPUs before the PD/TiKV hosts or deployment headroom.
 - The dedicated VPC `vpc-0123456789abcdef1` currently has only
   `10.40.0.0/26` in `ap-northeast-1a`. That subnet's route table has an
   Internet Gateway route. No private multi-AZ placement and egress design
   was found in that VPC.
-- The account listing returned no Tokyo ASGs, RDS instances, ELBv2 load
-  balancers, ACM certificates or account-owned AMIs. The three observed
-  in-use PD/TiKV/PostgreSQL volumes returned no owned EBS snapshots with
-  those source volume IDs. The AWS Backup inventory returned no vaults.
+- The account listing returned no Tokyo ASGs, RDS instances, self-owned EBS
+  snapshots or AWS Backup vaults. The three in-use PD, TiKV and PostgreSQL
+  volumes are in `ap-northeast-1d`.
   These checks do not establish whether an independent backup exists.
 
 ## Entry gates
 
 1. **Capacity and network.** Account for the old stack during cutover.
    One candidate is three 8-vCPU ECS hosts, two dedicated 2-vCPU signing
-   hosts, three 2-vCPU PD hosts and three 4-vCPU TiKV hosts. With the 6
-   existing vCPUs this requires 52 vCPUs before replacement headroom.
+   hosts, three 2-vCPU PD hosts and three 4-vCPU TiKV hosts. With the 4
+   existing vCPUs this requires 50 vCPUs before replacement headroom.
    Check instance offerings, available ENIs and budget before selecting and
    requesting the actual quota. Prepare three private data subnets and at
    least two public ALB subnets with the regional task subnets and an
@@ -83,10 +84,11 @@ current owner.
 
 ## Rollback
 
-Before target writes begin, return traffic to the verified original task
-revisions and reopen the original writer. Once the target accepts writes,
+Before target writes begin, restore the captured production ingress and
+active application release baseline, then reopen the original writer.
+Once the target accepts writes,
 close admission on both sides and reconcile accepted jobs, account/billing
 changes and stored artifacts before switching writer ownership. Restore or
-replay only from the approved Tokyo recovery point. Keep DNS and prior task
-revisions recorded and keep the old volumes and snapshots until reconciliation
-and the rollback window are complete.
+replay only from the approved Tokyo recovery point. Keep DNS and the source
+release identities recorded and retain the old volumes and snapshots until
+reconciliation and the rollback window are complete.
