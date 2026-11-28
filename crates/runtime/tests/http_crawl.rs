@@ -1169,6 +1169,85 @@ async fn routes_content_formats_and_exposes_provenance() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[tokio::test]
+async fn page_retries_http2_internal_error_and_extracts_the_next_response() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/article", listener.local_addr().unwrap());
+    let fixture = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut preface = [0; 24];
+        socket.read_exact(&mut preface).await.unwrap();
+        assert_eq!(&preface, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+        socket
+            .write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0])
+            .await
+            .unwrap();
+        for stream_id in [1u8, 3] {
+            loop {
+                let mut header = [0; 9];
+                socket.read_exact(&mut header).await.unwrap();
+                let length = u32::from_be_bytes([0, header[0], header[1], header[2]]);
+                assert!(length <= 16_384);
+                socket
+                    .read_exact(&mut vec![0; length as usize])
+                    .await
+                    .unwrap();
+                if header[3] == 1 {
+                    assert_eq!(header[5..], [0, 0, 0, stream_id]);
+                    break;
+                }
+            }
+            if stream_id == 1 {
+                socket
+                    .write_all(&[0, 0, 4, 3, 0, 0, 0, 0, 1, 0, 0, 0, 2])
+                    .await
+                    .unwrap();
+            } else {
+                let body = b"<html><body><p>The retry recovered the complete publisher article.</p></body></html>";
+                let mut response = vec![0, 0, 1, 1, 4, 0, 0, 0, 3, 0x88]; // :status 200
+                response.extend([0, 0, body.len() as u8, 0, 1, 0, 0, 0, 3]);
+                response.extend_from_slice(body);
+                socket.write_all(&response).await.unwrap();
+            }
+        }
+    });
+    let owner = Crawler::bootstrap_async(Options {
+        shards: 1,
+        sqpoll: false,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let mut pipeline = owner.pipeline().clone();
+    pipeline.robots = std::sync::Arc::new(crawl4rs::AllowAllRobots);
+    let result = Crawler::from_pipeline(pipeline)
+        .arun(
+            &url,
+            CrawlerRunConfig {
+                fetch_mode: FetchMode::Http,
+                cache_mode: CacheMode::Disabled,
+                http2_prior_knowledge: true,
+                max_retries: 1,
+                page_timeout_ms: 4_000,
+                ..Default::default()
+            },
+        )
+        .await
+        .remove(0);
+    assert!(result.success, "{}", result.error_message);
+    assert!(
+        result
+            .markdown
+            .raw
+            .contains("recovered the complete publisher article")
+    );
+    let report = result.execution.unwrap();
+    assert_eq!(report.retries_used, 1);
+    assert_eq!(report.attempts.len(), 2);
+    fixture.await.unwrap();
+}
+
 async fn assert_fresh_navigation(mode: FetchMode) {
     use std::sync::{
         Arc,

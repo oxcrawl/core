@@ -838,6 +838,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn aws_waf_responses_report_access_restriction() {
+        for (status, action) in [(202, "challenge"), (405, "CAPTCHA")] {
+            let mut p = pipeline(
+                status,
+                "<html><body><script src='/app.js'></script><main id='app'></main></body></html>",
+                vec![("X-Amzn-Waf-Action".into(), action.into())],
+            );
+            let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            p.browser = std::sync::Arc::new(CountingFetch {
+                status: 200,
+                body: article("unexpected browser fetch").into_bytes(),
+                hits: hits.clone(),
+            });
+            let mut cfg = CrawlerRunConfig {
+                fetch_mode: FetchMode::Auto,
+                cache_mode: CacheMode::Disabled,
+                max_retries: 1,
+                ..Default::default()
+            };
+            for (mode, local_browser) in [
+                (FetchMode::Http, true),
+                (FetchMode::Auto, true),
+                (FetchMode::Auto, false),
+            ] {
+                cfg.fetch_mode = mode;
+                p.local_browser = local_browser;
+                p.host_pace = HostPace::new();
+                let result = p.arun("https://example.com/page", &cfg).await;
+                assert!(!result.success && !result.needs_browser);
+                assert!(result.html.is_empty() && result.markdown.raw.is_empty());
+                let report = result.execution.unwrap();
+                assert_eq!(report.error_code.as_deref(), Some("access_restricted"));
+                assert_eq!(report.attempts.len(), 1);
+                assert_eq!(report.retries_used, 0);
+            }
+            assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+        }
+        let p = pipeline(202, &article("accepted document"), vec![]);
+        let result = p
+            .arun("https://example.com/page", &CrawlerRunConfig::default())
+            .await;
+        assert!(result.success, "{}", result.error_message);
+    }
+
+    #[tokio::test]
     async fn article_body_does_not_turn_http_errors_into_success() {
         for status in [200u16, 403, 404] {
             let p = pipeline(status, &article("captcha appears in the essay"), vec![]);
@@ -1837,7 +1882,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn redirect_carries_same_host_cookie() {
+    async fn redirect_retry_keeps_the_target_cookie_and_policy() {
+        struct ResetAtTarget(MapFetch, std::sync::atomic::AtomicBool);
+        #[async_trait]
+        impl Fetcher for ResetAtTarget {
+            async fn fetch(&self, request: FetchRequest) -> Result<FetchedPage, CrawlError> {
+                if request.url.ends_with("/land") && !self.1.swap(true, Ordering::SeqCst) {
+                    return Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset).into());
+                }
+                self.0.fetch(request).await
+            }
+        }
+
         let seen = std::sync::Arc::new(Mutex::new(Vec::new()));
         let fetch = MapFetch {
             pages: vec![
@@ -1847,6 +1903,7 @@ mod tests {
                     vec![
                         ("Location".into(), "https://example.com/land".into()),
                         ("Set-Cookie".into(), "session=abc; Path=/".into()),
+                        ("Content-Signal".into(), "ai-train=no".into()),
                     ],
                     String::new(),
                 ),
@@ -1862,13 +1919,30 @@ mod tests {
             fail_first: false,
             first_status: None,
         };
-        let p = map_pipeline(fetch);
+        let mut p = pipeline(200, "unused", vec![]);
+        p.http = Arc::new(ResetAtTarget(fetch, Default::default()));
         let mut cfg = CrawlerRunConfig::default();
         cfg.fetch_mode = FetchMode::Http;
         cfg.cache_mode = CacheMode::Disabled;
+        cfg.max_retries = 1;
         let result = p.arun("https://example.com/start", &cfg).await;
         assert!(result.success, "{}", result.error_message);
         assert!(result.html.contains("landed with the session"));
+        let report = result.execution.unwrap();
+        assert_eq!(report.retries_used, 1);
+        assert_eq!(
+            report
+                .attempts
+                .iter()
+                .map(|attempt| attempt.url.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "https://example.com/start",
+                "https://example.com/land",
+                "https://example.com/land",
+            ],
+        );
+        assert_eq!(result.policy.unwrap().signals.ai_train, Some(false));
         let seen = seen.lock().unwrap();
         assert!(seen.iter().any(|item| item == "session=abc"), "{seen:?}");
     }

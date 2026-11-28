@@ -71,7 +71,9 @@ Only a shell decision requires inspecting the entire document. It considers cont
 hydration payloads. Navigation and footer text cannot make an empty app mount
 or main region count as readable content. A standalone navigation directory
 can still stay on HTTP. Long visible articles stay on HTTP; data scripts, JSON/PDF,
-non-HTML MIME types and access denials do not trigger browser recovery. Inputs
+non-HTML MIME types and access denials do not trigger browser recovery. AWS WAF
+challenge and CAPTCHA responses are identified by `x-amzn-waf-action`,
+including challenges delivered with HTTP 202. Inputs
 above the existing body bound are not classified. Local recovery and distributed
 handoff use the same decision, with at most one upgrade per logical page. In
 automatic browser recovery, two short scrolls can trigger lazy loading before
@@ -131,8 +133,9 @@ and media extraction. A browser recovery that extracts no content reports
 `content_rejected` even when the document response has HTTP status 200.
 
 Retries distinguish typed transient transport errors from terminal errors.
-Connection resets/refusals, premature EOF, timeouts, HTTP/2 REFUSED_STREAM and
-incomplete GOAWAY responses can retry within the existing attempt cap. Invalid
+Connection resets/refusals, premature EOF, timeouts and incomplete GOAWAY
+responses can retry within the existing attempt cap. HTTP/2 INTERNAL_ERROR and
+REFUSED_STREAM resets can also retry a GET before final response headers. Invalid
 URLs, certificate/protocol failures, policy denials and unclassified errors do
 not retry automatically. Generic `CrawlError::fetch` errors are terminal;
 transport implementations must preserve an I/O error kind or explicitly use
@@ -149,7 +152,13 @@ Admission rechecks publisher cooldowns after waiting on a local rate limiter.
 Tracing separates origin-lock wait from publisher pacing wait within policy
 admission.
 Page fetching follows up to five redirect hops under the same request policy
-and deadline. HTTP redirects honor Retry-After within that deadline. If the wait
+and deadline. If a bodyless GET encounters a retryable transport error at a
+redirect target, the next attempt resumes at that target. It preserves the
+redirect count, same-host cookies, and the policy collected on earlier hops.
+The target goes through normal network admission again.
+An HTTP destination's temporary DNS error can use that same retry after the
+short negative cache expires.
+HTTP redirects honor Retry-After within that deadline. If the wait
 cannot fit, the result retains the observed redirect status and explains why
 the target could not be requested.
 HTTP/1 and HTTP/2 discard informational responses such as 103 Early Hints and
@@ -413,6 +422,11 @@ dial path; no alternate resolver or I/O backend is selected.
 An initial public URL check can spend one page retry on a typed temporary DNS
 error after the one-second negative cache expires. It uses the original page
 deadline and rechecks the full address set before acquisition.
+Regional Admit can also recheck a seed once after a temporary DNS failure
+before it creates a crawl. Seeds in the same request share a single cache wait
+and up to five seconds of additional screening within the configured page
+timeout. Each seed must pass the full public-address check before any seeds
+are enqueued. Admission checks do not consume worker page retries.
 Cache hits do not occupy ring-job admission. Misses can coalesce behind one
 per-name lookup with at most 256 cache waiters, sharing the same four-second
 deadline; actual ring jobs remain bounded at 64. Cache expiry is still honored.

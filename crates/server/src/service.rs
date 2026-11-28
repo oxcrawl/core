@@ -8,10 +8,11 @@ use crawl4rs_control::{
     MAX_REDELIVERIES, PageUsage, StoredPage, partition_of, unix_ms,
 };
 use crawl4rs_core::{
-    ArtifactRef, ChangeTracking, CrawlResult, CrawlerRunConfig, FailureCode, FetchMode, LinkSet,
-    PageDocument, SitemapMode, artifact_key, artifact_owned, cache_scope_for, canonical_http_url,
-    change_key, change_wants, host_name, host_of_url, json_diff, line_diff, origin_of,
-    path_allowed, screen_public_url_diagnosed, similar_key, wants_browser,
+    ArtifactRef, ChangeTracking, CrawlResult, CrawlerRunConfig, DNS_FAILURE_CACHE_TTL, FailureCode,
+    FetchMode, LinkSet, PageDocument, RetryClass, SitemapMode, artifact_key, artifact_owned,
+    cache_scope_for, canonical_http_url, change_key, change_wants, host_name, host_of_url,
+    json_diff, line_diff, origin_of, path_allowed, screen_public_url_diagnosed, similar_key,
+    wants_browser,
 };
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -633,13 +634,38 @@ impl CrawlService {
             }
         }
         prepare_public(&mut cfg, tenant);
+        let screening_deadline = tokio::time::Instant::now() + cfg.timeout();
+        let mut retry_at = tokio::time::Instant::now();
+        let mut pending = Vec::new();
         for url in &urls {
             pipeline
                 .validate_approved_source(url, cfg.content_purpose)
                 .map_err(RequestFailure::from_screen)?;
-            screen_public_url_diagnosed(url)
-                .await
-                .map_err(RequestFailure::from_screen)?;
+            if let Err(error) = screen_public_url_diagnosed(url).await {
+                retry_at = tokio::time::Instant::now() + DNS_FAILURE_CACHE_TTL;
+                if error.failure_code() != FailureCode::Dns
+                    || error.retry_class() != RetryClass::Transient
+                    || retry_at >= screening_deadline
+                {
+                    return Err(RequestFailure::from_screen(error));
+                }
+                pending.push((url, error));
+            }
+        }
+        if !pending.is_empty() {
+            // All pending seeds share one cache wait and one retry window.
+            let deadline =
+                screening_deadline.min(tokio::time::Instant::now() + Duration::from_secs(5));
+            tokio::time::sleep_until(retry_at).await;
+            for (url, first_error) in pending {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(RequestFailure::from_screen(first_error));
+                }
+                tokio::time::timeout_at(deadline, screen_public_url_diagnosed(url))
+                    .await
+                    .map_err(|_| RequestFailure::from_screen(first_error))?
+                    .map_err(RequestFailure::from_screen)?;
+            }
         }
         if let Some(key) = &idempotency_key {
             if let Some(id) = self

@@ -569,8 +569,10 @@ impl H2Machine {
                     let code = u32::from_be_bytes(bytes);
                     if let Some(state) = self.streams.get_mut(&stream).filter(|s| !s.stream_done) {
                         state.error = Some(format!("http2 stream reset (code={code})"));
-                        // REFUSED_STREAM says the request was not processed.
-                        state.retryable = code == 7;
+                        // Streams on this transport carry bodyless GET requests.
+                        // INTERNAL_ERROR and REFUSED_STREAM can be retried before
+                        // the origin has sent its final status or response headers.
+                        state.retryable = !state.headers_done && matches!(code, 2 | 7);
                         state.stream_done = true;
                     }
                 }
@@ -1540,8 +1542,18 @@ mod tests {
     }
 
     #[test]
-    fn refused_stream_is_retryable_but_protocol_reset_is_terminal() {
-        for (code, retryable) in [(7u32, true), (1, false)] {
+    fn only_temporary_stream_resets_before_final_headers_are_retryable() {
+        for (code, status, retryable) in [
+            (7u32, None, true),
+            (2, None, true),
+            (2, Some("103"), true),
+            (2, Some("403"), false),
+            (2, Some("429"), false),
+            (7, Some("429"), false),
+            (1, None, false),
+            (8, None, false),
+            (11, None, false),
+        ] {
             let mut machine = H2Machine::new();
             machine.request_bytes(
                 &url::Url::parse("https://example.com/").unwrap(),
@@ -1549,6 +1561,10 @@ mod tests {
                 &[],
                 None,
             );
+            if let Some(status) = status {
+                let block = hpack::Encoder::new().encode([(&b":status"[..], status.as_bytes())]);
+                machine.push(&frame(0x1, END_HEADERS, 1, &block));
+            }
             machine.push(&frame(0x3, 0, 1, &code.to_be_bytes()));
             let done = machine.drain_finished();
             assert_eq!(done.len(), 1);
