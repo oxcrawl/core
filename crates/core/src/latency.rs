@@ -1,7 +1,7 @@
 //! Cancellation-aware phase timings; the worker's tracing span supplies page identity.
 use std::time::Instant;
 
-pub(crate) struct Phase {
+pub struct Phase {
     stage: &'static str,
     started: Instant,
     span: tracing::Span,
@@ -9,7 +9,7 @@ pub(crate) struct Phase {
 }
 
 impl Phase {
-    pub(crate) fn start(stage: &'static str) -> Self {
+    pub fn start(stage: &'static str) -> Self {
         Self {
             stage,
             started: Instant::now(),
@@ -18,8 +18,13 @@ impl Phase {
         }
     }
 
-    pub(crate) fn complete(mut self, success: bool) {
+    pub fn complete(mut self, success: bool) {
         self.outcome = if success { "succeeded" } else { "failed" };
+    }
+
+    pub fn complete_as(mut self, stage: &'static str, success: bool) {
+        self.stage = stage;
+        self.complete(success);
     }
 }
 

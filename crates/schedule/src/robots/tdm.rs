@@ -44,6 +44,7 @@ impl RobotsCache {
         public_only: bool,
         site_policies: [&[SitePolicy]; 2],
     ) -> Result<bool, CrawlError> {
+        let lookup = crawl4rs_core::latency::Phase::start("tdm_cache_lookup");
         let key = origin(url)?;
         let url = Url::parse(url).map_err(|e| CrawlError::InvalidUrl(e.to_string()))?;
         let public_only = public_only || self.approved_sources.is_some();
@@ -74,14 +75,18 @@ impl RobotsCache {
                 .as_ref()
                 .filter(|entry| entry.expires > Instant::now())
             {
+                lookup.complete_as("tdm_cache_hit", cached.rules.is_ok());
                 cached.rules.clone()
             } else {
+                lookup.complete_as("tdm_cache_miss", true);
+                let probe = crawl4rs_core::latency::Phase::start("tdm_network_probe");
                 let result = tokio::time::timeout(
                     PROBE_TIMEOUT,
                     self.fetch_tdm(&key, ua, public_only, site_policies),
                 )
                 .await
                 .unwrap_or(Err("origin TDM policy probe timed out"));
+                probe.complete(result.is_ok());
                 let lifetime = match &result {
                     Ok(rules) if !rules.is_empty() => Duration::from_secs(300),
                     Ok(_) => Duration::from_secs(30),

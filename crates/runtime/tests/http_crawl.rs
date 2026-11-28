@@ -163,6 +163,15 @@ async fn serve_with_policy(policy_status: u16, robots: &'static [u8]) -> u16 {
                             }, 900);
                             </script>"#.to_vec()),
                         "/deferred-shell" => ("text/html", br#"<!doctype html><html><head><script defer src="/slow-defer.js"></script></head><body><main id="app"></main><script>document.querySelector('main').innerHTML = '<article><h1>Article available before the load event</h1><p>The main document already contains the full article while an unrelated deferred script has not returned.</p></article>';</script></body></html>"#.to_vec()),
+                        "/latency-shell" => ("text/html", br#"<!doctype html><html><head><script defer src="/latency-script.js"></script></head><body><main></main><script>document.querySelector('main').innerHTML = '<article><h1>Stable synthetic article</h1><p>The fixture contains complete stable document text even while a deferred script is outstanding. This text must be preserved.</p></article>';</script></body></html>"#.to_vec()),
+                        "/latency-script.js" | "/latency-slow" => {
+                            tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+                            if req.uri().path() == "/latency-script.js" {
+                                ("text/javascript", Vec::new())
+                            } else {
+                                ("text/html", html.to_vec())
+                            }
+                        }
                         "/alternative-main-shell" => ("text/html", br#"<!doctype html><html><head><script defer src="/slow-defer.js"></script></head><body><main hidden></main><main id="app"></main><script>document.querySelector('#app').innerHTML = '<article><h1>Second visible region</h1><p>The full report has arrived in the visible content region while an unrelated deferred script is still pending.</p></article>';</script></body></html>"#.to_vec()),
                         "/slow-defer.js" => {
                             tokio::time::sleep(std::time::Duration::from_secs(8)).await;
@@ -1255,32 +1264,51 @@ async fn assert_fresh_navigation(mode: FetchMode) {
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
-    let requests = Arc::new(AtomicUsize::new(0));
+    #[derive(Default)]
+    struct Requests {
+        documents: AtomicUsize,
+        robots: AtomicUsize,
+        tdm: AtomicUsize,
+        connections: AtomicUsize,
+    }
+    let requests = Arc::new(Requests::default());
     let observed = requests.clone();
     let server = tokio::spawn(async move {
         loop {
             let Ok((stream, _)) = listener.accept().await else {
                 break;
             };
+            observed.connections.fetch_add(1, Ordering::SeqCst);
             let observed = observed.clone();
             tokio::spawn(async move {
                 let service = service_fn(move |request: Request<hyper::body::Incoming>| {
                     let observed = observed.clone();
                     async move {
-                        let body = if request.uri().path() == "/robots.txt" {
-                            "User-agent: *\nAllow: /\n".to_owned()
-                        } else {
-                            assert!(request.headers().get("if-none-match").is_none());
-                            assert!(request.headers().get("if-modified-since").is_none());
-                            let sequence = observed.fetch_add(1, Ordering::SeqCst);
-                            format!(
-                                "<html><body><p>Live complete response number {sequence} with fresh content.</p></body></html>"
-                            )
+                        let (content_type, body) = match request.uri().path() {
+                            "/robots.txt" => {
+                                observed.robots.fetch_add(1, Ordering::SeqCst);
+                                ("text/plain", "User-agent: *\nAllow: /\n".to_owned())
+                            }
+                            "/.well-known/tdmrep.json" => {
+                                observed.tdm.fetch_add(1, Ordering::SeqCst);
+                                ("application/json", "[]".to_owned())
+                            }
+                            _ => {
+                                assert!(request.headers().get("if-none-match").is_none());
+                                assert!(request.headers().get("if-modified-since").is_none());
+                                let sequence = observed.documents.fetch_add(1, Ordering::SeqCst);
+                                (
+                                    "text/html",
+                                    format!(
+                                        "<html><body><p>Live complete response number {sequence} with fresh content.</p></body></html>"
+                                    ),
+                                )
+                            }
                         };
                         Ok::<_, Infallible>(
                             Response::builder()
                                 .status(200)
-                                .header("content-type", "text/html")
+                                .header("content-type", content_type)
                                 .header("etag", "fixed-validator")
                                 .header("cache-control", "public, max-age=86400")
                                 .body(Full::new(Bytes::from(body)))
@@ -1308,6 +1336,8 @@ async fn assert_fresh_navigation(mode: FetchMode) {
     };
     if mode == FetchMode::Browser {
         config.js_code = vec!["({width:innerWidth,height:innerHeight})".into()];
+    } else {
+        config.content_purpose = crawl4rs::ContentPurpose::AiInput;
     }
     let url = format!("{base}/fresh");
     let first = crawler.arun(&url, config.clone()).await.remove(0);
@@ -1316,7 +1346,7 @@ async fn assert_fresh_navigation(mode: FetchMode) {
     assert!(first.success, "{}", first.error_message);
     assert!(second.success, "{}", second.error_message);
     assert_ne!(first.markdown.raw, second.markdown.raw);
-    assert_eq!(requests.load(Ordering::SeqCst), 2);
+    assert_eq!(requests.documents.load(Ordering::SeqCst), 2);
     if mode == FetchMode::Browser {
         let measured: serde_json::Value =
             serde_json::from_str(first.js_result.as_deref().unwrap()).unwrap();
@@ -1324,6 +1354,10 @@ async fn assert_fresh_navigation(mode: FetchMode) {
             measured["result"]["result"]["value"],
             serde_json::json!({"width":1280,"height":720})
         );
+    } else {
+        assert_eq!(requests.robots.load(Ordering::SeqCst), 1);
+        assert_eq!(requests.tdm.load(Ordering::SeqCst), 1);
+        assert_eq!(requests.connections.load(Ordering::SeqCst), 1);
     }
 }
 
@@ -1974,6 +2008,89 @@ async fn auto_captures_a_parsed_article_while_a_deferred_script_is_stalled() {
         assert!(result.success, "{path}: {}", result.error_message);
         assert!(result.markdown.raw.contains(heading), "{path}");
         assert_eq!(result.execution.unwrap().attempts.len(), 2);
+    }
+    let explicit_load = crawler
+        .arun(
+            &format!("http://127.0.0.1:{port}/deferred-shell"),
+            CrawlerRunConfig {
+                wait_until: crawl4rs::WaitUntil::Load,
+                ..config
+            },
+        )
+        .await
+        .remove(0);
+    assert!(!explicit_load.success);
+    assert!(
+        explicit_load.error_message.contains("load timeout")
+            || explicit_load.error_message.contains("deadline"),
+        "{}",
+        explicit_load.error_message
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires installed Chromium; bounded loopback latency comparison"]
+async fn crawl_latency_fixtures() {
+    use std::time::Instant;
+
+    let port = serve_with_policy_status(200).await;
+    let create = || {
+        Crawler::bootstrap_async(Options {
+            shards: 1,
+            per_host_rps: 1000.0,
+            ..Options::default()
+        })
+    };
+    let config = CrawlerRunConfig {
+        page_timeout_ms: 5_000,
+        ..Default::default()
+    };
+    for (path, label, expected) in [
+        ("static", "http_static", "Page body."),
+        ("latency-slow", "http_slow", "Page body."),
+        (
+            "latency-shell",
+            "browser_dynamic",
+            "Stable synthetic article",
+        ),
+    ] {
+        let mut acquisition = [Vec::new(), Vec::new()];
+        let mut completed = [Vec::new(), Vec::new()];
+        let url = format!("http://127.0.0.1:{port}/{path}");
+        for _ in 0..12 {
+            let crawler = create().await.unwrap();
+            let mut previous = None;
+            for index in 0..2 {
+                let started = Instant::now();
+                let result = crawler.arun(&url, config.clone()).await.remove(0);
+                completed[index].push(started.elapsed().as_micros());
+                acquisition[index].push(result.fetch_us);
+                assert!(result.success, "{path}: {}", result.error_message);
+                assert!(
+                    result.markdown.raw.contains(expected),
+                    "{path}: {}",
+                    result.markdown.raw
+                );
+                if let Some(markdown) = previous.replace(result.markdown.raw) {
+                    assert_eq!(previous.as_deref(), Some(markdown.as_str()));
+                }
+            }
+        }
+        for (index, temperature) in ["cold", "repeat"].into_iter().enumerate() {
+            let percentiles = |values: &mut Vec<u128>| {
+                values.sort_unstable();
+                [
+                    values[values.len().div_ceil(2) - 1],
+                    values[(values.len() * 95).div_ceil(100) - 1],
+                ]
+            };
+            println!(
+                "{label} {temperature} n={} acquisition_us={:?} completed_us={:?} (p50,p95)",
+                completed[index].len(),
+                percentiles(&mut acquisition[index]),
+                percentiles(&mut completed[index])
+            );
+        }
     }
 }
 

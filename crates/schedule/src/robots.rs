@@ -349,6 +349,7 @@ impl RobotsCache {
         key: &str,
         public_only: bool,
     ) -> Result<Arc<RobotsTxt>, CrawlError> {
+        let lookup = crawl4rs_core::latency::Phase::start("robots_cache_lookup");
         if let Some(sources) = &self.approved_sources {
             sources.validate_policy_origin(key)?;
         }
@@ -361,11 +362,14 @@ impl RobotsCache {
         // Cancellation drops this lock; no abandoned Pending marker can strand waiters.
         let mut entry = cell.lock().await;
         if let Some(e) = entry.as_ref().filter(|e| e.expires > Instant::now()) {
+            lookup.complete_as("robots_cache_hit", e.robots.is_some());
             return e
                 .robots
                 .clone()
                 .ok_or_else(|| CrawlError::RobotsUnavailable(e.error.clone().unwrap_or_default()));
         }
+        lookup.complete_as("robots_cache_miss", true);
+        let probe = crawl4rs_core::latency::Phase::start("robots_network_probe");
         let mut headers = Vec::new();
         if let Some(e) = entry.as_ref().filter(|e| e.last_known.is_some()) {
             if let Some(v) = &e.etag {
@@ -514,6 +518,7 @@ impl RobotsCache {
         let fetched = tokio::time::timeout(ROBOTS_VERIFICATION_BUDGET, fetched)
             .await
             .unwrap_or_else(|_| Err(robots_deadline_error(stage, retry_cause.as_deref())));
+        probe.complete(fetched.is_ok());
         let mut page = match fetched {
             Ok(page) => page,
             // A signer outage or a publisher wait deadline gives us no new

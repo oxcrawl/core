@@ -4,7 +4,7 @@
 //! The HTTP data plane and the browser pool implement [`Fetcher`] and stay outside this crate.
 
 mod io_contract;
-mod latency;
+pub mod latency;
 pub use io_contract::validate_io_policy;
 mod compliance;
 pub use compliance::*;

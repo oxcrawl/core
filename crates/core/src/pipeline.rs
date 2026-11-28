@@ -276,7 +276,10 @@ impl Pipeline {
             return CrawlResult::failure(url, reason);
         }
         if cfg.public_only {
-            if let Err(error) = screen_initial_public_url(url, cfg).await {
+            let phase = Phase::start("public_dns_validation");
+            let screened = screen_initial_public_url(url, cfg).await;
+            phase.complete(screened.is_ok());
+            if let Err(error) = screened {
                 record_failure(cfg, error.failure_code());
                 return CrawlResult::failure(url, error.to_string());
             }
@@ -893,7 +896,7 @@ impl Pipeline {
                 if cfg.effective_fetch_mode() == FetchMode::Browser
                     && let Some(upgrade) = recorded_browser_upgrade(cfg)
                 {
-                    configure_browser_recovery(&mut req);
+                    configure_browser_recovery(&mut req, cfg.wait_until);
                     req.recovery_content_selector = match upgrade {
                         BrowserUpgrade::JavascriptShell => None,
                         BrowserUpgrade::LoadingContent => {
@@ -1778,13 +1781,16 @@ async fn screen_initial_public_url(url: &str, cfg: &CrawlerRunConfig) -> Result<
     screen_public_url_diagnosed(url).await
 }
 
-fn configure_browser_recovery(request: &mut FetchRequest) {
+fn configure_browser_recovery(request: &mut FetchRequest, wait_until: crate::WaitUntil) {
     request.recovery_wait_for_text = request.wait_for.is_none();
     request.recovery_scroll = request.recovery_wait_for_text && !request.scan_full_page;
     // The automatic JS-shell recovery needs a loaded DOM. Waiting for all
     // subresources can spend the whole page budget on an already usable page.
-    if matches!(request.wait_until, crate::WaitUntil::Load) {
+    if matches!(wait_until, crate::WaitUntil::Default) {
         request.wait_until = crate::WaitUntil::DomContentLoaded;
+        request.recovery_early_capture = request.recovery_wait_for_text
+            && request.text_mode
+            && request.delay_before_return_html.is_zero();
     }
 }
 

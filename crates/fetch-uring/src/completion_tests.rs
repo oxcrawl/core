@@ -93,6 +93,7 @@ async fn h2_stream_at_wire_cap_cannot_return_compressed_bytes_as_page_content() 
             reply: Reply {
                 sender,
                 _permit: permit,
+                timing: None,
             },
         });
         let held = take_h2_reply(
@@ -307,6 +308,7 @@ fn assert_pending_operations_cancel<const N: usize>(
     conn.reply = Some(Reply {
         sender,
         _permit: admission.clone().try_acquire_owned().unwrap(),
+        timing: None,
     });
     // Idle socket pairs give us two deterministic, cancellable ring operations.
     // Their user data exercises the production deadline and CQE ownership path.
@@ -349,7 +351,12 @@ fn assert_pending_operations_cancel<const N: usize>(
     assert!(retired, "both pending operations must retire promptly");
     assert_eq!(admission.available_permits(), 1);
     assert_eq!(
-        receiver.try_recv().unwrap().unwrap_err().failure_code(),
+        receiver
+            .try_recv()
+            .unwrap()
+            .result
+            .unwrap_err()
+            .failure_code(),
         code
     );
 }
@@ -363,6 +370,7 @@ fn multiplexed_failure_keeps_io_retry_class_and_drains_before_reply() {
         let reply = Reply {
             sender,
             _permit: admission.clone().try_acquire_owned().unwrap(),
+            timing: None,
         };
         shard.conns[0].as_mut().unwrap().h2_live.push(H2Live {
             id: 1,
@@ -379,7 +387,7 @@ fn multiplexed_failure_keeps_io_retry_class_and_drains_before_reply() {
         );
         handle_cqe(&mut shard, pack(0, 1, OP_RECV_MULTI), -libc::ECANCELED, 0);
         handle_cqe(&mut shard, pack(0, 1, OP_CANCEL), 0, 0);
-        let error = receive.try_recv().unwrap().unwrap_err();
+        let error = receive.try_recv().unwrap().result.unwrap_err();
         assert_eq!(admission.available_permits(), 1);
         assert!(matches!(error, CrawlError::Io(ref err) if err.kind() == kind));
         assert_eq!(
@@ -415,6 +423,7 @@ fn expired_or_canceled_h2_stream_does_not_close_its_connection() {
                     Reply {
                         sender,
                         _permit: limit.clone().try_acquire_owned().unwrap(),
+                        timing: None,
                     },
                     deadline,
                 )),
@@ -436,7 +445,7 @@ fn expired_or_canceled_h2_stream_does_not_close_its_connection() {
 
         reap_timeouts(&mut shard);
         if let Some(mut expired) = expired {
-            let error = expired.try_recv().unwrap().unwrap_err();
+            let error = expired.try_recv().unwrap().result.unwrap_err();
             assert_eq!(error.failure_code(), FailureCode::Deadline);
         }
         assert_eq!(limit.available_permits(), 1);
@@ -468,7 +477,10 @@ fn expired_or_canceled_h2_stream_does_not_close_its_connection() {
         );
         handle_cqe(&mut shard, pack(0, 1, OP_RECV_MULTI), -libc::ECANCELED, 0);
         handle_cqe(&mut shard, pack(0, 1, OP_CANCEL), 0, 0);
-        assert_eq!(healthy.try_recv().unwrap().unwrap().0.page.body, b"sibling");
+        assert_eq!(
+            healthy.try_recv().unwrap().result.unwrap().0.page.body,
+            b"sibling"
+        );
         assert_eq!(limit.available_permits(), 2);
         for item in shard.pool.values().flatten() {
             unsafe { libc::close(item.fd) };
@@ -709,6 +721,7 @@ fn goaway_releases_an_expired_unsent_job_while_accepted_stream_drains() {
         reply: Reply {
             sender: reply,
             _permit: Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
+            timing: None,
         },
         coalesce: true,
     });
@@ -722,6 +735,7 @@ fn goaway_releases_an_expired_unsent_job_while_accepted_stream_drains() {
     assert!(
         rx.try_recv()
             .unwrap()
+            .result
             .unwrap_err()
             .to_string()
             .contains("deadline exceeded")

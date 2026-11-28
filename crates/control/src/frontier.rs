@@ -84,6 +84,14 @@ pub struct FrontierItem {
     pub lease_token: String,
 }
 
+/// Outcome of closing a stopped delivery in the regional queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoppedDelivery {
+    Expired,
+    Acknowledged,
+    AlreadyAcknowledged,
+}
+
 pub fn item_lane(item: &FrontierItem) -> &str {
     if item.lane == "browser" {
         "browser"
@@ -229,6 +237,16 @@ pub trait Frontier: Send + Sync {
     async fn ack(&self, id: &str) -> Result<(), ControlError>;
     async fn ack_item(&self, item: &FrontierItem) -> Result<(), ControlError> {
         self.ack(&item.id).await
+    }
+    /// Finish and acknowledge a stopped item atomically. A running crawl can
+    /// be expired only if its creation time is strictly before `expire_before`.
+    /// Local fixtures return `None` and keep their separate job store path.
+    async fn finish_stopped(
+        &self,
+        _item: &FrontierItem,
+        _expire_before: Option<i64>,
+    ) -> Result<Option<StoppedDelivery>, ControlError> {
+        Ok(None)
     }
     /// Extends the lease of an item that is still running. Without this a page that runs past
     /// [`LEASE_MS`] is pulled again by another replica. Stores that never expire leases keep the no-op.

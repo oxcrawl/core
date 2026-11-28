@@ -9,6 +9,9 @@ pub enum ControlError {
     #[cfg(feature = "tikv")]
     #[error("retryable TiKV transaction conflict")]
     TiKvRetryableConflict,
+    #[cfg(feature = "tikv")]
+    #[error("TiKV transaction commit outcome is unknown")]
+    TiKvCommitUnknown,
     #[error("{0}")]
     Message(String),
     #[error("io: {0}")]
@@ -16,6 +19,19 @@ pub enum ControlError {
 }
 
 impl ControlError {
+    pub fn diagnostic_code(&self) -> &'static str {
+        match self {
+            Self::LeaseMissing => "lease_missing",
+            Self::LeaseSuperseded => "lease_superseded",
+            #[cfg(feature = "tikv")]
+            Self::TiKvRetryableConflict => "tikv_conflict",
+            #[cfg(feature = "tikv")]
+            Self::TiKvCommitUnknown => "tikv_commit_unknown",
+            Self::Message(_) => "store_error",
+            Self::Io(_) => "io_error",
+        }
+    }
+
     pub fn msg(text: impl Into<String>) -> Self {
         Self::Message(text.into())
     }

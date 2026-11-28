@@ -1357,8 +1357,8 @@ mod tests {
             service.run_watched(&item, FAR, FAR),
             service.run_watched(&item, FAR, FAR),
         );
-        assert_eq!(first, Ok(()));
-        assert_eq!(second, Ok(()));
+        assert_eq!(first, Ok(service::DeliveryAck::Required));
+        assert_eq!(second, Ok(service::DeliveryAck::Required));
         assert_eq!(service.pages(&crawl_id, 0, 10).await.unwrap().len(), 1);
         let events = service.events_after(&crawl_id, 0).await.unwrap();
         assert_eq!(events.iter().filter(|e| e.kind == "page").count(), 1);
@@ -1376,7 +1376,10 @@ mod tests {
         let frontier = Arc::new(crawl4rs_control::MemoryFrontier::cluster());
         let (service, _, _, crawl_id, mut item) = one_item(Arc::new(EchoFetch), frontier).await;
         item.redelivered = crawl4rs_control::MAX_REDELIVERIES + 1;
-        assert_eq!(service.run_watched(&item, FAR, FAR).await, Ok(()));
+        assert_eq!(
+            service.run_watched(&item, FAR, FAR).await,
+            Ok(service::DeliveryAck::Required)
+        );
         let pages = service.pages(&crawl_id, 0, 10).await.unwrap();
         assert_eq!(pages.len(), 1);
         assert!(pages[0].body.to_string().contains("repeated redelivery"));
@@ -1473,7 +1476,7 @@ mod tests {
         )
         .await
         .expect("the watcher aborts the fetch instead of waiting a minute");
-        assert_eq!(outcome, Ok(()));
+        assert_eq!(outcome, Ok(service::DeliveryAck::Required));
         assert!(service.pages(&crawl_id, 0, 10).await.unwrap().is_empty());
     }
 
@@ -1487,7 +1490,10 @@ mod tests {
         let slow = Arc::new(SlowFetch(std::time::Duration::from_millis(400)));
         let (service, _, _, crawl_id, item) = one_item(slow, frontier.clone()).await;
         let tick = std::time::Duration::from_millis(50);
-        assert_eq!(service.run_watched(&item, tick, tick).await, Ok(()));
+        assert_eq!(
+            service.run_watched(&item, tick, tick).await,
+            Ok(service::DeliveryAck::Required)
+        );
         assert!(frontier.renewals.load(Ordering::Relaxed) >= 2);
         assert_eq!(service.pages(&crawl_id, 0, 10).await.unwrap().len(), 1);
     }
