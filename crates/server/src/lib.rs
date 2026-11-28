@@ -552,6 +552,10 @@ mod tests {
     }
 
     struct TestNameResolver;
+    static ADMIT_TIMEOUT_LOOKUPS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    static ADMIT_MIXED_LOOKUPS: AtomicU64 = AtomicU64::new(0);
+    static ADMIT_SHORT_LOOKUPS: AtomicU64 = AtomicU64::new(0);
+
     #[async_trait]
     impl NameResolver for TestNameResolver {
         async fn resolve(
@@ -565,6 +569,36 @@ mod tests {
                 }
                 _ => Err(format!("no fixture DNS record for {host}")),
             }
+        }
+
+        async fn resolve_diagnosed(
+            &self,
+            host: &str,
+            port: u16,
+        ) -> Result<Vec<std::net::SocketAddr>, CrawlError> {
+            let lookups = match host {
+                "admit-timeout-a.example.org" => &ADMIT_TIMEOUT_LOOKUPS[0],
+                "admit-timeout-b.example.org" => &ADMIT_TIMEOUT_LOOKUPS[1],
+                "admit-mixed.example.org" => &ADMIT_MIXED_LOOKUPS,
+                "admit-short.example.org" => &ADMIT_SHORT_LOOKUPS,
+                _ => {
+                    return self
+                        .resolve(host, port)
+                        .await
+                        .map_err(|error| CrawlError::Other(error).diagnosed(FailureCode::Dns));
+                }
+            };
+            let attempt = lookups.fetch_add(1, Ordering::Relaxed);
+            if attempt == 0 {
+                return Err(
+                    CrawlError::Io(std::io::ErrorKind::TimedOut.into()).diagnosed(FailureCode::Dns)
+                );
+            }
+            let mut addresses = vec![std::net::SocketAddr::from(([93, 184, 216, 34], port))];
+            if host == "admit-mixed.example.org" {
+                addresses.push(std::net::SocketAddr::from(([127, 0, 0, 1], port)));
+            }
+            Ok(addresses)
         }
     }
     fn pipeline_over(fetch: Arc<dyn Fetcher>) -> Pipeline {
@@ -608,12 +642,43 @@ mod tests {
         );
         service.set_observer(hits.clone());
         let service = Arc::new(service);
+        let timed_out = service
+            .admit_scrape_diagnosed(
+                "acme",
+                vec!["https://admit-short.example.org/".into()],
+                CrawlerRunConfig {
+                    page_timeout_ms: 500,
+                    ..Default::default()
+                },
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(timed_out.code, FailureCode::Dns);
+        assert!(timed_out.crawl_id.is_none());
+        assert_eq!(ADMIT_SHORT_LOOKUPS.load(Ordering::Relaxed), 1);
+
+        let rejected = service
+            .admit_scrape_diagnosed(
+                "acme",
+                vec!["https://admit-mixed.example.org/".into()],
+                CrawlerRunConfig::default(),
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(rejected.code, FailureCode::PolicyDenied);
+        assert!(rejected.crawl_id.is_none());
+        assert_eq!(ADMIT_MIXED_LOOKUPS.load(Ordering::Relaxed), 2);
+
         let created = service
             .admit(
                 "acme",
                 vec![
-                    "https://example.com/a".into(),
-                    "https://example.com/b".into(),
+                    "https://admit-timeout-a.example.org/".into(),
+                    "https://admit-timeout-b.example.org/".into(),
                 ],
                 CrawlerRunConfig::default(),
                 None,
@@ -621,6 +686,12 @@ mod tests {
             )
             .await
             .unwrap();
+        assert_eq!(
+            ADMIT_TIMEOUT_LOOKUPS
+                .each_ref()
+                .map(|count| count.load(Ordering::Relaxed)),
+            [2, 2]
+        );
         let crawl_id = match created {
             crate::service::AdmitOutcome::Created { crawl_id }
             | crate::service::AdmitOutcome::Existing { crawl_id } => crawl_id,

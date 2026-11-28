@@ -661,7 +661,10 @@ mod tests {
     #[tokio::test]
     async fn shared_resolver_preserves_public_screening_and_retry_budget() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        struct Fixture(AtomicUsize);
+        struct Fixture {
+            seed_lookups: AtomicUsize,
+            redirect_failed_at: std::sync::Mutex<Option<tokio::time::Instant>>,
+        }
         #[async_trait::async_trait]
         impl NameResolver for Fixture {
             async fn resolve(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
@@ -676,8 +679,18 @@ mod tests {
                 host: &str,
                 port: u16,
             ) -> Result<Vec<SocketAddr>, crate::CrawlError> {
+                let redirect_cache_hit = host == "transient-redirect-dns.test"
+                    && self
+                        .redirect_failed_at
+                        .lock()
+                        .unwrap()
+                        .get_or_insert_with(tokio::time::Instant::now)
+                        .elapsed()
+                        < DNS_FAILURE_CACHE_TTL;
                 if host == "no-retry-dns.test"
-                    || (host == "transient-dns.test" && self.0.fetch_add(1, Ordering::SeqCst) == 0)
+                    || (host == "transient-dns.test"
+                        && self.seed_lookups.fetch_add(1, Ordering::SeqCst) == 0)
+                    || redirect_cache_hit
                 {
                     return Err(crate::CrawlError::Io(std::io::ErrorKind::TimedOut.into())
                         .diagnosed(crate::FailureCode::Dns));
@@ -685,7 +698,10 @@ mod tests {
                 Ok(self.resolve(host, port).await.unwrap())
             }
         }
-        install_name_resolver(std::sync::Arc::new(Fixture(AtomicUsize::new(0))));
+        install_name_resolver(std::sync::Arc::new(Fixture {
+            seed_lookups: AtomicUsize::new(0),
+            redirect_failed_at: Default::default(),
+        }));
         assert!(
             screen_public_url("https://mixed-dns.test/")
                 .await
@@ -714,6 +730,51 @@ mod tests {
         assert_eq!(report.error_code.as_deref(), Some("policy_denied"));
         assert_eq!(report.retries_used, 0);
         assert!(report.attempts.is_empty());
+
+        struct Redirect(std::sync::Arc<dyn crate::Fetcher>, &'static str);
+        #[async_trait::async_trait]
+        impl crate::Fetcher for Redirect {
+            async fn fetch(
+                &self,
+                request: crate::FetchRequest,
+            ) -> Result<crate::FetchedPage, crate::CrawlError> {
+                if request.url == "https://public-dns.test/start" {
+                    return Ok(crate::FetchedPage {
+                        url: request.url.clone(),
+                        final_url: request.url,
+                        status: 302,
+                        headers: vec![("Location".into(), self.1.into())],
+                        ..Default::default()
+                    });
+                }
+                assert_ne!(request.url, "https://mixed-dns.test/");
+                self.0.fetch(request).await
+            }
+        }
+        let mut redirected = pipeline.clone();
+        redirected.http = std::sync::Arc::new(Redirect(
+            pipeline.http.clone(),
+            "https://transient-redirect-dns.test/",
+        ));
+        let result = redirected
+            .arun("https://public-dns.test/start", &config)
+            .await;
+        assert!(result.success, "{}", result.error_message);
+        let report = result.execution.unwrap();
+        assert_eq!(report.retries_used, 1);
+        assert_eq!(report.attempts.len(), 3);
+        assert_eq!(report.attempts[1].url, report.attempts[2].url);
+        assert_eq!(report.attempts[2].status, Some(200));
+
+        redirected.http =
+            std::sync::Arc::new(Redirect(pipeline.http.clone(), "https://mixed-dns.test/"));
+        let result = redirected
+            .arun("https://public-dns.test/start", &config)
+            .await;
+        let report = result.execution.unwrap();
+        assert!(!result.success);
+        assert_eq!(report.error_code.as_deref(), Some("policy_denied"));
+        assert_eq!(report.retries_used, 0);
 
         let config = crate::CrawlerRunConfig {
             max_retries: 0,

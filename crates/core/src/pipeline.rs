@@ -13,6 +13,13 @@ use url::Url;
 
 const RETRY_BACKOFF: Duration = Duration::from_millis(200);
 
+struct RedirectRetry {
+    request: FetchRequest,
+    signals: crate::ContentSignals,
+    approval_expires_at: u64,
+    redirects: usize,
+}
+
 fn log_batch_retry_skipped(reason: &'static str, wait: Option<Duration>, remaining: Duration) {
     tracing::info!(
         event = "fetch_retry_skipped",
@@ -656,11 +663,16 @@ impl Pipeline {
             .map_or(0, |context| context.report.lock().unwrap().retries_used);
         let remaining_retries = cfg.max_retries.saturating_sub(retries_used);
         let mut last_err = CrawlError::fetch("no attempt");
-        let host = host_of(url);
         let deadline = Self::acquisition_deadline(cfg);
         let mut attempt = 0;
         let mut last_response: Option<FetchedPage> = None;
+        let mut redirect_retry: Option<RedirectRetry> = None;
         loop {
+            let host = host_of(
+                redirect_retry
+                    .as_ref()
+                    .map_or(url, |retry| &retry.request.url),
+            );
             let wait = match &last_response {
                 Some(page) => self.status_retry_wait(&host, page).await,
                 None => self.host_pace.request_wait(&host)?,
@@ -698,7 +710,7 @@ impl Pipeline {
                 );
             }
             match self
-                .fetch_page_network(url, cfg, proxy.clone(), deadline)
+                .fetch_page_network(url, cfg, proxy.clone(), deadline, &mut redirect_retry)
                 .await
             {
                 Ok(page) => {
@@ -770,11 +782,21 @@ impl Pipeline {
                     }
                     last_response = None;
                     last_err = err;
+                    let retry_backoff = if last_err.failure_code() == FailureCode::Dns {
+                        crate::DNS_FAILURE_CACHE_TTL
+                    } else {
+                        RETRY_BACKOFF
+                    };
+                    let retry_origin = host_of(
+                        redirect_retry
+                            .as_ref()
+                            .map_or(url, |retry| &retry.request.url),
+                    );
                     if attempt < remaining_retries
-                        && RETRY_BACKOFF.max(self.host_pace.remaining(&host))
+                        && retry_backoff.max(self.host_pace.remaining(&retry_origin))
                             < deadline.saturating_duration_since(tokio::time::Instant::now())
                     {
-                        tokio::time::sleep(RETRY_BACKOFF).await;
+                        tokio::time::sleep(retry_backoff).await;
                         attempt += 1;
                         continue;
                     }
@@ -814,7 +836,8 @@ impl Pipeline {
             ));
         }
         let deadline = tokio::time::Instant::now() + cfg.remaining_timeout();
-        self.fetch_page_network(url, cfg, proxy, deadline).await
+        self.fetch_page_network(url, cfg, proxy, deadline, &mut None)
+            .await
     }
 
     async fn fetch_page_network(
@@ -823,6 +846,7 @@ impl Pipeline {
         cfg: &CrawlerRunConfig,
         proxy: Option<crate::config::ProxyConfig>,
         deadline: tokio::time::Instant,
+        redirect_retry: &mut Option<RedirectRetry>,
     ) -> Result<FetchedPage, CrawlError> {
         cfg.validate().map_err(CrawlError::Other)?;
         crate::validate_network_config(self, cfg)?;
@@ -837,7 +861,7 @@ impl Pipeline {
         }
         tokio::time::timeout_at(
             deadline,
-            self.fetch_network_inner(url, cfg, proxy, deadline),
+            self.fetch_network_inner(url, cfg, proxy, deadline, redirect_retry),
         )
         .await
         .map_err(|_| network_timeout_error(url, cfg))?
@@ -848,46 +872,57 @@ impl Pipeline {
         cfg: &CrawlerRunConfig,
         proxy: Option<crate::config::ProxyConfig>,
         deadline: tokio::time::Instant,
+        redirect_retry: &mut Option<RedirectRetry>,
     ) -> Result<FetchedPage, CrawlError> {
-        let mut req = FetchRequest::from_run(url, cfg, &self.browser_config);
-        req.timeout = deadline.saturating_duration_since(tokio::time::Instant::now());
-        req.proxy = proxy.or(req.proxy);
-        req.follow_redirects = false;
-        req.allow_large_pdf = self.approved_sources.is_none() && cfg.parses("pdf");
-        req.hooks = Some(crate::config::SharedHooks(self.hooks.clone()));
-        req.network_policy = Some(self.network_policy(cfg));
-        if cfg.effective_fetch_mode() == FetchMode::Browser
-            && let Some(upgrade) = recorded_browser_upgrade(cfg)
-        {
-            configure_browser_recovery(&mut req);
-            req.recovery_content_selector = match upgrade {
-                BrowserUpgrade::JavascriptShell => None,
-                BrowserUpgrade::LoadingContent => {
-                    req.recovery_loading_mount = true;
-                    None
+        let (mut req, mut signals, mut approval_expires_at, first_hop) =
+            if let Some(retry) = redirect_retry.take() {
+                (
+                    retry.request,
+                    retry.signals,
+                    retry.approval_expires_at,
+                    retry.redirects,
+                )
+            } else {
+                let mut req = FetchRequest::from_run(url, cfg, &self.browser_config);
+                req.timeout = deadline.saturating_duration_since(tokio::time::Instant::now());
+                req.proxy = proxy.or(req.proxy);
+                req.follow_redirects = false;
+                req.allow_large_pdf = self.approved_sources.is_none() && cfg.parses("pdf");
+                req.hooks = Some(crate::config::SharedHooks(self.hooks.clone()));
+                req.network_policy = Some(self.network_policy(cfg));
+                if cfg.effective_fetch_mode() == FetchMode::Browser
+                    && let Some(upgrade) = recorded_browser_upgrade(cfg)
+                {
+                    configure_browser_recovery(&mut req);
+                    req.recovery_content_selector = match upgrade {
+                        BrowserUpgrade::JavascriptShell => None,
+                        BrowserUpgrade::LoadingContent => {
+                            req.recovery_loading_mount = true;
+                            None
+                        }
+                        BrowserUpgrade::EmbeddedDocument => {
+                            req.process_iframes = true;
+                            None
+                        }
+                        BrowserUpgrade::MissingContentSelector => cfg.css_selector.clone(),
+                        BrowserUpgrade::MissingTargetElements => {
+                            let targets = cfg.target_elements.clone();
+                            crate::run_cpu(move || crate::model::recovery_target_selector(&targets))
+                                .await
+                        }
+                    };
                 }
-                BrowserUpgrade::EmbeddedDocument => {
-                    req.process_iframes = true;
-                    None
+                if self.approved_sources.is_some() {
+                    req.identity_body_limit = Some(crate::compliance::APPROVED_JSON_BODY_LIMIT);
+                    req.body_prefix = None;
+                    req.prefetch = false;
+                    req.headers
+                        .push(("accept-encoding".into(), "identity".into()));
                 }
-                BrowserUpgrade::MissingContentSelector => cfg.css_selector.clone(),
-                BrowserUpgrade::MissingTargetElements => {
-                    let targets = cfg.target_elements.clone();
-                    crate::run_cpu(move || crate::model::recovery_target_selector(&targets)).await
-                }
+                (req, crate::ContentSignals::default(), u64::MAX, 0)
             };
-        }
-        if self.approved_sources.is_some() {
-            req.identity_body_limit = Some(crate::compliance::APPROVED_JSON_BODY_LIMIT);
-            req.body_prefix = None;
-            req.prefetch = false;
-            req.headers
-                .push(("accept-encoding".into(), "identity".into()));
-        }
         let mut current = req.url.clone();
-        let mut signals = crate::ContentSignals::default();
-        let mut approval_expires_at = u64::MAX;
-        for redirects in 0..=MAX_PAGE_REDIRECTS {
+        for redirects in first_hop..=MAX_PAGE_REDIRECTS {
             approval_expires_at = approval_expires_at.min(
                 self.approved_source_expiry(&current, cfg.content_purpose)?
                     .unwrap_or(u64::MAX),
@@ -908,7 +943,25 @@ impl Pipeline {
             let response = self.dispatch(&req, mode).await;
             let response_at = tokio::time::Instant::now();
             record_attempt(cfg, index, mode, started, &response);
-            let mut page = response?;
+            let mut page = match response {
+                Ok(page) => page,
+                Err(error) => {
+                    if redirects > 0
+                        && mode != FetchMode::Browser
+                        && req.method.eq_ignore_ascii_case("GET")
+                        && req.body.is_empty()
+                        && error.retry_class() == crate::RetryClass::Transient
+                    {
+                        *redirect_retry = Some(RedirectRetry {
+                            request: req,
+                            signals,
+                            approval_expires_at,
+                            redirects,
+                        });
+                    }
+                    return Err(error);
+                }
+            };
             let redirect_delay = if (300..400).contains(&page.status) {
                 retry_after_delay(&page.headers, std::time::SystemTime::now())
             } else {
@@ -967,7 +1020,9 @@ impl Pipeline {
                     }
                     tokio::time::sleep_until(response_at + delay).await;
                 }
-                if cfg.public_only {
+                // HTTP dispatch validates each destination before invoking the
+                // fetcher and preserves typed DNS errors for the retry loop.
+                if cfg.public_only && mode == FetchMode::Browser {
                     if let Err(error) = crate::public::screen_public_url_diagnosed(&next).await {
                         return Err(
                             CrawlError::fetch(error.to_string()).diagnosed(error.failure_code())

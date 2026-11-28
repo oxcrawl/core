@@ -665,6 +665,14 @@ pub fn access_restriction_reason(
     {
         return Some("Cloudflare challenge response");
     }
+    if let Some(action) = header_value(headers, "x-amzn-waf-action").map(str::trim) {
+        if action.eq_ignore_ascii_case("challenge") {
+            return Some("AWS WAF challenge response");
+        }
+        if action.eq_ignore_ascii_case("captcha") {
+            return Some("AWS WAF CAPTCHA response");
+        }
+    }
     if let Some(reason) = challenge_reason(body).or_else(|| short_page_reason(body)) {
         return Some(reason);
     }
