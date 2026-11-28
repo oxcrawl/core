@@ -1,5 +1,7 @@
 # Core-owned I/O migration scope
 
+See the [Core architecture](architecture.md) for the request, execution, and storage paths.
+
 The io_uring requirement applies to I/O implemented directly by core: socket
 listeners and streams, DNS, filesystem payload operations, pipes, and custom
 logging sinks. Async syntax and blocking-worker wrappers do not change that
