@@ -289,19 +289,19 @@ async fn run_worker(bind: String) -> Result<(), CommandError> {
     let contract = crawl4rs_control::ClusterContract::required_from_env()
         .map_err(failure("regional contract"))?;
     let region = contract.region.clone();
-    let unsigned_robots = match env("UNSIGNED_ROBOTS").as_deref() {
-        Ok("1") => {
-            worker_role == WorkerRole::Http
-                && role == ProcessRole::Fetch
-                && expected_source_policy.is_none()
-        }
-        Ok("0") | Err(std::env::VarError::NotPresent) => false,
+    let allow_unsigned_robots = match env("UNSIGNED_ROBOTS").as_deref() {
+        Ok("1") | Err(std::env::VarError::NotPresent) => true,
+        Ok("0") => false,
         _ => {
             return Err(CommandError::Invalid(
                 "OXCRAWL_UNSIGNED_ROBOTS must be 0 or 1".into(),
             ));
         }
     };
+    let unsigned_robots = allow_unsigned_robots
+        && worker_role == WorkerRole::Http
+        && role == ProcessRole::Fetch
+        && expected_source_policy.is_none();
     let options = Options {
         require_request_signing: true,
         local_browser: worker_role == WorkerRole::Browser,

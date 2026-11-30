@@ -25,18 +25,18 @@ pub enum ProbeBudget<'a> {
 }
 
 tokio::task_local! {
-    static TRIAL_PROBE: Option<(String, String)>;
+    static PAGE_PROBE: Option<(String, String)>;
 }
 
-pub async fn with_trial_probe<T>(
+pub async fn with_page_probe<T>(
     probe: Option<(String, String)>,
     run: impl std::future::Future<Output = T>,
 ) -> T {
-    TRIAL_PROBE.scope(probe, run).await
+    PAGE_PROBE.scope(probe, run).await
 }
 
-pub fn trial_probe_for_origin(origin: &str) -> Option<String> {
-    TRIAL_PROBE
+pub fn page_probe_for_origin(origin: &str) -> Option<String> {
+    PAGE_PROBE
         .try_with(|probe| {
             probe
                 .as_ref()

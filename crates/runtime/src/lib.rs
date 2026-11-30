@@ -679,16 +679,16 @@ impl Fetcher for RobotsProbeFetch {
                 && url.username().is_empty()
                 && url.password().is_none()
         });
-        let trial = origin(&req.url)
+        let page_probe = origin(&req.url)
             .ok()
-            .and_then(|origin| trial_probe_for_origin(&origin));
-        if !literal_policy || trial.is_none() {
+            .and_then(|origin| page_probe_for_origin(&origin));
+        if !literal_policy || page_probe.is_none() {
             if request_signing::current_request_audit().is_none() {
                 // This typed failure leaves the cache unchanged. A leased crawl
                 // can retry and follow the publisher's redirect with a signature.
                 return Err(CrawlError::SignerUnavailable);
             }
-            return with_trial_probe(None, self.signed.fetch(req)).await;
+            return with_page_probe(None, self.signed.fetch(req)).await;
         }
         if !req.public_only
             || req.follow_redirects
@@ -770,7 +770,7 @@ mod robots_probe_tests {
         });
         assert!(fetch.fetch(request.clone()).await.is_err());
         let probe = || Some(("https://example.com".into(), "trial-fixture".into()));
-        with_trial_probe(probe(), fetch.fetch(request.clone()))
+        with_page_probe(probe(), fetch.fetch(request.clone()))
             .await
             .unwrap();
         for url in [
@@ -780,14 +780,14 @@ mod robots_probe_tests {
             let mut redirected = request.clone();
             redirected.url = url.into();
             assert!(
-                with_trial_probe(probe(), fetch.fetch(redirected))
+                with_page_probe(probe(), fetch.fetch(redirected))
                     .await
                     .is_err()
             );
         }
         request.follow_redirects = true;
         assert!(
-            with_trial_probe(probe(), fetch.fetch(request))
+            with_page_probe(probe(), fetch.fetch(request))
                 .await
                 .is_err()
         );

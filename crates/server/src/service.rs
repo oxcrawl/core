@@ -564,7 +564,7 @@ impl CrawlService {
             let completed = matches!(
                 tokio::time::timeout(
                     Duration::from_secs(12),
-                    crawl4rs_core::with_trial_probe(Some((origin, probe_id.to_string())), probe)
+                    crawl4rs_core::with_page_probe(Some((origin, probe_id.to_string())), probe)
                 )
                 .await,
                 Ok(Ok(_))
@@ -1990,12 +1990,15 @@ impl CrawlService {
         // robots); repeating that DNS lookup here adds no safety.
         let acquisition = Instant::now();
         let run = self.crawler.arun(&item.url, cfg.clone());
-        let results = if let Some(probe_id) = spec.trial_probe_id
+        let results = if self.trial_robots.is_some()
             && item.lane == "http"
             && item.redelivered == 0
+            && let Some(probe_id) = spec
+                .trial_probe_id
+                .or_else(|| Uuid::parse_str(&item.id).ok())
             && let Ok(origin) = crawl4rs_core::origin(&item.url)
         {
-            crawl4rs_core::with_trial_probe(Some((origin, probe_id.to_string())), run).await
+            crawl4rs_core::with_page_probe(Some((origin, probe_id.to_string())), run).await
         } else {
             run.await
         };

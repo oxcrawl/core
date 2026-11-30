@@ -624,7 +624,7 @@ impl JobStore for TikvStore {
         self.reserve_budget(origin, rps_milli, min_spacing_ms, None, probe)
             .await
     }
-    async fn reserve_trial_page_budget(
+    async fn reserve_probed_page_budget(
         &self,
         origin: &str,
         rps_milli: u32,
