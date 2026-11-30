@@ -94,7 +94,7 @@ pub fn verify_inclusion(
             return Err(error());
         }
         let sibling = decode_hash(sibling)?;
-        node = if index % 2 == 0 {
+        node = if index.is_multiple_of(2) {
             parent(&node, &sibling)
         } else {
             parent(&sibling, &node)

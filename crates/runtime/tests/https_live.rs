@@ -82,6 +82,7 @@ fn assert_https(page: &crawl4rs::CrawlResult, needle: &str) {
 }
 
 #[tokio::test]
+#[ignore = "requires public DNS and HTTPS"]
 async fn example_domain_over_https() {
     let (crawler, dir) = crawler("example");
     let pages = crawl(&crawler, "https://example.com/", http_cfg(None)).await;
@@ -92,6 +93,7 @@ async fn example_domain_over_https() {
 }
 
 #[tokio::test]
+#[ignore = "requires public DNS and HTTPS"]
 async fn https_redirect_lands_on_example() {
     let (crawler, dir) = crawler("redirect");
     let pages = crawl(
@@ -111,6 +113,7 @@ async fn https_redirect_lands_on_example() {
 }
 
 #[tokio::test]
+#[ignore = "requires public DNS and HTTPS"]
 async fn books_catalog_over_https() {
     let (crawler, dir) = crawler("books");
     let pages = crawl(&crawler, "https://books.toscrape.com/", http_cfg(None)).await;
@@ -128,6 +131,7 @@ async fn books_catalog_over_https() {
 }
 
 #[tokio::test]
+#[ignore = "requires public DNS and HTTPS"]
 async fn quotes_catalog_over_https() {
     let (crawler, dir) = crawler("quotes");
     let pages = crawl(&crawler, "https://quotes.toscrape.com/", http_cfg(None)).await;
@@ -138,6 +142,7 @@ async fn quotes_catalog_over_https() {
 }
 
 #[tokio::test]
+#[ignore = "requires public DNS and HTTPS"]
 async fn rust_lang_www_redirects_to_apex() {
     let (crawler, dir) = crawler("rustlang");
     let pages = crawl(&crawler, "https://www.rust-lang.org/", http_cfg(None)).await;
@@ -152,6 +157,7 @@ async fn rust_lang_www_redirects_to_apex() {
 }
 
 #[tokio::test]
+#[ignore = "requires public DNS and HTTPS"]
 async fn books_second_page_over_https() {
     let (crawler, dir) = crawler("books-batch");
     let urls = vec![
@@ -172,6 +178,7 @@ async fn books_second_page_over_https() {
 }
 
 #[tokio::test]
+#[ignore = "requires public DNS and HTTPS"]
 async fn books_shallow_https_deep_crawl() {
     let (crawler, dir) = crawler("books-deep");
     let pages = crawl(

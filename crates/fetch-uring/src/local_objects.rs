@@ -133,6 +133,7 @@ fn read_object(ring: &mut IoUring, file: &OwnedFd) -> io::Result<Vec<u8>> {
             .mask(libc::STATX_TYPE | libc::STATX_SIZE)
             .build(),
     )?;
+    // SAFETY: The successful Statx CQE guarantees the kernel initialized stat.
     let stat = unsafe { stat.assume_init() };
     if stat.stx_mode & libc::S_IFMT as u16 != libc::S_IFREG as u16 {
         return Err(io::Error::new(

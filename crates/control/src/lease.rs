@@ -10,6 +10,7 @@ pub async fn with_item_lease<T>(item: FrontierItem, work: impl Future<Output = T
     ACTIVE_ITEM.scope(item, work).await
 }
 
+#[cfg(feature = "tikv")]
 pub(crate) fn active_item() -> Option<FrontierItem> {
     ACTIVE_ITEM.try_with(Clone::clone).ok()
 }

@@ -14,8 +14,8 @@ pub fn xxh3(data: &[u8]) -> u64 {
 
 /// Index of the `\r\n\r\n` that ends an HTTP/1.1 header block.
 pub fn find_header_end(buf: &[u8]) -> Option<usize> {
-    if buf.len() >= 64 && isa().avx2() {
-        // SAFETY: `isa()` checked AVX2. The routine only reads `buf`.
+    if buf.len() >= 64 && arch::avx2_available() {
+        // SAFETY: AVX2 support was checked on this CPU.
         unsafe { arch::find_header_end_avx2(buf).or_else(|| find_header_end_scalar(buf)) }
     } else {
         find_header_end_scalar(buf)
@@ -101,7 +101,8 @@ pub enum SpanKind {
 
 /// Split HTML into tag spans and text spans by locating `<`.
 pub fn classify_html(buf: &[u8]) -> Vec<ByteSpan> {
-    let marks = if buf.len() >= 64 && isa().avx2() {
+    let marks = if buf.len() >= 64 && arch::avx2_available() {
+        // SAFETY: AVX2 support was checked on this CPU.
         unsafe { arch::find_lt_avx2(buf) }
     } else {
         find_lt_scalar(buf)
@@ -245,10 +246,10 @@ mod tests {
         buf[3000..3004].copy_from_slice(b"\r\n\r\n");
         buf[100] = b'\r';
         buf[101] = b'\n';
-        if isa().avx2() {
-            assert_eq!(find_header_end_scalar(&buf), unsafe {
-                arch::find_header_end_avx2(&buf)
-            });
+        if arch::avx2_available() {
+            // SAFETY: AVX2 support was checked on this CPU.
+            let found = unsafe { arch::find_header_end_avx2(&buf) };
+            assert_eq!(find_header_end_scalar(&buf), found);
         } else {
             assert_eq!(find_header_end(&buf), Some(3000));
         }
@@ -256,8 +257,10 @@ mod tests {
 
     #[test]
     fn classify_matches_scalar_marks() {
-        let html = b"<html><body>Hello <a href=\"/x\">link</a></body></html>";
-        let marks = if isa().avx2() {
+        let html =
+            b"<html><body>Hello <a href=\"/x\">link</a><p>Another paragraph</p></body></html>";
+        let marks = if arch::avx2_available() {
+            // SAFETY: AVX2 support was checked on this CPU.
             unsafe { arch::find_lt_avx2(html) }
         } else {
             find_lt_scalar(html)

@@ -67,8 +67,18 @@ pub fn router(state: WorkerState) -> Router {
         .route("/internal/crawls", get(list_crawls).post(admit))
         .route("/internal/crawl", post(crawl))
         .route("/internal/batch/scrape", post(batch_scrape))
+        .route(
+            "/internal/trial-robots",
+            post(forward_trial_robots).layer(DefaultBodyLimit::max(16 * 1024)),
+        )
         .route("/internal/crawls/{id}", get(status))
         .route("/internal/crawls/{id}/pages", get(list_pages))
+        .route("/internal/crawls/{id}/wait-page", get(wait_single_page))
+        .route(
+            "/internal/crawls/{id}/trial-result",
+            post(relay_trial_result)
+                .layer(DefaultBodyLimit::max(crate::service::TRIAL_RESULT_BYTES)),
+        )
         .route("/internal/crawls/{id}/events", get(events))
         .route("/internal/crawls/{id}/cancel", post(cancel))
         .route("/internal/artifacts/{key}", get(artifact))
@@ -272,6 +282,11 @@ fn fetch_router(service: Arc<CrawlService>) -> Router {
         .route("/health", get(health))
         .route("/ready", get(fetch_ready))
         .route("/health/io", get(fetch_io_report))
+        .route("/internal/trial-wake", post(trial_wake))
+        .route(
+            "/internal/trial-robots",
+            post(trial_robots).layer(DefaultBodyLimit::max(16 * 1024)),
+        )
         .route("/internal/source-policy", get(source_policy_report))
         .route("/public/signing/origins", get(public_signing_origins))
         .route("/public/signing/records", get(public_signing_records))
@@ -283,6 +298,66 @@ fn fetch_router(service: Arc<CrawlService>) -> Router {
             post(public_signing_lookup).layer(DefaultBodyLimit::max(256)),
         )
         .with_state(service)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TrialRobotsRequest {
+    url: String,
+    probe_id: uuid::Uuid,
+    #[serde(default)]
+    browser: bool,
+}
+
+async fn forward_trial_robots(
+    State(state): State<Arc<WorkerState>>,
+    headers: axum::http::HeaderMap,
+    Json(body): Json<TrialRobotsRequest>,
+) -> StatusCode {
+    if !trial_token_matches(&state, &headers) {
+        return StatusCode::UNAUTHORIZED;
+    }
+    state
+        .service
+        .forward_trial_robots(&body.url, body.probe_id, body.browser)
+        .await;
+    StatusCode::NO_CONTENT
+}
+
+async fn trial_robots(
+    State(service): State<Arc<CrawlService>>,
+    headers: axum::http::HeaderMap,
+    Json(body): Json<TrialRobotsRequest>,
+) -> StatusCode {
+    let mut tokens = headers.get_all("x-internal-token").iter();
+    if !tokens
+        .next()
+        .and_then(|token| token.to_str().ok())
+        .is_some_and(|token| tokens.next().is_none() && service.trial_fetch_token_matches(token))
+    {
+        return StatusCode::UNAUTHORIZED;
+    }
+    if service
+        .start_trial_robots(body.url, body.probe_id, body.browser)
+        .await
+    {
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::NOT_FOUND
+    }
+}
+
+async fn trial_wake(
+    State(service): State<Arc<CrawlService>>,
+    headers: axum::http::HeaderMap,
+) -> StatusCode {
+    let mut tokens = headers.get_all("x-internal-token").iter();
+    match tokens.next().and_then(|token| token.to_str().ok()) {
+        Some(token) if tokens.next().is_none() && service.notify_page_fetcher(token) => {
+            StatusCode::NO_CONTENT
+        }
+        _ => StatusCode::UNAUTHORIZED,
+    }
 }
 
 async fn fetch_io_report(State(service): State<Arc<CrawlService>>) -> Json<serde_json::Value> {
@@ -1422,6 +1497,101 @@ mod readiness_tests {
         finish_http_fixture(fetch_server).await;
     }
 
+    #[tokio::test]
+    async fn trial_wait_returns_body_before_a_durable_page_exists() {
+        use crawl4rs_control::{CrawlHeader, JobStore};
+        use crawl4rs_core::publisher_billing::{Funding, PageBilling};
+
+        let jobs = Arc::new(crawl4rs_control::PostgresJobs::test_fixture().await);
+        let blobs = tempfile::tempdir().unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        jobs.insert(&CrawlHeader {
+            id: id.clone(),
+            tenant: "trial-fixture".into(),
+            status: "running".into(),
+            idempotency_key: None,
+            webhook_url: None,
+            payload_json: "null".into(),
+            created_at: 0,
+            webhook_result: None,
+        })
+        .await
+        .unwrap();
+        let service = Arc::new(CrawlService::new(
+            Arc::new(crawl4rs::Crawler::idle()),
+            jobs,
+            Arc::new(crawl4rs_control::DirBlob::open(blobs.path()).unwrap()),
+            Arc::new(crawl4rs_control::MemoryFrontier::cluster()),
+            crate::service::WorkerRole::Http,
+            None,
+        ));
+        let state = Arc::new(WorkerState {
+            service: service.clone(),
+            llm: Arc::new(crawl4rs_core::DisabledLlm),
+            token: Some("fixture-token".into()),
+            audit_read_token: None,
+            usage: None,
+        });
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            "x-internal-token",
+            HeaderValue::from_static("fixture-token"),
+        );
+        let waiting = wait_single_page(
+            State(state.clone()),
+            headers.clone(),
+            Path(id.clone()),
+            Query(WaitPageQuery {
+                include_html: false,
+                early_result: true,
+                wait_ms: Some(5_000),
+            }),
+        );
+        tokio::pin!(waiting);
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        let grace = tokio::time::sleep(Duration::from_millis(2100));
+        tokio::select! {
+            _ = grace => {}
+            _ = &mut waiting => panic!("the direct waiter expired before its deadline"),
+        }
+
+        let mut result = CrawlResult::failure("https://example.com/", "");
+        result.success = true;
+        result.markdown.raw = "Ready".into();
+        let mut doc = crawl4rs_core::PageDocument::from_result(&result, Vec::new());
+        doc.billing = Some(PageBilling {
+            credit: None,
+            page_id: "trial-page".into(),
+            crawl_id: Some(id.clone()),
+            reservation: "trial-reservation".into(),
+            entrypoint: "fetch".into(),
+            funding: Funding::Bonus,
+        });
+        assert_eq!(
+            relay_trial_result(
+                State(state.clone()),
+                axum::http::HeaderMap::new(),
+                Path(id.clone()),
+                Json(doc.clone()),
+            )
+            .await,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            relay_trial_result(State(state), headers, Path(id.clone()), Json(doc),).await,
+            StatusCode::NO_CONTENT
+        );
+        let response = waiting.await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["x-oxcrawl-trial-result"], "early");
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let decoded: crawl4rs_core::PageDocument = serde_json::from_slice(&body).unwrap();
+        assert_eq!(decoded.markdown, "Ready");
+        assert!(service.pages(&id, 0, 1).await.unwrap().is_empty());
+    }
+
     fn start_http_fixture(
         app: Router,
         drain: Duration,
@@ -1609,13 +1779,12 @@ mod readiness_tests {
         let app = Router::new().route("/health", get(health)).route(
             "/large",
             get(|| async {
-                let body = Body::from_stream(futures_util::stream::repeat(Ok::<
+                Body::from_stream(futures_util::stream::repeat(Ok::<
                     _,
                     std::convert::Infallible,
                 >(
                     axum::body::Bytes::from_static(&[b'x'; 16 * 1024]),
-                )));
-                body
+                )))
             }),
         );
         let (address, stop, server) = start_http_fixture(app, Duration::from_millis(150));
@@ -1748,20 +1917,18 @@ async fn authorize(
         .strip_prefix("/internal/crawls/")
         .or_else(|| path.strip_prefix("/internal/legacy/jobs/"))
         .and_then(|path| path.split('/').next())
+        && let Some(owner) = crawl4rs_control::crawl_owner(id)
+        && crawl4rs_control::configured_region().as_deref() != Some(owner)
     {
-        if let Some(owner) = crawl4rs_control::crawl_owner(id) {
-            if crawl4rs_control::configured_region().as_deref() != Some(owner) {
-                let mut response = (
-                    StatusCode::CONFLICT,
-                    Json(serde_json::json!({"error": "wrong_region", "region": owner})),
-                )
-                    .into_response();
-                response
-                    .headers_mut()
-                    .insert("x-oxcrawl-region", owner.parse().expect("validated region"));
-                return Ok(response);
-            }
-        }
+        let mut response = (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({"error": "wrong_region", "region": owner})),
+        )
+            .into_response();
+        response
+            .headers_mut()
+            .insert("x-oxcrawl-region", owner.parse().expect("validated region"));
+        return Ok(response);
     }
     Ok(next.run(request).await)
 }
@@ -1877,8 +2044,17 @@ async fn crawl(State(state): State<Arc<WorkerState>>, Json(body): Json<AdmitRequ
     )
 }
 
+#[derive(Deserialize)]
+struct BatchQuery {
+    #[serde(default)]
+    trial_latency: bool,
+    #[serde(default)]
+    early_result: bool,
+    probe_id: Option<uuid::Uuid>,
+}
 async fn batch_scrape(
     State(state): State<Arc<WorkerState>>,
+    Query(query): Query<BatchQuery>,
     Json(body): Json<AdmitRequest>,
 ) -> Response {
     // Tracked single-page calls share this endpoint and omit the batch flag.
@@ -1890,11 +2066,33 @@ async fn batch_scrape(
         webhook_url,
     } = body;
     config.batch_retry_503 = config.batch || urls.len() > 1;
-    match state
-        .service
-        .admit_scrape_diagnosed(&tenant, urls, config, idempotency_key, webhook_url)
-        .await
+    let outcome = if query.trial_latency
+        && state
+            .token
+            .as_deref()
+            .is_some_and(|token| !token.is_empty())
+        && !state.service.approved_source_mode()
+        && urls.len() == 1
+        && webhook_url.is_none()
     {
+        state
+            .service
+            .admit_trial_diagnosed(
+                &tenant,
+                urls,
+                config,
+                idempotency_key,
+                query.early_result,
+                query.probe_id,
+            )
+            .await
+    } else {
+        state
+            .service
+            .admit_scrape_diagnosed(&tenant, urls, config, idempotency_key, webhook_url)
+            .await
+    };
+    match outcome {
         Ok(outcome) => admission_response("batch_scrape", Ok(outcome)),
         Err(error) => {
             tracing::info!(
@@ -2029,6 +2227,84 @@ async fn list_pages(
 }
 
 #[derive(Deserialize)]
+struct WaitPageQuery {
+    #[serde(default)]
+    include_html: bool,
+    #[serde(default)]
+    early_result: bool,
+    wait_ms: Option<u64>,
+}
+
+fn trial_token_matches(state: &WorkerState, headers: &axum::http::HeaderMap) -> bool {
+    let mut tokens = headers.get_all("x-internal-token").iter();
+    let presented = tokens.next().and_then(|token| token.to_str().ok());
+    tokens.next().is_none()
+        && matches!((state.token.as_deref(), presented), (Some(expected), Some(actual))
+            if !expected.is_empty() && bool::from(expected.as_bytes().ct_eq(actual.as_bytes())))
+}
+
+async fn relay_trial_result(
+    State(state): State<Arc<WorkerState>>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<String>,
+    Json(document): Json<crawl4rs_core::PageDocument>,
+) -> StatusCode {
+    if !trial_token_matches(&state, &headers) {
+        return StatusCode::UNAUTHORIZED;
+    }
+    if state.service.relay_trial_result(&id, document) {
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::NOT_FOUND
+    }
+}
+
+async fn wait_single_page(
+    State(state): State<Arc<WorkerState>>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<String>,
+    Query(query): Query<WaitPageQuery>,
+) -> Response {
+    if !trial_token_matches(&state, &headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(32);
+    let Ok(_permit) = SLOTS.try_acquire() else {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    };
+    let durable = state.service.wait_page(
+        &id,
+        Duration::from_millis(query.wait_ms.unwrap_or(2_000).clamp(1, 315_000)),
+        query.include_html,
+    );
+    tokio::pin!(durable);
+    let watching =
+        query.early_result && !query.include_html && !state.service.approved_source_mode();
+    let outcome = if let Some(mut early) = watching
+        .then(|| state.service.wait_trial_result(&id))
+        .flatten()
+    {
+        tokio::select! {
+            early = &mut early.receiver => match early {
+                Ok(document) => return (
+                    [(CACHE_CONTROL, "no-store"),
+                     (axum::http::HeaderName::from_static("x-oxcrawl-trial-result"), "early")],
+                    Json(document),
+                ).into_response(),
+                Err(_) => durable.await,
+            },
+            outcome = &mut durable => outcome,
+        }
+    } else {
+        durable.await
+    };
+    match outcome {
+        Ok(document) => ([(CACHE_CONTROL, "no-store")], Json(document)).into_response(),
+        Err(error) => request_failure_response(error),
+    }
+}
+
+#[derive(Deserialize)]
 struct AfterQuery {
     #[serde(default)]
     after: i64,
@@ -2098,10 +2374,10 @@ async fn purge_tenant(
     if let Err(err) = state.service.purge_tenant(&body.tenant).await {
         return (StatusCode::INTERNAL_SERVER_ERROR, err).into_response();
     }
-    if let Some(usage) = &state.usage {
-        if let Err(err) = usage.forget(&body.tenant).await {
-            return (StatusCode::INTERNAL_SERVER_ERROR, err).into_response();
-        }
+    if let Some(usage) = &state.usage
+        && let Err(err) = usage.forget(&body.tenant).await
+    {
+        return (StatusCode::INTERNAL_SERVER_ERROR, err).into_response();
     }
     StatusCode::NO_CONTENT.into_response()
 }

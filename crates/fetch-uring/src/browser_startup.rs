@@ -117,7 +117,7 @@ pub fn find_chromium_on_path() -> io::Result<Option<PathBuf>> {
             .build();
             match operation(&mut ring, request) {
                 Ok(_) => {
-                    // The statx result is fully initialized before its CQE.
+                    // SAFETY: The successful Statx CQE guarantees the kernel initialized stat.
                     let stat = unsafe { stat.assume_init() };
                     if stat.stx_mask & libc::STATX_TYPE != 0
                         && stat.stx_mode & libc::S_IFMT as u16 == libc::S_IFREG as u16
@@ -175,6 +175,7 @@ pub(crate) fn open_or_create_directory(
             .flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC)
             .build(),
     )?;
+    // SAFETY: The successful OpenAt CQE returned a new, unowned descriptor.
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 

@@ -6,13 +6,23 @@ use std::{sync::Arc, time::Duration};
 pub struct RegionalOriginLimiter {
     jobs: Arc<dyn JobStore>,
     rps_milli: u32,
+    policy_probe: bool,
 }
 impl RegionalOriginLimiter {
     pub fn new(jobs: Arc<dyn JobStore>, rps_milli: u32) -> Result<Self, &'static str> {
         if !(1..=1000).contains(&rps_milli) {
             return Err("origin milli-rps must be in 1..=1000");
         }
-        Ok(Self { jobs, rps_milli })
+        Ok(Self {
+            jobs,
+            rps_milli,
+            policy_probe: false,
+        })
+    }
+    pub fn for_robots(jobs: Arc<dyn JobStore>, rps_milli: u32) -> Result<Self, &'static str> {
+        let mut limiter = Self::new(jobs, rps_milli)?;
+        limiter.policy_probe = true;
+        Ok(limiter)
     }
 }
 #[async_trait::async_trait]
@@ -25,6 +35,13 @@ impl OriginLimiter for RegionalOriginLimiter {
     ) -> Result<(), CrawlError> {
         let millis = u64::try_from(duration.as_millis())
             .map_err(|_| CrawlError::PolicyDenied("origin cooldown overflow".into()))?;
+        if self.policy_probe {
+            return self
+                .jobs
+                .defer_robots_budget(origin, millis)
+                .await
+                .map_err(|error| CrawlError::PolicyDenied(error.to_string()));
+        }
         let item = execution_item(lease)?;
         crawl4rs_control::with_item_lease(item, self.jobs.defer_origin_budget(origin, millis))
             .await
@@ -65,14 +82,40 @@ impl RegionalOriginLimiter {
     ) -> Result<(), CrawlError> {
         let spacing = u64::try_from(spacing.as_nanos().div_ceil(1_000_000))
             .map_err(|_| CrawlError::PolicyDenied("origin spacing overflow".into()))?;
-        let item = execution_item(lease)?;
+        let item = if self.policy_probe {
+            None
+        } else {
+            Some(execution_item(lease)?)
+        };
+        let probe = crawl4rs_core::page_probe_for_origin(origin);
         for _ in 0..64 {
-            let wait = crawl4rs_control::with_item_lease(
-                item.clone(),
-                self.jobs
-                    .reserve_origin_budget(origin, self.rps_milli, spacing),
-            )
-            .await
+            let wait = match (&item, probe.as_deref()) {
+                (Some(item), Some(probe_id)) => {
+                    crawl4rs_control::with_item_lease(
+                        item.clone(),
+                        self.jobs.reserve_probed_page_budget(
+                            origin,
+                            self.rps_milli,
+                            spacing,
+                            probe_id,
+                        ),
+                    )
+                    .await
+                }
+                (Some(item), None) => {
+                    crawl4rs_control::with_item_lease(
+                        item.clone(),
+                        self.jobs
+                            .reserve_origin_budget(origin, self.rps_milli, spacing),
+                    )
+                    .await
+                }
+                (None, probe_id) => {
+                    self.jobs
+                        .reserve_robots_budget(origin, self.rps_milli, spacing, probe_id)
+                        .await
+                }
+            }
             .map_err(|error| match error {
                 crawl4rs_control::ControlError::TiKvRetryableConflict => {
                     CrawlError::OriginBudgetUnavailable
@@ -181,6 +224,55 @@ mod tests {
             token: item.lease_token.clone(),
         };
         let limiter = Arc::new(RegionalOriginLimiter::new(store.clone(), 1000).unwrap());
+        let shared_origin = format!("https://{}.test", uuid::Uuid::new_v4());
+        assert_eq!(
+            store
+                .reserve_robots_budget(&shared_origin, 1000, 60_000, None)
+                .await
+                .unwrap(),
+            0
+        );
+        let wait = crawl4rs_control::with_item_lease(
+            item.clone(),
+            store.reserve_origin_budget(&shared_origin, 1000, 0),
+        )
+        .await
+        .unwrap();
+        assert!(
+            wait > 0,
+            "a signed page must observe the unsigned robots interval"
+        );
+        let paired_origin = format!("https://{}.test", uuid::Uuid::new_v4());
+        let probe = uuid::Uuid::new_v4().to_string();
+        assert_eq!(
+            store
+                .reserve_robots_budget(&paired_origin, 1000, 0, None)
+                .await
+                .unwrap(),
+            0,
+        );
+        assert_eq!(
+            store
+                .reserve_robots_budget(&paired_origin, 1000, 0, Some(&probe))
+                .await
+                .unwrap(),
+            0,
+        );
+        let page_grant = || {
+            crawl4rs_control::with_item_lease(
+                item.clone(),
+                store.reserve_probed_page_budget(&paired_origin, 1000, 0, &probe),
+            )
+        };
+        assert_eq!(
+            page_grant().await.unwrap(),
+            0,
+            "the page reuses the robots token"
+        );
+        assert!(
+            page_grant().await.unwrap() > 0,
+            "the rate grant is one-time"
+        );
         for _ in 0..2 {
             let (limiter, origin, authority) = (limiter.clone(), origin.clone(), authority.clone());
             tokio::spawn(async move {

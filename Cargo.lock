@@ -961,7 +961,6 @@ dependencies = [
  "flate2",
  "http-body-util",
  "hyper 1.12.0",
- "hyper-rustls",
  "hyper-util",
  "quick-xml 0.42.0",
  "rcgen",
@@ -1028,6 +1027,7 @@ dependencies = [
  "crawl4rs-control",
  "crawl4rs-server",
  "serde_json",
+ "thiserror 2.0.21",
  "tokio",
  "tracing-subscriber",
 ]
@@ -1181,7 +1181,6 @@ dependencies = [
  "aho-corasick",
  "brotli",
  "crawl4rs-core",
- "crawl4rs-simd",
  "ego-tree",
  "encoding_rs",
  "flate2",

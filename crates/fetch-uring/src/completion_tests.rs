@@ -122,6 +122,7 @@ async fn h2_stream_at_wire_cap_cannot_return_compressed_bytes_as_page_content() 
     }
     // The fixture has an outstanding mock recv reference.
     let fd = shard.conns[0].take().unwrap().fd;
+    // SAFETY: The removed fixture slot owned this descriptor.
     unsafe { libc::close(fd) };
 }
 
@@ -228,6 +229,7 @@ fn cancel_ack_does_not_retire_a_live_receive_or_pool_its_fd() {
     handle_cqe(&mut shard, pack(0, 1, OP_RECV_MULTI), -libc::ECANCELED, 0);
     assert!(shard.conns[0].is_none());
     for item in shard.pool.values().flatten() {
+        // SAFETY: The fixture pool owns each descriptor and will not use it again.
         unsafe {
             libc::close(item.fd);
         }
@@ -258,6 +260,7 @@ fn terminal_receive_before_cancel_ack_still_waits_for_both() {
     handle_cqe(&mut shard, pack(0, 1, OP_CANCEL), 0, 0);
     assert!(shard.conns[0].is_none());
     for item in shard.pool.values().flatten() {
+        // SAFETY: The fixture pool owns each descriptor and will not use it again.
         unsafe {
             libc::close(item.fd);
         }
@@ -340,6 +343,7 @@ fn assert_pending_operations_cancel<const N: usize>(
         let mut conn = shard.conns[0].take().unwrap();
         // Close only after dropping the test ring and releasing its operations.
         drop(shard);
+        // SAFETY: The detached fixture connection owns both descriptors.
         unsafe {
             libc::close(conn.fd);
             if conn.alt_fd >= 0 {
@@ -483,6 +487,7 @@ fn expired_or_canceled_h2_stream_does_not_close_its_connection() {
         );
         assert_eq!(limit.available_permits(), 2);
         for item in shard.pool.values().flatten() {
+            // SAFETY: The fixture pool owns each descriptor and will not use it again.
             unsafe { libc::close(item.fd) };
         }
     }
@@ -501,6 +506,7 @@ fn a_pending_send_without_a_live_receive_delays_pooling() {
     handle_cqe(&mut shard, pack(0, 1, OP_SEND), 1, 0);
     assert!(shard.conns[0].is_none());
     for item in shard.pool.values().flatten() {
+        // SAFETY: The fixture pool owns each descriptor and will not use it again.
         unsafe {
             libc::close(item.fd);
         }
@@ -640,7 +646,7 @@ mod address_fallback {
         let server = std::thread::spawn(move || {
             let (mut socket, _) = listener.accept().unwrap();
             let mut buf = [0; 1024];
-            socket.read(&mut buf).unwrap();
+            assert!(socket.read(&mut buf).unwrap() > 0);
             socket
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
                 .unwrap();
@@ -691,6 +697,7 @@ fn exhausted_receive_group_continues_on_the_same_socket() {
     let conn = shard.conns[0].as_mut().unwrap();
     assert_eq!(&conn.recv_buf[..4], b"data");
     assert_eq!(conn.inflight, 1);
+    // SAFETY: The fixture slot owns this descriptor and clears it immediately.
     unsafe { libc::close(conn.fd) };
     conn.fd = -1;
 }
@@ -745,6 +752,7 @@ fn goaway_releases_an_expired_unsent_job_while_accepted_stream_drains() {
     assert!(conn.h2.as_ref().unwrap().busy());
     assert_eq!(conn.credited, 1);
     assert_eq!(shard.host_inflight[&conn.host_key], 1);
+    // SAFETY: The fixture slot owns this descriptor and clears it immediately.
     unsafe { libc::close(conn.fd) };
     conn.fd = -1;
 }

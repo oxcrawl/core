@@ -58,13 +58,11 @@ pub(crate) fn published_summary(html: &str, final_url: &str) -> Option<String> {
                         | "requiresSubscription"
                         | "isAccessibleForFree"
                 )
-            {
-                if properties
+                && properties
                     .insert(property, value)
                     .is_some_and(|prior| prior != value)
-                {
-                    return None;
-                }
+            {
+                return None;
             }
         }
     }

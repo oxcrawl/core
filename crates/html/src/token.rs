@@ -47,44 +47,44 @@ pub fn tokenize(html: &str) -> Vec<Tok<'_>> {
                 }
                 continue;
             }
-            if bytes.get(i + 1).is_some_and(|b| b.is_ascii_alphabetic()) {
-                if let Some((tok, next)) = parse_start(html, i) {
-                    let raw = match &tok {
-                        Tok::Start {
-                            name,
-                            attrs,
-                            self_closing: false,
-                            ..
-                        } if is_raw_text(name) => Some(script_region(name, attrs)),
-                        Tok::Start {
-                            name,
-                            self_closing: false,
-                            ..
-                        } if name.eq_ignore_ascii_case("pre") => Some(RawRegion::Keep(*name)),
-                        _ => None,
-                    };
-                    out.push(tok);
-                    i = next;
-                    if let Some(region) = raw {
-                        let name = region.name();
-                        // `<pre>` keeps its body as text. `Vec<String>` and
-                        // `a < b` must not open a tag. Script and style bodies
-                        // are dropped; they are not page content.
-                        let Some((body_end, end)) = find_raw_bounds(bytes, i, name) else {
-                            if region.keep_body() && i < html.len() {
-                                out.push(Tok::Text(&html[i..]));
-                                out.push(Tok::End { name });
-                            }
-                            break;
-                        };
-                        if region.keep_body() && body_end > i {
-                            out.push(Tok::Text(&html[i..body_end]));
+            if bytes.get(i + 1).is_some_and(|b| b.is_ascii_alphabetic())
+                && let Some((tok, next)) = parse_start(html, i)
+            {
+                let raw = match &tok {
+                    Tok::Start {
+                        name,
+                        attrs,
+                        self_closing: false,
+                        ..
+                    } if is_raw_text(name) => Some(script_region(name, attrs)),
+                    Tok::Start {
+                        name,
+                        self_closing: false,
+                        ..
+                    } if name.eq_ignore_ascii_case("pre") => Some(RawRegion::Keep(name)),
+                    _ => None,
+                };
+                out.push(tok);
+                i = next;
+                if let Some(region) = raw {
+                    let name = region.name();
+                    // `<pre>` keeps its body as text. `Vec<String>` and
+                    // `a < b` must not open a tag. Script and style bodies
+                    // are dropped; they are not page content.
+                    let Some((body_end, end)) = find_raw_bounds(bytes, i, name) else {
+                        if region.keep_body() && i < html.len() {
+                            out.push(Tok::Text(&html[i..]));
+                            out.push(Tok::End { name });
                         }
-                        out.push(Tok::End { name });
-                        i = end;
+                        break;
+                    };
+                    if region.keep_body() && body_end > i {
+                        out.push(Tok::Text(&html[i..body_end]));
                     }
-                    continue;
+                    out.push(Tok::End { name });
+                    i = end;
                 }
+                continue;
             }
             // Literal '<'.
             let next = memchr::memchr(b'<', &bytes[i + 1..])

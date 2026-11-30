@@ -19,18 +19,20 @@ use xxhash_rust::xxh3::xxh3_64;
 /// Keep this at least about `2 × fetch_replicas` so a new pod can take a share.
 pub const PARTITIONS: u32 = 256;
 /// How long a partition claim or replica heartbeat stays valid.
-pub const CLAIM_MS: u64 = 15_000;
-/// Rewrite a kept claim only after this much of [`CLAIM_MS`] has elapsed.
+#[cfg(any(test, feature = "local", feature = "tikv"))]
+pub(crate) const CLAIM_MS: u64 = 15_000;
+/// Minimum time between refreshes of a partition claim that the worker keeps.
 pub const CLAIM_REFRESH_MS: u64 = 5_000;
 /// Shortest interval between live-key heartbeats.
 pub const LIVE_REFRESH_MS: u64 = 3_000;
 /// How long a pulled item stays leased before another replica may take it again.
 pub const LEASE_MS: u64 = 180_000;
-/// A running item rewrites its lease this often. A third of [`LEASE_MS`] survives two missed renewals.
+/// Renewal interval for a running item, set to one third of the lease duration.
 pub const LEASE_RENEW_MS: u64 = LEASE_MS / 3;
 /// An item whose lease expired more than this many times is failed instead of pulled again.
 pub const MAX_REDELIVERIES: u32 = 5;
-const TOKEN_MILLI: i64 = 1_000;
+#[cfg(any(test, feature = "tikv"))]
+pub(crate) const TOKEN_MILLI: i64 = 1_000;
 
 /// Runtime partition count. All replicas must agree; changing it requires an empty frontier.
 pub fn partitions() -> u32 {
@@ -116,22 +118,25 @@ pub fn unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
+#[cfg(any(test, feature = "local", feature = "tikv"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HeldClaim {
+pub(crate) struct HeldClaim {
     pub partition: u32,
     pub replica: String,
     pub at_ms: u64,
 }
 
+#[cfg(any(test, feature = "local", feature = "tikv"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ClaimPlan {
+pub(crate) struct ClaimPlan {
     pub keep: Vec<u32>,
     pub take: Vec<u32>,
     pub release: Vec<u32>,
 }
 
 /// `others` is the number of live replicas in this lane besides the caller.
-pub fn plan_claims(owned: &[u32], free: &[u32], others: usize) -> ClaimPlan {
+#[cfg(any(test, feature = "local", feature = "tikv"))]
+fn plan_claims(owned: &[u32], free: &[u32], others: usize) -> ClaimPlan {
     let parts = partitions();
     let live = others.saturating_add(1).max(1);
     let target = (parts as usize).div_ceil(live);
@@ -160,7 +165,13 @@ pub fn plan_claims(owned: &[u32], free: &[u32], others: usize) -> ClaimPlan {
 
 /// Split live claims into what this replica should hold. Expired claims are free.
 /// A live owner hides an older claim for the same partition.
-pub fn classify_claims(now: u64, replica: &str, claims: &[HeldClaim], others: usize) -> ClaimPlan {
+#[cfg(any(test, feature = "local", feature = "tikv"))]
+pub(crate) fn classify_claims(
+    now: u64,
+    replica: &str,
+    claims: &[HeldClaim],
+    others: usize,
+) -> ClaimPlan {
     let parts = partitions();
     let mut live_self = HashSet::new();
     let mut live_other = HashSet::new();
@@ -190,13 +201,15 @@ pub fn classify_claims(now: u64, replica: &str, claims: &[HeldClaim], others: us
 }
 
 /// One token from a shared host budget. `None` leaves the previous row unchanged.
+#[cfg(any(test, feature = "tikv"))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct RateRow {
+pub(crate) struct RateRow {
     pub tokens_milli: i64,
     pub updated_ms: u64,
 }
 
-pub fn take_token(row: Option<RateRow>, now_ms: u64, rps_milli: i64) -> Option<RateRow> {
+#[cfg(any(test, feature = "tikv"))]
+pub(crate) fn take_token(row: Option<RateRow>, now_ms: u64, rps_milli: i64) -> Option<RateRow> {
     let rps_milli = rps_milli.max(1);
     let burst = rps_milli.max(TOKEN_MILLI);
     let mut row = row.unwrap_or(RateRow {
@@ -213,6 +226,13 @@ pub fn take_token(row: Option<RateRow>, now_ms: u64, rps_milli: i64) -> Option<R
     } else {
         None
     }
+}
+
+#[derive(Default)]
+pub struct FrontierPull {
+    pub items: Vec<FrontierItem>,
+    /// When to try again if no new wake arrives.
+    pub retry_at_ms: Option<u64>,
 }
 
 #[async_trait]
@@ -234,6 +254,17 @@ pub trait Frontier: Send + Sync {
         lane: &str,
         limit: usize,
     ) -> Result<Vec<FrontierItem>, ControlError>;
+    async fn pull_with_retry(
+        &self,
+        partitions: &[u32],
+        lane: &str,
+        limit: usize,
+    ) -> Result<FrontierPull, ControlError> {
+        Ok(FrontierPull {
+            items: self.pull(partitions, lane, limit).await?,
+            retry_at_ms: None,
+        })
+    }
     async fn ack(&self, id: &str) -> Result<(), ControlError>;
     async fn ack_item(&self, item: &FrontierItem) -> Result<(), ControlError> {
         self.ack(&item.id).await
@@ -249,7 +280,8 @@ pub trait Frontier: Send + Sync {
         Ok(None)
     }
     /// Extends the lease of an item that is still running. Without this a page that runs past
-    /// [`LEASE_MS`] is pulled again by another replica. Stores that never expire leases keep the no-op.
+    /// the lease duration is pulled again by another replica. Stores that never
+    /// expire leases can use the default implementation.
     async fn renew(&self, _item: &FrontierItem) -> Result<(), ControlError> {
         Ok(())
     }
@@ -257,6 +289,15 @@ pub trait Frontier: Send + Sync {
     async fn heartbeat(&self, replica: &str, lane: &str) -> Result<(), ControlError>;
     /// Take or release partitions in `lane`. Does not rewrite the live key.
     async fn claim(&self, replica: &str, lane: &str) -> Result<Vec<u32>, ControlError>;
+    /// Advisory partition lookup for robots probes. Queue delivery still claims a lease.
+    async fn owns_partition(
+        &self,
+        _replica: &str,
+        _lane: &str,
+        _partition: u32,
+    ) -> Result<bool, ControlError> {
+        Ok(false)
+    }
     /// Bump the lane wake epoch so idle fetchers can notice new work.
     async fn signal_work(&self, lane: &str) -> Result<(), ControlError>;
     /// Current wake epoch for `lane` (0 when unset).

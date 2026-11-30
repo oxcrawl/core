@@ -6,6 +6,9 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
 async-trait = { workspace = true }
 crawl4rs-core = { workspace = true }
@@ -14,4 +17,6 @@ regex = "1"
 scraper = { workspace = true }
 serde_json = { workspace = true }
 simd-json = { workspace = true }
-tokio = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt"] }

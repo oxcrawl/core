@@ -40,6 +40,7 @@ pub use crawl4rs_core::*;
 pub use crawl4rs_observe::{initialize_memory_monitor, memory_pressure, try_load_probe};
 pub use crawl4rs_schedule::seed_sitemaps;
 
+/// Process-level settings for constructing a [`Crawler`].
 pub struct Options {
     /// Trusted signer provider; signed requests additionally require a durable audit scope.
     pub request_signer: Option<Arc<dyn request_signing::RequestSigner>>,
@@ -86,6 +87,7 @@ impl Default for Options {
     }
 }
 
+/// Runs single-page, deep, or adaptive crawls through a configured pipeline.
 pub struct Crawler {
     request_signer: Option<Arc<dyn request_signing::RequestSigner>>,
     pipeline: Pipeline,
@@ -131,6 +133,11 @@ impl Crawler {
         }
     }
 
+    /// Loads source policy for an admission replica without starting a fetch engine.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the required source policy is unavailable or invalid.
     pub fn idle_for_admission() -> std::io::Result<Self> {
         let approved_sources = approved_sources_from_env()?;
         let mut crawler = Self::idle();
@@ -141,25 +148,69 @@ impl Crawler {
         Ok(crawler)
     }
 
+    /// Starts the fetch engine from a synchronous startup path.
+    ///
+    /// Use [`Self::bootstrap_async`] when already running inside an async runtime.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when required configuration is invalid or the I/O and
+    /// CPU resources required by the crawler cannot be initialized.
     pub fn bootstrap(opts: Options) -> std::io::Result<Self> {
         let approved_sources = approved_sources_from_env()?;
         let mut engine = UringEngine::spawn(opts.shards, opts.sqpoll)?;
         engine.set_capacity(opts.max_in_flight)?;
-        Self::compose(opts, Arc::new(engine), approved_sources)
+        Self::compose(opts, Arc::new(engine), approved_sources, false)
     }
 
+    /// Starts the fetch engine and composes the pipeline in an async runtime.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when required configuration is invalid or startup of
+    /// the memory sampler, io_uring engine, or bounded CPU executor fails.
+    ///
+    /// ```no_run
+    /// use crawl4rs::{Crawler, CrawlerRunConfig, Options};
+    ///
+    /// # #[tokio::main]
+    /// # async fn main() -> std::io::Result<()> {
+    /// let crawler = Crawler::bootstrap_async(Options {
+    ///     local_browser: false,
+    ///     ..Options::default()
+    /// }).await?;
+    /// let pages = crawler.arun("https://example.com/", CrawlerRunConfig::default()).await;
+    /// for page in pages {
+    ///     println!("{}: {}", page.url, page.success);
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
     pub async fn bootstrap_async(opts: Options) -> std::io::Result<Self> {
+        Self::bootstrap_async_with_unsigned_robots(opts, false).await
+    }
+
+    /// Starts a worker with optional unsigned public robots transport. Callers
+    /// enabling it must install the regional robots limiter before serving.
+    ///
+    /// # Errors
+    /// Returns the same startup errors as [Self::bootstrap_async].
+    pub async fn bootstrap_async_with_unsigned_robots(
+        opts: Options,
+        unsigned_robots: bool,
+    ) -> std::io::Result<Self> {
         let approved_sources = approved_sources_from_env()?;
         initialize_memory_monitor().await?;
         let mut engine = UringEngine::start(opts.shards, opts.sqpoll).await?;
         engine.set_capacity(opts.max_in_flight)?;
-        Self::compose(opts, Arc::new(engine), approved_sources)
+        Self::compose(opts, Arc::new(engine), approved_sources, unsigned_robots)
     }
 
     fn compose(
         mut opts: Options,
         engine: Arc<UringEngine>,
         approved_sources: Option<Arc<ApprovedSources>>,
+        unsigned_robots: bool,
     ) -> std::io::Result<Self> {
         crawl4rs_core::initialize_cpu()?;
         crawl4rs_observe::start_memory_monitor()?;
@@ -228,7 +279,15 @@ impl Crawler {
             }
         }
         let site_policies = site_policies_from_env()?;
-        let robots = RobotsCache::new(http.clone(), opts.browser.user_agent.clone())
+        let robots_http: Arc<dyn Fetcher> = if unsigned_robots && approved_sources.is_none() {
+            Arc::new(RobotsProbeFetch {
+                direct: internal_http.clone(),
+                signed: http.clone(),
+            })
+        } else {
+            http.clone()
+        };
+        let robots = RobotsCache::new(robots_http, opts.browser.user_agent.clone())
             .with_coordinator(host_pace.clone())
             .with_approved_sources(approved_sources.clone());
         let extract = if approved_sources.is_some() {
@@ -317,10 +376,11 @@ impl Crawler {
             .get_or_init(|| tokio::sync::Mutex::new(None))
             .lock()
             .await;
-        if let Some((key, until, value)) = &*cache {
-            if *key == cache_key && *until > created {
-                return Ok(value.clone());
-            }
+        if let Some((key, until, value)) = &*cache
+            && *key == cache_key
+            && *until > created
+        {
+            return Ok(value.clone());
         }
 
         let identity = signer.identity().to_string();
@@ -385,9 +445,18 @@ impl Crawler {
     /// the request rate without exceeding the crawler's configured maximum.
     /// Detected access challenges are returned as failures rather than retried
     /// through browser rendering or an alternate HTTP fingerprint.
+    ///
+    /// Crawl failures are represented by results with `success == false`.
+    /// Use [`CrawlResult::failure_code`] for a known diagnostic code.
+    /// Deep and adaptive configurations can return multiple page results.
+    /// Adaptive mode takes precedence when both are configured.
     pub async fn arun(&self, url: &str, cfg: CrawlerRunConfig) -> Vec<crawl4rs_core::CrawlResult> {
         if let Err(error) = cfg.validate() {
-            return vec![CrawlResult::failure(url, error)];
+            return vec![CrawlResult::failure_with_code(
+                url,
+                FailureCode::InvalidOptions,
+                error,
+            )];
         }
         if cfg.adaptive.is_some() {
             return adaptive_crawl(&self.pipeline, url, cfg).await;
@@ -398,6 +467,14 @@ impl Crawler {
         vec![self.pipeline.arun(url, &cfg).await]
     }
 
+    /// Runs a batch of single-page crawls and returns results in input order.
+    ///
+    /// If `cfg.configs` is populated, the first matching configuration is
+    /// selected for each URL. Dropping the future cancels pending crawl futures.
+    ///
+    /// # Panics
+    ///
+    /// Panics if polled outside a Tokio runtime.
     pub async fn arun_many(
         &self,
         urls: &[String],
@@ -406,7 +483,34 @@ impl Crawler {
         self.pipeline.arun_many(urls, &cfg).await
     }
 
-    /// Completion order. The server uses this when `config.stream` is set.
+    /// Runs single-page crawls and yields available results in completion order.
+    ///
+    /// The receiver is bounded. Slow reads apply backpressure, and closing or
+    /// dropping the receiver cancels pending crawl futures.
+    ///
+    /// ```no_run
+    /// use crawl4rs::{Crawler, CrawlerRunConfig, Options};
+    ///
+    /// # #[tokio::main]
+    /// # async fn main() -> std::io::Result<()> {
+    /// let crawler = Crawler::bootstrap_async(Options {
+    ///     local_browser: false,
+    ///     ..Options::default()
+    /// }).await?;
+    /// let urls = ["https://example.com/".into(), "https://example.org/".into()];
+    /// let mut results = crawler.arun_many_stream(&urls, CrawlerRunConfig::default());
+    /// while let Some(page) = results.recv().await {
+    ///     if page.success {
+    ///         println!("{}", page.markdown.raw);
+    ///     }
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// Panics if called outside a Tokio runtime.
     pub fn arun_many_stream(
         &self,
         urls: &[String],
@@ -415,16 +519,24 @@ impl Crawler {
         let configs = if cfg.configs.is_empty() {
             vec![cfg]
         } else {
-            cfg.configs.clone()
+            cfg.configs
         };
         let bound = configs
             .first()
             .map(|item| item.semaphore_count.max(1))
             .unwrap_or(1);
         let mut indexed = self.pipeline.spawn_matched(urls, &configs);
-        let (tx, rx) = mpsc::channel(bound);
+        let (tx, rx) = mpsc::channel(bound.min(indexed.max_capacity()));
         tokio::spawn(async move {
-            while let Some((_idx, result)) = indexed.recv().await {
+            loop {
+                let next = tokio::select! {
+                    biased;
+                    _ = tx.closed() => break,
+                    result = indexed.recv() => result,
+                };
+                let Some((_index, result)) = next else {
+                    break;
+                };
                 if tx.send(result).await.is_err() {
                     break;
                 }
@@ -433,25 +545,37 @@ impl Crawler {
         rx
     }
 
+    /// Writes crawl results to the supplied channel.
+    ///
+    /// Deep crawls publish pages as traversal progresses. Adaptive crawls
+    /// publish their results after the scheduler returns. If both modes are
+    /// configured, adaptive mode takes precedence, as with [`Self::arun`].
+    /// Closing the receiver cancels pending crawl futures in all modes.
     pub async fn crawl_stream(
         &self,
         url: &str,
         cfg: CrawlerRunConfig,
         tx: Sender<crawl4rs_core::CrawlResult>,
     ) {
-        if cfg.deep.is_some() {
+        if cfg.adaptive.is_none() && cfg.deep.is_some() {
             let _ = deep_crawl(&self.pipeline, url, cfg, Some(tx)).await;
             return;
         }
-        if cfg.adaptive.is_some() {
-            for result in self.arun(url, cfg).await {
-                if tx.send(result).await.is_err() {
-                    return;
+        tokio::select! {
+            biased;
+            _ = tx.closed() => {}
+            _ = async {
+                if cfg.adaptive.is_some() {
+                    for result in self.arun(url, cfg).await {
+                        if tx.send(result).await.is_err() {
+                            break;
+                        }
+                    }
+                } else {
+                    let _ = tx.send(self.pipeline.arun(url, &cfg).await).await;
                 }
-            }
-            return;
+            } => {}
         }
-        if tx.send(self.pipeline.arun(url, &cfg).await).await.is_err() {}
     }
 }
 
@@ -518,6 +642,198 @@ fn read_approved_sources(
     }
 }
 
+struct IdleFetch;
+
+#[async_trait]
+impl Fetcher for IdleFetch {
+    async fn fetch(&self, req: FetchRequest) -> Result<FetchedPage, CrawlError> {
+        Err(CrawlError::fetch(format!(
+            "admit replica does not fetch {}",
+            req.url
+        )))
+    }
+}
+
+struct IdleProcess;
+
+impl PageProcessor for IdleProcess {
+    fn process(&self, _page: &FetchedPage, _cfg: &CrawlerRunConfig) -> ProcessedPage {
+        ProcessedPage::default()
+    }
+}
+
+/// A non-policy redirect uses the normal signed fetch during a leased crawl.
+struct RobotsProbeFetch {
+    direct: Arc<dyn Fetcher>,
+    signed: Arc<dyn Fetcher>,
+}
+
+#[async_trait]
+impl Fetcher for RobotsProbeFetch {
+    async fn fetch(&self, mut req: FetchRequest) -> Result<FetchedPage, CrawlError> {
+        let literal_policy = url::Url::parse(&req.url).is_ok_and(|url| {
+            matches!(url.scheme(), "http" | "https")
+                && url.path() == "/robots.txt"
+                && url.query().is_none()
+                && url.fragment().is_none()
+                && url.username().is_empty()
+                && url.password().is_none()
+        });
+        let page_probe = origin(&req.url)
+            .ok()
+            .and_then(|origin| page_probe_for_origin(&origin));
+        if !literal_policy || page_probe.is_none() {
+            if request_signing::current_request_audit().is_none() {
+                // This typed failure leaves the cache unchanged. A leased crawl
+                // can retry and follow the publisher's redirect with a signature.
+                return Err(CrawlError::SignerUnavailable);
+            }
+            return with_page_probe(None, self.signed.fetch(req)).await;
+        }
+        if !req.public_only
+            || req.follow_redirects
+            || req.method != "GET"
+            || !req.body.is_empty()
+            || req.proxy.is_some()
+            || req.browser.proxy.is_some()
+            || req.origin_budget.is_none()
+        {
+            return Err(CrawlError::SignerUnavailable);
+        }
+        req.signing = None;
+        self.direct.fetch(req).await
+    }
+}
+
+#[cfg(test)]
+mod robots_probe_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct Transport(AtomicUsize);
+
+    #[async_trait]
+    impl Fetcher for Transport {
+        async fn fetch(&self, request: FetchRequest) -> Result<FetchedPage, CrawlError> {
+            assert!(request.signing.is_none());
+            assert!(request.origin_budget.is_some());
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(FetchedPage::default())
+        }
+    }
+
+    struct Limiter;
+
+    #[async_trait]
+    impl OriginLimiter for Limiter {
+        async fn defer(
+            &self,
+            _: &str,
+            _: std::time::Duration,
+            _: Option<request_signing::SigningLease>,
+        ) -> Result<(), CrawlError> {
+            Ok(())
+        }
+
+        async fn acquire(
+            &self,
+            _: &str,
+            _: std::time::Duration,
+            _: Option<request_signing::SigningLease>,
+        ) -> Result<(), CrawlError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn unsigned_robots_is_limited_to_budgeted_public_policy_gets() {
+        let direct = Arc::new(Transport::default());
+        let signed = Arc::new(Transport::default());
+        let fetch = RobotsProbeFetch {
+            direct: direct.clone(),
+            signed: signed.clone(),
+        };
+        let request = FetchRequest {
+            url: "https://example.com/robots.txt".into(),
+            public_only: true,
+            follow_redirects: false,
+            ..Default::default()
+        };
+        assert!(fetch.fetch(request.clone()).await.is_err());
+
+        let mut request = request;
+        request.origin_budget = Some(SharedOriginBudget {
+            lease: None,
+            limiter: Arc::new(Limiter),
+            min_spacing: std::time::Duration::ZERO,
+        });
+        assert!(fetch.fetch(request.clone()).await.is_err());
+        let probe = || Some(("https://example.com".into(), "trial-fixture".into()));
+        with_page_probe(probe(), fetch.fetch(request.clone()))
+            .await
+            .unwrap();
+        for url in [
+            "https://example.com/page",
+            "https://example.com/robots.txt?probe=true",
+        ] {
+            let mut redirected = request.clone();
+            redirected.url = url.into();
+            assert!(
+                with_page_probe(probe(), fetch.fetch(redirected))
+                    .await
+                    .is_err()
+            );
+        }
+        request.follow_redirects = true;
+        assert!(
+            with_page_probe(probe(), fetch.fetch(request))
+                .await
+                .is_err()
+        );
+        assert_eq!(direct.0.load(Ordering::Relaxed), 1);
+        assert_eq!(signed.0.load(Ordering::Relaxed), 0);
+    }
+}
+
+/// Install context here, sign only at the final transport boundary (including redirects).
+struct SigningFetch {
+    host_pace: Arc<HostPace>,
+    inner: Arc<dyn Fetcher>,
+    signer: Arc<dyn request_signing::RequestSigner>,
+}
+#[async_trait]
+impl Fetcher for SigningFetch {
+    async fn fetch(&self, mut req: FetchRequest) -> Result<FetchedPage, CrawlError> {
+        if req.proxy.is_some() || req.browser.proxy.is_some() {
+            return Err(CrawlError::fetch(
+                "signed fixed-egress crawling forbids caller-selected proxies",
+            ));
+        }
+        req.origin_budget = self.host_pace.wire_budget(req.origin_spacing);
+        req.signing = Some(request_signing::SigningContext::current(
+            self.signer.clone(),
+        )?);
+        req.browser.signed_transport = true;
+        self.inner.fetch(req).await
+    }
+}
+
+/// An isolated deployment canary: no frontier, page request or local task state is opened.
+pub async fn probe_configured_signer(
+    engine: Arc<UringEngine>,
+) -> Result<serde_json::Value, CrawlError> {
+    let signer = kms_signing::from_env(engine.clone())
+        .map_err(|_| CrawlError::fetch("invalid KMS probe configuration"))?
+        .or(signing::from_env(engine)
+            .map_err(|_| CrawlError::fetch("invalid signer probe configuration"))?)
+        .ok_or_else(|| CrawlError::fetch("signer probe requires a configured backend"))?;
+    request_signing::verify_signer_key(signer.clone()).await?;
+    Ok(
+        serde_json::json!({"scope":"signing key availability and public-key pin only","algorithm":"ed25519","key_id":signer.key_id(),"identity":signer.identity(),"verified":true}),
+    )
+}
+
 #[cfg(test)]
 mod approved_sources_tests {
     use super::*;
@@ -566,62 +882,4 @@ mod approved_sources_tests {
             .unwrap();
         assert!(sources.validate_policy_origin(url).is_ok());
     }
-}
-
-struct IdleFetch;
-
-#[async_trait]
-impl Fetcher for IdleFetch {
-    async fn fetch(&self, req: FetchRequest) -> Result<FetchedPage, CrawlError> {
-        Err(CrawlError::fetch(format!(
-            "admit replica does not fetch {}",
-            req.url
-        )))
-    }
-}
-
-struct IdleProcess;
-
-impl PageProcessor for IdleProcess {
-    fn process(&self, _page: &FetchedPage, _cfg: &CrawlerRunConfig) -> ProcessedPage {
-        ProcessedPage::default()
-    }
-}
-
-/// Install context here, sign only at the final transport boundary (including redirects).
-struct SigningFetch {
-    host_pace: Arc<HostPace>,
-    inner: Arc<dyn Fetcher>,
-    signer: Arc<dyn request_signing::RequestSigner>,
-}
-#[async_trait]
-impl Fetcher for SigningFetch {
-    async fn fetch(&self, mut req: FetchRequest) -> Result<FetchedPage, CrawlError> {
-        if req.proxy.is_some() || req.browser.proxy.is_some() {
-            return Err(CrawlError::fetch(
-                "signed fixed-egress crawling forbids caller-selected proxies",
-            ));
-        }
-        req.origin_budget = self.host_pace.wire_budget(req.origin_spacing);
-        req.signing = Some(request_signing::SigningContext::current(
-            self.signer.clone(),
-        )?);
-        req.browser.signed_transport = true;
-        self.inner.fetch(req).await
-    }
-}
-
-/// An isolated deployment canary: no frontier, page request or local task state is opened.
-pub async fn probe_configured_signer(
-    engine: Arc<UringEngine>,
-) -> Result<serde_json::Value, CrawlError> {
-    let signer = kms_signing::from_env(engine.clone())
-        .map_err(|_| CrawlError::fetch("invalid KMS probe configuration"))?
-        .or(signing::from_env(engine)
-            .map_err(|_| CrawlError::fetch("invalid signer probe configuration"))?)
-        .ok_or_else(|| CrawlError::fetch("signer probe requires a configured backend"))?;
-    request_signing::verify_signer_key(signer.clone()).await?;
-    Ok(
-        serde_json::json!({"scope":"signing key availability and public-key pin only","algorithm":"ed25519","key_id":signer.key_id(),"identity":signer.identity(),"verified":true}),
-    )
 }

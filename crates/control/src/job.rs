@@ -30,6 +30,7 @@ pub enum CrawlListingScope {
     Policy(Option<String>),
 }
 
+#[cfg(any(test, feature = "local", feature = "tikv"))]
 impl CrawlListingScope {
     pub(crate) fn includes(&self, payload: &str) -> bool {
         match self {
@@ -41,10 +42,12 @@ impl CrawlListingScope {
     }
 }
 
+#[cfg(any(test, feature = "local", feature = "tikv"))]
 pub(crate) fn extracted_expiry(body: &serde_json::Value) -> Option<u64> {
     body.pointer("/policy/extracted_expires_at")?.as_u64()
 }
 
+#[cfg(any(test, feature = "local", feature = "tikv"))]
 pub(crate) fn redact_expired_projection(body: &mut serde_json::Value, now: u64) -> bool {
     extracted_expiry(body).is_some_and(|expires| expires <= now)
         && body
@@ -206,6 +209,33 @@ pub trait JobStore: Send + Sync {
         _min_spacing_ms: u64,
     ) -> Result<u64, ControlError> {
         Err(ControlError::msg("regional origin budget unavailable"))
+    }
+    /// Only the public robots transport uses this lease-free entry to the same bucket.
+    async fn reserve_robots_budget(
+        &self,
+        _origin: &str,
+        _rps_milli: u32,
+        _min_spacing_ms: u64,
+        _probe_id: Option<&str>,
+    ) -> Result<u64, ControlError> {
+        Err(ControlError::msg("regional robots budget unavailable"))
+    }
+    /// The first signed page wire attempt may redeem its own robots rate grant.
+    async fn reserve_probed_page_budget(
+        &self,
+        _origin: &str,
+        _rps_milli: u32,
+        _min_spacing_ms: u64,
+        _probe_id: &str,
+    ) -> Result<u64, ControlError> {
+        Err(ControlError::msg("regional probed page budget unavailable"))
+    }
+    async fn defer_robots_budget(
+        &self,
+        _origin: &str,
+        _duration_ms: u64,
+    ) -> Result<(), ControlError> {
+        Err(ControlError::msg("regional robots cooldown unavailable"))
     }
     /// Consume a request identity and its workspace budget in the fenced transaction.
     /// Non-regional stores cannot be used as a production signer authority.

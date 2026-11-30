@@ -230,6 +230,7 @@ pub struct CrawlResult {
 }
 
 impl CrawlResult {
+    /// Creates a failed result with a human-readable message.
     pub fn failure(url: impl Into<String>, message: impl Into<String>) -> Self {
         Self {
             execution: None,
@@ -281,6 +282,25 @@ impl CrawlResult {
             include_images: false,
         }
     }
+
+    /// Creates a failed result with a machine-readable diagnostic code.
+    pub fn failure_with_code(
+        url: impl Into<String>,
+        code: crate::FailureCode,
+        message: impl Into<String>,
+    ) -> Self {
+        let mut result = Self::failure(url, message);
+        let mut report = ExecutionReport::default();
+        report.set_failure(code);
+        result.execution = Some(report);
+        result
+    }
+
+    /// Returns the known diagnostic code, if the result contains one.
+    /// The execution report retains codes introduced by newer versions.
+    pub fn failure_code(&self) -> Option<crate::FailureCode> {
+        crate::FailureCode::from_code(self.execution.as_ref()?.error_code.as_deref()?)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, utoipa::ToSchema)]
@@ -301,7 +321,7 @@ pub enum CacheStatus {
 }
 
 /// Bytes the fetcher returns before HTML processing.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct FetchedPage {
     pub url: String,
     pub final_url: String,
@@ -325,29 +345,6 @@ pub struct FetchedPage {
 
 pub const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_PDF_BODY_BYTES: usize = 12 * 1024 * 1024;
-
-impl Default for FetchedPage {
-    fn default() -> Self {
-        Self {
-            url: String::new(),
-            final_url: String::new(),
-            status: 0,
-            headers: Vec::new(),
-            body: Vec::new(),
-            early_links: Vec::new(),
-            screenshot: None,
-            pdf: None,
-            js_result: None,
-            mhtml: None,
-            network_requests: Vec::new(),
-            console_messages: Vec::new(),
-            set_cookies: Vec::new(),
-            truncated: false,
-            action_returns: Vec::new(),
-            approval_expires_at: None,
-        }
-    }
-}
 
 impl FetchedPage {
     pub fn header(&self, name: &str) -> Option<&str> {
@@ -467,14 +464,11 @@ fn meta_refresh_url(html: &[u8], base: &str) -> Option<String> {
             let tag = &html[i..end];
             if attr_value(tag, b"http-equiv")
                 .is_some_and(|value| value.eq_ignore_ascii_case("refresh"))
+                && let Some(content) = attr_value(tag, b"content")
+                && let Some(target) = refresh_target(&content)
+                && let Some(next) = resolve_http(base, &target)
             {
-                if let Some(content) = attr_value(tag, b"content") {
-                    if let Some(target) = refresh_target(&content) {
-                        if let Some(next) = resolve_http(base, &target) {
-                            return Some(next);
-                        }
-                    }
-                }
+                return Some(next);
             }
             i = end.saturating_add(1);
             continue;
@@ -958,11 +952,11 @@ fn visible_text(html: &[u8]) -> String {
     let mut out = String::new();
     let mut i = 0;
     while i < html.len() {
-        if html[i] == b'<' {
-            if let Some(end) = html[i + 1..].iter().position(|b| *b == b'>') {
-                i += end + 2;
-                continue;
-            }
+        if html[i] == b'<'
+            && let Some(end) = html[i + 1..].iter().position(|b| *b == b'>')
+        {
+            i += end + 2;
+            continue;
         }
         out.push(html[i] as char);
         i += 1;
@@ -1509,14 +1503,13 @@ pub fn meta_charset(body: &[u8]) -> Option<String> {
             .value()
             .attr("http-equiv")
             .is_some_and(|v| v.eq_ignore_ascii_case("content-type"))
+            && let Some(content) = meta.value().attr("content")
         {
-            if let Some(content) = meta.value().attr("content") {
-                for part in content.split(';') {
-                    if let Some((key, value)) = part.split_once('=') {
-                        if key.trim().eq_ignore_ascii_case("charset") {
-                            return Some(value.trim().trim_matches(['\"', '\'']).to_owned());
-                        }
-                    }
+            for part in content.split(';') {
+                if let Some((key, value)) = part.split_once('=')
+                    && key.trim().eq_ignore_ascii_case("charset")
+                {
+                    return Some(value.trim().trim_matches(['\"', '\'']).to_owned());
                 }
             }
         }

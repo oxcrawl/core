@@ -1,11 +1,18 @@
 use aho_corasick::AhoCorasick;
-use crawl4rs_core::{CrawlResult, CrawlerRunConfig, DeepStrategy, Link, Pipeline};
+use crawl4rs_core::{
+    CrawlResult, CrawlerRunConfig, DeepCrawlConfig, DeepStrategy, FailureCode, Link, PathFilter,
+    Pipeline,
+};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashSet, VecDeque};
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, HashSet, VecDeque};
+use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::mpsc::Sender;
 use url::Url;
 
 const FRONTIER_CAPACITY: usize = 4096;
+pub(crate) const MAX_DISCOVERY_URL_BYTES: usize = 8192;
 
 /// Legacy serialized shape; durable production recovery lives in the regional frontier.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -21,7 +28,93 @@ pub struct Queued {
     pub score: f64,
 }
 
+enum Frontier {
+    Bfs(VecDeque<Queued>),
+    Dfs(VecDeque<Queued>),
+    BestFirst {
+        pending: BinaryHeap<Ranked>,
+        next_sequence: usize,
+    },
+}
+
+struct Ranked {
+    item: Queued,
+    sequence: usize,
+}
+
+enum DiscoverySource {
+    Page,
+    Sitemap,
+}
+
+impl Ord for Ranked {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // Equal scores retain the existing preference for the newest entry.
+        self.item
+            .score
+            .total_cmp(&other.item.score)
+            .then_with(|| self.sequence.cmp(&other.sequence))
+    }
+}
+
+impl PartialOrd for Ranked {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for Ranked {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for Ranked {}
+
+impl Frontier {
+    fn new(strategy: DeepStrategy) -> Self {
+        match strategy {
+            DeepStrategy::Bfs => Self::Bfs(VecDeque::new()),
+            DeepStrategy::Dfs => Self::Dfs(VecDeque::new()),
+            DeepStrategy::BestFirst => Self::BestFirst {
+                pending: BinaryHeap::new(),
+                next_sequence: 0,
+            },
+        }
+    }
+
+    fn push(&mut self, item: Queued, source: DiscoverySource) {
+        match self {
+            // A depth-first crawl visits links before sitemap entries.
+            Self::Dfs(pending) if matches!(source, DiscoverySource::Sitemap) => {
+                pending.push_front(item);
+            }
+            Self::Bfs(pending) | Self::Dfs(pending) => pending.push_back(item),
+            Self::BestFirst {
+                pending,
+                next_sequence,
+            } => {
+                pending.push(Ranked {
+                    item,
+                    sequence: *next_sequence,
+                });
+                *next_sequence += 1;
+            }
+        }
+    }
+
+    fn pop(&mut self) -> Option<Queued> {
+        match self {
+            Self::Bfs(pending) => pending.pop_front(),
+            Self::Dfs(pending) => pending.pop_back(),
+            Self::BestFirst { pending, .. } => pending.pop().map(|entry| entry.item),
+        }
+    }
+}
+
 /// Bounded local traversal. Distributed jobs use the regional TiKV frontier.
+/// The configured delay applies between page fetches. Closing a supplied result
+/// receiver cancels the traversal.
 pub async fn deep_crawl(
     pipeline: &Pipeline,
     start: &str,
@@ -41,13 +134,14 @@ pub async fn deep_crawl(
 async fn deep_crawl_inner(
     pipeline: &Pipeline,
     start: &str,
-    cfg: CrawlerRunConfig,
+    mut cfg: CrawlerRunConfig,
     tx: Option<Sender<CrawlResult>>,
 ) -> Vec<CrawlResult> {
     if let Err(error) = cfg.validate() {
         return deliver_failure(start, error, tx).await;
     }
-    let deep = cfg.deep.clone().unwrap_or_default();
+    let deep = cfg.deep.take().unwrap_or_default();
+    cfg.adaptive = None;
     if deep.checkpoint_path.is_some() || deep.resume {
         return deliver_failure(
             start,
@@ -56,82 +150,50 @@ async fn deep_crawl_inner(
         )
         .await;
     }
-    let matcher = if deep.keywords.is_empty() {
-        None
-    } else {
-        AhoCorasick::new(deep.keywords.iter().map(|word| word.to_ascii_lowercase())).ok()
-    };
-    let mut queue = VecDeque::new();
-    let mut seen = HashSet::new();
-    let mut redirect_targets = HashSet::new();
-    let root = seed_url(pipeline, start);
-    seen.insert(discovery_key(&root, &deep));
-    queue.push_back(Queued {
-        url: root,
-        depth: 0,
-        score: 1.0,
-    });
+    let deep = Arc::new(deep);
+    let root = Url::parse(start).ok();
+    let seed = seed_url(pipeline, start);
+    let options = Arc::clone(&deep);
+    let mut discovery = crawl4rs_core::run_cpu(move || Discovery::new(root, seed, options)).await;
     let mut results = Vec::new();
     let mut completed = 0usize;
-    let mut one = cfg.clone();
-    one.deep = None;
-    one.adaptive = None;
-    while !queue.is_empty() && completed < deep.max_pages {
-        let item = match deep.strategy {
-            DeepStrategy::Bfs => queue.pop_front().unwrap(),
-            DeepStrategy::Dfs => queue.pop_back().unwrap(),
-            DeepStrategy::BestFirst => {
-                let index = queue
-                    .iter()
-                    .enumerate()
-                    .max_by(|(_, a), (_, b)| a.score.total_cmp(&b.score))
-                    .map(|(index, _)| index)
-                    .unwrap();
-                queue.remove(index).unwrap()
-            }
+    while completed < deep.max_pages {
+        let Some(item) = discovery.frontier.pop() else {
+            break;
         };
-        if !redirect_targets.is_empty()
-            && redirect_targets.contains(&discovery_key(&item.url, &deep))
+        if !discovery.redirect_targets.is_empty()
+            && discovery
+                .redirect_targets
+                .contains(&discovery_key(&item.url, &deep))
         {
             continue;
         }
-        let mut result = pipeline.arun(&item.url, &one).await;
+        if completed > 0 && deep.delay_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(deep.delay_ms)).await;
+        }
+        let mut result = pipeline.arun(&item.url, &cfg).await;
         result.depth = item.depth;
         result.score = item.score;
         completed += 1;
         if result.success && result.final_url != item.url {
             // A destination already fetched through this redirect may also be queued directly.
             let key = discovery_key(&result.final_url, &deep);
-            redirect_targets.insert(key);
+            discovery.redirect_targets.insert(key);
         }
-        if result.success
+        if completed < deep.max_pages
+            && result.success
             && item.depth < deep.max_depth
             && deep.sitemap != crawl4rs_core::SitemapMode::Only
-            && seen.len() < FRONTIER_CAPACITY
+            && discovery.has_capacity()
+            && !(result.links.internal.is_empty() && result.links.external.is_empty())
         {
-            for link in result.links.internal.iter().chain(&result.links.external) {
-                if !in_scope(start, link, &deep) {
-                    continue;
-                }
-                let score = score_link(link, &matcher);
-                if score < deep.score_threshold {
-                    continue;
-                }
-                let key = discovery_key(&link.href, &deep);
-                if redirect_targets.contains(&key) || !seen.insert(key) {
-                    continue;
-                }
-                queue.push_back(Queued {
-                    url: strip_fragment(&link.href),
-                    depth: item.depth + 1,
-                    score,
-                });
-                if seen.len() == FRONTIER_CAPACITY {
-                    tracing::info!(
-                        "local crawl reached the frontier capacity during link discovery"
-                    );
-                    break;
-                }
+            (discovery, result) = crawl4rs_core::run_cpu(move || {
+                discovery.add_links(&result, item.depth + 1);
+                (discovery, result)
+            })
+            .await;
+            if !discovery.has_capacity() {
+                tracing::info!("local crawl reached the frontier capacity during link discovery");
             }
         }
         if let Some(sender) = &tx {
@@ -143,46 +205,25 @@ async fn deep_crawl_inner(
         }
         if item.depth == 0
             && completed < deep.max_pages
-            && seen.len() < FRONTIER_CAPACITY
+            && discovery.has_capacity()
             && deep.seed_sitemap
             && deep.max_depth > 0
             && deep.sitemap != crawl4rs_core::SitemapMode::Skip
-            && let Ok(origin) = Url::parse(start)
+            && let Some(root) = &discovery.root
             && let Ok(urls) =
-                crate::seed_sitemaps(pipeline, &origin.origin().ascii_serialization(), &cfg).await
+                crate::seed_sitemaps(pipeline, &root.origin().ascii_serialization(), &cfg).await
+            && !urls.is_empty()
         {
-            for url in urls {
-                let link = Link {
-                    href: url,
-                    ..Default::default()
-                };
-                if !in_scope(start, &link, &deep) {
-                    continue;
-                }
-                let key = discovery_key(&link.href, &deep);
-                if redirect_targets.contains(&key) || !seen.insert(key) {
-                    continue;
-                }
-                let item = Queued {
-                    url: strip_fragment(&link.href),
-                    depth: 1,
-                    score: 0.5,
-                };
-                if matches!(deep.strategy, DeepStrategy::Dfs) {
-                    queue.push_front(item);
-                } else {
-                    queue.push_back(item);
-                }
-                if seen.len() == FRONTIER_CAPACITY {
-                    tracing::info!(
-                        "local crawl reached the frontier capacity during sitemap discovery"
-                    );
-                    break;
-                }
+            discovery = crawl4rs_core::run_cpu(move || {
+                discovery.add_sitemap(urls);
+                discovery
+            })
+            .await;
+            if !discovery.has_capacity() {
+                tracing::info!(
+                    "local crawl reached the frontier capacity during sitemap discovery"
+                );
             }
-        }
-        if deep.delay_ms > 0 {
-            tokio::time::sleep(std::time::Duration::from_millis(deep.delay_ms)).await;
         }
     }
     results
@@ -193,7 +234,7 @@ async fn deliver_failure(
     error: String,
     tx: Option<Sender<CrawlResult>>,
 ) -> Vec<CrawlResult> {
-    let result = CrawlResult::failure(start, error);
+    let result = CrawlResult::failure_with_code(start, FailureCode::InvalidOptions, error);
     if let Some(sender) = tx {
         let _ = sender.send(result).await;
         Vec::new()
@@ -202,7 +243,143 @@ async fn deliver_failure(
     }
 }
 
-fn discovery_key(url: &str, deep: &crawl4rs_core::DeepCrawlConfig) -> String {
+struct Discovery {
+    root: Option<Url>,
+    config: Arc<DeepCrawlConfig>,
+    paths: PathFilter,
+    keywords: Option<AhoCorasick>,
+    frontier: Frontier,
+    seen: HashSet<String>,
+    redirect_targets: HashSet<String>,
+}
+
+impl Discovery {
+    fn new(root: Option<Url>, seed: String, config: Arc<DeepCrawlConfig>) -> Self {
+        let paths = PathFilter::new(
+            &config.include_paths,
+            &config.exclude_paths,
+            config.regex_on_full_url,
+        );
+        let keywords = if config.keywords.is_empty() {
+            None
+        } else {
+            AhoCorasick::new(config.keywords.iter().map(|word| word.to_ascii_lowercase())).ok()
+        };
+        let mut frontier = Frontier::new(config.strategy);
+        let seen = HashSet::from([discovery_key(&seed, &config)]);
+        frontier.push(
+            Queued {
+                url: seed,
+                depth: 0,
+                score: 1.0,
+            },
+            DiscoverySource::Page,
+        );
+        Self {
+            root,
+            config,
+            paths,
+            keywords,
+            frontier,
+            seen,
+            redirect_targets: HashSet::new(),
+        }
+    }
+
+    fn has_capacity(&self) -> bool {
+        self.seen.len() < FRONTIER_CAPACITY
+    }
+
+    fn add_links(&mut self, result: &CrawlResult, depth: u32) {
+        for link in result.links.internal.iter().chain(&result.links.external) {
+            let Some(url) = self.in_scope(&link.href) else {
+                continue;
+            };
+            let score = score_link(link, url.path(), self.keywords.as_ref());
+            if score < self.config.score_threshold {
+                continue;
+            }
+            self.enqueue(url, depth, score, DiscoverySource::Page);
+            if !self.has_capacity() {
+                break;
+            }
+        }
+    }
+
+    fn add_sitemap(&mut self, urls: Vec<String>) {
+        for raw in urls {
+            let Some(url) = self.in_scope(&raw) else {
+                continue;
+            };
+            self.enqueue(url, 1, 0.5, DiscoverySource::Sitemap);
+            if !self.has_capacity() {
+                break;
+            }
+        }
+    }
+
+    fn enqueue(&mut self, mut url: Url, depth: u32, score: f64, source: DiscoverySource) {
+        url.set_fragment(None);
+        let url: String = url.into();
+        let key = if self.config.deduplicate_similar || self.config.ignore_query {
+            discovery_key(&url, &self.config)
+        } else {
+            url.clone()
+        };
+        if !self.redirect_targets.contains(&key) && self.seen.insert(key) {
+            self.frontier.push(Queued { url, depth, score }, source);
+        }
+    }
+
+    fn in_scope(&self, raw: &str) -> Option<Url> {
+        if raw.len() > MAX_DISCOVERY_URL_BYTES {
+            return None;
+        }
+        let root = self.root.as_ref()?;
+        let url = Url::parse(raw).ok()?;
+        if !matches!(url.scheme(), "http" | "https") || is_cdn_cgi_path(url.path()) {
+            return None;
+        }
+
+        let deep = &self.config;
+        let host = url.host_str().unwrap_or("");
+        let root_host = root.host_str().unwrap_or("");
+        if !deep.include_external
+            && host != root_host
+            && !(deep.allow_subdomains
+                && crawl4rs_core::registrable_host(host)
+                    == crawl4rs_core::registrable_host(root_host))
+        {
+            return None;
+        }
+        if !deep.allow_domains.is_empty()
+            && !deep
+                .allow_domains
+                .iter()
+                .any(|domain| domain_matches(host, domain))
+        {
+            return None;
+        }
+        if deep
+            .block_domains
+            .iter()
+            .any(|domain| domain_matches(host, domain))
+        {
+            return None;
+        }
+        if !deep.url_patterns.is_empty()
+            && !deep
+                .url_patterns
+                .iter()
+                .any(|pattern| crawl4rs_core::glob_url(pattern, url.path()))
+        {
+            return None;
+        }
+        self.paths.allows(&url, raw).then_some(url)
+    }
+}
+
+fn discovery_key(url: &str, deep: &DeepCrawlConfig) -> String {
     crawl4rs_core::discovery_url_key(url, deep.deduplicate_similar, deep.ignore_query)
 }
 
@@ -213,89 +390,8 @@ fn domain_matches(host: &str, domain: &str) -> bool {
             .ends_with(&format!(".{}", domain.to_ascii_lowercase()))
 }
 
-fn in_scope(start: &str, link: &Link, deep: &crawl4rs_core::DeepCrawlConfig) -> bool {
-    if link.href.len() > 8192 || is_cdn_cgi(&link.href) {
-        return false;
-    }
-    let (Ok(root), Ok(url)) = (Url::parse(start), Url::parse(&link.href)) else {
-        return false;
-    };
-    if !matches!(url.scheme(), "http" | "https") {
-        return false;
-    }
-    let host = url.host_str().unwrap_or("");
-    let root_host = root.host_str().unwrap_or("");
-    if !deep.include_external
-        && host != root_host
-        && !(deep.allow_subdomains
-            && crawl4rs_core::registrable_host(host) == crawl4rs_core::registrable_host(root_host))
-    {
-        return false;
-    }
-    if !deep.allow_domains.is_empty()
-        && !deep
-            .allow_domains
-            .iter()
-            .any(|domain| domain_matches(host, domain))
-    {
-        return false;
-    }
-    if deep
-        .block_domains
-        .iter()
-        .any(|domain| domain_matches(host, domain))
-    {
-        return false;
-    }
-    if !deep.url_patterns.is_empty()
-        && !deep
-            .url_patterns
-            .iter()
-            .any(|pattern| glob_match(pattern, url.path()))
-    {
-        return false;
-    }
-    crawl4rs_core::path_allowed(
-        &link.href,
-        &deep.include_paths,
-        &deep.exclude_paths,
-        deep.regex_on_full_url,
-    )
-}
-
-fn glob_match(pattern: &str, path: &str) -> bool {
-    if pattern == "*" {
-        return true;
-    }
-    let parts: Vec<&str> = pattern.split('*').collect();
-    if parts.len() == 1 {
-        return path.contains(pattern);
-    }
-    let mut rest = path;
-    if !pattern.starts_with('*') {
-        if !rest.starts_with(parts[0]) {
-            return false;
-        }
-        rest = &rest[parts[0].len()..];
-    }
-    for (i, part) in parts.iter().enumerate() {
-        if part.is_empty() {
-            continue;
-        }
-        if i + 1 == parts.len() && !pattern.ends_with('*') {
-            return rest.ends_with(part);
-        }
-        if let Some(pos) = rest.find(part) {
-            rest = &rest[pos + part.len()..];
-        } else {
-            return false;
-        }
-    }
-    true
-}
-
-fn score_link(link: &Link, matcher: &Option<AhoCorasick>) -> f64 {
-    let intrinsic = intrinsic_score(link);
+fn score_link(link: &Link, path: &str, matcher: Option<&AhoCorasick>) -> f64 {
+    let intrinsic = intrinsic_score(&link.text, path);
     let Some(matcher) = matcher else {
         return intrinsic;
     };
@@ -305,9 +401,9 @@ fn score_link(link: &Link, matcher: &Option<AhoCorasick>) -> f64 {
     intrinsic * 0.3 + contextual * 0.7
 }
 
-fn intrinsic_score(link: &Link) -> f64 {
+fn intrinsic_score(text: &str, path: &str) -> f64 {
     let mut score: f64 = 0.2;
-    let text = link.text.trim();
+    let text = text.trim();
     if !text.is_empty()
         && !matches!(
             text.to_ascii_lowercase().as_str(),
@@ -316,15 +412,12 @@ fn intrinsic_score(link: &Link) -> f64 {
     {
         score += 0.3;
     }
-    if let Ok(url) = Url::parse(&link.href) {
-        let path = url.path();
-        let segments = path.split('/').filter(|part| !part.is_empty()).count();
-        if segments > 0 && segments <= 4 && !path.contains('?') {
-            score += 0.3;
-        }
-        if path.chars().any(|ch| ch.is_ascii_alphabetic()) {
-            score += 0.2;
-        }
+    let segments = path.split('/').filter(|part| !part.is_empty()).count();
+    if segments > 0 && segments <= 4 && !path.contains('?') {
+        score += 0.3;
+    }
+    if path.chars().any(|ch| ch.is_ascii_alphabetic()) {
+        score += 0.2;
     }
     score.min(1.0)
 }
@@ -346,11 +439,7 @@ pub(crate) fn strip_fragment(url: &str) -> String {
     }
 }
 
-pub(crate) fn is_cdn_cgi(url: &str) -> bool {
-    let Ok(parsed) = Url::parse(url) else {
-        return false;
-    };
-    let path = parsed.path();
+pub(crate) fn is_cdn_cgi_path(path: &str) -> bool {
     path.eq_ignore_ascii_case("/cdn-cgi") || path.to_ascii_lowercase().starts_with("/cdn-cgi/")
 }
 
@@ -429,17 +518,16 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn bfs_follows_one_internal_link() {
+    fn map_pipeline(process: impl PageProcessor + 'static) -> Pipeline {
         let fetch = Arc::new(MapFetch);
-        let mut pipeline = Pipeline {
+        Pipeline {
             approved_sources: None,
             site_policies: Arc::new(Vec::new()),
             http: fetch.clone(),
             browser: fetch,
             cache: Arc::new(NullCache),
             robots: Arc::new(AllowAllRobots),
-            process: Arc::new(LinkProc),
+            process: Arc::new(process),
             extract: Arc::new(NoExtract),
             limiter: Arc::new(NoLimit),
             memory: Arc::new(NoMemoryGate),
@@ -449,17 +537,92 @@ mod tests {
             proxy_cursor: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             local_browser: true,
             host_pace: HostPace::new(),
+        }
+    }
+
+    #[test]
+    fn frontier_preserves_strategy_and_sitemap_order() {
+        for (strategy, expected) in [
+            (
+                DeepStrategy::Bfs,
+                ["low", "high", "equal", "map-a", "map-b"],
+            ),
+            (
+                DeepStrategy::Dfs,
+                ["equal", "high", "low", "map-a", "map-b"],
+            ),
+            (
+                DeepStrategy::BestFirst,
+                ["equal", "high", "map-b", "map-a", "low"],
+            ),
+        ] {
+            let mut frontier = Frontier::new(strategy);
+            for (url, score, source) in [
+                ("low", 0.2, DiscoverySource::Page),
+                ("high", 0.9, DiscoverySource::Page),
+                ("equal", 0.9, DiscoverySource::Page),
+                ("map-a", 0.5, DiscoverySource::Sitemap),
+                ("map-b", 0.5, DiscoverySource::Sitemap),
+            ] {
+                frontier.push(
+                    Queued {
+                        url: url.into(),
+                        depth: 1,
+                        score,
+                    },
+                    source,
+                );
+            }
+            for url in expected {
+                assert_eq!(frontier.pop().unwrap().url, url, "{strategy:?}");
+            }
+            assert!(frontier.pop().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn crawl_ends_without_waiting_after_the_last_fetch() {
+        for (url, max_pages) in [
+            ("https://example.com/start", 1),
+            ("https://example.com/empty", 2),
+        ] {
+            let pipeline = map_pipeline(LinkProc);
+            let config = CrawlerRunConfig {
+                fetch_mode: FetchMode::Http,
+                deep: Some(crawl4rs_core::DeepCrawlConfig {
+                    max_pages,
+                    seed_sitemap: false,
+                    delay_ms: 60_000,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let pages = tokio::time::timeout(
+                Duration::from_secs(5),
+                deep_crawl(&pipeline, url, config, None),
+            )
+            .await
+            .expect("the delay applies only before another fetch");
+            assert_eq!(pages.len(), 1);
+            assert!(pages[0].success);
+        }
+    }
+
+    #[tokio::test]
+    async fn bfs_follows_one_internal_link() {
+        let mut pipeline = map_pipeline(LinkProc);
+        let mut cfg = CrawlerRunConfig {
+            fetch_mode: FetchMode::Http,
+            cache_mode: CacheMode::Bypass,
+            check_robots_txt: true,
+            deep: Some(crawl4rs_core::DeepCrawlConfig {
+                strategy: DeepStrategy::Bfs,
+                max_depth: 1,
+                max_pages: 5,
+                ..crawl4rs_core::DeepCrawlConfig::default()
+            }),
+            ..Default::default()
         };
-        let mut cfg = CrawlerRunConfig::default();
-        cfg.fetch_mode = FetchMode::Http;
-        cfg.cache_mode = CacheMode::Bypass;
-        cfg.check_robots_txt = true;
-        cfg.deep = Some(crawl4rs_core::DeepCrawlConfig {
-            strategy: DeepStrategy::Bfs,
-            max_depth: 1,
-            max_pages: 5,
-            ..crawl4rs_core::DeepCrawlConfig::default()
-        });
         let pages = deep_crawl(&pipeline, "https://example.com/start", cfg.clone(), None).await;
         let urls: Vec<_> = pages.iter().map(|p| p.url.clone()).collect();
         assert_eq!(urls.len(), 2);
@@ -526,36 +689,44 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bfs_skips_fragment_and_cdn_cgi() {
-        let fetch = Arc::new(MapFetch);
-        let pipeline = Pipeline {
-            approved_sources: None,
-            site_policies: Arc::new(Vec::new()),
-            http: fetch.clone(),
-            browser: fetch,
-            cache: Arc::new(NullCache),
-            robots: Arc::new(AllowAllRobots),
-            process: Arc::new(NoiseProc),
-            extract: Arc::new(NoExtract),
-            limiter: Arc::new(NoLimit),
-            memory: Arc::new(NoMemoryGate),
-            browser_config: BrowserConfig::default(),
-            default_user_agent: "test".into(),
-            hooks: Arc::new(crawl4rs_core::NoHooks),
-            proxy_cursor: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            local_browser: true,
-            host_pace: HostPace::new(),
+    async fn local_path_and_full_url_filters_match_before_fragment_removal() {
+        let pipeline = map_pipeline(NoiseProc);
+        let config = CrawlerRunConfig {
+            fetch_mode: FetchMode::Http,
+            deep: Some(DeepCrawlConfig {
+                include_paths: vec![r"/post#top$".into()],
+                url_patterns: vec!["/po*st".into()],
+                regex_on_full_url: true,
+                seed_sitemap: false,
+                ..Default::default()
+            }),
+            ..Default::default()
         };
-        let mut cfg = CrawlerRunConfig::default();
-        cfg.fetch_mode = FetchMode::Http;
-        cfg.cache_mode = CacheMode::Bypass;
-        cfg.check_robots_txt = true;
-        cfg.deep = Some(crawl4rs_core::DeepCrawlConfig {
-            strategy: DeepStrategy::Bfs,
-            max_depth: 1,
-            max_pages: 8,
-            ..crawl4rs_core::DeepCrawlConfig::default()
-        });
+        let pages = deep_crawl(&pipeline, "https://example.com/start", config, None).await;
+        assert_eq!(
+            pages
+                .iter()
+                .map(|page| page.url.as_str())
+                .collect::<Vec<_>>(),
+            ["https://example.com/start", "https://example.com/post"]
+        );
+    }
+
+    #[tokio::test]
+    async fn bfs_skips_fragment_and_cdn_cgi() {
+        let pipeline = map_pipeline(NoiseProc);
+        let cfg = CrawlerRunConfig {
+            fetch_mode: FetchMode::Http,
+            cache_mode: CacheMode::Bypass,
+            check_robots_txt: true,
+            deep: Some(crawl4rs_core::DeepCrawlConfig {
+                strategy: DeepStrategy::Bfs,
+                max_depth: 1,
+                max_pages: 8,
+                ..crawl4rs_core::DeepCrawlConfig::default()
+            }),
+            ..Default::default()
+        };
         let pages = deep_crawl(&pipeline, "https://example.com/start#ignored", cfg, None).await;
         let urls: Vec<_> = pages.iter().map(|page| page.url.clone()).collect();
         assert_eq!(
@@ -661,16 +832,18 @@ mod tests {
             local_browser: true,
             host_pace: HostPace::new(),
         };
-        let mut cfg = CrawlerRunConfig::default();
-        cfg.fetch_mode = FetchMode::Http;
-        cfg.cache_mode = CacheMode::Bypass;
-        cfg.check_robots_txt = true;
-        cfg.deep = Some(crawl4rs_core::DeepCrawlConfig {
-            strategy: DeepStrategy::Bfs,
-            max_depth: 1,
-            max_pages: 5,
-            ..crawl4rs_core::DeepCrawlConfig::default()
-        });
+        let cfg = CrawlerRunConfig {
+            fetch_mode: FetchMode::Http,
+            cache_mode: CacheMode::Bypass,
+            check_robots_txt: true,
+            deep: Some(crawl4rs_core::DeepCrawlConfig {
+                strategy: DeepStrategy::Bfs,
+                max_depth: 1,
+                max_pages: 5,
+                ..crawl4rs_core::DeepCrawlConfig::default()
+            }),
+            ..Default::default()
+        };
         let pages = deep_crawl(&pipeline, "https://example.com/start", cfg, None).await;
         assert_eq!(pages.len(), 3);
         assert!(pages[0].url.contains("/start"));

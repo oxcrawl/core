@@ -40,7 +40,7 @@ fn create_ring() -> io::Result<IoUring> {
     Ok(ring)
 }
 fn operation(ring: &mut IoUring, entry: squeue::Entry) -> io::Result<i32> {
-    // Buffers passed to this function outlive every submitted operation. On an
+    // SAFETY: The caller keeps the buffers alive until this function drains the CQE. On an
     // indeterminate driver failure, abort rather than unwind kernel-visible memory.
     if unsafe { ring.submission().push(&entry) }.is_err() {
         std::process::abort();

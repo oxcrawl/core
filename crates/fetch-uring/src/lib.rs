@@ -1,6 +1,6 @@
 //! Linux io_uring fetch engine.
 //!
-//! Public entry point is [`UringEngine`], which implements the core [`Fetcher`]
+//! Public entry point is [`UringEngine`], which implements the core [`Fetcher`](crawl4rs_core::Fetcher)
 //! trait. Inside each shard, connections are completion-driven state machines.
 
 mod capabilities;
@@ -1498,20 +1498,21 @@ mod tests {
                 });
                 assert_eq!(engine.fetch(request).await.unwrap().status, 200);
             }
-            let rows = received.lock().unwrap();
-            assert_eq!(rows.len(), 4);
-            let ids = rows
-                .iter()
-                .map(|r| r.request_id.clone())
-                .collect::<std::collections::HashSet<_>>();
-            let nonces = rows
-                .iter()
-                .map(|r| r.nonce.clone())
-                .collect::<std::collections::HashSet<_>>();
-            assert_eq!(ids.len(), 4);
-            assert_eq!(nonces.len(), 4);
-            assert_eq!(audit.0.lock().unwrap().len(), 4);
-            drop(rows);
+            {
+                let rows = received.lock().unwrap();
+                assert_eq!(rows.len(), 4);
+                let ids = rows
+                    .iter()
+                    .map(|r| r.request_id.clone())
+                    .collect::<std::collections::HashSet<_>>();
+                let nonces = rows
+                    .iter()
+                    .map(|r| r.nonce.clone())
+                    .collect::<std::collections::HashSet<_>>();
+                assert_eq!(ids.len(), 4);
+                assert_eq!(nonces.len(), 4);
+                assert_eq!(audit.0.lock().unwrap().len(), 4);
+            }
             drop(signer);
             Arc::try_unwrap(engine)
                 .ok()
@@ -1571,6 +1572,8 @@ mod contract_tests {
                 len: filter.len() as u16,
                 filter: filter.as_mut_ptr(),
             };
+            // SAFETY: The filter array and descriptor live through prctl, which
+            // copies the program into the kernel before returning.
             unsafe {
                 assert_eq!(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), 0);
                 assert_eq!(
