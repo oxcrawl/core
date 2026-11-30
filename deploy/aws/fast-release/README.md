@@ -1,13 +1,39 @@
 # Fast application releases
 
-The native Core build workflow uses the dedicated Tokyo runner and can stage
-a verified binary without activating it. The application host probes the
+The native Core build workflow uses the same runner pool as the Core PR
+runtime tests and can stage a verified binary without activating it. The application host probes the
 candidate in the Chromium runtime used by a running native Browser slot.
 That probe uses the installed root-owned `smoke-native-browser.sh` referenced
 by the `oxcrawl-stage-native-core` Systems Manager document. Update that
-script in place when changing the probe. Keep release runners separate from
-pull-request runner groups. Compare cached and incremental compilation using
-separate Cargo target directories.
+script in place when changing the probe. Compare cached and incremental
+compilation using separate Cargo target directories.
+
+## Core runner pool
+
+Both Core jobs use the repository runner label `core-linux-x64`. Prepare an
+Ubuntu 26.04.1 LTS amd64 base VM with the GitHub Actions runner, Rust via rustup,
+Python 3.14 with venv support, rootless Podman, strace, binutils, GCC and G++,
+CMake, make, pkg-config, libclang development headers, mold, ccache and
+sccache. Install Rust from `rust-toolchain.toml` and put rustup and the build
+tools on the runner account's PATH. The native release uses that same Rust
+version inside the selected Debian ABI image.
+
+The same laptop or EC2 host can run both jobs. Create a fresh VM from the
+trusted base for each job, register its GitHub runner for `crawl4rs/core`
+using `./config.sh --ephemeral --labels core-linux-x64` with the repository
+URL and a fresh registration token, then start `./run.sh`. Destroy the VM
+after the job. Keep writable workspaces, tool caches, and container storage
+inside the VM and keep host home directories, credentials, and container
+sockets outside it. Check runner access in GitHub settings before enabling
+the pool. [GitHub ephemeral runner guidance](https://docs.github.com/en/actions/reference/runners/self-hosted-runners#ephemeral-runners-for-autoscaling)
+
+Before switching workflows, run `bash scripts/check-core-runner.sh` and
+`bash scripts/trace-worker-ingress-io.sh` from a Core checkout as the guest
+runner account. For a GitHub smoke test, run a same-repository PR and dispatch
+a Bookworm build from `main` after the workflow lands. The Bookworm build
+uploads a trial artifact to GitHub. For normal Trixie builds, a GitHub-hosted
+publisher verifies the commit and binary digest before uploading to versioned
+S3. The existing GitHub-hosted staging job then uses that S3 version.
 
 ## Tokyo builder
 
@@ -22,8 +48,10 @@ registration token per lane as a SecureString under
 `/oxcrawl/build-runner/bootstrap/<lane>`. Grant the builder read access only
 to those four parameters during enrollment. Run `register-runner.sh`
 through SSM, then remove the parameter access and delete the tokens.
-Labels are `oxcrawl-tokyo-core`, `oxcrawl-tokyo-gateway`,
-`oxcrawl-tokyo-edge` and `oxcrawl-tokyo-web`. Verify each runner label and its permissions before registering a replacement.
+The legacy bootstrap registers `oxcrawl-tokyo-core`, `oxcrawl-tokyo-gateway`,
+`oxcrawl-tokyo-edge` and `oxcrawl-tokyo-web`. Use the Core runner pool above
+for the Core workflows. Verify each remaining runner label and its permissions
+before registering a replacement.
 The bootstrap validation uses a rootless container build with a persistent
 cache mount and verifies the native Edge Rust version.
 

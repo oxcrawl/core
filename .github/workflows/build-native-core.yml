@@ -21,34 +21,31 @@ permissions:
 jobs:
   build:
     if: github.ref == 'refs/heads/main'
-    runs-on: [self-hosted, oxcrawl-tokyo-core]
+    runs-on: [self-hosted, linux, x64, core-linux-x64]
     timeout-minutes: 45
-    permissions:
-      contents: read
-      id-token: write
     outputs:
-      digest: ${{ steps.publish.outputs.digest }}
-      version: ${{ steps.publish.outputs.version }}
+      artifact-id: ${{ steps.bundle.outputs.artifact-id }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
 
       - name: Verify the production I/O contract
+        id: contract
         run: |
           set -euo pipefail
-          test "$(uname -r)" = 7.0.0-1018-aws
-          test "$(uname -m)" = x86_64
-          test "$(cat /proc/sys/kernel/io_uring_disabled)" = 0
+          rust_channel="$(bash scripts/check-core-runner.sh)"
+          printf 'rust-channel=%s\n' "$rust_channel" >> "$GITHUB_OUTPUT"
           python3 scripts/test-io-contract.py
           python3 scripts/check-io-contract.py --strict
-          PATH="$HOME/.cargo/bin:$PATH" CARGO_HOME="$HOME/.cache/oxcrawl-dependency-cargo" RUSTUP_TOOLCHAIN=1.99.1 python3 scripts/check-production-deps.py
+          python3 scripts/check-production-deps.py
 
       - name: Compile and package the shared Core executable
         shell: bash
         env:
           RUNTIME_ABI: ${{ inputs.runtime_abi }}
           INCREMENTAL_TRIAL: ${{ inputs.incremental_trial }}
+          RUST_CHANNEL: ${{ steps.contract.outputs.rust-channel }}
         run: |
           set -euo pipefail
           export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
@@ -70,17 +67,40 @@ jobs:
             grep -Fq 'id=crawl4rs-cargo-incremental-trial,' "$dockerfile"
           fi
           podman build --layers --format docker --target build -f "$dockerfile" \
-            --build-arg "CORE_BUILD_IMAGE=rust:1.99.1-$RUNTIME_ABI" -t "$builder" .
+            --build-arg "CORE_BUILD_IMAGE=docker.io/library/rust:$RUST_CHANNEL-$RUNTIME_ABI" -t "$builder" .
           podman run --rm --network none --entrypoint cat "$builder" /out/oxcrawl-worker > "$bundle/oxcrawl-worker"
           chmod 0755 "$bundle/oxcrawl-worker"
           "$bundle/oxcrawl-worker" --help >/dev/null
           readelf -W -d "$bundle/oxcrawl-worker" | grep NEEDED
+          bash scripts/trace-worker-ingress-io.sh "$bundle/oxcrawl-worker"
           cd "$bundle"
           printf '%s\n' "$GITHUB_SHA" > commit
           sha256sum oxcrawl-worker > SHA256SUMS
 
-      - uses: aws-actions/configure-aws-credentials@v6
-        if: inputs.runtime_abi == 'trixie' && !inputs.incremental_trial
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        id: bundle
+        with:
+          name: core-native-${{ github.sha }}${{ inputs.incremental_trial && '-incremental' || '' }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/core-native-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
+
+  publish:
+    if: github.ref == 'refs/heads/main' && inputs.runtime_abi == 'trixie' && !inputs.incremental_trial
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      id-token: write
+    outputs:
+      digest: ${{ steps.publish.outputs.digest }}
+      version: ${{ steps.publish.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact-id }}
+          path: ${{ runner.temp }}/core-native
+
+      - uses: aws-actions/configure-aws-credentials@61cd5800c18cd650d23785df9484e8ff76655acf # v6
         with:
           role-to-assume: arn:aws:iam::723743794130:role/oxcrawl-core-native-publisher
           aws-region: ap-northeast-1
@@ -88,13 +108,15 @@ jobs:
 
       - name: Publish the shared binary to versioned S3 storage
         id: publish
-        if: inputs.runtime_abi == 'trixie' && !inputs.incremental_trial
         shell: bash
         run: |
           set -euo pipefail
-          bundle="$RUNNER_TEMP/core-native-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          bundle="$RUNNER_TEMP/core-native"
+          [[ "$(cat "$bundle/commit")" == "$GITHUB_SHA" ]]
           read -r digest file < "$bundle/SHA256SUMS"
           [[ $digest =~ ^[0-9a-f]{64}$ && $file == oxcrawl-worker ]]
+          actual_digest=$(sha256sum "$bundle/oxcrawl-worker")
+          [[ ${actual_digest%% *} == "$digest" ]]
           bucket=oxcrawl-native-release-723743794130-tokyo
           key="core/$GITHUB_SHA/$digest"
           version=$(aws s3api put-object --bucket "$bucket" --key "$key" --body "$bundle/oxcrawl-worker" \
@@ -105,24 +127,17 @@ jobs:
           cat "$bundle/artifact.json" >> "$GITHUB_STEP_SUMMARY"
           printf 'digest=%s\nversion=%s\n' "$digest" "$version" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/upload-artifact@v7
-        if: inputs.runtime_abi == 'bookworm' || inputs.incremental_trial
-        with:
-          name: core-native-${{ github.sha }}${{ inputs.incremental_trial && '-incremental' || '' }}
-          path: ${{ runner.temp }}/core-native-${{ github.run_id }}-${{ github.run_attempt }}
-          if-no-files-found: error
-
   stage:
     if: github.ref == 'refs/heads/main' && inputs.runtime_abi == 'trixie' && !inputs.incremental_trial
-    needs: build
+    needs: publish
     environment: native-core-stage
     runs-on: ubuntu-24.04
     timeout-minutes: 4
     permissions:
       id-token: write
     env:
-      DIGEST: ${{ needs.build.outputs.digest }}
-      VERSION: ${{ needs.build.outputs.version }}
+      DIGEST: ${{ needs.publish.outputs.digest }}
+      VERSION: ${{ needs.publish.outputs.version }}
     steps:
       - uses: aws-actions/configure-aws-credentials@v6
         with:
