@@ -30,10 +30,8 @@ jobs:
           fetch-depth: 2
           persist-credentials: false
       - name: Prevent new production I/O debt
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
-          git cat-file -e "$BASE_SHA^{commit}"
+          BASE_SHA=$(git rev-parse --verify 'HEAD^1^{commit}')
           python3 scripts/test-io-contract.py
           python3 scripts/check-io-contract.py --strict --baseline-ref "$BASE_SHA"
       - name: Check rollout shutdown configuration
