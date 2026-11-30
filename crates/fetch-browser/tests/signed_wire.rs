@@ -210,7 +210,7 @@ async fn chromium_wire_signs_redirect_resources_binary_post_and_reconnects_witho
         }
     });
     let pool = BrowserPool::new(Arc::new(CdpFactory));
-    let req = FetchRequest {
+    let mut req = FetchRequest {
         url: format!("{origin}/start"),
         timeout: Duration::from_secs(40),
         network_policy: Some(SharedNetworkPolicy(Arc::new(Policy {
@@ -231,25 +231,29 @@ async fn chromium_wire_signs_redirect_resources_binary_post_and_reconnects_witho
         delay_before_return_html: Duration::from_secs(2),
         ..Default::default()
     };
-    let result = pool.run(&req).await;
+    for _ in 0..2 {
+        req.signing.as_mut().unwrap().audit = Arc::new(Audit);
+        let result = pool.run(&req).await;
+        assert!(
+            result.is_ok(),
+            "browser failed: {result:?}; wire errors: {:?}; paths: {:?}",
+            failures.lock().unwrap(),
+            requests
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(p, _)| p)
+                .collect::<Vec<_>>()
+        );
+        let page = result.unwrap();
+        let html = String::from_utf8_lossy(&page.body);
+        assert!(
+            html.contains("data-worker-blocked=\"true\""),
+            "worker streaming API was not blocked before its script ran: {html}"
+        );
+        assert_eq!(pool.len().await, 1, "retain the cleaned Chromium process");
+    }
     server.abort();
-    assert!(
-        result.is_ok(),
-        "browser failed: {result:?}; wire errors: {:?}; paths: {:?}",
-        failures.lock().unwrap(),
-        requests
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|(p, _)| p)
-            .collect::<Vec<_>>()
-    );
-    assert!(
-        String::from_utf8_lossy(&result.as_ref().unwrap().body)
-            .contains("data-worker-blocked=\"true\""),
-        "worker streaming API was not blocked before its script ran: {}",
-        String::from_utf8_lossy(&result.as_ref().unwrap().body)
-    );
     let rows = requests.lock().unwrap();
     let errors = failures.lock().unwrap().clone();
     assert!(errors.is_empty(), "{errors:?}");
@@ -265,7 +269,7 @@ async fn chromium_wire_signs_redirect_resources_binary_post_and_reconnects_witho
         "/worker-api",
     ] {
         assert!(
-            rows.iter().any(|(p, _)| p == path),
+            rows.iter().filter(|(p, _)| p == path).count() >= 2,
             "missing {path}; saw {:?}",
             rows.iter().map(|(p, _)| p).collect::<Vec<_>>()
         );

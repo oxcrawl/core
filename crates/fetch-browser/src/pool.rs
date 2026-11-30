@@ -1,11 +1,12 @@
 use async_trait::async_trait;
 use crawl4rs_core::{BrowserConfig, CrawlError, FetchRequest, FetchedPage, Fetcher};
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, Notify};
-use xxhash_rust::xxh3::xxh3_64;
+use xxhash_rust::xxh3::Xxh3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tier {
@@ -17,6 +18,15 @@ pub enum Tier {
 #[async_trait]
 pub trait BrowserSession: Send {
     async fn go(&mut self, req: &FetchRequest) -> Result<FetchedPage, CrawlError>;
+
+    fn is_running(&mut self) -> bool {
+        true
+    }
+
+    /// A guarded request may return the process to the pool after its context is gone.
+    fn guarded_context_disposed(&self) -> bool {
+        false
+    }
 }
 
 #[async_trait]
@@ -83,18 +93,24 @@ impl BrowserPool {
     }
 
     pub fn signature(cfg: &BrowserConfig) -> u64 {
-        let key = format!(
-            "{}:{}:{}:{}:{:?}:{:?}:{}:{}",
+        let mut key = Xxh3::new();
+        (
+            std::mem::discriminant(&cfg.browser_type),
             cfg.headless,
             cfg.viewport_width,
             cfg.viewport_height,
-            cfg.user_agent,
-            cfg.proxy.as_ref().map(|p| &p.server),
-            cfg.user_data_dir,
+            &cfg.user_agent,
+            cfg.proxy
+                .as_ref()
+                .map(|p| (&p.server, &p.username, &p.password)),
+            &cfg.user_data_dir,
             cfg.text_mode,
-            cfg.signed_transport
-        );
-        xxh3_64(key.as_bytes())
+            cfg.signed_transport,
+            cfg.ignore_https_errors,
+            &cfg.extra_args,
+        )
+            .hash(&mut key);
+        key.finish()
     }
 
     // Hold inner while changing the count or transferring a session.
@@ -186,6 +202,7 @@ impl BrowserPool {
                 None
             } else {
                 if self.max_sessions == 1
+                    && req.network_policy.is_none()
                     && let Some(ready) = checkout(&mut inner, req, sig, true)
                 {
                     break (ready, self.occupy());
@@ -236,13 +253,13 @@ impl BrowserPool {
         let mut request = req.clone();
         request.timeout = deadline.saturating_duration_since(tokio::time::Instant::now());
         let page = session.go(&request).await;
-        // Guarded sessions are disposable: no background page, cookies, storage,
-        // or pending authorization survives completion or a failed crawl.
-        if req.network_policy.is_some() {
+        let guarded = req.network_policy.is_some();
+        if guarded && !session.guarded_context_disposed() {
             drop(session);
             drop(activity);
             return page;
         }
+        let session_id = if guarded { None } else { session_id };
         let mut inner = self.inner.lock().await;
         if let Some(key) = &session_id {
             inner.sessions.insert(key.clone(), id);
@@ -306,7 +323,11 @@ fn checkout(
     sig: u64,
     allow_resident: bool,
 ) -> Option<(u64, Box<dyn BrowserSession>, u32, Tier, Option<String>)> {
-    let existing = req.session_id.as_ref().and_then(|session_id| {
+    let requested_session = req
+        .session_id
+        .as_ref()
+        .filter(|_| req.network_policy.is_none());
+    let existing = requested_session.and_then(|session_id| {
         inner
             .sessions
             .get(session_id)
@@ -329,15 +350,18 @@ fn checkout(
     };
     let id = existing.or(reusable).or(resident)?;
     let mut slot = inner.slots.remove(&id)?;
+    if let Some(session_id) = &slot.session_id {
+        inner.sessions.remove(session_id);
+    }
+    if !slot.session.is_running() {
+        return None;
+    }
     slot.hits += 1;
     slot.last = Instant::now();
     if slot.tier != Tier::Permanent && slot.hits >= 3 {
         slot.tier = Tier::Hot;
     }
-    if let Some(session_id) = &slot.session_id {
-        inner.sessions.remove(session_id);
-    }
-    if let Some(session_id) = &req.session_id {
+    if let Some(session_id) = requested_session {
         slot.session_id = Some(session_id.clone());
     }
     Some((id, slot.session, slot.hits, slot.tier, slot.session_id))
