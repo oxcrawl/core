@@ -2044,6 +2044,14 @@ impl HostPace {
         headers: &[(String, String)],
         body: &[u8],
     ) -> Result<(), CrawlError> {
+        if let Some(limiter) = self.robots_regional.get() {
+            let origin = crate::origin(url)?;
+            let remaining = self.observe_response(&origin, status, headers, body);
+            if !remaining.is_zero() {
+                limiter.defer(&origin, remaining, None).await?;
+            }
+            return Ok(());
+        }
         let lease =
             crate::request_signing::current_request_audit().and_then(|audit| audit.signing_lease());
         self.observe_response_and_defer(url, status, headers, body, lease)

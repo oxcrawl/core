@@ -256,6 +256,7 @@ type OriginGate = Arc<tokio::sync::Mutex<Instant>>;
 /// Coordinates in-flight requests and publisher pacing per HTTP origin.
 pub struct HostPace {
     pub(crate) regional: std::sync::OnceLock<Arc<dyn crate::OriginLimiter>>,
+    pub(crate) robots_regional: std::sync::OnceLock<Arc<dyn crate::OriginLimiter>>,
     gates: tokio::sync::Mutex<std::collections::HashMap<String, OriginGate>>,
     pub(crate) inner: std::sync::Mutex<OriginCooldowns>,
 }
@@ -375,6 +376,26 @@ impl HostPace {
             .set(limiter)
             .map_err(|_| "origin limiter already initialized")
     }
+    pub fn set_robots_regional_limiter(
+        &self,
+        limiter: Arc<dyn crate::OriginLimiter>,
+    ) -> Result<(), &'static str> {
+        self.robots_regional
+            .set(limiter)
+            .map_err(|_| "robots origin limiter already initialized")
+    }
+
+    pub fn robots_wire_budget(&self, min_spacing: Duration) -> Option<crate::SharedOriginBudget> {
+        self.robots_regional
+            .get()
+            .map(|limiter| crate::SharedOriginBudget {
+                limiter: limiter.clone(),
+                lease: None,
+                min_spacing,
+            })
+            .or_else(|| self.wire_budget(min_spacing))
+    }
+
     /// Publishes a retained origin-specific cooldown to the regional budget.
     /// Use [`Self::robots_response_and_defer`] when recording a new probe response.
     pub async fn defer_regional(&self, url: &str) -> Result<(), crate::CrawlError> {
@@ -420,6 +441,7 @@ impl HostPace {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             regional: std::sync::OnceLock::new(),
+            robots_regional: std::sync::OnceLock::new(),
             gates: tokio::sync::Mutex::new(std::collections::HashMap::new()),
             inner: std::sync::Mutex::new(OriginCooldowns::default()),
         })
