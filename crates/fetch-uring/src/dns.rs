@@ -42,6 +42,7 @@ pub(crate) fn rand_id() -> std::io::Result<u16> {
     // Avoid lazy TLS-provider CPU discovery/file reads on a DNS ring thread.
     // This is kernel entropy, not file/socket payload I/O; never block or fall back.
     for _ in 0..4 {
+        // SAFETY: The syscall writes at most bytes.len() bytes into the live array.
         let count =
             unsafe { libc::getrandom(bytes.as_mut_ptr().cast(), bytes.len(), libc::GRND_NONBLOCK) };
         if count == bytes.len() as isize {
@@ -102,10 +103,10 @@ impl crawl4rs_core::NameResolver for Authority {
             entry.0 = Instant::now();
             entry.1.clone()
         };
-        if let Ok(cached) = cell.try_lock() {
-            if let Some(result) = cached_result(&cached, port) {
-                return result;
-            }
+        if let Ok(cached) = cell.try_lock()
+            && let Some(result) = cached_result(&cached, port)
+        {
+            return result;
         }
         // Cache readers/coalesced callers must not consume ring-job admission.
         // Their separate, bounded queue still includes its wait in the deadline.

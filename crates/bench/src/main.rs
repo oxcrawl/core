@@ -162,8 +162,7 @@ fn serve_graph(listener: TcpListener, port: u16, pages: usize, delay: std::time:
             .ok();
         std::thread::spawn(move || {
             let mut buf = [0u8; 4096];
-            loop {
-                let Ok(n) = sock.read(&mut buf) else { break };
+            while let Ok(n) = sock.read(&mut buf) {
                 if n == 0 {
                     break;
                 }

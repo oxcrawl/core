@@ -26,10 +26,12 @@ pub(crate) fn convert_markdown(html: &str, base: &str) -> Result<String, String>
     let base_embed = base.to_string();
     let base_table = base.to_string();
     let base_definition = base.to_string();
-    let mut options = Options::default();
-    options.bullet_list_marker = BulletListMarker::Dash;
-    options.ul_bullet_spacing = 1;
-    options.ol_number_spacing = 1;
+    let options = Options {
+        bullet_list_marker: BulletListMarker::Dash,
+        ul_bullet_spacing: 1,
+        ol_number_spacing: 1,
+        ..Default::default()
+    };
     let converter = HtmlToMarkdown::builder()
         .options(options)
         .skip_tags(vec!["title", "style", "noscript"])

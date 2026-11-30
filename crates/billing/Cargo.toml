@@ -6,11 +6,15 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
 crawl4rs-control = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["rt", "time"] }
 tracing = { workspace = true }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["macros"] }
 crawl4rs-control = { workspace = true, features = ["local"] }
 async-trait = { workspace = true }

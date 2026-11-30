@@ -1,4 +1,6 @@
-use crate::config::{CrawlerRunConfig, FetchMode, FetchRequest, MAX_PAGE_REDIRECTS};
+use crate::config::{
+    CrawlerRunConfig, FetchMode, FetchRequest, MAX_BATCH_CONCURRENCY, MAX_PAGE_REDIRECTS,
+};
 use crate::error::{CrawlError, FailureCode};
 use crate::latency::Phase;
 use crate::model::{
@@ -6,18 +8,34 @@ use crate::model::{
     header_value, html_browser_upgrade, html_redirect_location, meta_charset, response_set_cookies,
 };
 use crate::traits::{BuiltinDocumentParser, DocumentParser, HostDelay, HostPace, Pipeline};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 use url::Url;
 
 const RETRY_BACKOFF: Duration = Duration::from_millis(200);
+const MAX_BATCH_DELAY_MS: u64 = 300_000;
 
 struct RedirectRetry {
     request: FetchRequest,
     signals: crate::ContentSignals,
     approval_expires_at: u64,
     redirects: usize,
+}
+
+struct PreviewCandidate {
+    url: String,
+    markdown: String,
+    title: String,
+    prefix: Vec<u8>,
+}
+
+#[derive(Default)]
+struct PageEnrichment {
+    preview: Option<PreviewCandidate>,
+    video_summary: Option<String>,
 }
 
 fn log_batch_retry_skipped(reason: &'static str, wait: Option<Duration>, remaining: Duration) {
@@ -108,20 +126,51 @@ fn deadline_reason(context: &crate::ExecutionContext, budget_ms: u64) -> String 
     reason
 }
 
+fn batch_delay(cfg: &CrawlerRunConfig, index: usize) -> Option<Duration> {
+    if cfg.mean_delay_ms == 0 {
+        return Some(Duration::ZERO);
+    }
+    let jitter = (index as u64)
+        .wrapping_mul(17)
+        .checked_rem(cfg.max_range_ms)
+        .unwrap_or(0);
+    cfg.mean_delay_ms
+        .checked_add(jitter)
+        .filter(|&delay| delay <= MAX_BATCH_DELAY_MS)
+        .map(Duration::from_millis)
+}
+
+async fn run_batch_page(
+    pipeline: Arc<Pipeline>,
+    configs: Arc<[CrawlerRunConfig]>,
+    index: usize,
+    url: Arc<str>,
+) -> CrawlResult {
+    let cfg = crate::config::match_config(&url, &configs);
+    let Some(delay) = batch_delay(cfg, index) else {
+        return CrawlResult::failure_with_code(
+            url.as_ref(),
+            FailureCode::InvalidOptions,
+            format!("batch delay exceeds {MAX_BATCH_DELAY_MS} milliseconds"),
+        );
+    };
+    pipeline.arun_with_delay(&url, cfg, delay).await
+}
+
 impl Pipeline {
     /// Single page. Deep crawl and adaptive crawl sit above this.
     pub async fn arun(&self, url: &str, cfg: &CrawlerRunConfig) -> CrawlResult {
+        self.arun_with_delay(url, cfg, Duration::ZERO).await
+    }
+
+    async fn arun_with_delay(
+        &self,
+        url: &str,
+        cfg: &CrawlerRunConfig,
+        delay: Duration,
+    ) -> CrawlResult {
         if let Err(error) = self.validate_approved_source(url, cfg.content_purpose) {
-            let mut result = CrawlResult::failure("", error.to_string());
-            let mut report = crate::ExecutionReport::default();
-            report.set_failure(error.failure_code());
-            result.execution = Some(report);
-            return result;
-        }
-        let mut cfg = cfg.clone();
-        if self.approved_sources.is_some() || cfg.content_purpose.checks_tdm() {
-            cfg.emit_preview = false;
-            cfg.body_prefix = None;
+            return CrawlResult::failure_with_code("", error.failure_code(), error.to_string());
         }
         let now_ms = || {
             std::time::SystemTime::now()
@@ -129,6 +178,18 @@ impl Pipeline {
                 .unwrap_or_default()
                 .as_millis()
                 .min(u64::MAX as u128) as u64
+        };
+        let entered_at_ms = now_ms();
+        let validation = cfg.validate();
+        let started_at_ms = if !delay.is_zero() && validation.is_ok() {
+            tokio::time::sleep(delay).await;
+            // Approval may have expired while the batch item was waiting.
+            if let Err(error) = self.validate_approved_source(url, cfg.content_purpose) {
+                return CrawlResult::failure_with_code("", error.failure_code(), error.to_string());
+            }
+            now_ms()
+        } else {
+            entered_at_ms
         };
         let context = cfg
             .execution
@@ -138,23 +199,38 @@ impl Pipeline {
             let mut report = context.report.lock().unwrap();
             if report.started_at_ms == 0 {
                 report.requested_mode = format!("{:?}", cfg.fetch_mode).to_ascii_lowercase();
-                report.started_at_ms = now_ms();
+                report.started_at_ms = started_at_ms;
                 report.acquisition = "not_started".into();
                 report.parsing = "not_started".into();
                 report.extraction = "not_started".into();
                 report.delivery = "not_started".into();
             }
         }
-        cfg.execution = Some(context.clone());
-        let remaining = cfg
-            .page_timeout_ms
-            .saturating_sub(now_ms().saturating_sub(context.report.lock().unwrap().started_at_ms));
-        let attempt = if remaining == 0 {
-            None
+        let attempt = if let Err(reason) = validation {
+            context
+                .report
+                .lock()
+                .unwrap()
+                .set_failure(FailureCode::InvalidOptions);
+            Some(CrawlResult::failure(url, reason))
         } else {
-            tokio::time::timeout(Duration::from_millis(remaining), self.arun_inner(url, &cfg))
-                .await
-                .ok()
+            let mut cfg = cfg.clone();
+            if self.approved_sources.is_some() || cfg.content_purpose.checks_tdm() {
+                cfg.emit_preview = false;
+                cfg.body_prefix = None;
+            }
+            cfg.execution = Some(Arc::clone(&context));
+            let started_at_ms = context.report.lock().unwrap().started_at_ms;
+            let remaining = cfg
+                .page_timeout_ms
+                .saturating_sub(now_ms().saturating_sub(started_at_ms));
+            if remaining == 0 {
+                None
+            } else {
+                tokio::time::timeout(Duration::from_millis(remaining), self.arun_inner(url, &cfg))
+                    .await
+                    .ok()
+            }
         };
         let mut result = attempt.unwrap_or_else(|| {
             let mut result =
@@ -207,7 +283,11 @@ impl Pipeline {
                         crate::compliance::verify_approval_expiry(cutoff)
                     })
             {
-                record_failure(&cfg, error.failure_code());
+                context
+                    .report
+                    .lock()
+                    .unwrap()
+                    .set_failure(error.failure_code());
                 result = CrawlResult::failure(url, error.to_string());
             }
             result.response_headers.clear();
@@ -270,35 +350,22 @@ impl Pipeline {
         let started = Instant::now();
         let validation_phase = Phase::start("validation_and_robots");
         if url.len() > 8192 {
+            record_failure(cfg, FailureCode::InvalidUrl);
             return CrawlResult::failure(url, "URL exceeds 8192 bytes");
-        }
-        if let Err(reason) = cfg.validate() {
-            return CrawlResult::failure(url, reason);
-        }
-        if cfg.public_only {
-            let phase = Phase::start("public_dns_validation");
-            let screened = screen_initial_public_url(url, cfg).await;
-            phase.complete(screened.is_ok());
-            if let Err(error) = screened {
-                record_failure(cfg, error.failure_code());
-                return CrawlResult::failure(url, error.to_string());
-            }
         }
         if cfg.c4a_script.is_some() {
             return CrawlResult::failure(url, "c4a_script is not supported; pass js_code");
         }
-        if let Err(reason) =
-            crate::content::check_actions(&cfg.actions, cfg.delay_before_return_html_ms)
-        {
-            return CrawlResult::failure(url, reason);
-        }
         if url.starts_with("file://") {
+            record_failure(cfg, FailureCode::InvalidUrl);
             return CrawlResult::failure(
                 url,
                 "file:// is not a network crawl; submit document bytes to parse instead",
             );
         }
-        if let Some(page) = inline_page(url) {
+        if !cfg.public_only
+            && let Some(page) = inline_page(url)
+        {
             let page = match cfg.content_purpose.check_tdm_document(page, false).await {
                 Ok(page) => page,
                 Err(error) => {
@@ -307,7 +374,14 @@ impl Pipeline {
                 }
             };
             return self
-                .finish(url, cfg, page, started, CacheStatus::Bypassed, None, None)
+                .finish(
+                    url,
+                    cfg,
+                    page,
+                    started,
+                    CacheStatus::Bypassed,
+                    PageEnrichment::default(),
+                )
                 .await;
         }
         let cache_key = crate::public::cache_key(&cfg.cache_scope, url);
@@ -318,42 +392,17 @@ impl Pipeline {
                 return CrawlResult::failure(url, format!("invalid url: {err}"));
             }
         };
-        if cfg
-            .host_rps
-            .is_some_and(|rps| !rps.is_finite() || rps <= 0.0)
-        {
-            return CrawlResult::failure(url, "host_rps must be a finite positive number");
+        if let Err(e) = crate::compliance::validate_network_policy(self, cfg) {
+            record_failure(cfg, e.failure_code());
+            return CrawlResult::failure(url, e.to_string());
         }
-        if !cfg.check_robots_txt && !cfg.lockdown {
-            return CrawlResult::failure(
-                url,
-                "check_robots_txt=false is forbidden for network requests",
-            );
-        }
-        if cfg
-            .headers
-            .iter()
-            .chain(self.browser_config.headers.iter())
-            .any(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
-        {
-            return CrawlResult::failure(
-                url,
-                "set crawler identity through user_agent, not headers",
-            );
-        }
-        if cfg
-            .user_agent
-            .as_deref()
-            .is_some_and(|ua| ua != self.default_user_agent)
-        {
-            return CrawlResult::failure(
-                url,
-                "per-request identity changes are forbidden; configure a stable crawler user agent",
-            );
-        }
-        if !cfg.lockdown {
-            if let Err(e) = crate::validate_network_config(self, cfg) {
-                return CrawlResult::failure(url, e.to_string());
+        if cfg.public_only {
+            let phase = Phase::start("public_dns_validation");
+            let screened = screen_initial_public_url(url, cfg).await;
+            phase.complete(screened.is_ok());
+            if let Err(error) = screened {
+                record_failure(cfg, error.failure_code());
+                return CrawlResult::failure(url, error.to_string());
             }
         }
         for site in self.site_policies.iter().chain(cfg.site_policies.iter()) {
@@ -447,13 +496,18 @@ impl Pipeline {
                                 page.body = crate::content::decode_body_prefix(&page.body,page.header("content-encoding").unwrap_or(""))?;
                             }
                             let prefix = page;
-                            let name = prefix.final_url.clone();
-                            let proof = prefix.body.clone();
+                            let url = prefix.final_url.clone();
+                            let prefix_bytes = prefix.body.clone();
                             let (html, _) = decode_page(&prefix);
                             let processed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(||processor.process(&page_with_text(&prefix,&html), &config))).ok()?;
                             let markdown: String = processed.markdown.raw.chars().take(8000).collect();
                             let title: String = processed.metadata.get("title").cloned().unwrap_or_default().chars().take(1024).collect();
-                            (!markdown.trim().is_empty()).then_some((name,markdown,title,proof))
+                            (!markdown.trim().is_empty()).then_some(PreviewCandidate {
+                                url,
+                                markdown,
+                                title,
+                                prefix: prefix_bytes,
+                            })
                         }).await.flatten()
                     };
                     let (result, preview) = tokio::join!(&mut fetch, parse);
@@ -512,8 +566,10 @@ impl Pipeline {
                     page,
                     started,
                     CacheStatus::Miss,
-                    candidate,
-                    video_summary,
+                    PageEnrichment {
+                        preview: candidate,
+                        video_summary,
+                    },
                 )
                 .await
             }
@@ -537,15 +593,26 @@ impl Pipeline {
         }
     }
 
+    /// Returns single-page results in input order, using the per-URL
+    /// configurations in `cfg.configs` when present.
+    ///
+    /// # Panics
+    ///
+    /// Panics if polled outside a Tokio runtime.
     pub async fn arun_many(&self, urls: &[String], cfg: &CrawlerRunConfig) -> Vec<CrawlResult> {
         let configs = if cfg.configs.is_empty() {
-            vec![cfg.clone()]
+            std::slice::from_ref(cfg)
         } else {
-            cfg.configs.clone()
+            cfg.configs.as_slice()
         };
-        self.arun_matched(urls, &configs).await
+        self.arun_matched(urls, configs).await
     }
 
+    /// Returns results from [`Self::spawn_matched`] reordered by input index.
+    ///
+    /// # Panics
+    ///
+    /// Panics if polled outside a Tokio runtime.
     pub async fn arun_matched(
         &self,
         urls: &[String],
@@ -558,28 +625,46 @@ impl Pipeline {
                 slotted[idx] = Some(result);
             }
         }
-        let mut out = Vec::with_capacity(urls.len());
-        for (idx, item) in slotted.into_iter().enumerate() {
-            if let Some(result) = item {
-                out.push(result);
-            } else {
-                let url = urls.get(idx).map(String::as_str).unwrap_or("");
-                out.push(CrawlResult::failure(url, "crawl task panicked"));
-            }
-        }
-        out
+        slotted
+            .into_iter()
+            .zip(urls)
+            .map(|(result, url)| {
+                result.unwrap_or_else(|| {
+                    CrawlResult::failure_with_code(
+                        url,
+                        FailureCode::NoPage,
+                        "crawl task returned no page",
+                    )
+                })
+            })
+            .collect()
     }
 
-    /// Fixed worker count. The receiver is bounded, so a slow consumer stalls
-    /// fetch instead of storing every result.
+    /// Starts a bounded batch of single-page crawls and returns indexed results
+    /// in completion order. A slow receiver applies backpressure. Closing it
+    /// cancels pending crawl futures and discards unscheduled URLs.
+    ///
+    /// A configuration list must have 1 to 100 entries with no nested lists. Each input with a
+    /// configured delay over 300 seconds receives an `InvalidOptions` result.
+    /// If a page task panics, its input receives a `NoPage` failure and the
+    /// remaining inputs continue.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called outside a Tokio runtime.
     pub fn spawn_matched(
         &self,
         urls: &[String],
         configs: &[CrawlerRunConfig],
     ) -> mpsc::Receiver<(usize, CrawlResult)> {
+        let config_error = if configs.is_empty() {
+            Some("batch requires a crawl configuration")
+        } else {
+            CrawlerRunConfig::validate_batch_profiles(configs).err()
+        };
         let requested = configs
             .first()
-            .map(|cfg| cfg.semaphore_count.max(1))
+            .map(|cfg| cfg.semaphore_count.clamp(1, MAX_BATCH_CONCURRENCY))
             .unwrap_or(1);
         let slots = requested.min(self.memory.limit().max(1)).max(1);
         // Parsing runs after the memory permit is dropped. Extra workers sit
@@ -590,53 +675,85 @@ impl Pipeline {
         } else {
             slots.saturating_mul(2).min(urls.len())
         };
-        let (out_tx, out_rx) = mpsc::channel(workers.saturating_mul(2).max(1));
-        let jobs: Vec<(usize, String)> = urls.iter().cloned().enumerate().collect();
-        let configs = configs.to_vec();
-        let pipeline = self.clone();
+        let result_buffer = if config_error.is_some() {
+            1
+        } else {
+            workers.saturating_mul(2).max(1)
+        };
+        let (out_tx, out_rx) = mpsc::channel(result_buffer);
+        let jobs: Vec<_> = urls
+            .iter()
+            .map(|url| Arc::<str>::from(url.as_str()))
+            .collect();
+        let configs: Arc<[CrawlerRunConfig]> = if config_error.is_some() {
+            Arc::from([])
+        } else {
+            configs.into()
+        };
+        let pipeline = Arc::new(self.clone());
         let audit = crate::request_signing::current_request_audit();
         tokio::spawn(async move {
-            if workers == 0 {
+            if workers == 0 || out_tx.is_closed() {
                 return;
             }
-            let queue = Arc::new(tokio::sync::Mutex::new(jobs.into_iter()));
-            let mut set = tokio::task::JoinSet::new();
-            for _ in 0..workers {
-                let queue = Arc::clone(&queue);
-                let pipeline = pipeline.clone();
-                let configs = configs.clone();
-                let out_tx = out_tx.clone();
-                let audit = audit.clone();
-                set.spawn(crate::request_signing::inherit_request_audit(
-                    audit,
-                    async move {
-                        loop {
-                            let next = queue.lock().await.next();
-                            let Some((idx, url)) = next else {
-                                break;
-                            };
-                            let cfg = crate::config::match_config(&url, &configs).clone();
-                            if cfg.mean_delay_ms > 0 {
-                                let jitter = if cfg.max_range_ms == 0 {
-                                    0
-                                } else {
-                                    (idx as u64).wrapping_mul(17) % cfg.max_range_ms
-                                };
-                                tokio::time::sleep(std::time::Duration::from_millis(
-                                    cfg.mean_delay_ms + jitter,
-                                ))
-                                .await;
-                            }
-                            let result = pipeline.arun(&url, &cfg).await;
-                            if out_tx.send((idx, result)).await.is_err() {
-                                break;
-                            }
-                        }
-                    },
-                ));
+            if let Some(message) = config_error {
+                for (idx, url) in jobs.into_iter().enumerate() {
+                    let result = CrawlResult::failure_with_code(
+                        url.as_ref(),
+                        FailureCode::InvalidOptions,
+                        message,
+                    );
+                    if out_tx.send((idx, result)).await.is_err() {
+                        break;
+                    }
+                }
+                return;
             }
-            drop(out_tx);
-            while set.join_next().await.is_some() {}
+            let mut jobs = jobs.into_iter().enumerate();
+            let mut set = JoinSet::new();
+            let mut started = HashMap::with_capacity(workers);
+            loop {
+                while set.len() < workers && !out_tx.is_closed() {
+                    let Some((idx, url)) = jobs.next() else {
+                        break;
+                    };
+                    let task = set.spawn(crate::request_signing::inherit_request_audit(
+                        audit.clone(),
+                        run_batch_page(
+                            Arc::clone(&pipeline),
+                            Arc::clone(&configs),
+                            idx,
+                            Arc::clone(&url),
+                        ),
+                    ));
+                    started.insert(task.id(), (idx, url));
+                }
+                let joined = tokio::select! {
+                    biased;
+                    _ = out_tx.closed() => break,
+                    joined = set.join_next_with_id() => joined,
+                };
+                let Some(joined) = joined else {
+                    break;
+                };
+                let (id, result) = match joined {
+                    Ok((id, result)) => (id, Ok(result)),
+                    Err(error) => (error.id(), Err(error)),
+                };
+                let (idx, url) = started.remove(&id).expect("tracked batch page");
+                let result = result.unwrap_or_else(|error| {
+                    tracing::warn!(%id, panicked = error.is_panic(), "batch crawl task failed");
+                    CrawlResult::failure_with_code(
+                        url.as_ref(),
+                        FailureCode::NoPage,
+                        "crawl task failed",
+                    )
+                });
+                if out_tx.send((idx, result)).await.is_err() {
+                    break;
+                }
+            }
+            set.shutdown().await;
         });
         out_rx
     }
@@ -812,19 +929,7 @@ impl Pipeline {
 
     async fn status_retry_wait(&self, host: &str, response: &FetchedPage) -> Duration {
         let response_host = host_of(&response.final_url);
-        let gates = self.host_pace.gates.lock().await;
-        [host, response_host.as_str()]
-            .into_iter()
-            .map(|origin| {
-                let spacing = gates
-                    .get(origin)
-                    .and_then(|gate| gate.try_lock().ok())
-                    .map(|ready| ready.saturating_duration_since(Instant::now()))
-                    .unwrap_or_default();
-                spacing.max(self.host_pace.remaining(origin))
-            })
-            .max()
-            .unwrap_or_default()
+        self.host_pace.scheduled_wait([host, &response_host]).await
     }
 
     pub async fn fetch_network(
@@ -838,6 +943,7 @@ impl Pipeline {
                 "approved source mode permits only projected page output".into(),
             ));
         }
+        crate::validate_network_config(self, cfg)?;
         let deadline = tokio::time::Instant::now() + cfg.remaining_timeout();
         self.fetch_page_network(url, cfg, proxy, deadline, &mut None)
             .await
@@ -851,8 +957,7 @@ impl Pipeline {
         deadline: tokio::time::Instant,
         redirect_retry: &mut Option<RedirectRetry>,
     ) -> Result<FetchedPage, CrawlError> {
-        cfg.validate().map_err(CrawlError::Other)?;
-        crate::validate_network_config(self, cfg)?;
+        // The caller checked static options. Source approval can expire between attempts.
         self.validate_approved_source(url, cfg.content_purpose)?;
         if self.approved_sources.is_some() && proxy.is_some() {
             return Err(CrawlError::PolicyDenied(
@@ -1025,12 +1130,13 @@ impl Pipeline {
                 }
                 // HTTP dispatch validates each destination before invoking the
                 // fetcher and preserves typed DNS errors for the retry loop.
-                if cfg.public_only && mode == FetchMode::Browser {
-                    if let Err(error) = crate::public::screen_public_url_diagnosed(&next).await {
-                        return Err(
-                            CrawlError::fetch(error.to_string()).diagnosed(error.failure_code())
-                        );
-                    }
+                if cfg.public_only
+                    && mode == FetchMode::Browser
+                    && let Err(error) = crate::public::screen_public_url_diagnosed(&next).await
+                {
+                    return Err(
+                        CrawlError::fetch(error.to_string()).diagnosed(error.failure_code())
+                    );
                 }
                 if self.approved_sources.is_none() {
                     let cookies = response_set_cookies(&page.headers);
@@ -1113,6 +1219,7 @@ impl Pipeline {
         let mut cfg = cfg.clone();
         cfg.fetch_mode = FetchMode::Browser;
         cfg.remove_overlay_elements = true;
+        crate::validate_network_config(self, &cfg)?;
         let mut rendered = self
             .fetch_with_retries(&page.final_url, &cfg)
             .await
@@ -1192,8 +1299,7 @@ impl Pipeline {
         page: FetchedPage,
         started: Instant,
         cache_status: CacheStatus,
-        candidate: Option<(String, String, String, Vec<u8>)>,
-        video_summary: Option<String>,
+        enrichment: PageEnrichment,
     ) -> CrawlResult {
         if let Some(reason) = access_restriction_reason(page.status, &page.headers, &page.body) {
             record_failure(cfg, FailureCode::AccessRestricted);
@@ -1426,22 +1532,23 @@ impl Pipeline {
             && (200..300).contains(&page.status)
             && block_reason(page.status, html.as_bytes()).is_none()
             && access_restriction_reason(page.status, &page.headers, html.as_bytes()).is_none()
+            && let Some(preview) = enrichment.preview
+            && preview.url == page.final_url
+            && page.body.starts_with(&preview.prefix)
+            && let Some(audit) = crate::request_signing::current_request_audit()
+            && audit
+                .preview(preview.markdown, preview.title)
+                .await
+                .is_err()
         {
-            if let Some((name, markdown, title, proof)) = candidate {
-                if name == page.final_url && page.body.starts_with(&proof) {
-                    if let Some(audit) = crate::request_signing::current_request_audit() {
-                        if audit.preview(markdown, title).await.is_err() {
-                            record_failure(cfg, FailureCode::Publication);
-                            return CrawlResult::failure(url, "preview publication failed");
-                        }
-                    }
-                }
-            }
+            record_failure(cfg, FailureCode::Publication);
+            return CrawlResult::failure(url, "preview publication failed");
         }
         let process = Arc::clone(&self.process);
         let cfg_cpu = cfg.clone();
-        let video_summary =
-            video_summary.filter(|_| decision.saving_mode == crate::SavingMode::Full);
+        let video_summary = enrichment
+            .video_summary
+            .filter(|_| decision.saving_mode == crate::SavingMode::Full);
         let has_video_summary = video_summary.is_some();
         let upgrade = recorded_browser_upgrade(cfg);
         let decoding_errors = quality.decoding_errors;
@@ -1551,10 +1658,11 @@ impl Pipeline {
                 .extend(warnings.split(',').map(str::to_owned));
             quality.truncated |= warnings.contains("truncated");
         }
-        if quality.input_format != "feed" && !is_document {
-            if let Some(format) = processed.metadata.get("content_quality.input_format") {
-                quality.input_format = format.clone();
-            }
+        if quality.input_format != "feed"
+            && !is_document
+            && let Some(format) = processed.metadata.get("content_quality.input_format")
+        {
+            quality.input_format = format.clone();
         }
         let requested_region_missing = match upgrade {
             Some(BrowserUpgrade::EmbeddedDocument) => missing_frame_content,
@@ -1893,13 +2001,7 @@ impl HostPace {
         url: &str,
     ) -> Result<tokio::sync::OwnedMutexGuard<Instant>, CrawlError> {
         let key = crate::origin(url)?;
-        let gate = {
-            let mut gates = self.gates.lock().await;
-            gates
-                .entry(key.clone())
-                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(Instant::now())))
-                .clone()
-        };
+        let gate = self.origin_gate(&key).await?;
         let mut guard = gate.lock_owned().await;
         if self.restriction_wait(&key).is_some() {
             return Err(CrawlError::Other(
@@ -1929,13 +2031,62 @@ impl HostPace {
         headers: &[(String, String)],
         body: &[u8],
     ) {
-        let Ok(key) = crate::origin(url) else { return };
-        if access_restriction_reason(status, headers, body).is_some() {
-            self.restrict(&key)
-        } else {
-            self.observe_retry_status(&key, status, headers)
+        if let Ok(origin) = crate::origin(url) {
+            self.observe_response(&origin, status, headers, body);
         }
     }
+
+    /// Records a policy probe response and publishes its origin-specific cooldown.
+    pub async fn robots_response_and_defer(
+        &self,
+        url: &str,
+        status: u16,
+        headers: &[(String, String)],
+        body: &[u8],
+    ) -> Result<(), CrawlError> {
+        if let Some(limiter) = self.robots_regional.get()
+            && let Ok(origin) = crate::origin(url)
+            && crate::page_probe_for_origin(&origin).is_some()
+        {
+            let remaining = self.observe_response(&origin, status, headers, body);
+            if !remaining.is_zero() {
+                limiter.defer(&origin, remaining, None).await?;
+            }
+            return Ok(());
+        }
+        let lease =
+            crate::request_signing::current_request_audit().and_then(|audit| audit.signing_lease());
+        self.observe_response_and_defer(url, status, headers, body, lease)
+            .await
+    }
+
+    pub(crate) async fn observe_response_and_defer(
+        &self,
+        url: &str,
+        status: u16,
+        headers: &[(String, String)],
+        body: &[u8],
+        lease: Option<crate::request_signing::SigningLease>,
+    ) -> Result<(), CrawlError> {
+        let origin = crate::origin(url)?;
+        let remaining = self.observe_response(&origin, status, headers, body);
+        self.defer_observed(&origin, remaining, lease).await
+    }
+
+    fn observe_response(
+        &self,
+        origin: &str,
+        status: u16,
+        headers: &[(String, String)],
+        body: &[u8],
+    ) -> Duration {
+        if access_restriction_reason(status, headers, body).is_some() {
+            self.restrict(origin)
+        } else {
+            self.observe_retry_status(origin, status, headers)
+        }
+    }
+
     pub(crate) fn remaining(&self, host: &str) -> Duration {
         self.cooldown(host).0
     }
@@ -1953,78 +2104,89 @@ impl HostPace {
 
     fn cooldown(&self, host: &str) -> (Duration, bool) {
         let mut guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
-        let Some(pace) = guard.get(host) else {
-            return (Duration::ZERO, false);
-        };
-        let remaining = pace.until.saturating_duration_since(Instant::now());
-        if pace.restricted && remaining.is_zero() {
-            guard.remove(host);
-            return (remaining, false);
+        let now = Instant::now();
+        if guard
+            .origins
+            .get(host)
+            .is_some_and(|pace| pace.restricted && pace.until <= now)
+        {
+            guard.origins.remove(host);
         }
-        (remaining, pace.restricted)
+        guard
+            .active(host, now)
+            .map_or((Duration::ZERO, false), |pace| {
+                (pace.until.saturating_duration_since(now), pace.restricted)
+            })
     }
+
+    pub(crate) fn same_origin_remaining(&self, origin: &str) -> Duration {
+        let guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        let now = Instant::now();
+        guard.origins.get(origin).map_or(Duration::ZERO, |pace| {
+            pace.until.saturating_duration_since(now)
+        })
+    }
+
     pub(crate) fn observe_retry_status(
         &self,
         host: &str,
         status: u16,
         headers: &[(String, String)],
-    ) {
-        if !retryable_http_status(status) {
-            return;
+    ) -> Duration {
+        if retryable_http_status(status) {
+            let delay = retry_after_delay(headers, std::time::SystemTime::now());
+            if matches!(status, 429 | 503) || delay.is_some() {
+                return self.press(host, delay);
+            }
         }
-        let delay = retry_after_delay(headers, std::time::SystemTime::now());
-        if matches!(status, 429 | 503) || delay.is_some() {
-            self.press(host, delay);
-        }
-    }
-    fn press(&self, host: &str, explicit_delay: Option<Duration>) {
-        if host.is_empty() {
-            return;
-        }
-        let mut guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
-        let previous = guard.get(host).map(|pace| pace.delay).unwrap_or_default();
-        let delay = explicit_delay.unwrap_or_else(|| status_backoff(previous));
-        let now = Instant::now();
-        let until = now
-            .checked_add(delay)
-            .unwrap_or_else(|| now + Duration::from_secs(100 * 365 * 86400));
-        if guard
-            .get(host)
-            .is_some_and(|pace| pace.until > now && pace.until >= until)
-        {
-            return;
-        }
-        let restricted = guard
-            .get(host)
-            .is_some_and(|pace| pace.until > now && pace.restricted);
-        guard.insert(
-            host.to_string(),
-            HostDelay {
-                delay,
-                until,
-                restricted,
-            },
-        );
+        self.same_origin_remaining(host)
     }
 
-    /// A challenge or access-denial is a publisher decision, not a transient
-    /// error. Keep the host quiet instead of retrying with another identity,
-    /// browser, or proxy route.
-    pub(crate) fn restrict(&self, host: &str) {
+    fn press(&self, host: &str, explicit_delay: Option<Duration>) -> Duration {
         if host.is_empty() {
-            return;
+            return Duration::ZERO;
         }
         let mut guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
-        let until = Instant::now() + ACCESS_RESTRICTION_COOLDOWN;
-        let until = guard.get(host).map_or(until, |pace| until.max(pace.until));
-        guard.insert(
-            host.to_string(),
-            HostDelay {
-                delay: ACCESS_RESTRICTION_COOLDOWN,
-                until,
-                restricted: true,
-            },
-        );
+        let now = Instant::now();
+        guard
+            .update(host, now, |previous| {
+                let delay = explicit_delay.unwrap_or_else(|| {
+                    let previous = previous.filter(|pace| !pace.restricted || pace.until > now);
+                    status_backoff(previous.map_or(Duration::ZERO, |pace| pace.delay))
+                });
+                let until = now
+                    .checked_add(delay)
+                    .unwrap_or_else(|| now + Duration::from_secs(100 * 365 * 86400));
+                if let Some(pace) = previous.filter(|pace| pace.until > now && pace.until >= until)
+                {
+                    return pace;
+                }
+                HostDelay {
+                    delay,
+                    until,
+                    restricted: previous.is_some_and(|pace| pace.until > now && pace.restricted),
+                }
+            })
+            .saturating_duration_since(now)
+    }
+
+    /// A challenge or access-denial is a publisher decision, not a transient error.
+    pub(crate) fn restrict(&self, host: &str) -> Duration {
+        if host.is_empty() {
+            return Duration::ZERO;
+        }
+        let mut guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        let now = Instant::now();
+        guard
+            .update(host, now, |previous| {
+                let until = now + ACCESS_RESTRICTION_COOLDOWN;
+                HostDelay {
+                    delay: ACCESS_RESTRICTION_COOLDOWN,
+                    until: previous.map_or(until, |pace| until.max(pace.until)),
+                    restricted: true,
+                }
+            })
+            .saturating_duration_since(now)
     }
 
     /// Returns the remaining cooldown without sleeping so the caller can stop
@@ -2039,7 +2201,7 @@ impl HostPace {
             return;
         }
         let mut guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
-        let Some(pace) = guard.get_mut(host) else {
+        let Some(pace) = guard.origins.get_mut(host) else {
             return;
         };
         if pace.until > Instant::now() {
@@ -2047,7 +2209,7 @@ impl HostPace {
         }
         let delay = eased(pace.delay);
         if delay.is_zero() {
-            guard.remove(host);
+            guard.origins.remove(host);
         } else {
             pace.delay = delay;
             pace.until = Instant::now();
@@ -2169,14 +2331,14 @@ fn percent_decode(input: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(value) =
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(value) =
                 u8::from_str_radix(std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or(""), 16)
-            {
-                out.push(value);
-                i += 3;
-                continue;
-            }
+        {
+            out.push(value);
+            i += 3;
+            continue;
         }
         out.push(bytes[i]);
         i += 1;
@@ -2292,6 +2454,138 @@ fn xxhash_fallback(data: &[u8]) -> u64 {
 mod tests {
     use super::*;
     use std::time::UNIX_EPOCH;
+
+    #[tokio::test]
+    async fn cooldown_saturation_preserves_local_waits_and_defers_only_the_responding_origin() {
+        use crate::traits::{MAX_ORIGIN_COOLDOWNS, OriginCooldowns};
+
+        #[derive(Default)]
+        struct Budget(std::sync::Mutex<Vec<(String, Duration)>>);
+
+        #[async_trait::async_trait]
+        impl crate::OriginLimiter for Budget {
+            async fn acquire(
+                &self,
+                _: &str,
+                _: Duration,
+                _: Option<crate::request_signing::SigningLease>,
+            ) -> Result<(), CrawlError> {
+                Ok(())
+            }
+            async fn defer(
+                &self,
+                origin: &str,
+                delay: Duration,
+                _: Option<crate::request_signing::SigningLease>,
+            ) -> Result<(), CrawlError> {
+                self.0.lock().unwrap().push((origin.into(), delay));
+                Ok(())
+            }
+        }
+
+        let pace = HostPace::new();
+        let budget = Arc::new(Budget::default());
+        pace.set_regional_limiter(budget.clone()).unwrap();
+        let resident_until = Instant::now() + Duration::from_secs(60);
+        {
+            let mut store = pace.inner.lock().unwrap();
+            for index in 0..MAX_ORIGIN_COOLDOWNS {
+                store.origins.insert(
+                    format!("https://resident{index}.test"),
+                    HostDelay {
+                        delay: Duration::from_secs(60),
+                        until: resident_until,
+                        restricted: false,
+                    },
+                );
+            }
+        }
+
+        let spill = "https://spill.test";
+        let bucket = OriginCooldowns::overflow_bucket(spill);
+        let related = (0..)
+            .map(|index| format!("https://candidate{index}.test"))
+            .find(|host| OriginCooldowns::overflow_bucket(host) == bucket)
+            .unwrap();
+        pace.robots_response_and_defer(spill, 503, &[("Retry-After".into(), "3600".into())], b"")
+            .await
+            .unwrap();
+        assert!(pace.remaining(&related) > Duration::from_secs(3_590));
+        assert!(pace.remaining("https://resident0.test") <= Duration::from_secs(60));
+        pace.robots_response_and_defer(&related, 200, &[], b"")
+            .await
+            .unwrap();
+        pace.robots_response_and_defer(&related, 503, &[("Retry-After".into(), "2".into())], b"")
+            .await
+            .unwrap();
+        assert!(pace.remaining(&related) > Duration::from_secs(3_590));
+        assert_eq!(
+            budget.0.lock().unwrap().as_slice(),
+            &[
+                (spill.into(), Duration::from_secs(3600)),
+                (related.clone(), Duration::from_secs(2))
+            ]
+        );
+
+        pace.restrict(&related);
+        assert!(pace.restriction_wait(spill).unwrap() > Duration::from_secs(3_590));
+        pace.inner
+            .lock()
+            .unwrap()
+            .origins
+            .get_mut("https://resident0.test")
+            .unwrap()
+            .until = Instant::now();
+        let newcomer = (0..)
+            .map(|index| format!("https://fresh{index}.test"))
+            .find(|host| OriginCooldowns::overflow_bucket(host) != bucket)
+            .unwrap();
+        pace.observe_retry_status(&newcomer, 503, &[("Retry-After".into(), "4".into())]);
+        let store = pace.inner.lock().unwrap();
+        assert_eq!(store.origins.len(), MAX_ORIGIN_COOLDOWNS);
+        assert!(store.origins.contains_key(&newcomer));
+        assert!(!store.origins.contains_key(&related));
+    }
+
+    #[tokio::test]
+    async fn origin_gate_capacity_reclaims_only_idle_slots_with_no_wait() {
+        let pace = HostPace::new();
+        let paced_until = Instant::now() + Duration::from_secs(60);
+        for index in 0..crate::traits::MAX_ORIGIN_GATES - 1 {
+            let origin = format!("https://origin{index}.test");
+            *pace.origin_gate(&origin).await.unwrap().lock().await = paced_until;
+        }
+        let key = "https://active.test";
+        let gate = pace.origin_gate(key).await.unwrap();
+        let held = Arc::clone(&gate).lock_owned().await;
+        drop(gate);
+        let error = pace.robots_slot("https://unseen.test/").await.unwrap_err();
+        assert_eq!(error.failure_code(), FailureCode::OriginBudgetUnavailable);
+
+        let waiting = pace.origin_gate(key).await.unwrap();
+        assert!(waiting.try_lock().is_err());
+        assert!(matches!(
+            pace.origin_gate("https://unseen.test").await,
+            Err(CrawlError::OriginBudgetUnavailable)
+        ));
+        drop(held);
+        assert!(matches!(
+            pace.origin_gate("https://unseen.test").await,
+            Err(CrawlError::OriginBudgetUnavailable)
+        ));
+        drop(waiting);
+
+        assert!(pace.origin_gate("https://unseen.test").await.is_ok());
+        assert_eq!(
+            *pace
+                .origin_gate("https://origin0.test")
+                .await
+                .unwrap()
+                .lock()
+                .await,
+            paced_until
+        );
+    }
 
     #[tokio::test(start_paused = true)]
     async fn regional_mode_removes_only_the_legacy_fixed_gap() {

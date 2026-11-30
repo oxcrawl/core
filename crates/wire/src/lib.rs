@@ -23,6 +23,10 @@ pub struct PageRequest {
 /// tagged-enum buffer does not accept the `u128` timings on a page.
 #[derive(Debug, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "The public protocol type exposes the page by value"
+)]
 pub enum PageResponse {
     Page { document: PageDocument },
     Remote { peer: String },

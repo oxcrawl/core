@@ -61,6 +61,8 @@ pub(crate) fn create_ring(entries: u32, extra: &[u8]) -> io::Result<IoUring> {
 // Fail the process rather than release memory the kernel may still access.
 fn complete(ring: &mut IoUring, entries: &[squeue::Entry]) -> i32 {
     for entry in entries {
+        // SAFETY: Callers keep the SQE data alive until complete drains each
+        // target and linked timeout CQE below.
         if unsafe { ring.submission().push(entry) }.is_err() {
             std::process::abort();
         }
@@ -237,28 +239,28 @@ fn worker(
         let fd = fd as i32;
         if let Ok(wire) = read_request(&mut ring, fd, credentials) {
             let (reply, receive) = mpsc::sync_channel(1);
-            if tx.try_send(RingHttpRequest { wire, reply }).is_ok() {
-                if let Ok(response) = receive.recv_timeout(Duration::from_secs(10)) {
-                    let deadline = Instant::now() + Duration::from_secs(2);
-                    let mut offset = 0;
-                    while offset < response.len() {
-                        let Some(left) = deadline.checked_duration_since(Instant::now()) else {
-                            break;
-                        };
-                        match timed(
-                            &mut ring,
-                            opcode::Send::new(
-                                types::Fd(fd),
-                                response[offset..].as_ptr(),
-                                (response.len() - offset) as u32,
-                            )
-                            .flags(libc::MSG_NOSIGNAL)
-                            .build(),
-                            left,
-                        ) {
-                            Ok(0) | Err(_) => break,
-                            Ok(sent) => offset += sent,
-                        }
+            if tx.try_send(RingHttpRequest { wire, reply }).is_ok()
+                && let Ok(response) = receive.recv_timeout(Duration::from_secs(10))
+            {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                let mut offset = 0;
+                while offset < response.len() {
+                    let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                        break;
+                    };
+                    match timed(
+                        &mut ring,
+                        opcode::Send::new(
+                            types::Fd(fd),
+                            response[offset..].as_ptr(),
+                            (response.len() - offset) as u32,
+                        )
+                        .flags(libc::MSG_NOSIGNAL)
+                        .build(),
+                        left,
+                    ) {
+                        Ok(0) | Err(_) => break,
+                        Ok(sent) => offset += sent,
                     }
                 }
             }
@@ -288,6 +290,7 @@ pub(crate) fn open_listener(
         )
         .build(),
     )?;
+    // SAFETY: The successful Socket CQE transferred a new descriptor to us.
     let listener = unsafe { OwnedFd::from_raw_fd(fd) };
     // Socket configuration only: payloads, bind/listen and completions stay on
     // the ring. Both listener generations need this for bounded hot replacement.

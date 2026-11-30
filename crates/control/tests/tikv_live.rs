@@ -1,10 +1,31 @@
-//! Live TiKV checks. Set `CRAWL4RS_TIKV_PD` (for example `127.0.0.1:2379`).
-//! Without that variable the test returns immediately so CI does not need a cluster.
+//! Regional integration tests run against a disposable loopback TiKV fixture.
+//! Start it with `scripts/test-regional-tikv.sh`. The legacy claim test uses
+//! `CRAWL4RS_TIKV_PD` and skips when that variable is unset.
 
 use crawl4rs_control::{
     CrawlHeader, Frontier, FrontierItem, JobStore, TikvStore, partition_of, partitions,
 };
 use std::collections::HashSet;
+
+// Configure the refill rate before the selected test process starts. Setting
+// process environment from a running harness can race native libraries.
+fn run_with_rate(test_name: &str, rps: &str) -> bool {
+    const CHILD: &str = "OXCRAWL_TEST_TIKV_CHILD";
+    if std::env::var(CHILD).as_deref() == Ok(test_name) {
+        return true;
+    }
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--include-ignored", "--exact", test_name])
+        .env(CHILD, test_name)
+        .env("OXCRAWL_RPS", rps)
+        .status()
+        .unwrap();
+    assert!(
+        status.success(),
+        "TiKV fixture process failed for {test_name}"
+    );
+    false
+}
 
 #[tokio::test]
 #[ignore = "requires isolated local TiKV; uses OXCRAWL_TEST_TIKV_PD"]
@@ -561,7 +582,9 @@ async fn claim_splits_and_one_host_budget_is_shared() {
         return;
     };
     // One token, then a refill only after a second. The store reads this at connect.
-    unsafe { std::env::set_var("CRAWL4RS_RPS", "1") };
+    if !run_with_rate("claim_splits_and_one_host_budget_is_shared", "1") {
+        return;
+    }
     let store = TikvStore::connect(&pd).await.expect("connect pd");
     let store = std::sync::Arc::new(store);
 
@@ -809,7 +832,9 @@ async fn stale_delivery_cannot_publish_renew_or_ack() {
     use crawl4rs_control::with_item_lease;
     let pd = std::env::var("OXCRAWL_TEST_TIKV_PD").expect("isolated PD endpoint");
     assert!(pd.starts_with("127.0.0.1:"), "test requires loopback PD");
-    unsafe { std::env::set_var("OXCRAWL_RPS", "1000") };
+    if !run_with_rate("stale_delivery_cannot_publish_renew_or_ack", "1000") {
+        return;
+    }
     let store = TikvStore::connect(&pd).await.unwrap();
     let id = format!("fence-{}", uuid::Uuid::new_v4());
     store
@@ -1154,8 +1179,12 @@ async fn audit_anchor_claims_fence_publication_and_recover_after_expiry() {
 #[tokio::test]
 #[ignore = "requires isolated local TiKV; uses OXCRAWL_TEST_TIKV_PD"]
 async fn publisher_billing_survives_handoff_and_fences_completion() {
-    // The fixture runner executes these environment-configured tests serially.
-    unsafe { std::env::set_var("OXCRAWL_RPS", "1000") };
+    if !run_with_rate(
+        "publisher_billing_survives_handoff_and_fences_completion",
+        "1000",
+    ) {
+        return;
+    }
     use crawl4rs_control::with_item_lease;
     use crawl4rs_core::publisher_billing::*;
     use crawl4rs_core::request_signing::RequestAuthorization;

@@ -352,6 +352,7 @@ struct Shard {
     id: usize,
     rx: Receiver<Job>,
     wake: RawFd,
+    // Keep the ring ahead of every field holding memory visible to the kernel.
     ring: IoUring,
     conns: Vec<Option<Box<Conn>>>,
     free: Vec<u32>,
@@ -409,12 +410,13 @@ struct ShardWake {
 
 impl ShardWake {
     fn new() -> io::Result<Self> {
-        // SAFETY: eventfd returns a new, exclusively owned descriptor on success.
+        // SAFETY: eventfd accepts scalar flags and an initial counter value.
         let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(Self {
+            // SAFETY: A successful eventfd returned this new, unowned descriptor.
             fd: unsafe { OwnedFd::from_raw_fd(fd) },
             pending: AtomicBool::new(false),
         })
@@ -522,10 +524,24 @@ pub fn default_tls_config() -> Arc<ClientConfig> {
 }
 
 impl UringEngine {
+    /// Starts the HTTP fetch engine with the default TLS configuration.
+    ///
+    /// Waits for each shard to acknowledge ring initialization. Use
+    /// [`Self::start`] when starting from an async runtime.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a shard count outside `1..=64` or if DNS,
+    /// thread creation, or the mandatory ring capabilities cannot initialize.
     pub fn spawn(shards: usize, sqpoll: bool) -> io::Result<Self> {
         Self::spawn_with_tls(shards, sqpoll, default_tls_config())
     }
 
+    /// Starts the engine with a caller-provided rustls client configuration.
+    ///
+    /// # Errors
+    ///
+    /// Has the same startup error conditions as [`Self::spawn`].
     pub fn spawn_with_tls(shards: usize, sqpoll: bool, tls: Arc<ClientConfig>) -> io::Result<Self> {
         if shards == 0 || shards > 64 {
             return Err(io::Error::new(
@@ -577,6 +593,12 @@ impl UringEngine {
         })
     }
 
+    /// Sets the admission limit for fetch and signing transport requests.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `capacity` is outside `1..=4096` or a fetch
+    /// currently holds an admission permit.
     pub fn set_capacity(&mut self, capacity: usize) -> io::Result<()> {
         if capacity == 0 || capacity > 4096 {
             return Err(io::Error::new(
@@ -614,14 +636,31 @@ impl UringEngine {
         &self.capabilities
     }
 
-    /// Initialization runs off the executor; only thread creation, ring setup and
-    /// capability checks happen here, never request or file I/O.
+    /// Starts the engine without waiting for shard initialization on the async executor.
+    ///
+    /// # Errors
+    ///
+    /// Returns the initialization errors from [`Self::spawn`] or an error if
+    /// the startup task fails to join.
+    ///
+    /// # Panics
+    ///
+    /// Panics if polled outside a Tokio runtime.
     pub async fn start(shards: usize, sqpoll: bool) -> io::Result<Self> {
         tokio::task::spawn_blocking(move || Self::spawn(shards, sqpoll))
             .await
             .map_err(|error| io::Error::other(error.to_string()))?
     }
 
+    /// Closes admission, signals the shards, and waits for their teardown.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the teardown task fails to join.
+    ///
+    /// # Panics
+    ///
+    /// Panics if polled outside a Tokio runtime.
     pub async fn shutdown(mut self) -> io::Result<()> {
         self.admission.close();
         self.signing_admission.close();
@@ -975,13 +1014,12 @@ fn shard_main(
 ) {
     // ECS tasks commonly share the same host cpuset. Pinning every task's
     // first shard to host CPU 0 concentrates the fleet on the same cores.
-    if std::env::var("OXCRAWL_PIN_CORES").ok().as_deref() == Some("1") {
-        if let Some(ids) = core_affinity::get_core_ids() {
-            if !ids.is_empty() {
-                let core = ids[id % ids.len()];
-                let _ = core_affinity::set_for_current(core);
-            }
-        }
+    if std::env::var("OXCRAWL_PIN_CORES").ok().as_deref() == Some("1")
+        && let Some(ids) = core_affinity::get_core_ids()
+        && !ids.is_empty()
+    {
+        let core = ids[id % ids.len()];
+        let _ = core_affinity::set_for_current(core);
     }
     let ring = match open_ring(512, sqpoll) {
         Ok(ring) => {
@@ -1031,10 +1069,9 @@ fn shard_main(
         zc_pending: HashMap::new(),
         shutdown_spins: 0,
     };
+    advise_large(&mut shard.buffers);
     shard.provided = setup_buffers(&mut shard);
-    advise_large(shard.buffers.as_mut_ptr(), shard.buffers.len());
     shard.zc_send = setup_send_buffers(&mut shard);
-    advise_large(shard.send_slab.as_mut_ptr(), shard.send_slab.len());
     tracing::info!(
         shard = id,
         sqpoll,
@@ -1126,6 +1163,7 @@ fn shard_main(
     }
     for pooled in shard.pool.values() {
         for item in pooled {
+            // SAFETY: The shard owns each idle descriptor exclusively.
             unsafe { libc::close(item.fd) };
         }
     }
@@ -1146,13 +1184,23 @@ fn enable_napi(ring: &IoUring) {
     }
 }
 
-fn advise_large(ptr: *mut u8, len: usize) {
-    if ptr.is_null() || len < 256 * 1024 {
+fn advise_large(buffer: &mut [u8]) {
+    if buffer.len() < 256 * 1024 {
         return;
     }
+    // SAFETY: The slice bounds the live allocation. These advice operations
+    // may change its backing pages without changing the virtual addresses or bytes.
     unsafe {
-        libc::madvise(ptr as *mut libc::c_void, len, libc::MADV_HUGEPAGE);
-        libc::madvise(ptr as *mut libc::c_void, len, libc::MADV_COLLAPSE);
+        libc::madvise(
+            buffer.as_mut_ptr().cast(),
+            buffer.len(),
+            libc::MADV_HUGEPAGE,
+        );
+        libc::madvise(
+            buffer.as_mut_ptr().cast(),
+            buffer.len(),
+            libc::MADV_COLLAPSE,
+        );
     }
 }
 
@@ -1200,13 +1248,12 @@ fn setup_buffers(shard: &mut Shard) -> bool {
 fn setup_send_buffers(shard: &mut Shard) -> bool {
     shard.send_len = SEND_LEN;
     shard.send_slab = vec![0u8; SEND_BUFS * SEND_LEN];
+    advise_large(&mut shard.send_slab);
     let mut iov = Vec::with_capacity(SEND_BUFS);
-    for i in 0..SEND_BUFS {
+    for buffer in shard.send_slab.as_chunks_mut::<SEND_LEN>().0 {
         iov.push(libc::iovec {
-            iov_base: unsafe {
-                shard.send_slab.as_mut_ptr().add(i * SEND_LEN) as *mut libc::c_void
-            },
-            iov_len: SEND_LEN,
+            iov_base: buffer.as_mut_ptr().cast(),
+            iov_len: buffer.len(),
         });
     }
     // SAFETY: `send_slab` is not resized. It outlives the ring, or it is
@@ -1250,6 +1297,9 @@ fn arm_timeout(shard: &mut Shard) {
 }
 
 fn push_sq(ring: &mut IoUring, entry: &squeue::Entry) -> io::Result<()> {
+    // SAFETY: Call sites build entries from stable shard or boxed connection
+    // storage, or from pointer-free operations. Target CQEs drive release of
+    // connection storage, and registered buffers remain owned by the shard.
     unsafe {
         if ring.submission().push(entry).is_err() {
             ring.submit()?;
@@ -1347,11 +1397,12 @@ fn start_job(shard: &mut Shard, mut job: Job) -> io::Result<()> {
     let mut parser = Http1::for_method(job.prefetch, &job.method, job.identity_body_limit);
     parser.allow_large_pdf = job.allow_large_pdf;
     let host_key = job_pool_key(&job);
-    if job.coalesce && !requires_http1(&job.method, &job.body) {
-        if let Some(slot) = h2_slot(shard, &host_key, &job) {
-            attach_h2(shard, slot, job);
-            return Ok(());
-        }
+    if job.coalesce
+        && !requires_http1(&job.method, &job.body)
+        && let Some(slot) = h2_slot(shard, &host_key, &job)
+    {
+        attach_h2(shard, slot, job);
+        return Ok(());
     }
     let dkey = dial_key(&job.url);
     if let Some(mut pooled) = shard.pool.get_mut(&host_key).and_then(|v| v.pop()) {
@@ -1507,25 +1558,26 @@ fn start_job(shard: &mut Shard, mut job: Job) -> io::Result<()> {
         plain_send: false,
     };
     // Proxy dials the proxy address instead. Rebuild when a proxy is set.
-    if job.proxy.is_some() {
-        if let Some(addr) = job.proxy_addr {
-            unsafe { libc::close(conn.fd) };
-            if conn.alt_fd >= 0 {
-                unsafe { libc::close(conn.alt_fd) };
-                conn.alt_fd = -1;
+    if job.proxy.is_some()
+        && let Some(addr) = job.proxy_addr
+    {
+        // SAFETY: Both dials are owned by this connection and no SQE was armed.
+        unsafe { libc::close(conn.fd) };
+        if conn.alt_fd >= 0 {
+            // SAFETY: This is the unused alternate descriptor from the same dial.
+            unsafe { libc::close(conn.alt_fd) };
+            conn.alt_fd = -1;
+        }
+        match dial(addr) {
+            Ok((fd, sa)) => {
+                conn.fd = fd;
+                conn.sock_addr = Some(sa);
             }
-            match dial(addr) {
-                Ok((fd, sa)) => {
-                    conn.fd = fd;
-                    conn.sock_addr = Some(sa);
+            Err(err) => {
+                if let Some(reply) = conn.reply.take() {
+                    let _ = reply.send(Err(CrawlError::Io(err).diagnosed(FailureCode::Connect)));
                 }
-                Err(err) => {
-                    if let Some(reply) = conn.reply.take() {
-                        let _ =
-                            reply.send(Err(CrawlError::Io(err).diagnosed(FailureCode::Connect)));
-                    }
-                    return Ok(());
-                }
+                return Ok(());
             }
         }
     }
@@ -1584,6 +1636,7 @@ fn nudge_second_dial(shard: &mut Shard) {
             conn.alt_fd = fd;
             conn.alt_addr = Some(sa);
         } else {
+            // SAFETY: The newly opened alternate was never installed or submitted.
             unsafe { libc::close(fd) };
             continue;
         }
@@ -1593,6 +1646,7 @@ fn nudge_second_dial(shard: &mut Shard) {
 
 fn enable_fastopen(fd: RawFd) -> bool {
     let on: libc::c_int = 1;
+    // SAFETY: setsockopt copies exactly one initialized c_int during the call.
     unsafe {
         libc::setsockopt(
             fd,
@@ -1624,6 +1678,7 @@ fn retry_without_tfo(shard: &mut Shard, slot: u32) -> bool {
     conn.tfo = false;
     conn.tfo_retried = true;
     if conn.fd >= 0 {
+        // SAFETY: The primary connect has completed and the shard owns the fd.
         unsafe { libc::close(conn.fd) };
         conn.fd = -1;
     }
@@ -1664,6 +1719,8 @@ fn tune_tcp(fd: RawFd) {
     let one: libc::c_int = 1;
     let lowat: libc::c_int = 16 * 1024;
     let len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: Each option points to initialized bytes of the supplied length
+    // and setsockopt consumes them before returning.
     unsafe {
         // Linux 4.2. connect() picks the ephemeral port, so a crawler opening
         // many sockets does not serialize on the bind hash.
@@ -1696,6 +1753,7 @@ fn tune_tcp(fd: RawFd) {
 
 fn quickack(fd: RawFd) {
     let on: libc::c_int = 1;
+    // SAFETY: setsockopt copies exactly one initialized c_int during the call.
     unsafe {
         libc::setsockopt(
             fd,
@@ -1825,10 +1883,9 @@ fn handle_cqe(shard: &mut Shard, ud: u64, result: i32, flags: u32) {
                 .get(slot as usize)
                 .and_then(|c| c.as_ref())
                 .is_some_and(|conn| conn.generation == generation && conn.phase != Phase::Done))
+        && let Some(id) = buffer_id(flags)
     {
-        if let Some(id) = buffer_id(flags) {
-            recycle_provided(shard, id);
-        }
+        recycle_provided(shard, id);
     }
     let (phase, inflight) = {
         let Some(conn) = shard.conns.get_mut(slot as usize).and_then(|c| c.as_mut()) else {
@@ -1882,6 +1939,7 @@ fn handle_cqe(shard: &mut Shard, ud: u64, result: i32, flags: u32) {
         if phase != Phase::Connect {
             // The other socket already won. Release only the losing descriptor.
             if conn.alt_fd >= 0 {
+                // SAFETY: The late connect CQE completed the owned losing dial.
                 unsafe { libc::close(conn.alt_fd) };
                 conn.alt_fd = -1;
             }
@@ -1893,6 +1951,7 @@ fn handle_cqe(shard: &mut Shard, ud: u64, result: i32, flags: u32) {
             }
             let conn = shard.conns[slot as usize].as_mut().unwrap();
             if op == OP_CONNECT_ALT {
+                // SAFETY: The failure CQE belongs to this alternate descriptor.
                 unsafe { libc::close(conn.alt_fd) };
                 conn.alt_fd = -1;
                 if conn.fd >= 0 {
@@ -1900,6 +1959,7 @@ fn handle_cqe(shard: &mut Shard, ud: u64, result: i32, flags: u32) {
                 }
             } else {
                 if conn.fd >= 0 {
+                    // SAFETY: The failure CQE belongs to this primary descriptor.
                     unsafe { libc::close(conn.fd) };
                     conn.fd = -1;
                 }
@@ -2176,6 +2236,10 @@ fn attach_h2(shard: &mut Shard, slot: u32, mut job: Job) {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Both initial and queued requests supply stream-specific options"
+)]
 fn open_h2_stream(
     conn: &mut Conn,
     url: Url,
@@ -2187,24 +2251,18 @@ fn open_h2_stream(
     allow_large_pdf: bool,
 ) -> Result<(), String> {
     crawl4rs_core::request_signing::check_send_window(&extra).map_err(|e| e.to_string())?;
-    if conn.h2.is_none() {
-        conn.h2 = Some(H2Machine::new());
-    }
-    let bytes = conn
-        .h2
-        .as_mut()
-        .unwrap()
-        .request_bytes(&url, &ua, &extra, identity_body_limit);
-    if let Some(err) = conn.h2.as_ref().unwrap().fatal() {
+    let h2 = conn.h2.get_or_insert_with(H2Machine::new);
+    let bytes = h2.request_bytes(&url, &ua, &extra, identity_body_limit);
+    if let Some(err) = h2.fatal() {
         let err = err.to_string();
         if let Some((reply, _)) = reply {
             let _ = reply.send(Err(CrawlError::fetch(err.clone())));
         }
         return Err(err);
     }
-    let id = conn.h2.as_ref().unwrap().opened_stream();
+    let id = h2.opened_stream();
     if allow_large_pdf {
-        conn.h2.as_mut().unwrap().enable_large_pdf(id);
+        h2.enable_large_pdf(id);
     }
     if let Some((mut reply, deadline)) = reply {
         if let Some(timing) = reply.timing.as_mut() {
@@ -2374,72 +2432,72 @@ fn queue_app(conn: &mut Conn, bytes: &[u8]) -> Result<(), String> {
 
 fn pump_conn(shard: &mut Shard, slot: u32) {
     // TLS wants_write, then wants_read, and plaintext is parsed in place.
-    loop {
-        let Some(conn) = shard.conns[slot as usize].as_mut() else {
-            return;
-        };
-        if conn.phase == Phase::Done {
-            return;
-        }
-        if let Some(tls) = conn.tls.as_mut() {
-            if !conn.ktls && tls.wants_write() && !conn.send_on && conn.out_buf.is_empty() {
-                let mut cipher = Vec::new();
-                if tls.write_tls(&mut cipher).is_err() {
-                    fail(shard, slot, io::Error::other("tls write"));
-                    return;
-                }
-                if !cipher.is_empty() {
-                    conn.out_buf = cipher;
-                    conn.out_off = 0;
-                }
-            }
-        }
-        let send_now = {
-            let conn = shard.conns[slot as usize].as_ref().unwrap();
-            !conn.out_buf.is_empty() && conn.out_off < conn.out_buf.len() && !conn.send_on
-        };
-        if send_now {
-            // The response can already be sitting in the socket while this
-            // ACK or request is queued. Post the recv in the same submit.
-            arm_send_buf(shard, slot);
-        }
-        let flush = {
-            let conn = shard.conns[slot as usize].as_ref().unwrap();
-            conn.finish_after_flush
-                && !conn.send_on
-                && conn.out_off >= conn.out_buf.len()
-                && !conn
-                    .tls
-                    .as_ref()
-                    .is_some_and(|t| !conn.ktls && t.wants_write())
-        };
-        if flush {
-            complete(shard, slot);
+    let Some(conn) = shard.conns[slot as usize].as_mut() else {
+        return;
+    };
+    if conn.phase == Phase::Done {
+        return;
+    }
+    if let Some(tls) = conn.tls.as_mut()
+        && !conn.ktls
+        && tls.wants_write()
+        && !conn.send_on
+        && conn.out_buf.is_empty()
+    {
+        let mut cipher = Vec::new();
+        if tls.write_tls(&mut cipher).is_err() {
+            fail(shard, slot, io::Error::other("tls write"));
             return;
         }
-        let conn = shard.conns[slot as usize].as_mut().unwrap();
-        if conn.finish_after_flush {
-            return;
+        if !cipher.is_empty() {
+            conn.out_buf = cipher;
+            conn.out_off = 0;
         }
-        let need_read = match &conn.phase {
-            Phase::Tls => conn
+    }
+    let send_now = {
+        let conn = shard.conns[slot as usize].as_ref().unwrap();
+        !conn.out_buf.is_empty() && conn.out_off < conn.out_buf.len() && !conn.send_on
+    };
+    if send_now {
+        // The response can already be sitting in the socket while this
+        // ACK or request is queued. Post the recv in the same submit.
+        arm_send_buf(shard, slot);
+    }
+    let flush = {
+        let conn = shard.conns[slot as usize].as_ref().unwrap();
+        conn.finish_after_flush
+            && !conn.send_on
+            && conn.out_off >= conn.out_buf.len()
+            && !conn
                 .tls
                 .as_ref()
-                .is_some_and(|t| t.wants_read() || t.is_handshaking()),
-            Phase::Proxy | Phase::Body => {
-                if let Some(h2) = &conn.h2 {
-                    h2.fatal().is_none()
-                        && (h2.busy() || !conn.h2_live.is_empty() || !conn.h2_queue.is_empty())
-                } else {
-                    !conn.http.done
-                }
-            }
-            _ => false,
-        };
-        if need_read && !conn.recv_on {
-            arm_recv(shard, slot);
-        }
+                .is_some_and(|t| !conn.ktls && t.wants_write())
+    };
+    if flush {
+        complete(shard, slot);
         return;
+    }
+    let conn = shard.conns[slot as usize].as_mut().unwrap();
+    if conn.finish_after_flush {
+        return;
+    }
+    let need_read = match &conn.phase {
+        Phase::Tls => conn
+            .tls
+            .as_ref()
+            .is_some_and(|t| t.wants_read() || t.is_handshaking()),
+        Phase::Proxy | Phase::Body => {
+            if let Some(h2) = &conn.h2 {
+                h2.fatal().is_none()
+                    && (h2.busy() || !conn.h2_live.is_empty() || !conn.h2_queue.is_empty())
+            } else {
+                !conn.http.done
+            }
+        }
+        _ => false,
+    };
+    if need_read && !conn.recv_on {
+        arm_recv(shard, slot);
     }
 }
 
@@ -2465,7 +2523,7 @@ fn arm_send_buf(shard: &mut Shard, slot: u32) {
         let copied =
             shard.conns[slot as usize].as_ref().unwrap().out_buf[off..off + remaining].to_vec();
         shard.send_slab[start..start + remaining].copy_from_slice(&copied);
-        let ptr = unsafe { shard.send_slab.as_ptr().add(start) };
+        let ptr = shard.send_slab[start..].as_ptr();
         let ud = pack(slot, generation, OP_SEND_ZC);
         {
             let conn = shard.conns[slot as usize].as_mut().unwrap();
@@ -2499,7 +2557,7 @@ fn arm_send_buf(shard: &mut Shard, slot: u32) {
     conn.send_ud = ud;
     conn.send_on = true;
     conn.inflight += 1;
-    let ptr = unsafe { conn.out_buf.as_ptr().add(conn.out_off) };
+    let ptr = conn.out_buf[conn.out_off..].as_ptr();
     let len = (conn.out_buf.len() - conn.out_off) as u32;
     let fd = conn.fd;
     let op = opcode::Send::new(types::Fd(fd), ptr, len)
@@ -2624,24 +2682,17 @@ fn on_recv(shard: &mut Shard, slot: u32, n: usize, flags: u32) {
     }
     // TCP_QUICKACK is one-shot. A multishot recv stays armed, so without this
     // the second window of a cleartext body waits out delayed ACK.
-    if let Some(conn) = shard.conns[slot as usize].as_mut() {
-        if conn.fd >= 0 {
-            quickack(conn.fd);
-        }
+    if let Some(conn) = shard.conns[slot as usize].as_mut()
+        && conn.fd >= 0
+    {
+        quickack(conn.fd);
     }
     let bytes = if let Some(id) = buffer_id(flags) {
         let start = id as usize * shard.buf_len;
         let end = start + n.min(shard.buf_len);
         let copied = shard.buffers.get(start..end).unwrap_or(&[]).to_vec();
-        // Return the buffer to the group.
-        if start + shard.buf_len <= shard.buffers.len() {
-            let ptr = unsafe { shard.buffers.as_mut_ptr().add(start) };
-            let op = opcode::ProvideBuffers::new(ptr, shard.buf_len as i32, 1, 1, id)
-                .build()
-                .user_data(pack(u32::MAX, 0, OP_PROVIDE));
-            let _ = push_sq(&mut shard.ring, &op);
-            let _ = shard.ring.submit();
-        }
+        // The received bytes have been copied out. Give this segment back to the ring.
+        recycle_provided(shard, id);
         copied
     } else {
         let Some(conn) = shard.conns[slot as usize].as_mut() else {
@@ -2652,10 +2703,11 @@ fn on_recv(shard: &mut Shard, slot: u32, n: usize, flags: u32) {
     };
     // A multishot recv with IORING_CQE_F_MORE is still armed. Clearing recv_on
     // would post a second recv on the same socket.
-    if buffer_id(flags).is_some() && flags & (1 << 1) == 0 {
-        if let Some(conn) = shard.conns[slot as usize].as_mut() {
-            conn.recv_on = false;
-        }
+    if buffer_id(flags).is_some()
+        && flags & (1 << 1) == 0
+        && let Some(conn) = shard.conns[slot as usize].as_mut()
+    {
+        conn.recv_on = false;
     }
     if shard.conns[slot as usize]
         .as_ref()
@@ -2735,11 +2787,12 @@ fn on_recv(shard: &mut Shard, slot: u32, n: usize, flags: u32) {
             return;
         };
         conn.phase = Phase::Body;
-        if conn.h2.is_none() && !conn.http.parsed {
-            if let Err(err) = begin_request(conn) {
-                fail(shard, slot, io::Error::other(err));
-                return;
-            }
+        if conn.h2.is_none()
+            && !conn.http.parsed
+            && let Err(err) = begin_request(conn)
+        {
+            fail(shard, slot, io::Error::other(err));
+            return;
         }
         dispatch_queued(shard, slot);
     }
@@ -2810,10 +2863,12 @@ fn evict_idle(shard: &mut Shard) {
     shard.pool.retain(|_, pooled| {
         let excess = pooled.len().saturating_sub(idle_keep());
         for item in pooled.drain(..excess) {
+            // SAFETY: This idle descriptor was removed from the owning pool.
             unsafe { libc::close(item.fd) };
         }
         pooled.retain(|item| {
             if now.duration_since(item.idle_since) > IDLE_TTL || remaining == 0 {
+                // SAFETY: The pool owns this descriptor and retain removes it.
                 unsafe { libc::close(item.fd) };
                 false
             } else {
@@ -2868,27 +2923,25 @@ fn accept_plain(shard: &mut Shard, slot: u32, plain: &[u8]) {
         );
         return;
     }
-    if conn.http.parsed && (conn.http.decoded.len() >= 4096 || conn.http.done) {
-        if let Some(sender) = conn.body_prefix.take() {
-            if (200..300).contains(&conn.http.status)
-                && conn.http.headers.iter().any(|(k, v)| {
-                    k.eq_ignore_ascii_case("content-type")
-                        && v.to_ascii_lowercase().contains("text/html")
-                })
-            {
-                let _ = sender.try_send(crawl4rs_core::BodyPrefix {
-                    encoded: conn.http.needs_body_decode(),
-                    page: FetchedPage {
-                        url: conn.url.to_string(),
-                        final_url: conn.url.to_string(),
-                        status: conn.http.status,
-                        headers: conn.http.headers.clone(),
-                        body: conn.http.decoded[..conn.http.decoded.len().min(65536)].to_vec(),
-                        ..FetchedPage::default()
-                    },
-                });
-            }
-        }
+    if conn.http.parsed
+        && (conn.http.decoded.len() >= 4096 || conn.http.done)
+        && let Some(sender) = conn.body_prefix.take()
+        && (200..300).contains(&conn.http.status)
+        && conn.http.headers.iter().any(|(k, v)| {
+            k.eq_ignore_ascii_case("content-type") && v.to_ascii_lowercase().contains("text/html")
+        })
+    {
+        let _ = sender.try_send(crawl4rs_core::BodyPrefix {
+            encoded: conn.http.needs_body_decode(),
+            page: FetchedPage {
+                url: conn.url.to_string(),
+                final_url: conn.url.to_string(),
+                status: conn.http.status,
+                headers: conn.http.headers.clone(),
+                body: conn.http.decoded[..conn.http.decoded.len().min(65536)].to_vec(),
+                ..FetchedPage::default()
+            },
+        });
     }
 
     let done = conn.http.done;
@@ -2928,12 +2981,12 @@ fn settle_h2(shard: &mut Shard, slot: u32, plain: &[u8]) {
             {
                 timing.first_response = Some(Instant::now());
             }
-            if live.body_prefix.is_some() {
-                if let Some(mut prefix) = h2.body_prefix(live.id) {
-                    prefix.page.url = live.url.to_string();
-                    prefix.page.final_url = live.url.to_string();
-                    let _ = live.body_prefix.take().unwrap().try_send(prefix);
-                }
+            if live.body_prefix.is_some()
+                && let Some(mut prefix) = h2.body_prefix(live.id)
+            {
+                prefix.page.url = live.url.to_string();
+                prefix.page.final_url = live.url.to_string();
+                let _ = live.body_prefix.take().unwrap().try_send(prefix);
             }
         }
 
@@ -2943,13 +2996,12 @@ fn settle_h2(shard: &mut Shard, slot: u32, plain: &[u8]) {
         });
         (control, fatal, finished)
     };
-    if !control.is_empty() {
-        if let Some(conn) = shard.conns[slot as usize].as_mut() {
-            if let Err(error) = queue_app(conn, &control) {
-                fail(shard, slot, io::Error::other(error));
-                return;
-            }
-        }
+    if !control.is_empty()
+        && let Some(conn) = shard.conns[slot as usize].as_mut()
+        && let Err(error) = queue_app(conn, &control)
+    {
+        fail(shard, slot, io::Error::other(error));
+        return;
     }
     let mut held = Vec::new();
     for stream in finished {
@@ -3018,20 +3070,14 @@ fn take_h2_reply(
     slot: u32,
     stream: crate::h2::FinishedStream,
 ) -> Option<HeldReply> {
-    let Some((mut live, host)) = ({
-        let Some(conn) = shard.conns[slot as usize].as_mut() else {
-            return None;
-        };
-        let Some(index) = conn.h2_live.iter().position(|live| live.id == stream.id) else {
-            return None;
-        };
+    let (mut live, host) = {
+        let conn = shard.conns[slot as usize].as_mut()?;
+        let index = conn.h2_live.iter().position(|live| live.id == stream.id)?;
         let live = conn.h2_live.swap_remove(index);
         if conn.credited > 0 {
             conn.credited -= 1;
         }
-        Some((live, conn.host_key.clone()))
-    }) else {
-        return None;
+        (live, conn.host_key.clone())
     };
     if let Some(count) = shard.host_inflight.get_mut(&host) {
         *count = count.saturating_sub(1);
@@ -3283,9 +3329,11 @@ fn release(shard: &mut Shard, slot: u32) {
     let host = conn.host_key.clone();
     let leftover = conn.credited;
     if conn.fd >= 0 {
+        // SAFETY: The slot is being released after its target CQEs are drained.
         unsafe { libc::close(conn.fd) };
     }
     if conn.alt_fd >= 0 {
+        // SAFETY: The drained slot also owns the remaining alternate descriptor.
         unsafe { libc::close(conn.alt_fd) };
     }
     if let Some(count) = shard.host_inflight.get_mut(&host) {
@@ -3372,8 +3420,8 @@ fn h2_request_deadline() -> CrawlError {
 
 fn recycle_provided(shard: &mut Shard, id: u16) {
     let start = id as usize * shard.buf_len;
-    if start + shard.buf_len <= shard.buffers.len() {
-        let ptr = unsafe { shard.buffers.as_mut_ptr().add(start) };
+    if let Some(buffer) = shard.buffers.get_mut(start..start + shard.buf_len) {
+        let ptr = buffer.as_mut_ptr();
         let op = opcode::ProvideBuffers::new(ptr, shard.buf_len as i32, 1, 1, id)
             .build()
             .user_data(pack(u32::MAX, 0, OP_PROVIDE));
@@ -3385,14 +3433,13 @@ fn recycle_provided(shard: &mut Shard, id: u16) {
 #[cfg(test)]
 mod fastopen_tests {
     use super::enable_fastopen;
+    use socket2::{Domain, Socket, Type};
+    use std::os::fd::AsRawFd;
 
     #[test]
     fn tcp_fastopen_connect_is_available() {
-        let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
-        assert!(fd >= 0);
-        let ok = enable_fastopen(fd);
-        unsafe { libc::close(fd) };
-        assert!(ok);
+        let socket = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
+        assert!(enable_fastopen(socket.as_raw_fd()));
     }
 }
 

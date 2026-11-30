@@ -583,16 +583,15 @@ impl SigningContext {
             .map(|b| format!("{b:02x}"))
             .collect::<String>();
         let body = std::mem::take(&mut req.body);
-        let (body, body_hash) = crate::run_cpu(move || {
-            let h = hash(&body);
-            (body, h)
-        })
-        .await;
+        let ((body, body_hash), billing) = tokio::join!(
+            crate::run_cpu(move || {
+                let body_hash = hash(&body);
+                (body, body_hash)
+            }),
+            self.audit.billing_for(&req.url, req.signing_resource),
+        );
         req.body = body;
-        let billing = self
-            .audit
-            .billing_for(&req.url, req.signing_resource)
-            .await?;
+        let billing = billing?;
         if let Some(billing) = &billing {
             billing.validate()?;
             req.headers
@@ -957,6 +956,10 @@ pub struct VerifiedRequest {
 /// Public key and identity MUST come from the verifier's trusted configuration, never the request.
 /// `now=None` performs historical cryptographic verification, not a freshness/delivery assertion.
 /// Live callers must additionally atomically consume (trusted identity, nonce) until expires+30.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The public verification interface keeps the signed request and verification inputs explicit"
+)]
 pub fn verify_request(
     method: &str,
     uri: &str,
@@ -1056,10 +1059,10 @@ pub fn verify_request(
     if input != format!("crawl={params}") {
         return Err(error("unexpected signature parameters"));
     }
-    if let Some(now) = now {
-        if created > now.saturating_add(SKEW) || now > expires.saturating_add(SKEW) {
-            return Err(error("stale or future signature"));
-        }
+    if let Some(now) = now
+        && (created > now.saturating_add(SKEW) || now > expires.saturating_add(SKEW))
+    {
+        return Err(error("stale or future signature"));
     }
     if header(headers, "content-digest")? != format!("sha-256=:{}:", hash(body)) {
         return Err(error("content digest mismatch"));

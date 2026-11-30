@@ -22,6 +22,22 @@ pub enum ControlError {
 }
 
 impl ControlError {
+    /// Whether a write with a durable deduplication key can be attempted again.
+    ///
+    /// The retry must check the delivery lease again. An unknown commit may
+    /// already have written the result.
+    pub fn is_fenced_write_retryable(&self) -> bool {
+        match self {
+            #[cfg(feature = "tikv")]
+            Self::TiKvRetryableConflict
+            | Self::TiKvCommitUnknown
+            | Self::TiKvFailure(
+                "tikv_region_error" | "tikv_transport_error" | "tikv_txn_not_found",
+            ) => true,
+            _ => false,
+        }
+    }
+
     pub fn diagnostic_code(&self) -> &'static str {
         match self {
             Self::LeaseMissing => "lease_missing",

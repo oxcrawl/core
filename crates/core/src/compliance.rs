@@ -597,6 +597,7 @@ pub fn prefix_matches(prefix: &str, url: &str) -> bool {
 pub struct NetworkLease {
     pub min_spacing: Duration,
     _guard: OwnedMutexGuard<Instant>,
+    origin: Option<String>,
     pub signals: ContentSignals,
 }
 impl NetworkLease {
@@ -604,6 +605,7 @@ impl NetworkLease {
         Self {
             min_spacing: Duration::ZERO,
             _guard: guard,
+            origin: None,
             signals: ContentSignals::default(),
         }
     }
@@ -616,6 +618,22 @@ pub trait NetworkPolicy: Send + Sync {
     }
     async fn acquire_origin(&self, _url: &str) -> Result<(), CrawlError> {
         Ok(())
+    }
+    /// Uses the spacing captured when this request obtained its policy lease.
+    async fn acquire_origin_for_lease(
+        &self,
+        url: &str,
+        _lease: &NetworkLease,
+    ) -> Result<(), CrawlError> {
+        self.acquire_origin(url).await
+    }
+
+    async fn acquire_document_origin_for_lease(
+        &self,
+        url: &str,
+        lease: &NetworkLease,
+    ) -> Result<(), CrawlError> {
+        self.acquire_origin_for_lease(url, lease).await
     }
     fn after(&self, url: &str, status: u16, headers: &[(String, String)], body: &[u8]);
     async fn after_network(
@@ -651,6 +669,7 @@ impl std::fmt::Debug for SharedNetworkPolicy {
 }
 #[derive(Clone)]
 pub struct CrawlNetworkPolicy {
+    page_probe: Option<(String, String)>,
     lease: Option<crate::request_signing::SigningLease>,
     approval_expires_at: u64,
     pub pipeline: Pipeline,
@@ -658,6 +677,26 @@ pub struct CrawlNetworkPolicy {
 }
 
 impl CrawlNetworkPolicy {
+    async fn acquire_regional(
+        &self,
+        origin: &str,
+        min_spacing: Duration,
+    ) -> Result<(), CrawlError> {
+        let phase = crate::latency::Phase::start("regional_origin_wait");
+        if let Some(limiter) = self.pipeline.host_pace.regional.get() {
+            limiter
+                .acquire_until(
+                    origin,
+                    min_spacing,
+                    self.lease.clone(),
+                    tokio::time::Instant::now() + self.config.remaining_timeout(),
+                )
+                .await?;
+        }
+        phase.complete(true);
+        Ok(())
+    }
+
     async fn wait_for_publisher(&self, origin: &str, earliest: Instant) -> Result<(), CrawlError> {
         let phase = crate::latency::Phase::start("publisher_pacing_wait");
         loop {
@@ -709,15 +748,6 @@ impl NetworkPolicy for CrawlNetworkPolicy {
         validate_network_config(&self.pipeline, &self.config)?;
         self.before_submit(url)?;
         let key = origin(url)?;
-        if self
-            .config
-            .host_rps
-            .is_some_and(|n| !n.is_finite() || n <= 0.0)
-        {
-            return Err(CrawlError::PolicyDenied(
-                "host_rps must be finite and positive".into(),
-            ));
-        }
         if self.config.public_only {
             crate::public::screen_public_url_diagnosed(url).await?;
         }
@@ -727,7 +757,6 @@ impl NetworkPolicy for CrawlNetworkPolicy {
             .iter()
             .chain(self.config.site_policies.iter())
         {
-            origin(&site.url_prefix)?;
             if site.prohibited && prefix_matches(&site.url_prefix, url) {
                 return Err(CrawlError::PolicyDenied(
                     "site policy prohibits automated collection".into(),
@@ -735,19 +764,16 @@ impl NetworkPolicy for CrawlNetworkPolicy {
             }
         }
         let ua = self.config.user_agent_or(&self.pipeline.default_user_agent);
-        if !self
+        let shared = self.pipeline.host_pace.regional.get().is_some();
+        let Some(access) = self
             .pipeline
             .robots
-            .allowed_public(url, ua, self.config.public_only)
+            .access(url, ua, self.config.public_only, !shared)
             .await?
-        {
+        else {
             return Err(CrawlError::RobotsDenied(url.into()));
-        }
-        let signals = self
-            .pipeline
-            .robots
-            .signals_public(url, ua, self.config.public_only)
-            .await?;
+        };
+        let signals = access.signals;
         if !signals.permits(self.config.content_purpose) {
             return Err(CrawlError::PolicyDenied(
                 "content purpose denied by Content-Signal".into(),
@@ -776,23 +802,11 @@ impl NetworkPolicy for CrawlNetworkPolicy {
                 "content purpose denied by origin TDM reservation".into(),
             ));
         }
-        let shared = self.pipeline.host_pace.regional.get().is_some();
-        let robots_interval = self.pipeline.robots.min_interval(url, ua).await;
-        let robots_delay = if shared {
-            Duration::ZERO
-        } else {
-            self.pipeline.robots.pace(url, ua).await
-        };
-        let robots_ready = Instant::now().checked_add(robots_delay).ok_or_else(|| {
+        let robots_interval = access.min_interval;
+        let robots_ready = access.ready_at.ok_or_else(|| {
             CrawlError::PolicyDenied("publisher interval exceeds supported clock range".into())
         })?;
-        let gate = {
-            let mut gates = self.pipeline.host_pace.gates.lock().await;
-            gates
-                .entry(key.clone())
-                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(Instant::now())))
-                .clone()
-        };
+        let gate = self.pipeline.host_pace.origin_gate(&key).await?;
         let lock_phase = crate::latency::Phase::start("origin_lock_wait");
         let mut guard = gate.lock_owned().await;
         lock_phase.complete(true);
@@ -827,44 +841,62 @@ impl NetworkPolicy for CrawlNetworkPolicy {
         Ok(NetworkLease {
             min_spacing: robots_interval.max(interval),
             _guard: guard,
+            origin: Some(key),
             signals,
         })
     }
     async fn acquire_origin(&self, url: &str) -> Result<(), CrawlError> {
-        let phase = crate::latency::Phase::start("regional_origin_wait");
-        if let Some(limiter) = self.pipeline.host_pace.regional.get() {
-            let origin = origin(url)?;
-            let spacing = self
-                .pipeline
-                .robots
-                .min_interval(
-                    url,
-                    self.config.user_agent_or(&self.pipeline.default_user_agent),
-                )
-                .await;
-            let configured_spacing = self
-                .config
-                .host_rps
-                .map_or(Ok(Duration::ZERO), request_spacing)?;
-            let approved_spacing = self
-                .pipeline
-                .approved_sources
-                .as_ref()
-                .map_or(Duration::ZERO, |sources| {
-                    sources.origin_min_interval(&origin)
-                });
-            limiter
-                .acquire_until(
-                    &origin,
-                    spacing.max(configured_spacing).max(approved_spacing),
-                    self.lease.clone(),
-                    tokio::time::Instant::now() + self.config.remaining_timeout(),
-                )
-                .await?;
+        if self.pipeline.host_pace.regional.get().is_none() {
+            return Ok(());
         }
-        phase.complete(true);
-        Ok(())
+        let key = origin(url)?;
+        let spacing = self
+            .pipeline
+            .robots
+            .min_interval_public(
+                url,
+                self.config.user_agent_or(&self.pipeline.default_user_agent),
+                self.config.public_only,
+            )
+            .await;
+        let configured = self
+            .config
+            .host_rps
+            .map_or(Ok(Duration::ZERO), request_spacing)?;
+        let approved = self
+            .pipeline
+            .approved_sources
+            .as_ref()
+            .map_or(Duration::ZERO, |sources| sources.origin_min_interval(&key));
+        self.acquire_regional(&key, spacing.max(configured).max(approved))
+            .await
     }
+
+    async fn acquire_origin_for_lease(
+        &self,
+        url: &str,
+        lease: &NetworkLease,
+    ) -> Result<(), CrawlError> {
+        let key = origin(url)?;
+        if lease.origin.as_deref() != Some(key.as_str()) {
+            return Err(CrawlError::PolicyDenied(
+                "network lease belongs to another origin".into(),
+            ));
+        }
+        self.acquire_regional(&key, lease.min_spacing).await
+    }
+    async fn acquire_document_origin_for_lease(
+        &self,
+        url: &str,
+        lease: &NetworkLease,
+    ) -> Result<(), CrawlError> {
+        crate::with_page_probe(
+            self.page_probe.clone(),
+            self.acquire_origin_for_lease(url, lease),
+        )
+        .await
+    }
+
     async fn after_network(
         &self,
         url: &str,
@@ -872,10 +904,9 @@ impl NetworkPolicy for CrawlNetworkPolicy {
         headers: &[(String, String)],
         body: &[u8],
     ) -> Result<(), CrawlError> {
-        self.after(url, status, headers, body);
         self.pipeline
             .host_pace
-            .defer_regional_lease(url, self.lease.clone())
+            .observe_response_and_defer(url, status, headers, body, self.lease.clone())
             .await
     }
     fn response_allowed(&self, headers: &[(String, String)]) -> bool {
@@ -891,19 +922,22 @@ impl NetworkPolicy for CrawlNetworkPolicy {
                 || !signals.saving.is_some_and(|m| m < self.config.saving_mode))
     }
     fn after(&self, url: &str, status: u16, headers: &[(String, String)], body: &[u8]) {
-        let Ok(key) = origin(url) else { return };
-        if crate::access_restriction_reason(status, headers, body).is_some() {
-            self.pipeline.host_pace.restrict(&key);
-        } else {
-            self.pipeline
-                .host_pace
-                .observe_retry_status(&key, status, headers);
-        }
+        self.pipeline
+            .host_pace
+            .robots_response(url, status, headers, body);
     }
 }
 fn request_spacing(rps: f64) -> Result<Duration, CrawlError> {
-    Duration::try_from_secs_f64(1.0 / rps.min(1.0))
-        .map_err(|_| CrawlError::PolicyDenied("request interval exceeds supported duration".into()))
+    if !rps.is_finite() || rps <= 0.0 {
+        return Err(
+            CrawlError::Other("host_rps must be a finite positive number".into())
+                .diagnosed(crate::FailureCode::InvalidOptions),
+        );
+    }
+    Duration::try_from_secs_f64(1.0 / rps.min(1.0)).map_err(|_| {
+        CrawlError::Other("request interval exceeds supported duration".into())
+            .diagnosed(crate::FailureCode::InvalidOptions)
+    })
 }
 impl Pipeline {
     /// Stable binding between the trusted policy that admitted a crawl and the
@@ -1064,6 +1098,7 @@ impl Pipeline {
         approval_expires_at: u64,
     ) -> SharedNetworkPolicy {
         SharedNetworkPolicy(Arc::new(CrawlNetworkPolicy {
+            page_probe: crate::origin_budget::current_page_probe(),
             lease: crate::request_signing::current_request_audit().and_then(|a| a.signing_lease()),
             approval_expires_at,
             pipeline: self.clone(),
@@ -1152,11 +1187,35 @@ pub fn restrict_result(result: &mut CrawlResult, decision: PolicyDecision) {
     *result = safe;
 }
 
+/// Checks page options and the pipeline's static network policy before I/O.
+///
+/// # Errors
+///
+/// Returns `InvalidOptions` for invalid page options or an unrepresentable
+/// request rate, or a policy or URL error when network constraints are violated.
 pub fn validate_network_config(
     pipeline: &Pipeline,
     cfg: &CrawlerRunConfig,
 ) -> Result<(), CrawlError> {
-    cfg.validate().map_err(CrawlError::Other)?;
+    cfg.validate().map_err(|message| {
+        CrawlError::Other(message).diagnosed(crate::FailureCode::InvalidOptions)
+    })?;
+    validate_network_policy(pipeline, cfg)
+}
+
+pub(crate) fn validate_network_policy(
+    pipeline: &Pipeline,
+    cfg: &CrawlerRunConfig,
+) -> Result<(), CrawlError> {
+    if let Some(rate) = cfg.host_rps {
+        let spacing = request_spacing(rate)?;
+        if Instant::now().checked_add(spacing).is_none() {
+            return Err(
+                CrawlError::Other("request interval exceeds supported clock range".into())
+                    .diagnosed(crate::FailureCode::InvalidOptions),
+            );
+        }
+    }
     if pipeline.approved_sources.is_some()
         && (!cfg.public_only
             || cfg.effective_fetch_mode() != FetchMode::Http
@@ -1231,7 +1290,9 @@ pub fn validate_network_config(
     {
         let u =
             Url::parse(&site.url_prefix).map_err(|e| CrawlError::PolicyDenied(e.to_string()))?;
-        origin(&site.url_prefix)?;
+        if !matches!(u.scheme(), "http" | "https") || u.host_str().is_none() {
+            return Err(CrawlError::InvalidUrl("expected HTTP(S) origin".into()));
+        }
         if !u.username().is_empty()
             || u.password().is_some()
             || u.query().is_some()

@@ -68,9 +68,9 @@ mod tests {
         async fn fetch(&self, req: FetchRequest) -> Result<FetchedPage, CrawlError> {
             self.0.lock().unwrap().push(req.url.clone());
             let body = if req.url.ends_with("/sitemap.xml") {
-                "<urlset><url><loc>https://example.com/allowed/mapped</loc></url><url><loc>https://example.com/blocked/map</loc></url><url><loc>https://example.org/out</loc></url></urlset>"
+                "<urlset><url><loc>https://example.com/allowed/mapped</loc></url><url><loc>https://example.com/allowed/sitemap/excluded</loc></url><url><loc>https://example.com/blocked/map</loc></url><url><loc>https://example.org/out</loc></url></urlset>"
             } else {
-                "<html><body><h1>Site</h1><p>Test document.</p><a href='/allowed/linked'>Next</a><a href='/blocked/page'>Excluded</a><a href='https://example.org/out'>External</a></body></html>"
+                "<html><body><h1>Site</h1><p>Test document.</p><a href='/allowed/linked'>Next</a><a href='/allowed/excluded'>Excluded by regex</a><a href='/blocked/page'>Excluded</a><a href='https://example.org/out'>External</a></body></html>"
             };
             Ok(FetchedPage {
                 url: req.url.clone(),
@@ -283,6 +283,9 @@ mod tests {
             "crawl",
             "crawl_cap",
             "crawl_depth_zero",
+            "crawl_no_sitemap",
+            "crawl_only_sitemap",
+            "crawl_only_no_sitemap",
             "map",
         ] {
             let dir = tempfile::tempdir().unwrap();
@@ -308,8 +311,19 @@ mod tests {
                     } else {
                         1
                     },
-                    max_pages: if operation == "crawl_cap" { 2 } else { 3 },
+                    max_pages: if operation == "crawl_cap" { 2 } else { 4 },
+                    seed_sitemap: !matches!(
+                        operation,
+                        "crawl_no_sitemap" | "crawl_only_no_sitemap"
+                    ),
+                    sitemap: if matches!(operation, "crawl_only_sitemap" | "crawl_only_no_sitemap")
+                    {
+                        SitemapMode::Only
+                    } else {
+                        SitemapMode::Include
+                    },
                     include_paths: vec!["/allowed.*".into()],
+                    exclude_paths: vec!["/excluded$".into()],
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -375,16 +389,24 @@ mod tests {
                             break;
                         }
                     }
-                    assert_eq!(
-                        service.header(&crawl_id).await.unwrap().unwrap().status,
-                        "done"
-                    );
+                    let header = service.header(&crawl_id).await.unwrap().unwrap();
+                    assert_eq!(header.status, "done");
+                    if let Some((depth, mode)) = match operation {
+                        "crawl_no_sitemap" => Some((1, "skip")),
+                        "crawl_only_no_sitemap" => Some((0, "only")),
+                        _ => None,
+                    } {
+                        let spec: serde_json::Value =
+                            serde_json::from_str(&header.payload_json).unwrap();
+                        assert_eq!(spec["max_depth"], depth);
+                        assert_eq!(spec["sitemap"], mode);
+                    }
                     let pages = service.pages(&crawl_id, 0, 100).await.unwrap();
                     assert_eq!(
                         pages.len(),
                         match operation {
-                            "batch" | "crawl_cap" => 2,
-                            "crawl_depth_zero" => 1,
+                            "batch" | "crawl_cap" | "crawl_no_sitemap" | "crawl_only_sitemap" => 2,
+                            "crawl_depth_zero" | "crawl_only_no_sitemap" => 1,
                             _ => 3,
                         }
                     );
@@ -401,11 +423,9 @@ mod tests {
                 "crawl" => {
                     assert!(hits.contains(&"https://example.com/allowed/mapped".into()));
                     assert!(hits.contains(&"https://example.com/allowed/linked".into()));
-                    assert!(
-                        !hits
-                            .iter()
-                            .any(|url| url.contains("blocked") || url.contains("example.org"))
-                    );
+                    assert!(!hits.iter().any(|url| url.contains("blocked")
+                        || url.contains("excluded")
+                        || url.contains("example.org")));
                 }
                 "crawl_cap" => {
                     assert_eq!(hits.len(), 3, "two documents plus the discovery sitemap");
@@ -417,6 +437,21 @@ mod tests {
                         "depth zero does not discover more pages"
                     );
                 }
+                "crawl_no_sitemap" => {
+                    assert_eq!(
+                        *hits,
+                        ["https://example.com/", "https://example.com/allowed/linked"]
+                    );
+                }
+                "crawl_only_sitemap" => assert_eq!(
+                    *hits,
+                    [
+                        "https://example.com/",
+                        "https://example.com/sitemap.xml",
+                        "https://example.com/allowed/mapped"
+                    ]
+                ),
+                "crawl_only_no_sitemap" => assert_eq!(*hits, ["https://example.com/"]),
                 "map" => {
                     assert_eq!(
                         hits.len(),
@@ -504,6 +539,8 @@ mod tests {
                 CrawlerRunConfig {
                     deep: Some(DeepCrawlConfig {
                         max_pages: 101,
+                        strategy: DeepStrategy::Dfs,
+                        url_patterns: vec!["/docs/*".into()],
                         ..Default::default()
                     }),
                     adaptive: Some(Default::default()),

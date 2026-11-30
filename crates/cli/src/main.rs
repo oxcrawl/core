@@ -8,6 +8,8 @@ use crawl4rs_server::{
     CrawlService, ProcessRole, TenantUsage, WorkerRole, WorkerState, new_replica_id,
     process_role_from_env, serve, serve_health, worker_role_from_env,
 };
+use std::error::Error;
+use std::process::ExitCode;
 use std::sync::Arc;
 
 #[derive(Parser)]
@@ -72,168 +74,193 @@ impl TenantUsage for ForgetUsage {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+enum CommandError {
+    #[error("{0}")]
+    Invalid(String),
+    #[error("{0}")]
+    Usage(String),
+    #[error("{stage}: {source}")]
+    Failed {
+        stage: &'static str,
+        source: Box<dyn Error + Send + Sync>,
+    },
+}
+
+fn failure<E>(stage: &'static str) -> impl FnOnce(E) -> CommandError
+where
+    E: Into<Box<dyn Error + Send + Sync>>,
+{
+    move |source| CommandError::Failed {
+        stage,
+        source: source.into(),
+    }
+}
+
 #[tokio::main]
-async fn main() {
-    let command = Cli::parse().cmd;
-    if matches!(command, Cmd::SourcePolicyFingerprint) {
-        let result = Crawler::idle_for_admission()
-            .map_err(|_| "Invalid approved-source policy configuration")
-            .and_then(|crawler| {
-                crawler
-                    .pipeline()
-                    .approved_policy_fingerprint()
-                    .ok_or("Source policy fingerprint requires OXCRAWL_APPROVED_SOURCES")
-            });
-        match result {
-            Ok(fingerprint) => println!("{fingerprint}"),
-            Err(error) => {
-                eprintln!("{error}");
-                std::process::exit(1);
+async fn main() -> ExitCode {
+    match run(Cli::parse().cmd).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{error}");
+            match error {
+                CommandError::Usage(_) => ExitCode::from(2),
+                _ => ExitCode::FAILURE,
             }
         }
-        return;
     }
-    if let Cmd::ProbeSigningIo = &command {
-        match crawl4rs_server::probe_signing_ingress().await {
-            Ok(()) => println!(
+}
+
+async fn run(command: Cmd) -> Result<(), CommandError> {
+    if matches!(
+        command,
+        Cmd::Serve { .. }
+            | Cmd::Health { .. }
+            | Cmd::ProbeSourcePolicy { .. }
+            | Cmd::NativeS3Credentials
+            | Cmd::SigningBroker { .. }
+    ) {
+        let policy = match std::env::var("OXCRAWL_IO_POLICY") {
+            Ok(value) => value,
+            Err(std::env::VarError::NotPresent) => "strict".into(),
+            Err(_) => {
+                return Err(CommandError::Usage(
+                    "OXCRAWL_IO_POLICY must be strict or migration".into(),
+                ));
+            }
+        };
+        crawl4rs::validate_io_policy(&policy)
+            .map_err(|error| CommandError::Usage(error.to_string()))?;
+        tracing_subscriber::fmt()
+            .with_writer(std::io::stderr)
+            .with_ansi(false)
+            .with_env_filter(
+                tracing_subscriber::EnvFilter::try_from_default_env()
+                    .unwrap_or_else(|_| "warn,crawl4rs_server=info,crawl4rs_core=info".into()),
+            )
+            .init();
+    }
+
+    match command {
+        Cmd::SourcePolicyFingerprint => {
+            let crawler = Crawler::idle_for_admission().map_err(|_| {
+                CommandError::Invalid("Invalid approved-source policy configuration".into())
+            })?;
+            let fingerprint = crawler
+                .pipeline()
+                .approved_policy_fingerprint()
+                .ok_or_else(|| {
+                    CommandError::Invalid(
+                        "Source policy fingerprint requires OXCRAWL_APPROVED_SOURCES".into(),
+                    )
+                })?;
+            println!("{fingerprint}");
+        }
+        Cmd::ProbeSigningIo => {
+            crawl4rs_server::probe_signing_ingress()
+                .await
+                .map_err(failure("signing ingress mandatory capability failure"))?;
+            println!(
                 "{}",
                 serde_json::json!({"scope":"signing ingress io_uring capabilities only", "verified":true, "third_party_io_certified":false})
-            ),
-            Err(error) => {
-                eprintln!("signing ingress mandatory capability failure: {error}");
-                std::process::exit(1);
-            }
+            );
         }
-        return;
-    }
-    if let Cmd::ProbeIo { sqpoll } = &command {
-        crawl4rs::initialize_memory_monitor()
-            .await
-            .expect("memory sampler io_uring probe");
-        let engine = crawl4rs::UringEngine::start(1, *sqpoll)
-            .await
-            .expect("io_uring probe");
-        let role = process_role_from_env().expect("worker process role");
-        let browser_startup_probed =
-            role != ProcessRole::Admit && configured_worker_role(role) != WorkerRole::Http;
-        if browser_startup_probed {
-            crawl4rs::probe_browser_startup().expect("Chromium startup io_uring probe");
-        }
-        crawl4rs_server::probe_worker_ingress(&engine)
-            .await
-            .expect("worker HTTP ingress io_uring probe");
-        let capabilities = engine.capabilities().to_vec();
-        engine.shutdown().await.expect("ring shutdown");
-        println!(
-            "{}",
-            serde_json::json!({"scope": "ring capability probe only", "memory_sampler_ready": true, "memory_sampling_backend": "io_uring", "worker_ingress_roundtrip": true, "browser_startup_probed": browser_startup_probed, "io_policy_scope": "core_owned_io", "third_party_io_certified": false, "capabilities": capabilities, "strict_process_ready": crawl4rs::validate_io_policy("strict").is_ok()})
-        );
-        return;
-    }
-    if let Cmd::ProbeSigning = &command {
-        let engine = Arc::new(
-            crawl4rs::UringEngine::start(1, false)
+        Cmd::ProbeIo { sqpoll } => {
+            let report = probe_io(sqpoll)
                 .await
-                .expect("signer probe ring"),
-        );
-        let result = crawl4rs::probe_configured_signer(engine.clone()).await;
-        Arc::try_unwrap(engine)
-            .ok()
-            .expect("probe released transport")
-            .shutdown()
-            .await
-            .expect("signer probe shutdown");
-        match result {
-            Ok(report) => println!("{report}"),
-            Err(error) => {
-                eprintln!("{error}");
-                std::process::exit(1);
-            }
+                .map_err(failure("I/O capability probe failed"))?;
+            println!("{report}");
         }
-        return;
-    }
-    let io_policy = std::env::var("OXCRAWL_IO_POLICY").unwrap_or_else(|_| "strict".into());
-    if let Err(error) = crawl4rs::validate_io_policy(&io_policy) {
-        eprintln!("{error}");
-        std::process::exit(2);
-    }
-    tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        .with_ansi(false)
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "warn,crawl4rs_server=info,crawl4rs_core=info".into()),
-        )
-        .init();
-    if let Cmd::NativeS3Credentials = command {
-        let result = match crawl4rs::initialize_cpu() {
-            Ok(()) => crawl4rs_server::serve_native_s3_credentials().await,
-            Err(error) => Err(error),
-        };
-        if let Err(error) = result {
-            eprintln!("native S3 credentials service: {error}");
-            std::process::exit(1);
-        }
-        return;
-    }
-    if let Cmd::SigningBroker { bind } = command {
-        crawl4rs::initialize_cpu().expect("signer CPU executor startup");
-        if let Err(error) = crawl4rs_server::serve_signing_broker(bind).await {
-            eprintln!("signing broker startup/service failure: {error}");
-            std::process::exit(1);
-        }
-        return;
-    }
-    let bind = match command {
-        Cmd::Serve { bind } => bind,
-        Cmd::Health { url } => {
-            use crawl4rs::Fetcher;
-            let engine = crawl4rs::UringEngine::start(1, false)
+        Cmd::ProbeSigning => {
+            let engine = Arc::new(
+                crawl4rs::UringEngine::start(1, false)
+                    .await
+                    .map_err(failure("signer probe ring"))?,
+            );
+            let result = crawl4rs::probe_configured_signer(engine.clone()).await;
+            Arc::try_unwrap(engine)
+                .map_err(|_| {
+                    CommandError::Invalid("signer probe still holds its transport".into())
+                })?
+                .shutdown()
                 .await
-                .expect("health ring");
-            let result = engine
-                .fetch(crawl4rs::FetchRequest {
-                    url,
-                    follow_redirects: false,
-                    timeout: std::time::Duration::from_secs(2),
-                    ..Default::default()
-                })
-                .await;
-            engine.shutdown().await.expect("health ring shutdown");
-            std::process::exit(if result.is_ok_and(|page| page.status == 200) {
-                0
-            } else {
-                1
-            });
+                .map_err(failure("signer probe shutdown"))?;
+            let report = result.map_err(|error| CommandError::Invalid(error.to_string()))?;
+            println!("{report}");
         }
+        Cmd::NativeS3Credentials => {
+            crawl4rs::initialize_cpu()
+                .map_err(failure("native S3 credentials CPU executor startup"))?;
+            crawl4rs_server::serve_native_s3_credentials()
+                .await
+                .map_err(failure("native S3 credentials service"))?;
+        }
+        Cmd::SigningBroker { bind } => {
+            crawl4rs::initialize_cpu().map_err(failure("signer CPU executor startup"))?;
+            crawl4rs_server::serve_signing_broker(bind)
+                .await
+                .map_err(failure("signing broker startup/service failure"))?;
+        }
+        Cmd::Health { url } => check_health(url).await?,
         Cmd::ProbeSourcePolicy { address, expected } => {
-            match probe_source_policy(address, expected.as_deref()).await {
-                Ok(fingerprint) => println!(
-                    "{}",
-                    serde_json::json!({"mode": "approved_sources", "fingerprint": fingerprint})
-                ),
-                Err(error) => {
-                    eprintln!("{error}");
-                    std::process::exit(1);
-                }
-            }
-            return;
+            let fingerprint = probe_source_policy(address, expected.as_deref())
+                .await
+                .map_err(|error| CommandError::Invalid(error.into()))?;
+            println!(
+                "{}",
+                serde_json::json!({"mode": "approved_sources", "fingerprint": fingerprint})
+            );
         }
-        Cmd::ProbeIo { .. }
-        | Cmd::ProbeSigning
-        | Cmd::NativeS3Credentials
-        | Cmd::SigningBroker { .. }
-        | Cmd::SourcePolicyFingerprint
-        | Cmd::ProbeSigningIo => unreachable!(),
-    };
-    crawl4rs::initialize_cpu().expect("worker CPU executor startup");
+        Cmd::Serve { bind } => run_worker(bind).await?,
+    }
+    Ok(())
+}
+
+async fn check_health(url: String) -> Result<(), CommandError> {
+    use crawl4rs::Fetcher;
+
+    let engine = crawl4rs::UringEngine::start(1, false)
+        .await
+        .map_err(failure("health ring"))?;
+    let result = engine
+        .fetch(crawl4rs::FetchRequest {
+            url,
+            follow_redirects: false,
+            timeout: std::time::Duration::from_secs(2),
+            ..Default::default()
+        })
+        .await;
+    engine
+        .shutdown()
+        .await
+        .map_err(failure("health ring shutdown"))?;
+    let page = result.map_err(|error| {
+        CommandError::Invalid(format!(
+            "health request failed ({})",
+            error.failure_code().as_str()
+        ))
+    })?;
+    if page.status != 200 {
+        return Err(CommandError::Invalid(format!(
+            "health endpoint returned HTTP {}",
+            page.status
+        )));
+    }
+    Ok(())
+}
+
+async fn run_worker(bind: String) -> Result<(), CommandError> {
     let token = env("INTERNAL_TOKEN").ok().filter(|value| !value.is_empty());
     if token.is_none() && !is_loopback(&bind) {
-        eprintln!("set OXCRAWL_INTERNAL_TOKEN before binding the worker outside localhost");
-        std::process::exit(1);
+        return Err(CommandError::Invalid(
+            "set OXCRAWL_INTERNAL_TOKEN before binding the worker outside localhost".into(),
+        ));
     }
-    let role = process_role_from_env().expect("worker process role");
-    let worker_role = configured_worker_role(role);
+    let role = process_role_from_env().map_err(failure("worker process role"))?;
+    let worker_role = match role {
+        ProcessRole::Admit => WorkerRole::Http,
+        ProcessRole::Fetch => worker_role_from_env().map_err(failure("fetch lane"))?,
+    };
     let standby_variable = match role {
         ProcessRole::Admit => "OXCRAWL_ADMIT_STANDBY",
         ProcessRole::Fetch => "OXCRAWL_FETCH_STANDBY",
@@ -241,98 +268,151 @@ async fn main() {
     let activation = match std::env::var(standby_variable).as_deref() {
         Ok("1") => Some(
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined2())
-                .expect("standby activation signal registration"),
+                .map_err(failure("standby activation signal registration"))?,
         ),
         Ok("0") | Err(std::env::VarError::NotPresent) => None,
         _ => {
-            eprintln!("{standby_variable} must be 0 or 1");
-            std::process::exit(2);
+            return Err(CommandError::Usage(format!(
+                "{standby_variable} must be 0 or 1"
+            )));
         }
     };
     let expected_source_policy = match std::env::var("OXCRAWL_APPROVED_SOURCE_POLICY_FINGERPRINT") {
         Ok(value) if valid_policy_fingerprint(&value) => Some(value),
         Err(std::env::VarError::NotPresent) => None,
         _ => {
-            eprintln!(
-                "OXCRAWL_APPROVED_SOURCE_POLICY_FINGERPRINT requires a lowercase SHA-256 hex digest"
-            );
-            std::process::exit(1);
+            return Err(CommandError::Invalid(
+                "OXCRAWL_APPROVED_SOURCE_POLICY_FINGERPRINT requires a lowercase SHA-256 hex digest".into(),
+            ));
         }
     };
-    let contract =
-        crawl4rs_control::ClusterContract::required_from_env().expect("regional contract");
+    let contract = crawl4rs_control::ClusterContract::required_from_env()
+        .map_err(failure("regional contract"))?;
     let region = contract.region.clone();
+    let allow_unsigned_robots = match env("UNSIGNED_ROBOTS").as_deref() {
+        Ok("1") | Err(std::env::VarError::NotPresent) => true,
+        Ok("0") => false,
+        _ => {
+            return Err(CommandError::Invalid(
+                "OXCRAWL_UNSIGNED_ROBOTS must be 0 or 1".into(),
+            ));
+        }
+    };
+    let unsigned_robots =
+        allow_unsigned_robots && role == ProcessRole::Fetch && expected_source_policy.is_none();
+    let options = Options {
+        require_request_signing: true,
+        local_browser: worker_role == WorkerRole::Browser,
+        ..Default::default()
+    };
     let origin_rate = if role == ProcessRole::Fetch {
-        if env("ORIGIN_BURST").is_ok_and(|burst| burst != "2") {
-            panic!("regional fetch requires shared origin admission (OXCRAWL_ORIGIN_BURST=2)");
+        match env("ORIGIN_BURST").as_deref() {
+            Ok("2") | Err(std::env::VarError::NotPresent) => {}
+            _ => {
+                return Err(CommandError::Invalid(
+                    "regional fetch requires shared origin admission (OXCRAWL_ORIGIN_BURST=2)"
+                        .into(),
+                ));
+            }
         }
         let rate: u32 = env("ORIGIN_RPS_MILLI")
-            .expect("explicit regional origin allocation required")
+            .map_err(failure("explicit regional origin allocation required"))?
             .parse()
-            .expect("origin milli-rps integer");
-        let ceiling = Options::default().per_host_rps.min(1.0);
-        if !ceiling.is_finite() || rate == 0 || f64::from(rate) > ceiling * 1000.0 {
-            panic!("invalid regional origin allocation");
+            .map_err(failure("origin milli-rps integer"))?;
+        let ceiling = options.per_host_rps.min(1.0);
+        if !options.per_host_rps.is_finite() || rate == 0 || f64::from(rate) > ceiling * 1000.0 {
+            return Err(CommandError::Invalid(
+                "invalid regional origin allocation".into(),
+            ));
         }
         Some(rate)
     } else {
         None
     };
+    let anchor_enabled = match env("AUDIT_ANCHOR").as_deref() {
+        Ok("1") => true,
+        Ok("0") | Err(std::env::VarError::NotPresent) => false,
+        _ => {
+            return Err(CommandError::Usage(
+                "OXCRAWL_AUDIT_ANCHOR must be 0 or 1".into(),
+            ));
+        }
+    };
+    crawl4rs::initialize_cpu().map_err(failure("worker CPU executor startup"))?;
     let (crawler, admission_transport) = if role == ProcessRole::Admit {
+        let crawler = Crawler::idle_for_admission().map_err(|_| {
+            CommandError::Invalid("Invalid admission source policy configuration".into())
+        })?;
         let transport = crawl4rs::UringEngine::start(1, false)
             .await
-            .expect("admission ring capabilities");
-        (
-            Crawler::idle_for_admission().expect("admission source policy"),
-            Some(Arc::new(transport)),
-        )
+            .map_err(failure("admission ring capabilities"))?;
+        (crawler, Some(Arc::new(transport)))
     } else {
-        let mut opts = Options::default();
-        opts.require_request_signing = true;
-        opts.local_browser = worker_role == WorkerRole::Browser;
         (
-            Crawler::bootstrap_async(opts).await.expect("bootstrap"),
+            Crawler::bootstrap_async_with_unsigned_robots(options, unsigned_robots)
+                .await
+                .map_err(failure("worker bootstrap"))?,
             None,
         )
     };
     if let Some(expected) = expected_source_policy.as_deref()
         && crawler.pipeline().approved_policy_fingerprint().as_deref() != Some(expected)
     {
-        eprintln!("Worker approved-source policy does not match the reviewed fingerprint");
-        std::process::exit(1);
+        return Err(CommandError::Invalid(
+            "Worker approved-source policy does not match the reviewed fingerprint".into(),
+        ));
     }
     let plane = Plane::open_regional(contract)
         .await
-        .expect("regional control plane");
+        .map_err(failure("regional control plane"))?;
     if let Some(rate) = origin_rate {
         plane
             .jobs
             .validate_origin_budget(rate)
             .await
-            .expect("regional origin allocation");
+            .map_err(failure("regional origin allocation"))?;
         let limiter = crawl4rs_server::RegionalOriginLimiter::new(plane.jobs.clone(), rate)
-            .expect("origin allocation bound");
+            .map_err(failure("origin allocation bound"))?;
         crawler
             .pipeline()
             .host_pace
             .set_regional_limiter(Arc::new(limiter))
-            .expect("origin limiter installation");
-    }
-    if worker_role == WorkerRole::Browser && role != ProcessRole::Admit {
-        if let Err(err) = crawler.warm_browser().await {
-            eprintln!("browser warmup failed: {err}");
-            std::process::exit(1);
+            .map_err(failure("origin limiter installation"))?;
+        if unsigned_robots && crawler.pipeline().approved_sources.is_none() {
+            let limiter =
+                crawl4rs_server::RegionalOriginLimiter::for_robots(plane.jobs.clone(), rate)
+                    .map_err(failure("robots origin allocation bound"))?;
+            crawler
+                .pipeline()
+                .host_pace
+                .set_robots_regional_limiter(Arc::new(limiter))
+                .map_err(failure("robots origin limiter installation"))?;
         }
+    }
+    if worker_role == WorkerRole::Browser {
+        crawler
+            .warm_browser()
+            .await
+            .map_err(failure("browser warmup failed"))?;
     }
     let request_archive = match env("REQUEST_AUDIT_BUCKET") {
         Ok(bucket) => Some(Arc::new(
             crawl4rs_control::S3Blob::from_regional_env(&bucket, &region)
-                .expect("regional request audit archive"),
+                .map_err(failure("regional request audit archive"))?,
         ) as Arc<dyn crawl4rs_control::BlobStore>),
         Err(_) if crawler.signing_key_document().is_some() => {
-            panic!("signed workers require OXCRAWL_REQUEST_AUDIT_BUCKET")
+            return Err(CommandError::Invalid(
+                "signed workers require OXCRAWL_REQUEST_AUDIT_BUCKET".into(),
+            ));
         }
         Err(_) => None,
+    };
+    let anchor_archive = if anchor_enabled {
+        Some(request_archive.clone().ok_or_else(|| {
+            CommandError::Invalid("audit anchor requires regional request archive".into())
+        })?)
+    } else {
+        None
     };
     let auxiliary: Arc<dyn crawl4rs::Fetcher> = match admission_transport {
         Some(transport) => transport,
@@ -355,25 +435,38 @@ async fn main() {
     if let Some(archive) = &request_archive {
         service.set_request_archive(archive.clone());
     }
+    let (trial_peers_env, result_peers) = match role {
+        ProcessRole::Admit => ("TRIAL_FETCH_WAKE_PEERS", false),
+        ProcessRole::Fetch => ("TRIAL_ADMIT_RESULT_PEERS", true),
+    };
+    if let Ok(addresses) = env(trial_peers_env) {
+        service
+            .set_trial_peers(
+                &addresses,
+                token.as_deref().unwrap_or_default(),
+                auxiliary.clone(),
+                result_peers,
+            )
+            .map_err(failure("trial peer configuration"))?;
+    }
+    let replica = new_replica_id();
+    if unsigned_robots {
+        service.enable_trial_robots(replica.clone());
+    }
     let usage = Arc::new(ForgetUsage(plane.ledger));
     service.set_max_age(crawl_max_age());
     service.set_board_token(token.clone());
     let service = Arc::new(service);
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-    tokio::spawn(watch_shutdown(shutdown_tx.clone()));
-    let anchor_archive = match env("AUDIT_ANCHOR").as_deref() {
-        Ok("1") => Some(request_archive.expect("audit anchor requires regional request archive")),
-        Ok("0") | Err(std::env::VarError::NotPresent) => None,
-        _ => panic!("OXCRAWL_AUDIT_ANCHOR must be 0 or 1"),
-    };
+    let signal_watcher = tokio::spawn(watch_shutdown(shutdown_tx.clone()));
     let background = {
         let service = Arc::clone(&service);
         let mut shutdown = shutdown_rx.clone();
         tokio::spawn(async move {
-            if let Some(mut activation) = activation {
-                if !wait_for_activation(activation.recv(), &mut shutdown).await {
-                    return;
-                }
+            if let Some(mut activation) = activation
+                && !wait_for_activation(activation.recv(), &mut shutdown).await
+            {
+                return;
             }
             let anchor = anchor_archive.map(|archive| {
                 crawl4rs_server::spawn_audit_anchor(
@@ -385,37 +478,98 @@ async fn main() {
             });
             match role {
                 ProcessRole::Admit => service.expire_projections(shutdown).await,
-                ProcessRole::Fetch => service.drain_frontier(new_replica_id(), shutdown).await,
+                ProcessRole::Fetch => service.drain_frontier(replica, shutdown).await,
             }
-            if let Some(anchor) = anchor {
-                if let Err(error) = anchor.await {
-                    eprintln!("Audit anchor task failed: {error}");
-                }
+            if let Some(anchor) = anchor
+                && let Err(error) = anchor.await
+            {
+                eprintln!("Audit anchor task failed: {error}");
             }
         })
     };
-    let served = if role == ProcessRole::Fetch {
-        let _token = token;
-        serve_health(&bind, service, shutdown_rx).await
-    } else {
-        let state = WorkerState {
-            service,
-            llm,
-            token,
-            audit_read_token: env("AUDIT_READ_TOKEN").ok(),
-            usage: Some(usage),
-        };
-        serve(&bind, state, shutdown_rx).await
+    let ingress = async {
+        if role == ProcessRole::Fetch {
+            serve_health(&bind, service, shutdown_rx).await
+        } else {
+            let state = WorkerState {
+                service,
+                llm,
+                token,
+                audit_read_token: env("AUDIT_READ_TOKEN").ok(),
+                usage: Some(usage),
+            };
+            serve(&bind, state, shutdown_rx).await
+        }
     };
-    let _ = shutdown_tx.send(true);
-    if let Err(error) = background.await {
-        eprintln!("Worker background task failed: {error}");
+    let result = supervise_worker(ingress, background, &shutdown_tx, role).await;
+    signal_watcher.abort();
+    result
+}
+
+async fn supervise_worker(
+    ingress: impl std::future::Future<Output = std::io::Result<()>>,
+    mut background: tokio::task::JoinHandle<()>,
+    shutdown: &tokio::sync::watch::Sender<bool>,
+    role: ProcessRole,
+) -> Result<(), CommandError> {
+    tokio::pin!(ingress);
+    let (served, background) = tokio::select! {
+        served = &mut ingress => {
+            shutdown.send_replace(true);
+            let background = background.await.map_err(failure("worker background task"));
+            (served, background)
+        }
+        joined = &mut background => {
+            // A worker with no frontier drain or projection expiry must not
+            // continue reporting readiness after its background loop exits.
+            let stopping = shutdown.send_replace(true);
+            let background = joined.map_err(failure("worker background task")).and_then(|()| {
+                if stopping {
+                    Ok(())
+                } else {
+                    Err(CommandError::Invalid("worker background task stopped before shutdown".into()))
+                }
+            });
+            (ingress.await, background)
+        }
+    };
+    let stage = match role {
+        ProcessRole::Admit => "worker",
+        ProcessRole::Fetch => "fetch health",
+    };
+    served.map_err(failure(stage))?;
+    background
+}
+
+async fn probe_io(sqpoll: bool) -> Result<serde_json::Value, String> {
+    let role = process_role_from_env()?;
+    let browser_startup_probed =
+        role == ProcessRole::Fetch && worker_role_from_env()? != WorkerRole::Http;
+    crawl4rs::initialize_memory_monitor()
+        .await
+        .map_err(|error| format!("memory sampler: {error}"))?;
+    if browser_startup_probed {
+        crawl4rs::probe_browser_startup().map_err(|error| format!("Chromium startup: {error}"))?;
     }
-    served.expect(if role == ProcessRole::Fetch {
-        "fetch health"
-    } else {
-        "worker"
-    });
+    let engine = crawl4rs::UringEngine::start(1, sqpoll)
+        .await
+        .map_err(|error| format!("fetch ring: {error}"))?;
+    let ingress = crawl4rs_server::probe_worker_ingress(&engine).await;
+    let capabilities = engine.capabilities().to_vec();
+    let shutdown = engine.shutdown().await;
+    ingress.map_err(|error| format!("worker HTTP ingress: {error}"))?;
+    shutdown.map_err(|error| format!("fetch ring shutdown: {error}"))?;
+    Ok(serde_json::json!({
+        "scope": "ring capability probe only",
+        "memory_sampler_ready": true,
+        "memory_sampling_backend": "io_uring",
+        "worker_ingress_roundtrip": true,
+        "browser_startup_probed": browser_startup_probed,
+        "io_policy_scope": "core_owned_io",
+        "third_party_io_certified": false,
+        "capabilities": capabilities,
+        "strict_process_ready": crawl4rs::validate_io_policy("strict").is_ok(),
+    }))
 }
 
 fn valid_policy_fingerprint(value: &str) -> bool {
@@ -500,8 +654,10 @@ fn crawl_max_age() -> std::time::Duration {
 /// OXCRAWL_* is canonical. The legacy name keeps rolling upgrades and existing
 /// deployments working until operators migrate their environment configuration.
 fn env(suffix: &str) -> Result<String, std::env::VarError> {
-    std::env::var(format!("OXCRAWL_{suffix}"))
-        .or_else(|_| std::env::var(format!("CRAWL4RS_{suffix}")))
+    match std::env::var(format!("OXCRAWL_{suffix}")) {
+        Err(std::env::VarError::NotPresent) => std::env::var(format!("CRAWL4RS_{suffix}")),
+        value => value,
+    }
 }
 
 // A pending shutdown takes precedence over a concurrently delivered activation.
@@ -542,17 +698,48 @@ async fn watch_shutdown(tx: tokio::sync::watch::Sender<bool>) {
     let _ = tx.send(true);
 }
 
-fn configured_worker_role(role: ProcessRole) -> WorkerRole {
-    match role {
-        ProcessRole::Admit => WorkerRole::Http,
-        ProcessRole::Fetch => worker_role_from_env().expect("fetch lane"),
-    }
-}
-
 fn is_loopback(bind: &str) -> bool {
     let host = bind.rsplit_once(':').map(|(host, _)| host).unwrap_or(bind);
     let host = host.trim_matches(['[', ']']);
     matches!(host, "127.0.0.1" | "localhost" | "::1")
+}
+
+#[cfg(test)]
+mod supervision_tests {
+    use super::*;
+    use tokio::sync::watch;
+
+    #[tokio::test]
+    async fn unexpected_background_exit_drains_ingress_and_fails_worker() {
+        let (shutdown, mut stopped) = watch::channel(false);
+        let ingress = async {
+            stopped.wait_for(|value| *value).await.unwrap();
+            Ok(())
+        };
+        let background = tokio::spawn(async {});
+
+        let error = supervise_worker(ingress, background, &shutdown, ProcessRole::Fetch)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("stopped before shutdown"));
+        assert!(*shutdown.borrow());
+    }
+
+    #[tokio::test]
+    async fn ingress_failure_stops_and_joins_the_background_task() {
+        let (shutdown, mut stopped) = watch::channel(false);
+        let background = tokio::spawn(async move {
+            stopped.wait_for(|value| *value).await.unwrap();
+        });
+        let ingress = async { Err(std::io::Error::from(std::io::ErrorKind::AddrInUse)) };
+
+        let error = supervise_worker(ingress, background, &shutdown, ProcessRole::Admit)
+            .await
+            .unwrap_err();
+        let source = error.source().unwrap().downcast_ref::<std::io::Error>();
+        assert_eq!(source.unwrap().kind(), std::io::ErrorKind::AddrInUse);
+        assert!(*shutdown.borrow());
+    }
 }
 
 #[cfg(test)]

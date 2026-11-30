@@ -1,10 +1,13 @@
 use async_trait::async_trait;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeMap;
+use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
 pub(crate) const MAX_PAGE_REDIRECTS: usize = 5;
+pub(crate) const MAX_BATCH_CONCURRENCY: usize = 1024;
+const MAX_BATCH_CONFIGS: usize = 100;
 
 pub fn default_user_agent() -> String {
     // Crawlers must identify themselves truthfully. Operators may override
@@ -30,7 +33,7 @@ fn default_true() -> bool {
     true
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct BrowserConfig {
     /// Internal transport policy, never configurable through request JSON.
     #[serde(skip)]
@@ -54,6 +57,18 @@ pub struct BrowserConfig {
     pub headers: Vec<(String, String)>,
     #[serde(default)]
     pub cookies: Vec<Cookie>,
+}
+
+impl fmt::Debug for BrowserConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BrowserConfig")
+            .field("browser_type", &self.browser_type)
+            .field("headless", &self.headless)
+            .field("viewport", &(self.viewport_width, self.viewport_height))
+            .field("signed_transport", &self.signed_transport)
+            .field("has_proxy", &self.proxy.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for BrowserConfig {
@@ -87,7 +102,7 @@ pub enum BrowserKind {
     Webkit,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct Cookie {
     pub name: String,
     pub value: String,
@@ -99,11 +114,26 @@ pub struct Cookie {
     pub url: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ProxyConfig {
     pub server: String,
     pub username: Option<String>,
     pub password: Option<String>,
+}
+
+impl fmt::Debug for Cookie {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Cookie").finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for ProxyConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProxyConfig")
+            .field("has_username", &self.username.is_some())
+            .field("has_password", &self.password.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -267,8 +297,24 @@ pub struct DeepCrawlConfig {
     pub deduplicate_similar: bool,
     #[serde(default)]
     pub ignore_query: bool,
+    /// Milliseconds between local page fetches or before regional discovery.
+    /// At most 300 seconds.
     #[serde(default)]
     pub delay_ms: u64,
+}
+
+impl DeepCrawlConfig {
+    /// Validates the delay used for local and persisted regional traversals.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the delay exceeds 300 seconds.
+    pub fn checked_delay(delay_ms: u64) -> Result<Duration, &'static str> {
+        if delay_ms > 300_000 {
+            return Err("deep.delay_ms must be <=300000 milliseconds");
+        }
+        Ok(Duration::from_millis(delay_ms))
+    }
 }
 
 fn unbounded_score_threshold(score: &f64) -> bool {
@@ -535,33 +581,24 @@ impl UrlMatcher {
     }
 }
 
+/// Matches a substring when there is no wildcard. A `*` matches any sequence
+/// of characters, with literal prefixes and suffixes anchored to the input.
 pub fn glob_url(pattern: &str, url: &str) -> bool {
-    if pattern == "*" {
-        return true;
-    }
-    let parts: Vec<&str> = pattern.split('*').collect();
-    if parts.len() == 1 {
+    let Some((prefix, tail)) = pattern.split_once('*') else {
         return url.contains(pattern);
-    }
-    let mut rest = url;
-    if !pattern.starts_with('*') {
-        if !rest.starts_with(parts[0]) {
+    };
+    let (middle, suffix) = tail.rsplit_once('*').unwrap_or(("", tail));
+    let Some(mut rest) = url
+        .strip_prefix(prefix)
+        .and_then(|url| url.strip_suffix(suffix))
+    else {
+        return false;
+    };
+    for part in middle.split('*').filter(|part| !part.is_empty()) {
+        let Some(offset) = rest.find(part) else {
             return false;
-        }
-        rest = &rest[parts[0].len()..];
-    }
-    for (i, part) in parts.iter().enumerate() {
-        if part.is_empty() {
-            continue;
-        }
-        if i + 1 == parts.len() && !pattern.ends_with('*') {
-            return rest.ends_with(part);
-        }
-        if let Some(pos) = rest.find(part) {
-            rest = &rest[pos + part.len()..];
-        } else {
-            return false;
-        }
+        };
+        rest = &rest[offset + part.len()..];
     }
     true
 }
@@ -685,7 +722,7 @@ where
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CrawlerRunConfig {
     #[serde(skip)]
@@ -816,6 +853,7 @@ pub struct CrawlerRunConfig {
     pub match_mode: MatchMode,
     #[serde(default)]
     pub c4a_script: Option<String>,
+    /// Per-URL batch profiles. Profiles cannot contain another `configs` list.
     #[serde(default)]
     pub configs: Vec<CrawlerRunConfig>,
     /// Empty keeps the historical URL-only cache key. Public callers set `public` or `priv:{tenant}`.
@@ -873,6 +911,21 @@ pub struct CrawlerRunConfig {
     /// `Some` is the allow-list. An empty list parses nothing.
     #[serde(default)]
     pub parsers: Option<Vec<String>>,
+}
+
+// Debug output is used in diagnostics. Keep arbitrary request contents out
+// of it even when credentials are carried in headers, URLs or scripts.
+impl fmt::Debug for CrawlerRunConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CrawlerRunConfig")
+            .field("fetch_mode", &self.fetch_mode)
+            .field("cache_mode", &self.cache_mode)
+            .field("page_timeout_ms", &self.page_timeout_ms)
+            .field("max_retries", &self.max_retries)
+            .field("public_only", &self.public_only)
+            .field("stream", &self.stream)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for CrawlerRunConfig {
@@ -1019,7 +1072,29 @@ impl CrawlerRunConfig {
     }
 
     /// Shared by API admission, scheduling and direct SDK calls.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first invalid page option or unsupported profile-list shape.
     pub fn validate(&self) -> Result<(), String> {
+        Self::validate_batch_profiles(&self.configs)?;
+        self.validate_page_options()?;
+        self.configs
+            .iter()
+            .try_for_each(Self::validate_page_options)
+    }
+
+    pub(crate) fn validate_batch_profiles(configs: &[Self]) -> Result<(), &'static str> {
+        if configs.len() > MAX_BATCH_CONFIGS {
+            return Err("batch configs must contain <=100 entries");
+        }
+        if configs.iter().any(|config| !config.configs.is_empty()) {
+            return Err("batch configs cannot contain nested configs");
+        }
+        Ok(())
+    }
+
+    fn validate_page_options(&self) -> Result<(), String> {
         self.validate_model_purpose()?;
         if let Some(budget) = &self.billing {
             budget.validate().map_err(|e| e.to_string())?;
@@ -1066,10 +1141,8 @@ impl CrawlerRunConfig {
         if self.page_timeout_ms == 0 || self.page_timeout_ms > 300_000 || self.max_retries > 5 {
             return Err("page_timeout_ms must be 1..=300000 and max_retries must be <=5".into());
         }
-        if self.semaphore_count == 0 || self.semaphore_count > 1024 || self.configs.len() > 100 {
-            return Err(
-                "semaphore_count must be 1..=1024 and configs must contain <=100 entries".into(),
-            );
+        if !(1..=MAX_BATCH_CONCURRENCY).contains(&self.semaphore_count) {
+            return Err("semaphore_count must be 1..=1024".into());
         }
         if self.scroll_delay_ms > 60_000
             || self.virtual_scroll.as_ref().is_some_and(|scroll| {
@@ -1082,22 +1155,19 @@ impl CrawlerRunConfig {
             if deep.max_pages == 0 || deep.max_pages > 100_000 || deep.max_depth > 100 {
                 return Err("deep.max_pages must be 1..=100000 and max_depth <=100".into());
             }
+            DeepCrawlConfig::checked_delay(deep.delay_ms)?;
         }
-        if let Some(adaptive) = &self.adaptive {
-            if adaptive.max_pages == 0
+        if let Some(adaptive) = &self.adaptive
+            && (adaptive.max_pages == 0
                 || adaptive.max_pages > 4096
                 || adaptive.top_k_links > 32
                 || adaptive.query.len() > 8192
                 || !adaptive.confidence_threshold.is_finite()
-                || !adaptive.min_gain.is_finite()
-            {
-                return Err("adaptive limits exceeded or thresholds are not finite".into());
-            }
+                || !adaptive.min_gain.is_finite())
+        {
+            return Err("adaptive limits exceeded or thresholds are not finite".into());
         }
         crate::content::check_actions(&self.actions, self.delay_before_return_html_ms)?;
-        for config in &self.configs {
-            config.validate()?;
-        }
         Ok(())
     }
 
@@ -1216,7 +1286,7 @@ impl CrawlerRunConfig {
 }
 
 /// One HTTP round trip. Redirect following lives above the ring.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct FetchRequest {
     pub body_prefix: Option<tokio::sync::mpsc::Sender<crate::BodyPrefix>>,
     /// Internal regional wire admission, never accepted from request JSON.
@@ -1282,6 +1352,19 @@ pub struct FetchRequest {
     pub public_only: bool,
     pub actions: Vec<PageAction>,
     pub mobile: bool,
+}
+
+impl fmt::Debug for FetchRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FetchRequest")
+            .field("timeout", &self.timeout)
+            .field("header_count", &self.headers.len())
+            .field("body_len", &self.body.len())
+            .field("follow_redirects", &self.follow_redirects)
+            .field("public_only", &self.public_only)
+            .field("signed", &self.signing.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for FetchRequest {
@@ -1480,26 +1563,25 @@ impl FetchRequest {
         if set_cookies.is_empty() || !same_request_host(from, next) {
             return;
         }
-        if self.cookies.is_empty() {
-            if let Some((_, value)) = self
+        if self.cookies.is_empty()
+            && let Some((_, value)) = self
                 .headers
                 .iter()
                 .find(|(name, _)| name.eq_ignore_ascii_case("cookie"))
-            {
-                for part in value.split(';') {
-                    let Some((name, cookie)) = part.trim().split_once('=') else {
-                        continue;
-                    };
-                    let name = name.trim();
-                    if name.is_empty() {
-                        continue;
-                    }
-                    self.cookies.push(Cookie {
-                        name: name.to_string(),
-                        value: cookie.trim().to_string(),
-                        ..Cookie::default()
-                    });
+        {
+            for part in value.split(';') {
+                let Some((name, cookie)) = part.trim().split_once('=') else {
+                    continue;
+                };
+                let name = name.trim();
+                if name.is_empty() {
+                    continue;
                 }
+                self.cookies.push(Cookie {
+                    name: name.to_string(),
+                    value: cookie.trim().to_string(),
+                    ..Cookie::default()
+                });
             }
         }
         for (name, value) in set_cookies {
@@ -1538,6 +1620,12 @@ fn same_request_host(left: &str, right: &str) -> bool {
     }
 }
 
+/// Selects the first matching configuration, then the first without a matcher,
+/// then the first entry.
+///
+/// # Panics
+///
+/// Panics if `configs` is empty.
 pub fn match_config<'a>(url: &str, configs: &'a [CrawlerRunConfig]) -> &'a CrawlerRunConfig {
     configs
         .iter()
@@ -1565,6 +1653,83 @@ fn conditional_header(name: &str) -> bool {
 #[cfg(test)]
 mod crawl_wire_tests {
     use super::*;
+
+    #[test]
+    fn deep_crawl_delay_has_an_inclusive_limit() {
+        let mut config = CrawlerRunConfig {
+            deep: Some(DeepCrawlConfig {
+                delay_ms: 300_000,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(config.validate().is_ok());
+        config.deep.as_mut().unwrap().delay_ms += 1;
+        assert!(config.validate().unwrap_err().contains("deep.delay_ms"));
+    }
+
+    #[test]
+    fn wildcard_matches_honor_literal_boundaries_and_order() {
+        for (pattern, text, expected) in [
+            ("/docs/*", "/docs/rust", true),
+            ("/docs/*", "/guide/docs/rust", false),
+            ("*/docs", "/guide/docs", true),
+            ("*/docs", "/docs/rust", false),
+            ("/po*st", "/post", true),
+            ("/po*st", "/post/guide", false),
+            ("a**b*c", "abc", true),
+            ("a*b*c", "acb", false),
+            ("a*a", "a", false),
+            ("*aa*aa", "aaa", false),
+            ("文*档", "文档", true),
+            ("**", "", true),
+            ("docs", "/guide/docs/rust", true),
+        ] {
+            assert_eq!(glob_url(pattern, text), expected, "{pattern:?} on {text:?}");
+        }
+    }
+
+    #[test]
+    fn request_debug_omits_urls_and_credentials() {
+        const SECRET: &str = "fixture-secret";
+        let cookie = Cookie {
+            value: SECRET.into(),
+            ..Default::default()
+        };
+        let proxy = ProxyConfig {
+            server: format!("http://user:{SECRET}@proxy.example"),
+            username: Some("user".into()),
+            password: Some(SECRET.into()),
+        };
+        let browser = BrowserConfig {
+            proxy: Some(proxy.clone()),
+            headers: vec![("Authorization".into(), SECRET.into())],
+            cookies: vec![cookie.clone()],
+            ..Default::default()
+        };
+        let config = CrawlerRunConfig {
+            headers: browser.headers.clone(),
+            cookies: browser.cookies.clone(),
+            proxies: vec![proxy.clone()],
+            body: Some(SECRET.into()),
+            ..Default::default()
+        };
+        let request = FetchRequest::from_run(
+            &format!("https://example.test/?token={SECRET}"),
+            &config,
+            &browser,
+        );
+        for debug in [
+            format!("{cookie:?}"),
+            format!("{proxy:?}"),
+            format!("{browser:?}"),
+            format!("{config:?}"),
+            format!("{request:?}"),
+        ] {
+            assert!(!debug.contains(SECRET), "credential in {debug}");
+        }
+        assert!(format!("{config:?}").contains("fetch_mode"));
+    }
 
     #[test]
     fn default_and_finite_crawl_thresholds_round_trip_json() {

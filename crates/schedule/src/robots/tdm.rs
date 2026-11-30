@@ -144,14 +144,12 @@ impl RobotsCache {
             {
                 return Err(SITE_DENIED);
             }
-            if !self
-                .allowed_public(&url, ua, public_only)
+            let access = self
+                .access(&url, ua, public_only, false)
                 .await
                 .map_err(|_| "TDM policy robots verification unavailable")?
-            {
-                return Err("robots.txt disallows retrieving the TDM policy");
-            }
-            let spacing = self.min_interval(&url, ua).await;
+                .ok_or("robots.txt disallows retrieving the TDM policy")?;
+            let spacing = access.min_interval;
             let approved_spacing = self.approved_policy_spacing(&url);
             let budget = self.coordinator.wire_budget(spacing.max(approved_spacing));
             let mut slot = self
@@ -193,14 +191,8 @@ impl RobotsCache {
                 })
                 .await
                 .map_err(|_| "origin TDM policy fetch failed")?;
-            self.coordinator.robots_response(
-                &url,
-                response.status,
-                &response.headers,
-                &response.body,
-            );
             self.coordinator
-                .defer_regional(&url)
+                .robots_response_and_defer(&url, response.status, &response.headers, &response.body)
                 .await
                 .map_err(|_| "TDM policy cooldown unavailable")?;
             drop(slot);
