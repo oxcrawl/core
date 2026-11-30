@@ -25,17 +25,19 @@ env:
 jobs:
   ci:
     name: ci
-    runs-on: [self-hosted, crawl4rs]
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, linux, x64, core-linux-x64]
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          fetch-depth: 1
+          fetch-depth: 2
+          persist-credentials: false
       - name: Prevent new production I/O debt
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
-          git fetch --no-tags --depth=1 origin "$BASE_SHA"
+          git cat-file -e "$BASE_SHA^{commit}"
           python3 scripts/test-io-contract.py
           python3 scripts/check-io-contract.py --strict --baseline-ref "$BASE_SHA"
       - name: Check rollout shutdown configuration
@@ -49,9 +51,7 @@ jobs:
       - name: Use the local toolchain and caches
         run: |
           set -euo pipefail
-          command -v python3.14 >/dev/null
-          rust_channel="$(python3.14 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')"
-          rustc --version | grep -Fq "rustc $rust_channel "
+          bash scripts/check-core-runner.sh
           command -v gcc >/dev/null
           command -v cmake >/dev/null
           command -v ccache >/dev/null
@@ -154,7 +154,7 @@ jobs:
 
   regional-infrastructure:
     name: regional infrastructure
-    runs-on: [self-hosted, crawl4rs]
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7

@@ -8,11 +8,22 @@ fetch lane regardless of I/O policy.
 
 ## Confirmed environment
 
-On 2026-11-11, read-only SSM inspection of the Tokyo ECS host
-`i-0123456789abcdef0` returned `6.18.56-125.164.amzn2023.x86_64`,
+On 2026-11-30, the EC2 boot consoles for the Tokyo application and signing
+hosts showed Ubuntu 26.04.1 LTS on x86_64. EC2 still reports the original
+Amazon Linux 2023 ECS launch AMIs. Systems Manager also reports Ubuntu 26.04.
+The exact running kernel remains unverified because Systems Manager denied
+the host shell inspection.
+
+The `crawl4rs` ECS cluster reports Agent `1.108.3` and Docker `29.1.3`.
+It runs one task each for `crawl4rs-data` and `crawl4rs-redis`. The Gateway
+service has zero desired and running tasks. Tokyo's Core application
+services run as native units. See the [current deployment guide](../README.md).
+
+The 2026-11-11 inspection of `i-0123456789abcdef0` captured the previous
+Amazon Linux kernel `6.18.56-125.164.amzn2023.x86_64` with
 `io_uring_disabled=0`, `CONFIG_IO_URING=y`, `CONFIG_TLS=m`, and
-`CONFIG_NET_RX_BUSY_POLL=y`. This does not prove container seccomp permissions,
-registered-memory limits, NIC NAPI support or an acceleration benefit.
+`CONFIG_NET_RX_BUSY_POLL=y`. Recheck mandatory capabilities inside the
+deployment runtime and security configuration before sending work.
 Core pinning is opt-in (`OXCRAWL_PIN_CORES=1`) for measured dedicated cpusets;
 shared ECS tasks otherwise keep scheduler placement to avoid pinning every
 task onto the same host CPUs.
@@ -396,12 +407,13 @@ verified backup and the drained state-restore procedure in step 7.
 
 ### Remaining production dependencies
 
-The 2026-11-21 read-only ECS inventory shows one desired and running task
-each for Tokyo Worker, Browser, Gateway, Web and Data. Worker still hosts
-Admit and HTTP Fetch in one ECS task. Data runs PD, TiKV and PostgreSQL
-together on host-backed volumes. The signer in the separate Tokyo signing
-cluster also runs one task. The Tokyo account has no ELBv2 load balancers
-and the Singapore account region returned no ECS clusters.
+Before the native cutover, the 2026-11-21 read-only inventory recorded one
+desired and running ECS task each for Tokyo Worker, Browser, Gateway, Web
+and Data. Worker hosted Admit and HTTP Fetch in one task. Data ran PD, TiKV
+and PostgreSQL together on host-backed volumes. The signer ran one task in
+the separate Tokyo signing cluster. The Tokyo account had no ELBv2 load
+balancers, and Singapore returned no ECS clusters. See
+[Confirmed environment](#confirmed-environment) for the later inventory.
 
 Before routing traffic to the new workers, provision independent TiKV and PD
 quorums across AZs. Move the gateway PostgreSQL to an independently
