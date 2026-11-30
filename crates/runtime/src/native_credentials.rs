@@ -72,9 +72,18 @@ struct AssumedRoleUser {
     arn: String,
 }
 
+/// Short-lived credentials for the configured S3 role.
 pub struct NativeS3Credentials {
     document: Vec<u8>,
     expires: SystemTime,
+}
+
+impl std::fmt::Debug for NativeS3Credentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NativeS3Credentials")
+            .field("expires", &self.expires)
+            .finish_non_exhaustive()
+    }
 }
 
 impl NativeS3Credentials {
@@ -220,6 +229,18 @@ mod tests {
     use super::*;
     use crawl4rs_core::FetchedPage;
     use std::{collections::VecDeque, sync::Mutex};
+
+    #[test]
+    fn credentials_debug_omits_the_document() {
+        let credentials = NativeS3Credentials {
+            document: b"fixture-secret".to_vec(),
+            expires: SystemTime::UNIX_EPOCH,
+        };
+        let debug = format!("{credentials:?}");
+        assert!(debug.contains("expires"));
+        assert!(!debug.contains("document"));
+        assert!(!debug.contains("fixture-secret"));
+    }
 
     const INSTANCE: &[u8] = br#"{"Code":"Success","AccessKeyId":"SOURCE_KEY","SecretAccessKey":"source-secret","Token":"source-token","Expiration":"2099-01-01T00:00:00Z"}"#;
 

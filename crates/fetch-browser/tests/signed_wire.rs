@@ -6,6 +6,7 @@ use crawl4rs_fetch_browser::{BrowserPool, CdpFactory, find_browser};
 use http_body_util::BodyExt;
 use sha2::{Digest, Sha256};
 use std::{
+    os::unix::fs::PermissionsExt,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -36,48 +37,15 @@ impl NetworkPolicy for Policy {
 #[ignore = "requires actual Chromium in PATH; creates an isolated pinned-TLS fixture wrapper"]
 async fn chromium_wire_signs_redirect_resources_binary_post_and_reconnects_without_identity_reuse()
 {
-    let browser_binary = find_browser().expect("install actual Chromium for the isolated fixture");
+    let Some(tls_key) = fixture_tls_key() else {
+        return;
+    };
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    let tls_key = rcgen::KeyPair::generate().unwrap();
     let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
     params
         .subject_alt_names
         .push(rcgen::SanType::IpAddress("127.0.0.1".parse().unwrap()));
     let cert = params.self_signed(&tls_key).unwrap();
-    let spki = STANDARD
-        .decode(
-            tls_key
-                .public_key_pem()
-                .lines()
-                .filter(|line| !line.starts_with("---"))
-                .collect::<String>(),
-        )
-        .unwrap();
-    let pin = STANDARD.encode(Sha256::digest(spki));
-    // Pin fixture TLS in a test-only executable, not a secret-like environment variable
-    // inherited by Chromium. Production launches deliberately clear such variables.
-    let wrapper_dir = tempfile::tempdir().unwrap();
-    let wrapper = wrapper_dir.path().join("chromium");
-    let executable = browser_binary.to_string_lossy().replace('\'', "'\\''");
-    std::fs::write(
-        &wrapper,
-        format!(
-            "#!/bin/sh\nexec '{executable}' --ignore-certificate-errors-spki-list='{pin}' \"$@\"\n"
-        ),
-    )
-    .unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let original_path = std::env::var_os("PATH").unwrap();
-    let fixture_path = std::env::join_paths(
-        std::iter::once(wrapper_dir.path().to_path_buf())
-            .chain(std::env::split_paths(&original_path)),
-    )
-    .unwrap();
-    // This is a single explicitly selected test process, never production configuration.
-    unsafe {
-        std::env::set_var("PATH", fixture_path);
-    }
     let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
         rustls::pki_types::PrivatePkcs8KeyDer::from(tls_key.serialize_der()),
     );
@@ -210,7 +178,7 @@ async fn chromium_wire_signs_redirect_resources_binary_post_and_reconnects_witho
         }
     });
     let pool = BrowserPool::new(Arc::new(CdpFactory));
-    let req = FetchRequest {
+    let mut req = FetchRequest {
         url: format!("{origin}/start"),
         timeout: Duration::from_secs(40),
         network_policy: Some(SharedNetworkPolicy(Arc::new(Policy {
@@ -231,25 +199,29 @@ async fn chromium_wire_signs_redirect_resources_binary_post_and_reconnects_witho
         delay_before_return_html: Duration::from_secs(2),
         ..Default::default()
     };
-    let result = pool.run(&req).await;
+    for _ in 0..2 {
+        req.signing.as_mut().unwrap().audit = Arc::new(Audit);
+        let result = pool.run(&req).await;
+        assert!(
+            result.is_ok(),
+            "browser failed: {result:?}; wire errors: {:?}; paths: {:?}",
+            failures.lock().unwrap(),
+            requests
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(p, _)| p)
+                .collect::<Vec<_>>()
+        );
+        let page = result.unwrap();
+        let html = String::from_utf8_lossy(&page.body);
+        assert!(
+            html.contains("data-worker-blocked=\"true\""),
+            "worker streaming API was not blocked before its script ran: {html}"
+        );
+        assert_eq!(pool.len().await, 1, "retain the cleaned Chromium process");
+    }
     server.abort();
-    assert!(
-        result.is_ok(),
-        "browser failed: {result:?}; wire errors: {:?}; paths: {:?}",
-        failures.lock().unwrap(),
-        requests
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|(p, _)| p)
-            .collect::<Vec<_>>()
-    );
-    assert!(
-        String::from_utf8_lossy(&result.as_ref().unwrap().body)
-            .contains("data-worker-blocked=\"true\""),
-        "worker streaming API was not blocked before its script ran: {}",
-        String::from_utf8_lossy(&result.as_ref().unwrap().body)
-    );
     let rows = requests.lock().unwrap();
     let errors = failures.lock().unwrap().clone();
     assert!(errors.is_empty(), "{errors:?}");
@@ -265,7 +237,7 @@ async fn chromium_wire_signs_redirect_resources_binary_post_and_reconnects_witho
         "/worker-api",
     ] {
         assert!(
-            rows.iter().any(|(p, _)| p == path),
+            rows.iter().filter(|(p, _)| p == path).count() >= 2,
             "missing {path}; saw {:?}",
             rows.iter().map(|(p, _)| p).collect::<Vec<_>>()
         );
@@ -288,4 +260,53 @@ async fn chromium_wire_signs_redirect_resources_binary_post_and_reconnects_witho
         accepts.load(std::sync::atomic::Ordering::SeqCst) >= rows.len(),
         "signed requests reused transport connections"
     );
+}
+
+fn fixture_tls_key() -> Option<rcgen::KeyPair> {
+    const KEY: &str = "OXCRAWL_TEST_CHROMIUM_TLS_KEY";
+    if let Ok(pem) = std::env::var(KEY) {
+        return Some(rcgen::KeyPair::from_pem(&pem).unwrap());
+    }
+    let browser_binary = find_browser().expect("Chromium on PATH");
+    let tls_key = rcgen::KeyPair::generate().unwrap();
+    let spki = STANDARD
+        .decode(
+            tls_key
+                .public_key_pem()
+                .lines()
+                .filter(|line| !line.starts_with("---"))
+                .collect::<String>(),
+        )
+        .unwrap();
+    let pin = STANDARD.encode(Sha256::digest(spki));
+    // Pin fixture TLS in a test-only executable, not a secret-like environment variable
+    // inherited by Chromium. Production launches deliberately clear such variables.
+    let wrapper_dir = tempfile::tempdir().unwrap();
+    let wrapper = wrapper_dir.path().join("chromium");
+    let executable = browser_binary.to_string_lossy().replace('\'', "'\\''");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nexec '{executable}' --ignore-certificate-errors-spki-list='{pin}' \"$@\"\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let original_path = std::env::var_os("PATH").unwrap();
+    let path = std::env::join_paths(
+        std::iter::once(wrapper_dir.path().to_path_buf())
+            .chain(std::env::split_paths(&original_path)),
+    )
+    .unwrap();
+
+    // Configure only the child's environment. The test harness and Chromium
+    // launch may have other threads reading the current process's environment.
+    let result = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", "chromium_wire_signs_redirect_resources_binary_post_and_reconnects_without_identity_reuse"])
+        .env(KEY, tls_key.serialize_pem())
+        .env("PATH", path)
+        .status()
+        .unwrap();
+    assert!(result.success(), "Chromium wire fixture process failed");
+    None
 }

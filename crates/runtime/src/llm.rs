@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::Duration;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct LlmSettings {
     pub provider: String,
     pub api_token: String,
@@ -19,6 +19,17 @@ pub struct LlmSettings {
     /// Longest one request may take. Without it a provider that stops answering holds the
     /// page for as long as the connection stays open.
     pub request_timeout: Duration,
+}
+
+impl std::fmt::Debug for LlmSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LlmSettings")
+            .field("provider", &self.provider)
+            .field("model", &self.model)
+            .field("attempts", &self.attempts)
+            .field("request_timeout", &self.request_timeout)
+            .finish_non_exhaustive()
+    }
 }
 
 impl LlmSettings {
@@ -172,6 +183,25 @@ pub type ArcDyn = std::sync::Arc<dyn LlmClient>;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_debug_hides_token_and_endpoint() {
+        let settings = LlmSettings {
+            provider: "openai/test".into(),
+            api_token: "fixture-token".into(),
+            base_url: "https://example.test/?key=fixture-key".into(),
+            model: "test".into(),
+            temperature: 0.0,
+            attempts: 1,
+            base_delay: Duration::from_millis(1),
+            factor: 1.0,
+            request_timeout: Duration::from_secs(1),
+        };
+        let debug = format!("{settings:?}");
+        assert!(debug.contains("openai/test"));
+        assert!(!debug.contains("fixture-token"));
+        assert!(!debug.contains("fixture-key"));
+    }
 
     #[tokio::test]
     async fn a_provider_that_never_answers_times_out() {

@@ -23,7 +23,7 @@ pub struct TokioFetcher {
 
 impl TokioFetcher {
     pub fn new() -> Self {
-        let _ = rustls_provider();
+        rustls_provider();
         let https = HttpsConnectorBuilder::new()
             .with_webpki_roots()
             .https_or_http()

@@ -10,8 +10,8 @@
 mod publisher;
 use crate::error::ControlError;
 use crate::frontier::{
-    Frontier, FrontierItem, HeldClaim, LEASE_MS, RateRow, StoppedDelivery, claim_needs_refresh,
-    classify_claims, item_lane, partitions, take_token, unix_ms,
+    Frontier, FrontierItem, FrontierPull, HeldClaim, LEASE_MS, RateRow, StoppedDelivery,
+    TOKEN_MILLI, claim_needs_refresh, classify_claims, item_lane, partitions, take_token, unix_ms,
 };
 use crate::job::{
     AuditAnchorClaim, AuditCursor, CrawlEvent, CrawlHeader, CrawlListingScope, CrawlProgress,
@@ -23,7 +23,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::ops::Bound::{Excluded, Included};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use tikv_client::transaction::ResolveLocksOptions;
 use tikv_client::{
     CheckLevel, Key, Timestamp, TimestampExt, Transaction, TransactionClient, TransactionOptions,
@@ -33,6 +33,12 @@ use xxhash_rust::xxh3::xxh3_64;
 
 /// Partitions scanned concurrently by one `pull`.
 const PULL_FANOUT: usize = 16;
+/// A recently queued partition is a hint. Continue sweeping the normal
+/// queue regularly so old producers and expired leases still make progress.
+const BROWSER_QUEUE_HINT_PREFIX: &str = "c4/queue-hint/browser/";
+const BROWSER_QUEUE_HINT_AGE_MS: u64 = 10_000;
+const BROWSER_RECOVERY_INTERVAL_MS: u64 = 2_000;
+const BROWSER_HINT_RECHECK_MS: u64 = 250;
 /// Items written by one `enqueue_many` transaction.
 const ENQUEUE_BATCH: usize = 128;
 const MAX_ADMITTED_PAGES: u32 = 100;
@@ -107,6 +113,8 @@ pub struct TikvStore {
     rps_milli: i64,
     /// Rotates where `pull` starts so a busy low partition cannot starve the rest.
     pull_cursor: AtomicUsize,
+    browser_hint_cursor: AtomicUsize,
+    browser_recovery_at_ms: AtomicU64,
     /// Last lease examined by lane and partition. Recovery scans resume after this key.
     lease_scan_cursors: Box<[[Mutex<Option<Key>>; 2]]>,
 }
@@ -225,6 +233,8 @@ impl TikvStore {
             contract,
             rps_milli: rps_milli_from_env(),
             pull_cursor: AtomicUsize::new(0),
+            browser_hint_cursor: AtomicUsize::new(0),
+            browser_recovery_at_ms: AtomicU64::new(unix_ms()),
             lease_scan_cursors: (0..partitions())
                 .map(|_| [Mutex::new(None), Mutex::new(None)])
                 .collect(),
@@ -1089,10 +1099,10 @@ impl JobStore for TikvStore {
         {
             return Err(ControlError::msg("invalid crawl admission"));
         }
-        if let Some(contract) = &self.contract {
-            if crate::crawl_owner(&header.id) != Some(contract.region.as_str()) {
-                return Err(ControlError::msg("crawl belongs to a different region"));
-            }
+        if let Some(contract) = &self.contract
+            && crate::crawl_owner(&header.id) != Some(contract.region.as_str())
+        {
+            return Err(ControlError::msg("crawl belongs to a different region"));
         }
         validate_candidates(&header.id, items)?;
         let approved_policy = approved_policy_binding(&header.payload_json)?;
@@ -1752,24 +1762,14 @@ impl Frontier for TikvStore {
             if txn_get(&mut txn, &done).await?.is_some() {
                 return Ok(true);
             }
-            let bytes =
-                serde_json::to_vec(&next).map_err(|err| ControlError::msg(err.to_string()))?;
-            let key = queue_key(&next);
-            txn_put(&mut txn, &key, &bytes).await?;
-            put_frontier_ref(
-                &mut txn,
-                &next.crawl_id,
-                &next.id,
-                &FrontierRef { key, ack: None },
-            )
-            .await?;
+            put_queued_item(&mut txn, &next).await?;
             // The replacement owns the same outstanding logical page.
             txn_put(&mut txn, &done, b"1").await?;
             Ok(true)
         })
     }
 
-    /// One transaction per [`ENQUEUE_BATCH`] items instead of one per item. A failure part
+    /// Writes bounded batches in separate transactions. A failure part
     /// way leaves earlier chunks queued; callers close every child on error, and a child that
     /// runs anyway is skipped because its item is already finished.
     async fn enqueue_many(&self, items: Vec<FrontierItem>) -> Result<(), ControlError> {
@@ -1809,30 +1809,51 @@ impl Frontier for TikvStore {
         lane: &str,
         limit: usize,
     ) -> Result<Vec<FrontierItem>, ControlError> {
+        Ok(self
+            .scan_frontier(partitions, lane, limit.max(1))
+            .await?
+            .items)
+    }
+
+    async fn pull_with_retry(
+        &self,
+        partitions: &[u32],
+        lane: &str,
+        limit: usize,
+    ) -> Result<FrontierPull, ControlError> {
         let limit = limit.max(1);
         if partitions.is_empty() {
-            return Ok(Vec::new());
+            return Ok(FrontierPull::default());
         }
-        let start = self.pull_cursor.fetch_add(1, Ordering::Relaxed) % partitions.len();
-        let order: Vec<u32> = partitions[start..]
-            .iter()
-            .chain(&partitions[..start])
-            .copied()
-            .collect();
-        let mut batch = Vec::new();
-        let mut next = 0;
-        while batch.len() < limit && next < order.len() {
-            let remaining = limit - batch.len();
-            let wave = &order[next..order.len().min(next + PULL_FANOUT.min(remaining))];
-            next += wave.len();
-            // Quotas sum to `remaining`, so the batch never exceeds `limit`.
-            let (each, extra) = (remaining / wave.len(), remaining % wave.len());
-            let pulls = wave.iter().enumerate().map(|(index, partition)| {
-                self.pull_partition(*partition, lane, each + usize::from(index < extra))
-            });
-            for more in futures_util::future::join_all(pulls).await {
-                batch.extend(more?);
+        let use_browser_hints = lane == "browser" && partitions.len() > PULL_FANOUT;
+        if use_browser_hints {
+            let now = unix_ms();
+            let last_recovery = self.browser_recovery_at_ms.load(Ordering::Relaxed);
+            let recovery_due_at = last_recovery.saturating_add(BROWSER_RECOVERY_INTERVAL_MS);
+            if now < recovery_due_at {
+                match self.browser_queued_partitions(partitions).await {
+                    Ok(hinted) => {
+                        let wave_len = hinted.len().min(PULL_FANOUT).min(limit);
+                        let mut batch = if wave_len == 0 {
+                            FrontierPull::default()
+                        } else {
+                            self.pull_wave(&hinted[..wave_len], lane, limit).await?
+                        };
+                        let mut retry = recovery_due_at;
+                        if wave_len < hinted.len() {
+                            retry = retry.min(now.saturating_add(BROWSER_HINT_RECHECK_MS));
+                        }
+                        batch.retry_at_ms = Some(retry.min(batch.retry_at_ms.unwrap_or(u64::MAX)));
+                        return Ok(batch);
+                    }
+                    Err(error) => tracing::debug!(%error, "browser queue hint lookup failed"),
+                }
             }
+        }
+        let batch = self.scan_frontier(partitions, lane, limit).await?;
+        if use_browser_hints {
+            self.browser_recovery_at_ms
+                .store(unix_ms(), Ordering::Relaxed);
         }
         Ok(batch)
     }
@@ -2100,6 +2121,38 @@ impl Frontier for TikvStore {
 }
 
 impl TikvStore {
+    async fn scan_frontier(
+        &self,
+        partitions: &[u32],
+        lane: &str,
+        limit: usize,
+    ) -> Result<FrontierPull, ControlError> {
+        if partitions.is_empty() {
+            return Ok(FrontierPull::default());
+        }
+        let start = self.pull_cursor.fetch_add(1, Ordering::Relaxed) % partitions.len();
+        let order: Vec<u32> = partitions[start..]
+            .iter()
+            .chain(&partitions[..start])
+            .copied()
+            .collect();
+        let mut batch = FrontierPull::default();
+        let mut next = 0;
+        while batch.items.len() < limit && next < order.len() {
+            let remaining = limit - batch.items.len();
+            let wave = &order[next..order.len().min(next + PULL_FANOUT.min(remaining))];
+            next += wave.len();
+            let mut pulled = self.pull_wave(wave, lane, remaining).await?;
+            batch.items.append(&mut pulled.items);
+            batch.retry_at_ms = batch
+                .retry_at_ms
+                .into_iter()
+                .chain(pulled.retry_at_ms)
+                .min();
+        }
+        Ok(batch)
+    }
+
     async fn read_pages(
         &self,
         crawl_id: &str,
@@ -2333,12 +2386,66 @@ impl TikvStore {
 }
 
 impl TikvStore {
+    async fn browser_queued_partitions(&self, owned: &[u32]) -> Result<Vec<u32>, ControlError> {
+        let after = unix_ms().saturating_sub(BROWSER_QUEUE_HINT_AGE_MS);
+        let recent = state_txn!(self, txn, false, {
+            let pairs = scan_prefix(&mut txn, BROWSER_QUEUE_HINT_PREFIX, partitions()).await?;
+            Ok(pairs
+                .into_iter()
+                .filter_map(|pair| {
+                    let at_ms = u64::from_be_bytes(pair.value().as_slice().try_into().ok()?);
+                    if at_ms < after {
+                        return None;
+                    }
+                    key_text(pair.key())
+                        .strip_prefix(BROWSER_QUEUE_HINT_PREFIX)?
+                        .parse::<u32>()
+                        .ok()
+                })
+                .collect::<HashSet<_>>())
+        })?;
+        let mut hinted: Vec<_> = owned
+            .iter()
+            .copied()
+            .filter(|partition| recent.contains(partition))
+            .collect();
+        if !hinted.is_empty() {
+            let start = self.browser_hint_cursor.fetch_add(1, Ordering::Relaxed) % hinted.len();
+            hinted.rotate_left(start);
+        }
+        Ok(hinted)
+    }
+
+    async fn pull_wave(
+        &self,
+        wave: &[u32],
+        lane: &str,
+        limit: usize,
+    ) -> Result<FrontierPull, ControlError> {
+        // Quotas sum to `limit`, including when only one worker slot is free.
+        let (each, extra) = (limit / wave.len(), limit % wave.len());
+        let pulls = wave.iter().enumerate().map(|(index, partition)| {
+            self.pull_partition(*partition, lane, each + usize::from(index < extra))
+        });
+        let mut batch = FrontierPull::default();
+        for result in futures_util::future::join_all(pulls).await {
+            let mut pulled = result?;
+            batch.items.append(&mut pulled.items);
+            batch.retry_at_ms = batch
+                .retry_at_ms
+                .into_iter()
+                .chain(pulled.retry_at_ms)
+                .min();
+        }
+        Ok(batch)
+    }
+
     async fn pull_partition(
         &self,
         partition: u32,
         lane: &str,
         limit: usize,
-    ) -> Result<Vec<FrontierItem>, ControlError> {
+    ) -> Result<FrontierPull, ControlError> {
         let rps = self.rps_milli;
         let cursors = self
             .lease_scan_cursors
@@ -2354,7 +2461,7 @@ impl TikvStore {
         let lease_window = (limit.clamp(8, 64) * 4) as u32;
         let (batch, next_cursor) = state_txn!(self, txn, {
             let now = unix_ms();
-            let mut batch = Vec::new();
+            let mut batch = FrontierPull::default();
             let mut budgets: HashMap<String, Option<RateRow>> = HashMap::new();
             let mut dirty: HashMap<String, RateRow> = HashMap::new();
             let leases: Vec<_> = txn
@@ -2381,6 +2488,7 @@ impl TikvStore {
                     &lease.item.host,
                     now,
                     rps,
+                    &mut batch.retry_at_ms,
                 )
                 .await?
                 {
@@ -2402,8 +2510,8 @@ impl TikvStore {
                     },
                 )
                 .await?;
-                batch.push(lease.item);
-                if batch.len() == limit {
+                batch.items.push(lease.item);
+                if batch.items.len() == limit {
                     break;
                 }
             }
@@ -2414,7 +2522,7 @@ impl TikvStore {
             } else {
                 None
             };
-            if batch.len() < limit {
+            if batch.items.len() < limit {
                 let lane_prefix = format!("c4/f/{partition:010}/{lane}/");
                 let end = prefix_end(&lane_prefix);
                 let window = limit.saturating_mul(4).max(8) as u32;
@@ -2431,7 +2539,7 @@ impl TikvStore {
                     let full = pairs.len() as u32 >= window;
                     let mut last = String::new();
                     for pair in pairs {
-                        if batch.len() >= limit {
+                        if batch.items.len() >= limit {
                             break 'scan;
                         }
                         last = key_text(pair.key());
@@ -2442,8 +2550,16 @@ impl TikvStore {
                         if item_lane(&item) != lane {
                             continue;
                         }
-                        if !host_allowed(&mut txn, &mut budgets, &mut dirty, &item.host, now, rps)
-                            .await?
+                        if !host_allowed(
+                            &mut txn,
+                            &mut budgets,
+                            &mut dirty,
+                            &item.host,
+                            now,
+                            rps,
+                            &mut batch.retry_at_ms,
+                        )
+                        .await?
                         {
                             // Keys sort by host, so one throttled site would fill the window
                             // and hide every other host behind it. Step over its whole run.
@@ -2483,7 +2599,7 @@ impl TikvStore {
                             },
                         )
                         .await?;
-                        batch.push(item);
+                        batch.items.push(item);
                     }
                     if !full {
                         break;
@@ -2512,6 +2628,7 @@ async fn host_allowed(
     host: &str,
     now: u64,
     rps_milli: i64,
+    retry_at_ms: &mut Option<u64>,
 ) -> Result<bool, ControlError> {
     let key = rate_key(host);
     let current = if let Some(row) = budgets.get(&key) {
@@ -2524,13 +2641,23 @@ async fn host_allowed(
         budgets.insert(key.clone(), loaded.clone());
         loaded
     };
-    match take_token(current, now, rps_milli) {
+    match take_token(current.clone(), now, rps_milli) {
         Some(next) => {
             budgets.insert(key.clone(), Some(next.clone()));
             dirty.insert(key, next);
             Ok(true)
         }
-        None => Ok(false),
+        None => {
+            if let Some(row) = current {
+                let needed = TOKEN_MILLI.saturating_sub(row.tokens_milli).max(0) as u64;
+                let refill_ms = needed
+                    .saturating_mul(1_000)
+                    .div_ceil(rps_milli.max(1) as u64);
+                let retry = row.updated_ms.saturating_add(refill_ms).max(now);
+                *retry_at_ms = Some(retry_at_ms.map_or(retry, |current| current.min(retry)));
+            }
+            Ok(false)
+        }
     }
 }
 
@@ -2746,6 +2873,14 @@ async fn put_queued_item(txn: &mut Transaction, item: &FrontierItem) -> Result<(
     let bytes = serde_json::to_vec(item).map_err(|err| ControlError::msg(err.to_string()))?;
     let key = queue_key(item);
     txn_put(txn, &key, &bytes).await?;
+    if item_lane(item) == "browser" {
+        txn_put(
+            txn,
+            &format!("{BROWSER_QUEUE_HINT_PREFIX}{:010}", item.shard),
+            &unix_ms().to_be_bytes(),
+        )
+        .await?;
+    }
     put_frontier_ref(
         txn,
         &item.crawl_id,
@@ -3203,10 +3338,9 @@ async fn write_page_with_retention(
         if std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(true, |now| now.as_secs() >= cutoff)
+            && let Some(body) = body.as_object_mut()
         {
-            if let Some(body) = body.as_object_mut() {
-                body.remove("extracted");
-            }
+            body.remove("extracted");
         }
     }
     if let Some(expires) = extracted_expiry(body) {
@@ -3451,499 +3585,6 @@ fn billing_budget(
 fn billing_authorized_key(crawl: &str, page: &str, origin: &str) -> String {
     // Origin is canonical HTTPS without a path; bounded by the price validator.
     format!("c4/billing/authorized/{crawl}/{page}/{origin}")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn default_client_refuses_to_downgrade_https_endpoints() {
-        let error = TikvStore::connect_configured("127.0.0.1:1, HTTPS://127.0.0.1:2", None)
-            .await
-            .err()
-            .expect("reject HTTPS before opening a connection");
-        assert_eq!(
-            error.to_string(),
-            "HTTPS PD endpoints require a configured TiKV TLS client"
-        );
-    }
-
-    #[test]
-    fn grouped_tikv_conflicts_retry_without_retrying_terminal_or_unknown_outcomes() {
-        use tikv_client::{Error, ProtoKeyError};
-        let conflict = || {
-            Error::KeyError(Box::new(ProtoKeyError {
-                retryable: "write conflict".into(),
-                ..Default::default()
-            }))
-        };
-        let aborted = Error::KeyError(Box::new(ProtoKeyError {
-            abort: "transaction aborted".into(),
-            ..Default::default()
-        }));
-        assert!(matches!(
-            txn_error(Error::MultipleKeyErrors(vec![conflict()])),
-            ControlError::TiKvRetryableConflict
-        ));
-        assert!(!conflicted(&Error::MultipleKeyErrors(vec![
-            conflict(),
-            aborted
-        ])));
-        assert!(!conflicted(&Error::UndeterminedError(Box::new(conflict()))));
-        assert!(!conflicted(&Error::ExtractedErrors(vec![])));
-        let error = txn_error(Error::ExtractedErrors(vec![Error::KeyError(Box::new(
-            ProtoKeyError {
-                abort: "internal fields must not be logged".into(),
-                ..Default::default()
-            },
-        ))]));
-        assert_eq!(error.diagnostic_code(), "tikv_key_abort");
-        assert_eq!(error.to_string(), "TiKV operation failed (tikv_key_abort)");
-        let missing_status = || {
-            Error::MultipleKeyErrors(vec![Error::KeyError(Box::new(ProtoKeyError {
-                txn_not_found: Some(Default::default()),
-                ..Default::default()
-            }))])
-        };
-        assert!(matches!(
-            txn_read_error(missing_status()),
-            ControlError::TiKvRetryableConflict
-        ));
-        assert!(!conflicted(&missing_status()));
-    }
-
-    #[test]
-    fn stopped_delivery_recovery_only_accepts_the_expired_header_lock() {
-        let header = "c4/c/crawl";
-        let primary = "c4/w/0000000001/delivery";
-        let started = Timestamp {
-            physical: 10_000,
-            ..Default::default()
-        };
-        let mut now = started.clone();
-        let mut lock = tikv_client::ProtoLockInfo {
-            key: header.as_bytes().to_vec(),
-            primary_lock: primary.as_bytes().to_vec(),
-            lock_version: started.version(),
-            lock_type: 2,
-            lock_ttl: 3_000,
-            ..Default::default()
-        };
-        now.physical += 3_000 + STOPPED_LOCK_MIN_AGE_MS;
-        assert!(!recoverable_header_lock(&lock, header, primary, &now));
-        now.physical += 1;
-        assert!(recoverable_header_lock(&lock, header, primary, &now));
-        assert!(!recoverable_header_lock(
-            &lock,
-            header,
-            "another lease",
-            &now
-        ));
-        assert!(!recoverable_header_lock(
-            &lock,
-            "another crawl",
-            primary,
-            &now
-        ));
-        lock.use_async_commit = true;
-        assert!(!recoverable_header_lock(&lock, header, primary, &now));
-        lock.use_async_commit = false;
-        lock.lock_type = 0;
-        assert!(!recoverable_header_lock(&lock, header, primary, &now));
-    }
-
-    #[tokio::test]
-    #[ignore = "requires isolated local TiKV; uses OXCRAWL_TEST_TIKV_PD"]
-    async fn cancelling_before_commit_does_not_panic_or_write() {
-        let pd = std::env::var("OXCRAWL_TEST_TIKV_PD").expect("isolated TiKV required");
-        assert!(pd.starts_with("127.0.0.1:"), "test requires loopback PD");
-        let store = TikvStore::connect(&pd).await.unwrap();
-        let key = format!("fixture/cancellation/{}", uuid::Uuid::new_v4());
-        let buffered = tokio::sync::Notify::new();
-        let pending_txn = async {
-            state_txn!(&store, txn, {
-                txn_put(&mut txn, &key, b"uncommitted").await?;
-                buffered.notify_one();
-                std::future::pending::<Result<(), ControlError>>().await
-            })
-        };
-        tokio::select! {
-            _ = buffered.notified() => {},
-            result = pending_txn => panic!("transaction returned before cancellation: {result:?}"),
-        }
-        let value = async { state_txn!(&store, txn, { txn_get(&mut txn, &key).await }) }
-            .await
-            .unwrap();
-        assert!(value.is_none());
-    }
-
-    #[tokio::test]
-    #[ignore = "requires isolated local TiKV; uses OXCRAWL_TEST_TIKV_PD"]
-    async fn lock_resolution_retry_checks_the_lease_again() {
-        let pd = std::env::var("OXCRAWL_TEST_TIKV_PD").expect("isolated TiKV required");
-        assert!(pd.starts_with("127.0.0.1:"), "test requires loopback PD");
-        let store = TikvStore::connect(&pd).await.unwrap();
-        let id = uuid::Uuid::new_v4().to_string();
-        let item = queued(&format!("{id}.example"), &id);
-        let shard = item.shard;
-        store.enqueue(item).await.unwrap();
-        let item = store.pull(&[shard], "http", 1).await.unwrap().remove(0);
-
-        crate::with_item_lease(item.clone(), async {
-            let mut attempts = 0;
-            let result = state_txn!(&store, _txn, {
-                attempts += 1;
-                if attempts == 1 {
-                    return Err(txn_error(tikv_client::Error::ResolveLockError(vec![])));
-                }
-                Ok(())
-            });
-            result.unwrap();
-            assert_eq!(attempts, 2);
-
-            let mut attempts = 0;
-            let result: Result<(), _> = state_txn!(&store, _txn, {
-                attempts += 1;
-                store.ack_item(&item).await?;
-                Err(txn_error(tikv_client::Error::ResolveLockError(vec![])))
-            });
-            assert!(matches!(result, Err(ControlError::LeaseMissing)));
-            assert_eq!(attempts, 1);
-            Ok::<_, ControlError>(())
-        })
-        .await
-        .unwrap();
-    }
-
-    #[tokio::test]
-    #[ignore = "requires isolated local TiKV; uses OXCRAWL_TEST_TIKV_PD"]
-    async fn stopped_delivery_is_atomic_across_redelivery_and_lost_commit_reply()
-    -> Result<(), ControlError> {
-        let pd = std::env::var("OXCRAWL_TEST_TIKV_PD").expect("isolated TiKV required");
-        assert!(pd.starts_with("127.0.0.1:"));
-        let contract = crate::ClusterContract::new("ap-northeast-1".into(), 256).unwrap();
-        let first = TikvStore::connect_regional(&pd, contract.clone())
-            .await
-            .unwrap();
-        let second = TikvStore::connect_regional(&pd, contract).await.unwrap();
-        for cancelled in [false, true] {
-            let id = format!("ap-northeast-1~{}", uuid::Uuid::new_v4());
-            let host = format!("{}.example", uuid::Uuid::new_v4());
-            let mut seed = queued(&host, &uuid::Uuid::new_v4().to_string());
-            seed.shard = crate::partition_of(&host);
-            seed.crawl_id = id.clone();
-            seed.lane = "browser".into();
-            let header = CrawlHeader {
-                id: id.clone(),
-                tenant: seed.tenant.clone(),
-                status: "running".into(),
-                idempotency_key: None,
-                webhook_url: None,
-                payload_json: "{}".into(),
-                created_at: 0,
-                webhook_result: None,
-            };
-            first
-                .admit_queued(&header, 1, std::slice::from_ref(&seed))
-                .await
-                .unwrap();
-            if !cancelled {
-                // Older rows keep the event sequence in the crawl header.
-                state_txn!(&first, txn, {
-                    let mut row = get_row(&mut txn, &id).await?.unwrap();
-                    row.event_seq = 7;
-                    txn_put(
-                        &mut txn,
-                        &format!("c4/c/{id}"),
-                        &serde_json::to_vec(&row).unwrap(),
-                    )
-                    .await?;
-                    txn.delete(event_seq_key(&id)).await.map_err(txn_error)
-                })?;
-            }
-            let previous = first
-                .pull(&[seed.shard], "browser", 1)
-                .await
-                .unwrap()
-                .remove(0);
-            let created = first.get(&id).await.unwrap().unwrap().created_at;
-            assert!(
-                first
-                    .finish_stopped(&previous, Some(created))
-                    .await
-                    .is_err()
-            );
-            assert_eq!(first.progress(&id).await.unwrap().unwrap().remaining, 1);
-
-            // Model a dead worker and force its lease past expiry without waiting
-            // for the full reclaim interval. Both workers use the real TiKV API.
-            let key = lease_key(seed.shard, &seed.id);
-            state_txn!(&first, txn, {
-                let mut lease = check_item_lease(&mut txn, &previous).await?;
-                lease.at_ms = unix_ms() - LEASE_MS;
-                txn_put(&mut txn, &key, &serde_json::to_vec(&lease).unwrap()).await
-            })?;
-            let next = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                loop {
-                    if let Some(item) = second
-                        .pull(&[seed.shard], "browser", 1)
-                        .await
-                        .unwrap()
-                        .pop()
-                    {
-                        break item;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                }
-            })
-            .await
-            .unwrap();
-            assert_eq!(next.redelivered, 1);
-            assert!(matches!(
-                first.finish_stopped(&previous, Some(created + 1)).await,
-                Err(ControlError::LeaseSuperseded)
-            ));
-            assert!(
-                crate::with_item_lease(
-                    previous.clone(),
-                    first.append_page_once(&id, &seed.id, &serde_json::json!({}))
-                )
-                .await
-                .is_err()
-            );
-            if cancelled {
-                first.set_status(&id, "cancelled").await.unwrap();
-            }
-            let expected = if cancelled {
-                StoppedDelivery::Acknowledged
-            } else {
-                StoppedDelivery::Expired
-            };
-            assert_eq!(
-                second
-                    .finish_stopped(&next, Some(created + 1))
-                    .await
-                    .unwrap(),
-                Some(expected)
-            );
-
-            // Replay after the caller lost the commit reply. Completion and the
-            // failure event are durable and an older token cannot reuse the receipt.
-            assert_eq!(
-                first
-                    .finish_stopped(&next, Some(created + 1))
-                    .await
-                    .unwrap(),
-                Some(StoppedDelivery::AlreadyAcknowledged)
-            );
-            assert!(matches!(
-                first.finish_stopped(&previous, Some(created + 1)).await,
-                Err(ControlError::LeaseMissing)
-            ));
-            let status = if cancelled { "cancelled" } else { "failed" };
-            assert_eq!(first.get(&id).await.unwrap().unwrap().status, status);
-            assert_eq!(first.progress(&id).await.unwrap().unwrap().remaining, 0);
-            let events = first.events_after(&id, 0).await.unwrap();
-            let failures: Vec<_> = events
-                .iter()
-                .filter(|event| event.kind == "failed")
-                .map(|event| event.seq)
-                .collect();
-            assert_eq!(failures.as_slice(), if cancelled { &[][..] } else { &[8] });
-            assert!(
-                second
-                    .pull(&[seed.shard], "browser", 1)
-                    .await
-                    .unwrap()
-                    .is_empty()
-            );
-            first.delete_crawl(&id).await.unwrap();
-        }
-        // This disposable fixture also runs the legacy-cluster tests.
-        let mut txn = first.client.begin_optimistic().await.unwrap();
-        txn.delete(crate::cluster::CLUSTER_KEY.to_string())
-            .await
-            .unwrap();
-        txn.commit().await.unwrap();
-        Ok(())
-    }
-
-    #[test]
-    fn signature_lookup_uses_only_the_crawl_signature() {
-        let signature = format!("crawl=:{}==:", "a".repeat(86));
-        let digest = crawl_signature_digest(&signature).unwrap();
-        assert!(valid_signature_digest(&digest));
-        assert_eq!(
-            crawl_signature_digest(&format!("{signature}, bot=:AA==:")),
-            Some(digest)
-        );
-        assert!(crawl_signature_digest("crawl=:AA==:").is_none());
-    }
-
-    #[test]
-    fn public_queries_accept_a_website_or_request_id() {
-        assert!(matches!(
-            parse_public_record_query("").unwrap(),
-            PublicRecordQuery::Recent
-        ));
-        assert!(matches!(
-            parse_public_record_query("example.com").unwrap(),
-            PublicRecordQuery::Origin(origin) if origin == "https://example.com"
-        ));
-        assert!(matches!(
-            parse_public_record_query("https://example.com/").unwrap(),
-            PublicRecordQuery::Origin(origin) if origin == "https://example.com"
-        ));
-        assert!(matches!(
-            parse_public_record_query("http://example.com/").unwrap(),
-            PublicRecordQuery::Origin(origin) if origin == "http://example.com"
-        ));
-        let id = "ab".repeat(32);
-        assert!(matches!(
-            parse_public_record_query(&id.to_ascii_uppercase()).unwrap(),
-            PublicRecordQuery::Id(found) if found == id
-        ));
-        assert!(parse_public_record_query("https://example.com/secret").is_err());
-        assert!(parse_public_record_query("customer-name").is_err());
-    }
-
-    #[test]
-    fn anonymous_archive_shows_public_crawl_metadata() {
-        assert!(matches!(
-            parse_archive_query("example.com").unwrap(),
-            PublicRecordQuery::Origin(origin) if origin == "https://example.com"
-        ));
-        assert!(matches!(
-            parse_archive_query("https://example.com/docs/intro?q=1").unwrap(),
-            PublicRecordQuery::Origin(origin) if origin == "https://example.com"
-        ));
-        assert!(parse_archive_query(&"ab".repeat(32)).is_err());
-        let mut stored = serde_json::json!({
-            "origin": "https://example.com",
-            "url": "https://example.com/docs/intro?q=1",
-            "crawled_at": 1_700_000_000_u64,
-            "crawled_at_ms": 1_700_000_000_123_u64,
-            "signature": "crawl=:secret:",
-            "request_id": "ab".repeat(32),
-            "billing": {"reservation": "customer-hold"}
-        });
-        let entry = project_archive_entry(&stored, 1_700_000_100).unwrap();
-        let text = entry.to_string();
-        assert_eq!(entry["origin"], "https://example.com");
-        assert_eq!(entry["url"], "https://example.com/docs/intro?q=1");
-        assert_eq!(entry["crawled_at"], 1_700_000_000_u64);
-        assert_eq!(entry["crawled_at_ms"], 1_700_000_000_123_u64);
-        assert!(!text.contains("signature"));
-        assert!(!text.contains("request_id"));
-        assert!(!text.contains("customer-hold"));
-        assert!(entry.get("crawl_id").is_none());
-        let id = "ap-northeast-1~7c9d9a51-7149-405a-bfa6-cba4e1b2157e";
-        stored["crawl_id"] = serde_json::json!(id);
-        let entry = project_archive_entry(&stored, 1_700_000_100).unwrap();
-        assert_eq!(entry["crawl_id"], id);
-        stored["crawl_id"] = serde_json::json!("invalid-task-id");
-        assert!(
-            project_archive_entry(&stored, 1_700_000_100)
-                .unwrap()
-                .get("crawl_id")
-                .is_none()
-        );
-        assert!(project_archive_entry(&stored, 1_700_000_000 + 90 * 86400 + 1).is_none());
-    }
-
-    #[test]
-    fn shard_prefixes_do_not_overlap() {
-        let first = prefix_end("c4/f/0000000001/");
-        assert!(first.as_str() <= "c4/f/0000000002/");
-    }
-
-    #[test]
-    fn ack_bytes_round_trip_shard_and_crawl() {
-        let bytes = serde_json::to_vec(&AckRef {
-            shard: 7,
-            crawl_id: "c1".into(),
-        })
-        .unwrap();
-        let (shard, crawl_id) = parse_ack(&bytes);
-        assert_eq!(shard, 7);
-        assert_eq!(crawl_id, "c1");
-        let (legacy_shard, legacy_crawl) = parse_ack(b"12");
-        assert_eq!(legacy_shard, 12);
-        assert!(legacy_crawl.is_empty());
-    }
-
-    #[test]
-    fn lease_tokens_fence_redelivery_and_expiry() {
-        let mut item = queued("example.com", "fence");
-        item.lease_token = "first".into();
-        let lease = Lease {
-            item: item.clone(),
-            at_ms: 100,
-        };
-        assert!(lease_matches(&lease, &item, 101));
-        item.lease_token = "second".into();
-        assert!(!lease_matches(&lease, &item, 101));
-        item.lease_token = "first".into();
-        assert!(!lease_matches(&lease, &item, 100 + LEASE_MS));
-        item.lease_token.clear();
-        assert!(!lease_matches(&lease, &item, 101));
-    }
-
-    fn queued(host: &str, id: &str) -> FrontierItem {
-        FrontierItem {
-            logical_page_id: String::new(),
-            page_execution: None,
-            id: id.into(),
-            crawl_id: "c1".into(),
-            tenant: "acme".into(),
-            url: format!("https://{host}/{id}"),
-            host: host.into(),
-            shard: 3,
-            attempt: 0,
-            depth: 0,
-            lane: "http".into(),
-            redelivered: 0,
-            lease_token: String::new(),
-        }
-    }
-
-    #[test]
-    fn skipping_a_host_lands_on_the_next_one() {
-        let lane = "c4/f/0000000003/http/";
-        let skip = prefix_end(&format!("{lane}{}/", host_segment("a.example")));
-        let same_host = queue_key(&queued("a.example", "zzz"));
-        let next_host = queue_key(&queued("b.example", "aaa"));
-        assert!(
-            same_host < skip,
-            "every key of the skipped host sorts before the cursor"
-        );
-        assert!(
-            next_host >= skip,
-            "the next host is still ahead of the cursor"
-        );
-        let empty = queue_key(&queued("", "x"));
-        assert!(empty.starts_with(&format!("{lane}_/")));
-    }
-
-    #[test]
-    fn conflict_backoff_grows_and_stays_bounded() {
-        for attempt in 0..20 {
-            let wait = conflict_backoff(attempt);
-            assert!(wait.as_millis() >= 4);
-            assert!(wait.as_millis() < 400, "capped at 2x the 200ms base");
-        }
-        assert!(conflict_backoff(0).as_millis() < 8);
-    }
-
-    #[test]
-    fn a_ready_item_gets_an_id_and_a_lane() {
-        let mut item = queued("a.example", "");
-        item.lane.clear();
-        let item = ready_item(item);
-        assert!(!item.id.is_empty());
-        assert_eq!(item.lane, "http");
-    }
 }
 
 const PUBLIC_ORIGINS: &str = "c4/audit/public-origins/";
@@ -4442,4 +4083,606 @@ async fn gc_public_origins(txn: &mut Transaction, now: u64) -> Result<(), Contro
         .await?;
     }
     txn_put(txn, PUBLIC_GC_CURSOR, last.as_bytes()).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires isolated local TiKV; uses OXCRAWL_TEST_TIKV_PD"]
+    async fn browser_handoff_uses_queue_hints_and_reports_rate_deadline() -> Result<(), ControlError>
+    {
+        let pd = std::env::var("OXCRAWL_TEST_TIKV_PD").expect("isolated TiKV required");
+        assert!(pd.starts_with("127.0.0.1:"));
+        let mut producer = TikvStore::connect(&pd).await.unwrap();
+        let mut worker = TikvStore::connect(&pd).await.unwrap();
+        producer.rps_milli = 1_000;
+        worker.rps_milli = 1_000;
+        let owned: Vec<u32> = (0..partitions()).collect();
+        let mut baseline = Vec::new();
+        let mut hinted = Vec::new();
+
+        // Exercise both paths at the same 256-partition, one-free-slot limit.
+        for sample in 0..21 {
+            let host = format!("{}.example", uuid::Uuid::new_v4());
+            let mut seed = queued(&host, &uuid::Uuid::new_v4().to_string());
+            seed.crawl_id.clone_from(&seed.id);
+            seed.shard = *owned.last().unwrap();
+            producer.enqueue(seed.clone()).await.unwrap();
+            let source = producer
+                .pull(&[seed.shard], "http", 1)
+                .await
+                .unwrap()
+                .remove(0);
+            let mut next = seed;
+            next.logical_page_id.clone_from(&source.id);
+            next.id = uuid::Uuid::new_v4().to_string();
+            next.lane = "browser".into();
+            assert!(producer.handoff(&source, next.clone()).await.unwrap());
+            producer.ack_item(&source).await.unwrap();
+            if sample == 0 {
+                let ready_at = state_txn!(&producer, txn, {
+                    let bytes = txn_get(&mut txn, &rate_key(&host)).await?.unwrap();
+                    let row: RateRow = serde_json::from_slice(&bytes).unwrap();
+                    Ok(row.updated_ms + 1_000)
+                })?;
+                worker
+                    .browser_recovery_at_ms
+                    .store(unix_ms(), Ordering::Relaxed);
+                let blocked = worker.pull_with_retry(&owned, "browser", 1).await.unwrap();
+                assert!(blocked.items.is_empty());
+                assert_eq!(blocked.retry_at_ms, Some(ready_at));
+                assert_eq!(worker.pull_cursor.load(Ordering::Relaxed), 0);
+                tokio::time::sleep(std::time::Duration::from_millis(
+                    ready_at.saturating_sub(unix_ms()),
+                ))
+                .await;
+            } else if sample == 1 {
+                // A browser item from an older writer has no queue hint.
+                let key = format!("{BROWSER_QUEUE_HINT_PREFIX}{:010}", next.shard);
+                state_txn!(&producer, txn, {
+                    txn.delete(key.clone()).await.map_err(txn_error)
+                })?;
+                let last_recovery = unix_ms();
+                worker
+                    .browser_recovery_at_ms
+                    .store(last_recovery, Ordering::Relaxed);
+                let waiting = worker.pull_with_retry(&owned, "browser", 1).await.unwrap();
+                assert!(waiting.items.is_empty());
+                assert_eq!(
+                    waiting.retry_at_ms,
+                    Some(last_recovery + BROWSER_RECOVERY_INTERVAL_MS)
+                );
+            }
+            worker.pull_cursor.store(0, Ordering::Relaxed);
+            let use_hint = sample % 2 == 0;
+            // Force the periodic compatibility sweep for the control group.
+            worker
+                .browser_recovery_at_ms
+                .store(if use_hint { unix_ms() } else { 0 }, Ordering::Relaxed);
+            let started = std::time::Instant::now();
+            let mut delivered = worker
+                .pull_with_retry(&owned, "browser", 1)
+                .await
+                .unwrap()
+                .items;
+            let elapsed = started.elapsed();
+            assert_eq!(delivered.len(), 1);
+            let delivered = delivered.remove(0);
+            assert_eq!(delivered.id, next.id);
+            assert_eq!(delivered.logical_page_id, source.id);
+            assert!(!delivered.lease_token.is_empty());
+            assert_eq!(
+                worker.pull_cursor.load(Ordering::Relaxed),
+                usize::from(!use_hint)
+            );
+            worker.ack_item(&delivered).await.unwrap();
+            if sample == 0 {
+                // Isolate queue scans in the timed samples.
+                producer.rps_milli = 2_000;
+                worker.rps_milli = 2_000;
+            } else if use_hint {
+                hinted.push(elapsed);
+            } else {
+                baseline.push(elapsed);
+            }
+        }
+        baseline.sort_unstable();
+        hinted.sort_unstable();
+        eprintln!(
+            "browser handoff pull median (10 runs each): full scan {:?}, hinted {:?}",
+            baseline[baseline.len() / 2],
+            hinted[hinted.len() / 2],
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn default_client_refuses_to_downgrade_https_endpoints() {
+        let error = TikvStore::connect_configured("127.0.0.1:1, HTTPS://127.0.0.1:2", None)
+            .await
+            .err()
+            .expect("reject HTTPS before opening a connection");
+        assert_eq!(
+            error.to_string(),
+            "HTTPS PD endpoints require a configured TiKV TLS client"
+        );
+    }
+
+    #[test]
+    fn grouped_tikv_conflicts_retry_without_retrying_terminal_or_unknown_outcomes() {
+        use tikv_client::{Error, ProtoKeyError};
+        let conflict = || {
+            Error::KeyError(Box::new(ProtoKeyError {
+                retryable: "write conflict".into(),
+                ..Default::default()
+            }))
+        };
+        let aborted = Error::KeyError(Box::new(ProtoKeyError {
+            abort: "transaction aborted".into(),
+            ..Default::default()
+        }));
+        assert!(matches!(
+            txn_error(Error::MultipleKeyErrors(vec![conflict()])),
+            ControlError::TiKvRetryableConflict
+        ));
+        assert!(!conflicted(&Error::MultipleKeyErrors(vec![
+            conflict(),
+            aborted
+        ])));
+        assert!(!conflicted(&Error::UndeterminedError(Box::new(conflict()))));
+        assert!(!conflicted(&Error::ExtractedErrors(vec![])));
+        let error = txn_error(Error::ExtractedErrors(vec![Error::KeyError(Box::new(
+            ProtoKeyError {
+                abort: "internal fields must not be logged".into(),
+                ..Default::default()
+            },
+        ))]));
+        assert_eq!(error.diagnostic_code(), "tikv_key_abort");
+        assert_eq!(error.to_string(), "TiKV operation failed (tikv_key_abort)");
+        let missing_status = || {
+            Error::MultipleKeyErrors(vec![Error::KeyError(Box::new(ProtoKeyError {
+                txn_not_found: Some(Default::default()),
+                ..Default::default()
+            }))])
+        };
+        assert!(matches!(
+            txn_read_error(missing_status()),
+            ControlError::TiKvRetryableConflict
+        ));
+        assert!(!conflicted(&missing_status()));
+    }
+
+    #[test]
+    fn stopped_delivery_recovery_only_accepts_the_expired_header_lock() {
+        let header = "c4/c/crawl";
+        let primary = "c4/w/0000000001/delivery";
+        let started = Timestamp {
+            physical: 10_000,
+            ..Default::default()
+        };
+        let mut now = started.clone();
+        let mut lock = tikv_client::ProtoLockInfo {
+            key: header.as_bytes().to_vec(),
+            primary_lock: primary.as_bytes().to_vec(),
+            lock_version: started.version(),
+            lock_type: 2,
+            lock_ttl: 3_000,
+            ..Default::default()
+        };
+        now.physical += 3_000 + STOPPED_LOCK_MIN_AGE_MS;
+        assert!(!recoverable_header_lock(&lock, header, primary, &now));
+        now.physical += 1;
+        assert!(recoverable_header_lock(&lock, header, primary, &now));
+        assert!(!recoverable_header_lock(
+            &lock,
+            header,
+            "another lease",
+            &now
+        ));
+        assert!(!recoverable_header_lock(
+            &lock,
+            "another crawl",
+            primary,
+            &now
+        ));
+        lock.use_async_commit = true;
+        assert!(!recoverable_header_lock(&lock, header, primary, &now));
+        lock.use_async_commit = false;
+        lock.lock_type = 0;
+        assert!(!recoverable_header_lock(&lock, header, primary, &now));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated local TiKV; uses OXCRAWL_TEST_TIKV_PD"]
+    async fn cancelling_before_commit_does_not_panic_or_write() {
+        let pd = std::env::var("OXCRAWL_TEST_TIKV_PD").expect("isolated TiKV required");
+        assert!(pd.starts_with("127.0.0.1:"), "test requires loopback PD");
+        let store = TikvStore::connect(&pd).await.unwrap();
+        let key = format!("fixture/cancellation/{}", uuid::Uuid::new_v4());
+        let buffered = tokio::sync::Notify::new();
+        let pending_txn = async {
+            state_txn!(&store, txn, {
+                txn_put(&mut txn, &key, b"uncommitted").await?;
+                buffered.notify_one();
+                std::future::pending::<Result<(), ControlError>>().await
+            })
+        };
+        tokio::select! {
+            _ = buffered.notified() => {},
+            result = pending_txn => panic!("transaction returned before cancellation: {result:?}"),
+        }
+        let value = async { state_txn!(&store, txn, { txn_get(&mut txn, &key).await }) }
+            .await
+            .unwrap();
+        assert!(value.is_none());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated local TiKV; uses OXCRAWL_TEST_TIKV_PD"]
+    async fn lock_resolution_retry_checks_the_lease_again() {
+        let pd = std::env::var("OXCRAWL_TEST_TIKV_PD").expect("isolated TiKV required");
+        assert!(pd.starts_with("127.0.0.1:"), "test requires loopback PD");
+        let store = TikvStore::connect(&pd).await.unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        let item = queued(&format!("{id}.example"), &id);
+        let shard = item.shard;
+        store.enqueue(item).await.unwrap();
+        let item = store.pull(&[shard], "http", 1).await.unwrap().remove(0);
+
+        crate::with_item_lease(item.clone(), async {
+            let mut attempts = 0;
+            let result = state_txn!(&store, _txn, {
+                attempts += 1;
+                if attempts == 1 {
+                    return Err(txn_error(tikv_client::Error::ResolveLockError(vec![])));
+                }
+                Ok(())
+            });
+            result.unwrap();
+            assert_eq!(attempts, 2);
+
+            let mut attempts = 0;
+            let result: Result<(), _> = state_txn!(&store, _txn, {
+                attempts += 1;
+                store.ack_item(&item).await?;
+                Err(txn_error(tikv_client::Error::ResolveLockError(vec![])))
+            });
+            assert!(matches!(result, Err(ControlError::LeaseMissing)));
+            assert_eq!(attempts, 1);
+            Ok::<_, ControlError>(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated local TiKV; uses OXCRAWL_TEST_TIKV_PD"]
+    async fn stopped_delivery_is_atomic_across_redelivery_and_lost_commit_reply()
+    -> Result<(), ControlError> {
+        let pd = std::env::var("OXCRAWL_TEST_TIKV_PD").expect("isolated TiKV required");
+        assert!(pd.starts_with("127.0.0.1:"));
+        let contract = crate::ClusterContract::new("ap-northeast-1".into(), 256).unwrap();
+        let first = TikvStore::connect_regional(&pd, contract.clone())
+            .await
+            .unwrap();
+        let second = TikvStore::connect_regional(&pd, contract).await.unwrap();
+        for cancelled in [false, true] {
+            let id = format!("ap-northeast-1~{}", uuid::Uuid::new_v4());
+            let host = format!("{}.example", uuid::Uuid::new_v4());
+            let mut seed = queued(&host, &uuid::Uuid::new_v4().to_string());
+            seed.shard = crate::partition_of(&host);
+            seed.crawl_id = id.clone();
+            seed.lane = "browser".into();
+            let header = CrawlHeader {
+                id: id.clone(),
+                tenant: seed.tenant.clone(),
+                status: "running".into(),
+                idempotency_key: None,
+                webhook_url: None,
+                payload_json: "{}".into(),
+                created_at: 0,
+                webhook_result: None,
+            };
+            first
+                .admit_queued(&header, 1, std::slice::from_ref(&seed))
+                .await
+                .unwrap();
+            if !cancelled {
+                // Older rows keep the event sequence in the crawl header.
+                state_txn!(&first, txn, {
+                    let mut row = get_row(&mut txn, &id).await?.unwrap();
+                    row.event_seq = 7;
+                    txn_put(
+                        &mut txn,
+                        &format!("c4/c/{id}"),
+                        &serde_json::to_vec(&row).unwrap(),
+                    )
+                    .await?;
+                    txn.delete(event_seq_key(&id)).await.map_err(txn_error)
+                })?;
+            }
+            let previous = first
+                .pull(&[seed.shard], "browser", 1)
+                .await
+                .unwrap()
+                .remove(0);
+            let created = first.get(&id).await.unwrap().unwrap().created_at;
+            assert!(
+                first
+                    .finish_stopped(&previous, Some(created))
+                    .await
+                    .is_err()
+            );
+            assert_eq!(first.progress(&id).await.unwrap().unwrap().remaining, 1);
+
+            // Model a dead worker and force its lease past expiry without waiting
+            // for the full reclaim interval. Both workers use the real TiKV API.
+            let key = lease_key(seed.shard, &seed.id);
+            state_txn!(&first, txn, {
+                let mut lease = check_item_lease(&mut txn, &previous).await?;
+                lease.at_ms = unix_ms() - LEASE_MS;
+                txn_put(&mut txn, &key, &serde_json::to_vec(&lease).unwrap()).await
+            })?;
+            let next = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    if let Some(item) = second
+                        .pull(&[seed.shard], "browser", 1)
+                        .await
+                        .unwrap()
+                        .pop()
+                    {
+                        break item;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(next.redelivered, 1);
+            assert!(matches!(
+                first.finish_stopped(&previous, Some(created + 1)).await,
+                Err(ControlError::LeaseSuperseded)
+            ));
+            assert!(
+                crate::with_item_lease(
+                    previous.clone(),
+                    first.append_page_once(&id, &seed.id, &serde_json::json!({}))
+                )
+                .await
+                .is_err()
+            );
+            if cancelled {
+                first.set_status(&id, "cancelled").await.unwrap();
+            }
+            let expected = if cancelled {
+                StoppedDelivery::Acknowledged
+            } else {
+                StoppedDelivery::Expired
+            };
+            assert_eq!(
+                second
+                    .finish_stopped(&next, Some(created + 1))
+                    .await
+                    .unwrap(),
+                Some(expected)
+            );
+
+            // Replay after the caller lost the commit reply. Completion and the
+            // failure event are durable and an older token cannot reuse the receipt.
+            assert_eq!(
+                first
+                    .finish_stopped(&next, Some(created + 1))
+                    .await
+                    .unwrap(),
+                Some(StoppedDelivery::AlreadyAcknowledged)
+            );
+            assert!(matches!(
+                first.finish_stopped(&previous, Some(created + 1)).await,
+                Err(ControlError::LeaseMissing)
+            ));
+            let status = if cancelled { "cancelled" } else { "failed" };
+            assert_eq!(first.get(&id).await.unwrap().unwrap().status, status);
+            assert_eq!(first.progress(&id).await.unwrap().unwrap().remaining, 0);
+            let events = first.events_after(&id, 0).await.unwrap();
+            let failures: Vec<_> = events
+                .iter()
+                .filter(|event| event.kind == "failed")
+                .map(|event| event.seq)
+                .collect();
+            assert_eq!(failures.as_slice(), if cancelled { &[][..] } else { &[8] });
+            assert!(
+                second
+                    .pull(&[seed.shard], "browser", 1)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            first.delete_crawl(&id).await.unwrap();
+        }
+        // This disposable fixture also runs the legacy-cluster tests.
+        let mut txn = first.client.begin_optimistic().await.unwrap();
+        txn.delete(crate::cluster::CLUSTER_KEY.to_string())
+            .await
+            .unwrap();
+        txn.commit().await.unwrap();
+        Ok(())
+    }
+
+    #[test]
+    fn signature_lookup_uses_only_the_crawl_signature() {
+        let signature = format!("crawl=:{}==:", "a".repeat(86));
+        let digest = crawl_signature_digest(&signature).unwrap();
+        assert!(valid_signature_digest(&digest));
+        assert_eq!(
+            crawl_signature_digest(&format!("{signature}, bot=:AA==:")),
+            Some(digest)
+        );
+        assert!(crawl_signature_digest("crawl=:AA==:").is_none());
+    }
+
+    #[test]
+    fn public_queries_accept_a_website_or_request_id() {
+        assert!(matches!(
+            parse_public_record_query("").unwrap(),
+            PublicRecordQuery::Recent
+        ));
+        assert!(matches!(
+            parse_public_record_query("example.com").unwrap(),
+            PublicRecordQuery::Origin(origin) if origin == "https://example.com"
+        ));
+        assert!(matches!(
+            parse_public_record_query("https://example.com/").unwrap(),
+            PublicRecordQuery::Origin(origin) if origin == "https://example.com"
+        ));
+        assert!(matches!(
+            parse_public_record_query("http://example.com/").unwrap(),
+            PublicRecordQuery::Origin(origin) if origin == "http://example.com"
+        ));
+        let id = "ab".repeat(32);
+        assert!(matches!(
+            parse_public_record_query(&id.to_ascii_uppercase()).unwrap(),
+            PublicRecordQuery::Id(found) if found == id
+        ));
+        assert!(parse_public_record_query("https://example.com/secret").is_err());
+        assert!(parse_public_record_query("customer-name").is_err());
+    }
+
+    #[test]
+    fn anonymous_archive_shows_public_crawl_metadata() {
+        assert!(matches!(
+            parse_archive_query("example.com").unwrap(),
+            PublicRecordQuery::Origin(origin) if origin == "https://example.com"
+        ));
+        assert!(matches!(
+            parse_archive_query("https://example.com/docs/intro?q=1").unwrap(),
+            PublicRecordQuery::Origin(origin) if origin == "https://example.com"
+        ));
+        assert!(parse_archive_query(&"ab".repeat(32)).is_err());
+        let mut stored = serde_json::json!({
+            "origin": "https://example.com",
+            "url": "https://example.com/docs/intro?q=1",
+            "crawled_at": 1_700_000_000_u64,
+            "crawled_at_ms": 1_700_000_000_123_u64,
+            "signature": "crawl=:secret:",
+            "request_id": "ab".repeat(32),
+            "billing": {"reservation": "customer-hold"}
+        });
+        let entry = project_archive_entry(&stored, 1_700_000_100).unwrap();
+        let text = entry.to_string();
+        assert_eq!(entry["origin"], "https://example.com");
+        assert_eq!(entry["url"], "https://example.com/docs/intro?q=1");
+        assert_eq!(entry["crawled_at"], 1_700_000_000_u64);
+        assert_eq!(entry["crawled_at_ms"], 1_700_000_000_123_u64);
+        assert!(!text.contains("signature"));
+        assert!(!text.contains("request_id"));
+        assert!(!text.contains("customer-hold"));
+        assert!(entry.get("crawl_id").is_none());
+        let id = "ap-northeast-1~7c9d9a51-7149-405a-bfa6-cba4e1b2157e";
+        stored["crawl_id"] = serde_json::json!(id);
+        let entry = project_archive_entry(&stored, 1_700_000_100).unwrap();
+        assert_eq!(entry["crawl_id"], id);
+        stored["crawl_id"] = serde_json::json!("invalid-task-id");
+        assert!(
+            project_archive_entry(&stored, 1_700_000_100)
+                .unwrap()
+                .get("crawl_id")
+                .is_none()
+        );
+        assert!(project_archive_entry(&stored, 1_700_000_000 + 90 * 86400 + 1).is_none());
+    }
+
+    #[test]
+    fn shard_prefixes_do_not_overlap() {
+        let first = prefix_end("c4/f/0000000001/");
+        assert!(first.as_str() <= "c4/f/0000000002/");
+    }
+
+    #[test]
+    fn ack_bytes_round_trip_shard_and_crawl() {
+        let bytes = serde_json::to_vec(&AckRef {
+            shard: 7,
+            crawl_id: "c1".into(),
+        })
+        .unwrap();
+        let (shard, crawl_id) = parse_ack(&bytes);
+        assert_eq!(shard, 7);
+        assert_eq!(crawl_id, "c1");
+        let (legacy_shard, legacy_crawl) = parse_ack(b"12");
+        assert_eq!(legacy_shard, 12);
+        assert!(legacy_crawl.is_empty());
+    }
+
+    #[test]
+    fn lease_tokens_fence_redelivery_and_expiry() {
+        let mut item = queued("example.com", "fence");
+        item.lease_token = "first".into();
+        let lease = Lease {
+            item: item.clone(),
+            at_ms: 100,
+        };
+        assert!(lease_matches(&lease, &item, 101));
+        item.lease_token = "second".into();
+        assert!(!lease_matches(&lease, &item, 101));
+        item.lease_token = "first".into();
+        assert!(!lease_matches(&lease, &item, 100 + LEASE_MS));
+        item.lease_token.clear();
+        assert!(!lease_matches(&lease, &item, 101));
+    }
+
+    fn queued(host: &str, id: &str) -> FrontierItem {
+        FrontierItem {
+            logical_page_id: String::new(),
+            page_execution: None,
+            id: id.into(),
+            crawl_id: "c1".into(),
+            tenant: "acme".into(),
+            url: format!("https://{host}/{id}"),
+            host: host.into(),
+            shard: 3,
+            attempt: 0,
+            depth: 0,
+            lane: "http".into(),
+            redelivered: 0,
+            lease_token: String::new(),
+        }
+    }
+
+    #[test]
+    fn skipping_a_host_lands_on_the_next_one() {
+        let lane = "c4/f/0000000003/http/";
+        let skip = prefix_end(&format!("{lane}{}/", host_segment("a.example")));
+        let same_host = queue_key(&queued("a.example", "zzz"));
+        let next_host = queue_key(&queued("b.example", "aaa"));
+        assert!(
+            same_host < skip,
+            "every key of the skipped host sorts before the cursor"
+        );
+        assert!(
+            next_host >= skip,
+            "the next host is still ahead of the cursor"
+        );
+        let empty = queue_key(&queued("", "x"));
+        assert!(empty.starts_with(&format!("{lane}_/")));
+    }
+
+    #[test]
+    fn conflict_backoff_grows_and_stays_bounded() {
+        for attempt in 0..20 {
+            let wait = conflict_backoff(attempt);
+            assert!(wait.as_millis() >= 4);
+            assert!(wait.as_millis() < 400, "capped at 2x the 200ms base");
+        }
+        assert!(conflict_backoff(0).as_millis() < 8);
+    }
+
+    #[test]
+    fn a_ready_item_gets_an_id_and_a_lane() {
+        let mut item = queued("a.example", "");
+        item.lane.clear();
+        let item = ready_item(item);
+        assert!(!item.id.is_empty());
+        assert_eq!(item.lane, "http");
+    }
 }

@@ -38,8 +38,10 @@ async fn main() {
     let ua = default_user_agent();
     let cache_dir = std::env::temp_dir().join(format!("crawl4rs-site-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&cache_dir);
-    let mut browser = crawl4rs::BrowserConfig::default();
-    browser.user_agent = ua.clone();
+    let browser = crawl4rs::BrowserConfig {
+        user_agent: ua.clone(),
+        ..Default::default()
+    };
     let crawler = Crawler::bootstrap(Options {
         shards: 1,
         sqpoll: false,
@@ -514,6 +516,10 @@ fn speedup(ai_ms: f64, rs_ms: f64) -> String {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The benchmark writes a single combined snapshot from both engines"
+)]
 fn write_dump(
     dir: &str,
     ua: &str,

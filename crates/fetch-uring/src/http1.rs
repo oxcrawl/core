@@ -28,8 +28,8 @@ enum Coding {
     Gzip(MultiGzDecoder<BodyOutput>),
     Deflate(DeflateDecoder<BodyOutput>),
     Deferred,
-    Brotli(BrotliDecoder),
-    Zstd(ZstdDecoder),
+    Brotli(Box<BrotliDecoder>),
+    Zstd(Box<ZstdDecoder>),
 }
 
 pub struct Http1 {
@@ -195,8 +195,8 @@ impl Http1 {
             "deflate" if self.prefetch => {
                 Coding::Deflate(DeflateDecoder::new(BodyOutput::default()))
             }
-            "br" if self.prefetch => Coding::Brotli(BrotliDecoder::new()),
-            "zstd" if self.prefetch => Coding::Zstd(ZstdDecoder::new()),
+            "br" if self.prefetch => Coding::Brotli(Box::new(BrotliDecoder::new())),
+            "zstd" if self.prefetch => Coding::Zstd(Box::new(ZstdDecoder::new())),
             _ => Coding::Deferred,
         };
         let te = self
@@ -502,7 +502,7 @@ impl Http1 {
                 self.decoded.extend_from_slice(&finished[self.emitted..]);
             }
             Coding::Brotli(dec) => {
-                let finished = std::mem::replace(dec, BrotliDecoder::new()).finish();
+                let finished = std::mem::replace(&mut **dec, BrotliDecoder::new()).finish();
                 if finished.len() > self.emitted {
                     self.decoded.extend_from_slice(&finished[self.emitted..]);
                 }

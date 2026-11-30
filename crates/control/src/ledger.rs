@@ -86,7 +86,8 @@ impl UsageLedger for PostgresLedger {
     }
 }
 
-pub fn today() -> String {
+#[cfg(any(test, feature = "local", feature = "tikv"))]
+pub(crate) fn today() -> String {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_secs())

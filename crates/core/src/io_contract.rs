@@ -99,6 +99,22 @@ fn validate_contract(raw: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// Validates the startup policy against the I/O contract built into this binary.
+///
+/// This checks configuration. Probe the running worker separately to verify kernel capabilities.
+///
+/// # Errors
+///
+/// Returns `InvalidInput` for an unknown policy and `Unsupported` if strict
+/// mode encounters owned transport gaps. A malformed embedded contract also
+/// fails validation in strict mode.
+///
+/// ```
+/// # fn main() -> std::io::Result<()> {
+/// crawl4rs_core::validate_io_policy("strict")?;
+/// # Ok(())
+/// # }
+/// ```
 pub fn validate_io_policy(policy: &str) -> io::Result<()> {
     match policy {
         "migration" => Ok(()),

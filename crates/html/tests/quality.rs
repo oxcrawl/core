@@ -364,8 +364,10 @@ fn native_markdown_and_plain_text_are_not_html() {
             .any(|i| i.src == "https://example.com/docs/img.png")
     );
     assert!(out.plain_text.contains("<b>literal</b>"));
-    let mut cfg = CrawlerRunConfig::default();
-    cfg.only_text = true;
+    let cfg = CrawlerRunConfig {
+        only_text: true,
+        ..Default::default()
+    };
     let out = HtmlProcessor.process(
         &page(
             "a # b *literal* `x*y`",
@@ -389,9 +391,11 @@ fn native_markdown_and_plain_text_are_not_html() {
 #[test]
 fn filters_keep_complete_blocks_and_report_empty_fallback() {
     let p = page("<main><p>短</p></main>", "text/html", "https://example.com");
-    let mut cfg = CrawlerRunConfig::default();
-    cfg.content_filter = ContentFilterKind::Pruning;
-    cfg.word_count_threshold = 200;
+    let mut cfg = CrawlerRunConfig {
+        content_filter: ContentFilterKind::Pruning,
+        word_count_threshold: 200,
+        ..Default::default()
+    };
     let out = HtmlProcessor.process(&p, &cfg);
     assert!(out.markdown.fit.contains("短"));
     assert!(out.metadata["content_quality.warnings"].contains("filter_empty_fallback"));
@@ -411,8 +415,10 @@ fn filters_keep_complete_blocks_and_report_empty_fallback() {
 }
 #[test]
 fn only_text_preserves_literal_punctuation() {
-    let mut cfg = CrawlerRunConfig::default();
-    cfg.only_text = true;
+    let cfg = CrawlerRunConfig {
+        only_text: true,
+        ..Default::default()
+    };
     let out = HtmlProcessor.process(
         &page(
             "<p>C# 和 <code>a*b</code> 与 # 标签</p>",
@@ -448,8 +454,10 @@ fn markdown_code_whitespace_and_native_gfm_fit_are_preserved() {
 
 #[test]
 fn excluded_selector_uses_dom_nodes_and_truncation_is_visible() {
-    let mut cfg = CrawlerRunConfig::default();
-    cfg.excluded_selector = Some(".remove".into());
+    let cfg = CrawlerRunConfig {
+        excluded_selector: Some(".remove".into()),
+        ..Default::default()
+    };
     let out = HtmlProcessor.process(
         &page(
             "<p>keep</p><p class=remove>remove &amp; entity</p>",
@@ -534,9 +542,11 @@ fn generated_markdown_parses_into_expected_structures() {
 
 #[test]
 fn pruning_does_not_split_inline_text_in_a_leaf_container() {
-    let mut cfg = CrawlerRunConfig::default();
-    cfg.content_filter = ContentFilterKind::Pruning;
-    cfg.word_count_threshold = 5;
+    let cfg = CrawlerRunConfig {
+        content_filter: ContentFilterKind::Pruning,
+        word_count_threshold: 5,
+        ..Default::default()
+    };
     let p = page(
         "<main><div>中文<span>完整正文应当保留</span>结尾</div><p>另一个足够长的完整段落内容。</p></main>",
         "text/html",
@@ -622,9 +632,11 @@ fn selector_fallbacks_are_visible_without_losing_content() {
         (".missing", "css_selector_no_match_fallback"),
         ("[", "invalid_css_selector"),
     ] {
-        let mut cfg = CrawlerRunConfig::default();
-        cfg.css_selector = Some(selector.into());
-        cfg.excluded_selector = Some("[".into());
+        let cfg = CrawlerRunConfig {
+            css_selector: Some(selector.into()),
+            excluded_selector: Some("[".into()),
+            ..Default::default()
+        };
         let out = HtmlProcessor.process(
             &page("<main>保留正文</main>", "text/html", "https://example.com"),
             &cfg,

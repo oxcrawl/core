@@ -346,11 +346,11 @@ fn strip_noscript_tags(html: &str) -> String {
     while i < html.len() {
         let is_open = starts_ci(&bytes[i..], b"<noscript") && tag_boundary(bytes, i + 9);
         let is_close = starts_ci(&bytes[i..], b"</noscript") && tag_boundary(bytes, i + 10);
-        if is_open || is_close {
-            if let Some(end) = bytes[i..].iter().position(|b| *b == b'>') {
-                i += end + 1;
-                continue;
-            }
+        if (is_open || is_close)
+            && let Some(end) = bytes[i..].iter().position(|b| *b == b'>')
+        {
+            i += end + 1;
+            continue;
         }
         let ch = html[i..].chars().next().unwrap();
         out.push(ch);
@@ -430,19 +430,14 @@ fn flatten_blocks<'a>(blocks: &[Block<'a>]) -> Vec<Tok<'a>> {
 
 fn base_from_tokens(toks: &[Tok<'_>], page_url: &str) -> String {
     for tok in toks {
-        if let Tok::Start { name, attrs, .. } = tok {
-            if name.eq_ignore_ascii_case("base") {
-                if let Some((_, href)) = attrs.iter().find(|(k, _)| k.eq_ignore_ascii_case("href"))
-                {
-                    if let Ok(base) = Url::parse(page_url) {
-                        if let Ok(joined) = base.join(href) {
-                            if matches!(joined.scheme(), "http" | "https") {
-                                return joined.to_string();
-                            }
-                        }
-                    }
-                }
-            }
+        if let Tok::Start { name, attrs, .. } = tok
+            && name.eq_ignore_ascii_case("base")
+            && let Some((_, href)) = attrs.iter().find(|(k, _)| k.eq_ignore_ascii_case("href"))
+            && let Ok(base) = Url::parse(page_url)
+            && let Ok(joined) = base.join(href)
+            && matches!(joined.scheme(), "http" | "https")
+        {
+            return joined.to_string();
         }
     }
     page_url.to_string()
@@ -513,14 +508,14 @@ fn walk<'a>(
                     link_title.clear();
                     if let Some(href) = attr(attrs, "href") {
                         let href = std::borrow::Cow::Borrowed(href);
-                        if let Some(abs) = absolute(base, href.as_ref()) {
-                            if !is_infrastructure_url(&abs) {
-                                current_link = Some(abs);
-                                link_title =
-                                    std::borrow::Cow::Borrowed(attr(attrs, "title").unwrap_or(""))
-                                        .trim()
-                                        .to_string();
-                            }
+                        if let Some(abs) = absolute(base, href.as_ref())
+                            && !is_infrastructure_url(&abs)
+                        {
+                            current_link = Some(abs);
+                            link_title =
+                                std::borrow::Cow::Borrowed(attr(attrs, "title").unwrap_or(""))
+                                    .trim()
+                                    .to_string();
                         }
                     }
                 }
@@ -641,14 +636,7 @@ fn walk<'a>(
                 }
                 if lname == "tr" {
                     if let Some(table) = table.as_mut() {
-                        if header_row
-                            || table.headers.is_empty()
-                                && row.iter().all(|c| !c.is_empty())
-                                && table.rows.is_empty()
-                                && header_row
-                        {
-                            table.headers = row.clone();
-                        } else if header_row && table.headers.is_empty() {
+                        if header_row {
                             table.headers = row.clone();
                         } else {
                             table.rows.push(row.clone());
@@ -657,13 +645,13 @@ fn walk<'a>(
                     row.clear();
                     header_row = false;
                 }
-                if lname == "table" {
-                    if let Some(built) = table.take() {
-                        tables.push(TableData {
-                            headers: built.headers,
-                            rows: built.rows,
-                        });
-                    }
+                if lname == "table"
+                    && let Some(built) = table.take()
+                {
+                    tables.push(TableData {
+                        headers: built.headers,
+                        rows: built.rows,
+                    });
                 }
                 filtered.push(Tok::End { name });
             }
@@ -1148,743 +1136,6 @@ pub(crate) fn unwrap_citation(text: &str) -> &str {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn has_empty_markdown_link(markdown: &str) -> bool {
-        markdown
-            .match_indices("[](")
-            .any(|(idx, _)| !markdown[..idx].ends_with('!'))
-    }
-
-    #[test]
-    fn extraction_omits_loading_images_and_hidden_svg_definitions() {
-        let page = FetchedPage {
-            final_url: "https://example.com/chart".into(),
-            body: br#"<html><body><a href="/chart"><svg><defs><g id="countdown"><text>Placeholder countdown</text></g></defs><text>Visible chart label</text></svg></a>
-              <img src="/loader_beige_2x.gif" alt="Loading">
-              <img src="/spinner.gif" data-src="/actual-figure.jpg" alt="Loading&#x2026;">
-              <img src="/loader.jpg" alt="Wheeled front loader">
-              </body></html>"#.to_vec(),
-            ..FetchedPage::default()
-        };
-        for markdown_source in [MarkdownSource::Raw, MarkdownSource::Cleaned] {
-            let cfg = CrawlerRunConfig {
-                markdown_source,
-                ..Default::default()
-            };
-            let result = HtmlProcessor.process(&page, &cfg);
-            assert!(!result.markdown.raw.contains("Placeholder countdown"));
-            assert!(!result.plain_text.contains("Placeholder countdown"));
-            assert!(result.markdown.raw.contains("Visible chart label"));
-            assert!(result.cleaned_html.contains("<defs>"));
-            assert!(result.markdown.raw.contains("/actual-figure.jpg"));
-            assert!(result.markdown.raw.contains("/loader.jpg"));
-            assert!(!result.markdown.raw.contains("/loader_beige_2x.gif"));
-            assert!(!result.markdown.raw.contains("/spinner.gif"));
-            assert_eq!(result.media.images.len(), 2);
-        }
-    }
-
-    #[test]
-    fn head_pagination_preserves_the_base_and_reuses_matching_article_links() {
-        let page = page_of(
-            r##"<html><head><base href="/chapters/">
-            <link rel="NeXt" href="?page=2#intro" title="Second chapter">
-            <link rel="next alternate" href="third.html">
-            <link rel="next" href="?page=2">
-            <link rel="next" class="ignore" href="/excluded">
-            <link rel="next" href="/post#self">
-            <link rel="next" href="https://other.example/elsewhere">
-            <link rel="next" href="https://user:pass@example.com/credentials">
-            <link rel="prev" href="/previous">
-            </head><body><article><a href="/ordinary">Ordinary</a>
-            <a href="?page=2#intro">Read chapter two</a></article></body></html>"##,
-        );
-        let cfg = CrawlerRunConfig {
-            css_selector: Some("article".into()),
-            excluded_selector: Some(".ignore".into()),
-            exclude_external_links: true,
-            ..Default::default()
-        };
-        let result = HtmlProcessor.process(&page, &cfg);
-        let links = &result.links.internal;
-        assert_eq!(
-            links
-                .iter()
-                .map(|link| link.href.as_str())
-                .collect::<Vec<_>>(),
-            [
-                "https://example.com/chapters/?page=2#intro",
-                "https://example.com/chapters/third.html",
-                "https://example.com/ordinary",
-            ]
-        );
-        assert_eq!(links[0].text, "Read chapter two");
-        assert!(result.links.external.is_empty());
-        assert!(!result.markdown.raw.contains("third.html"));
-    }
-
-    #[test]
-    fn markdown_links_and_title() {
-        let html = b"<html><head><title>Hello</title><meta name=\"description\" content=\"Desc\"></head><body><nav class=\"mw-panel\">nope</nav><h1>Title</h1><p>Hello <a href=\"/a\">world</a> and more words here.</p><img src=\"/i.png\" alt=\"pic\"><table><tr><th>H</th></tr><tr><td>C</td></tr></table></body></html>";
-        let page = FetchedPage {
-            url: "https://example.com/page".into(),
-            final_url: "https://example.com/page".into(),
-            status: 200,
-            headers: vec![],
-            body: html.to_vec(),
-            early_links: vec![],
-            screenshot: None,
-            pdf: None,
-            js_result: None,
-            ..FetchedPage::default()
-        };
-        let mut cfg = CrawlerRunConfig::default();
-        cfg.excluded_tags = vec!["nav".into()];
-        let processed = HtmlProcessor.process(&page, &cfg);
-        assert_eq!(
-            processed.metadata.get("description").map(String::as_str),
-            Some("Desc")
-        );
-        assert_eq!(
-            processed.metadata.get("title").map(String::as_str),
-            Some("Hello")
-        );
-        assert!(processed.markdown.raw.contains("# Title"));
-        assert!(
-            processed
-                .markdown
-                .raw
-                .contains("[world](https://example.com/a)")
-        );
-        assert!(
-            processed
-                .markdown
-                .markdown_with_citations
-                .contains("world[1]")
-        );
-        assert!(
-            processed
-                .markdown
-                .references_markdown
-                .contains("https://example.com/a")
-        );
-        assert!(!processed.markdown.filtered);
-        assert!(
-            processed
-                .markdown
-                .raw
-                .contains("![pic](https://example.com/i.png)")
-        );
-        assert!(
-            processed
-                .links
-                .internal
-                .iter()
-                .any(|l| l.href.ends_with("/a"))
-        );
-        assert!(!processed.cleaned_html.contains("<nav"));
-        assert_eq!(processed.tables.len(), 1);
-        assert_eq!(processed.media.images.len(), 1);
-    }
-
-    #[test]
-    fn drops_doctype_honeypot_and_keeps_link_titles() {
-        let html = "<!doctype html><html><head><title> \n 容器与动态链接 \n </title></head><body><a href=\"/cdn-cgi/content?id=1\"></a><a href=\"/about\" title=\"关于\">关于</a><a href=\"#top\" title=\"回到顶部 (Alt + G)\"></a><a href=\"/logo\" title=\"ffgan's blog (Alt + H)\">logo</a><p>正文</p></body></html>";
-        let page = FetchedPage {
-            url: "https://example.com/post".into(),
-            final_url: "https://example.com/post".into(),
-            status: 200,
-            headers: vec![],
-            body: html.as_bytes().to_vec(),
-            early_links: vec![],
-            screenshot: None,
-            pdf: None,
-            js_result: None,
-            ..FetchedPage::default()
-        };
-        let mut cfg = CrawlerRunConfig::default();
-        cfg.word_count_threshold = 0;
-        let processed = HtmlProcessor.process(&page, &cfg);
-        let md = &processed.markdown.raw;
-        assert!(!md.to_ascii_lowercase().contains("<!doctype"));
-        assert!(!md.contains("cdn-cgi"));
-        assert!(md.contains("[关于](https://example.com/about)"));
-        assert!(md.contains("[回到顶部 (Alt + G)](https://example.com/post#top)"));
-        assert!(md.contains("[logo](https://example.com/logo \"ffgan's blog \\(Alt + H\\)\")"));
-        assert!(md.contains("正文"));
-        assert_eq!(
-            processed.metadata.get("title").map(String::as_str),
-            Some("容器与动态链接")
-        );
-        assert!(
-            processed
-                .links
-                .internal
-                .iter()
-                .any(|link| link.text == "回到顶部 (Alt + G)")
-        );
-        assert!(
-            processed
-                .links
-                .internal
-                .iter()
-                .all(|link| !link.href.contains("cdn-cgi"))
-        );
-    }
-
-    #[test]
-    fn word_threshold_preserves_inline_commands_and_short_content() {
-        let html = r#"<html><body>
-            <span>Menu</span>
-            <p>然后就可以直接执行<code>go mod tidy</code>。装依赖没有什么问题，大部分情况下都是网络问题，记得全程科学上网。最后就尝试一下<code>go build</code>。</p>
-            <p>首先需要安装Go,<code>dnf install go -y</code>。</p>
-            <p>里面目前列出了<code>linux/ppc64le linux/amd64</code>为<code>SUPPORTED_OSARCH</code>。</p>
-            <pre><code>make test</code></pre>
-        </body></html>"#;
-        let page = FetchedPage {
-            url: "https://example.com/post".into(),
-            final_url: "https://example.com/post".into(),
-            status: 200,
-            headers: vec![],
-            body: html.as_bytes().to_vec(),
-            early_links: vec![],
-            screenshot: None,
-            pdf: None,
-            js_result: None,
-            ..FetchedPage::default()
-        };
-        let mut cfg = CrawlerRunConfig::default();
-        cfg.word_count_threshold = 200;
-        let processed = HtmlProcessor.process(&page, &cfg);
-        let md = &processed.markdown.raw;
-        assert!(md.contains("然后就可以直接执行`go mod tidy`"), "{md}");
-        assert!(md.contains("尝试一下`go build`"), "{md}");
-        assert!(md.contains("首先需要安装Go,`dnf install go -y`"), "{md}");
-        assert!(
-            md.contains("`linux/ppc64le linux/amd64`为`SUPPORTED_OSARCH`"),
-            "{md}"
-        );
-        assert!(md.contains("make test"), "{md}");
-        assert!(!md.contains("`make test`"), "{md}");
-        assert!(md.contains("Menu"), "{md}");
-    }
-
-    #[test]
-    fn truncate_stops_on_a_char_boundary() {
-        let mut text = "你".repeat(4);
-        truncate_utf8(&mut text, 4);
-        assert!(text.is_char_boundary(text.len()));
-        assert_eq!(text, "你");
-    }
-
-    #[test]
-    fn large_page_survives_the_fit_html_cap() {
-        let html = format!("<p>{}</p>", "水".repeat(120_000));
-        let page = FetchedPage {
-            url: "https://example.com/big".into(),
-            final_url: "https://example.com/big".into(),
-            status: 200,
-            headers: vec![],
-            body: html.into_bytes(),
-            ..FetchedPage::default()
-        };
-        let mut cfg = CrawlerRunConfig::default();
-        cfg.word_count_threshold = 0;
-        let processed = HtmlProcessor.process(&page, &cfg);
-        assert!(processed.fit_html.len() <= 300_000);
-        assert!(
-            processed
-                .markdown
-                .raw
-                .chars()
-                .filter(|ch| *ch == '水')
-                .count()
-                > 1_000
-        );
-    }
-
-    #[test]
-    fn article_markdown_drops_chrome_and_keeps_formula() {
-        let html = r##"<html><head><title>水</title></head><body>
-            <a class="mw-jump-link" href="#content">跳转到内容</a>
-            <header class="vector-header mw-header"><nav aria-label="站点">主菜单</nav><a href="/login">创建账号</a></header>
-            <main>
-            <header class="mw-body-header">
-            <nav>开关目录</nav>
-            <h1>水</h1>
-            <div id="p-lang-btn" class="vector-dropdown mw-portlet-lang">277种语言
-            <ul><li><a href="https://en.wikipedia.org/wiki/Water">English</a></li></ul></div>
-            </header>
-            <div id="siteSub">维基百科，自由的百科全书</div>
-            <div id="mw-content-text">
-            <p><b>水</b>（<a href="/wiki/%E6%B0%A2" title="氢">H</a><sub>2</sub><a href="/wiki/%E6%B0%A7" title="氧">O</a><sub></sub>）是一种无机化合物，常温下为无色透明液体<sup class="reference"><a href="#cite_note-2"><span class="cite-bracket">&#91;</span>2<span class="cite-bracket">&#93;</span></a></sup>。</p>
-            <p>参考 <a href="/w/index.php?title=%E6%B0%B4&amp;action=edit">编辑本页</a> 可以看到更多说明文字。</p>
-            <table class="navbox"><tr><td>导航模板不应出现在正文</td></tr></table>
-            <a href="/wiki/File:Icon.svg"></a>
-            </div>
-            <footer class="page-footer"><nav aria-label="Pagination" class="pagination"><a href="/page/2/">下一页</a></nav></footer>
-            </main>
-            <footer id="footer" class="mw-footer">免责声明</footer>
-            </body></html>"##;
-        let page = FetchedPage {
-            url: "https://zh.wikipedia.org/wiki/水".into(),
-            final_url: "https://zh.wikipedia.org/wiki/水".into(),
-            status: 200,
-            headers: vec![],
-            body: html.as_bytes().to_vec(),
-            ..FetchedPage::default()
-        };
-        let mut cfg = CrawlerRunConfig::default();
-        cfg.word_count_threshold = 0;
-        let processed = HtmlProcessor.process(&page, &cfg);
-        let md = &processed.markdown.raw;
-        assert!(md.contains("H₂O"), "{md}");
-        assert!(md.contains("无机化合物"), "{md}");
-        assert!(md.contains("[2]("), "{md}");
-        assert!(md.contains("action=edit"), "{md}");
-        assert!(!md.contains("&amp;"), "{md}");
-        assert!(!md.contains("&#91;"), "{md}");
-        assert!(!has_empty_markdown_link(md), "{md}");
-        assert!(!md.contains("主菜单"), "{md}");
-        assert!(!md.contains("创建账号"), "{md}");
-        assert!(!md.contains("277种语言"), "{md}");
-        assert!(!md.contains("English"), "{md}");
-        assert!(!md.contains("自由的百科全书"), "{md}");
-        assert!(!md.contains("导航模板"), "{md}");
-        assert!(!md.contains("免责声明"), "{md}");
-        assert!(!md.contains("跳转到内容"), "{md}");
-        assert!(md.contains("下一页"), "{md}");
-        assert!(md.contains("# 水"), "{md}");
-    }
-
-    #[test]
-    fn omitted_list_end_inside_nav_does_not_hide_the_article() {
-        // Real nav bars omit `</li>`. Depth counting then never closes the
-        // nav, and the article after it disappears from the markdown.
-        let html = b"<html><head><title>ffgan's blog</title></head><body>\
-<header class=header><nav class=nav><ul>\
-<li><a href=/about>About</a>\
-<li><a href=/archive>Archive</a>\
-</ul></nav></header>\
-<main><article><h2>Penang</h2><p>The company trip went to Penang and Langkawi and wrote down the streets and food.</p></article></main>\
-</body></html>";
-        let page = FetchedPage {
-            url: "https://blog.ffgan.com/".into(),
-            final_url: "https://blog.ffgan.com/".into(),
-            status: 200,
-            headers: vec![],
-            body: html.to_vec(),
-            ..FetchedPage::default()
-        };
-        let mut cfg = CrawlerRunConfig::default();
-        cfg.word_count_threshold = 0;
-        let processed = HtmlProcessor.process(&page, &cfg);
-        let md = &processed.markdown.raw;
-        assert!(md.contains("Penang"), "{md}");
-        assert!(md.contains("Langkawi"), "{md}");
-    }
-
-    #[test]
-    fn unclosed_noscript_keeps_the_rest_of_the_page() {
-        let html = "<html><body><noscript><p>隐藏正文</p><p>后面还有</p></body></html>";
-        let page = page_of(html);
-        let mut cfg = CrawlerRunConfig::default();
-        cfg.word_count_threshold = 0;
-        let processed = HtmlProcessor.process(&page, &cfg);
-        assert!(
-            processed.markdown.raw.contains("隐藏正文"),
-            "{}",
-            processed.markdown.raw
-        );
-        assert!(
-            processed.markdown.raw.contains("后面还有"),
-            "{}",
-            processed.markdown.raw
-        );
-        let balanced = "<html><body><noscript>only this</noscript><p>keep</p></body></html>";
-        let processed = HtmlProcessor.process(&page_of(balanced), &cfg);
-        assert!(
-            !processed.markdown.raw.contains("only this"),
-            "{}",
-            processed.markdown.raw
-        );
-        assert!(
-            processed.markdown.raw.contains("keep"),
-            "{}",
-            processed.markdown.raw
-        );
-    }
-
-    #[test]
-    fn css_selector_miss_keeps_the_document() {
-        let html = "<html><body><p>全文还在</p></body></html>";
-        let page = page_of(html);
-        let mut cfg = CrawlerRunConfig::default();
-        cfg.word_count_threshold = 0;
-        cfg.css_selector = Some("article".into());
-        let processed = HtmlProcessor.process(&page, &cfg);
-        assert!(
-            processed.markdown.raw.contains("全文还在"),
-            "{}",
-            processed.markdown.raw
-        );
-        cfg.css_selector = Some("p".into());
-        let processed = HtmlProcessor.process(&page, &cfg);
-        assert!(
-            processed.markdown.raw.contains("全文还在"),
-            "{}",
-            processed.markdown.raw
-        );
-    }
-
-    #[test]
-    fn css_selector_keeps_repeated_rows_and_their_table_context() {
-        let page = page_of(
-            r#"<html><head><title>Published listings</title><base href="https://example.com/news/"></head>
-            <body><nav><a href="/unrelated">Unrelated page</a></nav><table id="listings">
-              <tr class="listing"><td><a href="first">First listing</a></td></tr>
-              <tr class="listing sponsor"><td>Sponsored slot</td></tr>
-              <tr class="listing"><td><a href="second"><span>Second listing</span></a></td></tr>
-            </table></body></html>"#,
-        );
-        let cfg = CrawlerRunConfig {
-            css_selector: Some(".listing, .listing span".into()),
-            excluded_selector: Some("#listings .sponsor".into()),
-            ..Default::default()
-        };
-        let processed = HtmlProcessor.process(&page, &cfg);
-        let markdown = &processed.markdown.raw;
-        assert!(markdown.contains("First listing"), "{markdown}");
-        assert_eq!(markdown.matches("Second listing").count(), 1, "{markdown}");
-        assert!(!markdown.contains("Sponsored slot"), "{markdown}");
-        assert!(!markdown.contains("Unrelated page"), "{markdown}");
-        assert_eq!(processed.metadata["title"], "Published listings");
-        assert_eq!(processed.tables.len(), 1);
-        assert_eq!(processed.links.internal.len(), 2);
-        assert_eq!(
-            processed.links.internal[1].href,
-            "https://example.com/news/second"
-        );
-    }
-
-    #[test]
-    fn markdown_targets_keep_all_matching_sections_once_and_preserve_page_links() {
-        let page = page_of(
-            r#"<html><body>
-            <p><a href="/outside">Outside content</a></p>
-            <article class="result"><h2>First result</h2><p class="inner">Nested result</p>
-              <aside>Excluded sidebar</aside></article>
-            <article class="result"><h2>Second result</h2><p>Second body</p></article>
-            <aside><p class="result">Excluded ancestor</p></aside>
-            </body></html>"#,
-        );
-        for (source, content_filter) in [
-            (MarkdownSource::Cleaned, ContentFilterKind::None),
-            (MarkdownSource::Fit, ContentFilterKind::None),
-            (MarkdownSource::Fit, ContentFilterKind::Pruning),
-        ] {
-            let cfg = CrawlerRunConfig {
-                markdown_source: source,
-                content_filter,
-                target_elements: vec![
-                    ".inner".into(),
-                    ".absent".into(),
-                    ":".into(),
-                    ".result".into(),
-                ],
-                excluded_tags: vec!["aside".into()],
-                word_count_threshold: 0,
-                ..Default::default()
-            };
-            let processed = HtmlProcessor.process(&page, &cfg);
-            let markdown = &processed.markdown.raw;
-            assert!(markdown.contains("## First result"), "{markdown}");
-            assert!(markdown.contains("## Second result"), "{markdown}");
-            assert_eq!(markdown.matches("Nested result").count(), 1, "{markdown}");
-            assert!(!markdown.contains("Outside content"), "{markdown}");
-            assert!(!markdown.contains("Excluded"), "{markdown}");
-            assert!(markdown.find("First result") < markdown.find("Second result"));
-            assert!(processed.cleaned_html.contains("Outside content"));
-            assert!(!processed.fit_html.contains("Outside content"));
-            assert_eq!(
-                processed.metadata["content_quality.warnings"],
-                "invalid_target_element_selector"
-            );
-            assert!(
-                processed
-                    .links
-                    .internal
-                    .iter()
-                    .any(|link| link.href.ends_with("/outside"))
-            );
-        }
-    }
-
-    #[test]
-    fn markdown_target_misses_fall_back_to_cleaned_content_once() {
-        let page = page_of("<p>Keep this text</p><aside>Exclude this text</aside>");
-        let cfg = CrawlerRunConfig {
-            target_elements: vec![".missing".into(), "#absent".into()],
-            excluded_tags: vec!["aside".into()],
-            ..Default::default()
-        };
-        let processed = HtmlProcessor.process(&page, &cfg);
-        assert_eq!(processed.markdown.raw.trim(), "Keep this text");
-        assert_eq!(
-            processed.metadata["content_quality.warnings"],
-            "target_elements_no_match_fallback"
-        );
-    }
-
-    #[test]
-    fn markdown_keeps_tables_lists_quotes_and_code() {
-        let html = r#"<html><body>
-            <table><tr><th>H</th><th>I</th></tr><tr><td>C</td><td>D|E</td></tr></table>
-            <ol><li>One<ul><li>Nest</li></ul></li><li>Two</li></ol>
-            <blockquote><p>First line</p><p>Second line</p></blockquote>
-            <hr>
-            <pre><code class="language-rust">fn main() { let v: Vec<String> = vec![]; }</code></pre>
-            <p>之后还有正文</p>
-            <p>see <a href="/a"><strong>world</strong></a> now</p>
-        </body></html>"#;
-        let mut cfg = CrawlerRunConfig::default();
-        cfg.word_count_threshold = 0;
-        let processed = HtmlProcessor.process(&page_of(html), &cfg);
-        let md = &processed.markdown.raw;
-        assert!(
-            md.lines()
-                .any(|line| line.contains("| H |") && line.contains('I')),
-            "{md}"
-        );
-        assert!(md.contains("| C |") && md.contains("D\\|E"), "{md}");
-        assert!(md.contains("1. One"), "{md}");
-        assert!(md.contains("2. Two"), "{md}");
-        assert!(md.contains("Nest"), "{md}");
-        assert!(md.contains("> First line"), "{md}");
-        assert!(md.contains("> Second line"), "{md}");
-        assert!(md.lines().any(|line| line.trim() == "---"), "{md}");
-        assert!(md.contains("```rust"), "{md}");
-        assert!(md.contains("Vec<String>"), "{md}");
-        assert!(md.contains("之后还有正文"), "{md}");
-        assert!(md.contains("[**world**](https://example.com/a)"), "{md}");
-    }
-
-    #[test]
-    fn markdown_keeps_tex_strike_tasks_and_footnotes() {
-        let html = r##"<html><body>
-            <p>Energy <script type="math/tex">E=mc^2</script> and <script type="math/tex; mode=display">\frac{1}{2}</script> then <span id="eq" class="math math-inline">a^2+b^2</span>.</p>
-            <span class="katex"><span class="katex-mathml"><math><semantics><mrow><mi>1</mi></mrow><annotation encoding="application/x-tex">\frac{1}{2}</annotation></semantics></math></span><span class="katex-html" aria-hidden="true"><span>12</span></span></span>
-            <span class="mwe-math-element"><span class="mwe-math-mathml-inline"><math alttext="{\displaystyle E=mc^{2}}"><semantics><mrow><mi>E</mi></mrow><annotation encoding="application/x-tex">E=mc^{2}</annotation></semantics></math></span><img class="mwe-math-fallback-image-inline" alt="E=mc^{2}" src="/formula.svg"></span>
-            <p>see <del>old</del> and <s>gone</s></p>
-            <ul><li><input type="checkbox" checked> Done</li><li><input type="checkbox"> Later</li></ul>
-            <p>Note<sup class="footnote-ref"><a href="#fn1" id="fnref1">[1]</a></sup> and <a href="#cite_note-2"><span>[</span>2<span>]</span></a></p>
-            <section class="footnotes"><ol><li id="fn1" role="doc-endnote"><p>The note.</p><a href="#fnref1" class="footnote-backref">↩</a></li></ol></section>
-            <p>之后</p>
-        </body></html>"##;
-        let mut cfg = CrawlerRunConfig::default();
-        cfg.word_count_threshold = 0;
-        let md = HtmlProcessor.process(&page_of(html), &cfg).markdown.raw;
-        assert!(md.contains("$E=mc^2$"), "{md}");
-        assert!(md.contains("$$") && md.contains("\\frac{1}{2}"), "{md}");
-        assert!(md.contains("$a^2+b^2$"), "{md}");
-        assert_eq!(md.matches("$E=mc^{2}$").count(), 1, "{md}");
-        assert!(!md.contains("!["), "{md}");
-        assert!(!md.contains(">12<") && !md.contains("12"), "{md}");
-        assert!(md.contains("~~old~~") && md.contains("~~gone~~"), "{md}");
-        assert!(md.contains("[x]") && md.contains("Done"), "{md}");
-        assert!(md.contains("[ ]") && md.contains("Later"), "{md}");
-        assert!(md.contains("[^1]"), "{md}");
-        assert!(md.contains("[^1]: The note."), "{md}");
-        assert!(md.contains("[2]("), "{md}");
-        assert!(!md.contains("fnref"), "{md}");
-        assert!(md.contains("之后"), "{md}");
-    }
-
-    #[test]
-    fn markdown_keeps_common_extensions() {
-        let html = r##"<html><body>
-            <p>Press <kbd>Ctrl</kbd>+<kbd>C</kbd>, <mark>this</mark>, and <ins>new</ins>.</p>
-            <p><abbr title="Hypertext Transfer Protocol">HTTP</abbr> <q>hello</q> <cite>Book</cite> <var>x</var></p>
-            <dl><dt>Term</dt><dd>Means this.</dd></dl>
-            <figure><img src="/pic.png" alt="pic"><figcaption>A caption</figcaption></figure>
-            <iframe src="https://example.com/embed" title="Demo"></iframe>
-            <video><source src="/clip.mp4"></video>
-            <div class="markdown-alert markdown-alert-warning"><p class="markdown-alert-title">Warning</p><p>Be careful.</p></div>
-            <details><summary>More</summary><p>Hidden fact.</p></details>
-            <p><ruby>漢<rp>(</rp><rt>かん</rt><rp>)</rp>字<rt>じ</rt></ruby></p>
-            <p><span class="spoiler">secret</span> <time datetime="2024-03-01">March</time></p>
-            <img class="emoji" alt="🎉" src="/e.png">
-            <p>正文还在</p>
-        </body></html>"##;
-        let mut cfg = CrawlerRunConfig::default();
-        cfg.word_count_threshold = 0;
-        let md = HtmlProcessor.process(&page_of(html), &cfg).markdown.raw;
-        assert!(
-            md.contains("<kbd>Ctrl</kbd>") && md.contains("<kbd>C</kbd>"),
-            "{md}"
-        );
-        assert!(
-            md.contains("<mark>this</mark>") && md.contains("<ins>new</ins>"),
-            "{md}"
-        );
-        assert!(md.contains("HTTP (Hypertext Transfer Protocol)"), "{md}");
-        assert!(
-            md.contains("\"hello\"") && md.contains("*Book*") && md.contains("*x*"),
-            "{md}"
-        );
-        assert!(
-            md.contains("<dt>Term</dt>") && md.contains("<dd>Means this.</dd>"),
-            "{md}"
-        );
-        assert!(md.contains("![pic](https://example.com/pic.png)"), "{md}");
-        assert!(md.contains("*A caption*"), "{md}");
-        assert!(md.contains("[Demo](https://example.com/embed)"), "{md}");
-        assert!(
-            md.contains("[clip.mp4](https://example.com/clip.mp4)"),
-            "{md}"
-        );
-        assert!(md.contains("> [!WARNING]"), "{md}");
-        assert!(md.contains("> Be careful."), "{md}");
-        assert!(!md.contains("> Warning"), "{md}");
-        assert!(
-            md.contains("<summary>More</summary>") && md.contains("Hidden fact."),
-            "{md}"
-        );
-        assert!(
-            md.contains("<rt>かん</rt>") && md.contains("<rt>じ</rt>"),
-            "{md}"
-        );
-        assert!(!md.contains("（かん）"), "{md}");
-        assert!(
-            md.contains("<summary>spoiler</summary>") && md.contains("secret"),
-            "{md}"
-        );
-        assert!(md.contains("March (2024-03-01)"), "{md}");
-        assert!(md.contains('🎉'), "{md}");
-        assert!(!md.contains("/e.png"), "{md}");
-        assert!(md.contains("正文还在"), "{md}");
-    }
-
-    #[test]
-    fn markdown_uses_github_forms() {
-        let html = r##"<html><body>
-            <p><a href="https://example.com/docs">https://example.com/docs</a></p>
-            <p><a href="mailto:dev@example.com">dev@example.com</a></p>
-            <p><a href="https://www.example.com/guide">www.example.com/guide</a></p>
-            <p><a href="https://github.com/octocat">@octocat</a></p>
-            <p><a href="https://github.com/octocat">The Octocat</a></p>
-            <p><a href="https://github.com/orgs/octo/teams/dev">@octo/dev</a></p>
-            <p><a href="https://github.com/octo/hello/issues/12">#12</a></p>
-            <p><a href="https://github.com/octo/hello/commit/abcdef1">abcdef1</a></p>
-            <p><a href="https://en.wikipedia.org/wiki/Water#cite_note-2">[2]</a></p>
-            <table>
-              <tr><th align="left">L</th><th align="center">C</th><th align="right">R</th></tr>
-              <tr><td>a</td><td>b</td><td>c</td></tr>
-            </table>
-            <div class="markdown-alert markdown-alert-note"><p>FYI.</p></div>
-            <div class="markdown-alert markdown-alert-tip"><p>Try this.</p></div>
-            <div class="markdown-alert markdown-alert-important"><p>Read this.</p></div>
-            <div class="markdown-alert markdown-alert-caution"><p>Stop.</p></div>
-            <p><g-emoji alias="tada">🎉</g-emoji> H<sup>th</sup></p>
-            <pre class="mermaid"><code>graph TD
-A-->B</code></pre>
-            <img src="/pic.png" alt="pic" title="A picture">
-            <p>正文还在</p>
-        </body></html>"##;
-        let mut cfg = CrawlerRunConfig::default();
-        cfg.word_count_threshold = 0;
-        let md = HtmlProcessor.process(&page_of(html), &cfg).markdown.raw;
-        assert!(md.contains("https://example.com/docs"), "{md}");
-        assert!(!md.contains("[https://example.com/docs]"), "{md}");
-        assert!(md.contains("dev@example.com"), "{md}");
-        assert!(!md.contains("mailto:"), "{md}");
-        assert!(md.contains("www.example.com/guide"), "{md}");
-        assert!(!md.contains("[www.example.com/guide]"), "{md}");
-        assert!(md.contains("@octocat"), "{md}");
-        assert!(!md.contains("[@octocat]"), "{md}");
-        assert!(
-            md.contains("[The Octocat](https://github.com/octocat)"),
-            "{md}"
-        );
-        assert!(md.contains("@octo/dev"), "{md}");
-        assert!(!md.contains("teams/dev"), "{md}");
-        assert!(md.contains("octo/hello#12"), "{md}");
-        assert!(!md.contains("/issues/12"), "{md}");
-        assert!(md.contains("octo/hello@abcdef1"), "{md}");
-        assert!(!md.contains("/commit/abcdef1"), "{md}");
-        assert!(md.contains("[2]("), "{md}");
-        assert!(!md.contains("[^2]"), "{md}");
-        assert!(
-            md.lines().any(|line| {
-                let cells: Vec<&str> = line
-                    .trim()
-                    .trim_matches('|')
-                    .split('|')
-                    .map(str::trim)
-                    .collect();
-                cells.as_slice() == [":---", ":---:", "---:"]
-            }),
-            "{md}"
-        );
-        assert!(md.contains("> [!NOTE]") && md.contains("> FYI."), "{md}");
-        assert!(
-            md.contains("> [!TIP]") && md.contains("> Try this."),
-            "{md}"
-        );
-        assert!(
-            md.contains("> [!IMPORTANT]") && md.contains("> Read this."),
-            "{md}"
-        );
-        assert!(
-            md.contains("> [!CAUTION]") && md.contains("> Stop."),
-            "{md}"
-        );
-        assert!(md.contains(":tada:"), "{md}");
-        assert!(md.contains("<sup>th</sup>"), "{md}");
-        assert!(md.contains("```mermaid"), "{md}");
-        assert!(md.contains("A-->B"), "{md}");
-        assert!(
-            md.contains("![pic](https://example.com/pic.png \"A picture\")"),
-            "{md}"
-        );
-        assert!(md.contains("正文还在"), "{md}");
-    }
-
-    #[test]
-    fn github_repository_markdown_keeps_code_and_file_links() {
-        let html = r#"<html><body><nav role="navigation">Sign in</nav>
-            <script type="application/json">{"refInfo":{"name":"main"},"path":"src/main.rs","rawLines":["fn main() {","    let v: Vec<String> = vec![];","}"]}</script>
-            <p>Star this repository</p></body></html>"#;
-        let page = FetchedPage {
-            url: "https://github.com/octo/hello/blob/main/src/main.rs".into(),
-            final_url: "https://github.com/octo/hello/blob/main/src/main.rs".into(),
-            status: 200,
-            body: html.as_bytes().to_vec(),
-            ..FetchedPage::default()
-        };
-        let processed = HtmlProcessor.process(&page, &CrawlerRunConfig::default());
-        let md = &processed.markdown.raw;
-        assert!(md.contains("```rust"), "{md}");
-        assert!(md.contains("Vec<String>"), "{md}");
-        assert!(!md.contains("Sign in"), "{md}");
-        assert!(!md.contains("Star this repository"), "{md}");
-        assert_eq!(processed.markdown.fit, processed.markdown.raw);
-    }
-
-    fn page_of(html: &str) -> FetchedPage {
-        FetchedPage {
-            url: "https://example.com/post".into(),
-            final_url: "https://example.com/post".into(),
-            status: 200,
-            body: html.as_bytes().to_vec(),
-            ..FetchedPage::default()
-        }
-    }
-}
-
 fn escape_text(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -1913,10 +1164,10 @@ fn dom_tokens_where<'a>(
                 _ => {}
             },
             Edge::Close(node) => {
-                if let scraper::Node::Element(el) = node.value() {
-                    if !is_void(el.name()) {
-                        toks.push(Tok::End { name: el.name() });
-                    }
+                if let scraper::Node::Element(el) = node.value()
+                    && !is_void(el.name())
+                {
+                    toks.push(Tok::End { name: el.name() });
                 }
             }
         }
@@ -2446,4 +1697,765 @@ fn srcset_candidates(mut input: &str) -> Vec<(&str, &str)> {
         input = &input[end..];
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn has_empty_markdown_link(markdown: &str) -> bool {
+        markdown
+            .match_indices("[](")
+            .any(|(idx, _)| !markdown[..idx].ends_with('!'))
+    }
+
+    #[test]
+    fn extraction_omits_loading_images_and_hidden_svg_definitions() {
+        let page = FetchedPage {
+            final_url: "https://example.com/chart".into(),
+            body: br#"<html><body><a href="/chart"><svg><defs><g id="countdown"><text>Placeholder countdown</text></g></defs><text>Visible chart label</text></svg></a>
+              <img src="/loader_beige_2x.gif" alt="Loading">
+              <img src="/spinner.gif" data-src="/actual-figure.jpg" alt="Loading&#x2026;">
+              <img src="/loader.jpg" alt="Wheeled front loader">
+              </body></html>"#.to_vec(),
+            ..FetchedPage::default()
+        };
+        for markdown_source in [MarkdownSource::Raw, MarkdownSource::Cleaned] {
+            let cfg = CrawlerRunConfig {
+                markdown_source,
+                ..Default::default()
+            };
+            let result = HtmlProcessor.process(&page, &cfg);
+            assert!(!result.markdown.raw.contains("Placeholder countdown"));
+            assert!(!result.plain_text.contains("Placeholder countdown"));
+            assert!(result.markdown.raw.contains("Visible chart label"));
+            assert!(result.cleaned_html.contains("<defs>"));
+            assert!(result.markdown.raw.contains("/actual-figure.jpg"));
+            assert!(result.markdown.raw.contains("/loader.jpg"));
+            assert!(!result.markdown.raw.contains("/loader_beige_2x.gif"));
+            assert!(!result.markdown.raw.contains("/spinner.gif"));
+            assert_eq!(result.media.images.len(), 2);
+        }
+    }
+
+    #[test]
+    fn head_pagination_preserves_the_base_and_reuses_matching_article_links() {
+        let page = page_of(
+            r##"<html><head><base href="/chapters/">
+            <link rel="NeXt" href="?page=2#intro" title="Second chapter">
+            <link rel="next alternate" href="third.html">
+            <link rel="next" href="?page=2">
+            <link rel="next" class="ignore" href="/excluded">
+            <link rel="next" href="/post#self">
+            <link rel="next" href="https://other.example/elsewhere">
+            <link rel="next" href="https://user:pass@example.com/credentials">
+            <link rel="prev" href="/previous">
+            </head><body><article><a href="/ordinary">Ordinary</a>
+            <a href="?page=2#intro">Read chapter two</a></article></body></html>"##,
+        );
+        let cfg = CrawlerRunConfig {
+            css_selector: Some("article".into()),
+            excluded_selector: Some(".ignore".into()),
+            exclude_external_links: true,
+            ..Default::default()
+        };
+        let result = HtmlProcessor.process(&page, &cfg);
+        let links = &result.links.internal;
+        assert_eq!(
+            links
+                .iter()
+                .map(|link| link.href.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "https://example.com/chapters/?page=2#intro",
+                "https://example.com/chapters/third.html",
+                "https://example.com/ordinary",
+            ]
+        );
+        assert_eq!(links[0].text, "Read chapter two");
+        assert!(result.links.external.is_empty());
+        assert!(!result.markdown.raw.contains("third.html"));
+    }
+
+    #[test]
+    fn markdown_links_and_title() {
+        let html = b"<html><head><title>Hello</title><meta name=\"description\" content=\"Desc\"></head><body><nav class=\"mw-panel\">nope</nav><h1>Title</h1><p>Hello <a href=\"/a\">world</a> and more words here.</p><img src=\"/i.png\" alt=\"pic\"><table><tr><th>H</th></tr><tr><td>C</td></tr></table></body></html>";
+        let page = FetchedPage {
+            url: "https://example.com/page".into(),
+            final_url: "https://example.com/page".into(),
+            status: 200,
+            headers: vec![],
+            body: html.to_vec(),
+            early_links: vec![],
+            screenshot: None,
+            pdf: None,
+            js_result: None,
+            ..FetchedPage::default()
+        };
+        let cfg = CrawlerRunConfig {
+            excluded_tags: vec!["nav".into()],
+            ..Default::default()
+        };
+        let processed = HtmlProcessor.process(&page, &cfg);
+        assert_eq!(
+            processed.metadata.get("description").map(String::as_str),
+            Some("Desc")
+        );
+        assert_eq!(
+            processed.metadata.get("title").map(String::as_str),
+            Some("Hello")
+        );
+        assert!(processed.markdown.raw.contains("# Title"));
+        assert!(
+            processed
+                .markdown
+                .raw
+                .contains("[world](https://example.com/a)")
+        );
+        assert!(
+            processed
+                .markdown
+                .markdown_with_citations
+                .contains("world[1]")
+        );
+        assert!(
+            processed
+                .markdown
+                .references_markdown
+                .contains("https://example.com/a")
+        );
+        assert!(!processed.markdown.filtered);
+        assert!(
+            processed
+                .markdown
+                .raw
+                .contains("![pic](https://example.com/i.png)")
+        );
+        assert!(
+            processed
+                .links
+                .internal
+                .iter()
+                .any(|l| l.href.ends_with("/a"))
+        );
+        assert!(!processed.cleaned_html.contains("<nav"));
+        assert_eq!(processed.tables.len(), 1);
+        assert_eq!(processed.media.images.len(), 1);
+    }
+
+    #[test]
+    fn drops_doctype_honeypot_and_keeps_link_titles() {
+        let html = "<!doctype html><html><head><title> \n 容器与动态链接 \n </title></head><body><a href=\"/cdn-cgi/content?id=1\"></a><a href=\"/about\" title=\"关于\">关于</a><a href=\"#top\" title=\"回到顶部 (Alt + G)\"></a><a href=\"/logo\" title=\"ffgan's blog (Alt + H)\">logo</a><p>正文</p></body></html>";
+        let page = FetchedPage {
+            url: "https://example.com/post".into(),
+            final_url: "https://example.com/post".into(),
+            status: 200,
+            headers: vec![],
+            body: html.as_bytes().to_vec(),
+            early_links: vec![],
+            screenshot: None,
+            pdf: None,
+            js_result: None,
+            ..FetchedPage::default()
+        };
+        let cfg = CrawlerRunConfig {
+            word_count_threshold: 0,
+            ..Default::default()
+        };
+        let processed = HtmlProcessor.process(&page, &cfg);
+        let md = &processed.markdown.raw;
+        assert!(!md.to_ascii_lowercase().contains("<!doctype"));
+        assert!(!md.contains("cdn-cgi"));
+        assert!(md.contains("[关于](https://example.com/about)"));
+        assert!(md.contains("[回到顶部 (Alt + G)](https://example.com/post#top)"));
+        assert!(md.contains("[logo](https://example.com/logo \"ffgan's blog \\(Alt + H\\)\")"));
+        assert!(md.contains("正文"));
+        assert_eq!(
+            processed.metadata.get("title").map(String::as_str),
+            Some("容器与动态链接")
+        );
+        assert!(
+            processed
+                .links
+                .internal
+                .iter()
+                .any(|link| link.text == "回到顶部 (Alt + G)")
+        );
+        assert!(
+            processed
+                .links
+                .internal
+                .iter()
+                .all(|link| !link.href.contains("cdn-cgi"))
+        );
+    }
+
+    #[test]
+    fn word_threshold_preserves_inline_commands_and_short_content() {
+        let html = r#"<html><body>
+            <span>Menu</span>
+            <p>然后就可以直接执行<code>go mod tidy</code>。装依赖没有什么问题，大部分情况下都是网络问题，记得全程科学上网。最后就尝试一下<code>go build</code>。</p>
+            <p>首先需要安装Go,<code>dnf install go -y</code>。</p>
+            <p>里面目前列出了<code>linux/ppc64le linux/amd64</code>为<code>SUPPORTED_OSARCH</code>。</p>
+            <pre><code>make test</code></pre>
+        </body></html>"#;
+        let page = FetchedPage {
+            url: "https://example.com/post".into(),
+            final_url: "https://example.com/post".into(),
+            status: 200,
+            headers: vec![],
+            body: html.as_bytes().to_vec(),
+            early_links: vec![],
+            screenshot: None,
+            pdf: None,
+            js_result: None,
+            ..FetchedPage::default()
+        };
+        let cfg = CrawlerRunConfig {
+            word_count_threshold: 200,
+            ..Default::default()
+        };
+        let processed = HtmlProcessor.process(&page, &cfg);
+        let md = &processed.markdown.raw;
+        assert!(md.contains("然后就可以直接执行`go mod tidy`"), "{md}");
+        assert!(md.contains("尝试一下`go build`"), "{md}");
+        assert!(md.contains("首先需要安装Go,`dnf install go -y`"), "{md}");
+        assert!(
+            md.contains("`linux/ppc64le linux/amd64`为`SUPPORTED_OSARCH`"),
+            "{md}"
+        );
+        assert!(md.contains("make test"), "{md}");
+        assert!(!md.contains("`make test`"), "{md}");
+        assert!(md.contains("Menu"), "{md}");
+    }
+
+    #[test]
+    fn truncate_stops_on_a_char_boundary() {
+        let mut text = "你".repeat(4);
+        truncate_utf8(&mut text, 4);
+        assert!(text.is_char_boundary(text.len()));
+        assert_eq!(text, "你");
+    }
+
+    #[test]
+    fn large_page_survives_the_fit_html_cap() {
+        let html = format!("<p>{}</p>", "水".repeat(120_000));
+        let page = FetchedPage {
+            url: "https://example.com/big".into(),
+            final_url: "https://example.com/big".into(),
+            status: 200,
+            headers: vec![],
+            body: html.into_bytes(),
+            ..FetchedPage::default()
+        };
+        let cfg = CrawlerRunConfig {
+            word_count_threshold: 0,
+            ..Default::default()
+        };
+        let processed = HtmlProcessor.process(&page, &cfg);
+        assert!(processed.fit_html.len() <= 300_000);
+        assert!(
+            processed
+                .markdown
+                .raw
+                .chars()
+                .filter(|ch| *ch == '水')
+                .count()
+                > 1_000
+        );
+    }
+
+    #[test]
+    fn article_markdown_drops_chrome_and_keeps_formula() {
+        let html = r##"<html><head><title>水</title></head><body>
+            <a class="mw-jump-link" href="#content">跳转到内容</a>
+            <header class="vector-header mw-header"><nav aria-label="站点">主菜单</nav><a href="/login">创建账号</a></header>
+            <main>
+            <header class="mw-body-header">
+            <nav>开关目录</nav>
+            <h1>水</h1>
+            <div id="p-lang-btn" class="vector-dropdown mw-portlet-lang">277种语言
+            <ul><li><a href="https://en.wikipedia.org/wiki/Water">English</a></li></ul></div>
+            </header>
+            <div id="siteSub">维基百科，自由的百科全书</div>
+            <div id="mw-content-text">
+            <p><b>水</b>（<a href="/wiki/%E6%B0%A2" title="氢">H</a><sub>2</sub><a href="/wiki/%E6%B0%A7" title="氧">O</a><sub></sub>）是一种无机化合物，常温下为无色透明液体<sup class="reference"><a href="#cite_note-2"><span class="cite-bracket">&#91;</span>2<span class="cite-bracket">&#93;</span></a></sup>。</p>
+            <p>参考 <a href="/w/index.php?title=%E6%B0%B4&amp;action=edit">编辑本页</a> 可以看到更多说明文字。</p>
+            <table class="navbox"><tr><td>导航模板不应出现在正文</td></tr></table>
+            <a href="/wiki/File:Icon.svg"></a>
+            </div>
+            <footer class="page-footer"><nav aria-label="Pagination" class="pagination"><a href="/page/2/">下一页</a></nav></footer>
+            </main>
+            <footer id="footer" class="mw-footer">免责声明</footer>
+            </body></html>"##;
+        let page = FetchedPage {
+            url: "https://zh.wikipedia.org/wiki/水".into(),
+            final_url: "https://zh.wikipedia.org/wiki/水".into(),
+            status: 200,
+            headers: vec![],
+            body: html.as_bytes().to_vec(),
+            ..FetchedPage::default()
+        };
+        let cfg = CrawlerRunConfig {
+            word_count_threshold: 0,
+            ..Default::default()
+        };
+        let processed = HtmlProcessor.process(&page, &cfg);
+        let md = &processed.markdown.raw;
+        assert!(md.contains("H₂O"), "{md}");
+        assert!(md.contains("无机化合物"), "{md}");
+        assert!(md.contains("[2]("), "{md}");
+        assert!(md.contains("action=edit"), "{md}");
+        assert!(!md.contains("&amp;"), "{md}");
+        assert!(!md.contains("&#91;"), "{md}");
+        assert!(!has_empty_markdown_link(md), "{md}");
+        assert!(!md.contains("主菜单"), "{md}");
+        assert!(!md.contains("创建账号"), "{md}");
+        assert!(!md.contains("277种语言"), "{md}");
+        assert!(!md.contains("English"), "{md}");
+        assert!(!md.contains("自由的百科全书"), "{md}");
+        assert!(!md.contains("导航模板"), "{md}");
+        assert!(!md.contains("免责声明"), "{md}");
+        assert!(!md.contains("跳转到内容"), "{md}");
+        assert!(md.contains("下一页"), "{md}");
+        assert!(md.contains("# 水"), "{md}");
+    }
+
+    #[test]
+    fn omitted_list_end_inside_nav_does_not_hide_the_article() {
+        // Real nav bars omit `</li>`. Depth counting then never closes the
+        // nav, and the article after it disappears from the markdown.
+        let html = b"<html><head><title>ffgan's blog</title></head><body>\
+<header class=header><nav class=nav><ul>\
+<li><a href=/about>About</a>\
+<li><a href=/archive>Archive</a>\
+</ul></nav></header>\
+<main><article><h2>Penang</h2><p>The company trip went to Penang and Langkawi and wrote down the streets and food.</p></article></main>\
+</body></html>";
+        let page = FetchedPage {
+            url: "https://blog.ffgan.com/".into(),
+            final_url: "https://blog.ffgan.com/".into(),
+            status: 200,
+            headers: vec![],
+            body: html.to_vec(),
+            ..FetchedPage::default()
+        };
+        let cfg = CrawlerRunConfig {
+            word_count_threshold: 0,
+            ..Default::default()
+        };
+        let processed = HtmlProcessor.process(&page, &cfg);
+        let md = &processed.markdown.raw;
+        assert!(md.contains("Penang"), "{md}");
+        assert!(md.contains("Langkawi"), "{md}");
+    }
+
+    #[test]
+    fn unclosed_noscript_keeps_the_rest_of_the_page() {
+        let html = "<html><body><noscript><p>隐藏正文</p><p>后面还有</p></body></html>";
+        let page = page_of(html);
+        let cfg = CrawlerRunConfig {
+            word_count_threshold: 0,
+            ..Default::default()
+        };
+        let processed = HtmlProcessor.process(&page, &cfg);
+        assert!(
+            processed.markdown.raw.contains("隐藏正文"),
+            "{}",
+            processed.markdown.raw
+        );
+        assert!(
+            processed.markdown.raw.contains("后面还有"),
+            "{}",
+            processed.markdown.raw
+        );
+        let balanced = "<html><body><noscript>only this</noscript><p>keep</p></body></html>";
+        let processed = HtmlProcessor.process(&page_of(balanced), &cfg);
+        assert!(
+            !processed.markdown.raw.contains("only this"),
+            "{}",
+            processed.markdown.raw
+        );
+        assert!(
+            processed.markdown.raw.contains("keep"),
+            "{}",
+            processed.markdown.raw
+        );
+    }
+
+    #[test]
+    fn css_selector_miss_keeps_the_document() {
+        let html = "<html><body><p>全文还在</p></body></html>";
+        let page = page_of(html);
+        let mut cfg = CrawlerRunConfig {
+            word_count_threshold: 0,
+            css_selector: Some("article".into()),
+            ..Default::default()
+        };
+        let processed = HtmlProcessor.process(&page, &cfg);
+        assert!(
+            processed.markdown.raw.contains("全文还在"),
+            "{}",
+            processed.markdown.raw
+        );
+        cfg.css_selector = Some("p".into());
+        let processed = HtmlProcessor.process(&page, &cfg);
+        assert!(
+            processed.markdown.raw.contains("全文还在"),
+            "{}",
+            processed.markdown.raw
+        );
+    }
+
+    #[test]
+    fn css_selector_keeps_repeated_rows_and_their_table_context() {
+        let page = page_of(
+            r#"<html><head><title>Published listings</title><base href="https://example.com/news/"></head>
+            <body><nav><a href="/unrelated">Unrelated page</a></nav><table id="listings">
+              <tr class="listing"><td><a href="first">First listing</a></td></tr>
+              <tr class="listing sponsor"><td>Sponsored slot</td></tr>
+              <tr class="listing"><td><a href="second"><span>Second listing</span></a></td></tr>
+            </table></body></html>"#,
+        );
+        let cfg = CrawlerRunConfig {
+            css_selector: Some(".listing, .listing span".into()),
+            excluded_selector: Some("#listings .sponsor".into()),
+            ..Default::default()
+        };
+        let processed = HtmlProcessor.process(&page, &cfg);
+        let markdown = &processed.markdown.raw;
+        assert!(markdown.contains("First listing"), "{markdown}");
+        assert_eq!(markdown.matches("Second listing").count(), 1, "{markdown}");
+        assert!(!markdown.contains("Sponsored slot"), "{markdown}");
+        assert!(!markdown.contains("Unrelated page"), "{markdown}");
+        assert_eq!(processed.metadata["title"], "Published listings");
+        assert_eq!(processed.tables.len(), 1);
+        assert_eq!(processed.links.internal.len(), 2);
+        assert_eq!(
+            processed.links.internal[1].href,
+            "https://example.com/news/second"
+        );
+    }
+
+    #[test]
+    fn markdown_targets_keep_all_matching_sections_once_and_preserve_page_links() {
+        let page = page_of(
+            r#"<html><body>
+            <p><a href="/outside">Outside content</a></p>
+            <article class="result"><h2>First result</h2><p class="inner">Nested result</p>
+              <aside>Excluded sidebar</aside></article>
+            <article class="result"><h2>Second result</h2><p>Second body</p></article>
+            <aside><p class="result">Excluded ancestor</p></aside>
+            </body></html>"#,
+        );
+        for (source, content_filter) in [
+            (MarkdownSource::Cleaned, ContentFilterKind::None),
+            (MarkdownSource::Fit, ContentFilterKind::None),
+            (MarkdownSource::Fit, ContentFilterKind::Pruning),
+        ] {
+            let cfg = CrawlerRunConfig {
+                markdown_source: source,
+                content_filter,
+                target_elements: vec![
+                    ".inner".into(),
+                    ".absent".into(),
+                    ":".into(),
+                    ".result".into(),
+                ],
+                excluded_tags: vec!["aside".into()],
+                word_count_threshold: 0,
+                ..Default::default()
+            };
+            let processed = HtmlProcessor.process(&page, &cfg);
+            let markdown = &processed.markdown.raw;
+            assert!(markdown.contains("## First result"), "{markdown}");
+            assert!(markdown.contains("## Second result"), "{markdown}");
+            assert_eq!(markdown.matches("Nested result").count(), 1, "{markdown}");
+            assert!(!markdown.contains("Outside content"), "{markdown}");
+            assert!(!markdown.contains("Excluded"), "{markdown}");
+            assert!(markdown.find("First result") < markdown.find("Second result"));
+            assert!(processed.cleaned_html.contains("Outside content"));
+            assert!(!processed.fit_html.contains("Outside content"));
+            assert_eq!(
+                processed.metadata["content_quality.warnings"],
+                "invalid_target_element_selector"
+            );
+            assert!(
+                processed
+                    .links
+                    .internal
+                    .iter()
+                    .any(|link| link.href.ends_with("/outside"))
+            );
+        }
+    }
+
+    #[test]
+    fn markdown_target_misses_fall_back_to_cleaned_content_once() {
+        let page = page_of("<p>Keep this text</p><aside>Exclude this text</aside>");
+        let cfg = CrawlerRunConfig {
+            target_elements: vec![".missing".into(), "#absent".into()],
+            excluded_tags: vec!["aside".into()],
+            ..Default::default()
+        };
+        let processed = HtmlProcessor.process(&page, &cfg);
+        assert_eq!(processed.markdown.raw.trim(), "Keep this text");
+        assert_eq!(
+            processed.metadata["content_quality.warnings"],
+            "target_elements_no_match_fallback"
+        );
+    }
+
+    #[test]
+    fn markdown_keeps_tables_lists_quotes_and_code() {
+        let html = r#"<html><body>
+            <table><tr><th>H</th><th>I</th></tr><tr><td>C</td><td>D|E</td></tr></table>
+            <ol><li>One<ul><li>Nest</li></ul></li><li>Two</li></ol>
+            <blockquote><p>First line</p><p>Second line</p></blockquote>
+            <hr>
+            <pre><code class="language-rust">fn main() { let v: Vec<String> = vec![]; }</code></pre>
+            <p>之后还有正文</p>
+            <p>see <a href="/a"><strong>world</strong></a> now</p>
+        </body></html>"#;
+        let cfg = CrawlerRunConfig {
+            word_count_threshold: 0,
+            ..Default::default()
+        };
+        let processed = HtmlProcessor.process(&page_of(html), &cfg);
+        let md = &processed.markdown.raw;
+        assert!(
+            md.lines()
+                .any(|line| line.contains("| H |") && line.contains('I')),
+            "{md}"
+        );
+        assert!(md.contains("| C |") && md.contains("D\\|E"), "{md}");
+        assert!(md.contains("1. One"), "{md}");
+        assert!(md.contains("2. Two"), "{md}");
+        assert!(md.contains("Nest"), "{md}");
+        assert!(md.contains("> First line"), "{md}");
+        assert!(md.contains("> Second line"), "{md}");
+        assert!(md.lines().any(|line| line.trim() == "---"), "{md}");
+        assert!(md.contains("```rust"), "{md}");
+        assert!(md.contains("Vec<String>"), "{md}");
+        assert!(md.contains("之后还有正文"), "{md}");
+        assert!(md.contains("[**world**](https://example.com/a)"), "{md}");
+    }
+
+    #[test]
+    fn markdown_keeps_tex_strike_tasks_and_footnotes() {
+        let html = r##"<html><body>
+            <p>Energy <script type="math/tex">E=mc^2</script> and <script type="math/tex; mode=display">\frac{1}{2}</script> then <span id="eq" class="math math-inline">a^2+b^2</span>.</p>
+            <span class="katex"><span class="katex-mathml"><math><semantics><mrow><mi>1</mi></mrow><annotation encoding="application/x-tex">\frac{1}{2}</annotation></semantics></math></span><span class="katex-html" aria-hidden="true"><span>12</span></span></span>
+            <span class="mwe-math-element"><span class="mwe-math-mathml-inline"><math alttext="{\displaystyle E=mc^{2}}"><semantics><mrow><mi>E</mi></mrow><annotation encoding="application/x-tex">E=mc^{2}</annotation></semantics></math></span><img class="mwe-math-fallback-image-inline" alt="E=mc^{2}" src="/formula.svg"></span>
+            <p>see <del>old</del> and <s>gone</s></p>
+            <ul><li><input type="checkbox" checked> Done</li><li><input type="checkbox"> Later</li></ul>
+            <p>Note<sup class="footnote-ref"><a href="#fn1" id="fnref1">[1]</a></sup> and <a href="#cite_note-2"><span>[</span>2<span>]</span></a></p>
+            <section class="footnotes"><ol><li id="fn1" role="doc-endnote"><p>The note.</p><a href="#fnref1" class="footnote-backref">↩</a></li></ol></section>
+            <p>之后</p>
+        </body></html>"##;
+        let cfg = CrawlerRunConfig {
+            word_count_threshold: 0,
+            ..Default::default()
+        };
+        let md = HtmlProcessor.process(&page_of(html), &cfg).markdown.raw;
+        assert!(md.contains("$E=mc^2$"), "{md}");
+        assert!(md.contains("$$") && md.contains("\\frac{1}{2}"), "{md}");
+        assert!(md.contains("$a^2+b^2$"), "{md}");
+        assert_eq!(md.matches("$E=mc^{2}$").count(), 1, "{md}");
+        assert!(!md.contains("!["), "{md}");
+        assert!(!md.contains(">12<") && !md.contains("12"), "{md}");
+        assert!(md.contains("~~old~~") && md.contains("~~gone~~"), "{md}");
+        assert!(md.contains("[x]") && md.contains("Done"), "{md}");
+        assert!(md.contains("[ ]") && md.contains("Later"), "{md}");
+        assert!(md.contains("[^1]"), "{md}");
+        assert!(md.contains("[^1]: The note."), "{md}");
+        assert!(md.contains("[2]("), "{md}");
+        assert!(!md.contains("fnref"), "{md}");
+        assert!(md.contains("之后"), "{md}");
+    }
+
+    #[test]
+    fn markdown_keeps_common_extensions() {
+        let html = r##"<html><body>
+            <p>Press <kbd>Ctrl</kbd>+<kbd>C</kbd>, <mark>this</mark>, and <ins>new</ins>.</p>
+            <p><abbr title="Hypertext Transfer Protocol">HTTP</abbr> <q>hello</q> <cite>Book</cite> <var>x</var></p>
+            <dl><dt>Term</dt><dd>Means this.</dd></dl>
+            <figure><img src="/pic.png" alt="pic"><figcaption>A caption</figcaption></figure>
+            <iframe src="https://example.com/embed" title="Demo"></iframe>
+            <video><source src="/clip.mp4"></video>
+            <div class="markdown-alert markdown-alert-warning"><p class="markdown-alert-title">Warning</p><p>Be careful.</p></div>
+            <details><summary>More</summary><p>Hidden fact.</p></details>
+            <p><ruby>漢<rp>(</rp><rt>かん</rt><rp>)</rp>字<rt>じ</rt></ruby></p>
+            <p><span class="spoiler">secret</span> <time datetime="2024-03-01">March</time></p>
+            <img class="emoji" alt="🎉" src="/e.png">
+            <p>正文还在</p>
+        </body></html>"##;
+        let cfg = CrawlerRunConfig {
+            word_count_threshold: 0,
+            ..Default::default()
+        };
+        let md = HtmlProcessor.process(&page_of(html), &cfg).markdown.raw;
+        assert!(
+            md.contains("<kbd>Ctrl</kbd>") && md.contains("<kbd>C</kbd>"),
+            "{md}"
+        );
+        assert!(
+            md.contains("<mark>this</mark>") && md.contains("<ins>new</ins>"),
+            "{md}"
+        );
+        assert!(md.contains("HTTP (Hypertext Transfer Protocol)"), "{md}");
+        assert!(
+            md.contains("\"hello\"") && md.contains("*Book*") && md.contains("*x*"),
+            "{md}"
+        );
+        assert!(
+            md.contains("<dt>Term</dt>") && md.contains("<dd>Means this.</dd>"),
+            "{md}"
+        );
+        assert!(md.contains("![pic](https://example.com/pic.png)"), "{md}");
+        assert!(md.contains("*A caption*"), "{md}");
+        assert!(md.contains("[Demo](https://example.com/embed)"), "{md}");
+        assert!(
+            md.contains("[clip.mp4](https://example.com/clip.mp4)"),
+            "{md}"
+        );
+        assert!(md.contains("> [!WARNING]"), "{md}");
+        assert!(md.contains("> Be careful."), "{md}");
+        assert!(!md.contains("> Warning"), "{md}");
+        assert!(
+            md.contains("<summary>More</summary>") && md.contains("Hidden fact."),
+            "{md}"
+        );
+        assert!(
+            md.contains("<rt>かん</rt>") && md.contains("<rt>じ</rt>"),
+            "{md}"
+        );
+        assert!(!md.contains("（かん）"), "{md}");
+        assert!(
+            md.contains("<summary>spoiler</summary>") && md.contains("secret"),
+            "{md}"
+        );
+        assert!(md.contains("March (2024-03-01)"), "{md}");
+        assert!(md.contains('🎉'), "{md}");
+        assert!(!md.contains("/e.png"), "{md}");
+        assert!(md.contains("正文还在"), "{md}");
+    }
+
+    #[test]
+    fn markdown_uses_github_forms() {
+        let html = r##"<html><body>
+            <p><a href="https://example.com/docs">https://example.com/docs</a></p>
+            <p><a href="mailto:dev@example.com">dev@example.com</a></p>
+            <p><a href="https://www.example.com/guide">www.example.com/guide</a></p>
+            <p><a href="https://github.com/octocat">@octocat</a></p>
+            <p><a href="https://github.com/octocat">The Octocat</a></p>
+            <p><a href="https://github.com/orgs/octo/teams/dev">@octo/dev</a></p>
+            <p><a href="https://github.com/octo/hello/issues/12">#12</a></p>
+            <p><a href="https://github.com/octo/hello/commit/abcdef1">abcdef1</a></p>
+            <p><a href="https://en.wikipedia.org/wiki/Water#cite_note-2">[2]</a></p>
+            <table>
+              <tr><th align="left">L</th><th align="center">C</th><th align="right">R</th></tr>
+              <tr><td>a</td><td>b</td><td>c</td></tr>
+            </table>
+            <div class="markdown-alert markdown-alert-note"><p>FYI.</p></div>
+            <div class="markdown-alert markdown-alert-tip"><p>Try this.</p></div>
+            <div class="markdown-alert markdown-alert-important"><p>Read this.</p></div>
+            <div class="markdown-alert markdown-alert-caution"><p>Stop.</p></div>
+            <p><g-emoji alias="tada">🎉</g-emoji> H<sup>th</sup></p>
+            <pre class="mermaid"><code>graph TD
+A-->B</code></pre>
+            <img src="/pic.png" alt="pic" title="A picture">
+            <p>正文还在</p>
+        </body></html>"##;
+        let cfg = CrawlerRunConfig {
+            word_count_threshold: 0,
+            ..Default::default()
+        };
+        let md = HtmlProcessor.process(&page_of(html), &cfg).markdown.raw;
+        assert!(md.contains("https://example.com/docs"), "{md}");
+        assert!(!md.contains("[https://example.com/docs]"), "{md}");
+        assert!(md.contains("dev@example.com"), "{md}");
+        assert!(!md.contains("mailto:"), "{md}");
+        assert!(md.contains("www.example.com/guide"), "{md}");
+        assert!(!md.contains("[www.example.com/guide]"), "{md}");
+        assert!(md.contains("@octocat"), "{md}");
+        assert!(!md.contains("[@octocat]"), "{md}");
+        assert!(
+            md.contains("[The Octocat](https://github.com/octocat)"),
+            "{md}"
+        );
+        assert!(md.contains("@octo/dev"), "{md}");
+        assert!(!md.contains("teams/dev"), "{md}");
+        assert!(md.contains("octo/hello#12"), "{md}");
+        assert!(!md.contains("/issues/12"), "{md}");
+        assert!(md.contains("octo/hello@abcdef1"), "{md}");
+        assert!(!md.contains("/commit/abcdef1"), "{md}");
+        assert!(md.contains("[2]("), "{md}");
+        assert!(!md.contains("[^2]"), "{md}");
+        assert!(
+            md.lines().any(|line| {
+                let cells: Vec<&str> = line
+                    .trim()
+                    .trim_matches('|')
+                    .split('|')
+                    .map(str::trim)
+                    .collect();
+                cells.as_slice() == [":---", ":---:", "---:"]
+            }),
+            "{md}"
+        );
+        assert!(md.contains("> [!NOTE]") && md.contains("> FYI."), "{md}");
+        assert!(
+            md.contains("> [!TIP]") && md.contains("> Try this."),
+            "{md}"
+        );
+        assert!(
+            md.contains("> [!IMPORTANT]") && md.contains("> Read this."),
+            "{md}"
+        );
+        assert!(
+            md.contains("> [!CAUTION]") && md.contains("> Stop."),
+            "{md}"
+        );
+        assert!(md.contains(":tada:"), "{md}");
+        assert!(md.contains("<sup>th</sup>"), "{md}");
+        assert!(md.contains("```mermaid"), "{md}");
+        assert!(md.contains("A-->B"), "{md}");
+        assert!(
+            md.contains("![pic](https://example.com/pic.png \"A picture\")"),
+            "{md}"
+        );
+        assert!(md.contains("正文还在"), "{md}");
+    }
+
+    #[test]
+    fn github_repository_markdown_keeps_code_and_file_links() {
+        let html = r#"<html><body><nav role="navigation">Sign in</nav>
+            <script type="application/json">{"refInfo":{"name":"main"},"path":"src/main.rs","rawLines":["fn main() {","    let v: Vec<String> = vec![];","}"]}</script>
+            <p>Star this repository</p></body></html>"#;
+        let page = FetchedPage {
+            url: "https://github.com/octo/hello/blob/main/src/main.rs".into(),
+            final_url: "https://github.com/octo/hello/blob/main/src/main.rs".into(),
+            status: 200,
+            body: html.as_bytes().to_vec(),
+            ..FetchedPage::default()
+        };
+        let processed = HtmlProcessor.process(&page, &CrawlerRunConfig::default());
+        let md = &processed.markdown.raw;
+        assert!(md.contains("```rust"), "{md}");
+        assert!(md.contains("Vec<String>"), "{md}");
+        assert!(!md.contains("Sign in"), "{md}");
+        assert!(!md.contains("Star this repository"), "{md}");
+        assert_eq!(processed.markdown.fit, processed.markdown.raw);
+    }
+
+    fn page_of(html: &str) -> FetchedPage {
+        FetchedPage {
+            url: "https://example.com/post".into(),
+            final_url: "https://example.com/post".into(),
+            status: 200,
+            body: html.as_bytes().to_vec(),
+            ..FetchedPage::default()
+        }
+    }
 }

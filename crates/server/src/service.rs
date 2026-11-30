@@ -8,10 +8,11 @@ use crawl4rs_control::{
     MAX_REDELIVERIES, PageUsage, StoppedDelivery, StoredPage, partition_of, unix_ms,
 };
 use crawl4rs_core::{
-    ArtifactRef, ChangeTracking, CrawlResult, CrawlerRunConfig, DNS_FAILURE_CACHE_TTL, FailureCode,
-    FetchMode, LinkSet, PageDocument, RetryClass, SitemapMode, artifact_key, artifact_owned,
-    cache_scope_for, canonical_http_url, change_key, change_wants, host_name, host_of_url,
-    json_diff, line_diff, origin_of, path_allowed, screen_public_url_diagnosed, similar_key,
+    ArtifactRef, ChangeTracking, CrawlResult, CrawlerRunConfig, DNS_FAILURE_CACHE_TTL,
+    DeepCrawlConfig, FailureCode, FetchMode, LinkSet, PageDocument, PathFilter, RetryClass,
+    SitemapMode, artifact_key, artifact_owned, cache_scope_for, canonical_http_url, change_key,
+    change_wants, host_name, host_of_url, json_diff, line_diff, origin_of,
+    parse_canonical_http_url, registrable_host, screen_public_url_diagnosed, similar_key,
     wants_browser,
 };
 use futures_util::StreamExt;
@@ -25,7 +26,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use tracing::Instrument;
 use uuid::Uuid;
 
@@ -68,6 +69,7 @@ pub struct CrawlService {
     observer: Arc<dyn PageObserver>,
     /// Same-process admit→fetch wake. Cross-replica uses TiKV `c4/wake/{lane}`.
     frontier_notify: Arc<Notify>,
+    sitemap_filter_slots: Arc<Semaphore>,
     /// Display queue. Crawl tasks only enqueue; they do not read or wait on it.
     pub board: Arc<crate::departure_board::DepartureBoard>,
     /// Shared with the fetch listener so a signed-in board read can reach the
@@ -102,45 +104,44 @@ fn crawl_expired(created_at: i64, now: i64, max_age: Duration) -> bool {
     u64::try_from(now.saturating_sub(created_at)).is_ok_and(|age| age > max_age.as_secs())
 }
 
-/// Retries a store write with doubling delays. The writes it wraps decide whether a page is
-/// recorded and whether the crawl can finish, so one transient failure must not drop them.
-async fn with_retry<T, Fut>(what: &str, mut op: impl FnMut() -> Fut) -> Result<T, String>
+/// Replays a fenced write that deduplicates by delivery identity.
+async fn retry_fenced_write<T, Fut>(what: &str, mut op: impl FnMut() -> Fut) -> Result<T, String>
 where
     Fut: Future<Output = Result<T, ControlError>>,
 {
     let mut delay = Duration::from_millis(50);
-    let mut last = String::new();
-    for attempt in 1..=STORE_ATTEMPTS {
-        match op().await {
+    let mut attempt = 1;
+    loop {
+        let err = match op().await {
             Ok(value) => return Ok(value),
-            Err(err) => {
-                tracing::warn!(
-                    what,
-                    attempt,
-                    error_class = err.diagnostic_code(),
-                    outcome = if lease_rejected(&err) {
-                        "rejected"
-                    } else {
-                        "unknown"
-                    },
-                    "store write failed"
-                );
-                if lease_rejected(&err) {
-                    return Err(format!("{what}: {err}"));
-                }
-                last = err.to_string();
-            }
+            Err(err) => err,
+        };
+        let will_retry = attempt < STORE_ATTEMPTS && err.is_fenced_write_retryable();
+        tracing::warn!(
+            what,
+            attempt,
+            error_class = err.diagnostic_code(),
+            will_retry,
+            outcome = if lease_rejected(&err) {
+                "rejected"
+            } else {
+                "unknown"
+            },
+            "store write failed"
+        );
+        if !will_retry {
+            return Err(format!("{what}: {err}"));
         }
-        if attempt < STORE_ATTEMPTS {
-            tokio::time::sleep(delay).await;
-            delay *= 2;
-        }
+        tokio::time::sleep(delay).await;
+        delay *= 2;
+        attempt += 1;
     }
-    Err(format!("{what}: {last}"))
 }
 
 /// Largest batch one pull asks for. A lane refills as soon as slots free, not per batch.
 const PULL_BATCH: usize = 64;
+/// Limit how many compiled filters can wait for sitemap I/O per service.
+const SITEMAP_FILTER_SLOTS: usize = 4;
 pub(crate) const LEGACY_OUTPUT_BYTES: u64 = 16 * 1024 * 1024;
 const APPROVED_PAGE_RESULTS_REQUIRED: &str = "approved-source crawls require the page results API";
 pub(crate) const MAX_CRAWL_PAGES: usize = 100;
@@ -158,6 +159,10 @@ fn lane_concurrency(lane: &str) -> usize {
 }
 
 #[derive(Debug)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "The public service interface returns the page by value"
+)]
 pub enum FetchOutcome {
     Page(PageDocument),
     Remote { peer: String },
@@ -280,6 +285,7 @@ impl CrawlService {
             webhook_secret,
             observer: Arc::new(NopObserver),
             frontier_notify: Arc::new(Notify::new()),
+            sitemap_filter_slots: Arc::new(Semaphore::new(SITEMAP_FILTER_SLOTS)),
             board,
             board_token: Arc::new(std::sync::RwLock::new(None)),
             max_age: Duration::ZERO,
@@ -611,11 +617,14 @@ impl CrawlService {
             ));
         }
         cfg.validate().map_err(invalid)?;
-        cfg.public_only = true;
         if urls.is_empty() {
             return Err(invalid("crawl needs a url".into()));
         }
         crawl_page_cap(&urls, &cfg).map_err(invalid)?;
+        if let Some(deep) = cfg.deep.take() {
+            cfg.deep = Some(validate_regional_traversal(deep).await.map_err(invalid)?);
+        }
+        cfg.public_only = true;
         let pipeline = self.crawler.pipeline();
         if pipeline.approved_sources.is_some() {
             crawl4rs_core::validate_network_config(pipeline, &cfg)
@@ -679,28 +688,27 @@ impl CrawlService {
                     .map_err(RequestFailure::from_screen)?;
             }
         }
-        if let Some(key) = &idempotency_key {
-            if let Some(id) = self
+        if let Some(key) = &idempotency_key
+            && let Some(id) = self
                 .jobs
                 .find_idempotency(tenant, key)
                 .await
                 .map_err(admission)?
-            {
-                let existing = self
-                    .jobs
-                    .get(&id)
-                    .await
-                    .map_err(admission)?
-                    .ok_or_else(|| invalid("idempotent crawl no longer exists".into()))?;
-                let policy = crawl4rs_control::approved_policy_binding(&existing.payload_json)
-                    .map_err(admission)?;
-                if policy != self.approved_policy_fingerprint {
-                    return Err(invalid(
-                        "idempotent crawl has a different approved source policy".into(),
-                    ));
-                }
-                return Ok(AdmitOutcome::Existing { crawl_id: id });
+        {
+            let existing = self
+                .jobs
+                .get(&id)
+                .await
+                .map_err(admission)?
+                .ok_or_else(|| invalid("idempotent crawl no longer exists".into()))?;
+            let policy = crawl4rs_control::approved_policy_binding(&existing.payload_json)
+                .map_err(admission)?;
+            if policy != self.approved_policy_fingerprint {
+                return Err(invalid(
+                    "idempotent crawl has a different approved source policy".into(),
+                ));
             }
+            return Ok(AdmitOutcome::Existing { crawl_id: id });
         }
         if let Some(url) = &webhook_url {
             screen_public_url_diagnosed(url)
@@ -1195,12 +1203,12 @@ impl CrawlService {
             let now_ms = unix_ms();
             if now_ms >= next_epoch_ms {
                 next_epoch_ms = now_ms.saturating_add(250);
-                if let Ok(epoch) = self.frontier.wake_epoch(lane).await {
-                    if epoch > wake_epoch {
-                        wake_epoch = epoch;
-                        // New work may sit on free partitions; rebalance soon.
-                        next_claim_ms = 0;
-                    }
+                if let Ok(epoch) = self.frontier.wake_epoch(lane).await
+                    && epoch > wake_epoch
+                {
+                    wake_epoch = epoch;
+                    // New work may sit on free partitions; rebalance soon.
+                    next_claim_ms = 0;
                 }
             }
             if now_ms >= next_live_ms {
@@ -1217,11 +1225,27 @@ impl CrawlService {
                 next_claim_ms = now_ms.saturating_add(CLAIM_REFRESH_MS);
             }
             let free = slots.available_permits();
-            let mut backoff = false;
+            let mut idle_ms = 2_000;
             if free > 0 && !owned.is_empty() {
-                match self.frontier.pull(&owned, lane, free.min(PULL_BATCH)).await {
-                    Ok(batch) if !batch.is_empty() => {
-                        for item in batch {
+                let started = Instant::now();
+                match self
+                    .frontier
+                    .pull_with_retry(&owned, lane, free.min(PULL_BATCH))
+                    .await
+                {
+                    Ok(batch) if !batch.items.is_empty() => {
+                        let elapsed_ms = started.elapsed().as_millis() as u64;
+                        if elapsed_ms >= 250 {
+                            tracing::info!(
+                                lane,
+                                elapsed_ms,
+                                owned = owned.len(),
+                                available_slots = free,
+                                delivered = batch.items.len(),
+                                "frontier pull latency"
+                            );
+                        }
+                        for item in batch.items {
                             // Only this loop takes permits, so `pull` never returns more than are free.
                             let Ok(permit) = Arc::clone(&slots).acquire_owned().await else {
                                 break;
@@ -1236,21 +1260,24 @@ impl CrawlService {
                         }
                         continue;
                     }
-                    Ok(_) => {}
+                    Ok(batch) => {
+                        if let Some(retry_at_ms) = batch.retry_at_ms {
+                            idle_ms = idle_ms.min(retry_at_ms.saturating_sub(unix_ms()).max(1));
+                        }
+                    }
                     Err(err) => {
                         tracing::debug!(%err, "frontier pull");
-                        backoff = true;
+                        idle_ms = 500;
                     }
                 }
             }
-            let idle = Duration::from_millis(if backoff { 500 } else { 2_000 });
             if let Some(epoch) = crate::lane_wake::wait_for_lane_work(
                 self.frontier.as_ref(),
                 lane,
                 wake_epoch,
                 [&self.frontier_notify, &freed],
                 &mut shutdown,
-                idle,
+                Duration::from_millis(idle_ms),
             )
             .await
             {
@@ -1563,6 +1590,15 @@ impl CrawlService {
                 )
                 .await;
         };
+        let delay = match DeepCrawlConfig::checked_delay(spec.delay_ms) {
+            Ok(delay) => delay,
+            Err(message) => {
+                return self
+                    .fail_item(item, FailureCode::InvalidSpec, message.into())
+                    .await;
+            }
+        };
+        let spec = Arc::new(spec);
         let operation = spec.operation()?;
         if self.approved_source_mode() && operation.is_some() {
             return self
@@ -1671,38 +1707,60 @@ impl CrawlService {
         } else {
             self.record_page(item, browser, llm, &result).await?;
         }
-        if spec.delay_ms > 0 {
-            tokio::time::sleep(Duration::from_millis(spec.delay_ms)).await;
-        }
-        let page_url = if result.final_url.is_empty() {
-            item.url.as_str()
+        let depth = item.depth;
+        let seed_sitemap = spec.seeds_sitemap(depth);
+        let (children, filter) = if spec.follows_links(depth)
+            && !(result.links.internal.is_empty() && result.links.external.is_empty())
+        {
+            let page_url = if result.final_url.is_empty() {
+                item.url.clone()
+            } else {
+                result.final_url
+            };
+            let spec = Arc::clone(&spec);
+            let retain = if seed_sitemap {
+                Arc::clone(&self.sitemap_filter_slots)
+                    .try_acquire_owned()
+                    .ok()
+            } else {
+                None
+            };
+            let links = result.links;
+            crawl4rs_core::run_cpu(move || {
+                let filter = DiscoveryFilter::new(spec);
+                let children = filter.child_urls(&page_url, &links);
+                let retained = retain.map(|permit| RetainedSitemapFilter {
+                    filter,
+                    _permit: permit,
+                });
+                (children, retained)
+            })
+            .await
         } else {
-            result.final_url.as_str()
+            (Vec::new(), None)
         };
-        let children = child_urls(page_url, &result.links, &spec, item.depth);
-        let lane = lane_of(&spec.config);
-        let count = self
-            .enqueue_discovery(
-                &item.crawl_id,
-                &item.tenant,
-                &children,
-                lane,
-                item.depth + 1,
-            )
-            .await?;
-        if count > 0 {
-            tracing::info!(
-                event = "children_enqueued",
-                outcome = "committed",
-                child_count = count,
-                "crawl discovery"
-            );
+        if !delay.is_zero() && (!children.is_empty() || seed_sitemap) {
+            tokio::time::sleep(delay).await;
+        }
+        if !children.is_empty() {
+            let lane = lane_of(&spec.config);
+            let count = self
+                .enqueue_discovery(&item.crawl_id, &item.tenant, &children, lane, depth + 1)
+                .await?;
+            if count > 0 {
+                tracing::info!(
+                    event = "children_enqueued",
+                    outcome = "committed",
+                    child_count = count,
+                    "crawl discovery"
+                );
+            }
         }
         // Dispatch already-known links before potentially slow sitemap discovery.
         // Keep the seed outstanding until discovery finishes so the crawl cannot
         // complete early, and keep discovery inside this item's fenced lease.
-        if item.depth == 0 {
-            self.seed_sitemap(&item.crawl_id, &item.tenant, &item.url, &spec)
+        if seed_sitemap {
+            self.seed_sitemap(&item.crawl_id, &item.tenant, &item.url, spec, filter)
                 .await?;
         }
         self.complete_item(&item.crawl_id, &item.id).await
@@ -1841,14 +1899,14 @@ impl CrawlService {
                         .map_err(|err| read_failed(err.to_string()));
                 }
                 if tokio::time::Instant::now() >= next_status {
-                    if let Some(header) = self.header(crawl_id).await.map_err(read_failed)? {
-                        if header.status != "running" {
-                            return Err(RequestFailure::for_crawl(
-                                FailureCode::ResultMissing,
-                                format!("crawl {} produced no page", header.status),
-                                crawl_id,
-                            ));
-                        }
+                    if let Some(header) = self.header(crawl_id).await.map_err(read_failed)?
+                        && header.status != "running"
+                    {
+                        return Err(RequestFailure::for_crawl(
+                            FailureCode::ResultMissing,
+                            format!("crawl {} produced no page", header.status),
+                            crawl_id,
+                        ));
                     }
                     next_status = tokio::time::Instant::now() + Duration::from_millis(500);
                 }
@@ -2038,7 +2096,7 @@ impl CrawlService {
         };
         let (page_seq, created) = match item_id {
             Some(item_id) => {
-                let write = with_retry("append page", || {
+                let write = retry_fenced_write("append page", || {
                     self.jobs.publish_page(
                         crawl_id,
                         item_id,
@@ -2051,8 +2109,11 @@ impl CrawlService {
                 (write.seq, write.created)
             }
             None => {
-                let seq = with_retry("append page", || self.jobs.append_page(crawl_id, &body))
+                let seq = self
+                    .jobs
+                    .append_page(crawl_id, &body)
                     .await
+                    .map_err(|err| format!("append page: {err}"))
                     .inspect_err(publication_failed)?;
                 (seq, true)
             }
@@ -2119,14 +2180,13 @@ impl CrawlService {
         if !document.html.is_empty() {
             objects.push(("cleaned", document.html.as_bytes()));
         }
-        if !document.raw_html.is_empty() {
-            if !document
+        if !document.raw_html.is_empty()
+            && !document
                 .artifacts
                 .iter()
                 .any(|artifact| artifact.kind == "html")
-            {
-                objects.push(("html", document.raw_html.as_bytes()));
-            }
+        {
+            objects.push(("html", document.raw_html.as_bytes()));
         }
         let refs = self.store_artifact_set(tenant, objects).await?;
         document.artifacts.extend(refs);
@@ -2156,30 +2216,27 @@ impl CrawlService {
             .and_then(Value::as_str)
             .unwrap_or("")
             .is_empty()
-        {
-            if let Some(preview) = map
+            && let Some(preview) = map
                 .get("card")
                 .and_then(|card| card.get("markdown"))
                 .and_then(Value::as_str)
-            {
-                if !preview.is_empty() && preview.len() <= crawl4rs_core::CARD_MARKDOWN_CHARS * 4 {
-                    if let Some(key) = artifacts.iter().find_map(|artifact| {
-                        (artifact.get("kind")?.as_str()? == "markdown"
-                            && artifact.get("bytes")?.as_u64()? == preview.len() as u64)
-                            .then(|| artifact.get("key")?.as_str().map(str::to_string))?
-                    }) {
-                        let preview = preview.to_string();
-                        let verified = crawl4rs_core::run_cpu(move || {
-                            let digest = crawl4rs_core::object_key(preview.as_bytes());
-                            (key.rsplit_once('.').map(|(_, hash)| hash) == Some(digest.as_str()))
-                                .then_some(preview)
-                        })
-                        .await;
-                        if let Some(markdown) = verified {
-                            map.insert("markdown".into(), Value::String(markdown));
-                        }
-                    }
-                }
+            && !preview.is_empty()
+            && preview.len() <= crawl4rs_core::CARD_MARKDOWN_CHARS * 4
+            && let Some(key) = artifacts.iter().find_map(|artifact| {
+                (artifact.get("kind")?.as_str()? == "markdown"
+                    && artifact.get("bytes")?.as_u64()? == preview.len() as u64)
+                    .then(|| artifact.get("key")?.as_str().map(str::to_string))?
+            })
+        {
+            let preview = preview.to_string();
+            let verified = crawl4rs_core::run_cpu(move || {
+                let digest = crawl4rs_core::object_key(preview.as_bytes());
+                (key.rsplit_once('.').map(|(_, hash)| hash) == Some(digest.as_str()))
+                    .then_some(preview)
+            })
+            .await;
+            if let Some(markdown) = verified {
+                map.insert("markdown".into(), Value::String(markdown));
             }
         }
         let load = |kind: &str| -> Option<String> {
@@ -2230,7 +2287,7 @@ impl CrawlService {
     /// Closes one item. If this never lands, `remaining` never reaches zero and the crawl
     /// stays `running`, so the write is retried and a persistent failure is reported.
     async fn complete_item(&self, crawl_id: &str, item_id: &str) -> Result<(), String> {
-        let finish = with_retry("finish item", || self.jobs.finish_item(crawl_id, item_id))
+        let finish = retry_fenced_write("finish item", || self.jobs.finish_item(crawl_id, item_id))
             .await
             .inspect_err(|_| {
                 tracing::warn!(%crawl_id, %item_id, event = "finish_failed", stage = "queue",
@@ -2290,7 +2347,7 @@ impl CrawlService {
             StopReason::Terminal => None,
             StopReason::Expired { before } => Some(before),
         };
-        let outcome = with_retry("finish stopped delivery", || {
+        let outcome = retry_fenced_write("finish stopped delivery", || {
             self.frontier.finish_stopped(item, expire_before)
         })
         .await?;
@@ -2307,10 +2364,10 @@ impl CrawlService {
             return Ok(DeliveryAck::Committed);
         }
         if expire_before.is_some() {
-            with_retry("expire crawl", || {
-                self.jobs.set_status(&item.crawl_id, "failed")
-            })
-            .await?;
+            self.jobs
+                .set_status(&item.crawl_id, "failed")
+                .await
+                .map_err(|err| format!("expire crawl: {err}"))?;
             self.emit(
                 &item.crawl_id,
                 "failed",
@@ -2382,13 +2439,12 @@ impl CrawlService {
                     {
                         for artifact in artifacts {
                             if let Some(key) = artifact.get("key").and_then(|value| value.as_str())
+                                && artifact_owned(tenant, key)
                             {
-                                if artifact_owned(tenant, key) {
-                                    // Preserve the page and its references for retry if deletion fails.
-                                    self.blobs.delete(key).await.map_err(|_| {
-                                        "could not delete tenant crawl artifact".to_owned()
-                                    })?;
-                                }
+                                // Preserve the page and its references for retry if deletion fails.
+                                self.blobs.delete(key).await.map_err(|_| {
+                                    "could not delete tenant crawl artifact".to_owned()
+                                })?;
                             }
                         }
                     }
@@ -2590,11 +2646,9 @@ impl CrawlService {
         crawl_id: &str,
         tenant: &str,
         page_url: &str,
-        spec: &CrawlSpec,
+        spec: Arc<CrawlSpec>,
+        retained: Option<RetainedSitemapFilter>,
     ) -> Result<(), String> {
-        if spec.batch || spec.max_depth == 0 || matches!(spec.sitemap, SitemapMode::Skip) {
-            return Ok(());
-        }
         let Some(origin) = origin_of(page_url) else {
             return Ok(());
         };
@@ -2609,9 +2663,22 @@ impl CrawlService {
                     return Ok(());
                 }
             };
-        let urls = discovery_urls(page_url, urls.iter().map(String::as_str), spec);
+        let lane = lane_of(&spec.config);
+        let urls = if urls.is_empty() {
+            urls
+        } else {
+            let page_url = page_url.to_owned();
+            crawl4rs_core::run_cpu(move || {
+                let urls = urls.iter().map(String::as_str);
+                match retained {
+                    Some(retained) => retained.filter.urls(&page_url, urls),
+                    None => DiscoveryFilter::new(spec).urls(&page_url, urls),
+                }
+            })
+            .await
+        };
         let count = self
-            .enqueue_discovery(crawl_id, tenant, &urls, lane_of(&spec.config), 1)
+            .enqueue_discovery(crawl_id, tenant, &urls, lane, 1)
             .await?;
         tracing::info!(%crawl_id, event = "sitemap_discovery_completed", outcome = "committed",
             discovered = urls.len(), child_count = count, elapsed_ms = started.elapsed().as_millis() as u64, "crawl discovery");
@@ -2685,22 +2752,20 @@ impl CrawlService {
             include_subdomains,
         } = options;
         let mut links = Vec::new();
-        if sitemap != SitemapMode::Skip {
-            if let Some(origin) = origin_of(url) {
-                if let Ok(found) = crawl4rs::seed_sitemaps(
-                    self.crawler.pipeline(),
-                    &origin,
-                    &CrawlerRunConfig {
-                        public_only: true,
-                        fetch_mode: FetchMode::Http,
-                        ..Default::default()
-                    },
-                )
-                .await
-                {
-                    links.extend(found);
-                }
-            }
+        if sitemap != SitemapMode::Skip
+            && let Some(origin) = origin_of(url)
+            && let Ok(found) = crawl4rs::seed_sitemaps(
+                self.crawler.pipeline(),
+                &origin,
+                &CrawlerRunConfig {
+                    public_only: true,
+                    fetch_mode: FetchMode::Http,
+                    ..Default::default()
+                },
+            )
+            .await
+        {
+            links.extend(found);
         }
         if sitemap != SitemapMode::Only {
             let mut cfg = CrawlerRunConfig::default();
@@ -2842,6 +2907,14 @@ struct CrawlSpec {
 }
 
 impl CrawlSpec {
+    fn seeds_sitemap(&self, depth: u32) -> bool {
+        depth == 0 && !self.batch && self.max_depth > 0 && self.sitemap != SitemapMode::Skip
+    }
+
+    fn follows_links(&self, depth: u32) -> bool {
+        !self.batch && self.sitemap != SitemapMode::Only && depth < self.max_depth
+    }
+
     fn operation(&self) -> Result<Option<&CrawlOperation>, String> {
         match (&self.operation, &self.approved_policy_fingerprint) {
             (Some(CrawlOperation::PolicyBound { operation }), Some(_))
@@ -2867,19 +2940,56 @@ fn single_page_config(cfg: &mut CrawlerRunConfig) {
     cfg.adaptive = None;
 }
 
+async fn validate_regional_traversal(deep: DeepCrawlConfig) -> Result<DeepCrawlConfig, String> {
+    if deep.checkpoint_path.is_some() || deep.resume {
+        return Err(
+            "deep.checkpoint_path and deep.resume are unsupported. Regional crawls retain progress by job ID".into(),
+        );
+    }
+    if deep.strategy != crawl4rs_core::DeepStrategy::Bfs {
+        return Err(
+            "deep.strategy selects local SDK traversal order. Regional workers schedule pages independently".into(),
+        );
+    }
+    if !deep.url_patterns.is_empty() {
+        return Err(
+            "deep.url_patterns is local-only. Regional path filtering uses deep.include_paths and deep.exclude_paths".into(),
+        );
+    }
+    if !deep.keywords.is_empty() || deep.score_threshold != f64::NEG_INFINITY {
+        return Err("deep.keywords and deep.score_threshold are local SDK options".into());
+    }
+    if deep.include_paths.is_empty() && deep.exclude_paths.is_empty() {
+        return Ok(deep);
+    }
+    crawl4rs_core::run_cpu(move || {
+        PathFilter::validate_patterns(&deep.include_paths, &deep.exclude_paths)?;
+        Ok(deep)
+    })
+    .await
+}
+
 fn spec_from(cfg: &mut CrawlerRunConfig) -> (CrawlSpec, i64) {
     let deep = cfg.deep.take();
     let batch = cfg.batch;
     cfg.adaptive = None;
     let limit = deep.as_ref().map(|deep| deep.max_pages as i64).unwrap_or(0);
+    let (max_depth, sitemap) = if let Some(deep) = &deep
+        && !batch
+    {
+        match (deep.sitemap, deep.seed_sitemap) {
+            (mode, true) => (deep.max_depth, mode),
+            // Encode seed-only behavior using fields understood by deployed workers.
+            (SitemapMode::Only, false) => (0, SitemapMode::Only),
+            (_, false) => (deep.max_depth, SitemapMode::Skip),
+        }
+    } else {
+        (0, SitemapMode::Skip)
+    };
     let spec = CrawlSpec {
         operation: None,
         approved_policy_fingerprint: None,
-        max_depth: if batch {
-            0
-        } else {
-            deep.as_ref().map(|deep| deep.max_depth).unwrap_or(0)
-        },
+        max_depth,
         include_external: deep
             .as_ref()
             .map(|deep| deep.include_external)
@@ -2908,10 +3018,7 @@ fn spec_from(cfg: &mut CrawlerRunConfig) -> (CrawlSpec, i64) {
             .as_ref()
             .map(|deep| deep.allow_subdomains)
             .unwrap_or(false),
-        sitemap: deep
-            .as_ref()
-            .map(|deep| deep.sitemap)
-            .unwrap_or(SitemapMode::Skip),
+        sitemap,
         deduplicate_similar: deep
             .as_ref()
             .map(|deep| deep.deduplicate_similar)
@@ -2924,79 +3031,353 @@ fn spec_from(cfg: &mut CrawlerRunConfig) -> (CrawlSpec, i64) {
     (spec, limit)
 }
 
-fn child_urls(page_url: &str, links: &LinkSet, spec: &CrawlSpec, depth: u32) -> Vec<String> {
-    if spec.batch || matches!(spec.sitemap, SitemapMode::Only) || depth >= spec.max_depth {
-        return Vec::new();
-    }
-    discovery_urls(
-        page_url,
-        links
-            .internal
-            .iter()
-            .chain(&links.external)
-            .map(|link| link.href.as_str()),
-        spec,
-    )
+struct DiscoveryFilter {
+    spec: Arc<CrawlSpec>,
+    allow_domains: Vec<String>,
+    block_domains: Vec<String>,
+    paths: PathFilter,
 }
 
-fn discovery_urls<'a>(
-    page_url: &str,
-    urls: impl IntoIterator<Item = &'a str>,
-    spec: &CrawlSpec,
-) -> Vec<String> {
-    let page_host = host_name(page_url);
-    let page_root = host_of_url(page_url);
-    let mut out = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    for href in urls {
-        let Some(url) = canonical_http_url(href) else {
-            continue;
-        };
-        let Some(host) = host_name(&url) else {
-            continue;
-        };
-        let same_site = if spec.allow_subdomains {
-            page_root == host_of_url(&url)
-        } else {
-            page_host.as_deref() == Some(host.as_str())
-        };
-        if !spec.include_external && !same_site {
-            continue;
+struct RetainedSitemapFilter {
+    filter: DiscoveryFilter,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl DiscoveryFilter {
+    fn new(spec: Arc<CrawlSpec>) -> Self {
+        fn normalize_domains(domains: &[String]) -> Vec<String> {
+            domains
+                .iter()
+                .map(|domain| domain.trim().trim_start_matches('.').to_ascii_lowercase())
+                .collect()
         }
-        if !spec.allow_domains.is_empty() && !domain_matches(&host, &spec.allow_domains) {
-            continue;
-        }
-        if domain_matches(&host, &spec.block_domains) {
-            continue;
-        }
-        if !path_allowed(
-            &url,
-            &spec.include_paths,
-            &spec.exclude_paths,
-            spec.regex_on_full_url,
-        ) {
-            continue;
-        }
-        let key = if spec.deduplicate_similar || spec.ignore_query {
-            crawl4rs_core::discovery_url_key(&url, spec.deduplicate_similar, spec.ignore_query)
-        } else {
-            url.clone()
-        };
-        if seen.insert(key) {
-            out.push(url);
-            if out.len() == 100 {
-                break;
-            }
+
+        Self {
+            allow_domains: normalize_domains(&spec.allow_domains),
+            block_domains: normalize_domains(&spec.block_domains),
+            paths: PathFilter::new(
+                &spec.include_paths,
+                &spec.exclude_paths,
+                spec.regex_on_full_url,
+            ),
+            spec,
         }
     }
-    out
+
+    fn child_urls(&self, page_url: &str, links: &LinkSet) -> Vec<String> {
+        self.urls(
+            page_url,
+            links
+                .internal
+                .iter()
+                .chain(&links.external)
+                .map(|link| link.href.as_str()),
+        )
+    }
+
+    fn urls<'a>(&self, page_url: &str, urls: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+        let spec = &self.spec;
+        let page_host = if spec.include_external {
+            None
+        } else if spec.allow_subdomains {
+            host_of_url(page_url)
+        } else {
+            host_name(page_url)
+        };
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for href in urls {
+            let Some(url) = parse_canonical_http_url(href) else {
+                continue;
+            };
+            let Some(raw_host) = url.host_str() else {
+                continue;
+            };
+            let host = raw_host.trim_end_matches('.');
+            let in_scope = spec.include_external
+                || if spec.allow_subdomains {
+                    page_host.as_deref() == Some(registrable_host(raw_host).as_str())
+                } else {
+                    page_host.as_deref() == Some(host)
+                };
+            if !in_scope {
+                continue;
+            }
+            if !self.allow_domains.is_empty() && !domain_matches(host, &self.allow_domains) {
+                continue;
+            }
+            if domain_matches(host, &self.block_domains) || !self.paths.allows(&url, url.as_str()) {
+                continue;
+            }
+            let url: String = url.into();
+            let key = if spec.deduplicate_similar || spec.ignore_query {
+                crawl4rs_core::discovery_url_key(&url, spec.deduplicate_similar, spec.ignore_query)
+            } else {
+                url.clone()
+            };
+            if seen.insert(key) {
+                out.push(url);
+                if out.len() == MAX_CRAWL_PAGES {
+                    break;
+                }
+            }
+        }
+        out
+    }
 }
 
 fn domain_matches(host: &str, domains: &[String]) -> bool {
     domains.iter().any(|domain| {
-        let domain = domain.trim().trim_start_matches('.').to_ascii_lowercase();
-        host == domain || host.ends_with(&format!(".{domain}"))
+        host == domain
+            || host
+                .strip_suffix(domain)
+                .is_some_and(|prefix| prefix.ends_with('.'))
     })
+}
+
+fn crawl_page_cap(urls: &[String], cfg: &CrawlerRunConfig) -> Result<u64, String> {
+    if urls.len() > MAX_CRAWL_PAGES {
+        return Err(format!("at most {MAX_CRAWL_PAGES} urls"));
+    }
+    if let Some(deep) = &cfg.deep {
+        if deep.max_pages == 0 || deep.max_pages > MAX_CRAWL_PAGES {
+            return Err(format!("max_pages must be 1..={MAX_CRAWL_PAGES}"));
+        }
+        return Ok(deep.max_pages as u64);
+    }
+    Ok(urls.len().max(1) as u64)
+}
+
+pub fn prepare_public(cfg: &mut CrawlerRunConfig, tenant: &str) {
+    cfg.public_only = true;
+    cfg.cache_scope = cache_scope_for(tenant, cfg);
+}
+
+/// Reads the worker process role from `OXCRAWL_ROLE` or its legacy alias.
+///
+/// # Errors
+///
+/// Returns an error unless the configured value is `admit` or `fetch`.
+pub fn process_role_from_env() -> Result<ProcessRole, &'static str> {
+    match env("ROLE").ok().as_deref() {
+        Some("admit") => Ok(ProcessRole::Admit),
+        Some("fetch") => Ok(ProcessRole::Fetch),
+        _ => Err("OXCRAWL_ROLE must be admit or fetch"),
+    }
+}
+
+pub fn new_replica_id() -> String {
+    Uuid::new_v4().to_string()
+}
+
+/// Reads the lane assigned to a fetch worker from `OXCRAWL_WORKER_ROLE`.
+///
+/// # Errors
+///
+/// Returns an error unless the configured value is `http` or `browser`.
+pub fn worker_role_from_env() -> Result<WorkerRole, &'static str> {
+    match env("WORKER_ROLE").ok().as_deref() {
+        Some("http") => Ok(WorkerRole::Http),
+        Some("browser") => Ok(WorkerRole::Browser),
+        _ => Err("fetch workers require OXCRAWL_WORKER_ROLE=http or browser"),
+    }
+}
+
+fn env(suffix: &str) -> Result<String, std::env::VarError> {
+    match std::env::var(format!("OXCRAWL_{suffix}")) {
+        Err(std::env::VarError::NotPresent) => std::env::var(format!("CRAWL4RS_{suffix}")),
+        value => value,
+    }
+}
+
+fn lane_of(cfg: &CrawlerRunConfig) -> &'static str {
+    if wants_browser(cfg) {
+        "browser"
+    } else {
+        "http"
+    }
+}
+
+impl WorkerRole {
+    fn lanes(self) -> &'static [&'static str] {
+        match self {
+            WorkerRole::Http => &["http"],
+            WorkerRole::Browser => &["browser"],
+            WorkerRole::All => &["http", "browser"],
+        }
+    }
+
+    pub fn allows(self, cfg: &CrawlerRunConfig, lane: &str) -> Result<(), String> {
+        let browser = wants_browser(cfg) || lane == "browser";
+        match self {
+            WorkerRole::All => Ok(()),
+            WorkerRole::Http if browser => Err("this worker does not run the browser lane".into()),
+            WorkerRole::Http => Ok(()),
+            WorkerRole::Browser if browser => Ok(()),
+            WorkerRole::Browser => Err("this worker only runs the browser lane".into()),
+        }
+    }
+}
+
+/// Capture the delivery token explicitly: browser authorization uses child Tokio tasks.
+pub(crate) struct ExecutionRequestAudit {
+    pub(crate) jobs: Arc<dyn JobStore>,
+    pub(crate) blobs: Arc<dyn BlobStore>,
+    pub(crate) item: FrontierItem,
+    pub(crate) board: Option<Arc<crate::departure_board::DepartureBoard>>,
+    pub(crate) page_billing:
+        tokio::sync::OnceCell<Option<crawl4rs_core::publisher_billing::PageBilling>>,
+}
+#[async_trait::async_trait]
+impl crawl4rs_core::request_signing::RequestAudit for ExecutionRequestAudit {
+    async fn preview(
+        &self,
+        markdown: String,
+        title: String,
+    ) -> Result<(), crawl4rs_core::CrawlError> {
+        if markdown.chars().count() > 8000 || title.len() > 4096 {
+            return Err(crawl4rs_core::CrawlError::fetch("preview bound exceeded"));
+        }
+        crawl4rs_control::with_item_lease(
+            self.item.clone(),
+            self.jobs.append_event(
+                &self.item.crawl_id,
+                "preview",
+                &json!({"markdown":markdown,"title":title}),
+            ),
+        )
+        .await
+        .map_err(|e| crawl4rs_core::CrawlError::fetch(e.to_string()))?;
+        Ok(())
+    }
+    async fn page_allocation(
+        &self,
+    ) -> Result<Option<crawl4rs_core::publisher_billing::PageBilling>, crawl4rs_core::CrawlError>
+    {
+        let id = if self.item.logical_page_id.is_empty() {
+            &self.item.id
+        } else {
+            &self.item.logical_page_id
+        };
+        // The allocation is immutable within this delivery. Signing and
+        // publishing still validate the lease at their durable writes.
+        self.page_billing
+            .get_or_try_init(|| async {
+                crawl4rs_control::with_item_lease(self.item.clone(), self.jobs.page_billing(id))
+                    .await
+                    .map_err(|e| crawl4rs_core::CrawlError::fetch(e.to_string()))
+            })
+            .await
+            .cloned()
+    }
+
+    async fn billing_for(
+        &self,
+        url: &str,
+        resource: bool,
+    ) -> Result<
+        Option<crawl4rs_core::publisher_billing::BillingAuthorization>,
+        crawl4rs_core::CrawlError,
+    > {
+        let header = self
+            .jobs
+            .get(&self.item.crawl_id)
+            .await
+            .map_err(|e| crawl4rs_core::CrawlError::fetch(e.to_string()))?
+            .ok_or_else(|| crawl4rs_core::CrawlError::fetch("missing billing crawl"))?;
+        let spec: CrawlSpec = serde_json::from_str(&header.payload_json)
+            .map_err(|_| crawl4rs_core::CrawlError::fetch("invalid billing crawl"))?;
+        let budget = spec
+            .config
+            .billing
+            .ok_or_else(|| crawl4rs_core::CrawlError::fetch("missing trusted billing context"))?;
+        let page = self
+            .page_allocation()
+            .await?
+            .ok_or_else(|| crawl4rs_core::CrawlError::fetch("missing page billing"))?;
+        budget.authorize(&page, url, resource).map(Some)
+    }
+
+    fn signing_lease(&self) -> Option<crawl4rs_core::request_signing::SigningLease> {
+        Some(crawl4rs_core::request_signing::SigningLease {
+            crawl_id: self.item.crawl_id.clone(),
+            item_id: self.item.id.clone(),
+            partition: self.item.shard,
+            token: self.item.lease_token.clone(),
+        })
+    }
+    async fn authorize(
+        &self,
+        record: crawl4rs_core::request_signing::RequestAuthorization,
+    ) -> Result<(), crawl4rs_core::CrawlError> {
+        let header = self
+            .jobs
+            .get(&self.item.crawl_id)
+            .await
+            .map_err(|_| crawl4rs_core::CrawlError::fetch("request audit crawl unavailable"))?
+            .ok_or_else(|| crawl4rs_core::CrawlError::fetch("request audit crawl missing"))?;
+        let private = crawl4rs_control::approved_policy_binding(&header.payload_json)
+            .map_err(|_| crawl4rs_core::CrawlError::fetch("request audit policy binding invalid"))?
+            .is_some();
+        if record.billing.is_some() {
+            crawl4rs_control::with_item_lease(
+                self.item.clone(),
+                self.jobs.validate_billing(&record),
+            )
+            .await
+            .map_err(|e| crawl4rs_core::CrawlError::fetch(e.to_string()))?;
+        }
+        let key = format!(
+            "request-audit-v1/records/{:012}/{}.json",
+            record.created / 60,
+            record.request_id
+        );
+        let profile = if private {
+            crawl4rs_core::request_signing::PRIVATE_AUDIT_PROFILE
+        } else {
+            "oxcrawl-audit-v1"
+        };
+        let envelope = json!({"profile":profile, "authorization":record});
+        let bytes = serde_json::to_vec(&envelope)
+            .map_err(|_| crawl4rs_core::CrawlError::fetch("request audit serialization failed"))?;
+        // Validate ownership before creating an archive object; publish its index only under
+        // the same delivery token afterwards. A lease lost during S3 upload leaves an orphan,
+        // never an authorized send. Prefix-scoped retention cleans up such orphans.
+        crawl4rs_control::with_item_lease(
+            self.item.clone(),
+            self.jobs.append_event(
+                &self.item.crawl_id,
+                "request_authorizing",
+                &json!({"request_id":record.request_id,"created":record.created}),
+            ),
+        )
+        .await
+        .map_err(|_| crawl4rs_core::CrawlError::fetch("request audit lease validation failed"))?;
+        self.blobs.put(&key, &bytes).await.map_err(|_| {
+            crawl4rs_core::CrawlError::fetch("request audit archive failed; send blocked")
+        })?;
+        let board_note = (
+            record.request_id.clone(),
+            record.signature.clone(),
+            record.signature_input.clone(),
+        );
+        let mut body = serde_json::to_value(record)
+            .map_err(|_| crawl4rs_core::CrawlError::fetch("request audit serialization failed"))?;
+        body["archive_key"] = json!(key);
+        crawl4rs_control::with_item_lease(
+            self.item.clone(),
+            self.jobs
+                .append_event(&self.item.crawl_id, "request_authorized", &body),
+        )
+        .await
+        .map_err(|_| {
+            crawl4rs_core::CrawlError::fetch("durable fenced request authorization failed")
+        })?;
+        if !private && let Some(board) = &self.board {
+            board.remember(&self.item.id, &board_note.0, &board_note.1, &board_note.2);
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -3060,6 +3441,195 @@ mod tests {
             WorkerRole::All,
             None,
         )
+    }
+
+    #[tokio::test]
+    async fn invalid_regional_path_patterns_report_the_field_before_admission() {
+        let service = object_service(Arc::new(DelayedBlobs::default())).await;
+        let tenant = "invalid-regex-fixture";
+        for (deep, field) in [
+            (
+                DeepCrawlConfig {
+                    include_paths: vec!["/docs".into(), "[private-fixture".into()],
+                    ..Default::default()
+                },
+                "deep.include_paths[1]",
+            ),
+            (
+                DeepCrawlConfig {
+                    exclude_paths: vec!["[private-fixture".into()],
+                    ..Default::default()
+                },
+                "deep.exclude_paths[0]",
+            ),
+        ] {
+            let error = service
+                .admit_diagnosed(
+                    tenant,
+                    vec!["http://127.0.0.1/".into()],
+                    CrawlerRunConfig {
+                        deep: Some(deep),
+                        ..Default::default()
+                    },
+                    Some(field.into()),
+                    None,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, FailureCode::InvalidOptions);
+            assert_eq!(error.message, format!("{field} is not a supported regex"));
+            assert!(
+                service
+                    .jobs
+                    .find_idempotency(tenant, field)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert!(
+            service
+                .jobs
+                .list_for_tenant(tenant, 1)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn regional_admission_rejects_local_traversal_options_before_screening_or_persisting() {
+        let service = object_service(Arc::new(DelayedBlobs::default())).await;
+        let tenant = "local-traversal-fixture";
+        let cases = [
+            (
+                DeepCrawlConfig {
+                    strategy: crawl4rs_core::DeepStrategy::Dfs,
+                    ..Default::default()
+                },
+                "deep.strategy",
+            ),
+            (
+                DeepCrawlConfig {
+                    url_patterns: vec!["/docs/*".into()],
+                    ..Default::default()
+                },
+                "deep.url_patterns",
+            ),
+            (
+                DeepCrawlConfig {
+                    keywords: vec!["rust".into()],
+                    ..Default::default()
+                },
+                "deep.keywords",
+            ),
+            (
+                DeepCrawlConfig {
+                    score_threshold: 0.5,
+                    ..Default::default()
+                },
+                "deep.score_threshold",
+            ),
+            (
+                DeepCrawlConfig {
+                    checkpoint_path: Some("local.json".into()),
+                    ..Default::default()
+                },
+                "deep.checkpoint_path",
+            ),
+            (
+                DeepCrawlConfig {
+                    resume: true,
+                    ..Default::default()
+                },
+                "deep.resume",
+            ),
+        ];
+        for (deep, option) in cases {
+            // An address that screening would reject makes validation order observable.
+            let error = service
+                .admit_diagnosed(
+                    tenant,
+                    vec!["http://127.0.0.1/".into()],
+                    CrawlerRunConfig {
+                        deep: Some(deep),
+                        ..Default::default()
+                    },
+                    Some(option.into()),
+                    None,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, FailureCode::InvalidOptions);
+            assert!(error.message.contains(option), "{}", error.message);
+            assert!(
+                service
+                    .jobs
+                    .find_idempotency(tenant, option)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert!(
+            service
+                .jobs
+                .list_for_tenant(tenant, 1)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn regional_delay_does_not_hold_terminal_pages_or_invalid_persisted_jobs() {
+        let service = object_service(Arc::new(DelayedBlobs::default())).await;
+        for (delay_ms, expected_code) in [(300_000, None), (u64::MAX, Some("invalid_crawl_spec"))] {
+            let id = crawl4rs_control::regional_crawl_id();
+            let tenant = "regional-delay-fixture";
+            let urls = ["https://example.com/leaf".to_owned()];
+            let (mut spec, _) = spec_from(&mut CrawlerRunConfig {
+                deep: Some(DeepCrawlConfig::default()),
+                ..Default::default()
+            });
+            // The separate delay field is how previously admitted specs persist it.
+            spec.delay_ms = delay_ms;
+            service
+                .jobs
+                .insert(&CrawlHeader {
+                    id: id.clone(),
+                    tenant: tenant.into(),
+                    status: "running".into(),
+                    idempotency_key: None,
+                    webhook_url: None,
+                    payload_json: serde_json::to_string(&spec).unwrap(),
+                    created_at: 0,
+                    webhook_result: None,
+                })
+                .await
+                .unwrap();
+            service.jobs.set_page_limit(&id, 1).await.unwrap();
+            assert_eq!(service.jobs.reserve(&id, &urls).await.unwrap(), urls);
+            let item = service
+                .seed_items(&id, tenant, &urls, "http", spec.max_depth)
+                .remove(0);
+
+            tokio::time::timeout(Duration::from_secs(5), service.run_frontier_item(&item))
+                .await
+                .expect("terminal delivery should settle without waiting for discovery")
+                .unwrap();
+
+            let pages = service.pages(&id, 0, 2).await.unwrap();
+            assert_eq!(pages.len(), 1);
+            let page = &pages[0].body;
+            assert_eq!(page["failure"]["code"].as_str(), expected_code);
+            assert_eq!(
+                page["card"]["success"].as_bool(),
+                Some(expected_code.is_none())
+            );
+            assert!(service.jobs.item_finished(&id, &item.id).await.unwrap());
+            assert_eq!(service.jobs.get(&id).await.unwrap().unwrap().status, "done");
+        }
     }
 
     #[tokio::test]
@@ -3942,14 +4512,7 @@ mod tests {
         assert_eq!(limit, 0);
         assert!(spec.batch);
         assert!(matches!(spec.sitemap, SitemapMode::Skip));
-        let links = LinkSet {
-            internal: vec![Link {
-                href: "https://example.com/next".into(),
-                ..Default::default()
-            }],
-            ..Default::default()
-        };
-        assert!(child_urls("https://example.com/", &links, &spec, 0).is_empty());
+        assert!(!spec.follows_links(0));
         assert_eq!(crawl_page_cap(&["a".into(), "b".into()], &cfg).unwrap(), 2);
     }
 
@@ -3982,42 +4545,88 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn store_writes_retry_then_report_the_last_error() {
-        let calls = std::sync::atomic::AtomicU32::new(0);
-        let value = with_retry("flaky", || async {
-            if calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 2 {
-                Err(ControlError::msg("conflict"))
-            } else {
-                Ok(7)
-            }
+    #[tokio::test(start_paused = true)]
+    async fn fenced_write_retries_transient_failures_with_bounded_backoff() {
+        let start = tokio::time::Instant::now();
+        let mut replies = [
+            Err(ControlError::TiKvRetryableConflict),
+            Err(ControlError::TiKvCommitUnknown),
+            Ok(7),
+        ]
+        .into_iter();
+        let value = retry_fenced_write("publish page", || {
+            std::future::ready(replies.next().unwrap())
         })
         .await;
         assert_eq!(value, Ok(7));
-        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 3);
+        assert_eq!(start.elapsed(), Duration::from_millis(150));
 
-        let calls = std::sync::atomic::AtomicU32::new(0);
-        let failed: Result<(), String> = with_retry("down", || async {
-            calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            Err(ControlError::msg("unavailable"))
+        let start = tokio::time::Instant::now();
+        let mut calls = 0;
+        let failed: Result<(), String> = retry_fenced_write("finish stopped delivery", || {
+            calls += 1;
+            let category = if calls == STORE_ATTEMPTS {
+                "tikv_transport_error"
+            } else {
+                "tikv_txn_not_found"
+            };
+            std::future::ready(Err(ControlError::TiKvFailure(category)))
+        })
+        .await;
+        assert_eq!(calls, STORE_ATTEMPTS);
+        assert_eq!(start.elapsed(), Duration::from_millis(750));
+        assert_eq!(
+            failed.unwrap_err(),
+            "finish stopped delivery: TiKV operation failed (tikv_transport_error)"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fenced_write_stops_on_rejection_even_after_an_unknown_commit() {
+        let start = tokio::time::Instant::now();
+        let mut replies = [
+            Err::<(), _>(ControlError::TiKvCommitUnknown),
+            Err(ControlError::LeaseSuperseded),
+        ]
+        .into_iter();
+        let result = retry_fenced_write("publish page", || {
+            std::future::ready(replies.next().unwrap())
         })
         .await;
         assert_eq!(
-            calls.load(std::sync::atomic::Ordering::Relaxed),
-            STORE_ATTEMPTS
+            result.unwrap_err(),
+            "publish page: execution lease expired or superseded"
         );
-        assert!(failed.unwrap_err().contains("unavailable"));
+        assert_eq!(start.elapsed(), Duration::from_millis(50));
+
+        let start = tokio::time::Instant::now();
+        for error in [
+            ControlError::LeaseMissing,
+            ControlError::msg("crawl is terminal"),
+            ControlError::TiKvFailure("tikv_assertion_failed"),
+        ] {
+            let mut reply = Some(Err::<(), _>(error));
+            assert!(
+                retry_fenced_write("publish page", || std::future::ready(reply.take().unwrap()))
+                    .await
+                    .is_err()
+            );
+        }
+        assert_eq!(start.elapsed(), Duration::ZERO);
     }
 
     #[test]
     fn children_stay_on_the_site_and_inside_the_depth() {
-        let mut cfg = CrawlerRunConfig::default();
-        cfg.deep = Some(crawl4rs_core::DeepCrawlConfig {
-            max_depth: 1,
-            max_pages: 10,
-            block_domains: vec!["ads.example.com".into()],
-            ..crawl4rs_core::DeepCrawlConfig::default()
-        });
+        let mut cfg = CrawlerRunConfig {
+            deep: Some(crawl4rs_core::DeepCrawlConfig {
+                max_depth: 1,
+                max_pages: 10,
+                allow_domains: vec![" .EXAMPLE.COM ".into()],
+                block_domains: vec![" .ADS.EXAMPLE.COM ".into()],
+                ..crawl4rs_core::DeepCrawlConfig::default()
+            }),
+            ..Default::default()
+        };
         let (spec, limit) = spec_from(&mut cfg);
         assert_eq!(limit, 10);
         assert!(cfg.deep.is_none());
@@ -4037,19 +4646,32 @@ mod tests {
                 },
             ],
             external: vec![Link {
-                href: "https://other.test/out".into(),
+                href: "https://notexample.com/out".into(),
                 ..Link::default()
             }],
         };
-        let children = child_urls("https://example.com/a", &links, &spec, 0);
-        assert!(children.is_empty(), "subdomains require explicit opt-in");
+        assert!(spec.follows_links(0));
+        assert!(!spec.follows_links(1));
         let mut extended = spec.clone();
         extended.allow_subdomains = true;
+        let exact_host = DiscoveryFilter::new(Arc::new(spec));
+        assert!(
+            exact_host
+                .child_urls("https://example.com/a", &links)
+                .is_empty(),
+            "subdomains require explicit opt-in"
+        );
+        let subdomains = DiscoveryFilter::new(Arc::new(extended.clone()));
         assert_eq!(
-            child_urls("https://example.com/a", &links, &extended, 0),
+            subdomains.child_urls("https://example.com/a", &links),
             vec!["https://www.example.com/next".to_string()]
         );
-        assert!(child_urls("https://example.com/a", &links, &spec, 1).is_empty());
+        extended.include_external = true;
+        let external = DiscoveryFilter::new(Arc::new(extended));
+        assert_eq!(
+            external.child_urls("https://example.com/a", &links),
+            vec!["https://www.example.com/next".to_string()]
+        );
     }
 
     #[test]
@@ -4057,6 +4679,8 @@ mod tests {
         let mut cfg = CrawlerRunConfig {
             deep: Some(crawl4rs_core::DeepCrawlConfig {
                 ignore_query: true,
+                include_paths: vec![r"\?from=[a-z]+$".into()],
+                regex_on_full_url: true,
                 ..Default::default()
             }),
             ..Default::default()
@@ -4066,246 +4690,14 @@ mod tests {
             "https://example.com/item?from=first#intro",
             "https://example.com/item?from=second",
             "https://example.com/other?from=third",
+            "https://example.com/ignored?ref=unknown",
         ];
         assert_eq!(
-            discovery_urls("https://example.com/", links, &spec),
+            DiscoveryFilter::new(Arc::new(spec)).urls("https://example.com/", links),
             [
                 "https://example.com/item?from=first",
                 "https://example.com/other?from=third"
             ]
         );
-    }
-}
-
-fn crawl_page_cap(urls: &[String], cfg: &CrawlerRunConfig) -> Result<u64, String> {
-    if urls.len() > MAX_CRAWL_PAGES {
-        return Err(format!("at most {MAX_CRAWL_PAGES} urls"));
-    }
-    if let Some(deep) = &cfg.deep {
-        if deep.max_pages == 0 || deep.max_pages > MAX_CRAWL_PAGES {
-            return Err(format!("max_pages must be 1..={MAX_CRAWL_PAGES}"));
-        }
-        return Ok(deep.max_pages as u64);
-    }
-    Ok(urls.len().max(1) as u64)
-}
-
-pub fn prepare_public(cfg: &mut CrawlerRunConfig, tenant: &str) {
-    cfg.public_only = true;
-    cfg.cache_scope = cache_scope_for(tenant, cfg);
-}
-
-pub fn process_role_from_env() -> Result<ProcessRole, &'static str> {
-    match env("ROLE").ok().as_deref() {
-        Some("admit") => Ok(ProcessRole::Admit),
-        Some("fetch") => Ok(ProcessRole::Fetch),
-        _ => Err("OXCRAWL_ROLE must be admit or fetch"),
-    }
-}
-
-pub fn new_replica_id() -> String {
-    Uuid::new_v4().to_string()
-}
-
-pub fn worker_role_from_env() -> Result<WorkerRole, &'static str> {
-    match env("WORKER_ROLE").ok().as_deref() {
-        Some("http") => Ok(WorkerRole::Http),
-        Some("browser") => Ok(WorkerRole::Browser),
-        _ => Err("fetch workers require OXCRAWL_WORKER_ROLE=http or browser"),
-    }
-}
-
-fn env(suffix: &str) -> Result<String, std::env::VarError> {
-    std::env::var(format!("OXCRAWL_{suffix}"))
-        .or_else(|_| std::env::var(format!("CRAWL4RS_{suffix}")))
-}
-
-fn lane_of(cfg: &CrawlerRunConfig) -> &'static str {
-    if wants_browser(cfg) {
-        "browser"
-    } else {
-        "http"
-    }
-}
-
-impl WorkerRole {
-    fn lanes(self) -> &'static [&'static str] {
-        match self {
-            WorkerRole::Http => &["http"],
-            WorkerRole::Browser => &["browser"],
-            WorkerRole::All => &["http", "browser"],
-        }
-    }
-
-    pub fn allows(self, cfg: &CrawlerRunConfig, lane: &str) -> Result<(), String> {
-        let browser = wants_browser(cfg) || lane == "browser";
-        match self {
-            WorkerRole::All => Ok(()),
-            WorkerRole::Http if browser => Err("this worker does not run the browser lane".into()),
-            WorkerRole::Http => Ok(()),
-            WorkerRole::Browser if browser => Ok(()),
-            WorkerRole::Browser => Err("this worker only runs the browser lane".into()),
-        }
-    }
-}
-
-/// Capture the delivery token explicitly: browser authorization uses child Tokio tasks.
-pub(crate) struct ExecutionRequestAudit {
-    pub(crate) jobs: Arc<dyn JobStore>,
-    pub(crate) blobs: Arc<dyn BlobStore>,
-    pub(crate) item: FrontierItem,
-    pub(crate) board: Option<Arc<crate::departure_board::DepartureBoard>>,
-    pub(crate) page_billing:
-        tokio::sync::OnceCell<Option<crawl4rs_core::publisher_billing::PageBilling>>,
-}
-#[async_trait::async_trait]
-impl crawl4rs_core::request_signing::RequestAudit for ExecutionRequestAudit {
-    async fn preview(
-        &self,
-        markdown: String,
-        title: String,
-    ) -> Result<(), crawl4rs_core::CrawlError> {
-        if markdown.chars().count() > 8000 || title.len() > 4096 {
-            return Err(crawl4rs_core::CrawlError::fetch("preview bound exceeded"));
-        }
-        crawl4rs_control::with_item_lease(
-            self.item.clone(),
-            self.jobs.append_event(
-                &self.item.crawl_id,
-                "preview",
-                &json!({"markdown":markdown,"title":title}),
-            ),
-        )
-        .await
-        .map_err(|e| crawl4rs_core::CrawlError::fetch(e.to_string()))?;
-        Ok(())
-    }
-    async fn page_allocation(
-        &self,
-    ) -> Result<Option<crawl4rs_core::publisher_billing::PageBilling>, crawl4rs_core::CrawlError>
-    {
-        let id = if self.item.logical_page_id.is_empty() {
-            &self.item.id
-        } else {
-            &self.item.logical_page_id
-        };
-        // The allocation is immutable within this delivery. Signing and
-        // publishing still validate the lease at their durable writes.
-        self.page_billing
-            .get_or_try_init(|| async {
-                crawl4rs_control::with_item_lease(self.item.clone(), self.jobs.page_billing(id))
-                    .await
-                    .map_err(|e| crawl4rs_core::CrawlError::fetch(e.to_string()))
-            })
-            .await
-            .cloned()
-    }
-
-    async fn billing_for(
-        &self,
-        url: &str,
-        resource: bool,
-    ) -> Result<
-        Option<crawl4rs_core::publisher_billing::BillingAuthorization>,
-        crawl4rs_core::CrawlError,
-    > {
-        let header = self
-            .jobs
-            .get(&self.item.crawl_id)
-            .await
-            .map_err(|e| crawl4rs_core::CrawlError::fetch(e.to_string()))?
-            .ok_or_else(|| crawl4rs_core::CrawlError::fetch("missing billing crawl"))?;
-        let spec: CrawlSpec = serde_json::from_str(&header.payload_json)
-            .map_err(|_| crawl4rs_core::CrawlError::fetch("invalid billing crawl"))?;
-        let budget = spec
-            .config
-            .billing
-            .ok_or_else(|| crawl4rs_core::CrawlError::fetch("missing trusted billing context"))?;
-        let page = self
-            .page_allocation()
-            .await?
-            .ok_or_else(|| crawl4rs_core::CrawlError::fetch("missing page billing"))?;
-        budget.authorize(&page, url, resource).map(Some)
-    }
-
-    fn signing_lease(&self) -> Option<crawl4rs_core::request_signing::SigningLease> {
-        Some(crawl4rs_core::request_signing::SigningLease {
-            crawl_id: self.item.crawl_id.clone(),
-            item_id: self.item.id.clone(),
-            partition: self.item.shard,
-            token: self.item.lease_token.clone(),
-        })
-    }
-    async fn authorize(
-        &self,
-        record: crawl4rs_core::request_signing::RequestAuthorization,
-    ) -> Result<(), crawl4rs_core::CrawlError> {
-        let header = self
-            .jobs
-            .get(&self.item.crawl_id)
-            .await
-            .map_err(|_| crawl4rs_core::CrawlError::fetch("request audit crawl unavailable"))?
-            .ok_or_else(|| crawl4rs_core::CrawlError::fetch("request audit crawl missing"))?;
-        let private = crawl4rs_control::approved_policy_binding(&header.payload_json)
-            .map_err(|_| crawl4rs_core::CrawlError::fetch("request audit policy binding invalid"))?
-            .is_some();
-        if record.billing.is_some() {
-            crawl4rs_control::with_item_lease(
-                self.item.clone(),
-                self.jobs.validate_billing(&record),
-            )
-            .await
-            .map_err(|e| crawl4rs_core::CrawlError::fetch(e.to_string()))?;
-        }
-        let key = format!(
-            "request-audit-v1/records/{:012}/{}.json",
-            record.created / 60,
-            record.request_id
-        );
-        let profile = if private {
-            crawl4rs_core::request_signing::PRIVATE_AUDIT_PROFILE
-        } else {
-            "oxcrawl-audit-v1"
-        };
-        let envelope = json!({"profile":profile, "authorization":record});
-        let bytes = serde_json::to_vec(&envelope)
-            .map_err(|_| crawl4rs_core::CrawlError::fetch("request audit serialization failed"))?;
-        // Validate ownership before creating an archive object; publish its index only under
-        // the same delivery token afterwards. A lease lost during S3 upload leaves an orphan,
-        // never an authorized send. Prefix-scoped retention cleans up such orphans.
-        crawl4rs_control::with_item_lease(
-            self.item.clone(),
-            self.jobs.append_event(
-                &self.item.crawl_id,
-                "request_authorizing",
-                &json!({"request_id":record.request_id,"created":record.created}),
-            ),
-        )
-        .await
-        .map_err(|_| crawl4rs_core::CrawlError::fetch("request audit lease validation failed"))?;
-        self.blobs.put(&key, &bytes).await.map_err(|_| {
-            crawl4rs_core::CrawlError::fetch("request audit archive failed; send blocked")
-        })?;
-        let board_note = (
-            record.request_id.clone(),
-            record.signature.clone(),
-            record.signature_input.clone(),
-        );
-        let mut body = serde_json::to_value(record)
-            .map_err(|_| crawl4rs_core::CrawlError::fetch("request audit serialization failed"))?;
-        body["archive_key"] = json!(key);
-        crawl4rs_control::with_item_lease(
-            self.item.clone(),
-            self.jobs
-                .append_event(&self.item.crawl_id, "request_authorized", &body),
-        )
-        .await
-        .map_err(|_| {
-            crawl4rs_core::CrawlError::fetch("durable fenced request authorization failed")
-        })?;
-        if !private && let Some(board) = &self.board {
-            board.remember(&self.item.id, &board_note.0, &board_note.1, &board_note.2);
-        }
-        Ok(())
     }
 }

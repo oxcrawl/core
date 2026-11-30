@@ -52,6 +52,7 @@ failure_codes! {
     TransientFetch => ("transient_fetch", "acquisition"),
     Fetch => ("fetch_failed", "acquisition"),
     Deadline => ("deadline", "acquisition"),
+    OriginBudgetUnavailable => ("origin_budget_unavailable", "policy"),
     OriginWaitDeadline => ("origin_wait_deadline", "policy"),
     ValidationDeadline => ("validation_deadline", "validation"),
     BrowserDeadline => ("browser_deadline", "browser"),
@@ -95,7 +96,7 @@ pub enum CrawlError {
     Signing(String),
     #[error("regional signer returned HTTP 503")]
     SignerUnavailable,
-    #[error("regional origin budget temporarily unavailable")]
+    #[error("origin budget temporarily unavailable")]
     OriginBudgetUnavailable,
     #[error("{0}")]
     OriginWaitDeadline(&'static str),
@@ -129,6 +130,7 @@ impl CrawlError {
         match self {
             Self::Diagnosed { code, .. } => *code,
             Self::PolicyDenied(_) => FailureCode::PolicyDenied,
+            Self::OriginBudgetUnavailable => FailureCode::OriginBudgetUnavailable,
             Self::OriginWaitDeadline(_) => FailureCode::OriginWaitDeadline,
             Self::SignerUnavailable => FailureCode::SignerUnavailable,
             Self::AccessRestricted(_) => FailureCode::AccessRestricted,

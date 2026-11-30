@@ -63,12 +63,12 @@ fn nameservers(r: &mut IoUring) -> io::Result<Vec<SocketAddr>> {
     let mut servers = Vec::new();
     for line in text.lines() {
         let mut fields = line.split_whitespace();
-        if fields.next() == Some("nameserver") {
-            if let Some(ip) = fields.next().and_then(|v| v.parse::<IpAddr>().ok()) {
-                let address = SocketAddr::new(ip, 53);
-                if !servers.contains(&address) && servers.len() < 3 {
-                    servers.push(address);
-                }
+        if fields.next() == Some("nameserver")
+            && let Some(ip) = fields.next().and_then(|v| v.parse::<IpAddr>().ok())
+        {
+            let address = SocketAddr::new(ip, 53);
+            if !servers.contains(&address) && servers.len() < 3 {
+                servers.push(address);
             }
         }
     }

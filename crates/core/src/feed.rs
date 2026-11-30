@@ -65,10 +65,10 @@ impl Parser {
                         let href = attribute
                             .normalized_value(XmlVersion::Implicit1_0)
                             .map_err(|error| error.to_string())?;
-                        if let Some(entry) = &mut self.current {
-                            if entry.link.is_empty() {
-                                entry.link = href.into_owned();
-                            }
+                        if let Some(entry) = &mut self.current
+                            && entry.link.is_empty()
+                        {
+                            entry.link = href.into_owned();
                         }
                         return Ok(());
                     }
@@ -107,10 +107,11 @@ impl Parser {
             }
             self.field_text.clear();
         }
-        if self.current.is_some() && depth == self.entry_depth {
-            if let Some(entry) = self.current.take() {
-                self.entries.push(entry);
-            }
+        if self.current.is_some()
+            && depth == self.entry_depth
+            && let Some(entry) = self.current.take()
+        {
+            self.entries.push(entry);
         }
     }
 }

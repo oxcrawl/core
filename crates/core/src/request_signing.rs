@@ -957,6 +957,10 @@ pub struct VerifiedRequest {
 /// Public key and identity MUST come from the verifier's trusted configuration, never the request.
 /// `now=None` performs historical cryptographic verification, not a freshness/delivery assertion.
 /// Live callers must additionally atomically consume (trusted identity, nonce) until expires+30.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The public verification interface keeps the signed request and verification inputs explicit"
+)]
 pub fn verify_request(
     method: &str,
     uri: &str,
@@ -1056,10 +1060,10 @@ pub fn verify_request(
     if input != format!("crawl={params}") {
         return Err(error("unexpected signature parameters"));
     }
-    if let Some(now) = now {
-        if created > now.saturating_add(SKEW) || now > expires.saturating_add(SKEW) {
-            return Err(error("stale or future signature"));
-        }
+    if let Some(now) = now
+        && (created > now.saturating_add(SKEW) || now > expires.saturating_add(SKEW))
+    {
+        return Err(error("stale or future signature"));
     }
     if header(headers, "content-digest")? != format!("sha-256=:{}:", hash(body)) {
         return Err(error("content digest mismatch"));

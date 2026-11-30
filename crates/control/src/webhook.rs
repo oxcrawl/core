@@ -6,8 +6,10 @@ use hyper::Request;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
 use sha2::Sha256;
+use std::{future::Future, io, time::Duration};
 
 type HmacSha256 = Hmac<Sha256>;
+const DELIVERY_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub fn sign(secret: &str, body: &[u8]) -> String {
     let mut mac =
@@ -23,13 +25,39 @@ pub fn sign(secret: &str, body: &[u8]) -> String {
     out
 }
 
-/// POST the event body. The signature is in `x-crawl-signature`. Delivery does not block the fetch.
-/// Returns the HTTP status on a 2xx response.
+/// POSTs an event and returns the HTTP status after receiving 2xx headers.
+/// When supplied, the secret signs the body in `x-crawl-signature`.
+///
+/// # Errors
+///
+/// Returns an error if the URL fails public-address screening, request
+/// construction or transport fails, or the response is outside the 2xx range.
+/// Screening and receipt of the response headers share a 10-second timeout.
 pub async fn deliver(url: &str, secret: Option<&str>, body: &[u8]) -> Result<u16, ControlError> {
+    deliver_before_deadline(url, secret, body, crawl4rs_core::screen_public_url(url)).await
+}
+
+async fn deliver_before_deadline(
+    url: &str,
+    secret: Option<&str>,
+    body: &[u8],
+    screen: impl Future<Output = Result<(), String>>,
+) -> Result<u16, ControlError> {
+    tokio::time::timeout(DELIVERY_TIMEOUT, async {
+        screen.await.map_err(ControlError::msg)?;
+        post_event(url, secret, body).await
+    })
+    .await
+    .map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            "webhook delivery deadline exceeded",
+        )
+    })?
+}
+
+async fn post_event(url: &str, secret: Option<&str>, body: &[u8]) -> Result<u16, ControlError> {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    crawl4rs_core::screen_public_url(url)
-        .await
-        .map_err(ControlError::msg)?;
     let connector = hyper_rustls::HttpsConnectorBuilder::new()
         .with_webpki_roots()
         .https_or_http()
@@ -67,6 +95,7 @@ pub async fn deliver(url: &str, secret: Option<&str>, body: &[u8]) -> Result<u16
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::net::TcpListener;
 
     #[test]
     fn signature_is_stable() {
@@ -75,5 +104,43 @@ mod tests {
         assert_eq!(first, second);
         assert!(first.starts_with("sha256="));
         assert_ne!(first, sign("other", b"{\"kind\":\"page\"}"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn webhook_deadline_includes_public_address_screening() {
+        let started = tokio::time::Instant::now();
+        let error =
+            deliver_before_deadline("https://example.com/", None, b"{}", std::future::pending())
+                .await
+                .unwrap_err();
+        assert!(
+            matches!(error, ControlError::Io(error) if error.kind() == io::ErrorKind::TimedOut)
+        );
+        assert_eq!(started.elapsed(), DELIVERY_TIMEOUT);
+    }
+
+    #[tokio::test]
+    async fn webhook_deadline_includes_waiting_for_response_headers() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/events", listener.local_addr().unwrap());
+        let mut delivery = std::pin::pin!(deliver_before_deadline(
+            &url,
+            None,
+            b"{}",
+            std::future::ready(Ok(())),
+        ));
+        let (connection, _) = tokio::select! {
+            accepted = listener.accept() => accepted.unwrap(),
+            result = &mut delivery => panic!("delivery finished before the fixture accepted: {result:?}"),
+        };
+
+        // Keep the TCP connection open while withholding HTTP headers.
+        tokio::time::pause();
+        tokio::time::advance(DELIVERY_TIMEOUT).await;
+        let error = delivery.await.unwrap_err();
+        drop(connection);
+        assert!(
+            matches!(error, ControlError::Io(error) if error.kind() == io::ErrorKind::TimedOut)
+        );
     }
 }
