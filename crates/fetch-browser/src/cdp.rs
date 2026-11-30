@@ -719,12 +719,11 @@ impl CdpSession {
         {
             if error == "net::ERR_BLOCKED_BY_CLIENT"
                 && let Some(frame) = navigation["result"]["frameId"].as_str()
+                && let Some(denial) = self.socket.pending_document_denial(&self.session_id, frame)
             {
-                if let Some(denial) = self.socket.pending_document_denial(&self.session_id, frame) {
-                    return Err(CrawlError::fetch(format!(
-                        "browser navigation failed: {error}; document request blocked: {denial}"
-                    )));
-                }
+                return Err(CrawlError::fetch(format!(
+                    "browser navigation failed: {error}; document request blocked: {denial}"
+                )));
             }
             return Err(CrawlError::fetch(format!(
                 "browser navigation failed: {}",
@@ -792,9 +791,7 @@ impl CdpSession {
             let _ = self.eval(REMOVE_OVERLAYS, false).await;
         }
         self.run_js(&req.js_code).await?;
-        if let Err(err) = self.run_actions(req).await {
-            return Err(err);
-        }
+        self.run_actions(req).await?;
         let mut js_result = self.last_js.clone();
         self.run_hook(req, "retrieve").await?;
         let flatten_shadow = req.flatten_shadow_dom || req.recovery_wait_for_text;
@@ -1014,18 +1011,15 @@ impl CdpSession {
                 );
             }
         }
-        if method == "Network.requestWillBeSent"
+        if (method == "Network.requestWillBeSent"
             || method == "Network.responseReceived"
-            || method == "Network.loadingFailed"
+            || method == "Network.loadingFailed")
+            && self.network.len() < 2048
         {
-            if self.network.len() < 2048 {
-                self.network.push(value.clone());
-            }
+            self.network.push(value.clone());
         }
-        if method == "Runtime.consoleAPICalled" {
-            if self.console.len() < 2048 {
-                self.console.push(value.clone());
-            }
+        if method == "Runtime.consoleAPICalled" && self.console.len() < 2048 {
+            self.console.push(value.clone());
         }
         if method == "Network.responseReceived" {
             let params = &value["params"];
@@ -1036,10 +1030,11 @@ impl CdpSession {
                 if let Some(status) = params["response"]["status"].as_u64() {
                     self.status = status as u16;
                 }
-                if let Some(url) = params["response"]["url"].as_str() {
-                    if !url.is_empty() && url != "about:blank" {
-                        self.final_url = url.to_string();
-                    }
+                if let Some(url) = params["response"]["url"].as_str()
+                    && !url.is_empty()
+                    && url != "about:blank"
+                {
+                    self.final_url = url.to_string();
                 }
                 if let Some(map) = params["response"]["headers"].as_object() {
                     self.headers = map
@@ -1086,10 +1081,10 @@ impl CdpSession {
                 if value.get("id").is_some() {
                     continue;
                 }
-                if let Some(sid) = value.get("sessionId").and_then(|v| v.as_str()) {
-                    if sid != session {
-                        continue;
-                    }
+                if let Some(sid) = value.get("sessionId").and_then(|v| v.as_str())
+                    && sid != session
+                {
+                    continue;
                 }
                 self.note(&value);
                 if self.readiness.ready(until) {
@@ -1385,12 +1380,11 @@ impl CdpSession {
                     self.record_eval(&script).await?;
                 }
                 crawl4rs_core::PageAction::Screenshot { .. } => {
-                    if let Ok(shot) = self.call("Page.captureScreenshot", json!({"format": "png"})).await {
-                        if let Some(bytes) = decode_data(&shot) {
+                    if let Ok(shot) = self.call("Page.captureScreenshot", json!({"format": "png"})).await
+                        && let Some(bytes) = decode_data(&shot) {
                             self.action_returns.push(json!({"type": "screenshot", "bytes": bytes.len()}));
                             self.action_shot = Some(bytes);
                         }
-                    }
                 }
                 crawl4rs_core::PageAction::Scrape => {
                     if let Ok(eval) = self
@@ -1417,12 +1411,10 @@ impl CdpSession {
                             json!({"paperFormat": paper, "landscape": landscape}),
                         )
                         .await
-                    {
-                        if let Some(bytes) = decode_data(&doc) {
+                        && let Some(bytes) = decode_data(&doc) {
                             self.action_returns.push(json!({"type": "pdf", "bytes": bytes.len()}));
                             self.action_pdf = Some(bytes);
                         }
-                    }
                 }
             }
         }
@@ -1953,7 +1945,7 @@ async fn read_cdp(socket: &mut PolicySocket) -> Result<Value, CrawlError> {
                                 CrawlError::RobotsUnavailable(reason) => CrawlError::RobotsUnavailable(format!("{reason}; {resource}")),
                                 CrawlError::PolicyDenied(reason) => CrawlError::PolicyDenied(format!("{reason}; {resource}")),
                                 typed @ (CrawlError::OriginWaitDeadline(_) | CrawlError::SignerUnavailable) => typed,
-                                other @ (CrawlError::Diagnosed { .. } | CrawlError::DnsNoRecords) => {
+                                other @ (CrawlError::Diagnosed { .. } | CrawlError::DnsNoRecords | CrawlError::OriginBudgetUnavailable) => {
                                     CrawlError::Other(format!("{other}; {resource}")).diagnosed(other.failure_code())
                                 }
                                 other => CrawlError::Other(format!("{other}; {resource}")),
@@ -2383,7 +2375,7 @@ async fn read_cdp(socket: &mut PolicySocket) -> Result<Value, CrawlError> {
                             })
                             .await?;
                             request.signing_resource = billing_resource;
-                            policy.0.acquire_origin(&url).await?;
+                            policy.0.acquire_origin_for_lease(&url, &lease).await?;
                             let retry = signing_retry_deadline
                                 .filter(|_| !has_body)
                                 .map(|deadline| (deadline, request.clone()));
@@ -2397,7 +2389,7 @@ async fn read_cdp(socket: &mut PolicySocket) -> Result<Value, CrawlError> {
                                     // pacing before trying a fresh signature.
                                     tokio::time::sleep_until(next).await;
                                     policy.0.before_submit(&url)?;
-                                    policy.0.acquire_origin(&url).await?;
+                                    policy.0.acquire_origin_for_lease(&url, &lease).await?;
                                     policy.0.before_submit(&url)?;
                                     signing.prepare(request).await?
                                 }
@@ -2419,7 +2411,7 @@ async fn read_cdp(socket: &mut PolicySocket) -> Result<Value, CrawlError> {
                                 body,
                             })
                         } else {
-                            policy.0.acquire_origin(&url).await?;
+                            policy.0.acquire_origin_for_lease(&url, &lease).await?;
                             None
                         };
                         Ok((lease, headers))

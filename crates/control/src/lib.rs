@@ -1,5 +1,8 @@
 //! Regional shared state: TiKV for tasks, ownership and usage; S3 for payloads.
-//! Optional PostgreSQL and filesystem adapters support development fixtures.
+//!
+//! The default features are `tikv` and `s3`. Enable both to open a regional
+//! [`Plane`]. Enable `local` for the PostgreSQL, memory frontier, and filesystem
+//! adapters used by development fixtures. The store traits are always available.
 
 mod blob;
 mod cluster;

@@ -80,13 +80,19 @@ fn settings(values: &[String; 4], credential_source: CredentialSource) -> io::Re
             let suffix = path.strip_prefix("/v2/credentials/").ok_or_else(invalid)?;
             if suffix.is_empty()
                 || path.len() > 256
-                || !suffix.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                || !suffix
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
             {
                 return Err(invalid());
             }
         }
         CredentialSource::Local(token) => {
-            if token.len() != 64 || !token.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            if token.len() != 64
+                || !token
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            {
                 return Err(invalid());
             }
         }
@@ -129,10 +135,12 @@ pub(crate) fn from_env(transport: Arc<UringEngine>) -> io::Result<Option<Arc<dyn
     ) {
         (Ok(path), Err(std::env::VarError::NotPresent)) => CredentialSource::Ecs(path),
         (Err(std::env::VarError::NotPresent), Ok(token)) => CredentialSource::Local(token),
-        _ => return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "KMS signing requires exactly one credential source",
-        )),
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "KMS signing requires exactly one credential source",
+            ));
+        }
     };
     let mut config = settings(&values, source)?;
     config.endpoint = match std::env::var("OXCRAWL_KMS_VPCE_DNS") {
@@ -176,13 +184,12 @@ fn vpce_endpoint(region: &str, host: &str) -> io::Result<String> {
 impl KmsSigner {
     async fn credentials(&self) -> Result<Credentials, CrawlError> {
         let mut cached = self.credentials.lock().await;
-        if let Some(credentials) = cached.as_ref() {
-            if credentials
+        if let Some(credentials) = cached.as_ref()
+            && credentials
                 .expiry()
                 .is_some_and(|expiry| expiry > SystemTime::now() + Duration::from_secs(60))
-            {
-                return Ok(credentials.clone());
-            }
+        {
+            return Ok(credentials.clone());
         }
         let (url, headers) = match &self.settings.credential_source {
             CredentialSource::Ecs(path) => (format!("http://169.254.170.2{path}"), Vec::new()),
@@ -338,7 +345,13 @@ mod tests {
     }
     #[test]
     fn kms_configuration_rejects_credential_ssrf_and_cross_account_roles() {
-        assert!(settings(&values(), CredentialSource::Ecs("/v2/credentials/abcdef-1234".into())).is_ok());
+        assert!(
+            settings(
+                &values(),
+                CredentialSource::Ecs("/v2/credentials/abcdef-1234".into())
+            )
+            .is_ok()
+        );
         for path in [
             "/v2/credentials/",
             "/v2/credentials/../secret",

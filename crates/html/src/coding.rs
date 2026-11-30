@@ -206,6 +206,101 @@ fn inflate_deflate(body: &[u8], limit: usize, zlib: bool) -> Result<Vec<u8>, Dec
     Ok(output)
 }
 
+/// Incremental brotli. `output` grows as compressed bytes are written.
+pub struct BrotliDecoder {
+    inner: brotli::DecompressorWriter<BodyOutput>,
+}
+
+impl BrotliDecoder {
+    pub fn new() -> Self {
+        Self {
+            inner: brotli::DecompressorWriter::new(BodyOutput::default(), 4096),
+        }
+    }
+
+    pub fn write(&mut self, data: &[u8]) {
+        let _ = io::Write::write_all(&mut self.inner, data);
+    }
+
+    pub fn output(&self) -> &[u8] {
+        self.inner.get_ref().bytes()
+    }
+
+    pub fn finish(self) -> Vec<u8> {
+        match self.inner.into_inner() {
+            Ok(buf) | Err(buf) => buf.0,
+        }
+    }
+}
+
+impl Default for BrotliDecoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Incremental zstd. Incomplete blocks stay buffered until the next write.
+pub struct ZstdDecoder {
+    dec: ruzstd::decoding::FrameDecoder,
+    pending: Vec<u8>,
+    produced: usize,
+}
+
+impl ZstdDecoder {
+    pub fn new() -> Self {
+        Self {
+            dec: ruzstd::decoding::FrameDecoder::new(),
+            pending: Vec::new(),
+            produced: 0,
+        }
+    }
+
+    pub fn write(&mut self, data: &[u8]) -> Vec<u8> {
+        if !data.is_empty() {
+            self.pending.extend_from_slice(data);
+        }
+        let mut out = Vec::new();
+        let mut buf = [0u8; 8 * 1024];
+        while self.produced < STREAM_OUTPUT_LIMIT {
+            if self.pending.is_empty() && self.dec.can_collect() == 0 {
+                break;
+            }
+            let room = buf.len().min(STREAM_OUTPUT_LIMIT - self.produced);
+            match self.dec.decode_from_to(&self.pending, &mut buf[..room]) {
+                Ok((read, written)) => {
+                    if written > 0 {
+                        out.extend_from_slice(&buf[..written]);
+                        self.produced += written;
+                    }
+                    // ruzstd reports a 4-byte content checksum as read even when the
+                    // source is still short of those bytes. Wait until they arrive.
+                    if read > self.pending.len() {
+                        break;
+                    }
+                    if read > 0 {
+                        self.pending.drain(..read);
+                    }
+                    if written < room {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        out
+    }
+
+    pub fn finish(&mut self) -> Vec<u8> {
+        self.write(&[])
+    }
+}
+
+impl Default for ZstdDecoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -311,88 +406,5 @@ mod tests {
         assert!(decode_full(Some("zstd"), &frame).unwrap().is_empty());
         frame[12] ^= 1;
         assert!(decode_full(Some("zstd"), &frame).is_err());
-    }
-}
-
-/// Incremental brotli. `output` grows as compressed bytes are written.
-pub struct BrotliDecoder {
-    inner: brotli::DecompressorWriter<BodyOutput>,
-}
-
-impl BrotliDecoder {
-    pub fn new() -> Self {
-        Self {
-            inner: brotli::DecompressorWriter::new(BodyOutput::default(), 4096),
-        }
-    }
-
-    pub fn write(&mut self, data: &[u8]) {
-        let _ = io::Write::write_all(&mut self.inner, data);
-    }
-
-    pub fn output(&self) -> &[u8] {
-        self.inner.get_ref().bytes()
-    }
-
-    pub fn finish(self) -> Vec<u8> {
-        match self.inner.into_inner() {
-            Ok(buf) | Err(buf) => buf.0,
-        }
-    }
-}
-
-/// Incremental zstd. Incomplete blocks stay buffered until the next write.
-pub struct ZstdDecoder {
-    dec: ruzstd::decoding::FrameDecoder,
-    pending: Vec<u8>,
-    produced: usize,
-}
-
-impl ZstdDecoder {
-    pub fn new() -> Self {
-        Self {
-            dec: ruzstd::decoding::FrameDecoder::new(),
-            pending: Vec::new(),
-            produced: 0,
-        }
-    }
-
-    pub fn write(&mut self, data: &[u8]) -> Vec<u8> {
-        if !data.is_empty() {
-            self.pending.extend_from_slice(data);
-        }
-        let mut out = Vec::new();
-        let mut buf = [0u8; 8 * 1024];
-        while self.produced < STREAM_OUTPUT_LIMIT {
-            if self.pending.is_empty() && self.dec.can_collect() == 0 {
-                break;
-            }
-            let room = buf.len().min(STREAM_OUTPUT_LIMIT - self.produced);
-            match self.dec.decode_from_to(&self.pending, &mut buf[..room]) {
-                Ok((read, written)) => {
-                    if written > 0 {
-                        out.extend_from_slice(&buf[..written]);
-                        self.produced += written;
-                    }
-                    // ruzstd reports a 4-byte content checksum as read even when the
-                    // source is still short of those bytes. Wait until they arrive.
-                    if read > self.pending.len() {
-                        break;
-                    }
-                    if read > 0 {
-                        self.pending.drain(..read);
-                    }
-                    if written < room {
-                        break;
-                    }
-                }
-                Err(_) => break,
-            }
-        }
-        out
-    }
-
-    pub fn finish(&mut self) -> Vec<u8> {
-        self.write(&[])
     }
 }

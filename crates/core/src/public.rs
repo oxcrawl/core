@@ -299,23 +299,27 @@ pub fn host_name(url: &str) -> Option<String> {
 
 /// HTTP(S) URL with the fragment removed, so the same page is one frontier key.
 pub fn canonical_http_url(raw: &str) -> Option<String> {
+    parse_canonical_http_url(raw).map(Into::into)
+}
+
+/// Parses an HTTP(S) frontier URL and removes its fragment.
+/// Rejects blocked hostnames and IP literals without resolving DNS.
+pub fn parse_canonical_http_url(raw: &str) -> Option<Url> {
     let mut url = Url::parse(raw.trim()).ok()?;
     if url.scheme() != "http" && url.scheme() != "https" {
         return None;
     }
-    let Some(host) = url.host_str().map(str::to_string) else {
-        return None;
-    };
-    if blocked_name(&host) {
+    let host = url.host_str()?;
+    if blocked_name(host) {
         return None;
     }
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        if ip_is_blocked(ip) {
-            return None;
-        }
+    if let Ok(ip) = host.parse::<IpAddr>()
+        && ip_is_blocked(ip)
+    {
+        return None;
     }
     url.set_fragment(None);
-    Some(url.to_string())
+    Some(url)
 }
 
 /// The configured runtime owns resolver I/O and its bounded cache.
@@ -476,7 +480,7 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
         return text.to_string();
     }
     let mut out: String = text.chars().take(max_chars).collect();
-    out.push_str("…");
+    out.push('…');
     out
 }
 

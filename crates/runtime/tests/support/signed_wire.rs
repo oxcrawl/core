@@ -33,9 +33,10 @@ impl RequestAudit for FixtureAudit {
 #[tokio::test]
 #[ignore = "requires mandatory io_uring capabilities and Chromium in PATH"]
 async fn worker_web_bot_auth_on_robots_documents_redirects_and_browser_resources() {
-    let chrome = crawl4rs_fetch_browser::find_browser().expect("Chromium on PATH");
+    let Some(tls_key) = fixture_tls_key() else {
+        return;
+    };
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    let tls_key = rcgen::KeyPair::generate().unwrap();
     let mut params = rcgen::CertificateParams::default();
     params.subject_alt_names.push(rcgen::SanType::IpAddress(
         std::net::Ipv4Addr::LOCALHOST.into(),
@@ -55,37 +56,6 @@ async fn worker_web_bot_auth_on_robots_documents_redirects_and_browser_resources
         )
         .unwrap();
     tls.alpn_protocols = vec![b"http/1.1".to_vec()];
-
-    // Pin only the fixture certificate in a test executable.
-    let directory = tempfile::tempdir().unwrap();
-    let wrapper = directory.path().join("chromium");
-    let executable = chrome.to_string_lossy().replace('\'', "'\\''");
-    let spki = STANDARD
-        .decode(
-            tls_key
-                .public_key_pem()
-                .lines()
-                .filter(|line| !line.starts_with("---"))
-                .collect::<String>(),
-        )
-        .unwrap();
-    let pin = STANDARD.encode(Sha256::digest(spki));
-    std::fs::write(
-        &wrapper,
-        format!(
-            "#!/bin/sh\nexec '{executable}' --ignore-certificate-errors-spki-list='{pin}' \"$@\"\n"
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let original_path = std::env::var_os("PATH").unwrap();
-    let path = std::env::join_paths(
-        std::iter::once(directory.path().to_path_buf())
-            .chain(std::env::split_paths(&original_path)),
-    )
-    .unwrap();
-    // Run this ignored test in isolation.
-    unsafe { std::env::set_var("PATH", path) };
 
     let signer = Arc::new(
         Ed25519Signer::from_seed(
@@ -249,5 +219,51 @@ async fn worker_web_bot_auth_on_robots_documents_redirects_and_browser_resources
         }
     }
     server.abort();
-    unsafe { std::env::set_var("PATH", original_path) };
+}
+
+fn fixture_tls_key() -> Option<rcgen::KeyPair> {
+    const KEY: &str = "OXCRAWL_TEST_CHROMIUM_TLS_KEY";
+    if let Ok(pem) = std::env::var(KEY) {
+        return Some(rcgen::KeyPair::from_pem(&pem).unwrap());
+    }
+    let browser_binary = crawl4rs_fetch_browser::find_browser().expect("Chromium on PATH");
+    let tls_key = rcgen::KeyPair::generate().unwrap();
+    let wrapper_dir = tempfile::tempdir().unwrap();
+    let wrapper = wrapper_dir.path().join("chromium");
+    let executable = browser_binary.to_string_lossy().replace('\'', "'\\''");
+    let spki = STANDARD
+        .decode(
+            tls_key
+                .public_key_pem()
+                .lines()
+                .filter(|line| !line.starts_with("---"))
+                .collect::<String>(),
+        )
+        .unwrap();
+    let pin = STANDARD.encode(Sha256::digest(spki));
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nexec '{executable}' --ignore-certificate-errors-spki-list='{pin}' \"$@\"\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let original_path = std::env::var_os("PATH").unwrap();
+    let path = std::env::join_paths(
+        std::iter::once(wrapper_dir.path().to_path_buf())
+            .chain(std::env::split_paths(&original_path)),
+    )
+    .unwrap();
+
+    // Configure only the child's environment. The test harness and Chromium
+    // launch may have other threads reading the current process's environment.
+    let result = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", "signed_wire_tests::worker_web_bot_auth_on_robots_documents_redirects_and_browser_resources"])
+        .env(KEY, tls_key.serialize_pem())
+        .env("PATH", path)
+        .status()
+        .unwrap();
+    assert!(result.success(), "Chromium wire fixture process failed");
+    None
 }

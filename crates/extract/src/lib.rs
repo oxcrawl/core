@@ -426,17 +426,12 @@ impl Dom {
         if path.is_empty() && want_attr.is_some() {
             return Ok(vec![node]);
         }
-        let relative = path.starts_with('.') || !path.starts_with("//");
+        let descend = path.contains("//");
         let steps = split_steps(path.trim_start_matches('.'));
         if steps.is_empty() {
             return Ok(vec![node]);
         }
-        let mut current = if relative && !path.trim_start_matches('.').starts_with("//") {
-            vec![node]
-        } else {
-            vec![node]
-        };
-        let mut first = true;
+        let mut current = vec![node];
         for step in steps {
             if step.is_empty() {
                 continue;
@@ -444,9 +439,7 @@ impl Dom {
             let (tag, key, val) = parse_step(&step)?;
             let mut next = Vec::new();
             for start in current {
-                if first && path.contains("//") {
-                    collect_descendants(start, &tag, key.as_deref(), val.as_deref(), &mut next);
-                } else if path.contains("//") {
+                if descend {
                     collect_descendants(start, &tag, key.as_deref(), val.as_deref(), &mut next);
                 } else {
                     for child in &start.children {
@@ -456,7 +449,6 @@ impl Dom {
                     }
                 }
             }
-            first = false;
             current = next;
         }
         if let Some(attr) = want_attr {
@@ -548,7 +540,7 @@ fn pred_ok(node: &Node, key: Option<&str>, val: Option<&str>) -> bool {
     }
 }
 
-fn push_child(stack: &mut Vec<Node>, roots: &mut Vec<Node>, node: Node) {
+fn push_child(stack: &mut [Node], roots: &mut Vec<Node>, node: Node) {
     if let Some(parent) = stack.last_mut() {
         parent.children.push(node);
     } else {
@@ -685,7 +677,7 @@ pub fn chunk_words_str(text: &str, size: usize) -> Vec<String> {
 pub fn parse_llm_json(text: &str) -> Value {
     let trimmed = text.trim();
     let start = trimmed.find('{').or_else(|| trimmed.find('[')).unwrap_or(0);
-    let mut owned = trimmed[start..].as_bytes().to_vec();
+    let mut owned = trimmed.as_bytes()[start..].to_vec();
     match simd_json::serde::from_slice::<Value>(&mut owned) {
         Ok(value) => value,
         Err(_) => serde_json::from_str(trimmed).unwrap_or(Value::String(trimmed.to_string())),
@@ -769,7 +761,6 @@ mod tests {
                         ..CssField::default()
                     },
                 ],
-                ..CssSchema::default()
             },
         );
         assert_eq!(css["items"][0]["category_name"], "Books");
@@ -825,14 +816,16 @@ mod tests {
             },
             ..ProcessedPage::default()
         };
-        let mut cfg = CrawlerRunConfig::default();
-        cfg.extraction = ExtractionMode::Llm {
-            instruction: "count".into(),
-            chunk_words: 2,
-            overlap_words: 0,
-            schema: None,
-            chunking: crawl4rs_core::ChunkKind::Words,
-            chunk_pattern: String::new(),
+        let mut cfg = CrawlerRunConfig {
+            extraction: ExtractionMode::Llm {
+                instruction: "count".into(),
+                chunk_words: 2,
+                overlap_words: 0,
+                schema: None,
+                chunking: crawl4rs_core::ChunkKind::Words,
+                chunk_pattern: String::new(),
+            },
+            ..Default::default()
         };
         assert!(matches!(
             extractor.extract(&page, "", &cfg).await,

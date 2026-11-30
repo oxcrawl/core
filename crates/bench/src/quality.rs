@@ -84,10 +84,12 @@ async fn capture(args: &[String]) {
     let out = PathBuf::from(&args[3]);
     std::fs::create_dir_all(&out).unwrap();
     let ua = default_user_agent();
-    let mut browser = BrowserConfig::default();
-    browser.viewport_width = 1280;
-    browser.viewport_height = 900;
-    browser.headers = vec![("Accept-Language".into(), "en-US,en;q=0.8".into())];
+    let browser = BrowserConfig {
+        viewport_width: 1280,
+        viewport_height: 900,
+        headers: vec![("Accept-Language".into(), "en-US,en;q=0.8".into())],
+        ..Default::default()
+    };
     let owner = Crawler::bootstrap_async(Options {
         shards: 1,
         sqpoll: false,

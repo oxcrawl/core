@@ -119,13 +119,13 @@ pub fn markdown_citations(markdown: &str) -> (String, String) {
     let mut count = 0;
     let mut image_depth = 0usize;
     for (event, range) in Parser::new_ext(markdown, markdown_options()).into_offset_iter() {
-        if !matches!(event, Event::End(TagEnd::Link)) {
-            if let Some((_, _, _, label)) = stack.last_mut() {
-                *label = Some(match label.take() {
-                    Some(old) => old.start.min(range.start)..old.end.max(range.end),
-                    None => range.clone(),
-                });
-            }
+        if !matches!(event, Event::End(TagEnd::Link))
+            && let Some((_, _, _, label)) = stack.last_mut()
+        {
+            *label = Some(match label.take() {
+                Some(old) => old.start.min(range.start)..old.end.max(range.end),
+                None => range.clone(),
+            });
         }
         match &event {
             Event::Start(Tag::Image { .. }) => {

@@ -3,7 +3,7 @@
 
 use crate::config::{AttributeSelector, ChangeTracking, PageAction, SitemapMode};
 use crate::model::{AttributeHit, CrawlResult, MediaSet};
-use regex::Regex;
+use regex::{Regex, RegexSet};
 use scraper::{Html, Selector};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
@@ -244,7 +244,7 @@ pub fn passages(text: &str, query: &str, limit: usize) -> Vec<String> {
             scored.push((score, sentence.to_string()));
         }
     }
-    scored.sort_by(|a, b| b.0.cmp(&a.0));
+    scored.sort_by_key(|entry| std::cmp::Reverse(entry.0));
     scored
         .into_iter()
         .take(limit)
@@ -341,10 +341,10 @@ pub fn apply_schema(value: Value, schema: Option<&Value>) -> Value {
 }
 
 fn validate_schema(value: &Value, schema: &Value) -> Result<(), String> {
-    if let Some(enum_values) = schema.get("enum").and_then(|item| item.as_array()) {
-        if !enum_values.iter().any(|item| item == value) {
-            return Err("value is not in enum".into());
-        }
+    if let Some(enum_values) = schema.get("enum").and_then(|item| item.as_array())
+        && !enum_values.iter().any(|item| item == value)
+    {
+        return Err("value is not in enum".into());
     }
     let Some(kind) = schema.get("type").and_then(|item| item.as_str()) else {
         if let Some(required) = schema.get("required").and_then(|item| item.as_array()) {
@@ -446,19 +446,99 @@ pub fn path_allowed(url: &str, include: &[String], exclude: &[String], full: boo
         return false;
     };
     let target = if full { url } else { parsed.path() };
-    if !include.is_empty() && !include.iter().any(|pattern| regex_hit(pattern, target)) {
-        return false;
-    }
-    if exclude.iter().any(|pattern| regex_hit(pattern, target)) {
-        return false;
-    }
-    true
+    (include.is_empty() || any_regex_hit(include, target)) && !any_regex_hit(exclude, target)
 }
 
-fn regex_hit(pattern: &str, text: &str) -> bool {
-    Regex::new(pattern)
-        .map(|regex| regex.is_match(text))
-        .unwrap_or(false)
+fn any_regex_hit(patterns: &[String], text: &str) -> bool {
+    patterns
+        .iter()
+        .any(|pattern| Regex::new(pattern).is_ok_and(|regex| regex.is_match(text)))
+}
+
+#[derive(Debug)]
+enum PathPatterns {
+    Empty,
+    Compiled(RegexSet),
+    Individual(Box<[String]>),
+}
+
+impl PathPatterns {
+    fn new(patterns: &[String]) -> Self {
+        if patterns.is_empty() {
+            return Self::Empty;
+        }
+        match RegexSet::new(patterns) {
+            Ok(set) => Self::Compiled(set),
+            Err(regex::Error::Syntax(_)) => {
+                let valid = patterns
+                    .iter()
+                    .filter(|pattern| Regex::new(pattern).is_ok());
+                RegexSet::new(valid)
+                    .map_or_else(|_| Self::Individual(patterns.into()), Self::Compiled)
+            }
+            // If the set exceeds its shared size limit, preserve valid matches
+            // with the original one-pattern-at-a-time memory usage.
+            Err(_) => Self::Individual(patterns.into()),
+        }
+    }
+
+    fn matches(&self, target: &str) -> bool {
+        match self {
+            Self::Empty => false,
+            Self::Compiled(set) => set.is_match(target),
+            Self::Individual(patterns) => any_regex_hit(patterns, target),
+        }
+    }
+}
+
+/// Include and exclude regexes reusable across a batch of candidate URLs.
+/// An empty include list allows every target. An exclude match takes precedence.
+/// Invalid individual patterns do not match.
+#[derive(Debug)]
+pub struct PathFilter {
+    include: PathPatterns,
+    exclude: PathPatterns,
+    full_url: bool,
+}
+
+impl PathFilter {
+    /// Checks that both filter lists compile as bounded regex sets.
+    ///
+    /// # Errors
+    ///
+    /// Returns the invalid list and, when an individual expression failed,
+    /// its zero-based index. The diagnostic omits the pattern text.
+    pub fn validate_patterns(include: &[String], exclude: &[String]) -> Result<(), String> {
+        for (field, patterns) in [("include_paths", include), ("exclude_paths", exclude)] {
+            if patterns.is_empty() || RegexSet::new(patterns).is_ok() {
+                continue;
+            }
+            if let Some(index) = patterns
+                .iter()
+                .position(|pattern| RegexSet::new([pattern]).is_err())
+            {
+                return Err(format!("deep.{field}[{index}] is not a supported regex"));
+            }
+            return Err(format!("deep.{field} exceeds the combined regex set limit"));
+        }
+        Ok(())
+    }
+
+    /// Compiles the include and exclude lists for repeated use.
+    pub fn new(include: &[String], exclude: &[String], full_url: bool) -> Self {
+        Self {
+            include: PathPatterns::new(include),
+            exclude: PathPatterns::new(exclude),
+            full_url,
+        }
+    }
+
+    /// Tests a parsed URL. Pass its original spelling for full-URL matches.
+    pub fn allows(&self, url: &url::Url, original: &str) -> bool {
+        let target = if self.full_url { original } else { url.path() };
+        (matches!(self.include, PathPatterns::Empty) || self.include.matches(target))
+            && !self.exclude.matches(target)
+    }
 }
 
 /// Key that treats `www`, a trailing slash, and `index.html` as the same page.
@@ -1013,13 +1093,13 @@ pub fn lift_llm(result: &mut CrawlResult) {
             .and_then(|value| value.as_str())
             .map(str::to_string);
     }
-    if result.highlights.is_empty() {
-        if let Some(items) = object.get("highlights").and_then(|value| value.as_array()) {
-            result.highlights = items
-                .iter()
-                .filter_map(|item| item.as_str().map(str::to_string))
-                .collect();
-        }
+    if result.highlights.is_empty()
+        && let Some(items) = object.get("highlights").and_then(|value| value.as_array())
+    {
+        result.highlights = items
+            .iter()
+            .filter_map(|item| item.as_str().map(str::to_string))
+            .collect();
     }
     result.extracted = object
         .get("extracted")
@@ -1077,6 +1157,29 @@ mod tests {
         decorate_result(&mut result, &cfg, r#"<a href="/x">x</a>"#);
         assert_eq!(result.attributes[0].values, vec!["/x".to_string()]);
         assert!(result.markdown.raw.contains("[redacted-email]"));
+    }
+
+    #[test]
+    fn compiled_path_filters_preserve_path_and_full_url_matching() {
+        let raw = "https://example.com/docs?topic=rust#intro";
+        let parsed = url::Url::parse(raw).unwrap();
+        for (include, exclude, full, expected) in [
+            (vec!["^/docs$"], vec![], false, true),
+            (vec!["^/docs$"], vec![], true, false),
+            (vec!["topic=rust#intro$"], vec![], true, true),
+            (vec!["[", "^/docs$"], vec!["["], false, true),
+            (vec!["["], vec![], false, false),
+            (vec!["^/docs$"], vec!["[", "^/docs$"], false, false),
+            (vec![], vec!["#intro$"], true, false),
+        ] {
+            let include: Vec<_> = include.into_iter().map(str::to_owned).collect();
+            let exclude: Vec<_> = exclude.into_iter().map(str::to_owned).collect();
+            assert_eq!(path_allowed(raw, &include, &exclude, full), expected);
+            assert_eq!(
+                PathFilter::new(&include, &exclude, full).allows(&parsed, raw),
+                expected
+            );
+        }
     }
 
     #[test]

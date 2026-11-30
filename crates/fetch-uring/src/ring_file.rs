@@ -21,7 +21,7 @@ pub(crate) fn open_at(
             .mode(mode)
             .build(),
     )?;
-    // OpenAt returned a new descriptor after successful completion.
+    // SAFETY: OpenAt returned a new descriptor after successful completion.
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
@@ -124,7 +124,7 @@ pub fn read_credential_token(path: &std::path::Path) -> io::Result<[u8; 64]> {
             .flags(libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .build(),
     )?;
-    // OpenAt returned a new descriptor, owned until the read CQEs are drained.
+    // SAFETY: OpenAt returned a new descriptor after successful completion.
     let file = unsafe { OwnedFd::from_raw_fd(fd) };
     let mut bytes = [0u8; 65];
     let count = read_up_to_at(&mut ring, file.as_fd(), &mut bytes, 0)?;

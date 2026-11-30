@@ -1609,13 +1609,12 @@ mod readiness_tests {
         let app = Router::new().route("/health", get(health)).route(
             "/large",
             get(|| async {
-                let body = Body::from_stream(futures_util::stream::repeat(Ok::<
+                Body::from_stream(futures_util::stream::repeat(Ok::<
                     _,
                     std::convert::Infallible,
                 >(
                     axum::body::Bytes::from_static(&[b'x'; 16 * 1024]),
-                )));
-                body
+                )))
             }),
         );
         let (address, stop, server) = start_http_fixture(app, Duration::from_millis(150));
@@ -1748,20 +1747,18 @@ async fn authorize(
         .strip_prefix("/internal/crawls/")
         .or_else(|| path.strip_prefix("/internal/legacy/jobs/"))
         .and_then(|path| path.split('/').next())
+        && let Some(owner) = crawl4rs_control::crawl_owner(id)
+        && crawl4rs_control::configured_region().as_deref() != Some(owner)
     {
-        if let Some(owner) = crawl4rs_control::crawl_owner(id) {
-            if crawl4rs_control::configured_region().as_deref() != Some(owner) {
-                let mut response = (
-                    StatusCode::CONFLICT,
-                    Json(serde_json::json!({"error": "wrong_region", "region": owner})),
-                )
-                    .into_response();
-                response
-                    .headers_mut()
-                    .insert("x-oxcrawl-region", owner.parse().expect("validated region"));
-                return Ok(response);
-            }
-        }
+        let mut response = (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({"error": "wrong_region", "region": owner})),
+        )
+            .into_response();
+        response
+            .headers_mut()
+            .insert("x-oxcrawl-region", owner.parse().expect("validated region"));
+        return Ok(response);
     }
     Ok(next.run(request).await)
 }
@@ -2098,10 +2095,10 @@ async fn purge_tenant(
     if let Err(err) = state.service.purge_tenant(&body.tenant).await {
         return (StatusCode::INTERNAL_SERVER_ERROR, err).into_response();
     }
-    if let Some(usage) = &state.usage {
-        if let Err(err) = usage.forget(&body.tenant).await {
-            return (StatusCode::INTERNAL_SERVER_ERROR, err).into_response();
-        }
+    if let Some(usage) = &state.usage
+        && let Err(err) = usage.forget(&body.tenant).await
+    {
+        return (StatusCode::INTERNAL_SERVER_ERROR, err).into_response();
     }
     StatusCode::NO_CONTENT.into_response()
 }

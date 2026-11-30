@@ -4,10 +4,21 @@ use crate::model::{CachedPage, CrawlResult, FetchedPage, ProcessedPage};
 use async_trait::async_trait;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+/// Acquires a response for the crawl pipeline or an auxiliary client.
+///
+/// Implementations can be shared by concurrent callers. Dropping a fetch
+/// future cancels the caller's wait. Transports must retain resources still
+/// needed by submitted operations until those operations finish.
 #[async_trait]
 pub trait Fetcher: Send + Sync {
+    /// Executes the request with its transport options and timeout.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`CrawlError`] when the request cannot produce a response.
+    /// A received HTTP status can also be reported in [`FetchedPage::status`].
     async fn fetch(&self, req: FetchRequest) -> Result<FetchedPage, CrawlError>;
 }
 
@@ -75,8 +86,42 @@ pub trait CacheStore: Send + Sync {
     );
 }
 
+/// Robots directives applied to one authorized URL.
+#[derive(Debug, Clone)]
+pub struct RobotsAccess {
+    pub signals: crate::ContentSignals,
+    pub min_interval: Duration,
+    /// Earliest local send time. `None` means the declared delay exceeds the clock range.
+    pub ready_at: Option<Instant>,
+}
+
 #[async_trait]
 pub trait RobotsPolicy: Send + Sync {
+    /// Returns `None` when robots rules deny the URL.
+    /// Cache-backed implementations can derive all fields from one policy snapshot.
+    async fn access(
+        &self,
+        url: &str,
+        ua: &str,
+        public_only: bool,
+        local_pacing: bool,
+    ) -> Result<Option<RobotsAccess>, CrawlError> {
+        if !self.allowed_public(url, ua, public_only).await? {
+            return Ok(None);
+        }
+        let signals = self.signals_public(url, ua, public_only).await?;
+        let min_interval = self.min_interval_public(url, ua, public_only).await;
+        let delay = if local_pacing {
+            self.pace_public(url, ua, public_only).await
+        } else {
+            Duration::ZERO
+        };
+        Ok(Some(RobotsAccess {
+            signals,
+            min_interval,
+            ready_at: Instant::now().checked_add(delay),
+        }))
+    }
     async fn tdm_reserved(
         &self,
         _url: &str,
@@ -89,6 +134,10 @@ pub trait RobotsPolicy: Send + Sync {
 
     async fn min_interval(&self, _url: &str, _ua: &str) -> Duration {
         Duration::ZERO
+    }
+    /// Returns the minimum interval for the requested network scope.
+    async fn min_interval_public(&self, url: &str, ua: &str, _public_only: bool) -> Duration {
+        self.min_interval(url, ua).await
     }
     async fn sitemaps(
         &self,
@@ -134,6 +183,11 @@ pub trait RobotsPolicy: Send + Sync {
     /// Wait out a robots `Crawl-delay` for this host. The default is a no-op.
     async fn pace(&self, _url: &str, _user_agent: &str) -> Duration {
         Duration::ZERO
+    }
+
+    /// Returns the remaining robots delay for the requested network scope.
+    async fn pace_public(&self, url: &str, ua: &str, _public_only: bool) -> Duration {
+        self.pace(url, ua).await
     }
 }
 
@@ -194,13 +248,16 @@ pub struct Pipeline {
     pub host_pace: Arc<HostPace>,
 }
 
-/// Per-host pause after HTTP 429 or 503. Normal requests do not wait.
+pub(crate) const MAX_ORIGIN_GATES: usize = 4_096;
+pub(crate) const MAX_ORIGIN_COOLDOWNS: usize = 4_096;
+pub(crate) const COOLDOWN_OVERFLOW_BUCKETS: usize = 64;
+type OriginGate = Arc<tokio::sync::Mutex<Instant>>;
+
+/// Coordinates in-flight requests and publisher pacing per HTTP origin.
 pub struct HostPace {
     pub(crate) regional: std::sync::OnceLock<Arc<dyn crate::OriginLimiter>>,
-    pub(crate) gates: tokio::sync::Mutex<
-        std::collections::HashMap<String, Arc<tokio::sync::Mutex<std::time::Instant>>>,
-    >,
-    pub(crate) inner: std::sync::Mutex<std::collections::HashMap<String, HostDelay>>,
+    gates: tokio::sync::Mutex<std::collections::HashMap<String, OriginGate>>,
+    pub(crate) inner: std::sync::Mutex<OriginCooldowns>,
 }
 
 #[derive(Clone, Copy)]
@@ -210,7 +267,106 @@ pub(crate) struct HostDelay {
     pub restricted: bool,
 }
 
+pub(crate) struct OriginCooldowns {
+    pub origins: std::collections::HashMap<String, HostDelay>,
+    overflow: [Option<HostDelay>; COOLDOWN_OVERFLOW_BUCKETS],
+}
+
+impl Default for OriginCooldowns {
+    fn default() -> Self {
+        Self {
+            origins: std::collections::HashMap::new(),
+            overflow: [None; COOLDOWN_OVERFLOW_BUCKETS],
+        }
+    }
+}
+
+impl OriginCooldowns {
+    pub(crate) fn overflow_bucket(origin: &str) -> usize {
+        (xxhash_rust::xxh3::xxh3_64(origin.as_bytes()) % COOLDOWN_OVERFLOW_BUCKETS as u64) as usize
+    }
+
+    pub(crate) fn active(&self, origin: &str, now: Instant) -> Option<HostDelay> {
+        self.origins
+            .get(origin)
+            .copied()
+            .or_else(|| self.overflow[Self::overflow_bucket(origin)])
+            .filter(|delay| delay.until > now)
+    }
+
+    /// Returns the responding origin's deadline. Shared overflow waits stay local.
+    pub(crate) fn update(
+        &mut self,
+        origin: &str,
+        now: Instant,
+        update: impl FnOnce(Option<HostDelay>) -> HostDelay,
+    ) -> Instant {
+        if let Some(entry) = self.origins.get_mut(origin) {
+            *entry = update(Some(*entry));
+            return entry.until;
+        }
+        let overflow = &mut self.overflow[Self::overflow_bucket(origin)];
+        let active_overflow = overflow.filter(|entry| entry.until > now);
+        if active_overflow.is_none() {
+            if self.origins.len() == MAX_ORIGIN_COOLDOWNS {
+                self.origins.retain(|_, entry| entry.until > now);
+            }
+            if self.origins.len() < MAX_ORIGIN_COOLDOWNS {
+                let entry = update(None);
+                self.origins.insert(origin.to_owned(), entry);
+                return entry.until;
+            }
+        }
+        let entry = update(None);
+        *overflow = Some(active_overflow.map_or(entry, |old| HostDelay {
+            delay: entry.delay.max(old.delay),
+            until: entry.until.max(old.until),
+            restricted: entry.restricted || old.restricted,
+        }));
+        entry.until
+    }
+}
+
 impl HostPace {
+    pub(crate) async fn origin_gate(&self, origin: &str) -> Result<OriginGate, CrawlError> {
+        let mut gates = self.gates.lock().await;
+        if let Some(gate) = gates.get(origin) {
+            return Ok(Arc::clone(gate));
+        }
+        let now = Instant::now();
+        if gates.len() == MAX_ORIGIN_GATES {
+            let expired = gates.iter().find_map(|(key, gate)| {
+                // A second owner may be waiting to take this slot. Never split it.
+                (Arc::strong_count(gate) == 1 && gate.try_lock().is_ok_and(|ready| *ready <= now))
+                    .then(|| key.clone())
+            });
+            let Some(expired) = expired else {
+                return Err(CrawlError::OriginBudgetUnavailable);
+            };
+            gates.remove(&expired);
+        }
+        let gate = Arc::new(tokio::sync::Mutex::new(now));
+        gates.insert(origin.to_owned(), Arc::clone(&gate));
+        Ok(gate)
+    }
+
+    pub(crate) async fn scheduled_wait(&self, origins: [&str; 2]) -> Duration {
+        let gates = self.gates.lock().await;
+        let now = Instant::now();
+        origins
+            .into_iter()
+            .map(|origin| {
+                let spacing = gates
+                    .get(origin)
+                    .and_then(|gate| gate.try_lock().ok())
+                    .map(|ready| ready.saturating_duration_since(now))
+                    .unwrap_or_default();
+                spacing.max(self.remaining(origin))
+            })
+            .max()
+            .unwrap_or_default()
+    }
+
     pub fn set_regional_limiter(
         &self,
         limiter: Arc<dyn crate::OriginLimiter>,
@@ -219,6 +375,8 @@ impl HostPace {
             .set(limiter)
             .map_err(|_| "origin limiter already initialized")
     }
+    /// Publishes a retained origin-specific cooldown to the regional budget.
+    /// Use [`Self::robots_response_and_defer`] when recording a new probe response.
     pub async fn defer_regional(&self, url: &str) -> Result<(), crate::CrawlError> {
         self.defer_regional_lease(
             url,
@@ -232,11 +390,20 @@ impl HostPace {
         lease: Option<crate::request_signing::SigningLease>,
     ) -> Result<(), crate::CrawlError> {
         let origin = crate::origin(url)?;
-        let remaining = self.remaining(&origin);
-        if !remaining.is_zero() {
-            if let Some(limiter) = self.regional.get() {
-                limiter.defer(&origin, remaining, lease).await?;
-            }
+        let remaining = self.same_origin_remaining(&origin);
+        self.defer_observed(&origin, remaining, lease).await
+    }
+
+    pub(crate) async fn defer_observed(
+        &self,
+        origin: &str,
+        remaining: Duration,
+        lease: Option<crate::request_signing::SigningLease>,
+    ) -> Result<(), CrawlError> {
+        if !remaining.is_zero()
+            && let Some(limiter) = self.regional.get()
+        {
+            limiter.defer(origin, remaining, lease).await?;
         }
         Ok(())
     }
@@ -254,7 +421,7 @@ impl HostPace {
         Arc::new(Self {
             regional: std::sync::OnceLock::new(),
             gates: tokio::sync::Mutex::new(std::collections::HashMap::new()),
-            inner: std::sync::Mutex::new(std::collections::HashMap::new()),
+            inner: std::sync::Mutex::new(OriginCooldowns::default()),
         })
     }
 }
