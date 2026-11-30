@@ -210,6 +210,33 @@ pub trait JobStore: Send + Sync {
     ) -> Result<u64, ControlError> {
         Err(ControlError::msg("regional origin budget unavailable"))
     }
+    /// Only the public robots transport uses this lease-free entry to the same bucket.
+    async fn reserve_robots_budget(
+        &self,
+        _origin: &str,
+        _rps_milli: u32,
+        _min_spacing_ms: u64,
+        _probe_id: Option<&str>,
+    ) -> Result<u64, ControlError> {
+        Err(ControlError::msg("regional robots budget unavailable"))
+    }
+    /// The first signed page wire attempt may redeem its own robots rate grant.
+    async fn reserve_trial_page_budget(
+        &self,
+        _origin: &str,
+        _rps_milli: u32,
+        _min_spacing_ms: u64,
+        _probe_id: &str,
+    ) -> Result<u64, ControlError> {
+        Err(ControlError::msg("regional trial page budget unavailable"))
+    }
+    async fn defer_robots_budget(
+        &self,
+        _origin: &str,
+        _duration_ms: u64,
+    ) -> Result<(), ControlError> {
+        Err(ControlError::msg("regional robots cooldown unavailable"))
+    }
     /// Consume a request identity and its workspace budget in the fenced transaction.
     /// Non-regional stores cannot be used as a production signer authority.
     async fn reserve_request_signature(

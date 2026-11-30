@@ -583,16 +583,15 @@ impl SigningContext {
             .map(|b| format!("{b:02x}"))
             .collect::<String>();
         let body = std::mem::take(&mut req.body);
-        let (body, body_hash) = crate::run_cpu(move || {
-            let h = hash(&body);
-            (body, h)
-        })
-        .await;
+        let ((body, body_hash), billing) = tokio::join!(
+            crate::run_cpu(move || {
+                let body_hash = hash(&body);
+                (body, body_hash)
+            }),
+            self.audit.billing_for(&req.url, req.signing_resource),
+        );
         req.body = body;
-        let billing = self
-            .audit
-            .billing_for(&req.url, req.signing_resource)
-            .await?;
+        let billing = billing?;
         if let Some(billing) = &billing {
             billing.validate()?;
             req.headers

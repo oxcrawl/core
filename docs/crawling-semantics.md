@@ -100,6 +100,31 @@ queue/dispatch time without adding regional state or changing the protocol.
 Result-read records include completed read count/time even on timeout; artifact
 write records separate object persistence from overall durable publication.
 
+The Tokyo trial latency path is opt-in. The Gateway uses
+`OXCRAWL_TRIAL_WAIT_PAGE=1` for the short internal wait and active fetch wake.
+Set `OXCRAWL_TRIAL_FETCH_WAKE_PEERS` on Admit to the loopback addresses of the
+HTTP fetch slots. The existing TiKV wake remains available if a slot cannot be
+reached. For direct result delivery, set `OXCRAWL_TRIAL_EARLY_RESULT=1` on the
+Gateway and `OXCRAWL_TRIAL_ADMIT_RESULT_PEERS` on HTTP fetch slots to the
+loopback Admit addresses. The result is eligible after policy checks and lease
+verification when it fits the internal size limit and requires no durable
+artifact. The worker still publishes the durable page and the Gateway's history
+recovery settles its reservation. Losing the internal result path falls back to
+reading the same crawl ID.
+
+To start robots while Gateway checks quota, set
+`OXCRAWL_TRIAL_ROBOTS_PREFETCH=1` on Gateway and `OXCRAWL_UNSIGNED_ROBOTS=1`
+on the HTTP fetch slots. The preflight goes through Admit to the configured
+local fetch slots. The partition owner can issue a public, rate-limited
+`GET /robots.txt` without a signature, user credit, or crawl job. It uses the
+same TiKV per-origin bucket and cooldown as page traffic. The first same-origin
+page wire attempt can redeem the one-time rate grant acquired by its robots
+probe. Publisher spacing and cooldowns still apply. Retry and redirect wire
+attempts reserve their own grants. The general-purpose HTTP fetch remains signed. If a robots redirect leaves the literal policy
+endpoint, the preflight stops and the leased crawl can follow it using the
+existing signed path. Keep the internal routes private and use the existing
+internal token between the services. All switches are off when unset.
+
 Auto classifies complete, nontruncated HTML on the bounded CPU executor using
 decoded DOM text and executable scripts. Classification builds the DOM in
 geometrically increasing chunks and stops once it establishes enough visible

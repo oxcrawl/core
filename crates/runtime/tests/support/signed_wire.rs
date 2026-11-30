@@ -178,6 +178,7 @@ async fn worker_web_bot_auth_on_robots_documents_redirects_and_browser_resources
                 },
                 Arc::new(engine),
                 None,
+                false,
             )
             .unwrap();
             let cfg = CrawlerRunConfig {

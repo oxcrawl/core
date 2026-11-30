@@ -289,6 +289,19 @@ async fn run_worker(bind: String) -> Result<(), CommandError> {
     let contract = crawl4rs_control::ClusterContract::required_from_env()
         .map_err(failure("regional contract"))?;
     let region = contract.region.clone();
+    let unsigned_robots = match env("UNSIGNED_ROBOTS").as_deref() {
+        Ok("1") => {
+            worker_role == WorkerRole::Http
+                && role == ProcessRole::Fetch
+                && expected_source_policy.is_none()
+        }
+        Ok("0") | Err(std::env::VarError::NotPresent) => false,
+        _ => {
+            return Err(CommandError::Invalid(
+                "OXCRAWL_UNSIGNED_ROBOTS must be 0 or 1".into(),
+            ));
+        }
+    };
     let options = Options {
         require_request_signing: true,
         local_browser: worker_role == WorkerRole::Browser,
@@ -338,7 +351,7 @@ async fn run_worker(bind: String) -> Result<(), CommandError> {
         (crawler, Some(Arc::new(transport)))
     } else {
         (
-            Crawler::bootstrap_async(options)
+            Crawler::bootstrap_async_with_unsigned_robots(options, unsigned_robots)
                 .await
                 .map_err(failure("worker bootstrap"))?,
             None,
@@ -367,6 +380,16 @@ async fn run_worker(bind: String) -> Result<(), CommandError> {
             .host_pace
             .set_regional_limiter(Arc::new(limiter))
             .map_err(failure("origin limiter installation"))?;
+        if unsigned_robots && crawler.pipeline().approved_sources.is_none() {
+            let limiter =
+                crawl4rs_server::RegionalOriginLimiter::for_robots(plane.jobs.clone(), rate)
+                    .map_err(failure("robots origin allocation bound"))?;
+            crawler
+                .pipeline()
+                .host_pace
+                .set_robots_regional_limiter(Arc::new(limiter))
+                .map_err(failure("robots origin limiter installation"))?;
+        }
     }
     if worker_role == WorkerRole::Browser {
         crawler
@@ -414,6 +437,24 @@ async fn run_worker(bind: String) -> Result<(), CommandError> {
     if let Some(archive) = &request_archive {
         service.set_request_archive(archive.clone());
     }
+    let (trial_peers_env, result_peers) = match role {
+        ProcessRole::Admit => ("TRIAL_FETCH_WAKE_PEERS", false),
+        ProcessRole::Fetch => ("TRIAL_ADMIT_RESULT_PEERS", true),
+    };
+    if let Ok(addresses) = env(trial_peers_env) {
+        service
+            .set_trial_peers(
+                &addresses,
+                token.as_deref().unwrap_or_default(),
+                auxiliary.clone(),
+                result_peers,
+            )
+            .map_err(failure("trial peer configuration"))?;
+    }
+    let replica = new_replica_id();
+    if unsigned_robots {
+        service.enable_trial_robots(replica.clone());
+    }
     let usage = Arc::new(ForgetUsage(plane.ledger));
     service.set_max_age(crawl_max_age());
     service.set_board_token(token.clone());
@@ -439,7 +480,7 @@ async fn run_worker(bind: String) -> Result<(), CommandError> {
             });
             match role {
                 ProcessRole::Admit => service.expire_projections(shutdown).await,
-                ProcessRole::Fetch => service.drain_frontier(new_replica_id(), shutdown).await,
+                ProcessRole::Fetch => service.drain_frontier(replica, shutdown).await,
             }
             if let Some(anchor) = anchor
                 && let Err(error) = anchor.await

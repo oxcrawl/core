@@ -160,7 +160,7 @@ impl Crawler {
         let approved_sources = approved_sources_from_env()?;
         let mut engine = UringEngine::spawn(opts.shards, opts.sqpoll)?;
         engine.set_capacity(opts.max_in_flight)?;
-        Self::compose(opts, Arc::new(engine), approved_sources)
+        Self::compose(opts, Arc::new(engine), approved_sources, false)
     }
 
     /// Starts the fetch engine and composes the pipeline in an async runtime.
@@ -187,17 +187,30 @@ impl Crawler {
     /// # }
     /// ```
     pub async fn bootstrap_async(opts: Options) -> std::io::Result<Self> {
+        Self::bootstrap_async_with_unsigned_robots(opts, false).await
+    }
+
+    /// Starts a worker with optional unsigned public robots transport. Callers
+    /// enabling it must install the regional robots limiter before serving.
+    ///
+    /// # Errors
+    /// Returns the same startup errors as [Self::bootstrap_async].
+    pub async fn bootstrap_async_with_unsigned_robots(
+        opts: Options,
+        unsigned_robots: bool,
+    ) -> std::io::Result<Self> {
         let approved_sources = approved_sources_from_env()?;
         initialize_memory_monitor().await?;
         let mut engine = UringEngine::start(opts.shards, opts.sqpoll).await?;
         engine.set_capacity(opts.max_in_flight)?;
-        Self::compose(opts, Arc::new(engine), approved_sources)
+        Self::compose(opts, Arc::new(engine), approved_sources, unsigned_robots)
     }
 
     fn compose(
         mut opts: Options,
         engine: Arc<UringEngine>,
         approved_sources: Option<Arc<ApprovedSources>>,
+        unsigned_robots: bool,
     ) -> std::io::Result<Self> {
         crawl4rs_core::initialize_cpu()?;
         crawl4rs_observe::start_memory_monitor()?;
@@ -266,7 +279,15 @@ impl Crawler {
             }
         }
         let site_policies = site_policies_from_env()?;
-        let robots = RobotsCache::new(http.clone(), opts.browser.user_agent.clone())
+        let robots_http: Arc<dyn Fetcher> = if unsigned_robots && approved_sources.is_none() {
+            Arc::new(RobotsProbeFetch {
+                direct: internal_http.clone(),
+                signed: http.clone(),
+            })
+        } else {
+            http.clone()
+        };
+        let robots = RobotsCache::new(robots_http, opts.browser.user_agent.clone())
             .with_coordinator(host_pace.clone())
             .with_approved_sources(approved_sources.clone());
         let extract = if approved_sources.is_some() {
@@ -638,6 +659,125 @@ struct IdleProcess;
 impl PageProcessor for IdleProcess {
     fn process(&self, _page: &FetchedPage, _cfg: &CrawlerRunConfig) -> ProcessedPage {
         ProcessedPage::default()
+    }
+}
+
+/// A non-policy redirect uses the normal signed fetch during a leased crawl.
+struct RobotsProbeFetch {
+    direct: Arc<dyn Fetcher>,
+    signed: Arc<dyn Fetcher>,
+}
+
+#[async_trait]
+impl Fetcher for RobotsProbeFetch {
+    async fn fetch(&self, mut req: FetchRequest) -> Result<FetchedPage, CrawlError> {
+        let literal_policy = url::Url::parse(&req.url).is_ok_and(|url| {
+            matches!(url.scheme(), "http" | "https")
+                && url.path() == "/robots.txt"
+                && url.query().is_none()
+                && url.fragment().is_none()
+                && url.username().is_empty()
+                && url.password().is_none()
+        });
+        if !literal_policy {
+            if request_signing::current_request_audit().is_none() {
+                // This typed failure leaves the cache unchanged. A leased crawl
+                // can retry and follow the publisher's redirect with a signature.
+                return Err(CrawlError::SignerUnavailable);
+            }
+            return with_trial_probe(None, self.signed.fetch(req)).await;
+        }
+        if !req.public_only
+            || req.follow_redirects
+            || req.method != "GET"
+            || !req.body.is_empty()
+            || req.proxy.is_some()
+            || req.browser.proxy.is_some()
+            || req.origin_budget.is_none()
+        {
+            return Err(CrawlError::SignerUnavailable);
+        }
+        req.signing = None;
+        self.direct.fetch(req).await
+    }
+}
+
+#[cfg(test)]
+mod robots_probe_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct Transport(AtomicUsize);
+
+    #[async_trait]
+    impl Fetcher for Transport {
+        async fn fetch(&self, request: FetchRequest) -> Result<FetchedPage, CrawlError> {
+            assert!(request.signing.is_none());
+            assert!(request.origin_budget.is_some());
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(FetchedPage::default())
+        }
+    }
+
+    struct Limiter;
+
+    #[async_trait]
+    impl OriginLimiter for Limiter {
+        async fn defer(
+            &self,
+            _: &str,
+            _: std::time::Duration,
+            _: Option<request_signing::SigningLease>,
+        ) -> Result<(), CrawlError> {
+            Ok(())
+        }
+
+        async fn acquire(
+            &self,
+            _: &str,
+            _: std::time::Duration,
+            _: Option<request_signing::SigningLease>,
+        ) -> Result<(), CrawlError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn unsigned_robots_is_limited_to_budgeted_public_policy_gets() {
+        let direct = Arc::new(Transport::default());
+        let signed = Arc::new(Transport::default());
+        let fetch = RobotsProbeFetch {
+            direct: direct.clone(),
+            signed: signed.clone(),
+        };
+        let request = FetchRequest {
+            url: "https://example.com/robots.txt".into(),
+            public_only: true,
+            follow_redirects: false,
+            ..Default::default()
+        };
+        assert!(fetch.fetch(request.clone()).await.is_err());
+
+        let mut request = request;
+        request.origin_budget = Some(SharedOriginBudget {
+            lease: None,
+            limiter: Arc::new(Limiter),
+            min_spacing: std::time::Duration::ZERO,
+        });
+        fetch.fetch(request.clone()).await.unwrap();
+        for url in [
+            "https://example.com/page",
+            "https://example.com/robots.txt?probe=true",
+        ] {
+            let mut redirected = request.clone();
+            redirected.url = url.into();
+            assert!(fetch.fetch(redirected).await.is_err());
+        }
+        request.follow_redirects = true;
+        assert!(fetch.fetch(request).await.is_err());
+        assert_eq!(direct.0.load(Ordering::Relaxed), 1);
+        assert_eq!(signed.0.load(Ordering::Relaxed), 0);
     }
 }
 

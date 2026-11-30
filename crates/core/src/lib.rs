@@ -3429,5 +3429,6 @@ pub mod web_bot_auth;
 
 mod origin_budget;
 pub use origin_budget::{
-    OriginBudgetState, OriginLimiter, SharedOriginBudget, origin_budget_deadline,
+    OriginBudgetState, OriginLimiter, ProbeBudget, SharedOriginBudget, origin_budget_deadline,
+    trial_probe_for_origin, with_trial_probe,
 };

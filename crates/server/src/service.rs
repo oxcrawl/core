@@ -50,6 +50,90 @@ pub trait PageObserver: Send + Sync {
     fn on_page(&self, tenant: &str, browser: bool, llm: bool, artifact_bytes: u64);
 }
 
+struct TrialPeers {
+    addresses: Vec<std::net::SocketAddr>,
+    token: String,
+    transport: Arc<dyn crawl4rs_core::Fetcher>,
+    slots: Semaphore,
+}
+
+impl TrialPeers {
+    async fn post(&self, path: &str, body: &[u8]) -> usize {
+        let Ok(_permit) = self.slots.try_acquire() else {
+            return 0;
+        };
+        let budget = Duration::from_millis(40);
+        let requests = self.addresses.iter().map(|address| {
+            self.transport.fetch(crawl4rs_core::FetchRequest {
+                url: format!("http://{address}{path}"),
+                body: body.to_vec(),
+                method: "POST".into(),
+                follow_redirects: false,
+                timeout: budget,
+                headers: vec![
+                    ("x-internal-token".into(), self.token.clone()),
+                    ("content-type".into(), "application/json".into()),
+                ],
+                ..Default::default()
+            })
+        });
+        tokio::time::timeout(budget, futures_util::future::join_all(requests))
+            .await
+            .map(|responses| {
+                responses
+                    .iter()
+                    .filter(|response| response.as_ref().is_ok_and(|page| page.status == 204))
+                    .count()
+            })
+            .unwrap_or_default()
+    }
+
+    #[cfg(not(test))]
+    async fn notify(&self, crawl_id: &str) {
+        let started = Instant::now();
+        let notified = self.post("/internal/trial-wake", &[]).await;
+        tracing::info!(%crawl_id, notified, elapsed_ms = started.elapsed().as_millis(),
+            "trial fetch wake dispatched");
+    }
+}
+
+struct TrialRobots {
+    replica: String,
+    slots: Arc<Semaphore>,
+}
+
+pub(crate) const TRIAL_RESULT_BYTES: usize = 256 * 1024;
+
+type TrialSender = tokio::sync::oneshot::Sender<PageDocument>;
+
+#[derive(Default)]
+struct TrialResults {
+    waiting: std::sync::Mutex<std::collections::HashMap<String, Option<TrialSender>>>,
+}
+
+pub(crate) struct TrialResultWait {
+    results: Arc<TrialResults>,
+    id: String,
+    pub(crate) receiver: tokio::sync::oneshot::Receiver<PageDocument>,
+}
+
+impl Drop for TrialResultWait {
+    fn drop(&mut self) {
+        if let Ok(mut waiting) = self.results.waiting.lock() {
+            waiting.remove(&self.id);
+        }
+    }
+}
+
+enum AdmissionKind {
+    Standard,
+    Special(CrawlOperation),
+    Trial {
+        early_result: bool,
+        probe_id: Option<Uuid>,
+    },
+}
+
 struct NopObserver;
 
 impl PageObserver for NopObserver {
@@ -69,6 +153,10 @@ pub struct CrawlService {
     observer: Arc<dyn PageObserver>,
     /// Same-process admit→fetch wake. Cross-replica uses TiKV `c4/wake/{lane}`.
     frontier_notify: Arc<Notify>,
+    trial_wake: Option<Arc<TrialPeers>>,
+    trial_result_peers: Option<Arc<TrialPeers>>,
+    trial_results: Arc<TrialResults>,
+    trial_robots: Option<Arc<TrialRobots>>,
     sitemap_filter_slots: Arc<Semaphore>,
     /// Display queue. Crawl tasks only enqueue; they do not read or wait on it.
     pub board: Arc<crate::departure_board::DepartureBoard>,
@@ -285,6 +373,10 @@ impl CrawlService {
             webhook_secret,
             observer: Arc::new(NopObserver),
             frontier_notify: Arc::new(Notify::new()),
+            trial_wake: None,
+            trial_result_peers: None,
+            trial_results: Arc::default(),
+            trial_robots: None,
             sitemap_filter_slots: Arc::new(Semaphore::new(SITEMAP_FILTER_SLOTS)),
             board,
             board_token: Arc::new(std::sync::RwLock::new(None)),
@@ -366,6 +458,177 @@ impl CrawlService {
             "mode": mode,
             "fingerprint": self.approved_policy_fingerprint.as_deref(),
         }))
+    }
+
+    pub fn set_trial_peers(
+        &mut self,
+        addresses: &str,
+        token: &str,
+        transport: Arc<dyn crawl4rs_core::Fetcher>,
+        result_peers: bool,
+    ) -> Result<(), &'static str> {
+        if token.is_empty() || axum::http::HeaderValue::from_str(token).is_err() {
+            return Err("trial wake requires a valid internal token");
+        }
+        let addresses: Vec<std::net::SocketAddr> = addresses
+            .split(',')
+            .map(|address| address.trim().parse())
+            .collect::<Result<_, _>>()
+            .map_err(|_| "invalid trial wake addresses")?;
+        if addresses.is_empty()
+            || addresses.len() > 4
+            || addresses
+                .iter()
+                .any(|address| !address.ip().is_loopback() || address.port() == 0)
+        {
+            return Err("trial wake requires one to four loopback worker addresses");
+        }
+        let peers = Arc::new(TrialPeers {
+            addresses,
+            token: token.into(),
+            transport,
+            slots: Semaphore::new(16),
+        });
+        if result_peers {
+            self.trial_result_peers = Some(peers);
+        } else {
+            self.trial_wake = Some(peers);
+        }
+        Ok(())
+    }
+
+    pub fn enable_trial_robots(&mut self, replica: String) {
+        if self.role == WorkerRole::Http && !self.approved_source_mode() {
+            self.trial_robots = Some(Arc::new(TrialRobots {
+                replica,
+                slots: Arc::new(Semaphore::new(8)),
+            }));
+        }
+    }
+
+    pub(crate) async fn forward_trial_robots(&self, url: &str, probe_id: Uuid) {
+        if !self.approved_source_mode()
+            && url.len() <= 8192
+            && parse_canonical_http_url(url).is_some()
+            && let Some(peers) = &self.trial_wake
+            && let Ok(body) = serde_json::to_vec(&json!({"url": url, "probe_id": probe_id}))
+        {
+            peers.post("/internal/trial-robots", &body).await;
+        }
+    }
+
+    pub(crate) async fn start_trial_robots(&self, url: String, probe_id: Uuid) -> bool {
+        let Some(robots) = &self.trial_robots else {
+            return false;
+        };
+        let Ok(permit) = robots.slots.clone().try_acquire_owned() else {
+            return false;
+        };
+        if url.len() > 8192
+            || !parse_canonical_http_url(&url)
+                .is_some_and(|parsed| parsed.username().is_empty() && parsed.password().is_none())
+        {
+            return false;
+        }
+        let Some(host) = host_of_url(&url) else {
+            return false;
+        };
+        if !self
+            .frontier
+            .owns_partition(&robots.replica, "http", partition_of(&host))
+            .await
+            .unwrap_or(false)
+        {
+            return false;
+        }
+        let Ok(origin) = crawl4rs_core::origin(&url) else {
+            return false;
+        };
+        let crawler = self.crawler.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            let started = Instant::now();
+            let probe = async {
+                let pipeline = crawler.pipeline();
+                screen_public_url_diagnosed(&url).await?;
+                if pipeline.site_policies.iter().any(|site| {
+                    site.prohibited && crawl4rs_core::prefix_matches(&site.url_prefix, &url)
+                }) {
+                    return Ok(false);
+                }
+                pipeline
+                    .robots
+                    .allowed_public(&url, &pipeline.default_user_agent, true)
+                    .await
+            };
+            let completed = matches!(
+                tokio::time::timeout(
+                    Duration::from_secs(12),
+                    crawl4rs_core::with_trial_probe(Some((origin, probe_id.to_string())), probe)
+                )
+                .await,
+                Ok(Ok(_))
+            );
+            tracing::info!(
+                completed,
+                elapsed_ms = started.elapsed().as_millis(),
+                "trial robots preflight"
+            );
+        });
+        true
+    }
+
+    pub(crate) fn wait_trial_result(&self, id: &str) -> Option<TrialResultWait> {
+        let mut waiting = self.trial_results.waiting.lock().ok()?;
+        if waiting.contains_key(id) || waiting.len() >= 32 {
+            return None;
+        }
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        waiting.insert(id.to_owned(), Some(sender));
+        Some(TrialResultWait {
+            results: self.trial_results.clone(),
+            id: id.to_owned(),
+            receiver,
+        })
+    }
+
+    pub(crate) fn relay_trial_result(&self, id: &str, doc: PageDocument) -> bool {
+        if !doc.card.success
+            || doc.markdown.is_empty()
+            || !doc
+                .billing
+                .as_ref()
+                .is_some_and(|billing| billing.crawl_id.as_deref() == Some(id))
+        {
+            return false;
+        }
+        let Ok(mut waiting) = self.trial_results.waiting.lock() else {
+            return false;
+        };
+        waiting
+            .get_mut(id)
+            .and_then(Option::take)
+            .is_some_and(|sender| sender.send(doc).is_ok())
+    }
+
+    pub(crate) fn trial_fetch_token_matches(&self, presented: &str) -> bool {
+        let token = self
+            .board_token
+            .read()
+            .unwrap_or_else(|err| err.into_inner());
+        self.role == WorkerRole::Http
+            && token.as_deref().is_some_and(|token| {
+                !token.is_empty() && bool::from(token.as_bytes().ct_eq(presented.as_bytes()))
+            })
+    }
+
+    pub(crate) fn notify_http_fetcher(&self, presented: &str) -> bool {
+        if !self.trial_fetch_token_matches(presented) {
+            return false;
+        }
+        // A stored permit covers a wake received between two frontier polls.
+        self.frontier_notify.notify_one();
+        true
     }
 
     pub fn set_max_age(&mut self, max_age: Duration) {
@@ -549,6 +812,30 @@ impl CrawlService {
             .await
     }
 
+    pub(crate) async fn admit_trial_diagnosed(
+        &self,
+        tenant: &str,
+        urls: Vec<String>,
+        mut config: CrawlerRunConfig,
+        idempotency_key: Option<String>,
+        early_result: bool,
+        probe_id: Option<Uuid>,
+    ) -> Result<AdmitOutcome, RequestFailure> {
+        single_page_config(&mut config);
+        self.admit_operation(
+            tenant,
+            urls,
+            config,
+            idempotency_key,
+            None,
+            AdmissionKind::Trial {
+                early_result,
+                probe_id,
+            },
+        )
+        .await
+    }
+
     /// Compatibility entry: traversal is selected by the legacy config fields.
     /// New callers should use `crawl`, `batch_scrape`, or `fetch_page`.
     pub async fn admit(
@@ -580,8 +867,15 @@ impl CrawlService {
         idempotency_key: Option<String>,
         webhook_url: Option<String>,
     ) -> Result<AdmitOutcome, RequestFailure> {
-        self.admit_operation(tenant, urls, cfg, idempotency_key, webhook_url, None)
-            .await
+        self.admit_operation(
+            tenant,
+            urls,
+            cfg,
+            idempotency_key,
+            webhook_url,
+            AdmissionKind::Standard,
+        )
+        .await
     }
 
     async fn admit_operation(
@@ -591,8 +885,16 @@ impl CrawlService {
         mut cfg: CrawlerRunConfig,
         idempotency_key: Option<String>,
         webhook_url: Option<String>,
-        operation: Option<CrawlOperation>,
+        kind: AdmissionKind,
     ) -> Result<AdmitOutcome, RequestFailure> {
+        let (operation, trial, probe_id) = match kind {
+            AdmissionKind::Standard => (None, None, None),
+            AdmissionKind::Special(operation) => (Some(operation), None, None),
+            AdmissionKind::Trial {
+                early_result,
+                probe_id,
+            } => (None, Some(early_result), probe_id),
+        };
         let invalid = |message| RequestFailure::new(FailureCode::InvalidOptions, message);
         if self.approved_source_mode() && webhook_url.is_some() {
             return Err(RequestFailure::new(
@@ -725,6 +1027,16 @@ impl CrawlService {
         let (spec, page_limit) = if distributed {
             let (mut spec, deep_limit) = spec_from(&mut cfg);
             spec.approved_policy_fingerprint = self.approved_policy_fingerprint.clone();
+            if !self.approved_source_mode() && lane_of(&cfg) == "http" && urls.len() == 1 {
+                spec.trial_probe_id = probe_id;
+            }
+            spec.trial_early_result = trial == Some(true)
+                && !self.approved_source_mode()
+                && urls.len() == 1
+                && lane_of(&cfg) == "http"
+                && cfg.billing.is_some()
+                && cfg.change.is_none()
+                && !cfg.include_raw_html;
             spec.operation = match spec.approved_policy_fingerprint {
                 Some(_) => Some(CrawlOperation::PolicyBound {
                     operation: operation.map(Box::new),
@@ -758,7 +1070,8 @@ impl CrawlService {
         #[cfg(not(test))]
         {
             let items = self.seed_items(&id, tenant, &urls, lane_of(&cfg), 0);
-            return self.admit_items(&header, page_limit, &items).await;
+            let wake = trial.is_some() && !self.approved_source_mode() && items.len() == 1;
+            return self.admit_items(&header, page_limit, &items, wake).await;
         }
 
         #[cfg(test)]
@@ -820,6 +1133,7 @@ impl CrawlService {
         header: &CrawlHeader,
         page_limit: i64,
         items: &[FrontierItem],
+        trial: bool,
     ) -> Result<AdmitOutcome, RequestFailure> {
         let started = Instant::now();
         for item in items {
@@ -838,7 +1152,15 @@ impl CrawlService {
         tracing::info!(crawl_id = %header.id, at_ms = unix_ms(), event = "enqueue_committed",
             outcome = "committed", elapsed_ms = started.elapsed().as_millis() as u64, "page queue lifecycle");
         if let Some(item) = items.first() {
-            self.wake_lane(&item.lane).await;
+            if let Some(wake) = self
+                .trial_wake
+                .as_ref()
+                .filter(|_| trial && item.lane == "http")
+            {
+                tokio::join!(self.wake_lane(&item.lane), wake.notify(&header.id));
+            } else {
+                self.wake_lane(&item.lane).await;
+            }
         }
         Ok(AdmitOutcome::Created {
             crawl_id: header.id.clone(),
@@ -1019,7 +1341,14 @@ impl CrawlService {
             CrawlOperation::Legacy
         };
         match self
-            .admit_operation("legacy", urls, cfg, None, None, Some(operation))
+            .admit_operation(
+                "legacy",
+                urls,
+                cfg,
+                None,
+                None,
+                AdmissionKind::Special(operation),
+            )
             .await
             .map_err(|err| err.message)?
         {
@@ -1660,7 +1989,16 @@ impl CrawlService {
         // The public pipeline screens before any network access (including
         // robots); repeating that DNS lookup here adds no safety.
         let acquisition = Instant::now();
-        let results = self.crawler.arun(&item.url, cfg.clone()).await;
+        let run = self.crawler.arun(&item.url, cfg.clone());
+        let results = if let Some(probe_id) = spec.trial_probe_id
+            && item.lane == "http"
+            && item.redelivered == 0
+            && let Ok(origin) = crawl4rs_core::origin(&item.url)
+        {
+            crawl4rs_core::with_trial_probe(Some((origin, probe_id.to_string())), run).await
+        } else {
+            run.await
+        };
         tracing::info!(crawl_id = %item.crawl_id, item_id = %item.id,
             lane = %item.lane, elapsed_ms = acquisition.elapsed().as_millis() as u64,
             "page acquisition and processing latency");
@@ -1704,6 +2042,16 @@ impl CrawlService {
             summary.status_code = result.status_code;
             self.record_operation(item, "legacy", result.clone(), &summary)
                 .await?;
+        } else if let Some(peers) = self
+            .trial_result_peers
+            .as_ref()
+            .filter(|_| spec.trial_early_result)
+        {
+            let (_, durable) = tokio::join!(
+                self.send_trial_result(peers, item, &result),
+                self.record_page(item, browser, llm, &result),
+            );
+            durable?;
         } else {
             self.record_page(item, browser, llm, &result).await?;
         }
@@ -1851,7 +2199,7 @@ impl CrawlService {
             .collect()
     }
 
-    async fn wait_page(
+    pub(crate) async fn wait_page(
         &self,
         crawl_id: &str,
         timeout: Duration,
@@ -1902,6 +2250,15 @@ impl CrawlService {
                     if let Some(header) = self.header(crawl_id).await.map_err(read_failed)?
                         && header.status != "running"
                     {
+                        // The page can become visible between the probe and the terminal read.
+                        let pages = self
+                            .load_page_bodies(crawl_id, 0, 1, include_html)
+                            .await
+                            .map_err(read_failed)?;
+                        if let Some(page) = pages.into_iter().next() {
+                            return serde_json::from_value(page.body)
+                                .map_err(|err| read_failed(err.to_string()));
+                        }
                         return Err(RequestFailure::for_crawl(
                             FailureCode::ResultMissing,
                             format!("crawl {} produced no page", header.status),
@@ -1968,6 +2325,58 @@ impl CrawlService {
         )
         .await?;
         Ok(())
+    }
+
+    async fn send_trial_result(
+        &self,
+        peers: &TrialPeers,
+        item: &FrontierItem,
+        result: &CrawlResult,
+    ) {
+        if item.lane != "http"
+            || item.redelivered != 0
+            || !result.success
+            || result.markdown.raw.is_empty()
+            || result.markdown.raw.len() > TRIAL_RESULT_BYTES
+            || result.screenshot.is_some()
+            || result.pdf.is_some()
+            || result.mhtml.is_some()
+            || !result
+                .policy
+                .as_ref()
+                .is_some_and(|policy| policy.saving_mode == crawl4rs_core::SavingMode::Full)
+        {
+            return;
+        }
+        let Some(audit) = crawl4rs_core::request_signing::current_request_audit() else {
+            return;
+        };
+        let Ok(Some(billing)) = audit.page_allocation().await else {
+            return;
+        };
+        if billing.crawl_id.as_deref() != Some(item.crawl_id.as_str()) {
+            return;
+        }
+        let mut doc = PageDocument::from_result(result, Vec::new());
+        doc.billing = Some(billing);
+        let Ok(body) = serde_json::to_vec(&doc) else {
+            return;
+        };
+        if body.len() > TRIAL_RESULT_BYTES
+            || !matches!(
+                tokio::time::timeout(Duration::from_millis(40), self.frontier.renew(item)).await,
+                Ok(Ok(())),
+            )
+        {
+            return;
+        }
+        let accepted = peers
+            .post(
+                &format!("/internal/crawls/{}/trial-result", item.crawl_id),
+                &body,
+            )
+            .await;
+        tracing::info!(crawl_id = %item.crawl_id, accepted, "trial result relay");
     }
 
     /// Stores the page of one frontier item. Usage is counted once, even when the item runs twice.
@@ -2721,7 +3130,14 @@ impl CrawlService {
                 include_subdomains: options.include_subdomains,
             };
             let admitted = self
-                .admit_operation(tenant, vec![url.to_owned()], cfg, None, None, Some(op))
+                .admit_operation(
+                    tenant,
+                    vec![url.to_owned()],
+                    cfg,
+                    None,
+                    None,
+                    AdmissionKind::Special(op),
+                )
                 .await
                 .map_err(|err| err.message)?;
             let (AdmitOutcome::Created { crawl_id } | AdmitOutcome::Existing { crawl_id }) =
@@ -2888,6 +3304,10 @@ enum CrawlOperation {
 struct CrawlSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     operation: Option<CrawlOperation>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    trial_early_result: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    trial_probe_id: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     approved_policy_fingerprint: Option<String>,
     config: CrawlerRunConfig,
@@ -2988,6 +3408,8 @@ fn spec_from(cfg: &mut CrawlerRunConfig) -> (CrawlSpec, i64) {
     };
     let spec = CrawlSpec {
         operation: None,
+        trial_early_result: false,
+        trial_probe_id: None,
         approved_policy_fingerprint: None,
         max_depth,
         include_external: deep
@@ -3279,22 +3701,21 @@ impl crawl4rs_core::request_signing::RequestAudit for ExecutionRequestAudit {
         Option<crawl4rs_core::publisher_billing::BillingAuthorization>,
         crawl4rs_core::CrawlError,
     > {
-        let header = self
-            .jobs
-            .get(&self.item.crawl_id)
-            .await
-            .map_err(|e| crawl4rs_core::CrawlError::fetch(e.to_string()))?
-            .ok_or_else(|| crawl4rs_core::CrawlError::fetch("missing billing crawl"))?;
+        let read_header = async {
+            self.jobs
+                .get(&self.item.crawl_id)
+                .await
+                .map_err(|err| crawl4rs_core::CrawlError::fetch(err.to_string()))?
+                .ok_or_else(|| crawl4rs_core::CrawlError::fetch("missing billing crawl"))
+        };
+        let (header, page) = tokio::try_join!(read_header, self.page_allocation())?;
         let spec: CrawlSpec = serde_json::from_str(&header.payload_json)
             .map_err(|_| crawl4rs_core::CrawlError::fetch("invalid billing crawl"))?;
         let budget = spec
             .config
             .billing
             .ok_or_else(|| crawl4rs_core::CrawlError::fetch("missing trusted billing context"))?;
-        let page = self
-            .page_allocation()
-            .await?
-            .ok_or_else(|| crawl4rs_core::CrawlError::fetch("missing page billing"))?;
+        let page = page.ok_or_else(|| crawl4rs_core::CrawlError::fetch("missing page billing"))?;
         budget.authorize(&page, url, resource).map(Some)
     }
 
@@ -3441,6 +3862,56 @@ mod tests {
             WorkerRole::All,
             None,
         )
+    }
+
+    #[tokio::test]
+    async fn trial_relay_is_single_delivery_and_removes_disconnected_waiters() {
+        use crawl4rs_core::publisher_billing::{Funding, PageBilling};
+
+        let service = object_service(Arc::new(DelayedBlobs::default())).await;
+        let id = "trial-crawl";
+        let mut result = CrawlResult::failure("https://example.com/", "");
+        result.success = true;
+        result.markdown.raw = "Ready".into();
+        let mut doc = PageDocument::from_result(&result, Vec::new());
+        doc.billing = Some(PageBilling {
+            credit: None,
+            page_id: "trial-page".into(),
+            crawl_id: Some(id.into()),
+            reservation: "trial-reservation".into(),
+            entrypoint: "fetch".into(),
+            funding: Funding::Bonus,
+        });
+
+        let mut waiter = service.wait_trial_result(id).unwrap();
+        assert!(service.wait_trial_result(id).is_none());
+        assert!(!service.relay_trial_result("other", doc.clone()));
+        assert!(service.relay_trial_result(id, doc.clone()));
+        assert_eq!((&mut waiter.receiver).await.unwrap().markdown, "Ready");
+        assert!(!service.relay_trial_result(id, doc.clone()));
+        assert!(service.wait_trial_result(id).is_none());
+        drop(waiter);
+
+        let replacement = service.wait_trial_result(id).unwrap();
+        drop(replacement);
+        assert!(!service.relay_trial_result(id, doc));
+        assert!(service.wait_trial_result(id).is_some());
+    }
+
+    #[tokio::test]
+    async fn trial_wake_requires_http_role_and_keeps_a_notify_permit() {
+        let mut service = object_service(Arc::new(DelayedBlobs::default())).await;
+        let notified = service.frontier_notify.clone();
+        service.role = WorkerRole::Http;
+        assert!(!service.notify_http_fetcher("fixture-token"));
+        service.set_board_token(Some("fixture-token".into()));
+        assert!(!service.notify_http_fetcher("wrong"));
+        assert!(service.notify_http_fetcher("fixture-token"));
+        tokio::time::timeout(Duration::from_secs(1), notified.notified())
+            .await
+            .expect("wake received before subscribing must be retained");
+        service.role = WorkerRole::Browser;
+        assert!(!service.notify_http_fetcher("fixture-token"));
     }
 
     #[tokio::test]

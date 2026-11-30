@@ -289,6 +289,15 @@ pub trait Frontier: Send + Sync {
     async fn heartbeat(&self, replica: &str, lane: &str) -> Result<(), ControlError>;
     /// Take or release partitions in `lane`. Does not rewrite the live key.
     async fn claim(&self, replica: &str, lane: &str) -> Result<Vec<u32>, ControlError>;
+    /// Advisory partition lookup for robots probes. Queue delivery still claims a lease.
+    async fn owns_partition(
+        &self,
+        _replica: &str,
+        _lane: &str,
+        _partition: u32,
+    ) -> Result<bool, ControlError> {
+        Ok(false)
+    }
     /// Bump the lane wake epoch so idle fetchers can notice new work.
     async fn signal_work(&self, lane: &str) -> Result<(), ControlError>;
     /// Current wake epoch for `lane` (0 when unset).
