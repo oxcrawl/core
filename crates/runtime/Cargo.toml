@@ -24,9 +24,6 @@ crawl4rs-fetch-uring = { workspace = true }
 crawl4rs-html = { workspace = true }
 crawl4rs-observe = { workspace = true }
 crawl4rs-schedule = { workspace = true }
-http-body-util = { workspace = true }
-hyper = { workspace = true }
-hyper-util = { workspace = true }
 rustls = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
