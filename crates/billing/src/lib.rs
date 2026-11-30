@@ -102,10 +102,10 @@ impl Admission {
 
 impl Drop for Permit {
     fn drop(&mut self) {
-        if let Ok(mut map) = self.inner.tenants.lock() {
-            if let Some(slot) = map.get_mut(&self.tenant) {
-                slot.inflight = slot.inflight.saturating_sub(1);
-            }
+        if let Ok(mut map) = self.inner.tenants.lock()
+            && let Some(slot) = map.get_mut(&self.tenant)
+        {
+            slot.inflight = slot.inflight.saturating_sub(1);
         }
         self.inner.global.fetch_sub(1, Ordering::AcqRel);
     }
@@ -243,10 +243,12 @@ mod tests {
         }
     }
 
+    type UsageWrite = (String, i64, i64, i64, i64);
+
     /// Records every `add` and fails the first `fail` of them.
     struct TestLedger {
         fail: std::sync::atomic::AtomicUsize,
-        writes: Mutex<Vec<(String, i64, i64, i64, i64)>>,
+        writes: Mutex<Vec<UsageWrite>>,
     }
 
     impl TestLedger {

@@ -40,6 +40,7 @@ pub use crawl4rs_core::*;
 pub use crawl4rs_observe::{initialize_memory_monitor, memory_pressure, try_load_probe};
 pub use crawl4rs_schedule::seed_sitemaps;
 
+/// Process-level settings for constructing a [`Crawler`].
 pub struct Options {
     /// Trusted signer provider; signed requests additionally require a durable audit scope.
     pub request_signer: Option<Arc<dyn request_signing::RequestSigner>>,
@@ -86,6 +87,7 @@ impl Default for Options {
     }
 }
 
+/// Runs single-page, deep, or adaptive crawls through a configured pipeline.
 pub struct Crawler {
     request_signer: Option<Arc<dyn request_signing::RequestSigner>>,
     pipeline: Pipeline,
@@ -131,6 +133,11 @@ impl Crawler {
         }
     }
 
+    /// Loads source policy for an admission replica without starting a fetch engine.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the required source policy is unavailable or invalid.
     pub fn idle_for_admission() -> std::io::Result<Self> {
         let approved_sources = approved_sources_from_env()?;
         let mut crawler = Self::idle();
@@ -141,6 +148,14 @@ impl Crawler {
         Ok(crawler)
     }
 
+    /// Starts the fetch engine from a synchronous startup path.
+    ///
+    /// Use [`Self::bootstrap_async`] when already running inside an async runtime.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when required configuration is invalid or the I/O and
+    /// CPU resources required by the crawler cannot be initialized.
     pub fn bootstrap(opts: Options) -> std::io::Result<Self> {
         let approved_sources = approved_sources_from_env()?;
         let mut engine = UringEngine::spawn(opts.shards, opts.sqpoll)?;
@@ -148,6 +163,29 @@ impl Crawler {
         Self::compose(opts, Arc::new(engine), approved_sources)
     }
 
+    /// Starts the fetch engine and composes the pipeline in an async runtime.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when required configuration is invalid or startup of
+    /// the memory sampler, io_uring engine, or bounded CPU executor fails.
+    ///
+    /// ```no_run
+    /// use crawl4rs::{Crawler, CrawlerRunConfig, Options};
+    ///
+    /// # #[tokio::main]
+    /// # async fn main() -> std::io::Result<()> {
+    /// let crawler = Crawler::bootstrap_async(Options {
+    ///     local_browser: false,
+    ///     ..Options::default()
+    /// }).await?;
+    /// let pages = crawler.arun("https://example.com/", CrawlerRunConfig::default()).await;
+    /// for page in pages {
+    ///     println!("{}: {}", page.url, page.success);
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
     pub async fn bootstrap_async(opts: Options) -> std::io::Result<Self> {
         let approved_sources = approved_sources_from_env()?;
         initialize_memory_monitor().await?;
@@ -317,10 +355,11 @@ impl Crawler {
             .get_or_init(|| tokio::sync::Mutex::new(None))
             .lock()
             .await;
-        if let Some((key, until, value)) = &*cache {
-            if *key == cache_key && *until > created {
-                return Ok(value.clone());
-            }
+        if let Some((key, until, value)) = &*cache
+            && *key == cache_key
+            && *until > created
+        {
+            return Ok(value.clone());
         }
 
         let identity = signer.identity().to_string();
@@ -385,9 +424,18 @@ impl Crawler {
     /// the request rate without exceeding the crawler's configured maximum.
     /// Detected access challenges are returned as failures rather than retried
     /// through browser rendering or an alternate HTTP fingerprint.
+    ///
+    /// Crawl failures are represented by results with `success == false`.
+    /// Use [`CrawlResult::failure_code`] for a known diagnostic code.
+    /// Deep and adaptive configurations can return multiple page results.
+    /// Adaptive mode takes precedence when both are configured.
     pub async fn arun(&self, url: &str, cfg: CrawlerRunConfig) -> Vec<crawl4rs_core::CrawlResult> {
         if let Err(error) = cfg.validate() {
-            return vec![CrawlResult::failure(url, error)];
+            return vec![CrawlResult::failure_with_code(
+                url,
+                FailureCode::InvalidOptions,
+                error,
+            )];
         }
         if cfg.adaptive.is_some() {
             return adaptive_crawl(&self.pipeline, url, cfg).await;
@@ -398,6 +446,14 @@ impl Crawler {
         vec![self.pipeline.arun(url, &cfg).await]
     }
 
+    /// Runs a batch of single-page crawls and returns results in input order.
+    ///
+    /// If `cfg.configs` is populated, the first matching configuration is
+    /// selected for each URL. Dropping the future cancels pending crawl futures.
+    ///
+    /// # Panics
+    ///
+    /// Panics if polled outside a Tokio runtime.
     pub async fn arun_many(
         &self,
         urls: &[String],
@@ -406,7 +462,34 @@ impl Crawler {
         self.pipeline.arun_many(urls, &cfg).await
     }
 
-    /// Completion order. The server uses this when `config.stream` is set.
+    /// Runs single-page crawls and yields available results in completion order.
+    ///
+    /// The receiver is bounded. Slow reads apply backpressure, and closing or
+    /// dropping the receiver cancels pending crawl futures.
+    ///
+    /// ```no_run
+    /// use crawl4rs::{Crawler, CrawlerRunConfig, Options};
+    ///
+    /// # #[tokio::main]
+    /// # async fn main() -> std::io::Result<()> {
+    /// let crawler = Crawler::bootstrap_async(Options {
+    ///     local_browser: false,
+    ///     ..Options::default()
+    /// }).await?;
+    /// let urls = ["https://example.com/".into(), "https://example.org/".into()];
+    /// let mut results = crawler.arun_many_stream(&urls, CrawlerRunConfig::default());
+    /// while let Some(page) = results.recv().await {
+    ///     if page.success {
+    ///         println!("{}", page.markdown.raw);
+    ///     }
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// Panics if called outside a Tokio runtime.
     pub fn arun_many_stream(
         &self,
         urls: &[String],
@@ -415,16 +498,24 @@ impl Crawler {
         let configs = if cfg.configs.is_empty() {
             vec![cfg]
         } else {
-            cfg.configs.clone()
+            cfg.configs
         };
         let bound = configs
             .first()
             .map(|item| item.semaphore_count.max(1))
             .unwrap_or(1);
         let mut indexed = self.pipeline.spawn_matched(urls, &configs);
-        let (tx, rx) = mpsc::channel(bound);
+        let (tx, rx) = mpsc::channel(bound.min(indexed.max_capacity()));
         tokio::spawn(async move {
-            while let Some((_idx, result)) = indexed.recv().await {
+            loop {
+                let next = tokio::select! {
+                    biased;
+                    _ = tx.closed() => break,
+                    result = indexed.recv() => result,
+                };
+                let Some((_index, result)) = next else {
+                    break;
+                };
                 if tx.send(result).await.is_err() {
                     break;
                 }
@@ -433,25 +524,37 @@ impl Crawler {
         rx
     }
 
+    /// Writes crawl results to the supplied channel.
+    ///
+    /// Deep crawls publish pages as traversal progresses. Adaptive crawls
+    /// publish their results after the scheduler returns. If both modes are
+    /// configured, adaptive mode takes precedence, as with [`Self::arun`].
+    /// Closing the receiver cancels pending crawl futures in all modes.
     pub async fn crawl_stream(
         &self,
         url: &str,
         cfg: CrawlerRunConfig,
         tx: Sender<crawl4rs_core::CrawlResult>,
     ) {
-        if cfg.deep.is_some() {
+        if cfg.adaptive.is_none() && cfg.deep.is_some() {
             let _ = deep_crawl(&self.pipeline, url, cfg, Some(tx)).await;
             return;
         }
-        if cfg.adaptive.is_some() {
-            for result in self.arun(url, cfg).await {
-                if tx.send(result).await.is_err() {
-                    return;
+        tokio::select! {
+            biased;
+            _ = tx.closed() => {}
+            _ = async {
+                if cfg.adaptive.is_some() {
+                    for result in self.arun(url, cfg).await {
+                        if tx.send(result).await.is_err() {
+                            break;
+                        }
+                    }
+                } else {
+                    let _ = tx.send(self.pipeline.arun(url, &cfg).await).await;
                 }
-            }
-            return;
+            } => {}
         }
-        if tx.send(self.pipeline.arun(url, &cfg).await).await.is_err() {}
     }
 }
 
@@ -518,56 +621,6 @@ fn read_approved_sources(
     }
 }
 
-#[cfg(test)]
-mod approved_sources_tests {
-    use super::*;
-    use std::env::VarError;
-
-    #[test]
-    fn required_approved_sources_fail_closed_on_missing_or_invalid_configuration() {
-        let missing = || Err(VarError::NotPresent);
-        let required = || Ok("1".into());
-        assert!(
-            read_approved_sources(missing(), missing())
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            read_approved_sources(Ok("0".into()), missing())
-                .unwrap()
-                .is_none()
-        );
-        let error = read_approved_sources(required(), missing()).unwrap_err();
-        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
-        assert!(error.to_string().contains("is required"));
-        assert!(read_approved_sources(Ok("true".into()), Ok("{}".into())).is_err());
-        for manifest in [
-            "",
-            "null",
-            "{}{}",
-            r#"{"https://publisher.example/data":"review-1","https://publisher.example/data":"review-2"}"#,
-            r#"{"https://publisher.example/data":"review-1","https://PUBLISHER.example/data":"review-2"}"#,
-            r#"{"https://publisher.example/data":{"review":"review-1","fields":{"count":"number","\u0063ount":"boolean"}}}"#,
-        ] {
-            assert!(
-                read_approved_sources(required(), Ok(manifest.into())).is_err(),
-                "{manifest}"
-            );
-        }
-
-        let url = "https://publisher.example/data";
-        let empty = read_approved_sources(required(), Ok("{}".into()))
-            .unwrap()
-            .unwrap();
-        assert!(empty.validate_policy_origin(url).is_err());
-        let manifest = r#"{"https://publisher.example/data":{"review":"review-1","fields":{"count":"number"}}}"#;
-        let sources = read_approved_sources(required(), Ok(manifest.into()))
-            .unwrap()
-            .unwrap();
-        assert!(sources.validate_policy_origin(url).is_ok());
-    }
-}
-
 struct IdleFetch;
 
 #[async_trait]
@@ -624,4 +677,54 @@ pub async fn probe_configured_signer(
     Ok(
         serde_json::json!({"scope":"signing key availability and public-key pin only","algorithm":"ed25519","key_id":signer.key_id(),"identity":signer.identity(),"verified":true}),
     )
+}
+
+#[cfg(test)]
+mod approved_sources_tests {
+    use super::*;
+    use std::env::VarError;
+
+    #[test]
+    fn required_approved_sources_fail_closed_on_missing_or_invalid_configuration() {
+        let missing = || Err(VarError::NotPresent);
+        let required = || Ok("1".into());
+        assert!(
+            read_approved_sources(missing(), missing())
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            read_approved_sources(Ok("0".into()), missing())
+                .unwrap()
+                .is_none()
+        );
+        let error = read_approved_sources(required(), missing()).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("is required"));
+        assert!(read_approved_sources(Ok("true".into()), Ok("{}".into())).is_err());
+        for manifest in [
+            "",
+            "null",
+            "{}{}",
+            r#"{"https://publisher.example/data":"review-1","https://publisher.example/data":"review-2"}"#,
+            r#"{"https://publisher.example/data":"review-1","https://PUBLISHER.example/data":"review-2"}"#,
+            r#"{"https://publisher.example/data":{"review":"review-1","fields":{"count":"number","\u0063ount":"boolean"}}}"#,
+        ] {
+            assert!(
+                read_approved_sources(required(), Ok(manifest.into())).is_err(),
+                "{manifest}"
+            );
+        }
+
+        let url = "https://publisher.example/data";
+        let empty = read_approved_sources(required(), Ok("{}".into()))
+            .unwrap()
+            .unwrap();
+        assert!(empty.validate_policy_origin(url).is_err());
+        let manifest = r#"{"https://publisher.example/data":{"review":"review-1","fields":{"count":"number"}}}"#;
+        let sources = read_approved_sources(required(), Ok(manifest.into()))
+            .unwrap()
+            .unwrap();
+        assert!(sources.validate_policy_origin(url).is_ok());
+    }
 }

@@ -729,14 +729,14 @@ impl H2Machine {
             self.conn_taken = 0;
             control.extend(frame(0x8, 0, 0, &inc.to_be_bytes()));
         }
-        if stream != 0 {
-            if let Some(state) = self.streams.get_mut(&stream).filter(|s| !s.stream_done) {
-                state.stream_taken += n;
-                if state.stream_taken >= WINDOW_STEP {
-                    let inc = state.stream_taken as u32;
-                    state.stream_taken = 0;
-                    control.extend(frame(0x8, 0, stream, &inc.to_be_bytes()));
-                }
+        if stream != 0
+            && let Some(state) = self.streams.get_mut(&stream).filter(|s| !s.stream_done)
+        {
+            state.stream_taken += n;
+            if state.stream_taken >= WINDOW_STEP {
+                let inc = state.stream_taken as u32;
+                state.stream_taken = 0;
+                control.extend(frame(0x8, 0, stream, &inc.to_be_bytes()));
             }
         }
     }

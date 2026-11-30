@@ -287,10 +287,10 @@ fn summarize(pages: &[crawl4rs::CrawlResult]) -> Summary {
         fetch_ms.push(page.fetch_us as f64 / 1000.0);
         process_ms.push(page.process_us as f64 / 1000.0);
         markdown_chars += page.markdown.raw.len();
-        if let Some(token) = token_of(&page.url) {
-            if page.markdown.raw.contains(&token) {
-                marker_hits += 1;
-            }
+        if let Some(token) = token_of(&page.url)
+            && page.markdown.raw.contains(&token)
+        {
+            marker_hits += 1;
         }
         if !page.success && !page.error_message.is_empty() {
             errors.push(page.error_message.clone());

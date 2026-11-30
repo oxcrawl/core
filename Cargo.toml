@@ -25,6 +25,18 @@ rust-version = "1.99"
 license = "UNLICENSED"
 publish = false
 
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+missing_safety_doc = "deny"
+undocumented_unsafe_blocks = "deny"
+
+[workspace.lints.cargo]
+missing_lints_inheritance = "deny"
+unused_dependencies = "deny"
+unused_workspace_dependencies = "deny"
+
 [workspace.dependencies]
 crawl4rs-core = { path = "crates/core" }
 crawl4rs-simd = { path = "crates/simd-scan" }
@@ -37,10 +49,9 @@ crawl4rs-observe = { path = "crates/observe" }
 crawl4rs = { path = "crates/runtime" }
 crawl4rs-server = { path = "crates/server" }
 crawl4rs-control = { path = "crates/control" }
-crawl4rs-billing = { path = "crates/billing" }
 crawl4rs-wire = { path = "crates/wire" }
 
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "net", "process", "signal"] }
+tokio = "1"
 async-trait = "0.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -62,7 +73,6 @@ io-uring = "0.7"
 libc = "0.2"
 socket2 = "0.6"
 core_affinity = "0.8"
-crossbeam-channel = "0.5"
 rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs", "tls12", "logging"] }
 webpki-roots = "1"
 tokio-rustls = "0.26"
@@ -82,4 +92,3 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 hpack = "0.3"
 rcgen = "0.14"
 tempfile = "3"
-parking_lot = "0.13"

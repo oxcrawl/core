@@ -75,28 +75,6 @@ fn s3_endpoint_allows_http(endpoint: &str) -> Result<bool, ControlError> {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_literal_loopback_endpoints_allow_cleartext() {
-        for url in ["http://127.0.0.1:9090", "http://[::1]:9090"] {
-            assert!(s3_endpoint_allows_http(url).unwrap());
-        }
-        assert!(!s3_endpoint_allows_http("https://storage.example").unwrap());
-        for url in [
-            "http://storage.example",
-            "http://localhost",
-            "http://10.0.0.1",
-            "http://127.0.0.1@storage.example",
-            "https://user@storage.example",
-        ] {
-            assert!(s3_endpoint_allows_http(url).is_err(), "{url}");
-        }
-    }
-}
-
 #[async_trait]
 impl BlobStore for S3Blob {
     async fn put(&self, key: &str, bytes: &[u8]) -> Result<(), ControlError> {
@@ -165,6 +143,28 @@ impl BlobStore for S3Blob {
             Ok(()) => Ok(()),
             Err(object_store::Error::NotFound { .. }) => Ok(()),
             Err(err) => Err(ControlError::msg(err.to_string())),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_literal_loopback_endpoints_allow_cleartext() {
+        for url in ["http://127.0.0.1:9090", "http://[::1]:9090"] {
+            assert!(s3_endpoint_allows_http(url).unwrap());
+        }
+        assert!(!s3_endpoint_allows_http("https://storage.example").unwrap());
+        for url in [
+            "http://storage.example",
+            "http://localhost",
+            "http://10.0.0.1",
+            "http://127.0.0.1@storage.example",
+            "https://user@storage.example",
+        ] {
+            assert!(s3_endpoint_allows_http(url).is_err(), "{url}");
         }
     }
 }

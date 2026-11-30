@@ -1,11 +1,12 @@
 use async_trait::async_trait;
 use crawl4rs_core::{BrowserConfig, CrawlError, FetchRequest, FetchedPage, Fetcher};
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, Notify};
-use xxhash_rust::xxh3::xxh3_64;
+use xxhash_rust::xxh3::Xxh3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tier {
@@ -17,6 +18,15 @@ pub enum Tier {
 #[async_trait]
 pub trait BrowserSession: Send {
     async fn go(&mut self, req: &FetchRequest) -> Result<FetchedPage, CrawlError>;
+
+    fn is_running(&mut self) -> bool {
+        true
+    }
+
+    /// A guarded request may return the process to the pool after its context is gone.
+    fn guarded_context_disposed(&self) -> bool {
+        false
+    }
 }
 
 #[async_trait]
@@ -83,18 +93,24 @@ impl BrowserPool {
     }
 
     pub fn signature(cfg: &BrowserConfig) -> u64 {
-        let key = format!(
-            "{}:{}:{}:{}:{:?}:{:?}:{}:{}",
+        let mut key = Xxh3::new();
+        (
+            std::mem::discriminant(&cfg.browser_type),
             cfg.headless,
             cfg.viewport_width,
             cfg.viewport_height,
-            cfg.user_agent,
-            cfg.proxy.as_ref().map(|p| &p.server),
-            cfg.user_data_dir,
+            &cfg.user_agent,
+            cfg.proxy
+                .as_ref()
+                .map(|p| (&p.server, &p.username, &p.password)),
+            &cfg.user_data_dir,
             cfg.text_mode,
-            cfg.signed_transport
-        );
-        xxh3_64(key.as_bytes())
+            cfg.signed_transport,
+            cfg.ignore_https_errors,
+            &cfg.extra_args,
+        )
+            .hash(&mut key);
+        key.finish()
     }
 
     // Hold inner while changing the count or transferring a session.
@@ -175,7 +191,7 @@ impl BrowserPool {
         }
         let sig = Self::signature(&req.browser);
         let mut pool_wait = Some(crawl4rs_core::latency::Phase::start("browser_pool_wait"));
-        let (slot, activity) = loop {
+        let ((id, mut slot), activity) = loop {
             let waiter = self.returned.notified();
             let mut inner = self.inner.lock().await;
             self.evict_locked(&mut inner, Instant::now());
@@ -186,6 +202,7 @@ impl BrowserPool {
                 None
             } else {
                 if self.max_sessions == 1
+                    && req.network_policy.is_none()
                     && let Some(ready) = checkout(&mut inner, req, sig, true)
                 {
                     break (ready, self.occupy());
@@ -223,7 +240,15 @@ impl BrowserPool {
                 } else {
                     Tier::Cold
                 };
-                break ((id, session, 1, tier, req.session_id.clone()), activity);
+                let slot = Slot {
+                    sig,
+                    hits: 1,
+                    tier,
+                    last: Instant::now(),
+                    session_id: req.session_id.clone(),
+                    session,
+                };
+                break ((id, slot), activity);
             }
             drop(inner);
             waiter.await;
@@ -231,33 +256,26 @@ impl BrowserPool {
         if let Some(wait) = pool_wait {
             wait.complete(true);
         }
-        let (id, mut session, hits, tier, session_id) = slot;
         *stage = "navigation";
         let mut request = req.clone();
         request.timeout = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let page = session.go(&request).await;
-        // Guarded sessions are disposable: no background page, cookies, storage,
-        // or pending authorization survives completion or a failed crawl.
-        if req.network_policy.is_some() {
-            drop(session);
+        let page = slot.session.go(&request).await;
+        let guarded = req.network_policy.is_some();
+        if guarded && !slot.session.guarded_context_disposed() {
+            drop(slot);
             drop(activity);
             return page;
         }
+        if guarded {
+            slot.session_id = None;
+        }
         let mut inner = self.inner.lock().await;
-        if let Some(key) = &session_id {
+        if let Some(key) = &slot.session_id {
             inner.sessions.insert(key.clone(), id);
         }
-        inner.slots.insert(
-            id,
-            Slot {
-                sig,
-                hits,
-                tier,
-                last: Instant::now(),
-                session_id,
-                session,
-            },
-        );
+        slot.sig = sig;
+        slot.last = Instant::now();
+        inner.slots.insert(id, slot);
         drop(activity);
         page
     }
@@ -276,10 +294,10 @@ impl BrowserPool {
             })
             .collect();
         for id in stale {
-            if let Some(slot) = inner.slots.remove(&id) {
-                if let Some(session_id) = slot.session_id {
-                    inner.sessions.remove(&session_id);
-                }
+            if let Some(slot) = inner.slots.remove(&id)
+                && let Some(session_id) = slot.session_id
+            {
+                inner.sessions.remove(&session_id);
             }
         }
     }
@@ -298,6 +316,10 @@ impl BrowserPool {
     pub async fn len(&self) -> usize {
         self.inner.lock().await.slots.len()
     }
+
+    pub async fn is_empty(&self) -> bool {
+        self.inner.lock().await.slots.is_empty()
+    }
 }
 
 fn checkout(
@@ -305,8 +327,12 @@ fn checkout(
     req: &FetchRequest,
     sig: u64,
     allow_resident: bool,
-) -> Option<(u64, Box<dyn BrowserSession>, u32, Tier, Option<String>)> {
-    let existing = req.session_id.as_ref().and_then(|session_id| {
+) -> Option<(u64, Slot)> {
+    let requested_session = req
+        .session_id
+        .as_ref()
+        .filter(|_| req.network_policy.is_none());
+    let existing = requested_session.and_then(|session_id| {
         inner
             .sessions
             .get(session_id)
@@ -329,18 +355,20 @@ fn checkout(
     };
     let id = existing.or(reusable).or(resident)?;
     let mut slot = inner.slots.remove(&id)?;
-    slot.hits += 1;
-    slot.last = Instant::now();
-    if slot.tier != Tier::Permanent && slot.hits >= 3 {
-        slot.tier = Tier::Hot;
-    }
     if let Some(session_id) = &slot.session_id {
         inner.sessions.remove(session_id);
     }
-    if let Some(session_id) = &req.session_id {
+    if !slot.session.is_running() {
+        return None;
+    }
+    slot.hits += 1;
+    if slot.tier != Tier::Permanent && slot.hits >= 3 {
+        slot.tier = Tier::Hot;
+    }
+    if let Some(session_id) = requested_session {
         slot.session_id = Some(session_id.clone());
     }
-    Some((id, slot.session, slot.hits, slot.tier, slot.session_id))
+    Some((id, slot))
 }
 
 pub struct BrowserFetcher {

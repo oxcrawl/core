@@ -15,18 +15,55 @@ and returning links do not by themselves make an operation a crawl.
   configured depth, path, domain, sitemap, and page limits. Use existing bounded
   deep defaults when omitted (depth 1, 50 pages, subdomains enabled); do not select adaptive search.
   Every fetched page uses the same page processing pipeline as scrape.
+  Regional admission returns `invalid_options` for local traversal settings
+  such as non-default `deep.strategy`, `url_patterns`, `keywords`, and
+  `score_threshold`. Regional path filtering uses `include_paths` and
+  `exclude_paths`. Both lists must compile as bounded regex sets before
+  admission. Regional jobs retain progress by job ID and reject local
+  `checkpoint_path` and `resume` options.
 - **Map** (`CrawlService::map_links`): discover URLs and return only links, not
   page documents. Admit queues a leased regional HTTP operation. Discovery may
   fetch the seed page and sitemaps. The current
   implementation is limited to those sources; it does not promise a complete
   site inventory or Firecrawl's search index coverage.
 
+General admission stores `webhook_url` as crawl metadata. Observe worker
+completion through crawl status and results. Callers using the separate
+`crawl4rs_control::deliver` helper have 10 seconds for address screening
+and receipt of the HTTP response headers.
+
 Discovery accepts XML sitemap indexes, XML URL sets, and one-URL-per-line
 sitemaps, including gzip files. XML locations retain escaped query delimiters.
 Each fetched sitemap must be complete. Discovery logs individual failures and
-keeps URLs collected from other sitemaps within the same deadline and size
-limits. A local recursive crawl at frontier capacity continues with the pages
+keeps URLs collected from other sitemaps within the same deadline. Each run
+admits up to 100 distinct sitemap locations and retains up to 100,000 distinct
+page URLs totaling at most 8 MiB of URL text. A local recursive crawl at
+frontier capacity continues with the pages
 already queued.
+
+Public-only and unrestricted robots lookups have separate cache entries and
+revalidation metadata. A crawl uses the rules and delays observed under its
+own network scope. Each scope holds up to 1,024 origins. Only idle, expired
+entries with no remaining robots delay can be evicted. New lookups report
+`robots_unavailable` when every entry is protected. Once a known policy has
+been evicted, missing or unreachable rules without a cached policy also report
+`robots_unavailable` in that scope.
+For each network request, allow rules, content signals, and publisher spacing
+come from one robots snapshot. Browser regional admission uses the spacing
+captured in that request's origin lease.
+Each process holds up to 4,096 local origin pacing slots. An idle slot becomes
+reusable after its scheduled wait ends. Existing origins keep their slots while
+requests hold or wait for them. Pacing admission returns `origin_budget_unavailable`
+for a new origin if every slot is still in use or paced.
+The local token limiter keeps 128 buckets in each of 32 shards. A saturated
+shard admits a new origin only after a resident bucket could have fully
+refilled at the slowest supported rate. The wait counts against the crawl's
+existing deadline.
+Each process tracks up to 4,096 exact publisher cooldowns. When all are
+active, additional origins share one of 64 local cooldown buckets until the
+recorded waits expire. Regional updates carry the responding origin's observed
+delay, so a local bucket collision can delay another origin locally without
+publishing that shared delay to TiKV.
 
 ## Synchronous page latency
 
@@ -255,6 +292,9 @@ failed page or a request that ended before a page was available.
 Recursive workers enqueue links from a completed page before waiting for seed
 sitemap discovery. The seed stays outstanding and lease-fenced until discovery
 finishes, so parallel child execution cannot finish the crawl prematurely.
+For both local and regional traversals, `seed_sitemap: false` disables the
+seed sitemap request. In `sitemap: only` mode, that combination fetches only
+the requested seed page.
 
 The local deep crawler always fetches the requested seed first and can stream
 its result before sitemap discovery. It then discovers links and sitemaps
@@ -262,6 +302,37 @@ within the same frontier limits. URL deduplication applies to the seed as well
 as discovered URLs. A directly queued URL already fetched as the successful
 destination of a redirect does not consume another page slot. Closing the
 result receiver cancels the local traversal, including in-flight discovery.
+`delay_ms` applies between page fetches. Best-first traversal visits the
+highest-scoring pending page first, with the newest entry winning score ties.
+Deep crawl delay is limited to 300 seconds per wait. Regional workers apply it
+before enqueueing child URLs or fetching a seed sitemap. A delivery with no
+further discovery settles immediately. Stored regional jobs with an excessive
+delay settle with `invalid_crawl_spec` before fetching a page.
+
+Path filters match the parsed path by default. With `regex_on_full_url`,
+local traversal matches the discovered URL before removing its fragment.
+Regional traversal matches the canonical discovery URL, with the fragment
+already removed. Exclude matches take precedence over include matches.
+
+The Rust adaptive crawler admits the highest-scoring pending pages first and
+breaks score ties by URL. It keeps at most eight pages either in flight or
+waiting to commit. An out-of-order response contributes to the stopping
+decision once all earlier dispatched results have committed. The local
+frontier keeps up to 4096 pending URLs and retains the best score for each.
+
+The Rust SDK uses adaptive mode when both local traversal modes are configured.
+`CrawlResult::failure_code()` exposes structured diagnostics where available.
+A panicking batch page task produces a `no_page` result for that input and the
+other inputs continue. Stream receivers receive results in completion order.
+Rust batches accept a single list of up to 100 matching configurations.
+Each profile supplies page options directly. Nested `configs` lists are rejected
+with `invalid_options` before any page is scheduled. The computed delay for
+each input is capped at 300 seconds. An input with an excessive delay or invalid
+options returns `invalid_options` before sleeping.
+
+`url_matcher` and local deep `url_patterns` share wildcard rules. A pattern
+without `*` matches a substring. With `*`, literal prefixes and suffixes are
+anchored, so `/docs/*` matches `/docs/rust`.
 
 HTML links declared as `<link rel="next">` in the document head contribute to
 link discovery, including when a CSS selector scopes extracted content. They

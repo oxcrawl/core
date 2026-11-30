@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use crawl4rs_core::{
-    ContentSignals, CrawlError, FetchRequest, Fetcher, RetryClass, RobotsPolicy,
+    ContentSignals, CrawlError, FetchRequest, Fetcher, RetryClass, RobotsAccess, RobotsPolicy,
     access_restriction_reason, origin, redirect_location,
 };
 use std::{
@@ -32,6 +32,7 @@ struct Group {
 pub struct RobotsTxt {
     groups: Vec<Group>,
     sitemaps: Vec<String>,
+    max_delay: f64,
 }
 pub fn parse_robots(body: &str) -> RobotsTxt {
     let mut out = RobotsTxt::default();
@@ -64,10 +65,11 @@ pub fn parse_robots(body: &str) -> RobotsTxt {
                 }
                 "crawl-delay" => {
                     records = true;
-                    if let Ok(n) = value.parse::<f64>() {
-                        if n.is_finite() && n > 0.0 {
-                            g.delay = g.delay.max(n);
-                        }
+                    if let Ok(n) = value.parse::<f64>()
+                        && n.is_finite()
+                        && n > 0.0
+                    {
+                        g.delay = g.delay.max(n);
                     }
                 }
                 "request-rate" => {
@@ -87,6 +89,11 @@ pub fn parse_robots(body: &str) -> RobotsTxt {
     if !g.agents.is_empty() {
         out.groups.push(g)
     }
+    out.max_delay = out
+        .groups
+        .iter()
+        .map(|group| group.delay)
+        .fold(0.0, f64::max);
     out
 }
 fn product(ua: &str) -> String {
@@ -192,20 +199,20 @@ fn normalize(value: &str) -> String {
     let mut out = String::new();
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(n) = std::str::from_utf8(&bytes[i + 1..i + 3])
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(n) = std::str::from_utf8(&bytes[i + 1..i + 3])
                 .ok()
                 .and_then(|s| u8::from_str_radix(s, 16).ok())
                 .ok_or(())
-            {
-                if n.is_ascii_alphanumeric() || b"-._~".contains(&n) {
-                    out.push(n as char)
-                } else {
-                    out.push_str(&format!("%{n:02X}"))
-                }
-                i += 3;
-                continue;
+        {
+            if n.is_ascii_alphanumeric() || b"-._~".contains(&n) {
+                out.push(n as char)
+            } else {
+                out.push_str(&format!("%{n:02X}"))
             }
+            i += 3;
+            continue;
         }
         if bytes[i].is_ascii() {
             out.push(bytes[i] as char)
@@ -236,13 +243,13 @@ fn pattern_matches(pattern: &str, text: &str) -> bool {
             j += 1;
             continue;
         }
-        if let Some(s) = star {
-            if mark < t.len() {
-                mark += 1;
-                j = mark;
-                i = s + 1;
-                continue;
-            }
+        if let Some(s) = star
+            && mark < t.len()
+        {
+            mark += 1;
+            j = mark;
+            i = s + 1;
+            continue;
         }
         return false;
     }
@@ -254,25 +261,95 @@ fn request_rate_delay(value: &str) -> Option<f64> {
     (r.is_finite() && s.is_finite() && r > 0.0 && s > 0.0).then_some(s / r)
 }
 const MAX_POLICY_BYTES: usize = 1024 * 1024;
+const MAX_ORIGINS_PER_SCOPE: usize = 1_024;
+const EVICTED_POLICY_UNAVAILABLE: &str = "robots policy could not be verified after cache eviction";
 
 #[derive(Clone)]
 struct Entry {
     robots: Option<Arc<RobotsTxt>>,
     last_known: Option<Arc<RobotsTxt>>,
+    observed: Option<Instant>,
     expires: Instant,
     etag: Option<String>,
     modified: Option<String>,
     error: Option<String>,
 }
+
+impl Entry {
+    fn can_evict(&self, now: Instant) -> bool {
+        if self.expires > now {
+            return false;
+        }
+        let Some((observed, policy)) = self.observed.zip(self.last_known.as_deref()) else {
+            return true;
+        };
+        Duration::try_from_secs_f64(policy.max_delay)
+            .ok()
+            .and_then(|delay| observed.checked_add(delay))
+            .is_some_and(|ready| ready <= now)
+    }
+}
+
+struct PolicySnapshot {
+    robots: Arc<RobotsTxt>,
+    observed: Option<Instant>,
+}
+
 type Cell = Arc<Mutex<Option<Entry>>>;
+
+#[derive(Default)]
+struct OriginCache {
+    entries: HashMap<String, Cell>,
+    evicted_verified_policy: bool,
+}
+
+impl OriginCache {
+    fn admit(&mut self, key: &str) -> Result<Cell, CrawlError> {
+        if let Some(cell) = self.entries.get(key) {
+            return Ok(Arc::clone(cell));
+        }
+        if self.entries.len() == MAX_ORIGINS_PER_SCOPE {
+            let now = Instant::now();
+            let victim = self
+                .entries
+                .iter()
+                .filter_map(|(origin, cell)| {
+                    if Arc::strong_count(cell) != 1 {
+                        return None;
+                    }
+                    let stored = cell.try_lock().ok()?;
+                    let entry = stored.as_ref();
+                    entry.is_none_or(|entry| entry.can_evict(now)).then(|| {
+                        (
+                            origin,
+                            entry.is_some_and(|entry| entry.last_known.is_some()),
+                        )
+                    })
+                })
+                .min_by_key(|(_, verified)| *verified);
+            let Some((victim, verified_policy)) = victim else {
+                return Err(CrawlError::RobotsUnavailable(
+                    "robots cache at capacity".into(),
+                ));
+            };
+            let victim = victim.clone();
+            self.entries.remove(&victim);
+            self.evicted_verified_policy |= verified_policy;
+        }
+        let cell = Arc::new(Mutex::new(None));
+        self.entries.insert(key.into(), Arc::clone(&cell));
+        Ok(cell)
+    }
+}
+
 pub struct RobotsCache {
     coordinator: Arc<crawl4rs_core::HostPace>,
     approved_sources: Option<Arc<crawl4rs_core::ApprovedSources>>,
     fetcher: Arc<dyn Fetcher>,
     ua: String,
-    cache: Mutex<HashMap<String, Cell>>,
+    cache: Mutex<OriginCache>,
+    public_cache: Mutex<OriginCache>,
     tdm: tdm::Cache,
-    last: Mutex<HashMap<String, Instant>>,
 }
 fn robots_deadline_error(stage: &str, retry_cause: Option<&str>) -> CrawlError {
     if stage == "publisher_admission" {
@@ -294,9 +371,9 @@ impl RobotsCache {
             approved_sources: None,
             fetcher,
             ua: ua.into(),
-            cache: Mutex::new(HashMap::new()),
+            cache: Mutex::new(OriginCache::default()),
+            public_cache: Mutex::new(OriginCache::default()),
             tdm: tdm::Cache::default(),
-            last: Mutex::new(HashMap::new()),
         }
     }
     pub fn with_coordinator(mut self, coordinator: Arc<crawl4rs_core::HostPace>) -> Self {
@@ -344,20 +421,37 @@ impl RobotsCache {
     async fn load(&self, key: &str) -> Result<Arc<RobotsTxt>, CrawlError> {
         self.load_public(key, false).await
     }
+
+    fn cache_for(&self, public_only: bool) -> &Mutex<OriginCache> {
+        if public_only || self.approved_sources.is_some() {
+            &self.public_cache
+        } else {
+            &self.cache
+        }
+    }
+
     async fn load_public(
         &self,
         key: &str,
         public_only: bool,
     ) -> Result<Arc<RobotsTxt>, CrawlError> {
+        self.load_snapshot(key, public_only)
+            .await
+            .map(|snapshot| snapshot.robots)
+    }
+
+    async fn load_snapshot(
+        &self,
+        key: &str,
+        public_only: bool,
+    ) -> Result<PolicySnapshot, CrawlError> {
         let lookup = crawl4rs_core::latency::Phase::start("robots_cache_lookup");
         if let Some(sources) = &self.approved_sources {
             sources.validate_policy_origin(key)?;
         }
-        let cell = {
-            let mut map = self.cache.lock().await;
-            map.entry(key.into())
-                .or_insert_with(|| Arc::new(Mutex::new(None)))
-                .clone()
+        let (cell, evicted_verified_policy) = {
+            let mut cache = self.cache_for(public_only).lock().await;
+            (cache.admit(key)?, cache.evicted_verified_policy)
         };
         // Cancellation drops this lock; no abandoned Pending marker can strand waiters.
         let mut entry = cell.lock().await;
@@ -366,6 +460,10 @@ impl RobotsCache {
             return e
                 .robots
                 .clone()
+                .map(|robots| PolicySnapshot {
+                    robots,
+                    observed: e.observed,
+                })
                 .ok_or_else(|| CrawlError::RobotsUnavailable(e.error.clone().unwrap_or_default()));
         }
         lookup.complete_as("robots_cache_miss", true);
@@ -459,14 +557,10 @@ impl RobotsCache {
                 } else {
                     page.status
                 };
-                self.coordinator.robots_response(
-                    &url,
-                    restriction_status,
-                    &page.headers,
-                    &page.body,
-                );
                 stage = "regional_policy_update";
-                self.coordinator.defer_regional(&url).await?;
+                self.coordinator
+                    .robots_response_and_defer(&url, restriction_status, &page.headers, &page.body)
+                    .await?;
                 if let Some(reason) =
                     access_restriction_reason(restriction_status, &page.headers, &page.body)
                 {
@@ -578,11 +672,19 @@ impl RobotsCache {
                 tracing::info!(reason, "robots verification failed");
                 let msg = format!("{key}/robots.txt: {e} (attempts={attempts}, redirects={hop})");
                 let last_known = entry.as_ref().and_then(|cached| cached.last_known.clone());
-                let fallback = use_fallback.then(|| last_known.clone().unwrap_or_default());
+                let fallback = if use_fallback {
+                    last_known
+                        .clone()
+                        .or_else(|| (!evicted_verified_policy).then(Arc::default))
+                } else {
+                    None
+                };
                 let previous = entry.take();
+                let observed = previous.as_ref().and_then(|cached| cached.observed);
                 *entry = Some(Entry {
                     robots: fallback.clone(),
                     last_known,
+                    observed,
                     expires: Instant::now() + negative_ttl,
                     etag: previous.as_ref().and_then(|cached| cached.etag.clone()),
                     modified: previous.and_then(|cached| cached.modified),
@@ -593,7 +695,7 @@ impl RobotsCache {
                         reason,
                         "using cached or default robots policy after acquisition failure"
                     );
-                    return Ok(robots);
+                    return Ok(PolicySnapshot { robots, observed });
                 }
                 return Err(CrawlError::RobotsUnavailable(msg));
             }
@@ -657,26 +759,36 @@ impl RobotsCache {
         let revalidated = page.status == 304 && hop == 0 && !headers.is_empty();
         if complete && (temporary_server_error || (no_file && !usable_rules && !revalidated)) {
             let previous = entry.take();
+            let observed = previous.as_ref().and_then(|cached| cached.observed);
             let retain_validators = !usable_rules;
             let last_known = parsed
                 .filter(|_| usable_rules)
                 .or_else(|| previous.as_ref()?.last_known.clone());
             let previous = previous.filter(|_| retain_validators);
-            let robots = last_known.clone().unwrap_or_default();
-            tracing::info!(
-                status = page.status,
-                "using available rules or default for unavailable robots file"
-            );
+            let robots = last_known
+                .clone()
+                .or_else(|| (!evicted_verified_policy).then(Arc::default));
+            if robots.is_some() {
+                tracing::info!(
+                    status = page.status,
+                    "using available rules or default for unavailable robots file"
+                );
+            }
             *entry = Some(Entry {
-                robots: Some(robots.clone()),
+                robots: robots.clone(),
                 last_known,
+                observed,
                 expires: Instant::now()
                     + Duration::from_secs(if temporary_server_error { 5 } else { 60 }),
                 etag: previous.as_ref().and_then(|cached| cached.etag.clone()),
                 modified: previous.and_then(|cached| cached.modified),
-                error: None,
+                error: robots
+                    .is_none()
+                    .then(|| EVICTED_POLICY_UNAVAILABLE.to_owned()),
             });
-            return Ok(robots);
+            return robots
+                .map(|robots| PolicySnapshot { robots, observed })
+                .ok_or_else(|| CrawlError::RobotsUnavailable(EVICTED_POLICY_UNAVAILABLE.into()));
         }
         let robots = if page.status == 304 {
             revalidated
@@ -715,6 +827,7 @@ impl RobotsCache {
                 last_known: previous
                     .as_ref()
                     .and_then(|cached| cached.last_known.clone()),
+                observed: previous.as_ref().and_then(|cached| cached.observed),
                 expires: Instant::now() + Duration::from_secs(60),
                 etag: previous.as_ref().and_then(|cached| cached.etag.clone()),
                 modified: previous.and_then(|cached| cached.modified),
@@ -722,19 +835,17 @@ impl RobotsCache {
             });
             return Err(CrawlError::RobotsUnavailable(msg));
         };
-        self.last
-            .lock()
-            .await
-            .insert(key.to_owned(), Instant::now());
         let old = if page.status == 304 {
             entry.clone()
         } else {
             None
         };
+        let observed = Instant::now();
         *entry = Some(Entry {
             robots: Some(robots.clone()),
             last_known: Some(robots.clone()),
-            expires: Instant::now() + Duration::from_secs(3600),
+            observed: Some(observed),
+            expires: observed + Duration::from_secs(3600),
             etag: (hop == 0)
                 .then(|| {
                     page.header("etag")
@@ -751,9 +862,21 @@ impl RobotsCache {
                 .flatten(),
             error: None,
         });
-        Ok(robots)
+        Ok(PolicySnapshot {
+            robots,
+            observed: Some(observed),
+        })
     }
 }
+fn allows_url(robots: &RobotsTxt, url: &Url, ua: &str) -> bool {
+    let mut path = url.path().to_owned();
+    if let Some(query) = url.query() {
+        path.push('?');
+        path.push_str(query);
+    }
+    robots.allowed(ua, &path)
+}
+
 #[async_trait]
 impl RobotsPolicy for RobotsCache {
     async fn tdm_reserved(
@@ -780,14 +903,7 @@ impl RobotsPolicy for RobotsCache {
             .clone())
     }
     async fn allowed(&self, url: &str, ua: &str) -> Result<bool, CrawlError> {
-        let parsed = Url::parse(url).map_err(|e| CrawlError::InvalidUrl(e.to_string()))?;
-        let robots = self.load(&origin(url)?).await?;
-        let mut path = parsed.path().to_string();
-        if let Some(q) = parsed.query() {
-            path.push('?');
-            path.push_str(q)
-        }
-        Ok(robots.allowed(ua, &path))
+        self.allowed_public(url, ua, false).await
     }
     async fn allowed_public(
         &self,
@@ -797,12 +913,34 @@ impl RobotsPolicy for RobotsCache {
     ) -> Result<bool, CrawlError> {
         let parsed = Url::parse(url).map_err(|e| CrawlError::InvalidUrl(e.to_string()))?;
         let robots = self.load_public(&origin(url)?, public_only).await?;
-        let mut path = parsed.path().to_string();
-        if let Some(q) = parsed.query() {
-            path.push('?');
-            path.push_str(q)
+        Ok(allows_url(&robots, &parsed, ua))
+    }
+    async fn access(
+        &self,
+        url: &str,
+        ua: &str,
+        public_only: bool,
+        local_pacing: bool,
+    ) -> Result<Option<RobotsAccess>, CrawlError> {
+        let parsed = Url::parse(url).map_err(|e| CrawlError::InvalidUrl(e.to_string()))?;
+        let snapshot = self.load_snapshot(&origin(url)?, public_only).await?;
+        if !allows_url(&snapshot.robots, &parsed, ua) {
+            return Ok(None);
         }
-        Ok(robots.allowed(ua, &path))
+        let min_interval =
+            Duration::try_from_secs_f64(snapshot.robots.delay_secs(ua)).map_err(|_| {
+                CrawlError::PolicyDenied("publisher interval exceeds supported duration".into())
+            })?;
+        let ready_at = if local_pacing && let Some(observed) = snapshot.observed {
+            observed.checked_add(min_interval)
+        } else {
+            Some(Instant::now())
+        };
+        Ok(Some(RobotsAccess {
+            signals: snapshot.robots.signals(ua),
+            min_interval,
+            ready_at,
+        }))
     }
     async fn signals_public(
         &self,
@@ -819,10 +957,19 @@ impl RobotsPolicy for RobotsCache {
         Ok(self.load(&origin(url)?).await?.signals(ua))
     }
     async fn min_interval(&self, url: &str, ua: &str) -> Duration {
+        self.min_interval_public(url, ua, false).await
+    }
+    async fn min_interval_public(&self, url: &str, ua: &str, public_only: bool) -> Duration {
         let Ok(key) = origin(url) else {
             return Duration::ZERO;
         };
-        let cell = self.cache.lock().await.get(&key).cloned();
+        let cell = self
+            .cache_for(public_only)
+            .lock()
+            .await
+            .entries
+            .get(&key)
+            .cloned();
         let Some(cell) = cell else {
             return Duration::ZERO;
         };
@@ -833,31 +980,37 @@ impl RobotsPolicy for RobotsCache {
         Duration::try_from_secs_f64(robots.delay_secs(ua)).unwrap_or(Duration::MAX)
     }
     async fn pace(&self, url: &str, ua: &str) -> Duration {
+        self.pace_public(url, ua, false).await
+    }
+    async fn pace_public(&self, url: &str, ua: &str, public_only: bool) -> Duration {
         let Ok(key) = origin(url) else {
             return Duration::ZERO;
         };
-        let cell = {
-            let map = self.cache.lock().await;
-            map.get(&key).cloned()
-        };
+        let cell = self
+            .cache_for(public_only)
+            .lock()
+            .await
+            .entries
+            .get(&key)
+            .cloned();
         let Some(cell) = cell else {
             return Duration::ZERO;
         };
         let entry = cell.lock().await;
-        let Some(robots) = entry.as_ref().and_then(|e| e.robots.as_ref()) else {
+        let Some(entry) = entry.as_ref() else {
+            return Duration::ZERO;
+        };
+        let Some(robots) = &entry.robots else {
             return Duration::ZERO;
         };
         let Ok(delay) = Duration::try_from_secs_f64(robots.delay_secs(ua)) else {
             return Duration::MAX;
         };
-        let last = self.last.lock().await;
-        let now = Instant::now();
-        match last.get(&key) {
-            Some(at) => at
-                .checked_add(delay)
-                .map_or(Duration::MAX, |ready| ready.saturating_duration_since(now)),
-            None => Duration::ZERO,
-        }
+        entry.observed.map_or(Duration::ZERO, |observed| {
+            observed.checked_add(delay).map_or(Duration::MAX, |ready| {
+                ready.saturating_duration_since(Instant::now())
+            })
+        })
     }
 }
 
@@ -866,6 +1019,105 @@ mod tests {
     use super::*;
     use crawl4rs_core::FetchedPage;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn full_robots_cache_preserves_fresh_in_use_and_paced_entries() {
+        let mut cache = OriginCache::default();
+        let now = Instant::now();
+        let policy = Arc::new(parse_robots("User-agent: *\nDisallow: /private\n"));
+        let fresh = Entry {
+            robots: Some(Arc::clone(&policy)),
+            last_known: Some(policy),
+            observed: Some(now),
+            expires: now + Duration::from_secs(60),
+            etag: None,
+            modified: None,
+            error: None,
+        };
+        for index in 0..MAX_ORIGINS_PER_SCOPE - 2 {
+            let cell = cache.admit(&format!("https://origin{index}.test")).unwrap();
+            *cell.try_lock().unwrap() = Some(fresh.clone());
+        }
+        let delayed = Arc::new(parse_robots("User-agent: *\nCrawl-delay: 30\n"));
+        *cache
+            .admit("https://paced.test")
+            .unwrap()
+            .try_lock()
+            .unwrap() = Some(Entry {
+            robots: Some(Arc::clone(&delayed)),
+            last_known: Some(delayed),
+            expires: now,
+            ..fresh.clone()
+        });
+        let pinned = cache.admit("https://pinned.test").unwrap();
+        *pinned.try_lock().unwrap() = Some(Entry {
+            expires: now,
+            ..fresh
+        });
+
+        assert!(matches!(
+            cache.admit("https://new.test"),
+            Err(CrawlError::RobotsUnavailable(_))
+        ));
+        assert_eq!(cache.entries.len(), MAX_ORIGINS_PER_SCOPE);
+        assert!(!cache.evicted_verified_policy);
+        drop(pinned);
+        assert!(cache.admit("https://new.test").is_ok());
+        assert_eq!(cache.entries.len(), MAX_ORIGINS_PER_SCOPE);
+        assert!(cache.entries.contains_key("https://paced.test"));
+        assert!(!cache.entries.contains_key("https://pinned.test"));
+        assert!(cache.evicted_verified_policy);
+    }
+
+    #[tokio::test]
+    async fn after_eviction_missing_or_unreachable_rules_do_not_grant_permission() {
+        struct Responses(AtomicUsize);
+
+        #[async_trait]
+        impl Fetcher for Responses {
+            async fn fetch(&self, request: FetchRequest) -> Result<FetchedPage, CrawlError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                if request.url.contains("unreachable.test") {
+                    return Err(CrawlError::Io(std::io::ErrorKind::ConnectionRefused.into()));
+                }
+                let status = if request.url.contains("empty.test") {
+                    200
+                } else {
+                    404
+                };
+                Ok(FetchedPage {
+                    status,
+                    ..Default::default()
+                })
+            }
+        }
+
+        let responses = Arc::new(Responses(AtomicUsize::new(0)));
+        let cache = RobotsCache::new(responses.clone(), "oxcrawl/1");
+        cache.public_cache.lock().await.evicted_verified_policy = true;
+        for url in [
+            "https://missing.test/private",
+            "https://unreachable.test/private",
+        ] {
+            assert!(matches!(
+                cache.allowed_public(url, "oxcrawl/1", true).await,
+                Err(CrawlError::RobotsUnavailable(_))
+            ));
+        }
+        assert!(
+            cache
+                .allowed_public("https://empty.test/", "oxcrawl/1", true)
+                .await
+                .unwrap()
+        );
+        assert!(
+            cache
+                .allowed("https://missing.test/", "oxcrawl/1")
+                .await
+                .unwrap()
+        );
+        assert_eq!(responses.0.load(Ordering::SeqCst), 5);
+    }
     #[test]
     fn combined_groups_preserve_cloudflare_and_publisher_rules() {
         let r = parse_robots(
@@ -959,6 +1211,7 @@ mod tests {
         let entry = Entry {
             robots: Some(robots.clone()),
             last_known: Some(robots),
+            observed: Some(observed),
             expires: observed + Duration::from_secs(60),
             etag: None,
             modified: None,
@@ -968,13 +1221,60 @@ mod tests {
             .cache
             .lock()
             .await
+            .entries
             .insert(key.into(), Arc::new(Mutex::new(Some(entry))));
-        cache.last.lock().await.insert(key.into(), observed);
         for _ in 0..3 {
             let wait = cache.pace(key, "oxcrawl/1").await;
             assert!(wait > Duration::from_secs(29) && wait <= Duration::from_secs(30));
         }
-        assert_eq!(cache.last.lock().await.get(key), Some(&observed));
+        let cell = cache.cache.lock().await.entries[key].clone();
+        assert_eq!(cell.lock().await.as_ref().unwrap().observed, Some(observed));
+    }
+
+    #[tokio::test]
+    async fn public_robots_policy_and_spacing_use_the_public_cache_entry() {
+        struct ScopedFetch(AtomicUsize);
+
+        #[async_trait]
+        impl Fetcher for ScopedFetch {
+            async fn fetch(&self, request: FetchRequest) -> Result<FetchedPage, CrawlError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                let body = if request.public_only {
+                    "User-agent: *\nDisallow: /private\nCrawl-delay: 30\n"
+                } else {
+                    "User-agent: *\nAllow: /\nCrawl-delay: 1\n"
+                };
+                Ok(FetchedPage {
+                    status: 200,
+                    body: body.as_bytes().to_vec(),
+                    ..Default::default()
+                })
+            }
+        }
+
+        let fetcher = Arc::new(ScopedFetch(AtomicUsize::new(0)));
+        let cache = RobotsCache::new(fetcher.clone(), "oxcrawl/1");
+        let (url, ua) = ("https://example.com/private", "oxcrawl/1");
+        assert!(cache.allowed(url, ua).await.unwrap());
+        assert!(!cache.allowed_public(url, ua, true).await.unwrap());
+        assert!(cache.allowed(url, ua).await.unwrap());
+        assert!(!cache.allowed_public(url, ua, true).await.unwrap());
+        assert_eq!(fetcher.0.load(Ordering::SeqCst), 2);
+        assert_eq!(cache.min_interval(url, ua).await, Duration::from_secs(1));
+        assert_eq!(
+            cache.min_interval_public(url, ua, true).await,
+            Duration::from_secs(30)
+        );
+        assert!(cache.pace_public(url, ua, true).await > Duration::from_secs(28));
+        assert!(cache.access(url, ua, true, true).await.unwrap().is_none());
+        let access = cache
+            .access("https://example.com/allowed", ua, true, true)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(access.min_interval, Duration::from_secs(30));
+        assert!(access.ready_at.unwrap() > Instant::now() + Duration::from_secs(28));
+        assert_eq!(fetcher.0.load(Ordering::SeqCst), 2);
     }
     #[tokio::test]
     async fn approved_robots_probe_does_not_follow_an_unapproved_origin() {
@@ -1171,6 +1471,7 @@ mod tests {
                 .cache
                 .lock()
                 .await
+                .entries
                 .get("https://example.com")
                 .unwrap()
                 .clone();
@@ -1304,7 +1605,7 @@ mod tests {
                 .await
                 .unwrap()
         );
-        let cell = r.cache.lock().await["https://example.com"].clone();
+        let cell = r.cache.lock().await.entries["https://example.com"].clone();
         let error = cell.lock().await.as_ref().unwrap().error.clone().unwrap();
         assert!(error.contains("10s total budget"), "{error}");
         assert!(error.contains("stage=fetch"), "{error}");
@@ -1410,7 +1711,7 @@ mod tests {
                 "{status}"
             );
 
-            let cell = robots.cache.lock().await["https://example.com"].clone();
+            let cell = robots.cache.lock().await.entries["https://example.com"].clone();
             {
                 let mut entry = cell.lock().await;
                 let cached = entry.as_mut().unwrap();
@@ -1541,6 +1842,7 @@ mod tests {
             .cache
             .lock()
             .await
+            .entries
             .get("https://example.com")
             .unwrap()
             .clone();
@@ -1644,6 +1946,7 @@ mod tests {
             .cache
             .lock()
             .await
+            .entries
             .get("https://example.com")
             .unwrap()
             .clone();

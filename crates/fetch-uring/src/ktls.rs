@@ -4,7 +4,9 @@
 //! `CRAWL4RS_KTLS=1`. A failed offload leaves the rustls connection in place.
 
 use std::io;
-use std::os::fd::RawFd;
+use std::os::fd::{AsRawFd, RawFd};
+
+use socket2::{Domain, Socket, Type};
 
 pub const SOL_TLS: i32 = 282;
 pub const TLS_TX: i32 = 1;
@@ -36,13 +38,12 @@ pub struct Aes128GcmMaterial {
 }
 
 pub fn probe() -> bool {
-    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
-    if fd < 0 {
+    let Ok(socket) = Socket::new(Domain::IPV4, Type::STREAM, None) else {
         return false;
-    }
-    let rc = unsafe { libc::setsockopt(fd, SOL_TLS, TLS_TX, std::ptr::null(), 0) };
+    };
+    // SAFETY: The live socket receives a zero-length option without a buffer.
+    let rc = unsafe { libc::setsockopt(socket.as_raw_fd(), SOL_TLS, TLS_TX, std::ptr::null(), 0) };
     let err = io::Error::last_os_error();
-    unsafe { libc::close(fd) };
     if rc == 0 {
         return true;
     }
@@ -151,6 +152,7 @@ fn offload_aes256_gcm(
         salt,
         rec_seq: seq.to_be_bytes(),
     };
+    // SAFETY: setsockopt copies the initialized kernel ABI struct before returning.
     let rc = unsafe {
         libc::setsockopt(
             fd,
@@ -180,6 +182,7 @@ pub fn offload_aes128_gcm(fd: RawFd, dir: i32, material: &Aes128GcmMaterial) -> 
         salt: material.salt,
         rec_seq: seq,
     };
+    // SAFETY: setsockopt copies the initialized kernel ABI struct before returning.
     let rc = unsafe {
         libc::setsockopt(
             fd,
@@ -207,18 +210,16 @@ mod tests {
 
     #[test]
     fn dummy_offload_reports_kernel_tls_support() {
-        let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
-        if fd < 0 {
+        let Ok(socket) = Socket::new(Domain::IPV4, Type::STREAM, None) else {
             return;
-        }
+        };
         let material = Aes128GcmMaterial {
             key: [1; 16],
             salt: [2; 4],
             iv: [3; 8],
             seq: 1,
         };
-        let err = offload_aes128_gcm(fd, TLS_TX, &material).unwrap_err();
-        unsafe { libc::close(fd) };
+        let err = offload_aes128_gcm(socket.as_raw_fd(), TLS_TX, &material).unwrap_err();
         if probe() {
             assert_ne!(err.raw_os_error(), Some(libc::ENOPROTOOPT));
         }

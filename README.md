@@ -2,6 +2,8 @@
 
 Rust crawling and task execution engine for oxcrawl. Core prioritizes io_uring for direct network and filesystem I/O.
 
+A local build, worker capability probe, and the checks used in CI are documented in the [contributor guide](CONTRIBUTING.md).
+
 ## Architecture
 
 图依据当前仓库代码和部署配置。区域拓扑表示受支持的部署形态，生产启用状态由实际发布记录和探针确认。

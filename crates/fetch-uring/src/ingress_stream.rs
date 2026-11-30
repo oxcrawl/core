@@ -64,6 +64,7 @@ impl Control {
         // Eventfd carries only a scheduler notification. It never carries payload.
         let signal = 1u64.to_ne_bytes();
         loop {
+            // SAFETY: The eventfd and its eight-byte input live through the call.
             if unsafe { libc::write(self.event.as_raw_fd(), signal.as_ptr().cast(), signal.len()) }
                 >= 0
             {
@@ -100,11 +101,13 @@ impl RingStreamIngress {
             .local_addr()?
             .as_socket()
             .ok_or_else(|| io::Error::other("HTTP ingress listener is not an IP socket"))?;
+        // SAFETY: eventfd takes an initial counter and scalar flags.
         let event = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
         if event < 0 {
             return Err(io::Error::last_os_error());
         }
         let control = Arc::new(Control {
+            // SAFETY: On success eventfd returned a new, unowned descriptor.
             event: unsafe { OwnedFd::from_raw_fd(event) },
             mode: AtomicU8::new(OPEN),
         });
@@ -196,6 +199,8 @@ struct Reactor {
 }
 
 fn push(ring: &mut IoUring, entry: squeue::Entry, id: u64) {
+    // SAFETY: The reactor owns the buffers and timeout used by these SQEs
+    // until their target and linked timeout completions have been drained.
     // Each connection has at most five SQEs plus four reactor-wide operations.
     if unsafe { ring.submission().push(&entry.user_data(id)) }.is_err() {
         std::process::abort();
@@ -320,6 +325,7 @@ impl Reactor {
             }
             return;
         }
+        // SAFETY: The successful Accept CQE returned a new, unowned descriptor.
         let fd = unsafe { OwnedFd::from_raw_fd(result) };
         if self.control.mode.load(Ordering::Acquire) != OPEN {
             return;
@@ -347,6 +353,7 @@ impl Reactor {
         // Consume only the eventfd counter. A subsequent notification re-arms POLLIN.
         let mut signal = [0u8; 8];
         loop {
+            // SAFETY: The eventfd and its writable eight-byte output live through the call.
             if unsafe {
                 libc::read(
                     self.control.event.as_raw_fd(),

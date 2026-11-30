@@ -1,3 +1,14 @@
+pub(super) fn avx2_available() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::is_x86_feature_detected!("avx2")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Isa {
     Scalar,
@@ -17,7 +28,7 @@ pub fn isa() -> Isa {
         if std::is_x86_feature_detected!("avx512f") {
             return Isa::Avx512;
         }
-        if std::is_x86_feature_detected!("avx2") {
+        if avx2_available() {
             return Isa::Avx2;
         }
     }
@@ -29,7 +40,7 @@ pub fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
     #[cfg(target_arch = "x86_64")]
     {
         if n >= 8 && std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
-            // SAFETY: AVX2 and FMA were just detected.
+            // SAFETY: AVX2 and FMA were detected and n fits in both slices.
             return unsafe { dot_f32_avx2(a, b, n) };
         }
     }
@@ -47,6 +58,8 @@ fn dot_f32_scalar(a: &[f32], b: &[f32], n: usize) -> f32 {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn dot_f32_avx2(a: &[f32], b: &[f32], n: usize) -> f32 {
+    // SAFETY: The caller bounds n by both lengths. Each load covers eight
+    // elements within that range, and tmp provides space for all eight outputs.
     unsafe {
         use std::arch::x86_64::*;
         let mut acc = _mm256_setzero_ps();
@@ -70,7 +83,11 @@ unsafe fn dot_f32_avx2(a: &[f32], b: &[f32], n: usize) -> f32 {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-pub unsafe fn find_header_end_avx2(buf: &[u8]) -> Option<usize> {
+/// # Safety
+/// The executing CPU must support AVX2.
+pub(super) unsafe fn find_header_end_avx2(buf: &[u8]) -> Option<usize> {
+    // SAFETY: The caller checks AVX2. Each vector load is unaligned and the
+    // loop admits it only when the full 32 bytes are inside buf.
     unsafe {
         use std::arch::x86_64::*;
         let cr = _mm256_set1_epi8(b'\r' as i8);
@@ -99,13 +116,17 @@ pub unsafe fn find_header_end_avx2(buf: &[u8]) -> Option<usize> {
 }
 
 #[cfg(not(target_arch = "x86_64"))]
-pub unsafe fn find_header_end_avx2(buf: &[u8]) -> Option<usize> {
+pub(super) unsafe fn find_header_end_avx2(buf: &[u8]) -> Option<usize> {
     memchr::memmem::find(buf, b"\r\n\r\n")
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-pub unsafe fn find_lt_avx2(buf: &[u8]) -> Vec<usize> {
+/// # Safety
+/// The executing CPU must support AVX2.
+pub(super) unsafe fn find_lt_avx2(buf: &[u8]) -> Vec<usize> {
+    // SAFETY: The caller checks AVX2. Each vector load is unaligned and the
+    // loop admits it only when the full 32 bytes are inside buf.
     unsafe {
         use std::arch::x86_64::*;
         let needle = _mm256_set1_epi8(b'<' as i8);
@@ -132,6 +153,6 @@ pub unsafe fn find_lt_avx2(buf: &[u8]) -> Vec<usize> {
 }
 
 #[cfg(not(target_arch = "x86_64"))]
-pub unsafe fn find_lt_avx2(buf: &[u8]) -> Vec<usize> {
+pub(super) unsafe fn find_lt_avx2(buf: &[u8]) -> Vec<usize> {
     crate::find_lt_scalar(buf)
 }

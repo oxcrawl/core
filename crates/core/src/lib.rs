@@ -25,9 +25,9 @@ pub use text::*;
 
 pub use config::*;
 pub use content::{
-    apply_schema, cache_is_fresh, change_key, change_wants, check_actions, discovery_url_key,
-    document_markdown, json_diff, json_media_format, line_diff, origin_of, passages, path_allowed,
-    pdf_text, preview_crawl, similar_key, sniff_document,
+    PathFilter, apply_schema, cache_is_fresh, change_key, change_wants, check_actions,
+    discovery_url_key, document_markdown, json_diff, json_media_format, line_diff, origin_of,
+    passages, path_allowed, pdf_text, preview_crawl, similar_key, sniff_document,
 };
 pub use cpu::{initialize as initialize_cpu, run as run_cpu, try_run as try_run_cpu};
 pub use error::{CrawlError, FailureCode, RetryClass};
@@ -221,9 +221,11 @@ mod tests {
     #[tokio::test]
     async fn http_mode_does_not_launch_the_browser_for_a_short_page() {
         let pipeline = pipeline(200, "hi", vec![]);
-        let mut cfg = CrawlerRunConfig::default();
-        cfg.fetch_mode = FetchMode::Http;
-        cfg.cache_mode = CacheMode::Bypass;
+        let cfg = CrawlerRunConfig {
+            fetch_mode: FetchMode::Http,
+            cache_mode: CacheMode::Bypass,
+            ..Default::default()
+        };
         let result = pipeline.arun("https://example.com/short", &cfg).await;
         assert_eq!(result.markdown.raw, "hi");
     }
@@ -246,9 +248,11 @@ mod tests {
             body: b"<html><body>browser page</body></html>".to_vec(),
             headers: vec![],
         });
-        let mut cfg = CrawlerRunConfig::default();
-        cfg.cache_mode = CacheMode::Bypass;
-        cfg.max_retries = 3;
+        let cfg = CrawlerRunConfig {
+            cache_mode: CacheMode::Bypass,
+            max_retries: 3,
+            ..Default::default()
+        };
         let result = pipeline.arun("https://example.com/blocked", &cfg).await;
 
         assert!(!result.success);
@@ -267,9 +271,11 @@ mod tests {
             rss,
             vec![("content-type".into(), "application/rss+xml".into())],
         );
-        let mut cfg = CrawlerRunConfig::default();
-        cfg.cache_mode = CacheMode::Bypass;
-        cfg.fetch_mode = FetchMode::Http;
+        let cfg = CrawlerRunConfig {
+            cache_mode: CacheMode::Bypass,
+            fetch_mode: FetchMode::Http,
+            ..Default::default()
+        };
         let result = pipeline.arun("https://example.com/feed", &cfg).await;
 
         assert!(result.success, "{}", result.error_message);
@@ -294,9 +300,11 @@ mod tests {
             headers: vec![("content-type".into(), "application/rss+xml".into())],
         });
         pipeline.robots = std::sync::Arc::new(DenyRobots);
-        let mut cfg = CrawlerRunConfig::default();
-        cfg.cache_mode = CacheMode::Bypass;
-        cfg.check_robots_txt = true;
+        let cfg = CrawlerRunConfig {
+            cache_mode: CacheMode::Bypass,
+            check_robots_txt: true,
+            ..Default::default()
+        };
         let result = pipeline.arun("https://example.com/feed", &cfg).await;
 
         assert!(!result.success);
@@ -331,7 +339,8 @@ mod tests {
                 Ok(())
             }
         }
-        struct Robots;
+        #[derive(Default)]
+        struct Robots(AtomicUsize);
         #[async_trait]
         impl RobotsPolicy for Robots {
             async fn allowed(&self, _: &str, _: &str) -> Result<bool, CrawlError> {
@@ -341,6 +350,11 @@ mod tests {
                 panic!("regional wire admission owns publisher spacing")
             }
             async fn min_interval(&self, _: &str, _: &str) -> Duration {
+                assert_eq!(
+                    self.0.fetch_add(1, Ordering::Relaxed),
+                    0,
+                    "wire admission should reuse the snapshot interval"
+                );
                 Duration::from_secs(3)
             }
         }
@@ -351,7 +365,7 @@ mod tests {
             (Some(0.25), true, 6),
         ] {
             let mut p = pipeline(200, "", vec![]);
-            p.robots = Arc::new(Robots);
+            p.robots = Arc::new(Robots::default());
             if approved {
                 let manifest = r#"{
                     "https://93.184.215.14/feed":{"review":"public-feed","min_interval_ms":2000,"fields":{"count":"number"}},
@@ -371,7 +385,13 @@ mod tests {
             let url = "https://93.184.215.14/feed";
             let http = policy.0.before(url).await.unwrap();
             assert_eq!(http.min_spacing, Duration::from_secs(seconds));
-            policy.0.acquire_origin(url).await.unwrap();
+            policy.0.acquire_origin_for_lease(url, &http).await.unwrap();
+            let error = policy
+                .0
+                .acquire_origin_for_lease("https://example.org/", &http)
+                .await
+                .unwrap_err();
+            assert_eq!(error.failure_code(), FailureCode::PolicyDenied);
             assert_eq!(budget.0.lock().unwrap().as_slice(), &[http.min_spacing]);
         }
     }
@@ -385,9 +405,11 @@ mod tests {
             vec![],
         );
         pipeline.limiter = std::sync::Arc::new(RecordingLimiter(rates.clone()));
-        let mut cfg = CrawlerRunConfig::default();
-        cfg.cache_mode = CacheMode::Bypass;
-        cfg.host_rps = Some(1.0);
+        let cfg = CrawlerRunConfig {
+            cache_mode: CacheMode::Bypass,
+            host_rps: Some(1.0),
+            ..Default::default()
+        };
         let result = pipeline.arun("https://example.com/", &cfg).await;
 
         assert!(result.success);
@@ -405,9 +427,11 @@ mod tests {
         pipeline.robots = std::sync::Arc::new(AuthorizedRobots);
         let rates = std::sync::Arc::new(Mutex::new(Vec::new()));
         pipeline.limiter = std::sync::Arc::new(RecordingLimiter(rates.clone()));
-        let mut cfg = CrawlerRunConfig::default();
-        cfg.cache_mode = CacheMode::Bypass;
-        cfg.check_robots_txt = true;
+        let cfg = CrawlerRunConfig {
+            cache_mode: CacheMode::Bypass,
+            check_robots_txt: true,
+            ..Default::default()
+        };
         let result = pipeline.arun("https://9to5linux.com/feed", &cfg).await;
 
         assert!(!result.success);
@@ -588,8 +612,10 @@ mod tests {
             "<html><head></head><body><p>Hi</p></body></html>",
             vec![],
         );
-        let mut cfg = CrawlerRunConfig::default();
-        cfg.fetch_mode = FetchMode::Http;
+        let cfg = CrawlerRunConfig {
+            fetch_mode: FetchMode::Http,
+            ..Default::default()
+        };
         let result = p.arun("https://example.com/", &cfg).await;
         assert!(result.success);
         assert!(result.markdown.raw.contains("Hi"));
@@ -617,8 +643,10 @@ mod tests {
         stale.error_message.clear();
         p.cache.store(&stale).await;
 
-        let mut cfg = CrawlerRunConfig::default();
-        cfg.fetch_mode = FetchMode::Auto;
+        let cfg = CrawlerRunConfig {
+            fetch_mode: FetchMode::Auto,
+            ..Default::default()
+        };
         let result = p.arun("https://example.com/", &cfg).await;
         assert!(result.success, "{}", result.error_message);
         assert_ne!(result.cache_status, CacheStatus::Hit);
@@ -633,9 +661,11 @@ mod tests {
     #[tokio::test]
     async fn cache_scopes_do_not_share_pages() {
         let p = pipeline(200, "<html><body><p>Hi</p></body></html>", vec![]);
-        let mut cfg = CrawlerRunConfig::default();
-        cfg.fetch_mode = FetchMode::Http;
-        cfg.cache_scope = "priv:a".into();
+        let mut cfg = CrawlerRunConfig {
+            fetch_mode: FetchMode::Http,
+            cache_scope: "priv:a".into(),
+            ..Default::default()
+        };
         let first = p.arun("https://example.com/scoped", &cfg).await;
         assert_eq!(first.cache_status, CacheStatus::Miss);
         let again = p.arun("https://example.com/scoped", &cfg).await;
@@ -657,9 +687,11 @@ mod tests {
         }
         let mut p = pipeline(200, "x", vec![]);
         p.robots = std::sync::Arc::new(Deny);
-        let mut cfg = CrawlerRunConfig::default();
-        cfg.fetch_mode = FetchMode::Http;
-        cfg.check_robots_txt = true;
+        let cfg = CrawlerRunConfig {
+            fetch_mode: FetchMode::Http,
+            check_robots_txt: true,
+            ..Default::default()
+        };
         let result = p.arun("https://example.com/secret", &cfg).await;
         assert!(!result.success);
         assert_eq!(result.status_code, Some(403));
@@ -678,9 +710,11 @@ mod tests {
         }
         let mut p = pipeline(200, "content must not be fetched", vec![]);
         p.robots = std::sync::Arc::new(Unavailable);
-        let mut cfg = CrawlerRunConfig::default();
-        cfg.fetch_mode = FetchMode::Http;
-        cfg.check_robots_txt = true;
+        let cfg = CrawlerRunConfig {
+            fetch_mode: FetchMode::Http,
+            check_robots_txt: true,
+            ..Default::default()
+        };
         let result = p.arun("https://example.com/feed", &cfg).await;
         assert!(!result.success);
         assert_eq!(result.status_code, Some(503));
@@ -725,9 +759,11 @@ mod tests {
             body: b"<html><body>Just a moment</body></html>".to_vec(),
             hits: hits.clone(),
         });
-        let mut cfg = CrawlerRunConfig::default();
-        cfg.cache_mode = CacheMode::Bypass;
-        cfg.fetch_mode = FetchMode::Http;
+        let cfg = CrawlerRunConfig {
+            cache_mode: CacheMode::Bypass,
+            fetch_mode: FetchMode::Http,
+            ..Default::default()
+        };
 
         let challenged = p.arun("https://example.com/first", &cfg).await;
         assert!(!challenged.success);
@@ -810,9 +846,11 @@ mod tests {
             body: article("rendered article").into_bytes(),
             hits: hits.clone(),
         });
-        let mut cfg = CrawlerRunConfig::default();
-        cfg.fetch_mode = FetchMode::Http;
-        cfg.cache_mode = CacheMode::Disabled;
+        let mut cfg = CrawlerRunConfig {
+            fetch_mode: FetchMode::Http,
+            cache_mode: CacheMode::Disabled,
+            ..Default::default()
+        };
         let result = p.arun("https://example.com/blocked", &cfg).await;
         assert!(!result.success);
         assert!(result.html.is_empty());
@@ -886,9 +924,11 @@ mod tests {
     async fn article_body_does_not_turn_http_errors_into_success() {
         for status in [200u16, 403, 404] {
             let p = pipeline(status, &article("captcha appears in the essay"), vec![]);
-            let mut cfg = CrawlerRunConfig::default();
-            cfg.fetch_mode = FetchMode::Http;
-            cfg.cache_mode = CacheMode::Disabled;
+            let cfg = CrawlerRunConfig {
+                fetch_mode: FetchMode::Http,
+                cache_mode: CacheMode::Disabled,
+                ..Default::default()
+            };
             let result = p.arun("https://example.com/page", &cfg).await;
             assert_eq!(
                 result.success,
@@ -898,9 +938,11 @@ mod tests {
             );
         }
         let empty = pipeline(200, "", vec![]);
-        let mut cfg = CrawlerRunConfig::default();
-        cfg.fetch_mode = FetchMode::Http;
-        cfg.cache_mode = CacheMode::Disabled;
+        let cfg = CrawlerRunConfig {
+            fetch_mode: FetchMode::Http,
+            cache_mode: CacheMode::Disabled,
+            ..Default::default()
+        };
         let result = empty.arun("https://example.com/empty", &cfg).await;
         assert!(!result.success);
     }
@@ -930,10 +972,12 @@ mod tests {
     #[tokio::test]
     async fn raw_url_skips_the_network() {
         let p = pipeline(200, "unused", vec![]);
-        let mut cfg = CrawlerRunConfig::default();
-        cfg.fetch_mode = FetchMode::Http;
-        cfg.cache_mode = CacheMode::Disabled;
-        cfg.word_count_threshold = 0;
+        let cfg = CrawlerRunConfig {
+            fetch_mode: FetchMode::Http,
+            cache_mode: CacheMode::Disabled,
+            word_count_threshold: 0,
+            ..Default::default()
+        };
         let html = "<html><body><h1>Inline</h1><p>from raw</p></body></html>";
         let result = p.arun(&format!("raw://{html}"), &cfg).await;
         assert!(result.success, "{}", result.error_message);
@@ -1008,8 +1052,10 @@ mod tests {
         assert_ne!(a, c);
     }
 
+    type MockPage = (String, u16, Vec<(String, String)>, String);
+
     struct MapFetch {
-        pages: Vec<(String, u16, Vec<(String, String)>, String)>,
+        pages: Vec<MockPage>,
         seen: std::sync::Arc<Mutex<Vec<String>>>,
         hits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         fail_first: bool,
@@ -1026,16 +1072,16 @@ mod tests {
                     std::io::ErrorKind::ConnectionReset,
                 )));
             }
-            if n == 0 {
-                if let Some(status) = self.first_status {
-                    return Ok(FetchedPage {
-                        url: req.url.clone(),
-                        final_url: req.url,
-                        status,
-                        body: b"busy".to_vec(),
-                        ..FetchedPage::default()
-                    });
-                }
+            if n == 0
+                && let Some(status) = self.first_status
+            {
+                return Ok(FetchedPage {
+                    url: req.url.clone(),
+                    final_url: req.url,
+                    status,
+                    body: b"busy".to_vec(),
+                    ..FetchedPage::default()
+                });
             }
             let Some((_, status, headers, body)) =
                 self.pages.iter().find(|(url, ..)| url == &req.url)
@@ -1820,9 +1866,11 @@ mod tests {
             first_status: None,
         };
         let p = map_pipeline(fetch);
-        let mut cfg = CrawlerRunConfig::default();
-        cfg.fetch_mode = FetchMode::Http;
-        cfg.cache_mode = CacheMode::Disabled;
+        let cfg = CrawlerRunConfig {
+            fetch_mode: FetchMode::Http,
+            cache_mode: CacheMode::Disabled,
+            ..Default::default()
+        };
         let result = p.arun("https://blog.ffgan.com/blog/", &cfg).await;
         assert!(result.success, "{}", result.error_message);
         assert_eq!(result.final_url, "https://blog.ffgan.com/");
@@ -1833,10 +1881,12 @@ mod tests {
 
     #[tokio::test]
     async fn page_redirect_budget_allows_five_hops_and_stops_before_the_sixth() {
-        let mut cfg = CrawlerRunConfig::default();
-        cfg.fetch_mode = FetchMode::Http;
-        cfg.cache_mode = CacheMode::Disabled;
-        cfg.max_retries = 0;
+        let cfg = CrawlerRunConfig {
+            fetch_mode: FetchMode::Http,
+            cache_mode: CacheMode::Disabled,
+            max_retries: 0,
+            ..Default::default()
+        };
         for redirects in [5, 6] {
             let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let mut pages: Vec<_> = (0..redirects)
@@ -1921,10 +1971,12 @@ mod tests {
         };
         let mut p = pipeline(200, "unused", vec![]);
         p.http = Arc::new(ResetAtTarget(fetch, Default::default()));
-        let mut cfg = CrawlerRunConfig::default();
-        cfg.fetch_mode = FetchMode::Http;
-        cfg.cache_mode = CacheMode::Disabled;
-        cfg.max_retries = 1;
+        let cfg = CrawlerRunConfig {
+            fetch_mode: FetchMode::Http,
+            cache_mode: CacheMode::Disabled,
+            max_retries: 1,
+            ..Default::default()
+        };
         let result = p.arun("https://example.com/start", &cfg).await;
         assert!(result.success, "{}", result.error_message);
         assert!(result.html.contains("landed with the session"));
@@ -1965,10 +2017,12 @@ mod tests {
             first_status: None,
         };
         let p = map_pipeline(fetch);
-        let mut cfg = CrawlerRunConfig::default();
-        cfg.fetch_mode = FetchMode::Http;
-        cfg.cache_mode = CacheMode::Disabled;
-        cfg.max_retries = 1;
+        let cfg = CrawlerRunConfig {
+            fetch_mode: FetchMode::Http,
+            cache_mode: CacheMode::Disabled,
+            max_retries: 1,
+            ..Default::default()
+        };
         let result = p.arun("https://example.com/flaky", &cfg).await;
         assert!(result.success, "{}", result.error_message);
         assert!(result.html.contains("recovered after reset"));
@@ -1989,7 +2043,8 @@ mod tests {
 
     #[tokio::test]
     async fn failed_page_keeps_typed_transport_or_browser_diagnostics() {
-        let cases: [(FetchMode, fn() -> CrawlError, FailureCode); 5] = [
+        type FailureCase = (FetchMode, fn() -> CrawlError, FailureCode);
+        let cases: [FailureCase; 5] = [
             (
                 FetchMode::Http,
                 || CrawlError::fetch("resolver detail").diagnosed(FailureCode::Dns),
@@ -2129,13 +2184,13 @@ mod tests {
         let ready = std::sync::Arc::new(tokio::sync::Notify::new());
         let mut p = pipeline(200, &article("publisher content"), vec![]);
         p.robots = std::sync::Arc::new(DelayedPolicy(ready.clone()));
-        let gate = std::sync::Arc::new(tokio::sync::Mutex::new(std::time::Instant::now()));
-        p.host_pace
-            .gates
-            .lock()
+        let held = p
+            .host_pace
+            .origin_gate("https://example.com")
             .await
-            .insert("https://example.com".into(), gate.clone());
-        let held = gate.lock_owned().await;
+            .unwrap()
+            .lock_owned()
+            .await;
         let cfg = CrawlerRunConfig {
             fetch_mode: FetchMode::Http,
             page_timeout_ms: 3000,
@@ -2808,9 +2863,11 @@ mod tests {
             body: b"hello".to_vec(),
             headers: Vec::new(),
         });
-        let mut cfg = CrawlerRunConfig::default();
-        cfg.fetch_mode = FetchMode::Http;
-        cfg.cache_mode = CacheMode::Disabled;
+        let cfg = CrawlerRunConfig {
+            fetch_mode: FetchMode::Http,
+            cache_mode: CacheMode::Disabled,
+            ..Default::default()
+        };
         let result = p.arun("https://example.com/thin", &cfg).await;
         assert!(!result.success);
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
@@ -2834,10 +2891,12 @@ mod tests {
             first_status: Some(503),
         };
         let p = map_pipeline(fetch);
-        let mut cfg = CrawlerRunConfig::default();
-        cfg.fetch_mode = FetchMode::Http;
-        cfg.cache_mode = CacheMode::Disabled;
-        cfg.max_retries = 1;
+        let cfg = CrawlerRunConfig {
+            fetch_mode: FetchMode::Http,
+            cache_mode: CacheMode::Disabled,
+            max_retries: 1,
+            ..Default::default()
+        };
         let result = p.arun("https://example.com/busy", &cfg).await;
         assert!(result.success, "{}", result.error_message);
         assert!(result.html.contains("back after the brief outage"));
@@ -2894,9 +2953,11 @@ mod tests {
             body: b"<html><body>Pardon Our Interruption</body></html>".to_vec(),
             hits: hits.clone(),
         });
-        let mut cfg = CrawlerRunConfig::default();
-        cfg.fetch_mode = FetchMode::Auto;
-        cfg.cache_mode = CacheMode::Disabled;
+        let cfg = CrawlerRunConfig {
+            fetch_mode: FetchMode::Auto,
+            cache_mode: CacheMode::Disabled,
+            ..Default::default()
+        };
         let result = p.arun("https://example.com/challenge", &cfg).await;
         assert!(!result.success);
         assert!(result.html.is_empty());
@@ -2905,8 +2966,10 @@ mod tests {
     #[tokio::test]
     async fn conditional_content_requests_are_rejected_without_reusing_body() {
         let mut p = pipeline(200, &article("original article"), vec![]);
-        let mut cfg = CrawlerRunConfig::default();
-        cfg.fetch_mode = FetchMode::Http;
+        let mut cfg = CrawlerRunConfig {
+            fetch_mode: FetchMode::Http,
+            ..Default::default()
+        };
         assert!(p.arun("https://example.com/page", &cfg).await.success);
         p.http = std::sync::Arc::new(FakeFetch {
             status: 304,
@@ -2930,8 +2993,10 @@ mod tests {
         old.success = true;
         old.html = "old forbidden body".into();
         p.cache.store(&old).await;
-        let mut cfg = CrawlerRunConfig::default();
-        cfg.fetch_mode = FetchMode::Http;
+        let cfg = CrawlerRunConfig {
+            fetch_mode: FetchMode::Http,
+            ..Default::default()
+        };
         let fresh = p.arun("https://example.com/page", &cfg).await;
         assert!(!fresh.html.contains("old forbidden body"));
         p.robots = std::sync::Arc::new(DenyRobots);
@@ -3182,6 +3247,73 @@ mod tests {
                 .unwrap_err();
             assert_eq!(error.failure_code(), expected);
             assert_eq!(error.retry_class(), RetryClass::Terminal);
+        }
+    }
+
+    #[tokio::test]
+    async fn network_preflight_reports_config_errors_before_screening_targets() {
+        let pipeline = pipeline(200, "unused", vec![]);
+        let url = "http://127.0.0.1/";
+        let config = CrawlerRunConfig {
+            public_only: true,
+            ..Default::default()
+        };
+        let cases = [
+            (
+                CrawlerRunConfig {
+                    page_timeout_ms: 0,
+                    ..config.clone()
+                },
+                FailureCode::InvalidOptions,
+                "page_timeout_ms",
+            ),
+            (
+                CrawlerRunConfig {
+                    host_rps: Some(f64::NAN),
+                    ..config.clone()
+                },
+                FailureCode::InvalidOptions,
+                "host_rps",
+            ),
+            (
+                CrawlerRunConfig {
+                    host_rps: Some(f64::MIN_POSITIVE),
+                    ..config.clone()
+                },
+                FailureCode::InvalidOptions,
+                "request interval",
+            ),
+            (
+                CrawlerRunConfig {
+                    check_robots_txt: false,
+                    ..config.clone()
+                },
+                FailureCode::PolicyDenied,
+                "check_robots_txt",
+            ),
+            (
+                CrawlerRunConfig {
+                    user_agent: Some("DifferentCrawler".into()),
+                    ..config
+                },
+                FailureCode::PolicyDenied,
+                "stable crawler identity",
+            ),
+        ];
+        for (config, expected, message) in cases {
+            let page = pipeline.arun(url, &config).await;
+            assert_eq!(page.failure_code(), Some(expected));
+            assert!(
+                page.error_message.contains(message),
+                "{}",
+                page.error_message
+            );
+            let error = pipeline
+                .fetch_network(url, &config, None)
+                .await
+                .unwrap_err();
+            assert_eq!(error.failure_code(), expected);
+            assert!(error.to_string().contains(message), "{error}");
         }
     }
 

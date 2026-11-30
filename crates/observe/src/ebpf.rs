@@ -66,6 +66,8 @@ pub fn try_load_probe() -> io::Result<EbpfProbe> {
         log_buf: log.as_mut_ptr() as u64,
         kern_version: 0,
     };
+    // SAFETY: LoadAttr describes live instructions, a NUL-terminated license,
+    // and a writable log buffer. The synchronous syscall consumes them in place.
     let rc = unsafe {
         libc::syscall(
             libc::SYS_bpf,
@@ -85,6 +87,7 @@ pub fn try_load_probe() -> io::Result<EbpfProbe> {
         }
         return Err(io::Error::other(format!("{err}: {text}")));
     }
+    // SAFETY: A successful BPF_PROG_LOAD returned a new, unowned descriptor.
     let fd = unsafe { OwnedFd::from_raw_fd(rc as i32) };
     Ok(EbpfProbe { fd })
 }

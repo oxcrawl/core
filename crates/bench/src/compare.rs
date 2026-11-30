@@ -185,12 +185,11 @@ async fn main() {
     println!("speedup = crawl4ai time / crawl4rs time");
     println!();
     println!(
-        "{:<width$} {:>12} {:>12} {:>10}  {}",
+        "{:<width$} {:>12} {:>12} {:>10}  result",
         "scenario",
         "crawl4rs",
         "crawl4ai",
         "speedup",
-        "result",
         width = NAME_WIDTH
     );
     let mut failed = false;
