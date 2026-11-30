@@ -10,8 +10,8 @@
 mod publisher;
 use crate::error::ControlError;
 use crate::frontier::{
-    Frontier, FrontierItem, HeldClaim, LEASE_MS, RateRow, StoppedDelivery, claim_needs_refresh,
-    classify_claims, item_lane, partitions, take_token, unix_ms,
+    Frontier, FrontierItem, FrontierPull, HeldClaim, LEASE_MS, RateRow, StoppedDelivery,
+    TOKEN_MILLI, claim_needs_refresh, classify_claims, item_lane, partitions, take_token, unix_ms,
 };
 use crate::job::{
     AuditAnchorClaim, AuditCursor, CrawlEvent, CrawlHeader, CrawlListingScope, CrawlProgress,
@@ -23,7 +23,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::ops::Bound::{Excluded, Included};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use tikv_client::transaction::ResolveLocksOptions;
 use tikv_client::{
     CheckLevel, Key, Timestamp, TimestampExt, Transaction, TransactionClient, TransactionOptions,
@@ -33,6 +33,12 @@ use xxhash_rust::xxh3::xxh3_64;
 
 /// Partitions scanned concurrently by one `pull`.
 const PULL_FANOUT: usize = 16;
+/// A recently queued partition is a hint. Continue sweeping the normal
+/// queue regularly so old producers and expired leases still make progress.
+const BROWSER_QUEUE_HINT_PREFIX: &str = "c4/queue-hint/browser/";
+const BROWSER_QUEUE_HINT_AGE_MS: u64 = 10_000;
+const BROWSER_RECOVERY_INTERVAL_MS: u64 = 2_000;
+const BROWSER_HINT_RECHECK_MS: u64 = 250;
 /// Items written by one `enqueue_many` transaction.
 const ENQUEUE_BATCH: usize = 128;
 const MAX_ADMITTED_PAGES: u32 = 100;
@@ -107,6 +113,8 @@ pub struct TikvStore {
     rps_milli: i64,
     /// Rotates where `pull` starts so a busy low partition cannot starve the rest.
     pull_cursor: AtomicUsize,
+    browser_hint_cursor: AtomicUsize,
+    browser_recovery_at_ms: AtomicU64,
     /// Last lease examined by lane and partition. Recovery scans resume after this key.
     lease_scan_cursors: Box<[[Mutex<Option<Key>>; 2]]>,
 }
@@ -225,6 +233,8 @@ impl TikvStore {
             contract,
             rps_milli: rps_milli_from_env(),
             pull_cursor: AtomicUsize::new(0),
+            browser_hint_cursor: AtomicUsize::new(0),
+            browser_recovery_at_ms: AtomicU64::new(unix_ms()),
             lease_scan_cursors: (0..partitions())
                 .map(|_| [Mutex::new(None), Mutex::new(None)])
                 .collect(),
@@ -1752,17 +1762,7 @@ impl Frontier for TikvStore {
             if txn_get(&mut txn, &done).await?.is_some() {
                 return Ok(true);
             }
-            let bytes =
-                serde_json::to_vec(&next).map_err(|err| ControlError::msg(err.to_string()))?;
-            let key = queue_key(&next);
-            txn_put(&mut txn, &key, &bytes).await?;
-            put_frontier_ref(
-                &mut txn,
-                &next.crawl_id,
-                &next.id,
-                &FrontierRef { key, ack: None },
-            )
-            .await?;
+            put_queued_item(&mut txn, &next).await?;
             // The replacement owns the same outstanding logical page.
             txn_put(&mut txn, &done, b"1").await?;
             Ok(true)
@@ -1809,30 +1809,51 @@ impl Frontier for TikvStore {
         lane: &str,
         limit: usize,
     ) -> Result<Vec<FrontierItem>, ControlError> {
+        Ok(self
+            .scan_frontier(partitions, lane, limit.max(1))
+            .await?
+            .items)
+    }
+
+    async fn pull_with_retry(
+        &self,
+        partitions: &[u32],
+        lane: &str,
+        limit: usize,
+    ) -> Result<FrontierPull, ControlError> {
         let limit = limit.max(1);
         if partitions.is_empty() {
-            return Ok(Vec::new());
+            return Ok(FrontierPull::default());
         }
-        let start = self.pull_cursor.fetch_add(1, Ordering::Relaxed) % partitions.len();
-        let order: Vec<u32> = partitions[start..]
-            .iter()
-            .chain(&partitions[..start])
-            .copied()
-            .collect();
-        let mut batch = Vec::new();
-        let mut next = 0;
-        while batch.len() < limit && next < order.len() {
-            let remaining = limit - batch.len();
-            let wave = &order[next..order.len().min(next + PULL_FANOUT.min(remaining))];
-            next += wave.len();
-            // Quotas sum to `remaining`, so the batch never exceeds `limit`.
-            let (each, extra) = (remaining / wave.len(), remaining % wave.len());
-            let pulls = wave.iter().enumerate().map(|(index, partition)| {
-                self.pull_partition(*partition, lane, each + usize::from(index < extra))
-            });
-            for more in futures_util::future::join_all(pulls).await {
-                batch.extend(more?);
+        let use_browser_hints = lane == "browser" && partitions.len() > PULL_FANOUT;
+        if use_browser_hints {
+            let now = unix_ms();
+            let last_recovery = self.browser_recovery_at_ms.load(Ordering::Relaxed);
+            let recovery_due_at = last_recovery.saturating_add(BROWSER_RECOVERY_INTERVAL_MS);
+            if now < recovery_due_at {
+                match self.browser_queued_partitions(partitions).await {
+                    Ok(hinted) => {
+                        let wave_len = hinted.len().min(PULL_FANOUT).min(limit);
+                        let mut batch = if wave_len == 0 {
+                            FrontierPull::default()
+                        } else {
+                            self.pull_wave(&hinted[..wave_len], lane, limit).await?
+                        };
+                        let mut retry = recovery_due_at;
+                        if wave_len < hinted.len() {
+                            retry = retry.min(now.saturating_add(BROWSER_HINT_RECHECK_MS));
+                        }
+                        batch.retry_at_ms = Some(retry.min(batch.retry_at_ms.unwrap_or(u64::MAX)));
+                        return Ok(batch);
+                    }
+                    Err(error) => tracing::debug!(%error, "browser queue hint lookup failed"),
+                }
             }
+        }
+        let batch = self.scan_frontier(partitions, lane, limit).await?;
+        if use_browser_hints {
+            self.browser_recovery_at_ms
+                .store(unix_ms(), Ordering::Relaxed);
         }
         Ok(batch)
     }
@@ -2100,6 +2121,38 @@ impl Frontier for TikvStore {
 }
 
 impl TikvStore {
+    async fn scan_frontier(
+        &self,
+        partitions: &[u32],
+        lane: &str,
+        limit: usize,
+    ) -> Result<FrontierPull, ControlError> {
+        if partitions.is_empty() {
+            return Ok(FrontierPull::default());
+        }
+        let start = self.pull_cursor.fetch_add(1, Ordering::Relaxed) % partitions.len();
+        let order: Vec<u32> = partitions[start..]
+            .iter()
+            .chain(&partitions[..start])
+            .copied()
+            .collect();
+        let mut batch = FrontierPull::default();
+        let mut next = 0;
+        while batch.items.len() < limit && next < order.len() {
+            let remaining = limit - batch.items.len();
+            let wave = &order[next..order.len().min(next + PULL_FANOUT.min(remaining))];
+            next += wave.len();
+            let mut pulled = self.pull_wave(wave, lane, remaining).await?;
+            batch.items.append(&mut pulled.items);
+            batch.retry_at_ms = batch
+                .retry_at_ms
+                .into_iter()
+                .chain(pulled.retry_at_ms)
+                .min();
+        }
+        Ok(batch)
+    }
+
     async fn read_pages(
         &self,
         crawl_id: &str,
@@ -2333,12 +2386,66 @@ impl TikvStore {
 }
 
 impl TikvStore {
+    async fn browser_queued_partitions(&self, owned: &[u32]) -> Result<Vec<u32>, ControlError> {
+        let after = unix_ms().saturating_sub(BROWSER_QUEUE_HINT_AGE_MS);
+        let recent = state_txn!(self, txn, false, {
+            let pairs = scan_prefix(&mut txn, BROWSER_QUEUE_HINT_PREFIX, partitions()).await?;
+            Ok(pairs
+                .into_iter()
+                .filter_map(|pair| {
+                    let at_ms = u64::from_be_bytes(pair.value().as_slice().try_into().ok()?);
+                    if at_ms < after {
+                        return None;
+                    }
+                    key_text(pair.key())
+                        .strip_prefix(BROWSER_QUEUE_HINT_PREFIX)?
+                        .parse::<u32>()
+                        .ok()
+                })
+                .collect::<HashSet<_>>())
+        })?;
+        let mut hinted: Vec<_> = owned
+            .iter()
+            .copied()
+            .filter(|partition| recent.contains(partition))
+            .collect();
+        if !hinted.is_empty() {
+            let start = self.browser_hint_cursor.fetch_add(1, Ordering::Relaxed) % hinted.len();
+            hinted.rotate_left(start);
+        }
+        Ok(hinted)
+    }
+
+    async fn pull_wave(
+        &self,
+        wave: &[u32],
+        lane: &str,
+        limit: usize,
+    ) -> Result<FrontierPull, ControlError> {
+        // Quotas sum to `limit`, including when only one worker slot is free.
+        let (each, extra) = (limit / wave.len(), limit % wave.len());
+        let pulls = wave.iter().enumerate().map(|(index, partition)| {
+            self.pull_partition(*partition, lane, each + usize::from(index < extra))
+        });
+        let mut batch = FrontierPull::default();
+        for result in futures_util::future::join_all(pulls).await {
+            let mut pulled = result?;
+            batch.items.append(&mut pulled.items);
+            batch.retry_at_ms = batch
+                .retry_at_ms
+                .into_iter()
+                .chain(pulled.retry_at_ms)
+                .min();
+        }
+        Ok(batch)
+    }
+
     async fn pull_partition(
         &self,
         partition: u32,
         lane: &str,
         limit: usize,
-    ) -> Result<Vec<FrontierItem>, ControlError> {
+    ) -> Result<FrontierPull, ControlError> {
         let rps = self.rps_milli;
         let cursors = self
             .lease_scan_cursors
@@ -2354,7 +2461,7 @@ impl TikvStore {
         let lease_window = (limit.clamp(8, 64) * 4) as u32;
         let (batch, next_cursor) = state_txn!(self, txn, {
             let now = unix_ms();
-            let mut batch = Vec::new();
+            let mut batch = FrontierPull::default();
             let mut budgets: HashMap<String, Option<RateRow>> = HashMap::new();
             let mut dirty: HashMap<String, RateRow> = HashMap::new();
             let leases: Vec<_> = txn
@@ -2381,6 +2488,7 @@ impl TikvStore {
                     &lease.item.host,
                     now,
                     rps,
+                    &mut batch.retry_at_ms,
                 )
                 .await?
                 {
@@ -2402,8 +2510,8 @@ impl TikvStore {
                     },
                 )
                 .await?;
-                batch.push(lease.item);
-                if batch.len() == limit {
+                batch.items.push(lease.item);
+                if batch.items.len() == limit {
                     break;
                 }
             }
@@ -2414,7 +2522,7 @@ impl TikvStore {
             } else {
                 None
             };
-            if batch.len() < limit {
+            if batch.items.len() < limit {
                 let lane_prefix = format!("c4/f/{partition:010}/{lane}/");
                 let end = prefix_end(&lane_prefix);
                 let window = limit.saturating_mul(4).max(8) as u32;
@@ -2431,7 +2539,7 @@ impl TikvStore {
                     let full = pairs.len() as u32 >= window;
                     let mut last = String::new();
                     for pair in pairs {
-                        if batch.len() >= limit {
+                        if batch.items.len() >= limit {
                             break 'scan;
                         }
                         last = key_text(pair.key());
@@ -2442,8 +2550,16 @@ impl TikvStore {
                         if item_lane(&item) != lane {
                             continue;
                         }
-                        if !host_allowed(&mut txn, &mut budgets, &mut dirty, &item.host, now, rps)
-                            .await?
+                        if !host_allowed(
+                            &mut txn,
+                            &mut budgets,
+                            &mut dirty,
+                            &item.host,
+                            now,
+                            rps,
+                            &mut batch.retry_at_ms,
+                        )
+                        .await?
                         {
                             // Keys sort by host, so one throttled site would fill the window
                             // and hide every other host behind it. Step over its whole run.
@@ -2483,7 +2599,7 @@ impl TikvStore {
                             },
                         )
                         .await?;
-                        batch.push(item);
+                        batch.items.push(item);
                     }
                     if !full {
                         break;
@@ -2512,6 +2628,7 @@ async fn host_allowed(
     host: &str,
     now: u64,
     rps_milli: i64,
+    retry_at_ms: &mut Option<u64>,
 ) -> Result<bool, ControlError> {
     let key = rate_key(host);
     let current = if let Some(row) = budgets.get(&key) {
@@ -2524,13 +2641,23 @@ async fn host_allowed(
         budgets.insert(key.clone(), loaded.clone());
         loaded
     };
-    match take_token(current, now, rps_milli) {
+    match take_token(current.clone(), now, rps_milli) {
         Some(next) => {
             budgets.insert(key.clone(), Some(next.clone()));
             dirty.insert(key, next);
             Ok(true)
         }
-        None => Ok(false),
+        None => {
+            if let Some(row) = current {
+                let needed = TOKEN_MILLI.saturating_sub(row.tokens_milli).max(0) as u64;
+                let refill_ms = needed
+                    .saturating_mul(1_000)
+                    .div_ceil(rps_milli.max(1) as u64);
+                let retry = row.updated_ms.saturating_add(refill_ms).max(now);
+                *retry_at_ms = Some(retry_at_ms.map_or(retry, |current| current.min(retry)));
+            }
+            Ok(false)
+        }
     }
 }
 
@@ -2746,6 +2873,14 @@ async fn put_queued_item(txn: &mut Transaction, item: &FrontierItem) -> Result<(
     let bytes = serde_json::to_vec(item).map_err(|err| ControlError::msg(err.to_string()))?;
     let key = queue_key(item);
     txn_put(txn, &key, &bytes).await?;
+    if item_lane(item) == "browser" {
+        txn_put(
+            txn,
+            &format!("{BROWSER_QUEUE_HINT_PREFIX}{:010}", item.shard),
+            &unix_ms().to_be_bytes(),
+        )
+        .await?;
+    }
     put_frontier_ref(
         txn,
         &item.crawl_id,
@@ -3614,6 +3749,115 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated local TiKV; uses OXCRAWL_TEST_TIKV_PD"]
+    async fn browser_handoff_uses_queue_hints_and_reports_rate_deadline() -> Result<(), ControlError>
+    {
+        let pd = std::env::var("OXCRAWL_TEST_TIKV_PD").expect("isolated TiKV required");
+        assert!(pd.starts_with("127.0.0.1:"));
+        let mut producer = TikvStore::connect(&pd).await.unwrap();
+        let mut worker = TikvStore::connect(&pd).await.unwrap();
+        producer.rps_milli = 1_000;
+        worker.rps_milli = 1_000;
+        let owned: Vec<u32> = (0..partitions()).collect();
+        let mut baseline = Vec::new();
+        let mut hinted = Vec::new();
+
+        // Exercise both paths at the same 256-partition, one-free-slot limit.
+        for sample in 0..21 {
+            let host = format!("{}.example", uuid::Uuid::new_v4());
+            let mut seed = queued(&host, &uuid::Uuid::new_v4().to_string());
+            seed.crawl_id.clone_from(&seed.id);
+            seed.shard = *owned.last().unwrap();
+            producer.enqueue(seed.clone()).await.unwrap();
+            let source = producer
+                .pull(&[seed.shard], "http", 1)
+                .await
+                .unwrap()
+                .remove(0);
+            let mut next = seed;
+            next.logical_page_id.clone_from(&source.id);
+            next.id = uuid::Uuid::new_v4().to_string();
+            next.lane = "browser".into();
+            assert!(producer.handoff(&source, next.clone()).await.unwrap());
+            producer.ack_item(&source).await.unwrap();
+            if sample == 0 {
+                let ready_at = state_txn!(&producer, txn, {
+                    let bytes = txn_get(&mut txn, &rate_key(&host)).await?.unwrap();
+                    let row: RateRow = serde_json::from_slice(&bytes).unwrap();
+                    Ok(row.updated_ms + 1_000)
+                })?;
+                worker
+                    .browser_recovery_at_ms
+                    .store(unix_ms(), Ordering::Relaxed);
+                let blocked = worker.pull_with_retry(&owned, "browser", 1).await.unwrap();
+                assert!(blocked.items.is_empty());
+                assert_eq!(blocked.retry_at_ms, Some(ready_at));
+                assert_eq!(worker.pull_cursor.load(Ordering::Relaxed), 0);
+                tokio::time::sleep(std::time::Duration::from_millis(
+                    ready_at.saturating_sub(unix_ms()),
+                ))
+                .await;
+            } else if sample == 1 {
+                // A browser item from an older writer has no queue hint.
+                let key = format!("{BROWSER_QUEUE_HINT_PREFIX}{:010}", next.shard);
+                state_txn!(&producer, txn, {
+                    txn.delete(key.clone()).await.map_err(txn_error)
+                })?;
+                let last_recovery = unix_ms();
+                worker
+                    .browser_recovery_at_ms
+                    .store(last_recovery, Ordering::Relaxed);
+                let waiting = worker.pull_with_retry(&owned, "browser", 1).await.unwrap();
+                assert!(waiting.items.is_empty());
+                assert_eq!(
+                    waiting.retry_at_ms,
+                    Some(last_recovery + BROWSER_RECOVERY_INTERVAL_MS)
+                );
+            }
+            worker.pull_cursor.store(0, Ordering::Relaxed);
+            let use_hint = sample % 2 == 0;
+            // Force the periodic compatibility sweep for the control group.
+            worker
+                .browser_recovery_at_ms
+                .store(if use_hint { unix_ms() } else { 0 }, Ordering::Relaxed);
+            let started = std::time::Instant::now();
+            let mut delivered = worker
+                .pull_with_retry(&owned, "browser", 1)
+                .await
+                .unwrap()
+                .items;
+            let elapsed = started.elapsed();
+            assert_eq!(delivered.len(), 1);
+            let delivered = delivered.remove(0);
+            assert_eq!(delivered.id, next.id);
+            assert_eq!(delivered.logical_page_id, source.id);
+            assert!(!delivered.lease_token.is_empty());
+            assert_eq!(
+                worker.pull_cursor.load(Ordering::Relaxed),
+                usize::from(!use_hint)
+            );
+            worker.ack_item(&delivered).await.unwrap();
+            if sample == 0 {
+                // Isolate queue scans in the timed samples.
+                producer.rps_milli = 2_000;
+                worker.rps_milli = 2_000;
+            } else if use_hint {
+                hinted.push(elapsed);
+            } else {
+                baseline.push(elapsed);
+            }
+        }
+        baseline.sort_unstable();
+        hinted.sort_unstable();
+        eprintln!(
+            "browser handoff pull median (10 runs each): full scan {:?}, hinted {:?}",
+            baseline[baseline.len() / 2],
+            hinted[hinted.len() / 2],
+        );
+        Ok(())
     }
 
     #[tokio::test]
