@@ -192,7 +192,7 @@ async fn anchor_batch(
     }
     use futures_util::{StreamExt, TryStreamExt};
     let minute = cursor.minute;
-    let candidates: Vec<(Option<Row>, Option<(String, String)>)> = futures_util::stream::iter(keys)
+    let candidates: Vec<_> = futures_util::stream::iter(keys)
         .map(|key| pending_record(archive, key, now, minute))
         .buffer_unordered(8)
         .try_collect()

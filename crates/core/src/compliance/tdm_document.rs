@@ -156,6 +156,92 @@ fn scan_xml<'a>(
     }
 }
 
+fn scalar_reserved(reader: &mut NsReader<&[u8]>, tag: &BytesStart<'_>) -> Result<bool, ()> {
+    let value = reader.read_text(tag.name()).map_err(|_| ())?;
+    Ok(quick_xml::escape::unescape(&value.xml10_content())
+        .map_err(|_| ())?
+        .trim()
+        != "0")
+}
+
+fn xmp_reserved(bytes: &[u8]) -> Result<bool, ()> {
+    let text = xml_text(bytes)?;
+    let mut reserved = false;
+    scan_xml(&text, |reader, tag, _| {
+        for attribute in tag.attributes() {
+            let attribute = attribute.map_err(|_| ())?;
+            let (ns, name) = reader.resolver().resolve_attribute(attribute.key);
+            if name.as_ref() == "reservation"
+                && matches!(ns, ResolveResult::Bound(ns) if tdm_namespace(ns.as_ref()))
+            {
+                reserved |= attribute
+                    .normalized_value(XmlVersion::Implicit1_0)
+                    .map_err(|_| ())?
+                    .trim()
+                    != "0";
+            }
+        }
+        let (ns, name) = reader.resolver().resolve_element(tag.name());
+        if name.as_ref() == "reservation"
+            && matches!(ns, ResolveResult::Bound(ns) if tdm_namespace(ns.as_ref()))
+        {
+            reserved |= scalar_reserved(reader, tag)?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    })?;
+    Ok(reserved)
+}
+
+fn package_reserved(bytes: &[u8]) -> Result<bool, ()> {
+    let text = xml_text(bytes)?;
+    let mut aliases = Vec::new();
+    let mut reserved = false;
+    let mut saw_metadata = false;
+    scan_xml(&text, |reader, tag, depth| {
+        let name = tag.local_name();
+        if depth == 0 {
+            if name.as_ref() != "package" {
+                return Err(());
+            }
+            if let Some(prefix) = attribute(tag, "prefix")? {
+                let mut parts = prefix.split_ascii_whitespace();
+                while let Some(alias) = parts.next() {
+                    let uri = parts.next().ok_or(())?;
+                    let alias = alias.strip_suffix(':').ok_or(())?;
+                    if tdm_namespace(uri) {
+                        aliases.push(alias.to_owned());
+                    }
+                }
+            }
+        }
+        if depth == 1 && name.as_ref() == "metadata" {
+            saw_metadata = true;
+        }
+        if name.as_ref() != "meta" {
+            return Ok(false);
+        }
+        if attribute(tag, "name")?.as_deref() == Some("tdm:reservation") {
+            reserved |= attribute(tag, "content")?.is_none_or(|value| value.trim() != "0");
+        }
+        if attribute(tag, "property")?.is_some_and(|property| {
+            property.split_once(':').is_some_and(|(prefix, name)| {
+                name == "reservation"
+                    && (prefix == "tdm" || aliases.iter().any(|alias| alias == prefix))
+            })
+        }) {
+            reserved |= scalar_reserved(reader, tag)?;
+            return Ok(true);
+        }
+        Ok(false)
+    })?;
+    if !saw_metadata {
+        return Err(());
+    }
+    Ok(reserved)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -250,90 +336,4 @@ mod tests {
         assert!(!epub_reserved(&epub(r#"<package><metadata><meta name="tdm:reservation" content="0"/></metadata></package>"#)).unwrap());
         assert!(pdf_reserved(&pdf(&" ".repeat(XML_LIMIT + 1))).is_err());
     }
-}
-
-fn scalar_reserved(reader: &mut NsReader<&[u8]>, tag: &BytesStart<'_>) -> Result<bool, ()> {
-    let value = reader.read_text(tag.name()).map_err(|_| ())?;
-    Ok(quick_xml::escape::unescape(&value.xml10_content())
-        .map_err(|_| ())?
-        .trim()
-        != "0")
-}
-
-fn xmp_reserved(bytes: &[u8]) -> Result<bool, ()> {
-    let text = xml_text(bytes)?;
-    let mut reserved = false;
-    scan_xml(&text, |reader, tag, _| {
-        for attribute in tag.attributes() {
-            let attribute = attribute.map_err(|_| ())?;
-            let (ns, name) = reader.resolver().resolve_attribute(attribute.key);
-            if name.as_ref() == "reservation"
-                && matches!(ns, ResolveResult::Bound(ns) if tdm_namespace(ns.as_ref()))
-            {
-                reserved |= attribute
-                    .normalized_value(XmlVersion::Implicit1_0)
-                    .map_err(|_| ())?
-                    .trim()
-                    != "0";
-            }
-        }
-        let (ns, name) = reader.resolver().resolve_element(tag.name());
-        if name.as_ref() == "reservation"
-            && matches!(ns, ResolveResult::Bound(ns) if tdm_namespace(ns.as_ref()))
-        {
-            reserved |= scalar_reserved(reader, tag)?;
-            Ok(true)
-        } else {
-            Ok(false)
-        }
-    })?;
-    Ok(reserved)
-}
-
-fn package_reserved(bytes: &[u8]) -> Result<bool, ()> {
-    let text = xml_text(bytes)?;
-    let mut aliases = Vec::new();
-    let mut reserved = false;
-    let mut saw_metadata = false;
-    scan_xml(&text, |reader, tag, depth| {
-        let name = tag.local_name();
-        if depth == 0 {
-            if name.as_ref() != "package" {
-                return Err(());
-            }
-            if let Some(prefix) = attribute(tag, "prefix")? {
-                let mut parts = prefix.split_ascii_whitespace();
-                while let Some(alias) = parts.next() {
-                    let uri = parts.next().ok_or(())?;
-                    let alias = alias.strip_suffix(':').ok_or(())?;
-                    if tdm_namespace(uri) {
-                        aliases.push(alias.to_owned());
-                    }
-                }
-            }
-        }
-        if depth == 1 && name.as_ref() == "metadata" {
-            saw_metadata = true;
-        }
-        if name.as_ref() != "meta" {
-            return Ok(false);
-        }
-        if attribute(tag, "name")?.as_deref() == Some("tdm:reservation") {
-            reserved |= attribute(tag, "content")?.is_none_or(|value| value.trim() != "0");
-        }
-        if attribute(tag, "property")?.is_some_and(|property| {
-            property.split_once(':').is_some_and(|(prefix, name)| {
-                name == "reservation"
-                    && (prefix == "tdm" || aliases.iter().any(|alias| alias == prefix))
-            })
-        }) {
-            reserved |= scalar_reserved(reader, tag)?;
-            return Ok(true);
-        }
-        Ok(false)
-    })?;
-    if !saw_metadata {
-        return Err(());
-    }
-    Ok(reserved)
 }

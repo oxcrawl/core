@@ -57,8 +57,10 @@ async fn main() {
     let ua = default_user_agent();
     let cache_dir = std::env::temp_dir().join(format!("crawl4rs-deepseek-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&cache_dir);
-    let mut browser = crawl4rs::BrowserConfig::default();
-    browser.user_agent = ua.clone();
+    let browser = crawl4rs::BrowserConfig {
+        user_agent: ua.clone(),
+        ..Default::default()
+    };
     let crawler = Crawler::bootstrap(Options {
         shards: 1,
         sqpoll: false,
@@ -102,12 +104,11 @@ async fn main() {
     println!("speedup = deepseek time / crawl4rs time");
     println!();
     println!(
-        "{:<width$} {:>12} {:>12} {:>10}  {}",
+        "{:<width$} {:>12} {:>12} {:>10}  content",
         "url",
         "crawl4rs",
         "deepseek",
         "speedup",
-        "content",
         width = NAME_WIDTH
     );
 

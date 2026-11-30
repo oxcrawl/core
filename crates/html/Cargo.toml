@@ -6,10 +6,12 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
 aho-corasick = { workspace = true }
 crawl4rs-core = { workspace = true }
-crawl4rs-simd = { workspace = true }
 encoding_rs = { workspace = true }
 flate2 = { workspace = true }
 brotli = { workspace = true }

@@ -1,6 +1,6 @@
 name: CI
 
-# Pull requests only. A direct push does not start CI; the check runs while the PR is open, which is what gates the merge.
+# Run these checks for pull requests. Direct pushes do not trigger this workflow.
 on:
   pull_request:
 
@@ -13,29 +13,27 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  # CI only. The manifest has no release or dev profile, so local builds stay
-  # on Cargo's defaults. Higher codegen units and thinner debug info shorten
-  # the compile without changing which scenarios run.
-  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
   CARGO_PROFILE_TEST_DEBUG: line-tables-only
-  RUSTFLAGS: -C link-arg=-fuse-ld=mold
-  CRAWL4AI_NO_CLOUD_NOTICE: "1"
 
 jobs:
-  ci:
-    name: ci
-    runs-on: [self-hosted, crawl4rs]
-    timeout-minutes: 90
+  rust-quality:
+    name: Rust quality
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: "0"
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          fetch-depth: 1
+          # The pull request merge commit and both parents supply the baseline.
+          fetch-depth: 2
+          persist-credentials: false
       - name: Prevent new production I/O debt
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
-          git fetch --no-tags --depth=1 origin "$BASE_SHA"
+          git cat-file -e "$BASE_SHA^{commit}"
           python3 scripts/test-io-contract.py
           python3 scripts/check-io-contract.py --strict --baseline-ref "$BASE_SHA"
       - name: Check rollout shutdown configuration
@@ -46,6 +44,52 @@ jobs:
           python3 deploy/aws/independent/test_topology.py
           python3 deploy/aws/independent/test_web_assets.py
           python3 -m unittest discover -s deploy/aws/security -p 'test_*.py'
+      - name: Activate the pinned Rust toolchain
+        run: rustup show
+      - name: Check the production dependency closure
+        run: |
+          python3 scripts/test-production-deps.py
+          python3 scripts/check-production-deps.py
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+      - name: Check Rust lints across all targets and features
+        run: cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
+      - name: Check control crate with optional backends isolated
+        run: |
+          cargo clippy --locked -p crawl4rs-control --no-default-features --all-targets -- -D warnings
+          for features in tikv s3 local postgres-test-fixtures; do
+            cargo clippy --locked -p crawl4rs-control --no-default-features --all-targets --features "$features" -- -D warnings
+          done
+      - name: Build Rust API documentation without warnings
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --workspace --locked --no-deps
+      - name: Run documentation tests
+        run: cargo test --workspace --locked --doc
+      - name: Test Rust APIs and startup validation without kernel fixtures
+        run: |
+          cargo test --locked -p crawl4rs-core -p crawl4rs-schedule --lib
+          cargo test --locked -p crawl4rs --test batch_stream --test adaptive
+          cargo test --locked -p crawl4rs-cli --test startup
+      - name: Verify quality benchmark accounting
+        run: python3 -m unittest discover -s crates/bench/quality -p 'test_*.py'
+
+  ci:
+    name: ci
+    needs: rust-quality
+    # The shared runner pool provides real rings, local databases and syscall tracing.
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, crawl4rs]
+    timeout-minutes: 90
+    env:
+      # Keep the release comparison build fast on the runtime runner.
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      RUSTFLAGS: -C link-arg=-fuse-ld=mold
+      CRAWL4AI_NO_CLOUD_NOTICE: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - name: Use the local toolchain and caches
         run: |
           set -euo pipefail
@@ -77,14 +121,10 @@ jobs:
       - name: Fetch locked dependencies missing from the local cache
         run: |
           cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')"
-      - name: Check the production dependency closure
-        run: python3 scripts/check-production-deps.py
       - name: Build the workspace
         run: cargo build --workspace --locked --all-targets
       - name: Run unit tests
         run: bash scripts/test-local-postgres.sh cargo test --workspace --locked --lib --bins
-      - name: Verify quality benchmark accounting
-        run: python3 -m unittest discover -s crates/bench/quality -p 'test_*.py'
       - name: Verify regional contract and stale-delivery fencing on isolated TiKV
         run: bash scripts/test-regional-tikv.sh
       - name: Trace io_uring memory sampling syscalls
@@ -99,6 +139,8 @@ jobs:
         run: bash scripts/trace-signing-io.sh
       - name: Run integration tests
         run: cargo test --workspace --locked --test '*'
+      - name: Verify crawls against public HTTPS endpoints
+        run: cargo test --locked -p crawl4rs --test https_live -- --ignored --skip authorized_9to5linux_feed_over_https
       - name: Build the compare binaries
         run: cargo build -p crawl4rs-bench --release --locked --bin crawl4rs-compare --bin crawl4rs-site
       - name: Use the cached crawl4ai environment
@@ -157,7 +199,9 @@ jobs:
     runs-on: [self-hosted, crawl4rs]
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e
         with:
           terraform_version: 1.13.5

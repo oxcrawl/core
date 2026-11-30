@@ -30,6 +30,7 @@ pub enum CrawlListingScope {
     Policy(Option<String>),
 }
 
+#[cfg(any(test, feature = "local", feature = "tikv"))]
 impl CrawlListingScope {
     pub(crate) fn includes(&self, payload: &str) -> bool {
         match self {
@@ -41,10 +42,12 @@ impl CrawlListingScope {
     }
 }
 
+#[cfg(any(test, feature = "local", feature = "tikv"))]
 pub(crate) fn extracted_expiry(body: &serde_json::Value) -> Option<u64> {
     body.pointer("/policy/extracted_expires_at")?.as_u64()
 }
 
+#[cfg(any(test, feature = "local", feature = "tikv"))]
 pub(crate) fn redact_expired_projection(body: &mut serde_json::Value, now: u64) -> bool {
     extracted_expiry(body).is_some_and(|expires| expires <= now)
         && body

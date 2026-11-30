@@ -1,13 +1,67 @@
 use crawl4rs_core::{CrawlError, CrawlerRunConfig, FailureCode, Pipeline};
 use quick_xml::{Reader, events::Event};
 use std::collections::{HashSet, VecDeque};
+use std::sync::Arc;
 use tokio::time::{Instant, timeout_at};
 
 const MAX_SITEMAPS: usize = 100;
-const MAX_PENDING: usize = 1_000;
 const MAX_URLS: usize = 100_000;
 const MAX_URL_BYTES: usize = 8192;
+const MAX_DISCOVERED_URL_BYTES: usize = 8 * 1024 * 1024;
 
+#[derive(Default)]
+struct SitemapQueue {
+    pending: VecDeque<Arc<str>>,
+    admitted: HashSet<Arc<str>>,
+}
+
+impl SitemapQueue {
+    fn extend(&mut self, maps: impl IntoIterator<Item = Arc<str>>) {
+        for map in maps {
+            if self.admitted.len() == MAX_SITEMAPS {
+                break;
+            }
+            if self.admitted.insert(Arc::clone(&map)) {
+                self.pending.push_back(map);
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct DiscoveredUrls {
+    urls: HashSet<Arc<str>>,
+    bytes: usize,
+}
+
+impl DiscoveredUrls {
+    /// Returns true once the crawl-wide count or byte budget is exhausted.
+    fn add_pages(&mut self, pages: Vec<Arc<str>>) -> bool {
+        for page in pages {
+            if self.urls.contains(&page) {
+                continue;
+            }
+            let bytes = self.bytes + page.len();
+            if bytes > MAX_DISCOVERED_URL_BYTES {
+                return true;
+            }
+            self.urls.insert(page);
+            self.bytes = bytes;
+            if self.urls.len() == MAX_URLS || self.bytes == MAX_DISCOVERED_URL_BYTES {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Discovers distinct page URLs from the origin's sitemaps in sorted order.
+/// Discovery can return a partial list when a document fails or a limit is reached.
+///
+/// # Errors
+///
+/// Returns an error if discovery cannot start or if a sitemap fails and no page
+/// URLs were collected.
 pub async fn seed_sitemaps(
     pipeline: &Pipeline,
     origin: &str,
@@ -28,41 +82,44 @@ pub async fn seed_sitemaps(
     )
     .await
     .map_err(|_| sitemap_deadline())??;
-    let mut pending: VecDeque<_> = maps
-        .into_iter()
-        .filter(|map| valid_location(map))
-        .take(MAX_PENDING)
-        .collect();
-    if pending.is_empty() {
-        pending.push_back(format!("{origin}/sitemap.xml"));
-    }
-    let mut urls = HashSet::new();
-    let mut visited = HashSet::new();
-    let mut first_error = None;
-    while let Some(map) = pending.pop_front() {
-        if !valid_location(&map) || !visited.insert(map.clone()) {
-            continue;
+    let mut maps = crawl4rs_core::run_cpu(move || {
+        let mut pending = SitemapQueue::default();
+        pending.extend(
+            maps.into_iter()
+                .filter(|map| valid_location(map))
+                .map(Arc::from),
+        );
+        pending
+    })
+    .await;
+    if maps.pending.is_empty() {
+        let default = format!("{origin}/sitemap.xml");
+        if !valid_location(&default) {
+            return Err(CrawlError::InvalidUrl(
+                "invalid fallback sitemap URL".into(),
+            ));
         }
+        maps.extend([Arc::from(default)]);
+    }
+    let mut urls = DiscoveredUrls::default();
+    let mut first_error = None;
+    while let Some(map) = maps.pending.pop_front() {
         let result = timeout_at(deadline, fetch_sitemap(pipeline, &map, config, deadline))
             .await
             .map_err(|_| sitemap_deadline())
             .and_then(|result| result);
         match result {
-            Ok((Kind::Index, children)) => {
-                let space = MAX_PENDING - pending.len();
-                pending.extend(children.into_iter().take(space));
-            }
+            Ok((Kind::Index, children)) => maps.extend(children),
             Ok((Kind::Pages, pages)) => {
-                urls = crawl4rs_core::run_cpu(move || {
-                    for page in pages {
-                        urls.insert(page);
-                        if urls.len() == MAX_URLS {
-                            break;
-                        }
-                    }
-                    urls
+                let exhausted;
+                (urls, exhausted) = crawl4rs_core::run_cpu(move || {
+                    let exhausted = urls.add_pages(pages);
+                    (urls, exhausted)
                 })
                 .await;
+                if exhausted {
+                    break;
+                }
             }
             Err(error) => {
                 tracing::info!(
@@ -72,19 +129,19 @@ pub async fn seed_sitemaps(
                 first_error.get_or_insert(error);
             }
         }
-        if visited.len() == MAX_SITEMAPS || urls.len() == MAX_URLS || Instant::now() >= deadline {
+        if Instant::now() >= deadline {
             break;
         }
     }
-    if urls.is_empty()
+    if urls.urls.is_empty()
         && let Some(error) = first_error
     {
         return Err(error);
     }
     Ok(crawl4rs_core::run_cpu(move || {
-        let mut urls: Vec<_> = urls.into_iter().collect();
-        urls.sort();
-        urls
+        let mut urls: Vec<_> = urls.urls.into_iter().collect();
+        urls.sort_unstable();
+        urls.into_iter().map(|url| url.to_string()).collect()
     })
     .await)
 }
@@ -98,7 +155,7 @@ async fn fetch_sitemap(
     url: &str,
     config: &CrawlerRunConfig,
     deadline: Instant,
-) -> Result<(Kind, Vec<String>), CrawlError> {
+) -> Result<(Kind, Vec<Arc<str>>), CrawlError> {
     // Discovery is a control fetch, independent of page rendering options.
     let cfg = CrawlerRunConfig {
         public_only: config.public_only,
@@ -150,8 +207,25 @@ impl Kind {
 
     fn limit(self) -> usize {
         match self {
-            Self::Index => MAX_PENDING,
+            // No later entry can be needed after this many distinct locations.
+            Self::Index => MAX_SITEMAPS,
             Self::Pages => MAX_URLS,
+        }
+    }
+}
+
+#[derive(Default)]
+struct DocumentLocations {
+    ordered: Vec<Arc<str>>,
+    seen: HashSet<Arc<str>>,
+}
+
+impl DocumentLocations {
+    fn push(&mut self, url: &str, limit: usize) {
+        if self.ordered.len() < limit && !self.seen.contains(url) {
+            let url: Arc<str> = url.into();
+            self.seen.insert(Arc::clone(&url));
+            self.ordered.push(url);
         }
     }
 }
@@ -160,7 +234,7 @@ fn sitemap_parse_error(reason: impl std::fmt::Display) -> CrawlError {
     CrawlError::fetch(format!("invalid sitemap: {reason}")).diagnosed(FailureCode::Parsing)
 }
 
-fn decode_sitemap(body: &[u8]) -> Result<(Kind, Vec<String>), CrawlError> {
+fn decode_sitemap(body: &[u8]) -> Result<(Kind, Vec<Arc<str>>), CrawlError> {
     let limit = crawl4rs_core::MAX_BODY_BYTES;
     if body.len() > limit {
         return Err(sitemap_parse_error("body exceeds size limit"));
@@ -186,18 +260,16 @@ fn decode_sitemap(body: &[u8]) -> Result<(Kind, Vec<String>), CrawlError> {
     if input.starts_with('<') {
         parse_sitemap_xml(input)
     } else {
-        let mut urls = Vec::new();
+        let mut urls = DocumentLocations::default();
         for line in input.lines().map(str::trim).filter(|line| !line.is_empty()) {
             if !valid_location(line) {
                 return Err(sitemap_parse_error(
                     "expected an HTTP URL on each text line",
                 ));
             }
-            if urls.len() < MAX_URLS {
-                urls.push(line.to_owned());
-            }
+            urls.push(line, MAX_URLS);
         }
-        Ok((Kind::Pages, urls))
+        Ok((Kind::Pages, urls.ordered))
     }
 }
 
@@ -211,13 +283,13 @@ fn valid_location(value: &str) -> bool {
         })
 }
 
-fn parse_sitemap_xml(input: &str) -> Result<(Kind, Vec<String>), CrawlError> {
+fn parse_sitemap_xml(input: &str) -> Result<(Kind, Vec<Arc<str>>), CrawlError> {
     let mut reader = Reader::from_str(input);
     let mut kind = None;
     let mut depth = 0usize;
     let mut entry = false;
     let mut location = None;
-    let mut urls = Vec::new();
+    let mut urls = DocumentLocations::default();
     loop {
         match reader.read_event().map_err(sitemap_parse_error)? {
             Event::Start(tag) => {
@@ -241,10 +313,10 @@ fn parse_sitemap_xml(input: &str) -> Result<(Kind, Vec<String>), CrawlError> {
                 if depth == 2
                     && let Some(value) = location.take()
                     && let Some(kind) = kind
-                    && urls.len() < kind.limit()
+                    && urls.ordered.len() < kind.limit()
                     && valid_location(value.trim())
                 {
-                    urls.push(value.trim().to_owned());
+                    urls.push(value.trim(), kind.limit());
                 }
             }
             Event::Text(text) if location.is_some() => {
@@ -271,7 +343,7 @@ fn parse_sitemap_xml(input: &str) -> Result<(Kind, Vec<String>), CrawlError> {
     }
     Ok((
         kind.ok_or_else(|| sitemap_parse_error("missing XML root"))?,
-        urls,
+        urls.ordered,
     ))
 }
 
@@ -297,6 +369,44 @@ fn append_location(location: &mut Option<String>, text: &str) {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn repeated_index_locations_do_not_displace_later_sitemaps() {
+        let first = "https://example.com/first.xml";
+        let second = "https://example.com/second.xml";
+        let repeated = format!("<sitemap><loc>{first}</loc></sitemap>").repeat(1_000);
+        let xml = format!(
+            "<sitemapindex>{repeated}<sitemap><loc>{second}</loc></sitemap></sitemapindex>"
+        );
+        let (_, children) = decode_sitemap(xml.as_bytes()).unwrap();
+        assert_eq!(children, [Arc::<str>::from(first), Arc::from(second)]);
+
+        let mut queue = SitemapQueue::default();
+        queue.extend([Arc::from(first)]);
+        assert_eq!(queue.pending.pop_front().as_deref(), Some(first));
+        queue.extend(children);
+        assert_eq!(queue.pending.pop_front().as_deref(), Some(second));
+        assert!(queue.pending.is_empty());
+    }
+
+    #[test]
+    fn sitemap_results_share_one_byte_budget_across_documents() {
+        let mut urls = DiscoveredUrls::default();
+        let max_length = |index| {
+            let prefix = format!("https://example.com/{index}/");
+            Arc::<str>::from(format!(
+                "{prefix}{}",
+                "a".repeat(MAX_URL_BYTES - prefix.len())
+            ))
+        };
+        let count = MAX_DISCOVERED_URL_BYTES / MAX_URL_BYTES;
+        assert!(!urls.add_pages((0..count - 1).map(max_length).collect()));
+        assert!(!urls.add_pages(vec![max_length(0)]));
+        assert!(urls.add_pages(vec![max_length(count - 1), max_length(count)]));
+        assert_eq!(urls.urls.len(), count);
+        assert_eq!(urls.bytes, MAX_DISCOVERED_URL_BYTES);
+        assert!(!urls.urls.contains(&max_length(count)));
+    }
 
     #[test]
     fn sitemap_xml_decodes_only_page_locations_and_preserves_query_delimiters() {
