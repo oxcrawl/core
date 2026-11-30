@@ -498,7 +498,7 @@ impl CrawlService {
     }
 
     pub fn enable_trial_robots(&mut self, replica: String) {
-        if self.role == WorkerRole::Http && !self.approved_source_mode() {
+        if self.role != WorkerRole::All && !self.approved_source_mode() {
             self.trial_robots = Some(Arc::new(TrialRobots {
                 replica,
                 slots: Arc::new(Semaphore::new(8)),
@@ -506,20 +506,31 @@ impl CrawlService {
         }
     }
 
-    pub(crate) async fn forward_trial_robots(&self, url: &str, probe_id: Uuid) {
+    pub(crate) async fn forward_trial_robots(&self, url: &str, probe_id: Uuid, browser: bool) {
         if !self.approved_source_mode()
             && url.len() <= 8192
             && parse_canonical_http_url(url).is_some()
             && let Some(peers) = &self.trial_wake
-            && let Ok(body) = serde_json::to_vec(&json!({"url": url, "probe_id": probe_id}))
+            && let Ok(body) =
+                serde_json::to_vec(&json!({"url": url, "probe_id": probe_id, "browser": browser}))
         {
             peers.post("/internal/trial-robots", &body).await;
         }
     }
 
-    pub(crate) async fn start_trial_robots(&self, url: String, probe_id: Uuid) -> bool {
+    pub(crate) async fn start_trial_robots(
+        &self,
+        url: String,
+        probe_id: Uuid,
+        browser: bool,
+    ) -> bool {
         let Some(robots) = &self.trial_robots else {
             return false;
+        };
+        let lane = match (self.role, browser) {
+            (WorkerRole::Http, false) => "http",
+            (WorkerRole::Browser, true) => "browser",
+            _ => return false,
         };
         let Ok(permit) = robots.slots.clone().try_acquire_owned() else {
             return false;
@@ -535,7 +546,7 @@ impl CrawlService {
         };
         if !self
             .frontier
-            .owns_partition(&robots.replica, "http", partition_of(&host))
+            .owns_partition(&robots.replica, lane, partition_of(&host))
             .await
             .unwrap_or(false)
         {
@@ -616,13 +627,13 @@ impl CrawlService {
             .board_token
             .read()
             .unwrap_or_else(|err| err.into_inner());
-        self.role == WorkerRole::Http
+        self.role != WorkerRole::All
             && token.as_deref().is_some_and(|token| {
                 !token.is_empty() && bool::from(token.as_bytes().ct_eq(presented.as_bytes()))
             })
     }
 
-    pub(crate) fn notify_http_fetcher(&self, presented: &str) -> bool {
+    pub(crate) fn notify_page_fetcher(&self, presented: &str) -> bool {
         if !self.trial_fetch_token_matches(presented) {
             return false;
         }
@@ -1027,13 +1038,12 @@ impl CrawlService {
         let (spec, page_limit) = if distributed {
             let (mut spec, deep_limit) = spec_from(&mut cfg);
             spec.approved_policy_fingerprint = self.approved_policy_fingerprint.clone();
-            if !self.approved_source_mode() && lane_of(&cfg) == "http" && urls.len() == 1 {
+            if !self.approved_source_mode() && urls.len() == 1 {
                 spec.trial_probe_id = probe_id;
             }
             spec.trial_early_result = trial == Some(true)
                 && !self.approved_source_mode()
                 && urls.len() == 1
-                && lane_of(&cfg) == "http"
                 && cfg.billing.is_some()
                 && cfg.change.is_none()
                 && !cfg.include_raw_html;
@@ -1152,11 +1162,7 @@ impl CrawlService {
         tracing::info!(crawl_id = %header.id, at_ms = unix_ms(), event = "enqueue_committed",
             outcome = "committed", elapsed_ms = started.elapsed().as_millis() as u64, "page queue lifecycle");
         if let Some(item) = items.first() {
-            if let Some(wake) = self
-                .trial_wake
-                .as_ref()
-                .filter(|_| trial && item.lane == "http")
-            {
+            if let Some(wake) = self.trial_wake.as_ref().filter(|_| trial) {
                 tokio::join!(self.wake_lane(&item.lane), wake.notify(&header.id));
             } else {
                 self.wake_lane(&item.lane).await;
@@ -1990,12 +1996,17 @@ impl CrawlService {
         // robots); repeating that DNS lookup here adds no safety.
         let acquisition = Instant::now();
         let run = self.crawler.arun(&item.url, cfg.clone());
-        let results = if self.trial_robots.is_some()
-            && item.lane == "http"
-            && item.redelivered == 0
-            && let Some(probe_id) = spec
-                .trial_probe_id
+        let probe_id = if item.redelivered == 0
+            && (item.logical_page_id.is_empty() || item.logical_page_id == item.id)
+        {
+            spec.trial_probe_id
                 .or_else(|| Uuid::parse_str(&item.id).ok())
+        } else {
+            // A browser handoff or redelivery starts its own outbound attempt.
+            Uuid::parse_str(&item.lease_token).ok()
+        };
+        let results = if self.trial_robots.is_some()
+            && let Some(probe_id) = probe_id
             && let Ok(origin) = crawl4rs_core::origin(&item.url)
         {
             crawl4rs_core::with_page_probe(Some((origin, probe_id.to_string())), run).await
@@ -2336,8 +2347,7 @@ impl CrawlService {
         item: &FrontierItem,
         result: &CrawlResult,
     ) {
-        if item.lane != "http"
-            || item.redelivered != 0
+        if item.redelivered != 0
             || !result.success
             || result.markdown.raw.is_empty()
             || result.markdown.raw.len() > TRIAL_RESULT_BYTES
@@ -3902,19 +3912,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn trial_wake_requires_http_role_and_keeps_a_notify_permit() {
+    async fn trial_wake_requires_fetch_role_and_keeps_a_notify_permit() {
         let mut service = object_service(Arc::new(DelayedBlobs::default())).await;
         let notified = service.frontier_notify.clone();
         service.role = WorkerRole::Http;
-        assert!(!service.notify_http_fetcher("fixture-token"));
+        assert!(!service.notify_page_fetcher("fixture-token"));
         service.set_board_token(Some("fixture-token".into()));
-        assert!(!service.notify_http_fetcher("wrong"));
-        assert!(service.notify_http_fetcher("fixture-token"));
+        assert!(!service.notify_page_fetcher("wrong"));
+        assert!(service.notify_page_fetcher("fixture-token"));
         tokio::time::timeout(Duration::from_secs(1), notified.notified())
             .await
             .expect("wake received before subscribing must be retained");
         service.role = WorkerRole::Browser;
-        assert!(!service.notify_http_fetcher("fixture-token"));
+        assert!(service.notify_page_fetcher("fixture-token"));
+        service.role = WorkerRole::All;
+        assert!(!service.notify_page_fetcher("fixture-token"));
     }
 
     #[tokio::test]

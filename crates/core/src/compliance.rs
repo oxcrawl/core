@@ -627,6 +627,14 @@ pub trait NetworkPolicy: Send + Sync {
     ) -> Result<(), CrawlError> {
         self.acquire_origin(url).await
     }
+
+    async fn acquire_document_origin_for_lease(
+        &self,
+        url: &str,
+        lease: &NetworkLease,
+    ) -> Result<(), CrawlError> {
+        self.acquire_origin_for_lease(url, lease).await
+    }
     fn after(&self, url: &str, status: u16, headers: &[(String, String)], body: &[u8]);
     async fn after_network(
         &self,
@@ -661,6 +669,7 @@ impl std::fmt::Debug for SharedNetworkPolicy {
 }
 #[derive(Clone)]
 pub struct CrawlNetworkPolicy {
+    page_probe: Option<(String, String)>,
     lease: Option<crate::request_signing::SigningLease>,
     approval_expires_at: u64,
     pub pipeline: Pipeline,
@@ -876,6 +885,18 @@ impl NetworkPolicy for CrawlNetworkPolicy {
         }
         self.acquire_regional(&key, lease.min_spacing).await
     }
+    async fn acquire_document_origin_for_lease(
+        &self,
+        url: &str,
+        lease: &NetworkLease,
+    ) -> Result<(), CrawlError> {
+        crate::with_page_probe(
+            self.page_probe.clone(),
+            self.acquire_origin_for_lease(url, lease),
+        )
+        .await
+    }
+
     async fn after_network(
         &self,
         url: &str,
@@ -1077,6 +1098,7 @@ impl Pipeline {
         approval_expires_at: u64,
     ) -> SharedNetworkPolicy {
         SharedNetworkPolicy(Arc::new(CrawlNetworkPolicy {
+            page_probe: crate::origin_budget::current_page_probe(),
             lease: crate::request_signing::current_request_audit().and_then(|a| a.signing_lease()),
             approval_expires_at,
             pipeline: self.clone(),

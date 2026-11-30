@@ -2375,7 +2375,14 @@ async fn read_cdp(socket: &mut PolicySocket) -> Result<Value, CrawlError> {
                             })
                             .await?;
                             request.signing_resource = billing_resource;
-                            policy.0.acquire_origin_for_lease(&url, &lease).await?;
+                            if billing_resource {
+                                policy.0.acquire_origin_for_lease(&url, &lease).await?;
+                            } else {
+                                policy
+                                    .0
+                                    .acquire_document_origin_for_lease(&url, &lease)
+                                    .await?;
+                            }
                             let retry = signing_retry_deadline
                                 .filter(|_| !has_body)
                                 .map(|deadline| (deadline, request.clone()));

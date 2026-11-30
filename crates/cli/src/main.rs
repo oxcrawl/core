@@ -298,10 +298,8 @@ async fn run_worker(bind: String) -> Result<(), CommandError> {
             ));
         }
     };
-    let unsigned_robots = allow_unsigned_robots
-        && worker_role == WorkerRole::Http
-        && role == ProcessRole::Fetch
-        && expected_source_policy.is_none();
+    let unsigned_robots =
+        allow_unsigned_robots && role == ProcessRole::Fetch && expected_source_policy.is_none();
     let options = Options {
         require_request_signing: true,
         local_browser: worker_role == WorkerRole::Browser,

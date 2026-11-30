@@ -35,6 +35,10 @@ pub async fn with_page_probe<T>(
     PAGE_PROBE.scope(probe, run).await
 }
 
+pub(crate) fn current_page_probe() -> Option<(String, String)> {
+    PAGE_PROBE.try_with(Clone::clone).ok().flatten()
+}
+
 pub fn page_probe_for_origin(origin: &str) -> Option<String> {
     PAGE_PROBE
         .try_with(|probe| {
