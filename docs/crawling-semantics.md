@@ -117,7 +117,8 @@ To start robots while Gateway checks quota, set
 on the HTTP fetch slots. The preflight goes through Admit to the configured
 local fetch slots. The partition owner can issue a public, rate-limited
 `GET /robots.txt` without a signature, user credit, or crawl job. It uses the
-same TiKV per-origin bucket and cooldown as page traffic. The first same-origin
+same TiKV per-origin bucket and cooldown as page traffic. The unsigned path is
+only available inside a trial probe and its associated same-origin crawl. The first same-origin
 page wire attempt can redeem the one-time rate grant acquired by its robots
 probe. Publisher spacing and cooldowns still apply. Retry and redirect wire
 attempts reserve their own grants. The general-purpose HTTP fetch remains signed. If a robots redirect leaves the literal policy
