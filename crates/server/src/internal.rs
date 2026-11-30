@@ -1544,10 +1544,16 @@ mod readiness_tests {
             Query(WaitPageQuery {
                 include_html: false,
                 early_result: true,
+                wait_ms: Some(5_000),
             }),
         );
         tokio::pin!(waiting);
         assert!(futures_util::poll!(&mut waiting).is_pending());
+        let grace = tokio::time::sleep(Duration::from_millis(2100));
+        tokio::select! {
+            _ = grace => {}
+            _ = &mut waiting => panic!("the direct waiter expired before its deadline"),
+        }
 
         let mut result = CrawlResult::failure("https://example.com/", "");
         result.success = true;
@@ -2226,6 +2232,7 @@ struct WaitPageQuery {
     include_html: bool,
     #[serde(default)]
     early_result: bool,
+    wait_ms: Option<u64>,
 }
 
 fn trial_token_matches(state: &WorkerState, headers: &axum::http::HeaderMap) -> bool {
@@ -2265,9 +2272,11 @@ async fn wait_single_page(
     let Ok(_permit) = SLOTS.try_acquire() else {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     };
-    let durable = state
-        .service
-        .wait_page(&id, Duration::from_secs(2), query.include_html);
+    let durable = state.service.wait_page(
+        &id,
+        Duration::from_millis(query.wait_ms.unwrap_or(2_000).clamp(1, 315_000)),
+        query.include_html,
+    );
     tokio::pin!(durable);
     let watching =
         query.early_result && !query.include_html && !state.service.approved_source_mode();

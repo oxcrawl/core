@@ -100,8 +100,10 @@ queue/dispatch time without adding regional state or changing the protocol.
 Result-read records include completed read count/time even on timeout; artifact
 write records separate object persistence from overall durable publication.
 
-Synchronous single-page requests use the short internal wait and active worker
-wake by default when the Gateway has an internal token. Set
+Synchronous single-page requests use an internal result wait and active worker
+wake by default when the Gateway has an internal token. The direct waiter
+remains registered for the caller's request budget. Storage probes slow down
+after the first two seconds of a wait. Set
 `OXCRAWL_TRIAL_FETCH_WAKE_PEERS` on Admit to the loopback addresses of the
 HTTP and Browser fetch slots. The durable TiKV wake remains available if a
 slot cannot be reached. Set `OXCRAWL_TRIAL_ADMIT_RESULT_PEERS` on fetch
