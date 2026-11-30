@@ -8,11 +8,10 @@ fetch lane regardless of I/O policy.
 
 ## Confirmed environment
 
-On 2026-11-30, the EC2 boot consoles for the Tokyo application and signing
-hosts showed Ubuntu 26.04.1 LTS on x86_64. EC2 still reports the original
-Amazon Linux 2023 ECS launch AMIs. Systems Manager also reports Ubuntu 26.04.
-The exact running kernel remains unverified because Systems Manager denied
-the host shell inspection.
+On 2026-11-30, a read-only Systems Manager inspection of the Tokyo
+application and signing hosts confirmed Ubuntu 26.04.1 LTS on x86_64, kernel
+`7.0.0-1018-aws`, `kernel.io_uring_disabled=0`, and Docker `29.1.3` on
+both hosts. EC2 still reports the original Amazon Linux 2023 ECS launch AMIs.
 
 The `crawl4rs` ECS cluster reports Agent `1.108.3` and Docker `29.1.3`.
 It runs one task each for `crawl4rs-data` and `crawl4rs-redis`. The Gateway
