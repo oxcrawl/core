@@ -2238,6 +2238,9 @@ impl CrawlService {
             let mut next_status = tokio::time::Instant::now();
             let mut read_failures = 0;
             loop {
+                let long_wait = started.elapsed() >= Duration::from_secs(2);
+                let probe = Duration::from_millis(if long_wait { 250 } else { 50 });
+                let status_probe = Duration::from_millis(if long_wait { 1_000 } else { 500 });
                 let read_started = Instant::now();
                 let pages = self.load_page_bodies(crawl_id, 0, 1, include_html).await;
                 read_us = read_us.saturating_add(read_started.elapsed().as_micros() as u64);
@@ -2252,7 +2255,7 @@ impl CrawlService {
                         if read_failures >= STORE_ATTEMPTS {
                             return Err(read_failed(error));
                         }
-                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        tokio::time::sleep(probe).await;
                         continue;
                     }
                 };
@@ -2279,9 +2282,9 @@ impl CrawlService {
                             crawl_id,
                         ));
                     }
-                    next_status = tokio::time::Instant::now() + Duration::from_millis(500);
+                    next_status = tokio::time::Instant::now() + status_probe;
                 }
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                tokio::time::sleep(probe).await;
             }
         };
         let outcome = tokio::time::timeout(timeout, waiting)
