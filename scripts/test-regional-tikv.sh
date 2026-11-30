@@ -1,6 +1,21 @@
 #!/usr/bin/env bash
 # Isolated, disposable local test only. Never reads production PD credentials.
 set -euo pipefail
+if [[ $# == 0 ]]; then
+  # Scans can see leftover queue entries, and protocol registration requires an
+  # empty legacy frontier. Give these groups independent stores.
+  browser_handoff=tikv::tests::browser_handoff_uses_queue_hints_and_reports_rate_deadline
+  stopped_delivery=tikv::tests::stopped_delivery_is_atomic_across_redelivery_and_lost_commit_reply
+  bash "$0" cargo test --locked -p crawl4rs-control --test tikv_live -- --ignored --test-threads=1
+  bash "$0" cargo test --locked -p crawl4rs-control --lib "$browser_handoff" -- --ignored --exact
+  bash "$0" cargo test --locked -p crawl4rs-control --lib "$stopped_delivery" -- --ignored --exact
+  bash "$0" cargo test --locked -p crawl4rs-control --lib tikv::tests -- --ignored --test-threads=1 \
+    --skip "$browser_handoff" --skip "$stopped_delivery"
+  bash "$0" cargo test --locked -p crawl4rs-server --lib signing_broker::tests::broker_persists_before_release_and_fences_stale_and_failed_archives -- --ignored --exact
+  bash "$0" cargo test --locked -p crawl4rs-server --lib origin_limiter::tests::captured_lease_authorizes_child_tasks_and_rejects_stale_tokens -- --ignored --exact
+  bash "$0" cargo test --locked -p crawl4rs-server --lib tests::batch_503_retry_publishes_one_terminal_result -- --ignored --exact
+  exit
+fi
 command -v podman >/dev/null
 command -v curl >/dev/null
 fixture_suffix="$$-$(date +%s)"
@@ -50,17 +65,4 @@ if [[ "$fixture_ready" != 1 ]]; then
   podman logs --tail 20 "$kv_name" >&2
   exit 1
 fi
-if [[ $# != 0 ]]; then
-  OXCRAWL_TEST_TIKV_PD="127.0.0.1:$pd_port" "$@"
-  exit
-fi
-OXCRAWL_TEST_TIKV_PD="127.0.0.1:$pd_port" \
-  cargo test --locked -p crawl4rs-control --test tikv_live -- --ignored --test-threads=1
-OXCRAWL_TEST_TIKV_PD="127.0.0.1:$pd_port" \
-  cargo test --locked -p crawl4rs-control --lib tikv::tests -- --ignored --test-threads=1
-OXCRAWL_TEST_TIKV_PD="127.0.0.1:$pd_port" \
-  cargo test --locked -p crawl4rs-server --lib signing_broker::tests::broker_persists_before_release_and_fences_stale_and_failed_archives -- --ignored --exact
-OXCRAWL_TEST_TIKV_PD="127.0.0.1:$pd_port" \
-  cargo test --locked -p crawl4rs-server --lib origin_limiter::tests::captured_lease_authorizes_child_tasks_and_rejects_stale_tokens -- --ignored --exact
-OXCRAWL_TEST_TIKV_PD="127.0.0.1:$pd_port" \
-  cargo test --locked -p crawl4rs-server --lib tests::batch_503_retry_publishes_one_terminal_result -- --ignored --exact
+OXCRAWL_TEST_TIKV_PD="127.0.0.1:$pd_port" "$@"
