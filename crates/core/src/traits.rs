@@ -385,15 +385,24 @@ impl HostPace {
             .map_err(|_| "robots origin limiter already initialized")
     }
 
-    pub fn robots_wire_budget(&self, min_spacing: Duration) -> Option<crate::SharedOriginBudget> {
-        self.robots_regional
-            .get()
-            .map(|limiter| crate::SharedOriginBudget {
+    pub fn robots_wire_budget(
+        &self,
+        url: &str,
+        min_spacing: Duration,
+    ) -> Option<crate::SharedOriginBudget> {
+        if crate::origin(url)
+            .ok()
+            .and_then(|origin| crate::trial_probe_for_origin(&origin))
+            .is_some()
+            && let Some(limiter) = self.robots_regional.get()
+        {
+            return Some(crate::SharedOriginBudget {
                 limiter: limiter.clone(),
                 lease: None,
                 min_spacing,
-            })
-            .or_else(|| self.wire_budget(min_spacing))
+            });
+        }
+        self.wire_budget(min_spacing)
     }
 
     /// Publishes a retained origin-specific cooldown to the regional budget.

@@ -495,7 +495,7 @@ impl RobotsCache {
                     approval_expires_at = approval_expires_at.min(expiry);
                 }
                 let spacing = self.approved_policy_spacing(&url);
-                let budget = self.coordinator.robots_wire_budget(spacing);
+                let budget = self.coordinator.robots_wire_budget(&url, spacing);
                 if budget.is_none() && !spacing.is_zero() {
                     let next = Instant::now().checked_add(spacing).ok_or_else(|| {
                         CrawlError::RobotsUnavailable(

@@ -679,7 +679,10 @@ impl Fetcher for RobotsProbeFetch {
                 && url.username().is_empty()
                 && url.password().is_none()
         });
-        if !literal_policy {
+        let trial = origin(&req.url)
+            .ok()
+            .and_then(|origin| trial_probe_for_origin(&origin));
+        if !literal_policy || trial.is_none() {
             if request_signing::current_request_audit().is_none() {
                 // This typed failure leaves the cache unchanged. A leased crawl
                 // can retry and follow the publisher's redirect with a signature.
@@ -765,17 +768,29 @@ mod robots_probe_tests {
             limiter: Arc::new(Limiter),
             min_spacing: std::time::Duration::ZERO,
         });
-        fetch.fetch(request.clone()).await.unwrap();
+        assert!(fetch.fetch(request.clone()).await.is_err());
+        let probe = || Some(("https://example.com".into(), "trial-fixture".into()));
+        with_trial_probe(probe(), fetch.fetch(request.clone()))
+            .await
+            .unwrap();
         for url in [
             "https://example.com/page",
             "https://example.com/robots.txt?probe=true",
         ] {
             let mut redirected = request.clone();
             redirected.url = url.into();
-            assert!(fetch.fetch(redirected).await.is_err());
+            assert!(
+                with_trial_probe(probe(), fetch.fetch(redirected))
+                    .await
+                    .is_err()
+            );
         }
         request.follow_redirects = true;
-        assert!(fetch.fetch(request).await.is_err());
+        assert!(
+            with_trial_probe(probe(), fetch.fetch(request))
+                .await
+                .is_err()
+        );
         assert_eq!(direct.0.load(Ordering::Relaxed), 1);
         assert_eq!(signed.0.load(Ordering::Relaxed), 0);
     }

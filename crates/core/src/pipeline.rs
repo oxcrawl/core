@@ -2044,8 +2044,10 @@ impl HostPace {
         headers: &[(String, String)],
         body: &[u8],
     ) -> Result<(), CrawlError> {
-        if let Some(limiter) = self.robots_regional.get() {
-            let origin = crate::origin(url)?;
+        if let Some(limiter) = self.robots_regional.get()
+            && let Ok(origin) = crate::origin(url)
+            && crate::trial_probe_for_origin(&origin).is_some()
+        {
             let remaining = self.observe_response(&origin, status, headers, body);
             if !remaining.is_zero() {
                 limiter.defer(&origin, remaining, None).await?;
