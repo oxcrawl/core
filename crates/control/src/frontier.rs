@@ -30,7 +30,7 @@ pub const LEASE_MS: u64 = 180_000;
 pub const LEASE_RENEW_MS: u64 = LEASE_MS / 3;
 /// An item whose lease expired more than this many times is failed instead of pulled again.
 pub const MAX_REDELIVERIES: u32 = 5;
-const TOKEN_MILLI: i64 = 1_000;
+pub(crate) const TOKEN_MILLI: i64 = 1_000;
 
 /// Runtime partition count. All replicas must agree; changing it requires an empty frontier.
 pub fn partitions() -> u32 {
@@ -215,6 +215,13 @@ pub fn take_token(row: Option<RateRow>, now_ms: u64, rps_milli: i64) -> Option<R
     }
 }
 
+#[derive(Default)]
+pub struct FrontierPull {
+    pub items: Vec<FrontierItem>,
+    /// When to try again if no new wake arrives.
+    pub retry_at_ms: Option<u64>,
+}
+
 #[async_trait]
 pub trait Frontier: Send + Sync {
     async fn enqueue(&self, item: FrontierItem) -> Result<(), ControlError>;
@@ -234,6 +241,17 @@ pub trait Frontier: Send + Sync {
         lane: &str,
         limit: usize,
     ) -> Result<Vec<FrontierItem>, ControlError>;
+    async fn pull_with_retry(
+        &self,
+        partitions: &[u32],
+        lane: &str,
+        limit: usize,
+    ) -> Result<FrontierPull, ControlError> {
+        Ok(FrontierPull {
+            items: self.pull(partitions, lane, limit).await?,
+            retry_at_ms: None,
+        })
+    }
     async fn ack(&self, id: &str) -> Result<(), ControlError>;
     async fn ack_item(&self, item: &FrontierItem) -> Result<(), ControlError> {
         self.ack(&item.id).await

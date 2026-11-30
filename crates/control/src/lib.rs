@@ -33,9 +33,9 @@ pub use error::ControlError;
 #[cfg(any(test, feature = "local"))]
 pub use frontier::MemoryFrontier;
 pub use frontier::{
-    CLAIM_REFRESH_MS, Frontier, FrontierItem, LEASE_RENEW_MS, LIVE_REFRESH_MS, MAX_REDELIVERIES,
-    PARTITIONS, StoppedDelivery, claim_needs_refresh, live_needs_refresh, partition_of, partitions,
-    unix_ms,
+    CLAIM_REFRESH_MS, Frontier, FrontierItem, FrontierPull, LEASE_RENEW_MS, LIVE_REFRESH_MS,
+    MAX_REDELIVERIES, PARTITIONS, StoppedDelivery, claim_needs_refresh, live_needs_refresh,
+    partition_of, partitions, unix_ms,
 };
 pub use job::PublicSigningRecord;
 pub use job::{

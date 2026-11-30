@@ -1217,11 +1217,27 @@ impl CrawlService {
                 next_claim_ms = now_ms.saturating_add(CLAIM_REFRESH_MS);
             }
             let free = slots.available_permits();
-            let mut backoff = false;
+            let mut idle_ms = 2_000;
             if free > 0 && !owned.is_empty() {
-                match self.frontier.pull(&owned, lane, free.min(PULL_BATCH)).await {
-                    Ok(batch) if !batch.is_empty() => {
-                        for item in batch {
+                let started = Instant::now();
+                match self
+                    .frontier
+                    .pull_with_retry(&owned, lane, free.min(PULL_BATCH))
+                    .await
+                {
+                    Ok(batch) if !batch.items.is_empty() => {
+                        let elapsed_ms = started.elapsed().as_millis() as u64;
+                        if elapsed_ms >= 250 {
+                            tracing::info!(
+                                lane,
+                                elapsed_ms,
+                                owned = owned.len(),
+                                available_slots = free,
+                                delivered = batch.items.len(),
+                                "frontier pull latency"
+                            );
+                        }
+                        for item in batch.items {
                             // Only this loop takes permits, so `pull` never returns more than are free.
                             let Ok(permit) = Arc::clone(&slots).acquire_owned().await else {
                                 break;
@@ -1236,21 +1252,24 @@ impl CrawlService {
                         }
                         continue;
                     }
-                    Ok(_) => {}
+                    Ok(batch) => {
+                        if let Some(retry_at_ms) = batch.retry_at_ms {
+                            idle_ms = idle_ms.min(retry_at_ms.saturating_sub(unix_ms()).max(1));
+                        }
+                    }
                     Err(err) => {
                         tracing::debug!(%err, "frontier pull");
-                        backoff = true;
+                        idle_ms = 500;
                     }
                 }
             }
-            let idle = Duration::from_millis(if backoff { 500 } else { 2_000 });
             if let Some(epoch) = crate::lane_wake::wait_for_lane_work(
                 self.frontier.as_ref(),
                 lane,
                 wake_epoch,
                 [&self.frontier_notify, &freed],
                 &mut shutdown,
-                idle,
+                Duration::from_millis(idle_ms),
             )
             .await
             {
