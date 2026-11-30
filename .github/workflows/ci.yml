@@ -79,7 +79,7 @@ jobs:
     needs: rust-quality
     # The shared runner pool provides real rings, local databases and syscall tracing.
     if: github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: [self-hosted, crawl4rs]
+    runs-on: [self-hosted, linux, x64, core-linux-x64]
     timeout-minutes: 90
     env:
       # Keep the release comparison build fast on the runtime runner.
@@ -93,9 +93,7 @@ jobs:
       - name: Use the local toolchain and caches
         run: |
           set -euo pipefail
-          command -v python3.14 >/dev/null
-          rust_channel="$(python3.14 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')"
-          rustc --version | grep -Fq "rustc $rust_channel "
+          bash scripts/check-core-runner.sh
           command -v gcc >/dev/null
           command -v cmake >/dev/null
           command -v ccache >/dev/null
@@ -196,7 +194,7 @@ jobs:
 
   regional-infrastructure:
     name: regional infrastructure
-    runs-on: [self-hosted, crawl4rs]
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
