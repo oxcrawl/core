@@ -221,14 +221,14 @@ pub trait JobStore: Send + Sync {
         Err(ControlError::msg("regional robots budget unavailable"))
     }
     /// The first signed page wire attempt may redeem its own robots rate grant.
-    async fn reserve_trial_page_budget(
+    async fn reserve_probed_page_budget(
         &self,
         _origin: &str,
         _rps_milli: u32,
         _min_spacing_ms: u64,
         _probe_id: &str,
     ) -> Result<u64, ControlError> {
-        Err(ControlError::msg("regional trial page budget unavailable"))
+        Err(ControlError::msg("regional probed page budget unavailable"))
     }
     async fn defer_robots_budget(
         &self,

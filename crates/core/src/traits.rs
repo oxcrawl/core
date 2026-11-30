@@ -392,7 +392,7 @@ impl HostPace {
     ) -> Option<crate::SharedOriginBudget> {
         if crate::origin(url)
             .ok()
-            .and_then(|origin| crate::trial_probe_for_origin(&origin))
+            .and_then(|origin| crate::page_probe_for_origin(&origin))
             .is_some()
             && let Some(limiter) = self.robots_regional.get()
         {

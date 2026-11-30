@@ -2046,7 +2046,7 @@ impl HostPace {
     ) -> Result<(), CrawlError> {
         if let Some(limiter) = self.robots_regional.get()
             && let Ok(origin) = crate::origin(url)
-            && crate::trial_probe_for_origin(&origin).is_some()
+            && crate::page_probe_for_origin(&origin).is_some()
         {
             let remaining = self.observe_response(&origin, status, headers, body);
             if !remaining.is_zero() {

@@ -87,13 +87,13 @@ impl RegionalOriginLimiter {
         } else {
             Some(execution_item(lease)?)
         };
-        let probe = crawl4rs_core::trial_probe_for_origin(origin);
+        let probe = crawl4rs_core::page_probe_for_origin(origin);
         for _ in 0..64 {
             let wait = match (&item, probe.as_deref()) {
                 (Some(item), Some(probe_id)) => {
                     crawl4rs_control::with_item_lease(
                         item.clone(),
-                        self.jobs.reserve_trial_page_budget(
+                        self.jobs.reserve_probed_page_budget(
                             origin,
                             self.rps_milli,
                             spacing,
@@ -261,7 +261,7 @@ mod tests {
         let page_grant = || {
             crawl4rs_control::with_item_lease(
                 item.clone(),
-                store.reserve_trial_page_budget(&paired_origin, 1000, 0, &probe),
+                store.reserve_probed_page_budget(&paired_origin, 1000, 0, &probe),
             )
         };
         assert_eq!(

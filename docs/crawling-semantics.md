@@ -112,19 +112,21 @@ artifact. The worker still publishes the durable page and the Gateway's history
 recovery settles its reservation. Losing the internal result path falls back to
 reading the same crawl ID.
 
-To start robots while Gateway checks quota, set
-`OXCRAWL_TRIAL_ROBOTS_PREFETCH=1` on Gateway and `OXCRAWL_UNSIGNED_ROBOTS=1`
-on the HTTP fetch slots. The preflight goes through Admit to the configured
-local fetch slots. The partition owner can issue a public, rate-limited
-`GET /robots.txt` without a signature, user credit, or crawl job. It uses the
-same TiKV per-origin bucket and cooldown as page traffic. The unsigned path is
-only available inside a trial probe and its associated same-origin crawl. The first same-origin
-page wire attempt can redeem the one-time rate grant acquired by its robots
-probe. Publisher spacing and cooldowns still apply. Retry and redirect wire
-attempts reserve their own grants. The general-purpose HTTP fetch remains signed. If a robots redirect leaves the literal policy
-endpoint, the preflight stops and the leased crawl can follow it using the
-existing signed path. Keep the internal routes private and use the existing
-internal token between the services. All switches are off when unset.
+General-public HTTP workers use unsigned public `GET /robots.txt` by default
+with the same TiKV per-origin bucket and cooldown as page traffic. The first
+same-origin page wire attempt can redeem the one-time grant acquired by its
+robots probe. Publisher spacing still applies. Redirect and retry wire attempts
+reserve their own grants. Page content still uses the ordinary signed transport.
+Set `OXCRAWL_UNSIGNED_ROBOTS=0` to restore signed robots on an HTTP worker.
+
+To start robots before Gateway checks quota, set
+`OXCRAWL_TRIAL_ROBOTS_PREFETCH=1` on Gateway. The preflight is trial-only
+and goes through Admit to the configured local HTTP fetch slots. The partition
+owner can issue the policy request without user credit or a crawl job. If a
+robots redirect leaves the same-origin literal policy endpoint, the preflight
+stops and the leased crawl can follow it using the existing signed path. Keep
+the internal routes private and use the existing internal token between the
+services. The Gateway trial-specific switches are off when unset.
 
 Auto classifies complete, nontruncated HTML on the bounded CPU executor using
 decoded DOM text and executable scripts. Classification builds the DOM in
