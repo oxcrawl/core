@@ -100,33 +100,29 @@ queue/dispatch time without adding regional state or changing the protocol.
 Result-read records include completed read count/time even on timeout; artifact
 write records separate object persistence from overall durable publication.
 
-The Tokyo trial latency path is opt-in. The Gateway uses
-`OXCRAWL_TRIAL_WAIT_PAGE=1` for the short internal wait and active fetch wake.
-Set `OXCRAWL_TRIAL_FETCH_WAKE_PEERS` on Admit to the loopback addresses of the
-HTTP fetch slots. The existing TiKV wake remains available if a slot cannot be
-reached. For direct result delivery, set `OXCRAWL_TRIAL_EARLY_RESULT=1` on the
-Gateway and `OXCRAWL_TRIAL_ADMIT_RESULT_PEERS` on HTTP fetch slots to the
-loopback Admit addresses. The result is eligible after policy checks and lease
-verification when it fits the internal size limit and requires no durable
-artifact. The worker still publishes the durable page and the Gateway's history
-recovery settles its reservation. Losing the internal result path falls back to
-reading the same crawl ID.
+Synchronous single-page requests use the short internal wait and active worker
+wake by default when the Gateway has an internal token. Set
+`OXCRAWL_TRIAL_FETCH_WAKE_PEERS` on Admit to the loopback addresses of the
+HTTP and Browser fetch slots. The durable TiKV wake remains available if a
+slot cannot be reached. Set `OXCRAWL_TRIAL_ADMIT_RESULT_PEERS` on fetch
+slots to the loopback Admit addresses. An eligible document can be sent
+directly once it passes policy and lease checks and needs no durable artifact.
+The worker still publishes the durable page and history recovery settles
+its reservation. Streaming callers receive the direct result as a preview
+and a completion event after durable publication. The Gateway falls back
+to reading the same crawl ID if the direct connection is unavailable.
 
-General-public HTTP workers use unsigned public `GET /robots.txt` by default
-with the same TiKV per-origin bucket and cooldown as page traffic. The first
-same-origin page wire attempt can redeem the one-time grant acquired by its
-robots probe. Publisher spacing still applies. Redirect and retry wire attempts
-reserve their own grants. Page content still uses the ordinary signed transport.
-Set `OXCRAWL_UNSIGNED_ROBOTS=0` to restore signed robots on an HTTP worker.
-
-To start robots before Gateway checks quota, set
-`OXCRAWL_TRIAL_ROBOTS_PREFETCH=1` on Gateway. The preflight is trial-only
-and goes through Admit to the configured local HTTP fetch slots. The partition
-owner can issue the policy request without user credit or a crawl job. If a
-robots redirect leaves the same-origin literal policy endpoint, the preflight
-stops and the leased crawl can follow it using the existing signed path. Keep
-the internal routes private and use the existing internal token between the
-services. The Gateway trial-specific switches are off when unset.
+General-public workers use an unsigned public `GET /robots.txt` with the
+same TiKV per-origin bucket and cooldown as page traffic. The partition owner
+can start the robots request while the Gateway checks quota. The first
+same-origin page wire attempt can redeem that request's one-time rate grant.
+Publisher spacing and cooldowns still apply. Redirects and retries reserve
+their own grants. Page content still uses the ordinary signed transport.
+An approved-source worker keeps its reviewed fetch path. A robots redirect
+outside the same-origin literal policy endpoint can be followed by the
+leased crawl through the signed transport. Keep the internal routes private.
+Use `OXCRAWL_PAGE_LATENCY=0` on Gateway to disable the direct path and
+`OXCRAWL_UNSIGNED_ROBOTS=0` on workers to restore signed robots.
 
 Auto classifies complete, nontruncated HTML on the bounded CPU executor using
 decoded DOM text and executable scripts. Classification builds the DOM in

@@ -305,6 +305,8 @@ fn fetch_router(service: Arc<CrawlService>) -> Router {
 struct TrialRobotsRequest {
     url: String,
     probe_id: uuid::Uuid,
+    #[serde(default)]
+    browser: bool,
 }
 
 async fn forward_trial_robots(
@@ -317,7 +319,7 @@ async fn forward_trial_robots(
     }
     state
         .service
-        .forward_trial_robots(&body.url, body.probe_id)
+        .forward_trial_robots(&body.url, body.probe_id, body.browser)
         .await;
     StatusCode::NO_CONTENT
 }
@@ -335,7 +337,10 @@ async fn trial_robots(
     {
         return StatusCode::UNAUTHORIZED;
     }
-    if service.start_trial_robots(body.url, body.probe_id).await {
+    if service
+        .start_trial_robots(body.url, body.probe_id, body.browser)
+        .await
+    {
         StatusCode::NO_CONTENT
     } else {
         StatusCode::NOT_FOUND
@@ -348,7 +353,7 @@ async fn trial_wake(
 ) -> StatusCode {
     let mut tokens = headers.get_all("x-internal-token").iter();
     match tokens.next().and_then(|token| token.to_str().ok()) {
-        Some(token) if tokens.next().is_none() && service.notify_http_fetcher(token) => {
+        Some(token) if tokens.next().is_none() && service.notify_page_fetcher(token) => {
             StatusCode::NO_CONTENT
         }
         _ => StatusCode::UNAUTHORIZED,
