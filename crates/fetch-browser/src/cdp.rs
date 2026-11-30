@@ -131,59 +131,26 @@ impl BrowserFactory for CdpFactory {
         drop(cmd);
         let (advertised, stderr) =
             crawl4rs_fetch_uring::browser_devtools_advertisement(stderr.into()).await?;
-        let browser_ws = devtools_endpoint(&advertised, port)?.to_string();
-        let (wire, _) = connect_async(&browser_ws)
-            .await
-            .map_err(|err| CrawlError::fetch(format!("cdp websocket: {err}")))?;
-        let mut owned = ClosingSession(Some(CdpSession {
-            main_frame: None,
+        let endpoint = devtools_endpoint(&advertised, port)?.to_string();
+        let control = connect_devtools(endpoint.clone()).await?;
+        Ok(Box::new(ClosingSession(Some(ChromeProcess {
             signed_transport: cfg.signed_transport,
             child,
             _stderr: stderr,
-            socket: PolicySocket::new(wire),
-            next_id: 1,
-            session_id: String::new(),
-            events: VecDeque::new(),
-            readiness: NavigationReadiness::default(),
-            status: 0,
-            final_url: String::new(),
-            headers: Vec::new(),
-            last_js: None,
-            network: Vec::new(),
-            console: Vec::new(),
-            action_returns: Vec::new(),
-            action_shot: None,
-            action_pdf: None,
-        }));
-        let session = owned.0.as_mut().expect("active Chromium session");
-        let created = cdp_call(
-            &mut session.socket,
-            &mut session.next_id,
-            &mut session.events,
-            None,
-            "Target.createTarget",
-            json!({"url": "about:blank"}),
-        )
-        .await?;
-        let target_id = created["result"]["targetId"]
-            .as_str()
-            .ok_or_else(|| CrawlError::fetch("cdp createTarget missing targetId"))?
-            .to_string();
-        let attached = cdp_call(
-            &mut session.socket,
-            &mut session.next_id,
-            &mut session.events,
-            None,
-            "Target.attachToTarget",
-            json!({"targetId": target_id, "flatten": true}),
-        )
-        .await?;
-        session.session_id = attached["result"]["sessionId"]
-            .as_str()
-            .ok_or_else(|| CrawlError::fetch("cdp attachToTarget missing sessionId"))?
-            .to_string();
-        Ok(Box::new(owned))
+            endpoint,
+            control,
+            next_control_id: 1,
+            active: None,
+            context_disposed: false,
+        }))))
     }
+}
+
+async fn connect_devtools(browser_ws: String) -> Result<PolicySocket, CrawlError> {
+    let (wire, _) = connect_async(&browser_ws)
+        .await
+        .map_err(|err| CrawlError::fetch(format!("cdp websocket: {err}")))?;
+    Ok(PolicySocket::new(wire))
 }
 
 fn browser_environment(
@@ -310,9 +277,6 @@ impl NavigationReadiness {
 
 struct CdpSession {
     main_frame: Option<String>,
-    signed_transport: bool,
-    child: Child,
-    _stderr: crawl4rs_fetch_uring::BrowserStderr,
     socket: PolicySocket,
     next_id: i64,
     session_id: String,
@@ -329,51 +293,131 @@ struct CdpSession {
     action_pdf: Option<Vec<u8>>,
 }
 
-struct ClosingSession(Option<CdpSession>);
+struct ChromeProcess {
+    child: Child,
+    _stderr: crawl4rs_fetch_uring::BrowserStderr,
+    endpoint: String,
+    signed_transport: bool,
+    control: PolicySocket,
+    next_control_id: i64,
+    active: Option<CdpSession>,
+    context_disposed: bool,
+}
+
+struct ClosingSession(Option<ChromeProcess>);
 
 #[async_trait]
 impl BrowserSession for ClosingSession {
     async fn go(&mut self, req: &FetchRequest) -> Result<FetchedPage, CrawlError> {
+        let process = self.0.as_mut().expect("active Chromium process");
+        process.context_disposed = false;
+        if process.active.is_some() {
+            return Err(CrawlError::fetch(
+                "previous Chromium context was not disposed",
+            ));
+        }
+        if req.signing.is_some() && !process.signed_transport {
+            return Err(CrawlError::fetch(
+                "signed request requires a hardened browser session",
+            ));
+        }
+        if req.network_policy.is_none() {
+            return Err(CrawlError::Other("browser requires network policy".into()));
+        }
+        let deadline = tokio::time::Instant::now() + req.timeout;
+        let context_setup = Phase::start("browser_context_setup");
+        // Each crawl gets its own DevTools connection, event queue, policy tasks
+        // and incognito context. The control connection never handles page events.
+        let socket = connect_devtools(process.endpoint.clone()).await?;
+        let session = process.active.insert(CdpSession::new(socket));
+        session.socket.page_deadline = Some(deadline);
+        let context = session.open_context().await?;
+        context_setup.complete(true);
+        let mut request = req.clone();
+        request.timeout = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let page = session.go(&request).await;
+        for task in &session.socket.tasks {
+            task.abort();
+        }
+
+        let cleanup_budget = deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .saturating_sub(Duration::from_millis(5))
+            .min(Duration::from_millis(250));
+        let cleanup = Phase::start("browser_context_dispose");
+        let disposed = !cleanup_budget.is_zero()
+            && timeout(cleanup_budget, async {
+                cdp_call(
+                    &mut process.control,
+                    &mut process.next_control_id,
+                    &mut VecDeque::new(),
+                    None,
+                    "Target.disposeBrowserContext",
+                    json!({"browserContextId": context}),
+                )
+                .await?;
+                for task in session.socket.tasks.drain(..) {
+                    let _ = task.await;
+                }
+                Ok::<_, CrawlError>(())
+            })
+            .await
+            .is_ok_and(|result| result.is_ok());
+        cleanup.complete(disposed);
+        if disposed {
+            process.active = None;
+            process.context_disposed = true;
+        }
+        page
+    }
+
+    fn guarded_context_disposed(&self) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|process| process.context_disposed)
+    }
+
+    fn is_running(&mut self) -> bool {
         self.0
             .as_mut()
-            .expect("active Chromium session")
-            .go(req)
-            .await
+            .is_some_and(|process| matches!(process.child.try_wait(), Ok(None)))
     }
 }
 
 impl Drop for ClosingSession {
     fn drop(&mut self) {
-        let Some(mut session) = self.0.take() else {
+        let Some(mut process) = self.0.take() else {
             return;
         };
+        if let Some(session) = &process.active {
+            for task in &session.socket.tasks {
+                task.abort();
+            }
+        }
         let (Ok(handle), Ok(permit)) = (
             tokio::runtime::Handle::try_current(),
             BROWSER_SHUTDOWNS.try_acquire(),
         ) else {
-            // CdpSession drops here and kills the browser.
+            // The child has kill_on_drop set.
             return;
         };
         handle.spawn(async move {
-            for task in &session.socket.tasks {
-                task.abort();
-            }
             // Do not service additional policy requests. Keep existing
             // network leases in the socket until Chromium has stopped.
             let _ = timeout(Duration::from_secs(1), async {
-                let close = json!({"id": session.next_id, "method": "Browser.close"});
-                if session
-                    .socket
+                let close = json!({"id": process.next_control_id, "method": "Browser.close"});
+                if process
+                    .control
                     .wire
                     .send(Message::Text(close.to_string().into()))
                     .await
                     .is_ok()
                 {
-                    let _ = session.child.wait().await;
+                    let _ = process.child.wait().await;
                 }
             })
             .await;
-            drop(session);
+            drop(process);
             drop(permit);
         });
     }
@@ -556,20 +600,8 @@ fn recovery_content_ready(selector: &str) -> String {
     )
 }
 
-impl Drop for CdpSession {
-    fn drop(&mut self) {
-        let _ = self.child.start_kill();
-    }
-}
-
-#[async_trait]
-impl BrowserSession for CdpSession {
+impl CdpSession {
     async fn go(&mut self, req: &FetchRequest) -> Result<FetchedPage, CrawlError> {
-        if req.signing.is_some() && !self.signed_transport {
-            return Err(CrawlError::fetch(
-                "signed request requires a hardened browser session",
-            ));
-        }
         self.socket.policy = Some(
             req.network_policy
                 .clone()
@@ -870,6 +902,71 @@ impl BrowserSession for CdpSession {
 }
 
 impl CdpSession {
+    fn new(socket: PolicySocket) -> Self {
+        Self {
+            main_frame: None,
+            socket,
+            next_id: 1,
+            session_id: String::new(),
+            events: VecDeque::new(),
+            readiness: NavigationReadiness::default(),
+            status: 0,
+            final_url: String::new(),
+            headers: Vec::new(),
+            last_js: None,
+            network: Vec::new(),
+            console: Vec::new(),
+            action_returns: Vec::new(),
+            action_shot: None,
+            action_pdf: None,
+        }
+    }
+
+    async fn open_context(&mut self) -> Result<String, CrawlError> {
+        let context = self
+            .root_call(
+                "Target.createBrowserContext",
+                json!({"disposeOnDetach": true}),
+            )
+            .await?;
+        let context_id = context["result"]["browserContextId"]
+            .as_str()
+            .ok_or_else(|| CrawlError::fetch("cdp createBrowserContext missing browserContextId"))?
+            .to_string();
+        let created = self
+            .root_call(
+                "Target.createTarget",
+                json!({"url":"about:blank","browserContextId":context_id}),
+            )
+            .await?;
+        let target_id = created["result"]["targetId"]
+            .as_str()
+            .ok_or_else(|| CrawlError::fetch("cdp createTarget missing targetId"))?;
+        let attached = self
+            .root_call(
+                "Target.attachToTarget",
+                json!({"targetId":target_id,"flatten":true}),
+            )
+            .await?;
+        self.session_id = attached["result"]["sessionId"]
+            .as_str()
+            .ok_or_else(|| CrawlError::fetch("cdp attachToTarget missing sessionId"))?
+            .to_string();
+        Ok(context_id)
+    }
+
+    async fn root_call(&mut self, method: &str, params: Value) -> Result<Value, CrawlError> {
+        cdp_call(
+            &mut self.socket,
+            &mut self.next_id,
+            &mut self.events,
+            None,
+            method,
+            params,
+        )
+        .await
+    }
+
     async fn call(&mut self, method: &str, params: Value) -> Result<Value, CrawlError> {
         let session = self.session_id.clone();
         let value = cdp_call(
@@ -2933,30 +3030,117 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore]
-    async fn guarded_navigation_leaves_about_blank_and_disposes_sessions() {
-        if find_browser().is_none() {
-            return;
+    #[ignore = "requires an installed Chromium binary"]
+    async fn guarded_navigation_reuses_process_but_never_request_state() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        struct CountingFactory(AtomicUsize);
+        #[async_trait]
+        impl BrowserFactory for CountingFactory {
+            async fn launch(
+                &self,
+                cfg: &BrowserConfig,
+            ) -> Result<Box<dyn BrowserSession>, CrawlError> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                CdpFactory.launch(cfg).await
+            }
         }
-        let pool = BrowserPool::new(Arc::new(CdpFactory));
-        let first = pool
-            .run(&request("https://example.com/"))
-            .await
-            .expect("first navigation");
-        let html = String::from_utf8_lossy(&first.body);
-        assert!(html.contains("Example Domain"), "{html}");
-        assert!(
-            !first.final_url.starts_with("about:"),
-            "{}",
-            first.final_url
+
+        assert!(find_browser().is_some(), "Chromium is required");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let navigation_started = Arc::new(Notify::new());
+        let fixture_started = navigation_started.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut request = [0; 4096];
+                let Ok(Ok(size)) = timeout(Duration::from_secs(1), stream.read(&mut request)).await
+                else {
+                    continue;
+                };
+                if request[..size].starts_with(b"GET /hang ") {
+                    fixture_started.notify_one();
+                    let _ = timeout(Duration::from_secs(2), stream.read(&mut request)).await;
+                    continue;
+                }
+                let seed = request[..size].starts_with(b"GET /seed ");
+                let body = if seed {
+                    r#"<!doctype html><p id="result"></p><script>
+                        document.cookie = 'guarded_fixture=first; Path=/';
+                        localStorage.setItem('guarded_fixture', 'first');
+                        sessionStorage.setItem('guarded_fixture', 'first');
+                        document.getElementById('result').textContent =
+                            document.cookie.includes('guarded_fixture=first') &&
+                            localStorage.getItem('guarded_fixture') === 'first' &&
+                            sessionStorage.getItem('guarded_fixture') === 'first'
+                            ? 'state-seeded' : 'seed-failed';
+                        </script>"#
+                } else {
+                    r#"<!doctype html><p id="result"></p><script>
+                        document.getElementById('result').textContent =
+                            document.cookie.includes('guarded_fixture=') ||
+                            localStorage.getItem('guarded_fixture') !== null ||
+                            sessionStorage.getItem('guarded_fixture') !== null
+                            ? 'state-leaked' : 'context-clean';
+                        </script>"#
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        });
+
+        let factory = Arc::new(CountingFactory(AtomicUsize::new(0)));
+        let pool = BrowserPool::new(factory.clone());
+        let mut elapsed = Vec::new();
+        for index in 0..6 {
+            let (path, expected) = if index == 0 {
+                ("seed", "<p id=\"result\">state-seeded</p>")
+            } else {
+                ("read", "<p id=\"result\">context-clean</p>")
+            };
+            let mut req = request(&format!("http://{address}/{path}"));
+            req.browser.signed_transport = true;
+            let start = std::time::Instant::now();
+            let page = pool.run(&req).await.expect("guarded navigation");
+            elapsed.push(start.elapsed());
+            assert_eq!(page.status, 200);
+            assert_eq!(page.final_url, req.url);
+            let html = String::from_utf8_lossy(&page.body);
+            assert!(html.contains(expected), "{html}");
+            assert_eq!(pool.len().await, 1, "one idle Chromium after cleanup");
+        }
+        assert_eq!(factory.0.load(Ordering::Relaxed), 1);
+
+        let mut req = request(&format!("http://{address}/hang"));
+        req.browser.signed_transport = true;
+        let mut cancelled = Box::pin(pool.run(&req));
+        tokio::select! {
+            signal = timeout(Duration::from_secs(5), navigation_started.notified()) => {
+                signal.expect("request reached Chromium navigation");
+            }
+            result = &mut cancelled => panic!("blocked navigation unexpectedly returned: {result:?}"),
+        }
+        drop(cancelled);
+        assert_eq!(
+            pool.len().await,
+            0,
+            "cancelled Chromium cannot return to the pool"
         );
-        assert_eq!(first.status, 200);
-        let second = pool
-            .run(&request("https://example.com/"))
-            .await
-            .expect("second navigation");
-        assert!(String::from_utf8_lossy(&second.body).contains("Example Domain"));
-        assert_eq!(pool.len().await, 0, "guarded sessions are disposable");
+        req.url = format!("http://{address}/read");
+        let recovered = pool.run(&req).await.expect("launch after cancellation");
+        assert!(
+            String::from_utf8_lossy(&recovered.body).contains("<p id=\"result\">context-clean</p>")
+        );
+        assert_eq!(factory.0.load(Ordering::Relaxed), 2);
+        server.abort();
+        elapsed[1..].sort_unstable();
+        eprintln!(
+            "Chromium cold {:?}, warm median {:?}",
+            elapsed[0], elapsed[3]
+        );
     }
 }
 
