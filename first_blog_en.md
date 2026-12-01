@@ -1,12 +1,20 @@
 # oxcrawl
 
-oxcrawl makes one fetch one call. Submit a URL, and that call retrieves the page from the origin and returns complete Markdown. Use **Scrape** for a single page. Use **Crawl** to start from a seed URL and continue within the depth, path, domain, and page limits you set. Every page goes through the same conversion.
+We are glad to announce today that the site is officially live.
 
-You get the complete body, a live result for this request, low latency, coverage across many sites without saturating any one of them, and Markdown a model can take directly. Every request identifies itself as oxcrawl. Payables to origins accrue in stablecoin and clear in one transfer once they reach a settlement batch. oxcrawl is in active development, and these behaviors are already fixed.
+We are oxcrawl. The name comes from Rust and crawling together: oxide and crawl. We are a live, high-quality, compliant crawler API provider, and we aim to be the most compliant collection infrastructure. We offer a hosted crawler and an AI-ready data collection API. You pay for crawls, and we return 70% or more of that revenue to the sites that were crawled. oxcrawl's goal is to raise that share as high as it can.
+
+oxcrawl turns a fetch into one simple call. Submit a URL, and that call retrieves the page from the origin and returns complete Markdown. That is all oxcrawl does.
+
+Use **Scrape** for a single page. Use **Crawl** to start from a seed URL and continue within the depth, path, domain, and page limits you set. Every page goes through the same conversion.
+
+You get the complete body, a live result for this request, low latency, coverage across many sites without saturating any one of them, and Markdown a model can take directly.
+
+Every request identifies itself as oxcrawl. Payables to origins accrue in stablecoin and clear in one transfer once they reach a settlement batch. oxcrawl is in active development, and these behaviors are already fixed.
 
 ## Complete body
 
-The default result is Markdown, and the page structure stays in the result. Headings, lists, links, code, math, footnotes, and diagram fences are kept as they appear on the source page. Code blocks keep their indentation, blank lines, and literals. Simple tables become Markdown tables. Tables with merged cells or nested tables keep their HTML, so they are not flattened into a paragraph of plain text. Links resolve to the final URL after redirects. Images, audio, and video keep responsive and lazy-loaded URLs. Open Graph and JSON-LD come back with the page metadata.
+The default result is Markdown, the page structure stays in the result, and the Markdown follows GitHub Flavored Markdown. Headings, lists, links, code, math, footnotes, and diagram fences are kept as they appear on the source page. Code blocks keep their indentation, blank lines, and literals. Simple tables become Markdown tables. Tables with merged cells or nested tables keep their HTML, so they are not flattened into a paragraph of plain text. Links resolve to the final URL after redirects. Images, audio, and video keep responsive and lazy-loaded URLs. Open Graph and JSON-LD come back with the page metadata.
 
 A page whose body appears only after scripts run is upgraded to a browser, and the rendered body is written into the same result. A long article that already has a readable body stays on HTTP, and a browser is not opened first. The same logical page is upgraded at most once. Open shadow roots are included in the rendered snapshot. On a video page with no readable body, when the origin provides a single VideoObject whose description is substantial enough, the title, description, duration, and upload date are written into the result.
 
@@ -64,7 +72,7 @@ Every request also carries a new request ID and a signature. The signature cover
 
 Network crawls always check `robots.txt`. The check cannot be turned off. Scrape, Crawl, sitemaps, retries, and every redirect use the same check. A disallowed URL does not receive a content request. robots rules are cached from the origin for at most about an hour and revalidated with `ETag` or `Last-Modified`. The cache stores the rules, not the page body.
 
-Each valid fetch records one ledger entry. On a paid request, a page that returns HTTP success, was not blocked, and has non-empty content counts as one entry, priced at the actual unit price of that purchase lot. By default, **70%** goes to the final origin that delivered the content. Failures, empty pages, retries, redirects, and browser upgrades are not recorded again. Free allowance and gifted allowance create no payable to the origin. An agreement with the origin can set a higher share, up to 100% of what was actually paid for that page. The share is frozen when the job starts.
+Each valid fetch records one ledger entry. On a paid request, a page that returns HTTP success, was not blocked, and has non-empty content counts as one entry, priced at the actual unit price of that purchase lot. By default, **70%** goes to the final origin that delivered the content. Failures, empty pages, retries, redirects, and browser upgrades are not recorded again. Free allowance and gifted allowance create no payable to the origin. An agreement with the origin can set a higher share. The share is frozen when the job starts.
 
 Payables for the same origin accrue first. A single page is usually worth less than the network fee of one transfer. Once the balance reaches a settlement batch, oxcrawl sends a transfer to the site owner who has completed DNS verification for the domain. Origins that have not been claimed continue to accrue.
 
