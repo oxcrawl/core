@@ -51,6 +51,27 @@ been evicted, missing or unreachable rules without a cached policy also report
 For each network request, allow rules, content signals, and publisher spacing
 come from one robots snapshot. Browser regional admission uses the spacing
 captured in that request's origin lease.
+
+Core replicas share verified public robots rules through Redis when reachable.
+The default endpoint is `redis://127.0.0.1:6379/0` with namespace `core-local`.
+Core uses `OXCRAWL_ROBOTS_REDIS_URL` and `OXCRAWL_ROBOTS_REDIS_NAMESPACE`
+when set, and otherwise uses `OXCRAWL_REDIS_URL` and `OXCRAWL_REDIS_NAMESPACE`
+if present. An empty effective URL disables Redis. Use a separate namespace
+for each region, egress policy, and approved-source manifest. Process-local
+hits stay in memory. On a cold public lookup, Core checks Redis before
+fetching the origin. Keys separate origins, crawler user agents, and signed versus
+unsigned-probe configurations. Approved-source lookups use a separate key
+scope and still validate origin approval on every lookup. Unrestricted network
+lookups use their existing local path.
+
+Redis stores complete, directly fetched successful policies and their
+validators. Redirects, failures, partial responses, Retry-After responses,
+and responses marked private, no-store, or no-cache use the existing path.
+The shared entry retains the original one-hour expiry, and local publisher
+pacing still applies. Redis commands have a 30 ms budget and fall back to
+normal robots acquisition on a miss, timeout, or invalid entry. Monitor
+`robots_redis_hit`, `robots_redis_miss`, and `robots_network_probe` to
+compare reuse and origin traffic.
 Each process holds up to 4,096 local origin pacing slots. An idle slot becomes
 reusable after its scheduled wait ends. Existing origins keep their slots while
 requests hold or wait for them. Pacing admission returns `origin_budget_unavailable`

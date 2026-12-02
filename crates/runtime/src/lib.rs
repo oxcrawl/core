@@ -287,9 +287,27 @@ impl Crawler {
         } else {
             http.clone()
         };
-        let robots = RobotsCache::new(robots_http, opts.browser.user_agent.clone())
+        let mut robots = RobotsCache::new(robots_http, opts.browser.user_agent.clone())
             .with_coordinator(host_pace.clone())
             .with_approved_sources(approved_sources.clone());
+        let redis_url = std::env::var_os("OXCRAWL_ROBOTS_REDIS_URL")
+            .or_else(|| std::env::var_os("OXCRAWL_REDIS_URL"))
+            .unwrap_or_else(|| "redis://127.0.0.1:6379/0".into());
+        if !redis_url.is_empty() {
+            let invalid = |message| std::io::Error::new(std::io::ErrorKind::InvalidInput, message);
+            let url = redis_url
+                .to_str()
+                .ok_or_else(|| invalid("invalid robots Redis URL"))?;
+            let namespace = std::env::var_os("OXCRAWL_ROBOTS_REDIS_NAMESPACE")
+                .or_else(|| std::env::var_os("OXCRAWL_REDIS_NAMESPACE"))
+                .unwrap_or_else(|| "core-local".into());
+            let namespace = namespace
+                .to_str()
+                .ok_or_else(|| invalid("invalid robots Redis namespace"))?;
+            robots = robots
+                .with_shared_public_cache(url, namespace, unsigned_robots)
+                .map_err(invalid)?;
+        }
         let extract = if approved_sources.is_some() {
             StrategyExtractor::new(Arc::new(DisabledLlm))
         } else {
