@@ -17,6 +17,7 @@ crawl4rs-simd = { workspace = true }
 flate2 = { workspace = true }
 memchr = { workspace = true }
 quick-xml = { workspace = true }
+redis = { version = "1.8", default-features = false, features = ["tokio-comp"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }

@@ -11,24 +11,26 @@ use std::{
 use tokio::sync::Mutex;
 use url::Url;
 
+mod shared;
 mod tdm;
 
 const ROBOTS_VERIFICATION_BUDGET: Duration = Duration::from_secs(10);
+const VERIFIED_POLICY_TTL: Duration = Duration::from_secs(3600);
 const FIRST_FETCH_BUDGET: Duration = Duration::from_secs(7);
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct Rule {
     allow: bool,
     path: String,
 }
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 struct Group {
     agents: Vec<String>,
     rules: Vec<Rule>,
     delay: f64,
     signals: ContentSignals,
 }
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct RobotsTxt {
     groups: Vec<Group>,
     sitemaps: Vec<String>,
@@ -350,6 +352,7 @@ pub struct RobotsCache {
     cache: Mutex<OriginCache>,
     public_cache: Mutex<OriginCache>,
     tdm: tdm::Cache,
+    shared: Option<shared::SharedCache>,
 }
 fn robots_deadline_error(stage: &str, retry_cause: Option<&str>) -> CrawlError {
     if stage == "publisher_admission" {
@@ -374,7 +377,18 @@ impl RobotsCache {
             cache: Mutex::new(OriginCache::default()),
             public_cache: Mutex::new(OriginCache::default()),
             tdm: tdm::Cache::default(),
+            shared: None,
         }
+    }
+    /// Optional second-level cache for verified public policies.
+    pub fn with_shared_public_cache(
+        mut self,
+        url: &str,
+        namespace: &str,
+        unsigned_probe: bool,
+    ) -> Result<Self, &'static str> {
+        self.shared = Some(shared::SharedCache::new(url, namespace, unsigned_probe)?);
+        Ok(self)
     }
     pub fn with_coordinator(mut self, coordinator: Arc<crawl4rs_core::HostPace>) -> Self {
         self.coordinator = coordinator;
@@ -467,6 +481,26 @@ impl RobotsCache {
                 .ok_or_else(|| CrawlError::RobotsUnavailable(e.error.clone().unwrap_or_default()));
         }
         lookup.complete_as("robots_cache_miss", true);
+        let approved = self.approved_sources.is_some();
+        let shared = self.shared.as_ref().filter(|_| public_only || approved);
+        if let Some(shared) = shared
+            && entry.is_none()
+        {
+            let lookup = crawl4rs_core::latency::Phase::start("robots_redis_lookup");
+            if let Some(cached) = shared.get(key, &self.ua, approved).await
+                && let Some(robots) = cached.robots.clone()
+            {
+                // Approval may have expired while the shared lookup was in flight.
+                if let Some(sources) = &self.approved_sources {
+                    sources.validate_policy_origin(key)?;
+                }
+                let observed = cached.observed;
+                *entry = Some(cached);
+                lookup.complete_as("robots_redis_hit", true);
+                return Ok(PolicySnapshot { robots, observed });
+            }
+            lookup.complete_as("robots_redis_miss", true);
+        }
         let probe = crawl4rs_core::latency::Phase::start("robots_network_probe");
         let mut headers = Vec::new();
         if let Some(e) = entry.as_ref().filter(|e| e.last_known.is_some()) {
@@ -841,11 +875,11 @@ impl RobotsCache {
             None
         };
         let observed = Instant::now();
-        *entry = Some(Entry {
+        let verified = Entry {
             robots: Some(robots.clone()),
             last_known: Some(robots.clone()),
             observed: Some(observed),
-            expires: observed + Duration::from_secs(3600),
+            expires: observed + VERIFIED_POLICY_TTL,
             etag: (hop == 0)
                 .then(|| {
                     page.header("etag")
@@ -861,7 +895,25 @@ impl RobotsCache {
                 })
                 .flatten(),
             error: None,
-        });
+        };
+        *entry = Some(verified.clone());
+        // Share successful direct documents only. Local fallback, redirects and
+        // publisher cooldown responses retain their existing acquisition path.
+        if let Some(shared) = shared
+            && hop == 0
+            && (200..300).contains(&page.status)
+            && page.header("retry-after").is_none()
+            && !page.header("cache-control").is_some_and(|value| {
+                value.split(',').any(|directive| {
+                    let name = directive.split('=').next().unwrap_or_default().trim();
+                    ["private", "no-store", "no-cache"]
+                        .iter()
+                        .any(|excluded| name.eq_ignore_ascii_case(excluded))
+                })
+            })
+        {
+            shared.put(key, &self.ua, approved, verified).await;
+        }
         Ok(PolicySnapshot {
             robots,
             observed: Some(observed),
@@ -1829,6 +1881,96 @@ mod tests {
             assert_eq!(fetcher.calls.load(Ordering::SeqCst), 1);
         }
     }
+    #[tokio::test]
+    #[ignore = "requires isolated OXCRAWL_TEST_ROBOTS_REDIS_URL"]
+    async fn public_verified_policy_is_shared_with_original_expiry() {
+        let url = std::env::var("OXCRAWL_TEST_ROBOTS_REDIS_URL").unwrap();
+        let namespace = format!(
+            "test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let calls = Arc::new(AtomicUsize::new(0));
+        let replica = |ua: &str, endpoint: &str, unsigned| {
+            RobotsCache::new(
+                Arc::new(Fake {
+                    calls: calls.clone(),
+                    status: 200,
+                    challenge: false,
+                }),
+                ua,
+            )
+            .with_shared_public_cache(endpoint, &namespace, unsigned)
+            .unwrap()
+        };
+        let writer = replica("oxcrawl/1", &url, false);
+        let reader = replica("oxcrawl/1", &url, false);
+        let origin = "https://example.com";
+        let path = "https://example.com/private";
+        assert!(
+            !writer
+                .allowed_public(path, "oxcrawl/1", true)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !reader
+                .allowed_public(path, "oxcrawl/1", true)
+                .await
+                .unwrap()
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let first = writer.public_cache.lock().await.entries[origin].clone();
+        let second = reader.public_cache.lock().await.entries[origin].clone();
+        let first = first.lock().await;
+        let second = second.lock().await;
+        assert!(second.as_ref().unwrap().expires <= first.as_ref().unwrap().expires);
+        assert_eq!(second.as_ref().unwrap().etag.as_deref(), Some("v1"));
+
+        assert!(!reader.allowed(path, "oxcrawl/1").await.unwrap());
+        assert!(
+            !replica("oxcrawl/2", &url, false)
+                .allowed_public(path, "oxcrawl/2", true)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !replica("oxcrawl/1", &url, true)
+                .allowed_public(path, "oxcrawl/1", true)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !replica("oxcrawl/1", "redis://127.0.0.1:0", false)
+                .allowed_public(path, "oxcrawl/1", true)
+                .await
+                .unwrap()
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 5);
+
+        let sources = Arc::new(crawl4rs_core::ApprovedSources::from_json(r#"{
+            "https://example.com/feed":{"review":"review-1","expires_at":4000000000,"min_interval_ms":1500,"fields":{"count":"number"}}
+        }"#).unwrap());
+        let approved_writer =
+            replica("oxcrawl/1", &url, false).with_approved_sources(Some(sources.clone()));
+        let approved_reader =
+            replica("oxcrawl/1", &url, false).with_approved_sources(Some(sources));
+        assert!(!approved_writer.allowed(path, "oxcrawl/1").await.unwrap());
+        assert!(!approved_reader.allowed(path, "oxcrawl/1").await.unwrap());
+        let unapproved = replica("oxcrawl/1", &url, false).with_approved_sources(Some(Arc::new(
+            crawl4rs_core::ApprovedSources::from_json("{}").unwrap(),
+        )));
+        assert!(matches!(
+            unapproved.allowed(path, "oxcrawl/1").await,
+            Err(CrawlError::PolicyDenied(_))
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 6);
+    }
+
     #[tokio::test]
     async fn concurrent_loads_share_one_fetch_and_expired_entries_refresh() {
         let (r, calls) = cache(200, false);
