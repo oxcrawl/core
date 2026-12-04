@@ -9,7 +9,7 @@ ownership. CPU execution, admission limits, cancellation-safe buffer ownership,
 regional state, lease fencing and mandatory container capability probes retain
 their existing requirements.
 
-Independently operated Chromium, TiKV/PD and S3 services are outside this
+Independently operated Chromium, TiKV/PD, S3 and Redis services are outside this
 boundary. Existing upstream client/SDK transport internals are also outside the
 migration scope; do not fork those libraries solely to replace their I/O.
 Keep timeouts, bounded concurrency/retries, cancellation, authentication and
@@ -26,6 +26,8 @@ The current integrations are:
 - `hyper-rustls` / `hyper-util`: library-managed internal RPC and webhook HTTP.
 - `tokio-tungstenite`: library-managed CDP WebSocket transport.
 - `tracing-subscriber`: the library's logging internals.
+- `redis`: upstream connection and command transport for the optional shared
+  robots cache. Its existing call sites and bounds are recorded in the contract.
 
 The source guard excludes only the six exact, count-limited client integration
 findings recorded in the contract. It does not exempt whole files, crates, or

@@ -16,7 +16,7 @@ pub fn xxh3(data: &[u8]) -> u64 {
 pub fn find_header_end(buf: &[u8]) -> Option<usize> {
     if buf.len() >= 64 && arch::avx2_available() {
         // SAFETY: AVX2 support was checked on this CPU.
-        unsafe { arch::find_header_end_avx2(buf).or_else(|| find_header_end_scalar(buf)) }
+        unsafe { arch::find_header_end_avx2(buf) }
     } else {
         find_header_end_scalar(buf)
     }
@@ -241,17 +241,22 @@ mod tests {
     }
 
     #[test]
-    fn header_scan_random_agrees() {
-        let mut buf = vec![b'a'; 4096];
-        buf[3000..3004].copy_from_slice(b"\r\n\r\n");
-        buf[100] = b'\r';
-        buf[101] = b'\n';
-        if arch::avx2_available() {
-            // SAFETY: AVX2 support was checked on this CPU.
-            let found = unsafe { arch::find_header_end_avx2(&buf) };
-            assert_eq!(find_header_end_scalar(&buf), found);
-        } else {
-            assert_eq!(find_header_end(&buf), Some(3000));
+    fn header_scan_matches_scalar_across_vector_boundaries_and_tails() {
+        let mut buf = [b'a'; 132];
+        for len in 60..=buf.len() {
+            assert_eq!(find_header_end(&buf[..len]), None);
+            for start in 0..=len - 4 {
+                buf[start..start + 4].copy_from_slice(b"\r\n\r\n");
+                assert_eq!(
+                    find_header_end(&buf[..len]),
+                    find_header_end_scalar(&buf[..len]),
+                    "delimiter at {start}, buffer length {len}"
+                );
+                buf[start..start + 4].fill(b'a');
+            }
+            buf[len - 3..len].copy_from_slice(b"\r\n\r");
+            assert_eq!(find_header_end(&buf[..len]), None);
+            buf[len - 3..len].fill(b'a');
         }
     }
 

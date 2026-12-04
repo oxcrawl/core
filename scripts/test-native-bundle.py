@@ -1,0 +1,75 @@
+#!/usr/bin/env python3
+"""Exercise the bundle format and verification command without release credentials."""
+
+import hashlib
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+SCRIPT = Path(__file__).with_name("native-bundle.py")
+COMMIT = "a" * 40
+MEMBERS = {
+    "oxcrawl-worker": b"a binary fixture\x00\x01",
+    "Cargo.lock": b"version = 4\n",
+    "production-licenses.json": b"[]\n",
+    "commit": f"{COMMIT}\n".encode("ascii"),
+    "build-info.txt": b"builder_os: trixie\n",
+}
+
+
+class NativeBundle(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.manifest = self.root / "SHA256SUMS"
+        for name, content in MEMBERS.items():
+            (self.root / name).write_bytes(content)
+        self.run_command("write")
+
+    def run_command(self, action, commit=COMMIT, status=0):
+        result = subprocess.run([sys.executable, SCRIPT, action, self.root, commit],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, status, result.stderr)
+        return result
+
+    def test_round_trip_preserves_existing_manifest_and_digest_format(self):
+        expected = "".join(f"{hashlib.sha256(content).hexdigest()}  {name}\n"
+                           for name, content in MEMBERS.items())
+        self.assertEqual(self.manifest.read_bytes(), expected.encode("ascii"))
+        self.assertEqual(self.run_command("verify").stdout, expected.split()[0] + "\n")
+
+    def test_changed_or_missing_members_fail_verification(self):
+        for name, original in MEMBERS.items():
+            with self.subTest(member=name):
+                path = self.root / name
+                path.write_bytes(original + b"changed")
+                result = self.run_command("verify", status=1)
+                self.assertEqual(result.stdout, "")
+                self.assertIn(name, result.stderr)
+                path.unlink()
+                self.assertIn(name, self.run_command("verify", status=1).stderr)
+                path.write_bytes(original)
+
+    def test_rejects_mismatched_expected_commit_and_noncanonical_entries(self):
+        self.assertIn("commit", self.run_command("verify", "b" * 40, status=1).stderr)
+        original = self.manifest.read_bytes()
+        for modified in (original.replace(b"Cargo.lock", b"../Cargo.lock"),
+                         original + original.splitlines(keepends=True)[0]):
+            self.manifest.write_bytes(modified)
+            self.run_command("verify", status=1)
+
+    def test_failed_generation_preserves_the_manifest_and_rejects_a_symlink(self):
+        original = self.manifest.read_bytes()
+        lockfile = self.root / "Cargo.lock"
+        lockfile.unlink()
+        lockfile.symlink_to("production-licenses.json")
+        self.assertIn("Cargo.lock", self.run_command("verify", status=1).stderr)
+        self.run_command("write", status=1)
+        self.assertEqual(self.manifest.read_bytes(), original)
+
+
+if __name__ == "__main__":
+    unittest.main()

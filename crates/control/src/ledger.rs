@@ -25,6 +25,10 @@ pub struct PostgresLedger {
 impl PostgresLedger {
     pub async fn open(dsn: &str) -> std::io::Result<Self> {
         let db = crate::local_postgres::LocalPostgres::connect(dsn).await?;
+        Self::initialize(db).await
+    }
+
+    async fn initialize(db: crate::local_postgres::LocalPostgres) -> std::io::Result<Self> {
         db.client
             .lock()
             .await
@@ -113,8 +117,8 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires a disposable PostgreSQL fixture via OXCRAWL_TEST_POSTGRES"]
     async fn totals_add_and_delete_by_tenant() {
-        let dsn = std::env::var("OXCRAWL_TEST_POSTGRES").unwrap();
-        let ledger = PostgresLedger::open(&dsn).await.unwrap();
+        let (db, _) = crate::local_postgres::LocalPostgres::test_fixture().await;
+        let ledger = PostgresLedger::initialize(db).await.unwrap();
         let tenant = uuid::Uuid::new_v4().to_string();
         let other = uuid::Uuid::new_v4().to_string();
         let (a, b) = tokio::join!(

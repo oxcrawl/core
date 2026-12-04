@@ -38,7 +38,7 @@ const OP_SEND_ZC: u8 = 9;
 const OP_CONNECT_ALT: u8 = 10;
 const SEND_BUFS: usize = 32;
 const SEND_LEN: usize = 16 * 1024;
-const IDLE_TTL: std::time::Duration = std::time::Duration::from_secs(15);
+const IDLE_TTL: std::time::Duration = std::time::Duration::from_secs(45);
 
 fn host_cap() -> u32 {
     static CAP: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
@@ -812,7 +812,7 @@ async fn prepare_http_signature(
     url: &Url,
     deadline: tokio::time::Instant,
 ) -> Result<FetchRequest, CrawlError> {
-    const RETRY_DELAY: Duration = Duration::from_secs(1);
+    const RETRY_DELAY: Duration = Duration::from_millis(250);
     let mut retry = false;
     loop {
         request.approval_remaining()?;
@@ -908,7 +908,10 @@ impl UringEngine {
         // Sign a fresh copy per round trip; redirect state never carries old signature headers.
         let prepared;
         let req = if let Some(context) = &req.signing {
-            prepared = prepare_http_signature(context, req, &url, deadline).await?;
+            let signing = crawl4rs_core::latency::Phase::start("http_signing");
+            let result = prepare_http_signature(context, req, &url, deadline).await;
+            signing.complete(result.is_ok());
+            prepared = result?;
             &prepared
         } else {
             req
@@ -3591,9 +3594,9 @@ mod signer_retry_tests {
             ..Default::default()
         };
         for (failures, timeout, attempts, success) in [
-            (1, Duration::from_secs(5), 2, true),
+            (1, Duration::from_millis(750), 2, true),
             (2, Duration::from_secs(5), 2, false),
-            (1, Duration::from_millis(500), 1, false),
+            (1, Duration::from_millis(200), 1, false),
         ] {
             let signer = Arc::new(Signer {
                 key: Arc::new(

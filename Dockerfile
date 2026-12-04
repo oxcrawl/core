@@ -27,6 +27,13 @@ RUN --mount=type=cache,id=crawl4rs-core-sccache,target=/cache/sccache,sharing=lo
     --mount=type=cache,id=crawl4rs-cargo-target,target=/src/target,sharing=locked \
     cargo build --release --locked --timings -p crawl4rs-cli \
     && install -D target/release/oxcrawl-worker /out/oxcrawl-worker \
+    && cp Cargo.lock /out/Cargo.lock \
+    && cargo tree --locked --package crawl4rs-cli --edges normal,build \
+        --prefix none --color never --format "$(printf '{p}\t{l}')" > /out/production-dependencies.tsv \
+    && ( . /etc/os-release \
+        && printf 'builder_os: %s\n' "${VERSION_CODENAME:?}" \
+        && printf 'builder_libc: ' && getconf GNU_LIBC_VERSION \
+        && rustc -vV ) > /out/build-info.txt \
     && sccache --show-stats && ccache --show-stats
 
 FROM ${WORKER_BUILD_IMAGE} AS release-binary

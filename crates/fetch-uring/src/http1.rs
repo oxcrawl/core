@@ -656,6 +656,26 @@ mod tests {
     }
 
     #[test]
+    fn chunked_response_survives_every_two_read_split() {
+        let response = b"HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: text/plain\r\n\r\n2\r\nhe\r\n3\r\nllo\r\n0\r\n\r\n";
+        for identity_limit in [None, Some(5)] {
+            for split in 0..=response.len() {
+                let mut parser = Http1::for_method(false, "GET", identity_limit);
+                let (first, second) = response.split_at(split);
+                parser.push(first);
+                parser.push(second);
+                assert_eq!(parser.status, 200, "split at {split}");
+                assert_eq!(parser.header("content-type"), Some("text/plain"));
+                assert_eq!(parser.decoded, b"hello", "split at {split}");
+                assert!(
+                    parser.done && !parser.truncated && parser.reusable(),
+                    "split at {split}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn informational_responses_are_bounded_and_cannot_upgrade() {
         let mut http = Http1::new(false);
         let hint = b"HTTP/1.1 103 Early Hints\r\n\r\n";

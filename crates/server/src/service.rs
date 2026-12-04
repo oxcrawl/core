@@ -1,32 +1,46 @@
 //! Admit writes the frontier. Fetch replicas claim partitions and run one page
 //! at a time. Quotas stay on the gateway. This service only reports a finished page.
 
+mod discovery;
+mod fenced_write;
+mod lane_assignments;
+mod page_bodies;
+mod page_list;
+mod result_wait;
+#[cfg(test)]
+mod test_support;
+mod trial;
+
+use self::discovery::DiscoveryFilter;
+use self::fenced_write::retry_fenced_write;
+use self::lane_assignments::{LaneAssignments, LanePull};
+#[cfg(test)]
+pub(crate) use self::test_support::DelayedBlobs;
+use self::trial::Trial;
+pub(crate) use self::trial::{TRIAL_RESULT_BYTES, TrialResult};
 use crawl4rs::Crawler;
 use crawl4rs_control::{
-    BlobStore, CLAIM_REFRESH_MS, ControlError, CrawlEvent, CrawlHeader, CrawlListingScope,
-    CrawlProgress, CrawlSummary, Frontier, FrontierItem, JobStore, LEASE_RENEW_MS, LIVE_REFRESH_MS,
-    MAX_REDELIVERIES, PageUsage, StoppedDelivery, StoredPage, partition_of, unix_ms,
+    BlobStore, ControlError, CrawlEvent, CrawlHeader, CrawlListingScope, CrawlProgress,
+    CrawlSummary, Frontier, FrontierItem, JobStore, LEASE_RENEW_MS, MAX_REDELIVERIES, PageUsage,
+    StoppedDelivery, StoredPage, partition_of, unix_ms,
 };
 use crawl4rs_core::{
     ArtifactRef, ChangeTracking, CrawlResult, CrawlerRunConfig, DNS_FAILURE_CACHE_TTL,
-    DeepCrawlConfig, FailureCode, FetchMode, LinkSet, PageDocument, PathFilter, RetryClass,
-    SitemapMode, artifact_key, artifact_owned, cache_scope_for, canonical_http_url, change_key,
-    change_wants, host_name, host_of_url, json_diff, line_diff, origin_of,
-    parse_canonical_http_url, registrable_host, screen_public_url_diagnosed, similar_key,
+    DeepCrawlConfig, FailureCode, FetchMode, PageDocument, PathFilter, RetryClass, SitemapMode,
+    artifact_owned, cache_scope_for, canonical_http_url, change_key, change_wants, host_name,
+    host_of_url, json_diff, line_diff, origin_of, screen_public_url_diagnosed, similar_key,
     wants_browser,
 };
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-#[cfg(test)]
-use std::collections::HashMap;
-use std::future::Future;
 use std::sync::Arc;
 #[cfg(test)]
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
+use tokio::task::{JoinError, JoinSet};
 use tracing::Instrument;
 use uuid::Uuid;
 
@@ -48,81 +62,6 @@ pub enum WorkerRole {
 /// Notice that a page finished. Implementations must not change the crawl result.
 pub trait PageObserver: Send + Sync {
     fn on_page(&self, tenant: &str, browser: bool, llm: bool, artifact_bytes: u64);
-}
-
-struct TrialPeers {
-    addresses: Vec<std::net::SocketAddr>,
-    token: String,
-    transport: Arc<dyn crawl4rs_core::Fetcher>,
-    slots: Semaphore,
-}
-
-impl TrialPeers {
-    async fn post(&self, path: &str, body: &[u8]) -> usize {
-        let Ok(_permit) = self.slots.try_acquire() else {
-            return 0;
-        };
-        let budget = Duration::from_millis(40);
-        let requests = self.addresses.iter().map(|address| {
-            self.transport.fetch(crawl4rs_core::FetchRequest {
-                url: format!("http://{address}{path}"),
-                body: body.to_vec(),
-                method: "POST".into(),
-                follow_redirects: false,
-                timeout: budget,
-                headers: vec![
-                    ("x-internal-token".into(), self.token.clone()),
-                    ("content-type".into(), "application/json".into()),
-                ],
-                ..Default::default()
-            })
-        });
-        tokio::time::timeout(budget, futures_util::future::join_all(requests))
-            .await
-            .map(|responses| {
-                responses
-                    .iter()
-                    .filter(|response| response.as_ref().is_ok_and(|page| page.status == 204))
-                    .count()
-            })
-            .unwrap_or_default()
-    }
-
-    #[cfg(not(test))]
-    async fn notify(&self, crawl_id: &str) {
-        let started = Instant::now();
-        let notified = self.post("/internal/trial-wake", &[]).await;
-        tracing::info!(%crawl_id, notified, elapsed_ms = started.elapsed().as_millis(),
-            "trial fetch wake dispatched");
-    }
-}
-
-struct TrialRobots {
-    replica: String,
-    slots: Arc<Semaphore>,
-}
-
-pub(crate) const TRIAL_RESULT_BYTES: usize = 256 * 1024;
-
-type TrialSender = tokio::sync::oneshot::Sender<PageDocument>;
-
-#[derive(Default)]
-struct TrialResults {
-    waiting: std::sync::Mutex<std::collections::HashMap<String, Option<TrialSender>>>,
-}
-
-pub(crate) struct TrialResultWait {
-    results: Arc<TrialResults>,
-    id: String,
-    pub(crate) receiver: tokio::sync::oneshot::Receiver<PageDocument>,
-}
-
-impl Drop for TrialResultWait {
-    fn drop(&mut self) {
-        if let Ok(mut waiting) = self.results.waiting.lock() {
-            waiting.remove(&self.id);
-        }
-    }
 }
 
 enum AdmissionKind {
@@ -153,10 +92,7 @@ pub struct CrawlService {
     observer: Arc<dyn PageObserver>,
     /// Same-process admit→fetch wake. Cross-replica uses TiKV `c4/wake/{lane}`.
     frontier_notify: Arc<Notify>,
-    trial_wake: Option<Arc<TrialPeers>>,
-    trial_result_peers: Option<Arc<TrialPeers>>,
-    trial_results: Arc<TrialResults>,
-    trial_robots: Option<Arc<TrialRobots>>,
+    trial: Trial,
     sitemap_filter_slots: Arc<Semaphore>,
     /// Display queue. Crawl tasks only enqueue; they do not read or wait on it.
     pub board: Arc<crate::departure_board::DepartureBoard>,
@@ -167,10 +103,10 @@ pub struct CrawlService {
     max_age: Duration,
 }
 
-/// Attempts for a store write the crawl cannot do without.
-const STORE_ATTEMPTS: u32 = 5;
-/// How often a running page checks its crawl for cancellation and renews its lease.
+/// How often a running page checks its crawl for cancellation and whether renewal is due.
 const WATCH_EVERY: Duration = Duration::from_secs(15);
+/// Limit each control request so a slow status read cannot defer renewal indefinitely.
+const WATCH_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum DeliveryAck {
@@ -192,40 +128,6 @@ fn crawl_expired(created_at: i64, now: i64, max_age: Duration) -> bool {
     u64::try_from(now.saturating_sub(created_at)).is_ok_and(|age| age > max_age.as_secs())
 }
 
-/// Replays a fenced write that deduplicates by delivery identity.
-async fn retry_fenced_write<T, Fut>(what: &str, mut op: impl FnMut() -> Fut) -> Result<T, String>
-where
-    Fut: Future<Output = Result<T, ControlError>>,
-{
-    let mut delay = Duration::from_millis(50);
-    let mut attempt = 1;
-    loop {
-        let err = match op().await {
-            Ok(value) => return Ok(value),
-            Err(err) => err,
-        };
-        let will_retry = attempt < STORE_ATTEMPTS && err.is_fenced_write_retryable();
-        tracing::warn!(
-            what,
-            attempt,
-            error_class = err.diagnostic_code(),
-            will_retry,
-            outcome = if lease_rejected(&err) {
-                "rejected"
-            } else {
-                "unknown"
-            },
-            "store write failed"
-        );
-        if !will_retry {
-            return Err(format!("{what}: {err}"));
-        }
-        tokio::time::sleep(delay).await;
-        delay *= 2;
-        attempt += 1;
-    }
-}
-
 /// Largest batch one pull asks for. A lane refills as soon as slots free, not per batch.
 const PULL_BATCH: usize = 64;
 /// Limit how many compiled filters can wait for sitemap I/O per service.
@@ -233,6 +135,8 @@ const SITEMAP_FILTER_SLOTS: usize = 4;
 pub(crate) const LEGACY_OUTPUT_BYTES: u64 = 16 * 1024 * 1024;
 const APPROVED_PAGE_RESULTS_REQUIRED: &str = "approved-source crawls require the page results API";
 pub(crate) const MAX_CRAWL_PAGES: usize = 100;
+const EVENT_WINDOW_ROWS: u32 = 256;
+const EVENT_POLL_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long shutdown waits for in-flight pages before leaving them to lease expiry.
 const DRAIN_GRACE: Duration = Duration::from_secs(30);
 
@@ -246,13 +150,22 @@ fn lane_concurrency(lane: &str) -> usize {
         .unwrap_or(if lane == "browser" { 8 } else { 128 })
 }
 
+fn report_delivery_exit(lane: &str, result: Result<(), JoinError>) {
+    if let Err(error) = result {
+        tracing::error!(lane, %error, "Frontier delivery task failed");
+    }
+}
+
+/// A completed page or the address of the worker that owns the request.
 #[derive(Debug)]
 #[expect(
     clippy::large_enum_variant,
     reason = "The public service interface returns the page by value"
 )]
 pub enum FetchOutcome {
+    /// The page result. Inspect its card for any crawl failure.
     Page(PageDocument),
+    /// The worker endpoint to contact for the page.
     Remote { peer: String },
 }
 
@@ -318,27 +231,12 @@ fn log_crawl_id(id: &str) -> Option<&str> {
     .then_some(id)
 }
 
-fn page_artifact_missing(body: &Value, field: &str, kind: &str) -> bool {
-    body.get(field)
-        .and_then(Value::as_str)
-        .is_none_or(str::is_empty)
-        && body
-            .get("artifacts")
-            .and_then(Value::as_array)
-            .is_some_and(|refs| {
-                refs.iter().any(|artifact| {
-                    artifact.get("kind").and_then(Value::as_str) == Some(kind)
-                        && artifact
-                            .get("bytes")
-                            .and_then(Value::as_u64)
-                            .is_some_and(|size| size > 0)
-                })
-            })
-}
-
+/// Whether admission scheduled a new crawl or found an existing idempotent request.
 #[derive(Debug)]
 pub enum AdmitOutcome {
+    /// The crawl and its initial queue entries were committed.
     Created { crawl_id: String },
+    /// The same tenant and idempotency key already identify this crawl.
     Existing { crawl_id: String },
 }
 
@@ -373,10 +271,7 @@ impl CrawlService {
             webhook_secret,
             observer: Arc::new(NopObserver),
             frontier_notify: Arc::new(Notify::new()),
-            trial_wake: None,
-            trial_result_peers: None,
-            trial_results: Arc::default(),
-            trial_robots: None,
+            trial: Trial::default(),
             sitemap_filter_slots: Arc::new(Semaphore::new(SITEMAP_FILTER_SLOTS)),
             board,
             board_token: Arc::new(std::sync::RwLock::new(None)),
@@ -460,188 +355,6 @@ impl CrawlService {
         }))
     }
 
-    pub fn set_trial_peers(
-        &mut self,
-        addresses: &str,
-        token: &str,
-        transport: Arc<dyn crawl4rs_core::Fetcher>,
-        result_peers: bool,
-    ) -> Result<(), &'static str> {
-        if token.is_empty() || axum::http::HeaderValue::from_str(token).is_err() {
-            return Err("trial wake requires a valid internal token");
-        }
-        let addresses: Vec<std::net::SocketAddr> = addresses
-            .split(',')
-            .map(|address| address.trim().parse())
-            .collect::<Result<_, _>>()
-            .map_err(|_| "invalid trial wake addresses")?;
-        if addresses.is_empty()
-            || addresses.len() > 4
-            || addresses
-                .iter()
-                .any(|address| !address.ip().is_loopback() || address.port() == 0)
-        {
-            return Err("trial wake requires one to four loopback worker addresses");
-        }
-        let peers = Arc::new(TrialPeers {
-            addresses,
-            token: token.into(),
-            transport,
-            slots: Semaphore::new(16),
-        });
-        if result_peers {
-            self.trial_result_peers = Some(peers);
-        } else {
-            self.trial_wake = Some(peers);
-        }
-        Ok(())
-    }
-
-    pub fn enable_trial_robots(&mut self, replica: String) {
-        if self.role != WorkerRole::All && !self.approved_source_mode() {
-            self.trial_robots = Some(Arc::new(TrialRobots {
-                replica,
-                slots: Arc::new(Semaphore::new(8)),
-            }));
-        }
-    }
-
-    pub(crate) async fn forward_trial_robots(&self, url: &str, probe_id: Uuid, browser: bool) {
-        if !self.approved_source_mode()
-            && url.len() <= 8192
-            && parse_canonical_http_url(url).is_some()
-            && let Some(peers) = &self.trial_wake
-            && let Ok(body) =
-                serde_json::to_vec(&json!({"url": url, "probe_id": probe_id, "browser": browser}))
-        {
-            peers.post("/internal/trial-robots", &body).await;
-        }
-    }
-
-    pub(crate) async fn start_trial_robots(
-        &self,
-        url: String,
-        probe_id: Uuid,
-        browser: bool,
-    ) -> bool {
-        let Some(robots) = &self.trial_robots else {
-            return false;
-        };
-        let lane = match (self.role, browser) {
-            (WorkerRole::Http, false) => "http",
-            (WorkerRole::Browser, true) => "browser",
-            _ => return false,
-        };
-        let Ok(permit) = robots.slots.clone().try_acquire_owned() else {
-            return false;
-        };
-        if url.len() > 8192
-            || !parse_canonical_http_url(&url)
-                .is_some_and(|parsed| parsed.username().is_empty() && parsed.password().is_none())
-        {
-            return false;
-        }
-        let Some(host) = host_of_url(&url) else {
-            return false;
-        };
-        if !self
-            .frontier
-            .owns_partition(&robots.replica, lane, partition_of(&host))
-            .await
-            .unwrap_or(false)
-        {
-            return false;
-        }
-        let Ok(origin) = crawl4rs_core::origin(&url) else {
-            return false;
-        };
-        let crawler = self.crawler.clone();
-        tokio::spawn(async move {
-            let _permit = permit;
-            let started = Instant::now();
-            let probe = async {
-                let pipeline = crawler.pipeline();
-                screen_public_url_diagnosed(&url).await?;
-                if pipeline.site_policies.iter().any(|site| {
-                    site.prohibited && crawl4rs_core::prefix_matches(&site.url_prefix, &url)
-                }) {
-                    return Ok(false);
-                }
-                pipeline
-                    .robots
-                    .allowed_public(&url, &pipeline.default_user_agent, true)
-                    .await
-            };
-            let completed = matches!(
-                tokio::time::timeout(
-                    Duration::from_secs(12),
-                    crawl4rs_core::with_page_probe(Some((origin, probe_id.to_string())), probe)
-                )
-                .await,
-                Ok(Ok(_))
-            );
-            tracing::info!(
-                completed,
-                elapsed_ms = started.elapsed().as_millis(),
-                "trial robots preflight"
-            );
-        });
-        true
-    }
-
-    pub(crate) fn wait_trial_result(&self, id: &str) -> Option<TrialResultWait> {
-        let mut waiting = self.trial_results.waiting.lock().ok()?;
-        if waiting.contains_key(id) || waiting.len() >= 32 {
-            return None;
-        }
-        let (sender, receiver) = tokio::sync::oneshot::channel();
-        waiting.insert(id.to_owned(), Some(sender));
-        Some(TrialResultWait {
-            results: self.trial_results.clone(),
-            id: id.to_owned(),
-            receiver,
-        })
-    }
-
-    pub(crate) fn relay_trial_result(&self, id: &str, doc: PageDocument) -> bool {
-        if !doc.card.success
-            || doc.markdown.is_empty()
-            || !doc
-                .billing
-                .as_ref()
-                .is_some_and(|billing| billing.crawl_id.as_deref() == Some(id))
-        {
-            return false;
-        }
-        let Ok(mut waiting) = self.trial_results.waiting.lock() else {
-            return false;
-        };
-        waiting
-            .get_mut(id)
-            .and_then(Option::take)
-            .is_some_and(|sender| sender.send(doc).is_ok())
-    }
-
-    pub(crate) fn trial_fetch_token_matches(&self, presented: &str) -> bool {
-        let token = self
-            .board_token
-            .read()
-            .unwrap_or_else(|err| err.into_inner());
-        self.role != WorkerRole::All
-            && token.as_deref().is_some_and(|token| {
-                !token.is_empty() && bool::from(token.as_bytes().ct_eq(presented.as_bytes()))
-            })
-    }
-
-    pub(crate) fn notify_page_fetcher(&self, presented: &str) -> bool {
-        if !self.trial_fetch_token_matches(presented) {
-            return false;
-        }
-        // A stored permit covers a wake received between two frontier polls.
-        self.frontier_notify.notify_one();
-        true
-    }
-
     pub fn set_max_age(&mut self, max_age: Duration) {
         self.max_age = max_age;
     }
@@ -660,6 +373,30 @@ impl CrawlService {
         self.observer.on_page(tenant, browser, llm, bytes);
     }
 
+    /// Submits a single-page crawl and waits for its stored result.
+    ///
+    /// A completed crawl can return a page with `card.success == false`.
+    ///
+    /// ```
+    /// use crawl4rs_core::CrawlerRunConfig;
+    /// use crawl4rs_server::{CrawlService, FetchOutcome};
+    ///
+    /// async fn read_page(service: &CrawlService) -> Result<(), String> {
+    ///     match service
+    ///         .fetch_page("tenant", CrawlerRunConfig::default(), "https://example.com/")
+    ///         .await?
+    ///     {
+    ///         FetchOutcome::Page(page) => println!("Page success: {}", page.card.success),
+    ///         FetchOutcome::Remote { peer } => println!("Page owner: {peer}"),
+    ///     }
+    ///     Ok(())
+    /// }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the request fails validation, admission fails, or
+    /// the stored result cannot be read before the deadline.
     pub async fn fetch_page(
         &self,
         tenant: &str,
@@ -694,9 +431,16 @@ impl CrawlService {
             let started = Instant::now();
             let include_html = cfg.include_raw_html;
             let timeout = Duration::from_millis(cfg.page_timeout_ms.saturating_add(15_000));
-            let admitted = self
-                .admit_diagnosed(tenant, vec![url.to_string()], cfg, None, None)
-                .await?;
+            let urls = vec![url.to_string()];
+            let active_wake = self.trial.wake.is_some() && !self.approved_source_mode();
+            let watch_commit =
+                active_wake && cfg.billing.is_some() && cfg.change.is_none() && !include_html;
+            let admitted = if active_wake {
+                self.admit_trial_diagnosed(tenant, urls, cfg, None, watch_commit, None)
+                    .await?
+            } else {
+                self.admit_diagnosed(tenant, urls, cfg, None, None).await?
+            };
             let crawl_id = match admitted {
                 AdmitOutcome::Created { crawl_id } | AdmitOutcome::Existing { crawl_id } => {
                     crawl_id
@@ -704,7 +448,9 @@ impl CrawlService {
             };
             let admit_ms = started.elapsed().as_millis() as u64;
             let waiting = Instant::now();
-            let outcome = self.wait_page(&crawl_id, timeout, include_html).await;
+            let (outcome, _) = self
+                .wait_page_with_notification(&crawl_id, timeout, include_html, watch_commit, false)
+                .await;
             tracing::info!(%crawl_id, admit_ms,
                 wait_ms = waiting.elapsed().as_millis() as u64,
                 total_ms = started.elapsed().as_millis() as u64,
@@ -1029,6 +775,9 @@ impl CrawlService {
                 .map_err(RequestFailure::from_screen)?;
         }
         let id = crawl4rs_control::regional_crawl_id();
+        if let Some(probe_id) = probe_id {
+            tracing::info!(%probe_id, crawl_id = %id, stage = "admit_allocated", "page admission");
+        }
         let distributed = self.frontier.is_distributed();
         if cfg.billing.is_some() && !distributed {
             return Err(invalid(
@@ -1081,7 +830,16 @@ impl CrawlService {
         {
             let items = self.seed_items(&id, tenant, &urls, lane_of(&cfg), 0);
             let wake = trial.is_some() && !self.approved_source_mode() && items.len() == 1;
-            return self.admit_items(&header, page_limit, &items, wake).await;
+            let registration = spec
+                .as_ref()
+                .filter(|spec| spec.trial_early_result)
+                .and_then(|_| self.trial.results.reserve(&id));
+            let outcome = self.admit_items(&header, page_limit, &items, wake).await;
+            if let (Some(registration), Ok(AdmitOutcome::Created { .. })) = (registration, &outcome)
+            {
+                registration.retain_until_wait();
+            }
+            outcome
         }
 
         #[cfg(test)]
@@ -1162,7 +920,7 @@ impl CrawlService {
         tracing::info!(crawl_id = %header.id, at_ms = unix_ms(), event = "enqueue_committed",
             outcome = "committed", elapsed_ms = started.elapsed().as_millis() as u64, "page queue lifecycle");
         if let Some(item) = items.first() {
-            if let Some(wake) = self.trial_wake.as_ref().filter(|_| trial) {
+            if let Some(wake) = self.trial.wake.as_ref().filter(|_| trial) {
                 tokio::join!(self.wake_lane(&item.lane), wake.notify(&header.id));
             } else {
                 self.wake_lane(&item.lane).await;
@@ -1204,8 +962,20 @@ impl CrawlService {
         limit: i64,
         include_html: bool,
     ) -> Result<Vec<StoredPage>, String> {
-        let mut pages = self
-            .jobs
+        let mut pages = self.read_page_rows(id, after, limit).await?;
+        for page in &mut pages {
+            self.hydrate_listed_page(id, page, include_html).await?;
+        }
+        Ok(pages)
+    }
+
+    async fn read_page_rows(
+        &self,
+        id: &str,
+        after: i64,
+        limit: i64,
+    ) -> Result<Vec<StoredPage>, String> {
+        self.jobs
             .list_pages(id, after, limit)
             .await
             .inspect_err(|_| {
@@ -1217,57 +987,86 @@ impl CrawlService {
                     "page delivery failed"
                 )
             })
-            .map_err(|err| err.to_string())?;
-        for page in &mut pages {
-            self.hydrate_page_body(&mut page.body, include_html).await;
-            // A published reference is not a completed response until its body
-            // can be read. Never silently serve a truncated card as the full page.
-            if page_artifact_missing(&page.body, "markdown", "markdown") {
-                tracing::warn!(
-                    crawl_id = log_crawl_id(id),
-                    page_seq = page.seq,
-                    stage = "result_read",
-                    reason = "markdown_unavailable",
-                    "page delivery failed"
-                );
-                return Err("page markdown temporarily unavailable".into());
-            }
-            if include_html {
-                for (field, kind) in [("html", "cleaned"), ("raw_html", "html")] {
-                    if page_artifact_missing(&page.body, field, kind) {
-                        tracing::warn!(
-                            crawl_id = log_crawl_id(id),
-                            page_seq = page.seq,
-                            stage = "result_read",
-                            reason = "html_unavailable",
-                            field,
-                            "optional page artifact unavailable"
-                        );
-                    }
+            .map_err(|err| err.to_string())
+    }
+
+    async fn hydrate_listed_page(
+        &self,
+        id: &str,
+        page: &mut StoredPage,
+        include_html: bool,
+    ) -> Result<(), String> {
+        page_bodies::hydrate(self.blobs.as_ref(), &mut page.body, include_html).await;
+        // A published reference is not a completed response until its body
+        // can be read. Never silently serve a truncated card as the full page.
+        if page_bodies::missing(&page.body, "markdown", "markdown") {
+            tracing::warn!(
+                crawl_id = log_crawl_id(id),
+                page_seq = page.seq,
+                stage = "result_read",
+                reason = "markdown_unavailable",
+                "page delivery failed"
+            );
+            return Err("page markdown temporarily unavailable".into());
+        }
+        if include_html {
+            for (field, kind) in [("html", "cleaned"), ("raw_html", "html")] {
+                if page_bodies::missing(&page.body, field, kind) {
+                    tracing::warn!(
+                        crawl_id = log_crawl_id(id),
+                        page_seq = page.seq,
+                        stage = "result_read",
+                        reason = "html_unavailable",
+                        field,
+                        "optional page artifact unavailable"
+                    );
                 }
             }
         }
-        Ok(pages)
+
+        Ok(())
     }
 
+    /// Reads the next bounded batch of visible crawl events after the cursor.
     pub async fn events_after(&self, id: &str, after: i64) -> Result<Vec<CrawlEvent>, String> {
-        if self.header(id).await?.is_none() {
-            return Ok(Vec::new());
-        }
-        let mut events = self
-            .jobs
-            .events_after(id, after)
-            .await
-            .map_err(|err| err.to_string())?;
-        if self.approved_source_mode() {
-            events.retain(|event| {
-                matches!(
-                    event.kind.as_str(),
-                    "started" | "page" | "done" | "failed" | "cancelled" | "page_billing_completed"
-                )
-            });
-        }
-        Ok(events)
+        tokio::time::timeout(EVENT_POLL_TIMEOUT, async {
+            if self.header(id).await?.is_none() {
+                return Ok(Vec::new());
+            }
+            let mut cursor = after;
+            loop {
+                let mut window = self
+                    .jobs
+                    .event_window(id, cursor, EVENT_WINDOW_ROWS)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                if self.approved_source_mode() {
+                    window.events.retain(|event| {
+                        matches!(
+                            event.kind.as_str(),
+                            "started"
+                                | "page"
+                                | "done"
+                                | "failed"
+                                | "cancelled"
+                                | "page_billing_completed"
+                        )
+                    });
+                }
+                if !window.events.is_empty() {
+                    return Ok(window.events);
+                }
+                let Some(next) = window.next_after else {
+                    return Ok(Vec::new());
+                };
+                if next <= cursor {
+                    return Err("crawl event cursor did not advance".into());
+                }
+                cursor = next;
+            }
+        })
+        .await
+        .map_err(|_| "crawl event poll exceeded its deadline".to_owned())?
     }
 
     pub async fn header(&self, id: &str) -> Result<Option<CrawlHeader>, String> {
@@ -1486,11 +1285,9 @@ impl CrawlService {
         replica: String,
         shutdown: tokio::sync::watch::Receiver<bool>,
     ) {
-        let lanes = self
-            .role
-            .lanes()
-            .iter()
-            .map(|&lane| Arc::clone(&self).drain_lane(replica.clone(), lane, shutdown.clone()));
+        let lanes = self.role.lanes().iter().map(|&lane| {
+            Arc::clone(&self).drain_lane(replica.clone(), lane, shutdown.clone(), DRAIN_GRACE)
+        });
         futures_util::future::join_all(lanes).await;
     }
 
@@ -1527,101 +1324,162 @@ impl CrawlService {
         replica: String,
         lane: &'static str,
         mut shutdown: tokio::sync::watch::Receiver<bool>,
+        drain_grace: Duration,
     ) {
+        let mut deliveries = JoinSet::new();
+        let deadline = self
+            .run_lane(&replica, lane, &mut deliveries, &mut shutdown, drain_grace)
+            .await;
+        if tokio::time::timeout_at(deadline, async {
+            while let Some(result) = deliveries.join_next().await {
+                report_delivery_exit(lane, result);
+            }
+        })
+        .await
+        .is_err()
+        {
+            // Stop renewing unfinished deliveries so another replica can reclaim them.
+            deliveries.shutdown().await;
+        }
+        let handoff = tokio::time::timeout(
+            Duration::from_secs(1),
+            self.frontier.leave_lane(&replica, lane),
+        )
+        .await;
+        if !matches!(handoff, Ok(Ok(()))) {
+            tracing::warn!(lane, "frontier handoff incomplete; claims expire normally");
+        }
+    }
+
+    /// Acquire work until shutdown and return the deadline for the remaining deliveries.
+    async fn run_lane(
+        self: &Arc<Self>,
+        replica: &str,
+        lane: &'static str,
+        deliveries: &mut JoinSet<()>,
+        shutdown: &mut tokio::sync::watch::Receiver<bool>,
+        drain_grace: Duration,
+    ) -> tokio::time::Instant {
+        use tokio::time::Instant as TokioInstant;
+
         let capacity = lane_concurrency(lane);
-        let slots = Arc::new(Semaphore::new(capacity));
-        let freed = Arc::new(Notify::new());
-        let mut owned: Vec<u32> = Vec::new();
-        let (mut next_live_ms, mut next_claim_ms, mut next_epoch_ms, mut wake_epoch) =
-            (0u64, 0u64, 0u64, 0u64);
-        while !*shutdown.borrow() {
-            let now_ms = unix_ms();
-            if now_ms >= next_epoch_ms {
-                next_epoch_ms = now_ms.saturating_add(250);
-                if let Ok(epoch) = self.frontier.wake_epoch(lane).await
-                    && epoch > wake_epoch
-                {
-                    wake_epoch = epoch;
-                    // New work may sit on free partitions; rebalance soon.
-                    next_claim_ms = 0;
-                }
+        let mut next_epoch = TokioInstant::now();
+        let mut assignments = LaneAssignments::new(next_epoch);
+        let mut wake_epoch = 0;
+        loop {
+            tokio::select! {
+                biased;
+                _ = shutdown.wait_for(|stopped| *stopped) => return TokioInstant::now() + drain_grace,
+                () = async {
+                    let now = TokioInstant::now();
+                    if now >= next_epoch {
+                        let epoch = crate::lane_wake::probe_lane_epoch(self.frontier.as_ref(), lane).await;
+                        next_epoch = TokioInstant::now() + crate::lane_wake::EPOCH_CHECK;
+                        if let Some(epoch) = epoch.filter(|&epoch| epoch > wake_epoch) {
+                            wake_epoch = epoch;
+                            // New work may sit on free partitions; rebalance soon.
+                            assignments.request_rebalance(now);
+                        }
+                    }
+                    assignments.refresh(self.frontier.as_ref(), replica, lane).await;
+                } => {}
             }
-            if now_ms >= next_live_ms {
-                if let Err(err) = self.frontier.heartbeat(&replica, lane).await {
-                    tracing::debug!(%err, "frontier heartbeat");
-                }
-                next_live_ms = now_ms.saturating_add(LIVE_REFRESH_MS);
+            while let Some(result) = deliveries.try_join_next() {
+                report_delivery_exit(lane, result);
             }
-            if now_ms >= next_claim_ms || owned.is_empty() {
-                match self.frontier.claim(&replica, lane).await {
-                    Ok(partitions) => owned = partitions,
-                    Err(err) => tracing::debug!(%err, "frontier claim"),
-                }
-                next_claim_ms = now_ms.saturating_add(CLAIM_REFRESH_MS);
-            }
-            let free = slots.available_permits();
+            let free = capacity - deliveries.len();
             let mut idle_ms = 2_000;
-            if free > 0 && !owned.is_empty() {
+            if free > 0 && !assignments.is_empty() {
                 let started = Instant::now();
-                match self
-                    .frontier
-                    .pull_with_retry(&owned, lane, free.min(PULL_BATCH))
+                let owned = assignments.len();
+                let (batch, deadline) = match assignments
+                    .pull(
+                        self.frontier.as_ref(),
+                        replica,
+                        lane,
+                        free.min(PULL_BATCH),
+                        shutdown,
+                        drain_grace,
+                    )
                     .await
                 {
+                    LanePull::Completed(batch) => (batch, None),
+                    LanePull::Stopping {
+                        batch: Some(batch),
+                        deadline,
+                    } => (batch, Some(deadline)),
+                    LanePull::Stopping {
+                        batch: None,
+                        deadline,
+                    } => return deadline,
+                };
+                let refill = match batch {
                     Ok(batch) if !batch.items.is_empty() => {
                         let elapsed_ms = started.elapsed().as_millis() as u64;
                         if elapsed_ms >= 250 {
                             tracing::info!(
                                 lane,
                                 elapsed_ms,
-                                owned = owned.len(),
+                                owned,
                                 available_slots = free,
                                 delivered = batch.items.len(),
                                 "frontier pull latency"
                             );
                         }
                         for item in batch.items {
-                            // Only this loop takes permits, so `pull` never returns more than are free.
-                            let Ok(permit) = Arc::clone(&slots).acquire_owned().await else {
-                                break;
-                            };
-                            let service = Arc::clone(&self);
-                            let freed = Arc::clone(&freed);
-                            tokio::spawn(async move {
+                            let service = Arc::clone(self);
+                            deliveries.spawn(async move {
                                 service.deliver_item(&item).await;
-                                drop(permit);
-                                freed.notify_one();
                             });
                         }
-                        continue;
+                        true
                     }
                     Ok(batch) => {
                         if let Some(retry_at_ms) = batch.retry_at_ms {
                             idle_ms = idle_ms.min(retry_at_ms.saturating_sub(unix_ms()).max(1));
                         }
+                        false
                     }
                     Err(err) => {
                         tracing::debug!(%err, "frontier pull");
                         idle_ms = 500;
+                        false
+                    }
+                };
+                if let Some(deadline) = deadline {
+                    return deadline;
+                }
+                if refill {
+                    continue;
+                }
+            }
+            let idle = Duration::from_millis(idle_ms).min(
+                assignments
+                    .deadline()
+                    .saturating_duration_since(TokioInstant::now()),
+            );
+            tokio::select! {
+                biased;
+                _ = shutdown.wait_for(|stopped| *stopped) => return TokioInstant::now() + drain_grace,
+                Some(result) = deliveries.join_next(), if !deliveries.is_empty() => {
+                    report_delivery_exit(lane, result);
+                }
+                epoch = crate::lane_wake::wait_for_lane_work(
+                    self.frontier.as_ref(),
+                    lane,
+                    wake_epoch,
+                    &self.frontier_notify,
+                    idle,
+                ) => {
+                    if let Some(epoch) = epoch {
+                        wake_epoch = epoch;
+                        let now = TokioInstant::now();
+                        next_epoch = now + crate::lane_wake::EPOCH_CHECK;
+                        assignments.request_rebalance(now);
                     }
                 }
             }
-            if let Some(epoch) = crate::lane_wake::wait_for_lane_work(
-                self.frontier.as_ref(),
-                lane,
-                wake_epoch,
-                [&self.frontier_notify, &freed],
-                &mut shutdown,
-                Duration::from_millis(idle_ms),
-            )
-            .await
-            {
-                wake_epoch = epoch;
-                next_claim_ms = 0;
-            }
         }
-        // Wait for in-flight pages. Anything left is re-leased once its lease expires.
-        let _ = tokio::time::timeout(DRAIN_GRACE, slots.acquire_many(capacity as u32)).await;
     }
 
     /// Fetches one batch from the claimed partitions. Returns false when they are empty.
@@ -1795,42 +1653,58 @@ impl CrawlService {
         tracing::info!(crawl_id = %item.crawl_id, item_id = %item.id, %logical_page_id, lane = %item.lane,
             at_ms = unix_ms(), event = "claimed", redelivered = item.redelivered,
             "page queue lifecycle");
-        let mut run = Box::pin(self.run_frontier_item(item));
+        // Box the execution future to keep its state off the worker's stack.
+        let stopped = tokio::select! {
+            biased;
+            stopped = self.watch_frontier_item(item, logical_page_id, watch_every, renew_every) => stopped?,
+            outcome = Box::pin(self.run_frontier_item(item)) => return outcome,
+        };
+        // The select drops execution before we commit the stopped delivery.
+        let Some(reason) = stopped else {
+            return Ok(DeliveryAck::Required);
+        };
+        tracing::info!(crawl_id = %item.crawl_id, item_id = %item.id,
+            %logical_page_id, lane = %item.lane, reason = "crawl_halted",
+            "page execution interrupted");
+        self.finish_stopped(item, reason).await
+    }
+
+    /// Wait for a stop without holding up the execution or spawning detached checks.
+    async fn watch_frontier_item(
+        &self,
+        item: &FrontierItem,
+        logical_page_id: &str,
+        watch_every: Duration,
+        renew_every: Duration,
+    ) -> Result<Option<StopReason>, String> {
         let mut tick =
             tokio::time::interval_at(tokio::time::Instant::now() + watch_every, watch_every);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut renewed = Instant::now();
+        let mut renewed = tokio::time::Instant::now();
         loop {
-            tokio::select! {
-                outcome = &mut run => return outcome,
-                _ = tick.tick() => {
-                    if renewed.elapsed() >= renew_every {
-                        if let Err(err) = self.frontier.renew(item).await {
-                            tracing::warn!(crawl_id = %item.crawl_id, item_id = %item.id,
-                                %logical_page_id, lane = %item.lane, stage = "queue",
-                                event = "renew_failed", reason = if lease_rejected(&err) { "lease_lost" } else { "lease_renew_failed" },
-                                outcome = if lease_rejected(&err) { "rejected" } else { "unknown" },
-                                "page execution interrupted");
-                            return Err(format!("execution lease lost: {err}"));
-                        }
-                        renewed = Instant::now();
-                    }
-                    if let Ok(header) = self.jobs.get(&item.crawl_id).await {
-                        let Some(header) = header else {
-                            return Ok(DeliveryAck::Required);
-                        };
-                        if header.status == "purging" {
-                            return Ok(DeliveryAck::Required);
-                        }
-                        let Some(reason) = self.stop_reason(item, &header)? else {
-                            continue;
-                        };
-                        drop(run);
-                        tracing::info!(crawl_id = %item.crawl_id, item_id = %item.id,
-                            %logical_page_id, lane = %item.lane, reason = "crawl_halted",
-                            "page execution interrupted");
-                        return self.finish_stopped(item, reason).await;
-                    }
+            tick.tick().await;
+            if renewed.elapsed() >= renew_every {
+                let renewal =
+                    tokio::time::timeout(WATCH_REQUEST_TIMEOUT, self.frontier.renew(item))
+                        .await
+                        .unwrap_or_else(|_| Err(ControlError::msg("lease renewal timed out")));
+                if let Err(err) = renewal {
+                    tracing::warn!(crawl_id = %item.crawl_id, item_id = %item.id,
+                        %logical_page_id, lane = %item.lane, stage = "queue",
+                        event = "renew_failed", reason = if lease_rejected(&err) { "lease_lost" } else { "lease_renew_failed" },
+                        outcome = if lease_rejected(&err) { "rejected" } else { "unknown" },
+                        "page execution interrupted");
+                    return Err(format!("lease renewal failed: {err}"));
+                }
+                renewed = tokio::time::Instant::now();
+            }
+            let status = tokio::time::timeout(WATCH_REQUEST_TIMEOUT, self.jobs.get(&item.crawl_id));
+            if let Ok(Ok(header)) = status.await {
+                let Some(header) = header.filter(|header| header.status != "purging") else {
+                    return Ok(None);
+                };
+                if let Some(reason) = self.stop_reason(item, &header)? {
+                    return Ok(Some(reason));
                 }
             }
         }
@@ -2005,7 +1879,7 @@ impl CrawlService {
             // A browser handoff or redelivery starts its own outbound attempt.
             Uuid::parse_str(&item.lease_token).ok()
         };
-        let results = if self.trial_robots.is_some()
+        let results = if self.trial.robots.is_some()
             && let Some(probe_id) = probe_id
             && let Ok(origin) = crawl4rs_core::origin(&item.url)
         {
@@ -2056,18 +1930,22 @@ impl CrawlService {
             summary.status_code = result.status_code;
             self.record_operation(item, "legacy", result.clone(), &summary)
                 .await?;
-        } else if let Some(peers) = self
-            .trial_result_peers
-            .as_ref()
-            .filter(|_| spec.trial_early_result)
-        {
-            let (_, durable) = tokio::join!(
-                self.send_trial_result(peers, item, &result),
-                self.record_page(item, browser, llm, &result),
-            );
-            durable?;
         } else {
             self.record_page(item, browser, llm, &result).await?;
+            if let Some(peers) = self
+                .trial
+                .result_peers
+                .as_ref()
+                .filter(|_| spec.trial_early_result)
+            {
+                let accepted = peers
+                    .post(
+                        &format!("/internal/crawls/{}/trial-committed", item.crawl_id),
+                        &[],
+                    )
+                    .await;
+                tracing::info!(crawl_id = %item.crawl_id, accepted, "trial commit notification");
+            }
         }
         let depth = item.depth;
         let seed_sitemap = spec.seeds_sitemap(depth);
@@ -2146,15 +2024,17 @@ impl CrawlService {
         tracing::info!(crawl_id = %item.crawl_id, item_id = %next_id,
             from_item_id = %item.id, logical_page_id = %next.logical_page_id, lane = "browser", at_ms = unix_ms(),
             event = "enqueue_started", "page queue lifecycle");
-        match self.frontier.handoff(item, next).await {
-            Ok(source_retired) => {
+        match fenced_write::handoff(next, |next| self.frontier.handoff(item, next)).await {
+            Ok(committed_atomically) => {
                 tracing::info!(crawl_id = %item.crawl_id, item_id = %next_id,
                     from_item_id = %item.id, lane = "browser", at_ms = unix_ms(),
                     event = "enqueue_committed", outcome = "committed",
                     handoff_ms = handoff_started.elapsed().as_millis() as u64,
                     "page queue lifecycle");
-                self.wake_lane("browser").await;
-                if !source_retired {
+                if committed_atomically {
+                    self.kick_frontier();
+                } else {
+                    self.wake_lane("browser").await;
                     self.jobs
                         .release_item(&item.crawl_id, &item.id)
                         .await
@@ -2163,9 +2043,13 @@ impl CrawlService {
                 Ok(())
             }
             Err(err) => {
+                let (reason, outcome) = match &err {
+                    ControlError::CrawlTerminal => ("crawl_halted", "rejected"),
+                    error if lease_rejected(error) => ("lease_lost", "rejected"),
+                    _ => ("enqueue_failed", "unknown"),
+                };
                 tracing::warn!(item_id = %next_id, from_item_id = %item.id, event = "handoff_failed",
-                    stage = "browser_handoff", reason = if lease_rejected(&err) { "lease_lost" } else { "enqueue_failed" },
-                    outcome = if lease_rejected(&err) { "rejected" } else { "unknown" }, "page execution interrupted");
+                    stage = "browser_handoff", reason, outcome, "page execution interrupted");
                 Err(format!("browser handoff could not be queued: {err}"))
             }
         }
@@ -2213,96 +2097,35 @@ impl CrawlService {
             .collect()
     }
 
-    pub(crate) async fn wait_page(
+    pub(crate) async fn wait_page_with_notification(
         &self,
         crawl_id: &str,
         timeout: Duration,
         include_html: bool,
-    ) -> Result<PageDocument, RequestFailure> {
-        // Page visibility is latency-sensitive; terminal-state checks are not.
-        // Avoid an extra TiKV round trip on every 50ms page probe. The outer
-        // deadline also covers slow storage reads and body hydration.
-        let started = Instant::now();
-        let mut read_us = 0u64;
-        let mut reads = 0u64;
-        let read_failed =
-            |message| RequestFailure::for_crawl(FailureCode::ResultRead, message, crawl_id);
-        let waiting = async {
-            if self.header(crawl_id).await.map_err(read_failed)?.is_none() {
-                return Err(RequestFailure::for_crawl(
-                    FailureCode::ResultMissing,
-                    "crawl unavailable in this pool",
-                    crawl_id,
-                ));
+        watch_commit: bool,
+        allow_early: bool,
+    ) -> (Result<PageDocument, RequestFailure>, bool) {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let durable = self.wait_page(crawl_id, timeout, include_html);
+        tokio::pin!(durable);
+        if let Some(mut waiter) = watch_commit
+            .then(|| self.wait_trial_result(crawl_id))
+            .flatten()
+        {
+            tokio::select! {
+                outcome = &mut durable => (outcome, false),
+                signal = &mut waiter.receiver => match signal {
+                    Ok(TrialResult::Early(document)) if allow_early => (Ok(*document), true),
+                    Ok(TrialResult::Committed) => {
+                        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                        (self.wait_page(crawl_id, remaining, include_html).await, false)
+                    }
+                    _ => (durable.await, false),
+                },
             }
-            let mut next_status = tokio::time::Instant::now();
-            let mut read_failures = 0;
-            loop {
-                let long_wait = started.elapsed() >= Duration::from_secs(2);
-                let probe = Duration::from_millis(if long_wait { 250 } else { 50 });
-                let status_probe = Duration::from_millis(if long_wait { 1_000 } else { 500 });
-                let read_started = Instant::now();
-                let pages = self.load_page_bodies(crawl_id, 0, 1, include_html).await;
-                read_us = read_us.saturating_add(read_started.elapsed().as_micros() as u64);
-                reads += 1;
-                let pages = match pages {
-                    Ok(pages) => {
-                        read_failures = 0;
-                        pages
-                    }
-                    Err(error) => {
-                        read_failures += 1;
-                        if read_failures >= STORE_ATTEMPTS {
-                            return Err(read_failed(error));
-                        }
-                        tokio::time::sleep(probe).await;
-                        continue;
-                    }
-                };
-                if let Some(page) = pages.into_iter().next() {
-                    return serde_json::from_value(page.body)
-                        .map_err(|err| read_failed(err.to_string()));
-                }
-                if tokio::time::Instant::now() >= next_status {
-                    if let Some(header) = self.header(crawl_id).await.map_err(read_failed)?
-                        && header.status != "running"
-                    {
-                        // The page can become visible between the probe and the terminal read.
-                        let pages = self
-                            .load_page_bodies(crawl_id, 0, 1, include_html)
-                            .await
-                            .map_err(read_failed)?;
-                        if let Some(page) = pages.into_iter().next() {
-                            return serde_json::from_value(page.body)
-                                .map_err(|err| read_failed(err.to_string()));
-                        }
-                        return Err(RequestFailure::for_crawl(
-                            FailureCode::ResultMissing,
-                            format!("crawl {} produced no page", header.status),
-                            crawl_id,
-                        ));
-                    }
-                    next_status = tokio::time::Instant::now() + status_probe;
-                }
-                tokio::time::sleep(probe).await;
-            }
-        };
-        let outcome = tokio::time::timeout(timeout, waiting)
-            .await
-            .unwrap_or_else(|_| {
-                Err(RequestFailure::for_crawl(
-                    FailureCode::ResultTimeout,
-                    "timed out waiting for a fetch replica",
-                    crawl_id,
-                ))
-            });
-        let failure = outcome.as_ref().err().map(|error| error.code);
-        tracing::info!(%crawl_id, event = "result_read_completed", stage = "result_read",
-            reads, completed_read_us = read_us, include_html,
-            reason = failure.map(FailureCode::as_str),
-            elapsed_ms = started.elapsed().as_millis() as u64, success = outcome.is_ok(),
-            "synchronous page result reads");
-        outcome
+        } else {
+            (durable.await, false)
+        }
     }
 
     async fn record_operation<T: Serialize + Send + 'static>(
@@ -2313,9 +2136,9 @@ impl CrawlService {
         result: &CrawlResult,
     ) -> Result<(), String> {
         let encoded = crawl4rs_core::run_cpu(move || {
-            let mut bytes = BoundedOutput(Vec::new());
+            let mut bytes = BoundedOutput::new(LEGACY_OUTPUT_BYTES as usize);
             serde_json::to_writer(&mut bytes, &output)?;
-            Ok::<_, serde_json::Error>(bytes.0)
+            Ok::<_, serde_json::Error>(bytes.into_bytes())
         })
         .await;
         let bytes = match encoded {
@@ -2325,10 +2148,9 @@ impl CrawlService {
                 return self.record_page(item, false, false, &failure).await;
             }
         };
-        let mut refs = Vec::with_capacity(1);
-        self.put_artifact(&mut refs, &item.tenant, kind, &bytes)
-            .await?;
-        let document = PageDocument::from_result(result, refs);
+        let artifact =
+            page_bodies::put_artifact(self.blobs.as_ref(), &item.tenant, kind, &bytes).await?;
+        let document = PageDocument::from_result(result, vec![artifact]);
         self.persist_page(
             &item.crawl_id,
             &item.tenant,
@@ -2342,57 +2164,6 @@ impl CrawlService {
         )
         .await?;
         Ok(())
-    }
-
-    async fn send_trial_result(
-        &self,
-        peers: &TrialPeers,
-        item: &FrontierItem,
-        result: &CrawlResult,
-    ) {
-        if item.redelivered != 0
-            || !result.success
-            || result.markdown.raw.is_empty()
-            || result.markdown.raw.len() > TRIAL_RESULT_BYTES
-            || result.screenshot.is_some()
-            || result.pdf.is_some()
-            || result.mhtml.is_some()
-            || !result
-                .policy
-                .as_ref()
-                .is_some_and(|policy| policy.saving_mode == crawl4rs_core::SavingMode::Full)
-        {
-            return;
-        }
-        let Some(audit) = crawl4rs_core::request_signing::current_request_audit() else {
-            return;
-        };
-        let Ok(Some(billing)) = audit.page_allocation().await else {
-            return;
-        };
-        if billing.crawl_id.as_deref() != Some(item.crawl_id.as_str()) {
-            return;
-        }
-        let mut doc = PageDocument::from_result(result, Vec::new());
-        doc.billing = Some(billing);
-        let Ok(body) = serde_json::to_vec(&doc) else {
-            return;
-        };
-        if body.len() > TRIAL_RESULT_BYTES
-            || !matches!(
-                tokio::time::timeout(Duration::from_millis(40), self.frontier.renew(item)).await,
-                Ok(Ok(())),
-            )
-        {
-            return;
-        }
-        let accepted = peers
-            .post(
-                &format!("/internal/crawls/{}/trial-result", item.crawl_id),
-                &body,
-            )
-            .await;
-        tracing::info!(crawl_id = %item.crawl_id, accepted, "trial result relay");
     }
 
     /// Stores the page of one frontier item. Usage is counted once, even when the item runs twice.
@@ -2426,20 +2197,37 @@ impl CrawlService {
                     .map(|report| report.finished_at_ms.saturating_sub(report.started_at_ms)),
                 "page execution failed");
         }
-        let stored = self.store_artifacts(&item.tenant, result).await;
-        tracing::info!(%crawl_id, %item_id, success = stored.is_ok(),
-            elapsed_ms = started.elapsed().as_millis() as u64, "page artifact writes latency");
+        let upload = async {
+            let stored = self.store_artifacts(&item.tenant, result).await;
+            tracing::info!(%crawl_id, %item_id, success = stored.is_ok(),
+                elapsed_ms = started.elapsed().as_millis() as u64, "page artifact writes latency");
+            stored
+        };
+        let mut document = PageDocument::from_result(result, Vec::new());
+        // The raw HTML is already part of store_artifacts. Offload the remaining
+        // bodies concurrently without creating a second raw HTML upload.
+        if !result.html.is_empty() {
+            document.raw_html.clear();
+        }
+        let (stored, billing, bodies) = tokio::join!(
+            upload,
+            self.publication_billing(crawl_id, Some(item_id)),
+            self.offload_for_publication(crawl_id, &item.tenant, Some(item_id), &mut document),
+        );
         let artifacts = stored.inspect_err(|_| {
             tracing::warn!(%crawl_id, %item_id, %logical_page_id, lane = %item.lane,
                 event = "artifact_write_failed", stage = "persistence", reason = "artifact_write_failed",
                 outcome = "unknown", "page delivery failed");
         })?;
         let bytes: u64 = artifacts.iter().map(|artifact| artifact.bytes).sum();
-        let document = PageDocument::from_result(result, artifacts);
+        if let Some(billing) = billing? {
+            document.billing = Some(billing);
+        }
+        bodies?;
+        document.artifacts.splice(..0, artifacts);
         if self
-            .persist_page(
+            .persist_prepared_page(
                 crawl_id,
-                &item.tenant,
                 Some(item_id),
                 document,
                 Some(PageUsage {
@@ -2469,45 +2257,63 @@ impl CrawlService {
         mut document: PageDocument,
         usage: Option<PageUsage>,
     ) -> Result<bool, String> {
-        let has_markdown = !document.markdown.trim().is_empty();
+        if let Some(billing) = self.publication_billing(crawl_id, item_id).await? {
+            document.billing = Some(billing);
+        }
+        self.offload_for_publication(crawl_id, tenant, item_id, &mut document)
+            .await?;
+        self.persist_prepared_page(crawl_id, item_id, document, usage)
+            .await
+    }
+
+    async fn publication_billing(
+        &self,
+        crawl_id: &str,
+        item_id: Option<&str>,
+    ) -> Result<Option<crawl4rs_core::publisher_billing::PageBilling>, String> {
         let prepared = async {
-            if item_id.is_some() {
-                let header = self
-                    .jobs
-                    .get(crawl_id)
-                    .await
-                    .map_err(|e| e.to_string())?
-                    .ok_or("missing crawl")?;
-                let payload: Value = serde_json::from_str(&header.payload_json)
-                    .map_err(|_| "invalid crawl payload")?;
-                if payload
-                    .pointer("/config/billing")
-                    .is_some_and(|v| !v.is_null())
-                {
-                    let audit = crawl4rs_core::request_signing::current_request_audit()
-                        .ok_or("missing page audit")?;
-                    // A stored page cites the fenced allocation. Origin validation
-                    // belongs to outgoing signatures and chargeable settlement.
-                    document.billing = Some(
-                        audit
-                            .page_allocation()
-                            .await
-                            .map_err(|e| e.to_string())?
-                            .ok_or("missing page billing")?,
-                    );
-                }
+            if item_id.is_none() {
+                return Ok(None);
             }
-            Ok::<_, String>(())
+            let header = self
+                .jobs
+                .get(crawl_id)
+                .await
+                .map_err(|e| e.to_string())?
+                .ok_or("missing crawl")?;
+            let payload: Value =
+                serde_json::from_str(&header.payload_json).map_err(|_| "invalid crawl payload")?;
+            if !payload
+                .pointer("/config/billing")
+                .is_some_and(|value| !value.is_null())
+            {
+                return Ok(None);
+            }
+            let audit = crawl4rs_core::request_signing::current_request_audit()
+                .ok_or("missing page audit")?;
+            // Fenced publication still validates the lease at commit time.
+            let billing = audit
+                .page_allocation()
+                .await
+                .map_err(|e| e.to_string())?
+                .ok_or("missing page billing")?;
+            Ok::<_, String>(Some(billing))
         }
         .await;
         prepared.inspect_err(|_| {
             tracing::warn!(%crawl_id, item_id, event = "publication_preparation_failed",
                 stage = "persistence", reason = "publication_failed", outcome = "failed", "page delivery failed");
-        })?;
-        self.offload_page_bodies(tenant, &mut document).await.inspect_err(|_| {
-            tracing::warn!(%crawl_id, item_id, event = "body_write_failed",
-                stage = "persistence", reason = "artifact_write_failed", outcome = "unknown", "page delivery failed");
-        })?;
+        })
+    }
+
+    async fn persist_prepared_page(
+        &self,
+        crawl_id: &str,
+        item_id: Option<&str>,
+        mut document: PageDocument,
+        usage: Option<PageUsage>,
+    ) -> Result<bool, String> {
+        let has_markdown = !document.markdown.trim().is_empty();
         if !document.card.success {
             document.request_id = Some(crawl_id.to_owned());
         }
@@ -2530,6 +2336,7 @@ impl CrawlService {
                     )
                 })
                 .await
+                .map_err(|err| format!("append page: {err}"))
                 .inspect_err(publication_failed)?;
                 (write.seq, write.created)
             }
@@ -2593,120 +2400,17 @@ impl CrawlService {
         Ok(true)
     }
 
-    async fn offload_page_bodies(
+    async fn offload_for_publication(
         &self,
+        crawl_id: &str,
         tenant: &str,
+        item_id: Option<&str>,
         document: &mut PageDocument,
     ) -> Result<(), String> {
-        let mut objects = Vec::with_capacity(3);
-        if !document.markdown.is_empty() {
-            objects.push(("markdown", document.markdown.as_bytes()));
-        }
-        if !document.html.is_empty() {
-            objects.push(("cleaned", document.html.as_bytes()));
-        }
-        if !document.raw_html.is_empty()
-            && !document
-                .artifacts
-                .iter()
-                .any(|artifact| artifact.kind == "html")
-        {
-            objects.push(("html", document.raw_html.as_bytes()));
-        }
-        let refs = self.store_artifact_set(tenant, objects).await?;
-        document.artifacts.extend(refs);
-        // S3 remains durable; a bounded inline copy avoids a read on delivery.
-        if document.markdown.len() > 64 * 1024 {
-            document.markdown.clear();
-        }
-        document.html.clear();
-        document.raw_html.clear();
-        Ok(())
-    }
-
-    async fn hydrate_page_body(&self, body: &mut Value, include_html: bool) {
-        let Some(map) = body.as_object_mut() else {
-            return;
-        };
-        let artifacts = map
-            .get("artifacts")
-            .and_then(|value| value.as_array())
-            .cloned()
-            .unwrap_or_default();
-        // The bounded card often already contains the complete markdown in
-        // TiKV. Reuse it only when its byte length AND content hash match the
-        // durable object reference; a truncated preview is never a full body.
-        if map
-            .get("markdown")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .is_empty()
-            && let Some(preview) = map
-                .get("card")
-                .and_then(|card| card.get("markdown"))
-                .and_then(Value::as_str)
-            && !preview.is_empty()
-            && preview.len() <= crawl4rs_core::CARD_MARKDOWN_CHARS * 4
-            && let Some(key) = artifacts.iter().find_map(|artifact| {
-                (artifact.get("kind")?.as_str()? == "markdown"
-                    && artifact.get("bytes")?.as_u64()? == preview.len() as u64)
-                    .then(|| artifact.get("key")?.as_str().map(str::to_string))?
-            })
-        {
-            let preview = preview.to_string();
-            let verified = crawl4rs_core::run_cpu(move || {
-                let digest = crawl4rs_core::object_key(preview.as_bytes());
-                (key.rsplit_once('.').map(|(_, hash)| hash) == Some(digest.as_str()))
-                    .then_some(preview)
-            })
-            .await;
-            if let Some(markdown) = verified {
-                map.insert("markdown".into(), Value::String(markdown));
-            }
-        }
-        let load = |kind: &str| -> Option<String> {
-            artifacts.iter().find_map(|artifact| {
-                let artifact_kind = artifact.get("kind")?.as_str()?;
-                if artifact_kind != kind {
-                    return None;
-                }
-                artifact.get("key")?.as_str().map(str::to_string)
-            })
-        };
-        let objects: Vec<_> = [
-            ("markdown", "markdown"),
-            ("html", "cleaned"),
-            ("raw_html", "html"),
-        ]
-        .into_iter()
-        .filter(|(field, _)| include_html || *field == "markdown")
-        .filter(|(field, _)| {
-            map.get(*field)
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .is_empty()
+        page_bodies::offload(self.blobs.as_ref(), tenant, document).await.inspect_err(|_| {
+            tracing::warn!(%crawl_id, item_id, event = "body_write_failed",
+                stage = "persistence", reason = "artifact_write_failed", outcome = "unknown", "page delivery failed");
         })
-        .filter_map(|(field, kind)| load(kind).map(|key| (field, key)))
-        .collect();
-        let mut reads = Vec::with_capacity(objects.len());
-        for (field, key) in objects {
-            reads.push(async move {
-                let text = self
-                    .blobs
-                    .get(&key)
-                    .await
-                    .ok()
-                    .flatten()
-                    .and_then(|bytes| String::from_utf8(bytes).ok());
-                (field, text)
-            });
-        }
-        let loaded = futures_util::future::join_all(reads).await;
-        for (field, text) in loaded {
-            if let Some(text) = text {
-                map.insert(field.into(), Value::String(text));
-            }
-        }
     }
 
     /// Closes one item. If this never lands, `remaining` never reaches zero and the crawl
@@ -2717,7 +2421,8 @@ impl CrawlService {
             .inspect_err(|_| {
                 tracing::warn!(%crawl_id, %item_id, event = "finish_failed", stage = "queue",
                     reason = "item_completion_failed", outcome = "unknown", "page queue lifecycle");
-            })?;
+            })
+            .map_err(|err| format!("finish item: {err}"))?;
         if finish.done {
             tracing::info!(%crawl_id, %item_id, event = "crawl_completed", outcome = "committed", "crawl lifecycle");
             #[cfg(test)]
@@ -2775,7 +2480,8 @@ impl CrawlService {
         let outcome = retry_fenced_write("finish stopped delivery", || {
             self.frontier.finish_stopped(item, expire_before)
         })
-        .await?;
+        .await
+        .map_err(|err| format!("finish stopped delivery: {err}"))?;
         if let Some(outcome) = outcome {
             if outcome == StoppedDelivery::Expired {
                 tracing::warn!(crawl_id = %item.crawl_id, event = "crawl_expired", stage = "execution",
@@ -2902,49 +2608,7 @@ impl CrawlService {
         if let Some(mhtml) = &result.mhtml {
             objects.push(("mhtml", mhtml.as_bytes()));
         }
-        self.store_artifact_set(tenant, objects).await
-    }
-
-    /// Fixed fan-out per page, under the lane's existing admission bound. Drain
-    /// every started write even on failure; publish only after all writes succeed.
-    async fn store_artifact_set(
-        &self,
-        tenant: &str,
-        objects: Vec<(&'static str, &[u8])>,
-    ) -> Result<Vec<ArtifactRef>, String> {
-        assert!(objects.len() <= 4, "per-page artifact fan-out");
-        let mut pending = Vec::with_capacity(objects.len());
-        for (kind, bytes) in objects {
-            pending.push(async move {
-                let mut refs = Vec::with_capacity(1);
-                self.put_artifact(&mut refs, tenant, kind, bytes).await?;
-                Ok::<_, String>(refs.pop().expect("one artifact"))
-            });
-        }
-        let writes = futures_util::future::join_all(pending).await;
-        writes.into_iter().collect()
-    }
-
-    async fn put_artifact(
-        &self,
-        refs: &mut Vec<ArtifactRef>,
-        tenant: &str,
-        kind: &str,
-        bytes: &[u8],
-    ) -> Result<(), String> {
-        let key = artifact_key(tenant, bytes);
-        self.blobs
-            .put(&key, bytes)
-            .await
-            .map_err(|error| format!("delivery failed for {kind}: {error}"))?;
-        {
-            refs.push(ArtifactRef {
-                kind: kind.to_string(),
-                key,
-                bytes: bytes.len() as u64,
-            });
-        }
-        Ok(())
+        page_bodies::store_artifact_set(self.blobs.as_ref(), tenant, objects).await
     }
 
     async fn decorate(
@@ -3275,16 +2939,75 @@ impl CrawlService {
     }
 }
 
-struct BoundedOutput(Vec<u8>);
+pub(crate) struct BoundedOutput {
+    bytes: Vec<u8>,
+    limit: usize,
+}
+
+impl BoundedOutput {
+    pub(crate) fn new(limit: usize) -> Self {
+        Self {
+            bytes: Vec::new(),
+            limit,
+        }
+    }
+
+    pub(crate) fn into_bytes(self) -> Vec<u8> {
+        self.bytes
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    pub(crate) fn truncate(&mut self, len: usize) {
+        self.bytes.truncate(len);
+    }
+}
+
+/// Keep the admission slot until the transport releases its last byte slice.
+pub(crate) fn response_bytes(
+    bytes: Vec<u8>,
+    permit: tokio::sync::SemaphorePermit<'static>,
+) -> axum::body::Bytes {
+    struct Payload {
+        bytes: Vec<u8>,
+        _permit: tokio::sync::SemaphorePermit<'static>,
+    }
+
+    impl AsRef<[u8]> for Payload {
+        fn as_ref(&self) -> &[u8] {
+            &self.bytes
+        }
+    }
+
+    axum::body::Bytes::from_owner(Payload {
+        bytes,
+        _permit: permit,
+    })
+}
 
 impl std::io::Write for BoundedOutput {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        if self.0.len().saturating_add(bytes.len()) as u64 > LEGACY_OUTPUT_BYTES {
-            return Err(std::io::Error::other(
+        if bytes.len() > self.limit - self.bytes.len() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::FileTooLarge,
                 "regional operation exceeds the response size limit",
             ));
         }
-        self.0.extend_from_slice(bytes);
+        let required = self.bytes.len() + bytes.len();
+        if required > self.bytes.capacity() {
+            let capacity = self
+                .bytes
+                .capacity()
+                .saturating_mul(2)
+                .max(required)
+                .min(self.limit);
+            self.bytes
+                .try_reserve_exact(capacity - self.bytes.len())
+                .map_err(std::io::Error::other)?;
+        }
+        self.bytes.extend_from_slice(bytes);
         Ok(bytes.len())
     }
 
@@ -3469,108 +3192,9 @@ fn spec_from(cfg: &mut CrawlerRunConfig) -> (CrawlSpec, i64) {
     (spec, limit)
 }
 
-struct DiscoveryFilter {
-    spec: Arc<CrawlSpec>,
-    allow_domains: Vec<String>,
-    block_domains: Vec<String>,
-    paths: PathFilter,
-}
-
 struct RetainedSitemapFilter {
     filter: DiscoveryFilter,
     _permit: OwnedSemaphorePermit,
-}
-
-impl DiscoveryFilter {
-    fn new(spec: Arc<CrawlSpec>) -> Self {
-        fn normalize_domains(domains: &[String]) -> Vec<String> {
-            domains
-                .iter()
-                .map(|domain| domain.trim().trim_start_matches('.').to_ascii_lowercase())
-                .collect()
-        }
-
-        Self {
-            allow_domains: normalize_domains(&spec.allow_domains),
-            block_domains: normalize_domains(&spec.block_domains),
-            paths: PathFilter::new(
-                &spec.include_paths,
-                &spec.exclude_paths,
-                spec.regex_on_full_url,
-            ),
-            spec,
-        }
-    }
-
-    fn child_urls(&self, page_url: &str, links: &LinkSet) -> Vec<String> {
-        self.urls(
-            page_url,
-            links
-                .internal
-                .iter()
-                .chain(&links.external)
-                .map(|link| link.href.as_str()),
-        )
-    }
-
-    fn urls<'a>(&self, page_url: &str, urls: impl IntoIterator<Item = &'a str>) -> Vec<String> {
-        let spec = &self.spec;
-        let page_host = if spec.include_external {
-            None
-        } else if spec.allow_subdomains {
-            host_of_url(page_url)
-        } else {
-            host_name(page_url)
-        };
-        let mut out = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        for href in urls {
-            let Some(url) = parse_canonical_http_url(href) else {
-                continue;
-            };
-            let Some(raw_host) = url.host_str() else {
-                continue;
-            };
-            let host = raw_host.trim_end_matches('.');
-            let in_scope = spec.include_external
-                || if spec.allow_subdomains {
-                    page_host.as_deref() == Some(registrable_host(raw_host).as_str())
-                } else {
-                    page_host.as_deref() == Some(host)
-                };
-            if !in_scope {
-                continue;
-            }
-            if !self.allow_domains.is_empty() && !domain_matches(host, &self.allow_domains) {
-                continue;
-            }
-            if domain_matches(host, &self.block_domains) || !self.paths.allows(&url, url.as_str()) {
-                continue;
-            }
-            let url: String = url.into();
-            let key = if spec.deduplicate_similar || spec.ignore_query {
-                crawl4rs_core::discovery_url_key(&url, spec.deduplicate_similar, spec.ignore_query)
-            } else {
-                url.clone()
-            };
-            if seen.insert(key) {
-                out.push(url);
-                if out.len() == MAX_CRAWL_PAGES {
-                    break;
-                }
-            }
-        }
-        out
-    }
-}
-
-fn domain_matches(host: &str, domains: &[String]) -> bool {
-    domains.iter().any(|domain| {
-        host == domain
-            || host
-                .strip_suffix(domain)
-                .is_some_and(|prefix| prefix.ends_with('.'))
-    })
 }
 
 fn crawl_page_cap(urls: &[String], cfg: &CrawlerRunConfig) -> Result<u64, String> {
@@ -3747,23 +3371,34 @@ impl crawl4rs_core::request_signing::RequestAudit for ExecutionRequestAudit {
         &self,
         record: crawl4rs_core::request_signing::RequestAuthorization,
     ) -> Result<(), crawl4rs_core::CrawlError> {
-        let header = self
-            .jobs
-            .get(&self.item.crawl_id)
-            .await
-            .map_err(|_| crawl4rs_core::CrawlError::fetch("request audit crawl unavailable"))?
-            .ok_or_else(|| crawl4rs_core::CrawlError::fetch("request audit crawl missing"))?;
-        let private = crawl4rs_control::approved_policy_binding(&header.payload_json)
-            .map_err(|_| crawl4rs_core::CrawlError::fetch("request audit policy binding invalid"))?
-            .is_some();
-        if record.billing.is_some() {
-            crawl4rs_control::with_item_lease(
-                self.item.clone(),
-                self.jobs.validate_billing(&record),
-            )
-            .await
-            .map_err(|e| crawl4rs_core::CrawlError::fetch(e.to_string()))?;
-        }
+        let started = Instant::now();
+        let policy_binding = async {
+            let header = self
+                .jobs
+                .get(&self.item.crawl_id)
+                .await
+                .map_err(|_| crawl4rs_core::CrawlError::fetch("request audit crawl unavailable"))?
+                .ok_or_else(|| crawl4rs_core::CrawlError::fetch("request audit crawl missing"))?;
+            crawl4rs_control::approved_policy_binding(&header.payload_json)
+                .map(|binding| binding.is_some())
+                .map_err(|_| {
+                    crawl4rs_core::CrawlError::fetch("request audit policy binding invalid")
+                })
+        };
+        let billing = async {
+            if record.billing.is_some() {
+                crawl4rs_control::with_item_lease(
+                    self.item.clone(),
+                    self.jobs.validate_billing(&record),
+                )
+                .await
+                .map_err(|e| crawl4rs_core::CrawlError::fetch(e.to_string()))?;
+            }
+            Ok(())
+        };
+        // Both reads must succeed before writing audit evidence.
+        let (private, ()) = tokio::try_join!(policy_binding, billing)?;
+        let prepared = Instant::now();
         let key = format!(
             "request-audit-v1/records/{:012}/{}.json",
             record.created / 60,
@@ -3790,9 +3425,11 @@ impl crawl4rs_core::request_signing::RequestAudit for ExecutionRequestAudit {
         )
         .await
         .map_err(|_| crawl4rs_core::CrawlError::fetch("request audit lease validation failed"))?;
+        let fenced = Instant::now();
         self.blobs.put(&key, &bytes).await.map_err(|_| {
             crawl4rs_core::CrawlError::fetch("request audit archive failed; send blocked")
         })?;
+        let archived = Instant::now();
         let board_note = (
             record.request_id.clone(),
             record.signature.clone(),
@@ -3810,6 +3447,16 @@ impl crawl4rs_core::request_signing::RequestAudit for ExecutionRequestAudit {
         .map_err(|_| {
             crawl4rs_core::CrawlError::fetch("durable fenced request authorization failed")
         })?;
+        tracing::info!(
+            crawl_id = %self.item.crawl_id,
+            item_id = %self.item.id,
+            event = "request_audit_latency",
+            preparation_us = prepared.duration_since(started).as_micros() as u64,
+            fence_us = fenced.duration_since(prepared).as_micros() as u64,
+            archive_us = archived.duration_since(fenced).as_micros() as u64,
+            commit_us = archived.elapsed().as_micros() as u64,
+            "request audit latency"
+        );
         if !private && let Some(board) = &self.board {
             board.remember(&self.item.id, &board_note.0, &board_note.1, &board_note.2);
         }
@@ -3821,52 +3468,8 @@ impl crawl4rs_core::request_signing::RequestAudit for ExecutionRequestAudit {
 mod tests {
     use super::*;
     use async_trait::async_trait;
-    use crawl4rs_core::Link;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    #[derive(Default)]
-    struct DelayedBlobs {
-        objects: Mutex<HashMap<String, Vec<u8>>>,
-        completed: AtomicUsize,
-        reads: AtomicUsize,
-        deletes: AtomicUsize,
-        fail_first_read: bool,
-        fail_first_delete: bool,
-        fail: bool,
-    }
-
-    #[async_trait]
-    impl BlobStore for DelayedBlobs {
-        async fn put(&self, key: &str, bytes: &[u8]) -> Result<(), ControlError> {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            self.completed.fetch_add(1, Ordering::Relaxed);
-            if self.fail && bytes == b"fail" {
-                return Err(ControlError::msg("injected object failure"));
-            }
-            self.objects
-                .lock()
-                .unwrap()
-                .insert(key.into(), bytes.to_vec());
-            Ok(())
-        }
-
-        async fn get(&self, key: &str) -> Result<Option<Vec<u8>>, ControlError> {
-            let previous = self.reads.fetch_add(1, Ordering::Relaxed);
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            if self.fail_first_read && previous == 0 {
-                return Err(ControlError::msg("injected retryable object read failure"));
-            }
-            Ok(self.objects.lock().unwrap().get(key).cloned())
-        }
-
-        async fn delete(&self, key: &str) -> Result<(), ControlError> {
-            if self.fail_first_delete && self.deletes.fetch_add(1, Ordering::Relaxed) == 0 {
-                return Err(ControlError::msg("injected object deletion failure"));
-            }
-            self.objects.lock().unwrap().remove(key);
-            Ok(())
-        }
-    }
+    use crawl4rs_core::artifact_key;
+    use std::sync::atomic::Ordering;
 
     async fn object_service(blobs: Arc<dyn BlobStore>) -> CrawlService {
         let jobs = crawl4rs_control::PostgresJobs::test_fixture().await;
@@ -3878,6 +3481,121 @@ mod tests {
             WorkerRole::All,
             None,
         )
+    }
+
+    #[tokio::test]
+    async fn frontier_shutdown_joins_finished_and_cancelled_deliveries() {
+        use crawl4rs_core::{CrawlError, FetchRequest, FetchedPage, Fetcher};
+        use futures_util::FutureExt;
+
+        struct PausedFetch {
+            inner: Arc<dyn Fetcher>,
+            entered: Notify,
+            release: Notify,
+            stopped: Notify,
+        }
+        struct NotifyOnDrop<'a>(&'a Notify);
+        impl Drop for NotifyOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.notify_one();
+            }
+        }
+        #[async_trait]
+        impl Fetcher for PausedFetch {
+            async fn fetch(&self, request: FetchRequest) -> Result<FetchedPage, CrawlError> {
+                let _guard = NotifyOnDrop(&self.stopped);
+                self.entered.notify_one();
+                self.release.notified().await;
+                self.inner.fetch(request).await
+            }
+        }
+
+        for finishes in [true, false] {
+            let mut pipeline = crate::tests::pipeline();
+            let fetch = Arc::new(PausedFetch {
+                inner: Arc::clone(&pipeline.http),
+                entered: Notify::new(),
+                release: Notify::new(),
+                stopped: Notify::new(),
+            });
+            pipeline.http = fetch.clone();
+            let frontier = Arc::new(crawl4rs_control::MemoryFrontier::cluster());
+            let service = Arc::new(CrawlService::new(
+                Arc::new(Crawler::from_pipeline(pipeline)),
+                Arc::new(crawl4rs_control::PostgresJobs::test_fixture().await),
+                Arc::new(DelayedBlobs::default()),
+                frontier.clone(),
+                WorkerRole::Http,
+                None,
+            ));
+            let config = CrawlerRunConfig {
+                fetch_mode: FetchMode::Http,
+                ..Default::default()
+            };
+            let AdmitOutcome::Created { crawl_id } = service
+                .admit(
+                    "shutdown-fixture",
+                    vec!["https://example.com/".into()],
+                    config,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap()
+            else {
+                panic!("new crawl expected");
+            };
+            let (stop, shutdown) = tokio::sync::watch::channel(false);
+            let grace = if finishes {
+                Duration::from_secs(3)
+            } else {
+                Duration::from_millis(50)
+            };
+            let lane = tokio::spawn(Arc::clone(&service).drain_lane(
+                "fixture".into(),
+                "http",
+                shutdown,
+                grace,
+            ));
+            tokio::time::timeout(Duration::from_secs(5), fetch.entered.notified())
+                .await
+                .expect("delivery entered the fetcher");
+            let observed_epoch = frontier.wake_epoch("http").await.unwrap();
+            assert!(
+                frontier
+                    .claim("replacement", "http")
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            if finishes {
+                stop.send(true).unwrap();
+                fetch.release.notify_one();
+            } else {
+                drop(stop);
+            }
+            tokio::time::timeout(Duration::from_secs(5), lane)
+                .await
+                .expect("lane stopped by its drain deadline")
+                .unwrap();
+            assert!(fetch.stopped.notified().now_or_never().is_some());
+            assert!(frontier.wake_epoch("http").await.unwrap() > observed_epoch);
+            assert_eq!(
+                frontier.claim("replacement", "http").await.unwrap().len(),
+                crawl4rs_control::partitions() as usize
+            );
+            let pages = service.pages(&crawl_id, 0, 10).await.unwrap();
+            assert_eq!(pages.len(), usize::from(finishes));
+            assert_eq!(
+                service
+                    .progress(&crawl_id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .remaining,
+                i64::from(!finishes)
+            );
+        }
     }
 
     #[tokio::test]
@@ -3903,7 +3621,10 @@ mod tests {
         assert!(service.wait_trial_result(id).is_none());
         assert!(!service.relay_trial_result("other", doc.clone()));
         assert!(service.relay_trial_result(id, doc.clone()));
-        assert_eq!((&mut waiter.receiver).await.unwrap().markdown, "Ready");
+        assert!(matches!(
+            (&mut waiter.receiver).await.unwrap(),
+            TrialResult::Early(document) if document.markdown == "Ready"
+        ));
         assert!(!service.relay_trial_result(id, doc.clone()));
         assert!(service.wait_trial_result(id).is_none());
         drop(waiter);
@@ -4443,15 +4164,17 @@ mod tests {
                 .await
                 .unwrap();
             if id == &approved_id {
-                general
-                    .jobs
-                    .append_event(
-                        id,
-                        "request_authorizing",
-                        &json!({"request_id":"audit-fixture"}),
-                    )
-                    .await
-                    .unwrap();
+                for _ in 0..EVENT_WINDOW_ROWS {
+                    general
+                        .jobs
+                        .append_event(
+                            id,
+                            "request_authorizing",
+                            &json!({"request_id":"audit-fixture"}),
+                        )
+                        .await
+                        .unwrap();
+                }
                 general
                     .jobs
                     .append_event(
@@ -4481,12 +4204,14 @@ mod tests {
             let events = pool.events_after(visible, 0).await.unwrap();
             assert_eq!(events.len(), 1);
             assert_eq!(events[0].kind, "page");
-            assert!(
-                pool.events_after(visible, events[0].seq)
-                    .await
-                    .unwrap()
-                    .is_empty()
+            assert_eq!(
+                pool.events_after(visible, i64::MIN).await.unwrap()[0].seq,
+                events[0].seq
             );
+            for after in [events[0].seq, i64::MAX] {
+                assert!(pool.events_after(visible, after).await.unwrap().is_empty());
+            }
+            assert!(pool.pages(visible, i64::MAX, 1).await.unwrap().is_empty());
             assert!(pool.header(foreign).await.unwrap().is_none());
             assert!(pool.progress(foreign).await.unwrap().is_none());
             assert!(pool.pages(foreign, 0, 1).await.unwrap().is_empty());
@@ -4500,7 +4225,7 @@ mod tests {
                 .await
                 .unwrap()
                 .len(),
-            3
+            EVENT_WINDOW_ROWS as usize + 2
         );
 
         assert!(rotated.list(tenant, 50).await.unwrap().is_empty());
@@ -4730,6 +4455,9 @@ mod tests {
             .with_ansi(false)
             .with_writer(move || writer.clone())
             .finish();
+        // Keep a second dispatcher registered so the shared callsite cache
+        // considers this subscriber even if another test reaches the site first.
+        let _fallback = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
         let result = service
             .persist_page(&id, "private-tenant", None, document, None)
             .with_subscriber(subscriber)
@@ -4747,55 +4475,66 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn page_bodies_upload_and_hydrate_in_one_object_round_trip_each() {
-        let blobs = Arc::new(DelayedBlobs::default());
+    async fn queued_publication_waits_for_all_bodies_and_can_retry() {
+        let blobs = Arc::new(DelayedBlobs {
+            fail: true,
+            ..Default::default()
+        });
         let service = object_service(blobs.clone()).await;
-        tokio::time::pause();
-        let mut document = PageDocument::from_result(
-            &CrawlResult::failure("https://example.com/", "fixture"),
-            vec![],
-        );
-        document.markdown = "markdown body".into();
-        document.html = "cleaned body".into();
-        document.raw_html = "raw body".into();
-        let expected = serde_json::to_value(&document).unwrap();
-        let started = tokio::time::Instant::now();
+        let id = crawl4rs_control::regional_crawl_id();
         service
-            .offload_page_bodies("tenant", &mut document)
+            .jobs
+            .insert(&CrawlHeader {
+                id: id.clone(),
+                tenant: "tenant".into(),
+                status: "running".into(),
+                idempotency_key: None,
+                webhook_url: None,
+                payload_json: "{}".into(),
+                created_at: 0,
+                webhook_result: None,
+            })
             .await
             .unwrap();
-        assert!(
-            (Duration::from_millis(100)..=Duration::from_millis(101)).contains(&started.elapsed())
-        );
+        let url = "https://example.com/";
+        let item = service
+            .seed_items(&id, "tenant", &[url.to_owned()], "http", 0)
+            .remove(0);
+        let mut result = CrawlResult::failure(url, "fixture");
+        result.include_raw_html = true;
+        result.html = "raw body".into();
+        result.cleaned_html = "clean body".into();
+        result.markdown.raw = "fail".into();
+
+        let error = service
+            .record_page(&item, false, false, &result)
+            .await
+            .unwrap_err();
+        assert!(error.contains("delivery failed for markdown"));
         assert_eq!(blobs.completed.load(Ordering::Relaxed), 3);
-        assert!(
-            !document.markdown.is_empty()
-                && document.html.is_empty()
-                && document.raw_html.is_empty()
-        );
-        let mut body = serde_json::to_value(document).unwrap();
-        let started = tokio::time::Instant::now();
-        service.hydrate_page_body(&mut body, true).await;
-        assert!(
-            (Duration::from_millis(100)..=Duration::from_millis(101)).contains(&started.elapsed())
-        );
-        for field in ["markdown", "html", "raw_html"] {
-            assert_eq!(body[field], expected[field]);
-        }
-        let mut markdown_only = body.clone();
-        for field in ["markdown", "html", "raw_html"] {
-            markdown_only[field] = json!("");
-        }
-        let reads = blobs.reads.load(Ordering::Relaxed);
-        service.hydrate_page_body(&mut markdown_only, false).await;
-        assert_eq!(blobs.reads.load(Ordering::Relaxed) - reads, 1);
-        assert_eq!(markdown_only["markdown"], expected["markdown"]);
-        assert_eq!(markdown_only["html"], "");
-        assert_eq!(markdown_only["raw_html"], "");
-        // Existing inline fields must not be replaced by an object read.
-        body["markdown"] = json!("inline");
-        service.hydrate_page_body(&mut body, true).await;
-        assert_eq!(body["markdown"], "inline");
+        assert!(service.jobs.list_pages(&id, 0, 2).await.unwrap().is_empty());
+        assert!(service.events_after(&id, 0).await.unwrap().is_empty());
+
+        result.markdown.raw = "markdown body".into();
+        service
+            .record_page(&item, false, false, &result)
+            .await
+            .unwrap();
+
+        let published = service
+            .wait_page(&id, Duration::from_secs(1), true)
+            .await
+            .unwrap();
+        let kinds: Vec<_> = published
+            .artifacts
+            .iter()
+            .map(|artifact| artifact.kind.as_str())
+            .collect();
+        assert_eq!(kinds, ["html", "markdown", "cleaned"]);
+        assert_eq!(blobs.completed.load(Ordering::Relaxed), 6);
+        assert_eq!(published.raw_html, result.html);
+        assert_eq!(published.html, result.cleaned_html);
+        assert_eq!(published.markdown, result.markdown.raw);
     }
 
     #[tokio::test]
@@ -4924,65 +4663,68 @@ mod tests {
         let pages = service.pages(&header.id, 0, 1).await.unwrap();
         assert_eq!(pages[0].body["raw_html"], "raw html");
         assert_eq!(blobs.reads.load(Ordering::Relaxed), 3);
+
+        static PAGE_LIST_SLOTS: Semaphore = Semaphore::const_new(1);
+        let permit = || PAGE_LIST_SLOTS.try_acquire().unwrap();
+        let error = service
+            .encode_page_list(&header.id, 0, 1, true, 24, permit())
+            .await
+            .unwrap_err();
+        assert_eq!(error, page_list::PAGE_LIST_TOO_LARGE);
+        assert_eq!(blobs.reads.load(Ordering::Relaxed), 3);
+
+        let expected = serde_json::to_vec(&crawl4rs_wire::PageList { pages }).unwrap();
+        let encoded = service
+            .encode_page_list(&header.id, 0, 1, true, expected.len(), permit())
+            .await
+            .unwrap();
+        assert_eq!(encoded, expected);
+        drop(encoded);
+        let error = service
+            .encode_page_list(&header.id, 0, 1, true, expected.len() - 1, permit())
+            .await
+            .unwrap_err();
+        assert_eq!(error, page_list::PAGE_LIST_TOO_LARGE);
+        let past_end = service
+            .encode_page_list(&header.id, 1, 1, true, 12, permit())
+            .await
+            .unwrap();
+        assert_eq!(past_end, br#"{"pages":[]}"#.as_slice());
+        drop(past_end);
+
+        service
+            .jobs
+            .append_page(&header.id, &json!({"markdown": "second"}))
+            .await
+            .unwrap();
+        let encoded = service
+            .encode_page_list(&header.id, 0, 2, false, 4096, permit())
+            .await
+            .unwrap();
+        let batch: crawl4rs_wire::PageList = serde_json::from_slice(&encoded).unwrap();
+        drop(encoded);
+        assert_eq!(
+            batch.pages.iter().map(|page| page.seq).collect::<Vec<_>>(),
+            [1, 2]
+        );
+        assert_eq!(batch.pages[0].body["markdown"], "full markdown");
+        assert_eq!(batch.pages[1].body["markdown"], "second");
+        let encoded = service
+            .encode_page_list(&header.id, 1, 2, false, 4096, permit())
+            .await
+            .unwrap();
+        let next: crawl4rs_wire::PageList = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(next.pages, batch.pages[1..]);
+
+        blobs
+            .objects
+            .lock()
+            .unwrap()
+            .insert("markdown-object".into(), b"full".to_vec());
+        assert!(service.page_bodies(&header.id, 0, 1, false).await.is_err());
+
         blobs.objects.lock().unwrap().remove("markdown-object");
         assert!(service.page_bodies(&header.id, 0, 1, false).await.is_err());
-    }
-
-    #[tokio::test]
-    async fn failed_parallel_upload_drains_writes_and_does_not_clear_bodies() {
-        let blobs = Arc::new(DelayedBlobs {
-            fail: true,
-            ..Default::default()
-        });
-        let service = object_service(blobs.clone()).await;
-        tokio::time::pause();
-        let mut document = PageDocument::from_result(
-            &CrawlResult::failure("https://example.com/", "fixture"),
-            vec![],
-        );
-        document.markdown = "fail".into();
-        document.html = "cleaned".into();
-        document.raw_html = "raw".into();
-        assert!(
-            service
-                .offload_page_bodies("tenant", &mut document)
-                .await
-                .is_err()
-        );
-        assert_eq!(blobs.completed.load(Ordering::Relaxed), 3);
-        assert_eq!(document.markdown, "fail");
-        assert_eq!(document.html, "cleaned");
-        assert_eq!(document.raw_html, "raw");
-        assert!(document.artifacts.is_empty());
-    }
-
-    #[tokio::test]
-    async fn verified_complete_card_avoids_object_read_but_truncated_card_does_not() {
-        let blobs = Arc::new(DelayedBlobs::default());
-        let service = object_service(blobs.clone()).await;
-        let text = "完整正文 · complete body";
-        let refs = service
-            .store_artifact_set("tenant", vec![("markdown", text.as_bytes())])
-            .await
-            .unwrap();
-        let mut body = json!({"markdown": "", "card": {"markdown": text}, "artifacts": refs});
-        service.hydrate_page_body(&mut body, false).await;
-        assert_eq!(body["markdown"], text);
-        assert_eq!(blobs.reads.load(Ordering::Relaxed), 0);
-
-        // Truncation adds a three-byte ellipsis: a preview can have exactly
-        // the original byte length. Length alone must never authorize reuse.
-        let full = "x".repeat(crawl4rs_core::CARD_MARKDOWN_CHARS + 3);
-        let preview = format!("{}…", "x".repeat(crawl4rs_core::CARD_MARKDOWN_CHARS));
-        assert_eq!(full.len(), preview.len());
-        let refs = service
-            .store_artifact_set("tenant", vec![("markdown", full.as_bytes())])
-            .await
-            .unwrap();
-        let mut body = json!({"markdown": "", "card": {"markdown": preview}, "artifacts": refs});
-        service.hydrate_page_body(&mut body, false).await;
-        assert_eq!(body["markdown"], full);
-        assert_eq!(blobs.reads.load(Ordering::Relaxed), 1);
     }
 
     #[test]
@@ -5031,162 +4773,6 @@ mod tests {
         assert!(
             !crawl_expired(0, i64::MAX, day),
             "no creation time never expires"
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn fenced_write_retries_transient_failures_with_bounded_backoff() {
-        let start = tokio::time::Instant::now();
-        let mut replies = [
-            Err(ControlError::TiKvRetryableConflict),
-            Err(ControlError::TiKvCommitUnknown),
-            Ok(7),
-        ]
-        .into_iter();
-        let value = retry_fenced_write("publish page", || {
-            std::future::ready(replies.next().unwrap())
-        })
-        .await;
-        assert_eq!(value, Ok(7));
-        assert_eq!(start.elapsed(), Duration::from_millis(150));
-
-        let start = tokio::time::Instant::now();
-        let mut calls = 0;
-        let failed: Result<(), String> = retry_fenced_write("finish stopped delivery", || {
-            calls += 1;
-            let category = if calls == STORE_ATTEMPTS {
-                "tikv_transport_error"
-            } else {
-                "tikv_txn_not_found"
-            };
-            std::future::ready(Err(ControlError::TiKvFailure(category)))
-        })
-        .await;
-        assert_eq!(calls, STORE_ATTEMPTS);
-        assert_eq!(start.elapsed(), Duration::from_millis(750));
-        assert_eq!(
-            failed.unwrap_err(),
-            "finish stopped delivery: TiKV operation failed (tikv_transport_error)"
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn fenced_write_stops_on_rejection_even_after_an_unknown_commit() {
-        let start = tokio::time::Instant::now();
-        let mut replies = [
-            Err::<(), _>(ControlError::TiKvCommitUnknown),
-            Err(ControlError::LeaseSuperseded),
-        ]
-        .into_iter();
-        let result = retry_fenced_write("publish page", || {
-            std::future::ready(replies.next().unwrap())
-        })
-        .await;
-        assert_eq!(
-            result.unwrap_err(),
-            "publish page: execution lease expired or superseded"
-        );
-        assert_eq!(start.elapsed(), Duration::from_millis(50));
-
-        let start = tokio::time::Instant::now();
-        for error in [
-            ControlError::LeaseMissing,
-            ControlError::msg("crawl is terminal"),
-            ControlError::TiKvFailure("tikv_assertion_failed"),
-        ] {
-            let mut reply = Some(Err::<(), _>(error));
-            assert!(
-                retry_fenced_write("publish page", || std::future::ready(reply.take().unwrap()))
-                    .await
-                    .is_err()
-            );
-        }
-        assert_eq!(start.elapsed(), Duration::ZERO);
-    }
-
-    #[test]
-    fn children_stay_on_the_site_and_inside_the_depth() {
-        let mut cfg = CrawlerRunConfig {
-            deep: Some(crawl4rs_core::DeepCrawlConfig {
-                max_depth: 1,
-                max_pages: 10,
-                allow_domains: vec![" .EXAMPLE.COM ".into()],
-                block_domains: vec![" .ADS.EXAMPLE.COM ".into()],
-                ..crawl4rs_core::DeepCrawlConfig::default()
-            }),
-            ..Default::default()
-        };
-        let (spec, limit) = spec_from(&mut cfg);
-        assert_eq!(limit, 10);
-        assert!(cfg.deep.is_none());
-        let links = LinkSet {
-            internal: vec![
-                Link {
-                    href: "https://www.example.com/next#x".into(),
-                    ..Link::default()
-                },
-                Link {
-                    href: "https://ads.example.com/ad".into(),
-                    ..Link::default()
-                },
-                Link {
-                    href: "file:///etc/passwd".into(),
-                    ..Link::default()
-                },
-            ],
-            external: vec![Link {
-                href: "https://notexample.com/out".into(),
-                ..Link::default()
-            }],
-        };
-        assert!(spec.follows_links(0));
-        assert!(!spec.follows_links(1));
-        let mut extended = spec.clone();
-        extended.allow_subdomains = true;
-        let exact_host = DiscoveryFilter::new(Arc::new(spec));
-        assert!(
-            exact_host
-                .child_urls("https://example.com/a", &links)
-                .is_empty(),
-            "subdomains require explicit opt-in"
-        );
-        let subdomains = DiscoveryFilter::new(Arc::new(extended.clone()));
-        assert_eq!(
-            subdomains.child_urls("https://example.com/a", &links),
-            vec!["https://www.example.com/next".to_string()]
-        );
-        extended.include_external = true;
-        let external = DiscoveryFilter::new(Arc::new(extended));
-        assert_eq!(
-            external.child_urls("https://example.com/a", &links),
-            vec!["https://www.example.com/next".to_string()]
-        );
-    }
-
-    #[test]
-    fn regional_discovery_ignores_queries_without_rewriting_the_fetch_url() {
-        let mut cfg = CrawlerRunConfig {
-            deep: Some(crawl4rs_core::DeepCrawlConfig {
-                ignore_query: true,
-                include_paths: vec![r"\?from=[a-z]+$".into()],
-                regex_on_full_url: true,
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        let (spec, _) = spec_from(&mut cfg);
-        let links = [
-            "https://example.com/item?from=first#intro",
-            "https://example.com/item?from=second",
-            "https://example.com/other?from=third",
-            "https://example.com/ignored?ref=unknown",
-        ];
-        assert_eq!(
-            DiscoveryFilter::new(Arc::new(spec)).urls("https://example.com/", links),
-            [
-                "https://example.com/item?from=first",
-                "https://example.com/other?from=third"
-            ]
         );
     }
 }

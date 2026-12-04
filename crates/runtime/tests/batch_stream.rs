@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use crawl4rs::{
-    CrawlError, Crawler, CrawlerRunConfig, FailureCode, FetchMode, FetchRequest, FetchedPage,
-    Fetcher, UrlMatcher,
+    CrawlError, CrawlResult, Crawler, CrawlerRunConfig, FailureCode, FetchMode, FetchRequest,
+    FetchedPage, Fetcher, RobotsPolicy, UrlMatcher,
 };
 use std::sync::Arc;
 use std::time::Duration;
@@ -93,6 +93,51 @@ async fn batch_stream_delivers_an_available_result_before_a_stalled_earlier_inpu
 }
 
 #[tokio::test]
+async fn a_full_batch_stream_stops_starting_pages_until_a_result_is_read() {
+    struct CountFetches(mpsc::Sender<()>);
+
+    #[async_trait]
+    impl Fetcher for CountFetches {
+        async fn fetch(&self, _: FetchRequest) -> Result<FetchedPage, CrawlError> {
+            self.0.try_send(()).unwrap();
+            Err(CrawlError::fetch("fixture fetch failure"))
+        }
+    }
+
+    let urls: Vec<_> = (0..8)
+        .map(|index| format!("https://page{index}.example.test/"))
+        .collect();
+    let (observed, mut starts) = mpsc::channel(urls.len());
+    let mut pipeline = Crawler::idle().pipeline().clone();
+    pipeline.http = Arc::new(CountFetches(observed));
+    let config = CrawlerRunConfig {
+        semaphore_count: 1,
+        max_retries: 0,
+        ..http_config()
+    };
+    let crawler = Crawler::from_pipeline(pipeline);
+    let mut results = crawler.arun_many_stream(&urls, config);
+    assert_eq!(results.max_capacity(), 1);
+
+    // One fetch slot allows two worker futures so parsing can overlap fetching.
+    for _ in 0..2 {
+        assert_eq!(timeout(WAIT, starts.recv()).await.unwrap(), Some(()));
+    }
+    assert!(
+        timeout(Duration::from_millis(100), starts.recv())
+            .await
+            .is_err()
+    );
+
+    assert!(timeout(WAIT, results.recv()).await.unwrap().is_some());
+    assert_eq!(timeout(WAIT, starts.recv()).await.unwrap(), Some(()));
+    for _ in 1..urls.len() {
+        assert!(timeout(WAIT, results.recv()).await.unwrap().is_some());
+    }
+    assert!(timeout(WAIT, results.recv()).await.unwrap().is_none());
+}
+
+#[tokio::test]
 async fn closing_batch_stream_cancels_the_fetch_without_waiting_for_a_result() {
     let (crawler, stalled) = stalled_crawler();
     let mut results = crawler.arun_many_stream(&[URL.into()], http_config());
@@ -103,21 +148,132 @@ async fn closing_batch_stream_cancels_the_fetch_without_waiting_for_a_result() {
 }
 
 #[tokio::test]
-async fn dropping_single_page_or_adaptive_receiver_cancels_pending_fetch() {
-    for adaptive in [None, Some(crawl4rs::AdaptiveConfig::default())] {
+async fn closing_a_full_batch_stream_cancels_pending_pages_and_preserves_queued_results() {
+    struct MixedFetch(Arc<StalledFetch>);
+
+    #[async_trait]
+    impl Fetcher for MixedFetch {
+        async fn fetch(&self, request: FetchRequest) -> Result<FetchedPage, CrawlError> {
+            if request.url == URL {
+                self.0.fetch(request).await
+            } else {
+                Err(CrawlError::fetch("fixture fetch failure"))
+            }
+        }
+    }
+
+    let stalled = Arc::new(StalledFetch::default());
+    let mut pipeline = Crawler::idle().pipeline().clone();
+    pipeline.http = Arc::new(MixedFetch(stalled.clone()));
+    let config = CrawlerRunConfig {
+        semaphore_count: 1,
+        max_retries: 0,
+        ..http_config()
+    };
+    let urls = [URL.into(), "https://finished.example.test/page".into()];
+    let mut results = Crawler::from_pipeline(pipeline).arun_many_stream(&urls, config);
+    timeout(WAIT, stalled.started.notified()).await.unwrap();
+    timeout(WAIT, async {
+        while results.is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    results.close();
+    timeout(WAIT, stalled.cancelled.notified()).await.unwrap();
+    let queued = results.recv().await.unwrap();
+    assert_eq!(queued.url, urls[1]);
+    assert!(timeout(WAIT, results.recv()).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn crawl_stream_waits_for_space_and_cancels_pending_fetch_in_all_modes() {
+    for (deep, adaptive) in [
+        (None, None),
+        (Some(crawl4rs::DeepCrawlConfig::default()), None),
+        (None, Some(crawl4rs::AdaptiveConfig::default())),
+    ] {
         let (crawler, stalled) = stalled_crawler();
-        let (tx, rx) = mpsc::channel(1);
+        let (tx, mut rx) = mpsc::channel(1);
+        tx.send(CrawlResult::failure("fixture", "queued result"))
+            .await
+            .unwrap();
         let config = CrawlerRunConfig {
+            deep,
             adaptive,
             ..http_config()
         };
         let crawl = tokio::spawn(async move { crawler.crawl_stream(URL, config, tx).await });
 
+        assert!(
+            timeout(Duration::from_millis(100), stalled.started.notified())
+                .await
+                .is_err()
+        );
+        assert_eq!(rx.recv().await.unwrap().url, "fixture");
         timeout(WAIT, stalled.started.notified()).await.unwrap();
         drop(rx);
         timeout(WAIT, crawl).await.unwrap().unwrap();
         timeout(WAIT, stalled.cancelled.notified()).await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn deep_stream_pauses_sitemap_discovery_until_the_seed_is_read() {
+    #[derive(Default)]
+    struct Discovery {
+        started: Notify,
+        cancelled: Notify,
+    }
+    #[async_trait]
+    impl RobotsPolicy for Discovery {
+        async fn allowed(&self, _: &str, _: &str) -> Result<bool, CrawlError> {
+            Ok(true)
+        }
+
+        async fn sitemaps(&self, _: &str, _: &str, _: bool) -> Result<Vec<String>, CrawlError> {
+            let _guard = NotifyOnDrop(&self.cancelled);
+            self.started.notify_one();
+            std::future::pending().await
+        }
+    }
+
+    let discovery = Arc::new(Discovery::default());
+    let mut pipeline = Crawler::idle().pipeline().clone();
+    pipeline.robots = discovery.clone();
+    let crawler = Crawler::from_pipeline(pipeline);
+    let (tx, mut rx) = mpsc::channel(1);
+    let config = CrawlerRunConfig {
+        deep: Some(crawl4rs::DeepCrawlConfig {
+            max_pages: 2,
+            ..Default::default()
+        }),
+        max_retries: 0,
+        ..http_config()
+    };
+    let crawl = tokio::spawn(async move { crawler.crawl_stream(URL, config, tx).await });
+
+    timeout(WAIT, async {
+        while rx.is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        timeout(Duration::from_millis(100), discovery.started.notified())
+            .await
+            .is_err()
+    );
+    assert_eq!(rx.recv().await.unwrap().url, URL);
+    timeout(WAIT, discovery.started.notified()).await.unwrap();
+
+    rx.close();
+    timeout(WAIT, crawl).await.unwrap().unwrap();
+    timeout(WAIT, discovery.cancelled.notified()).await.unwrap();
+    assert!(rx.recv().await.is_none());
 }
 
 #[tokio::test]

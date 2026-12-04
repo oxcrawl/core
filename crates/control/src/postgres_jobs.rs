@@ -1,7 +1,8 @@
 //! PostgreSQL job state for the optional single-process local control plane.
 use crate::{
     ControlError, CrawlEvent, CrawlHeader, CrawlListingScope, CrawlProgress, CrawlSummary,
-    ItemFinish, JobStore, PageWrite, StoredPage, local_postgres::LocalPostgres,
+    EventWindow, ItemFinish, JobStore, PageWrite, StoredPage, job::MAX_EVENT_SCAN_ROWS,
+    local_postgres::LocalPostgres,
 };
 use async_trait::async_trait;
 use serde_json::Value;
@@ -20,20 +21,7 @@ impl PostgresJobs {
 
     #[cfg(any(test, feature = "postgres-test-fixtures"))]
     pub async fn test_fixture() -> Self {
-        let dsn = std::env::var("OXCRAWL_TEST_POSTGRES")
-            .expect("run tests with scripts/test-local-postgres.sh");
-        let db = LocalPostgres::connect(&dsn)
-            .await
-            .expect("fixture database");
-        let schema = format!("fixture_{}", uuid::Uuid::new_v4().simple());
-        db.client
-            .lock()
-            .await
-            .batch_execute(&format!(
-                "CREATE SCHEMA {schema}; SET search_path TO {schema};"
-            ))
-            .await
-            .expect("isolated fixture schema");
+        let (db, _) = LocalPostgres::test_fixture().await;
         initialize(&db).await.expect("fixture job tables");
         Self(db)
     }
@@ -64,6 +52,44 @@ impl PostgresJobs {
             .batch_execute(&format!("ALTER TABLE {table} {change}"))
             .await
             .expect("configure isolated fixture write failure");
+    }
+
+    async fn read_events(
+        &self,
+        crawl_id: &str,
+        after: i64,
+        limit: Option<i64>,
+    ) -> Result<Vec<CrawlEvent>, ControlError> {
+        let crawl_id = crawl_id.to_owned();
+        self.0
+            .run(move |client| async move {
+                client
+                    .lock()
+                    .await
+                    .query(
+                        "SELECT e.seq, e.body_json FROM events e JOIN crawls c ON c.id = e.crawl_id
+                WHERE e.crawl_id = $1 AND e.seq > $2 AND c.status <> 'purging' ORDER BY e.seq LIMIT $3",
+                        &[&crawl_id, &after, &limit],
+                    )
+                    .await?
+                    .into_iter()
+                    .map(|r| {
+                        let json: String = r.try_get(1)?;
+                        let body: Value = serde_json::from_str(&json).unwrap_or(Value::Null);
+                        let kind = body
+                            .get("kind")
+                            .and_then(Value::as_str)
+                            .unwrap_or("event")
+                            .to_owned();
+                        Ok(CrawlEvent {
+                            seq: r.try_get(0)?,
+                            kind,
+                            body,
+                        })
+                    })
+                    .collect()
+            })
+            .await
     }
 
     async fn update(
@@ -334,36 +360,24 @@ impl JobStore for PostgresJobs {
         crawl_id: &str,
         after: i64,
     ) -> Result<Vec<CrawlEvent>, ControlError> {
-        let crawl_id = crawl_id.to_owned();
-        self.0
-            .run(move |client| async move {
-                client
-                    .lock()
-                    .await
-                    .query(
-                        "SELECT e.seq, e.body_json FROM events e JOIN crawls c ON c.id = e.crawl_id
-                WHERE e.crawl_id = $1 AND e.seq > $2 AND c.status <> 'purging' ORDER BY e.seq",
-                        &[&crawl_id, &after],
-                    )
-                    .await?
-                    .into_iter()
-                    .map(|r| {
-                        let json: String = r.try_get(1)?;
-                        let body: Value = serde_json::from_str(&json).unwrap_or(Value::Null);
-                        let kind = body
-                            .get("kind")
-                            .and_then(Value::as_str)
-                            .unwrap_or("event")
-                            .to_owned();
-                        Ok(CrawlEvent {
-                            seq: r.try_get(0)?,
-                            kind,
-                            body,
-                        })
-                    })
-                    .collect()
-            })
-            .await
+        self.read_events(crawl_id, after, None).await
+    }
+
+    async fn event_window(
+        &self,
+        crawl_id: &str,
+        after: i64,
+        limit: u32,
+    ) -> Result<EventWindow, ControlError> {
+        let limit = limit.clamp(1, MAX_EVENT_SCAN_ROWS);
+        let events = self
+            .read_events(crawl_id, after, Some(i64::from(limit)))
+            .await?;
+        let next_after = events
+            .last()
+            .filter(|event| events.len() == limit as usize && event.seq != i64::MAX)
+            .map(|event| event.seq);
+        Ok(EventWindow { events, next_after })
     }
 
     async fn set_page_limit(&self, id: &str, limit: i64) -> Result<(), ControlError> {
@@ -572,8 +586,10 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires a disposable PostgreSQL fixture via OXCRAWL_TEST_POSTGRES"]
     async fn concurrent_jobs_share_budget_and_deduplicate_pages() {
-        let dsn = std::env::var("OXCRAWL_TEST_POSTGRES").unwrap();
-        let (a, b) = tokio::try_join!(PostgresJobs::open(&dsn), PostgresJobs::open(&dsn)).unwrap();
+        let (first, schema) = LocalPostgres::test_fixture().await;
+        initialize(&first).await.unwrap();
+        let a = PostgresJobs(first);
+        let b = PostgresJobs(LocalPostgres::test_connection(&schema).await);
         let id = uuid::Uuid::new_v4().to_string();
         let header = CrawlHeader {
             id: id.clone(),
