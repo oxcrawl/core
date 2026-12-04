@@ -265,6 +265,16 @@ pub trait Frontier: Send + Sync {
             retry_at_ms: None,
         })
     }
+    /// Pull freshly enqueued work for a local wake. Regular pulls remain
+    /// responsible for expired deliveries and missed notifications.
+    async fn pull_enqueued(
+        &self,
+        partitions: &[u32],
+        lane: &str,
+        limit: usize,
+    ) -> Result<FrontierPull, ControlError> {
+        self.pull_with_retry(partitions, lane, limit).await
+    }
     async fn ack(&self, id: &str) -> Result<(), ControlError>;
     async fn ack_item(&self, item: &FrontierItem) -> Result<(), ControlError> {
         self.ack(&item.id).await

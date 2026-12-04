@@ -1755,7 +1755,7 @@ impl CrawlService {
                 let batch = if hinted.is_empty() {
                     None
                 } else {
-                    let targeted = self.frontier.pull_with_retry(&hinted, lane, limit).await;
+                    let targeted = self.frontier.pull_enqueued(&hinted, lane, limit).await;
                     if let Ok(batch) = &targeted
                         && !batch.items.is_empty()
                     {

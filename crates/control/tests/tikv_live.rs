@@ -765,7 +765,7 @@ async fn crashed_worker_lease_is_recovered_past_live_leases() {
         .enqueue_many(items[..40].to_vec())
         .await
         .unwrap();
-    let live = live_worker.pull(&shards, "browser", 40).await.unwrap();
+    let live = live_worker.pull_enqueued(&shards, "browser", 40).await.unwrap().items;
     assert_eq!(live.len(), 40);
     crashed_worker
         .enqueue_many(items[40..].to_vec())
@@ -797,6 +797,10 @@ async fn crashed_worker_lease_is_recovered_past_live_leases() {
     txn.commit().await.unwrap();
 
     let replacement = TikvStore::connect(&pd).await.unwrap();
+    assert!(
+        replacement.pull_enqueued(&shards, "browser", 1).await.unwrap().items.is_empty(),
+        "enqueue notifications do not process expired leases"
+    );
     assert!(
         replacement
             .pull(&shards, "browser", 1)
