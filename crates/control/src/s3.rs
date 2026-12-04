@@ -5,9 +5,13 @@ use bytes::Bytes;
 use futures_util::{StreamExt, TryStreamExt};
 use object_store::aws::AmazonS3Builder;
 use object_store::aws::AmazonS3ConfigKey;
+use object_store::client::{
+    HttpClient, HttpConnector, HttpError, HttpRequest, HttpResponse, HttpService, ReqwestConnector,
+};
 use object_store::path::Path;
-use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload};
+use object_store::{ClientOptions, ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload};
 use std::sync::Arc;
+use std::time::Instant;
 
 pub struct S3Blob {
     store: Arc<dyn ObjectStore>,
@@ -38,7 +42,8 @@ impl S3Blob {
         let mut builder = AmazonS3Builder::from_env()
             .with_bucket_name(bucket)
             .with_region(region)
-            .with_allow_http(false);
+            .with_allow_http(false)
+            .with_http_connector(StorageHttpConnector);
         let endpoint = std::env::var("OXCRAWL_S3_ENDPOINT")
             .or_else(|_| std::env::var("CRAWL4RS_S3_ENDPOINT"))
             .ok()
@@ -56,6 +61,55 @@ impl S3Blob {
             store: Arc::new(store),
         })
     }
+}
+
+#[derive(Debug)]
+struct StorageHttpConnector;
+
+impl HttpConnector for StorageHttpConnector {
+    fn connect(&self, options: &ClientOptions) -> object_store::Result<HttpClient> {
+        let client = ReqwestConnector::default().connect(options)?;
+        Ok(HttpClient::new(StorageHttpService(client)))
+    }
+}
+
+#[derive(Debug)]
+struct StorageHttpService(HttpClient);
+
+#[async_trait]
+impl HttpService for StorageHttpService {
+    async fn call(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
+        let operation = match request.uri().path() {
+            "/latest/api/token" => "metadata_token",
+            path if path.starts_with("/latest/meta-data/") => "metadata_credentials",
+            path if path.contains("/request-audit-v1/") => "audit_object",
+            path if path.rsplit('/').next().is_some_and(artifact_key_shape) => "artifact",
+            _ => "other",
+        };
+        let method = request.method().clone();
+        let started = Instant::now();
+        let result = self.0.execute(request).await;
+        let elapsed_us = started.elapsed().as_micros() as u64;
+        match &result {
+            Ok(response) => tracing::info!(
+                %method, operation, status = response.status().as_u16(), elapsed_us,
+                "S3 HTTP attempt"
+            ),
+            Err(error) => tracing::info!(
+                %method, operation, error_kind = ?error.kind(), elapsed_us,
+                "S3 HTTP attempt"
+            ),
+        }
+        result
+    }
+}
+
+fn artifact_key_shape(key: &str) -> bool {
+    key.split_once('.').is_some_and(|(tenant, content)| {
+        [tenant, content]
+            .into_iter()
+            .all(|part| part.len() == 16 && part.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    })
 }
 
 fn s3_endpoint_allows_http(endpoint: &str) -> Result<bool, ControlError> {
