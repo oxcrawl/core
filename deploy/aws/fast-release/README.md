@@ -168,6 +168,30 @@ routing and the Gateway state transfer must pass the production-equivalent
 rehearsal before wiring this controller into production tag jobs. The
 independent signer keeps its own roles, probes and deployment boundary.
 
+### Direct HTTP page canary
+
+For a synchronous single-page canary, configure `OXCRAWL_DIRECT_FETCH_SLOTS=1`
+on an HTTP Fetch slot bound to loopback and set `OXCRAWL_DIRECT_FETCH_PEER` on
+the Admit slot to that worker's numeric loopback bind. Use the same internal
+token in both services. The worker reserves the slots from its configured
+drain concurrency and starts accepting direct requests after activation.
+Configure the peer against the slot that will serve the canary. Repoint or
+remove it from Admit when switching or retiring that Fetch slot.
+
+General-purpose synchronous HTTP and HTTP-first Auto requests can take this
+path. Tracked submit/wait, batch, Browser-first and approved-source requests
+use their existing paths. Known pre-dispatch failures and capacity declines
+use queued admission. On a lost execution reply, Admit uses the same crawl ID
+to check for a committed crawl when its deadline allows. If it cannot confirm
+admission, it returns the ID for lookup. The regional worker loop can recover
+a committed lease after expiry.
+
+Compare the `synchronous direct page latency` and `synchronous page latency`
+events under comparable traffic. Join the crawl ID to lease, acquisition and
+publication events to separate scheduling from site response time. Remove
+`OXCRAWL_DIRECT_FETCH_PEER` from Admit to roll back new requests to queued
+admission, then remove Fetch's slot reservation during its normal rollout.
+
 The signer validates the role ARN of its rotating credentials. The native build
 can read them from a scoped loopback provider. The production KMS key admits only the signer task role, restricted
 to the dedicated egress IP, and the signing EC2 profile explicitly denies

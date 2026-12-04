@@ -68,6 +68,7 @@ failure_codes! {
     ResultRead => ("result_read_failed", "result_read"),
     ResultMissing => ("result_missing", "result_read"),
     Admission => ("admission_failed", "admission"),
+    AdmissionCapacity => ("admission_capacity", "admission"),
 }
 
 /// Recoverable failure inside a fetch or a processing step.
