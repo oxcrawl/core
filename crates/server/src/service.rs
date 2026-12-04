@@ -4132,6 +4132,7 @@ impl crawl4rs_core::request_signing::RequestAudit for ExecutionRequestAudit {
         &self,
         record: crawl4rs_core::request_signing::RequestAuthorization,
     ) -> Result<(), crawl4rs_core::CrawlError> {
+        let started = Instant::now();
         let policy_binding = async {
             let header = self
                 .jobs
@@ -4141,7 +4142,9 @@ impl crawl4rs_core::request_signing::RequestAudit for ExecutionRequestAudit {
                 .ok_or_else(|| crawl4rs_core::CrawlError::fetch("request audit crawl missing"))?;
             crawl4rs_control::approved_policy_binding(&header.payload_json)
                 .map(|binding| binding.is_some())
-                .map_err(|_| crawl4rs_core::CrawlError::fetch("request audit policy binding invalid"))
+                .map_err(|_| {
+                    crawl4rs_core::CrawlError::fetch("request audit policy binding invalid")
+                })
         };
         let billing = async {
             if record.billing.is_some() {
@@ -4156,6 +4159,7 @@ impl crawl4rs_core::request_signing::RequestAudit for ExecutionRequestAudit {
         };
         // Both reads must succeed before writing audit evidence.
         let (private, ()) = tokio::try_join!(policy_binding, billing)?;
+        let prepared = Instant::now();
         let key = format!(
             "request-audit-v1/records/{:012}/{}.json",
             record.created / 60,
@@ -4182,9 +4186,11 @@ impl crawl4rs_core::request_signing::RequestAudit for ExecutionRequestAudit {
         )
         .await
         .map_err(|_| crawl4rs_core::CrawlError::fetch("request audit lease validation failed"))?;
+        let fenced = Instant::now();
         self.blobs.put(&key, &bytes).await.map_err(|_| {
             crawl4rs_core::CrawlError::fetch("request audit archive failed; send blocked")
         })?;
+        let archived = Instant::now();
         let board_note = (
             record.request_id.clone(),
             record.signature.clone(),
@@ -4202,6 +4208,16 @@ impl crawl4rs_core::request_signing::RequestAudit for ExecutionRequestAudit {
         .map_err(|_| {
             crawl4rs_core::CrawlError::fetch("durable fenced request authorization failed")
         })?;
+        tracing::info!(
+            crawl_id = %self.item.crawl_id,
+            item_id = %self.item.id,
+            event = "request_audit_latency",
+            preparation_us = prepared.duration_since(started).as_micros() as u64,
+            fence_us = fenced.duration_since(prepared).as_micros() as u64,
+            archive_us = archived.duration_since(fenced).as_micros() as u64,
+            commit_us = archived.elapsed().as_micros() as u64,
+            "request audit latency"
+        );
         if !private && let Some(board) = &self.board {
             board.remember(&self.item.id, &board_note.0, &board_note.1, &board_note.2);
         }
