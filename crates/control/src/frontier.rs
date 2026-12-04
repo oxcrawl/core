@@ -305,6 +305,16 @@ pub trait Frontier: Send + Sync {
     ) -> Result<FrontierPull, ControlError> {
         self.pull_with_retry(partitions, lane, limit).await
     }
+    /// Lease an explicitly offered queued page for an already-reserved worker slot.
+    /// The durable queue remains available if the offer cannot be accepted.
+    async fn lease_offered_page(
+        &self,
+        _crawl_id: &str,
+        _item_id: &str,
+        _lane: &str,
+    ) -> Result<Option<FrontierItem>, ControlError> {
+        Ok(None)
+    }
     async fn ack(&self, id: &str) -> Result<(), ControlError>;
     async fn ack_item(&self, item: &FrontierItem) -> Result<(), ControlError> {
         self.ack(&item.id).await

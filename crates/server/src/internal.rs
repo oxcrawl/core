@@ -319,13 +319,14 @@ async fn serve_ingress(
 }
 
 fn fetch_router(service: Arc<CrawlService>) -> Router {
-    use crate::service::direct_page::{DIRECT_PAGE_PATH, MAX_DIRECT_REQUEST};
+    use crate::service::direct_page::{DIRECT_OFFER_PATH, DIRECT_PAGE_PATH, MAX_DIRECT_REQUEST};
 
     Router::new()
         .route("/health", get(health))
         .route("/ready", get(fetch_ready))
         .route("/health/io", get(fetch_io_report))
         .route("/internal/trial-wake", post(trial_wake))
+        .route(DIRECT_OFFER_PATH, post(direct_offer).layer(DefaultBodyLimit::max(1024)))
         .route(
             DIRECT_PAGE_PATH,
             post(direct_page).layer(DefaultBodyLimit::max(MAX_DIRECT_REQUEST)),
@@ -347,17 +348,35 @@ fn fetch_router(service: Arc<CrawlService>) -> Router {
         .with_state(service)
 }
 
+async fn direct_offer(
+    State(service): State<Arc<CrawlService>>,
+    headers: axum::http::HeaderMap,
+    Json(offer): Json<crate::service::direct_page::DirectOffer>,
+) -> Response {
+    if !direct_fetch_authorized(&service, &headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    match service.accept_direct_offer(offer).await {
+        Ok(true) => StatusCode::ACCEPTED.into_response(),
+        Ok(false) => StatusCode::TOO_MANY_REQUESTS.into_response(),
+        Err(error) => request_failure_response(error),
+    }
+}
+
+fn direct_fetch_authorized(service: &CrawlService, headers: &axum::http::HeaderMap) -> bool {
+    let mut tokens = headers.get_all("x-internal-token").iter();
+    tokens
+        .next()
+        .and_then(|token| token.to_str().ok())
+        .is_some_and(|token| tokens.next().is_none() && service.trial_fetch_token_matches(token))
+}
+
 async fn direct_page(
     State(service): State<Arc<CrawlService>>,
     headers: axum::http::HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    let mut tokens = headers.get_all("x-internal-token").iter();
-    if !tokens
-        .next()
-        .and_then(|token| token.to_str().ok())
-        .is_some_and(|token| tokens.next().is_none() && service.trial_fetch_token_matches(token))
-    {
+    if !direct_fetch_authorized(&service, &headers) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let Ok(request) = crawl4rs_core::run_cpu(move || {
@@ -1749,10 +1768,19 @@ mod readiness_tests {
     #[tokio::test]
     #[ignore = "requires disposable loopback TiKV and a real io_uring runtime"]
     async fn synchronous_page_executes_over_loopback_and_persists_once() {
-        use crawl4rs_control::{ClusterContract, JobStore, TikvStore};
-        use crawl4rs_core::{
-            CrawlError, CrawlerRunConfig, FetchMode, FetchRequest, FetchedPage, Fetcher,
-        };
+        synchronous_direct_page_fixture(WorkerRole::Http, crawl4rs_core::FetchMode::Http).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable loopback TiKV and a real io_uring runtime"]
+    async fn synchronous_browser_page_uses_direct_browser_lane() {
+        synchronous_direct_page_fixture(WorkerRole::Browser, crawl4rs_core::FetchMode::Browser)
+            .await;
+    }
+
+    async fn synchronous_direct_page_fixture(role: WorkerRole, mode: crawl4rs_core::FetchMode) {
+        use crawl4rs_control::{ClusterContract, FrontierItem, JobStore, TikvStore, partition_of};
+        use crawl4rs_core::{CrawlError, CrawlerRunConfig, FetchRequest, FetchedPage, Fetcher};
         use std::sync::atomic::{AtomicBool, Ordering};
 
         struct DirectTransport {
@@ -1785,14 +1813,74 @@ mod readiness_tests {
                 store.clone(),
                 objects.clone(),
                 store.clone(),
-                WorkerRole::Http,
+                role,
                 None,
             )
         };
         let (stop_worker, shutdown) = tokio::sync::watch::channel(false);
-        let mut worker = service(Crawler::from_pipeline(crate::tests::pipeline()));
+        struct FixturePolicy {
+            origin: String,
+            slot: Arc<tokio::sync::Mutex<std::time::Instant>>,
+        }
+        #[async_trait]
+        impl crawl4rs_core::NetworkPolicy for FixturePolicy {
+            async fn before(&self, url: &str) -> Result<crawl4rs_core::NetworkLease, CrawlError> {
+                if !url.starts_with(&self.origin) {
+                    return Err(CrawlError::PolicyDenied("outside disposable Chromium fixture".into()));
+                }
+                Ok(crawl4rs_core::NetworkLease::new(self.slot.clone().lock_owned().await))
+            }
+
+            fn after(&self, _: &str, _: u16, _: &[(String, String)], _: &[u8]) {}
+        }
+
+        struct FixtureBrowser {
+            inner: Arc<dyn Fetcher>,
+            address: std::net::SocketAddr,
+        }
+        #[async_trait]
+        impl Fetcher for FixtureBrowser {
+            async fn fetch(&self, mut request: FetchRequest) -> Result<FetchedPage, CrawlError> {
+                // The production pipeline screens the public seed first. Only
+                // the test renderer redirects it to a disposable fixture.
+                request.url = format!("http://{}/", self.address);
+                request.public_only = false;
+                request.network_policy = Some(crawl4rs_core::SharedNetworkPolicy(Arc::new(
+                    FixturePolicy {
+                        origin: request.url.clone(),
+                        slot: Arc::new(tokio::sync::Mutex::new(std::time::Instant::now())),
+                    }
+                )));
+                request.origin_budget = None;
+                self.inner.fetch(request).await.inspect_err(|error| {
+                    eprintln!("disposable Chromium fixture: {error}");
+                })
+            }
+        }
+
+        let mut pipeline = crate::tests::pipeline();
+        let browser_fixture = if role == WorkerRole::Browser {
+            let chromium = Crawler::bootstrap_async(crawl4rs::Options {
+                local_browser: true,
+                shards: 1,
+                sqpoll: false,
+                ..Default::default()
+            }).await.expect("real Chromium test runtime");
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let fixture = Router::new().route("/", get(|| async {
+                axum::response::Html("<!doctype html><html><body><main><h1>Chromium fixture</h1><p id='rendered'></p></main><script>document.querySelector('#rendered').textContent = 'Chromium rendered the direct page and committed the visible article.';</script></body></html>")
+            }));
+            let http = tokio::spawn(async move { axum::serve(listener, fixture).await.unwrap() });
+            pipeline.browser = Arc::new(FixtureBrowser { inner: chromium.pipeline().browser.clone(), address });
+            Some((chromium, http))
+        } else {
+            None
+        };
+        let mut worker = service(Crawler::from_pipeline(pipeline));
         worker.set_board_token(Some("fixture-token".into()));
         worker.set_direct_fetch_slots(1, shutdown.clone()).unwrap();
+        worker.enable_direct_offers();
         let worker = Arc::new(worker);
         let (address, stop_ingress, ingress) =
             start_http_fixture(fetch_router(worker.clone()), Duration::from_secs(2));
@@ -1807,9 +1895,18 @@ mod readiness_tests {
             drop_reply: AtomicBool::new(false),
         });
         let mut admit = service(Crawler::idle());
-        admit
-            .set_direct_fetch_peer(&address.to_string(), "fixture-token", transport.clone())
-            .unwrap();
+        let setup = match role {
+            WorkerRole::Http => CrawlService::set_direct_fetch_peer,
+            WorkerRole::Browser => CrawlService::set_direct_browser_peer,
+            WorkerRole::All => unreachable!(),
+        };
+        setup(
+            &mut admit,
+            &address.to_string(),
+            "fixture-token",
+            transport.clone(),
+        )
+        .unwrap();
 
         // The direct worker becomes available when the fetch process activates.
         let drain = tokio::spawn(worker.drain_frontier("direct-fixture".into(), shutdown));
@@ -1820,7 +1917,7 @@ mod readiness_tests {
             .fetch_page(
                 &tenant,
                 CrawlerRunConfig {
-                    fetch_mode: FetchMode::Http,
+                    fetch_mode: mode.clone(),
                     ..Default::default()
                 },
                 url,
@@ -1856,7 +1953,7 @@ mod readiness_tests {
             .fetch_page(
                 &tenant,
                 CrawlerRunConfig {
-                    fetch_mode: FetchMode::Http,
+                    fetch_mode: mode.clone(),
                     ..Default::default()
                 },
                 "https://93.184.216.34/direct-fixture",
@@ -1871,11 +1968,79 @@ mod readiness_tests {
         assert_eq!(crawls.len(), 1);
         let id = &crawls[0].id;
         assert_eq!(store.list_pages(id, 0, 2).await.unwrap().len(), 1);
+        let mut header = store.get(id).await.unwrap().unwrap();
         store.delete_crawl(id).await.unwrap();
+
+        // The nominated page is durably registered before the reserved worker
+        // accepts it. The RPC acknowledges ownership independently of execution.
+        header.id = crawl4rs_control::regional_crawl_id();
+        header.status = "running".into();
+        let host = "8.8.8.8";
+        let item = FrontierItem {
+            id: uuid::Uuid::new_v4().to_string(),
+            crawl_id: header.id.clone(),
+            tenant: header.tenant.clone(),
+            url: format!("https://{host}/offer-fixture"),
+            host: host.into(),
+            shard: partition_of(host),
+            lane: if role == WorkerRole::Browser {
+                "browser"
+            } else {
+                "http"
+            }
+            .into(),
+            logical_page_id: String::new(),
+            page_execution: None,
+            attempt: 0,
+            depth: 0,
+            redelivered: 0,
+            lease_token: String::new(),
+        };
+        store
+            .admit_queued(&header, 1, std::slice::from_ref(&item))
+            .await
+            .unwrap();
+        let reply = engine
+            .fetch(FetchRequest {
+                url: format!(
+                    "http://{address}{}",
+                    crate::service::direct_page::DIRECT_OFFER_PATH
+                ),
+                method: "POST".into(),
+                headers: vec![
+                    ("x-internal-token".into(), "fixture-token".into()),
+                    ("content-type".into(), "application/json".into()),
+                ],
+                body: serde_json::to_vec(&crate::service::direct_page::DirectOffer {
+                    crawl_id: header.id.clone(),
+                    item_id: item.id.clone(),
+                })
+                .unwrap(),
+                timeout: Duration::from_secs(2),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(reply.status, 202, "{:?}", reply.body);
+        let page = admit
+            .wait_page(&header.id, Duration::from_secs(3), false)
+            .await
+            .unwrap();
+        assert!(page.card.success, "{:?}", page.failure);
+        if browser_fixture.is_some() {
+            assert!(page.markdown.contains("Chromium rendered the direct page"));
+        }
+        assert_eq!(store.list_pages(&header.id, 0, 2).await.unwrap().len(), 1);
+        store.delete_crawl(&header.id).await.unwrap();
+
         stop_worker.send_replace(true);
         stop_ingress.send_replace(true);
         drain.await.unwrap();
         finish_http_fixture(ingress).await;
+        if let Some((_chromium, http)) = browser_fixture {
+            http.abort();
+            let _ = http.await;
+        }
         drop(admit);
         drop(transport);
         Arc::try_unwrap(engine)

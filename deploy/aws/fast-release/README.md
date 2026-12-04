@@ -192,6 +192,33 @@ publication events to separate scheduling from site response time. Remove
 `OXCRAWL_DIRECT_FETCH_PEER` from Admit to roll back new requests to queued
 admission, then remove Fetch's slot reservation during its normal rollout.
 
+### Direct offers for durable crawls
+
+Set `OXCRAWL_DIRECT_OFFERS=1` on canary Admit and Fetch instances, and point
+`OXCRAWL_DIRECT_FETCH_PEER` and `OXCRAWL_DIRECT_BROWSER_PEER` to the configured
+loopback workers for each lane. Reserve slots with `OXCRAWL_DIRECT_FETCH_SLOTS`
+on each receiving instance. Admit offers initial seeds after admission
+commits. Fetch offers discovered pages and committed HTTP-to-Browser
+handoffs. Each offer can claim only the named durable page and consumes
+the same regional host budget as a queued pull. An unaccepted offer
+remains available through the ordinary frontier path.
+
+On the paired Gateway candidate, `OXCRAWL_DIRECT_WEBHOOKS=1` enables local event
+subscription and immediate wake after outbox registration or progress.
+The existing delivery lease, cursor, event ID and retry backoff still govern
+the webhook. Disable the Gateway flag and the Core offer flag during rollback,
+and restore the prior active service slots using the saved configs and binary
+identities. Any issued leases remain recoverable through normal lease expiry.
+
+For validation, compare one same-version control group with flags unset and
+one treatment with the flags enabled. Exercise tracked idempotent submission,
+multi-seed batches, link discovery, Browser-first, HTTP-to-Browser escalation,
+and webhook receiver retries independently. Use a real Chromium runtime
+for both browser groups. Record first-wire and first-result latency from
+durable submission, and webhook acknowledgement latency from event commit.
+Separate accepted offers from queue fallbacks and record per-operation
+success, duplicate delivery, and fallback counts alongside the percentiles.
+
 The signer validates the role ARN of its rotating credentials. The native build
 can read them from a scoped loopback provider. The production KMS key admits only the signer task role, restricted
 to the dedicated egress IP, and the signing EC2 profile explicitly denies

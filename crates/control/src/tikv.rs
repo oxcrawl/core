@@ -1562,7 +1562,6 @@ impl JobStore for TikvStore {
             || header.status != "running"
             || header.idempotency_key.is_some()
             || header.webhook_url.is_some()
-            || item.lane != "http"
             || item.shard != crate::partition_of(&item.host)
             || item.tenant != header.tenant
             || item.depth != 0
@@ -2240,6 +2239,80 @@ impl Frontier for TikvStore {
         limit: usize,
     ) -> Result<FrontierPull, ControlError> {
         self.pull_with_hints(None, partitions, lane, limit).await
+    }
+
+    async fn lease_offered_page(
+        &self,
+        crawl_id: &str,
+        item_id: &str,
+        lane: &str,
+    ) -> Result<Option<FrontierItem>, ControlError> {
+        let Some(contract) = &self.contract else {
+            return Ok(None);
+        };
+        if crate::crawl_owner(crawl_id) != Some(contract.region.as_str())
+            || uuid::Uuid::parse_str(item_id).is_err()
+            || !matches!(lane, "http" | "browser")
+        {
+            return Ok(None);
+        }
+
+        state_txn!(self, txn, {
+            let Some(reference) = txn_get(&mut txn, &frontier_index_key(crawl_id, item_id)).await?
+            else {
+                return Ok(None);
+            };
+            let reference: FrontierRef = serde_json::from_slice(&reference)
+                .map_err(|error| ControlError::msg(error.to_string()))?;
+            if reference.ack.is_some() || !reference.key.starts_with(QUEUE_KEYS) {
+                return Ok(None);
+            }
+            let Some(stored) = txn_get(&mut txn, &reference.key).await? else {
+                return Ok(None);
+            };
+            let mut item: FrontierItem = serde_json::from_slice(&stored)
+                .map_err(|error| ControlError::msg(error.to_string()))?;
+            if item.id != item_id
+                || item.crawl_id != crawl_id
+                || item.lane != lane
+                || queue_key(&item) != reference.key
+                || !item.lease_token.is_empty()
+            {
+                return Ok(None);
+            }
+            let Some(header) = lock_crawl(&mut txn, crawl_id).await? else {
+                return Ok(None);
+            };
+            if header.status != "running"
+                || approved_policy_binding(&header.payload_json)?.is_some()
+            {
+                return Ok(None);
+            }
+            let now = unix_ms();
+            let mut dirty = HashMap::new();
+            if !host_allowed(
+                &mut txn,
+                &mut HashMap::new(),
+                &mut dirty,
+                &item.host,
+                now,
+                self.rps_milli,
+                &mut None,
+            )
+            .await?
+            {
+                return Ok(None);
+            }
+            for (key, row) in dirty {
+                let bytes = serde_json::to_vec(&row)
+                    .map_err(|error| ControlError::msg(error.to_string()))?;
+                txn_put(&mut txn, &key, &bytes).await?;
+            }
+            txn.delete(reference.key).await.map_err(txn_error)?;
+            item.lease_token = uuid::Uuid::new_v4().to_string();
+            put_new_lease(&mut txn, &item, now).await?;
+            Ok(Some(item))
+        })
     }
 
     async fn pull_claimed(

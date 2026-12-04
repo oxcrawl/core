@@ -802,6 +802,7 @@ impl CrawlService {
         }
         let (spec, page_limit) = if distributed {
             let (mut spec, deep_limit) = spec_from(&mut cfg);
+            spec.direct_offers = self.direct_offers_enabled();
             spec.approved_policy_fingerprint = self.approved_policy_fingerprint.clone();
             if !self.approved_source_mode() && urls.len() == 1 {
                 spec.trial_probe_id = probe_id;
@@ -939,7 +940,8 @@ impl CrawlService {
         }
         tracing::info!(crawl_id = %header.id, at_ms = unix_ms(), event = "enqueue_committed",
             outcome = "committed", elapsed_ms = started.elapsed().as_millis() as u64, "page queue lifecycle");
-        if let Some(item) = items.first() {
+        let offered = self.offer_durable_pages(items).await;
+        if offered < items.len() && let Some(item) = items.first() {
             if let Some(wake) = self.trial.wake.as_ref().filter(|_| trial) {
                 tokio::join!(self.wake_lane(&item.lane), wake.notify(&header.id, item));
             } else {
@@ -1309,7 +1311,14 @@ impl CrawlService {
         let lanes = self.role.lanes().iter().map(|&lane| {
             Arc::clone(&self).drain_lane(replica.clone(), lane, shutdown.clone(), DRAIN_GRACE)
         });
-        futures_util::future::join_all(lanes).await;
+        tokio::join!(
+            futures_util::future::join_all(lanes),
+            async {
+                let mut shutdown = shutdown.clone();
+                let _ = shutdown.wait_for(|stopped| *stopped).await;
+                self.drain_direct_offers().await;
+            }
+        );
     }
 
     pub async fn expire_projections(&self, mut shutdown: tokio::sync::watch::Receiver<bool>) {
@@ -1885,7 +1894,7 @@ impl CrawlService {
             cfg.adaptive = Some(adaptive.clone());
             let pages = self.crawler.arun(&item.url, cfg).await;
             if item.lane != "browser" && pages.iter().any(|page| page.needs_browser) {
-                return self.handoff_to_browser(item, None).await;
+                return self.handoff_to_browser(item, None, spec.direct_offers).await;
             }
             let mut result = CrawlResult::failure(&item.url, "");
             result.success = pages.iter().any(|page| page.success);
@@ -1925,7 +1934,7 @@ impl CrawlService {
             .unwrap_or_else(|| failed_item_result(item, FailureCode::NoPage, "no page"));
         if result.needs_browser && item.lane != "browser" {
             return self
-                .handoff_to_browser(item, result.execution.clone())
+                .handoff_to_browser(item, result.execution.clone(), spec.direct_offers)
                 .await;
         }
         let result = self.decorate(&item.tenant, &cfg, result).await;
@@ -2020,7 +2029,7 @@ impl CrawlService {
         if !children.is_empty() {
             let lane = lane_of(&spec.config);
             let count = self
-                .enqueue_discovery(&item.crawl_id, &item.tenant, &children, lane, depth + 1)
+                .enqueue_discovery(&item.crawl_id, &item.tenant, &children, lane, depth + 1, spec.direct_offers)
                 .await?;
             if count > 0 {
                 tracing::info!(
@@ -2045,6 +2054,7 @@ impl CrawlService {
         &self,
         item: &FrontierItem,
         execution: Option<crawl4rs_core::ExecutionReport>,
+        direct_offers: bool,
     ) -> Result<(), String> {
         let mut next = item.clone();
         if next.logical_page_id.is_empty() {
@@ -2066,8 +2076,11 @@ impl CrawlService {
                     event = "enqueue_committed", outcome = "committed",
                     handoff_ms = handoff_started.elapsed().as_millis() as u64,
                     "page queue lifecycle");
+                let offered = direct_offers && self.offer_page(&item.crawl_id, &next_id, "browser").await;
                 if committed_atomically {
-                    self.kick_frontier();
+                    if !offered {
+                        self.kick_frontier();
+                    }
                 } else {
                     self.wake_lane("browser").await;
                     self.jobs
@@ -2800,6 +2813,7 @@ impl CrawlService {
         urls: &[String],
         lane: &str,
         depth: u32,
+        direct_offers: bool,
     ) -> Result<usize, String> {
         #[cfg(test)]
         let accepted = self
@@ -2820,12 +2834,12 @@ impl CrawlService {
         let count = {
             let count = items.len();
             self.frontier
-                .enqueue_many(items)
+                .enqueue_many(items.clone())
                 .await
                 .map_err(|err| err.to_string())?;
             count
         };
-        if count > 0 {
+        if count > 0 && (!direct_offers || self.offer_durable_pages(&items).await < count) {
             self.wake_lane(lane).await;
         }
         Ok(count)
@@ -2854,6 +2868,7 @@ impl CrawlService {
                 }
             };
         let lane = lane_of(&spec.config);
+        let direct_offers = spec.direct_offers;
         let urls = if urls.is_empty() {
             urls
         } else {
@@ -2868,7 +2883,7 @@ impl CrawlService {
             .await
         };
         let count = self
-            .enqueue_discovery(crawl_id, tenant, &urls, lane, 1)
+            .enqueue_discovery(crawl_id, tenant, &urls, lane, 1, direct_offers)
             .await?;
         tracing::info!(%crawl_id, event = "sitemap_discovery_completed", outcome = "committed",
             discovered = urls.len(), child_count = count, elapsed_ms = started.elapsed().as_millis() as u64, "crawl discovery");
@@ -3142,6 +3157,8 @@ enum CrawlOperation {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CrawlSpec {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    direct_offers: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     operation: Option<CrawlOperation>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -3247,6 +3264,7 @@ fn spec_from(cfg: &mut CrawlerRunConfig) -> (CrawlSpec, i64) {
         (0, SitemapMode::Skip)
     };
     let spec = CrawlSpec {
+        direct_offers: false,
         operation: None,
         trial_early_result: false,
         trial_probe_id: None,

@@ -457,32 +457,43 @@ async fn run_worker(bind: String) -> Result<(), CommandError> {
     service.set_max_age(crawl_max_age());
     service.set_board_token(token.clone());
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-    match role {
-        ProcessRole::Admit => {
-            if let Ok(address) = env("DIRECT_FETCH_PEER") {
-                service
-                    .set_direct_fetch_peer(
-                        &address,
-                        token.as_deref().unwrap_or_default(),
-                        auxiliary.clone(),
-                    )
-                    .map_err(failure("direct fetch peer configuration"))?;
-            }
+    let direct_offers = env("DIRECT_OFFERS").as_deref() == Ok("1");
+    if direct_offers {
+        service.enable_direct_offers();
+    }
+    if role == ProcessRole::Admit || direct_offers {
+        if let Ok(address) = env("DIRECT_FETCH_PEER") {
+            service
+                .set_direct_fetch_peer(
+                    &address,
+                    token.as_deref().unwrap_or_default(),
+                    auxiliary.clone(),
+                )
+                .map_err(failure("direct fetch peer configuration"))?;
         }
-        ProcessRole::Fetch => {
-            if let Ok(capacity) = env("DIRECT_FETCH_SLOTS") {
-                if !is_loopback(&bind) || token.is_none() {
-                    return Err(CommandError::Invalid(
-                        "direct fetch slots require a loopback listener and internal token".into(),
-                    ));
-                }
-                let capacity = capacity
-                    .parse()
-                    .map_err(failure("direct fetch slots integer"))?;
-                service
-                    .set_direct_fetch_slots(capacity, shutdown_rx.clone())
-                    .map_err(failure("direct fetch slots configuration"))?;
+        if let Ok(address) = env("DIRECT_BROWSER_PEER") {
+            service
+                .set_direct_browser_peer(
+                    &address,
+                    token.as_deref().unwrap_or_default(),
+                    auxiliary.clone(),
+                )
+                .map_err(failure("direct browser peer configuration"))?;
+        }
+    }
+    if role == ProcessRole::Fetch {
+        if let Ok(capacity) = env("DIRECT_FETCH_SLOTS") {
+            if !is_loopback(&bind) || token.is_none() {
+                return Err(CommandError::Invalid(
+                    "direct fetch slots require a loopback listener and internal token".into(),
+                ));
             }
+            let capacity = capacity
+                .parse()
+                .map_err(failure("direct fetch slots integer"))?;
+            service
+                .set_direct_fetch_slots(capacity, shutdown_rx.clone())
+                .map_err(failure("direct fetch slots configuration"))?;
         }
     }
     let service = Arc::new(service);

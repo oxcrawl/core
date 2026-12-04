@@ -21,6 +21,9 @@ if [[ $# == 0 || ${1:-} == --state-only ]]; then
   bash "$0" env OXCRAWL_CLUSTER_REGION=ap-northeast-1 OXCRAWL_PARTITIONS=256 \
     "${selected_tests[@]}" -p crawl4rs-server --lib --ignored --exact \
     internal::readiness_tests::synchronous_page_executes_over_loopback_and_persists_once
+  bash "$0" env OXCRAWL_CLUSTER_REGION=ap-northeast-1 OXCRAWL_PARTITIONS=256 \
+    "${selected_tests[@]}" -p crawl4rs-server --lib --ignored --exact \
+    internal::readiness_tests::synchronous_browser_page_uses_direct_browser_lane
   bash "$0" "${selected_tests[@]}" -p crawl4rs-control --lib --ignored --exact "$browser_handoff"
   bash "$0" "${selected_tests[@]}" -p crawl4rs-control --lib --ignored --exact "$stopped_delivery"
   bash "$0" cargo test --locked -p crawl4rs-control --lib tikv::tests -- --ignored --test-threads=1 \
