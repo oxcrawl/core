@@ -365,19 +365,17 @@ impl JobStore for TikvStore {
         let item = crate::lease::active_item()
             .ok_or_else(|| ControlError::msg("billing requires lease"))?;
         let record = record.clone();
-        state_txn!(self, txn, {
+        state_txn!(self, txn, false, {
+            let lease = check_item_lease(&mut txn, &item).await?;
             let row = get_row(&mut txn, &item.crawl_id)
                 .await?
                 .ok_or_else(|| ControlError::msg("missing billing crawl"))?;
             match (billing_budget(&row.payload_json)?, &record.billing) {
                 (None, None) => Ok(()), // v1 is identity evidence only; never payable.
                 (Some(budget), Some(auth)) => {
-                    ensure_credit_running(&mut txn, &item.crawl_id).await?;
-                    let raw_lease = txn_get(&mut txn, &lease_key(item.shard, &item.id))
-                        .await?
-                        .ok_or_else(|| ControlError::msg("missing billing lease"))?;
-                    let lease: Lease = serde_json::from_slice(&raw_lease)
-                        .map_err(|_| ControlError::msg("invalid billing lease"))?;
+                    if budget.credit_contract.is_some() {
+                        require_running_credit_crawl(&mut txn, &item.crawl_id).await?;
+                    }
                     let id = logical_page_id(&lease.item);
                     let raw = txn_get(&mut txn, &billing_page_key(&item.crawl_id, &id))
                         .await?
@@ -2632,16 +2630,21 @@ async fn ensure_credit_running(txn: &mut Transaction, id: &str) -> Result<(), Co
         .await?
         .ok_or_else(|| ControlError::msg("missing billing crawl"))?;
     if billing_budget(&row.payload_json)?.is_some_and(|b| b.credit_contract.is_some()) {
-        let bytes = txn
-            .get_for_update(format!("c4/c/{id}"))
-            .await
-            .map_err(txn_error)?
-            .ok_or_else(|| ControlError::msg("missing billing crawl"))?;
-        let row: CrawlRow = serde_json::from_slice(&bytes)
-            .map_err(|_| ControlError::msg("invalid billing crawl"))?;
-        if row.status != "running" {
-            return Err(ControlError::msg("credit execution is terminal"));
-        }
+        require_running_credit_crawl(txn, id).await?;
+    }
+    Ok(())
+}
+
+async fn require_running_credit_crawl(txn: &mut Transaction, id: &str) -> Result<(), ControlError> {
+    let bytes = txn
+        .get_for_update(format!("c4/c/{id}"))
+        .await
+        .map_err(txn_error)?
+        .ok_or_else(|| ControlError::msg("missing billing crawl"))?;
+    let row: CrawlRow = serde_json::from_slice(&bytes)
+        .map_err(|_| ControlError::msg("invalid billing crawl"))?;
+    if row.status != "running" {
+        return Err(ControlError::msg("credit execution is terminal"));
     }
     Ok(())
 }
