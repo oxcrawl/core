@@ -38,7 +38,7 @@ const OP_SEND_ZC: u8 = 9;
 const OP_CONNECT_ALT: u8 = 10;
 const SEND_BUFS: usize = 32;
 const SEND_LEN: usize = 16 * 1024;
-const IDLE_TTL: std::time::Duration = std::time::Duration::from_secs(15);
+const IDLE_TTL: std::time::Duration = std::time::Duration::from_secs(45);
 
 fn host_cap() -> u32 {
     static CAP: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
