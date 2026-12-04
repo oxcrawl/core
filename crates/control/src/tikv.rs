@@ -208,6 +208,76 @@ impl TikvStore {
         store.register_contract().await?;
         Ok(store)
     }
+    async fn validated_billing_context(
+        &self,
+        record: &crawl4rs_core::request_signing::RequestAuthorization,
+        read_policy: bool,
+    ) -> Result<bool, ControlError> {
+        let item = crate::lease::active_item()
+            .ok_or_else(|| ControlError::msg("billing requires lease"))?;
+        if record.billing.as_ref().is_some_and(|auth| auth.page.page_id.len() > 128) {
+            return Err(ControlError::msg("invalid billing page identifier"));
+        }
+        let record = record.clone();
+        state_txn!(self, txn, false, {
+            let lease_key = Key::from(lease_key(item.shard, &item.id));
+            let row_key = Key::from(format!("c4/c/{}", item.crawl_id));
+            // The signed page identifier tells us which allocation to read in the
+            // same snapshot. It must still match the server-held delivery lease.
+            let allocation_key = record.billing.as_ref().map(|auth| {
+                Key::from(billing_page_key(&item.crawl_id, &auth.page.page_id))
+            });
+            let keys = [lease_key.clone(), row_key.clone()].into_iter()
+                .chain(allocation_key.iter().cloned());
+            txn.lock_keys([lease_key.clone(), row_key.clone()])
+                .await
+                .map_err(txn_read_error)?;
+            let mut values: HashMap<Key, Vec<u8>> = txn
+                .batch_get(keys)
+                .await
+                .map_err(txn_read_error)?
+                .into_iter()
+                .map(|pair| (pair.key().clone(), pair.value().clone()))
+                .collect();
+            let lease = decode_current_lease(values.remove(&lease_key), &item)?;
+            let row: CrawlRow = serde_json::from_slice(
+                &values.remove(&row_key)
+                    .ok_or_else(|| ControlError::msg("missing billing crawl"))?,
+            )
+            .map_err(|_| ControlError::msg("invalid billing crawl"))?;
+            match (billing_budget(&row.payload_json)?, &record.billing) {
+                (None, None) => Ok(()), // v1 is identity evidence only; never payable.
+                (Some(budget), Some(auth)) => {
+                    if budget.credit_contract.is_some() && row.status != "running" {
+                        return Err(ControlError::msg("credit execution is terminal"));
+                    }
+                    let id = logical_page_id(&lease.item);
+                    if auth.page.page_id != id {
+                        return Err(ControlError::msg("untrusted billing authorization"));
+                    }
+                    let raw = allocation_key.as_ref()
+                        .and_then(|key| values.remove(key))
+                        .ok_or_else(|| ControlError::msg("page billing not allocated"))?;
+                    let page: crawl4rs_core::publisher_billing::PageBilling =
+                        serde_json::from_slice(&raw)
+                            .map_err(|_| ControlError::msg("invalid page billing"))?;
+                    let expected = budget
+                        .authorize(&page, &record.origin, auth.resource)
+                        .map_err(|e| ControlError::msg(e.to_string()))?;
+                    if crawl4rs_core::request_signing::encode_billing(&expected)
+                        .map_err(|e| ControlError::msg(e.to_string()))?
+                        != crawl4rs_core::request_signing::encode_billing(auth)
+                            .map_err(|e| ControlError::msg(e.to_string()))?
+                    {
+                        return Err(ControlError::msg("untrusted billing authorization"));
+                    }
+                    Ok(())
+                }
+                _ => Err(ControlError::msg("missing or unexpected billing context")),
+            }?;
+            Ok(read_policy && approved_policy_binding(&row.payload_json)?.is_some())
+        })
+    }
     async fn register_contract(&self) -> Result<(), ControlError> {
         let Some(contract) = &self.contract else {
             return state_txn!(self, txn, {
@@ -362,54 +432,25 @@ impl JobStore for TikvStore {
         &self,
         record: &crawl4rs_core::request_signing::RequestAuthorization,
     ) -> Result<(), ControlError> {
-        let item = crate::lease::active_item()
-            .ok_or_else(|| ControlError::msg("billing requires lease"))?;
-        let record = record.clone();
-        state_txn!(self, txn, false, {
-            let lease_key = Key::from(lease_key(item.shard, &item.id));
-            let row_key = Key::from(format!("c4/c/{}", item.crawl_id));
-            let mut values: HashMap<Key, Vec<u8>> = txn
-                .batch_get_for_update([lease_key.clone(), row_key.clone()])
-                .await
-                .map_err(txn_read_error)?
-                .into_iter()
-                .map(|pair| (pair.key().clone(), pair.value().clone()))
-                .collect();
-            let lease = decode_current_lease(values.remove(&lease_key), &item)?;
-            let row: CrawlRow = serde_json::from_slice(
-                &values.remove(&row_key)
-                    .ok_or_else(|| ControlError::msg("missing billing crawl"))?,
-            )
-            .map_err(|_| ControlError::msg("invalid billing crawl"))?;
-            match (billing_budget(&row.payload_json)?, &record.billing) {
-                (None, None) => Ok(()), // v1 is identity evidence only; never payable.
-                (Some(budget), Some(auth)) => {
-                    if budget.credit_contract.is_some() && row.status != "running" {
-                        return Err(ControlError::msg("credit execution is terminal"));
-                    }
-                    let id = logical_page_id(&lease.item);
-                    let raw = txn_get(&mut txn, &billing_page_key(&item.crawl_id, &id))
-                        .await?
-                        .ok_or_else(|| ControlError::msg("page billing not allocated"))?;
-                    let page: crawl4rs_core::publisher_billing::PageBilling =
-                        serde_json::from_slice(&raw)
-                            .map_err(|_| ControlError::msg("invalid page billing"))?;
-                    let expected = budget
-                        .authorize(&page, &record.origin, auth.resource)
-                        .map_err(|e| ControlError::msg(e.to_string()))?;
-                    if crawl4rs_core::request_signing::encode_billing(&expected)
-                        .map_err(|e| ControlError::msg(e.to_string()))?
-                        != crawl4rs_core::request_signing::encode_billing(auth)
-                            .map_err(|e| ControlError::msg(e.to_string()))?
-                    {
-                        return Err(ControlError::msg("untrusted billing authorization"));
-                    }
-                    Ok(())
-                }
-                _ => Err(ControlError::msg("missing or unexpected billing context")),
-            }
-        })
+        self.validated_billing_context(record, false).await.map(drop)
     }
+
+    async fn request_audit_is_private(
+        &self,
+        crawl_id: &str,
+        record: &crawl4rs_core::request_signing::RequestAuthorization,
+    ) -> Result<bool, ControlError> {
+        if record.billing.is_some() {
+            if !crate::lease::active_item().is_some_and(|item| item.crawl_id == crawl_id) {
+                return Err(ControlError::msg("request audit crawl differs from execution lease"));
+            }
+            return self.validated_billing_context(record, true).await;
+        }
+        let header = self.get(crawl_id).await?
+            .ok_or_else(|| ControlError::msg("request audit crawl missing"))?;
+        Ok(approved_policy_binding(&header.payload_json)?.is_some())
+    }
+
     async fn defer_origin_budget(
         &self,
         origin: &str,

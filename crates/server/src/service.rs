@@ -4133,32 +4133,12 @@ impl crawl4rs_core::request_signing::RequestAudit for ExecutionRequestAudit {
         record: crawl4rs_core::request_signing::RequestAuthorization,
     ) -> Result<(), crawl4rs_core::CrawlError> {
         let started = Instant::now();
-        let policy_binding = async {
-            let header = self
-                .jobs
-                .get(&self.item.crawl_id)
-                .await
-                .map_err(|_| crawl4rs_core::CrawlError::fetch("request audit crawl unavailable"))?
-                .ok_or_else(|| crawl4rs_core::CrawlError::fetch("request audit crawl missing"))?;
-            crawl4rs_control::approved_policy_binding(&header.payload_json)
-                .map(|binding| binding.is_some())
-                .map_err(|_| {
-                    crawl4rs_core::CrawlError::fetch("request audit policy binding invalid")
-                })
-        };
-        let billing = async {
-            if record.billing.is_some() {
-                crawl4rs_control::with_item_lease(
-                    self.item.clone(),
-                    self.jobs.validate_billing(&record),
-                )
-                .await
-                .map_err(|e| crawl4rs_core::CrawlError::fetch(e.to_string()))?;
-            }
-            Ok(())
-        };
-        // Both reads must succeed before writing audit evidence.
-        let (private, ()) = tokio::try_join!(policy_binding, billing)?;
+        let private = crawl4rs_control::with_item_lease(
+            self.item.clone(),
+            self.jobs.request_audit_is_private(&self.item.crawl_id, &record),
+        )
+        .await
+        .map_err(|error| crawl4rs_core::CrawlError::fetch(error.to_string()))?;
         let prepared = Instant::now();
         let key = format!(
             "request-audit-v1/records/{:012}/{}.json",

@@ -185,6 +185,20 @@ pub trait JobStore: Send + Sync {
         Err(ControlError::msg("regional billing validation unavailable"))
     }
 
+    /// Validate any attached billing and determine the archive's visibility.
+    async fn request_audit_is_private(
+        &self,
+        crawl_id: &str,
+        record: &crawl4rs_core::request_signing::RequestAuthorization,
+    ) -> Result<bool, ControlError> {
+        if record.billing.is_some() {
+            self.validate_billing(record).await?;
+        }
+        let header = self.get(crawl_id).await?
+            .ok_or_else(|| ControlError::msg("request audit crawl missing"))?;
+        Ok(approved_policy_binding(&header.payload_json)?.is_some())
+    }
+
     async fn defer_origin_budget(
         &self,
         _origin: &str,
