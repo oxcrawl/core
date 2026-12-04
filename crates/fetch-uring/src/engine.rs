@@ -170,7 +170,10 @@ impl WireTiming {
     }
 }
 
+type SignedHeaders = Vec<(String, String)>;
+
 struct Job {
+    pending_signature: Option<oneshot::Receiver<SignedHeaders>>,
     body_prefix: Option<mpsc::Sender<crawl4rs_core::BodyPrefix>>,
     identity_body_limit: Option<usize>,
     allow_large_pdf: bool,
@@ -281,6 +284,9 @@ struct Pooled {
 }
 
 struct Conn {
+    pending_signature: Option<oneshot::Receiver<SignedHeaders>>,
+    // The peer may send HTTP/2 SETTINGS immediately after its TLS handshake.
+    pre_signature_plain: Vec<u8>,
     body_prefix: Option<mpsc::Sender<crawl4rs_core::BodyPrefix>>,
     identity_body_limit: Option<usize>,
     generation: u16,
@@ -344,6 +350,7 @@ enum Phase {
     Connect,
     Proxy,
     Tls,
+    AwaitSignature,
     Body,
     Done,
 }
@@ -393,6 +400,8 @@ pub struct UringEngine {
     dns: DnsCache,
     admission: Arc<Semaphore>,
     signing_admission: Arc<Semaphore>,
+    handshake_admission: Arc<Semaphore>,
+    parallel_handshake: bool,
     capabilities: Vec<RingCapabilities>,
     capacity: usize,
 }
@@ -588,6 +597,10 @@ impl UringEngine {
             dns: DnsCache::new(),
             admission: Arc::new(Semaphore::new(256)),
             signing_admission: Arc::new(Semaphore::new(256)),
+            // Handshakes must leave ordinary admission free for signer RPCs.
+            handshake_admission: Arc::new(Semaphore::new(8)),
+            parallel_handshake: std::env::var("OXCRAWL_PARALLEL_SIGNED_HANDSHAKE").as_deref()
+                == Ok("1"),
             capabilities,
             capacity: 256,
         })
@@ -664,6 +677,7 @@ impl UringEngine {
     pub async fn shutdown(mut self) -> io::Result<()> {
         self.admission.close();
         self.signing_admission.close();
+        self.handshake_admission.close();
         let mut shards = std::mem::take(&mut self.shards);
         for shard in &mut shards {
             shard.stop();
@@ -701,6 +715,7 @@ impl Drop for UringEngine {
     fn drop(&mut self) {
         self.admission.close();
         self.signing_admission.close();
+        self.handshake_admission.close();
         // Dropping the last Arc may run on an executor. Teardown joins belong
         // on a reaper, never on that executor. Explicit shutdown awaits them.
         let mut shards = std::mem::take(&mut self.shards);
@@ -905,9 +920,22 @@ impl UringEngine {
             None
         };
         req.approval_remaining()?;
+        let handshake_permit = if self.parallel_handshake
+            && req.signing.is_some()
+            && url.scheme() == "https"
+            && req.proxy.is_none()
+            && !req.prefetch
+            && req.method.eq_ignore_ascii_case("GET")
+            && req.body.is_empty()
+        {
+            self.handshake_admission.clone().try_acquire_owned().ok()
+        } else {
+            None
+        };
+        let parallel = handshake_permit.is_some();
         // Sign a fresh copy per round trip; redirect state never carries old signature headers.
         let prepared;
-        let req = if let Some(context) = &req.signing {
+        let req = if !parallel && let Some(context) = &req.signing {
             let signing = crawl4rs_core::latency::Phase::start("http_signing");
             let result = prepare_http_signature(context, req, &url, deadline).await;
             signing.complete(result.is_ok());
@@ -916,14 +944,23 @@ impl UringEngine {
         } else {
             req
         };
-        let permit = tokio::time::timeout_at(deadline, self.admission.clone().acquire_owned())
-            .await
-            .map_err(|_| CrawlError::fetch("uring admission timed out"))?
-            .map_err(|_| CrawlError::fetch("uring engine shutting down"))?;
+        let permit = match handshake_permit {
+            Some(permit) => permit,
+            None => tokio::time::timeout_at(deadline, self.admission.clone().acquire_owned())
+                .await
+                .map_err(|_| CrawlError::fetch("uring admission timed out"))?
+                .map_err(|_| CrawlError::fetch("uring engine shutting down"))?,
+        };
         req.approval_remaining()?;
         if let Some(policy) = &req.network_policy {
             policy.0.before_submit(url.as_str())?;
         }
+        let (publish_signature, pending_signature) = if parallel {
+            let (tx, rx) = oneshot::channel();
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
         let host = url.host_str().unwrap_or("").to_string();
         let idx = Self::shard_for(&host, self.shards.len());
         let (tx, rx) = oneshot::channel();
@@ -934,13 +971,14 @@ impl UringEngine {
         };
         let timing = WireTiming::new(&url);
         let job = Job {
+            pending_signature,
             body_prefix: req.body_prefix.clone(),
             identity_body_limit: req.identity_body_limit,
             allow_large_pdf: req.allow_large_pdf
                 && req.identity_body_limit.is_none()
                 && !req.prefetch
                 && !requires_http1(&req.method, &req.body),
-            url,
+            url: url.clone(),
             addrs,
             ua: req.user_agent.clone(),
             headers: req.headers.clone(),
@@ -955,7 +993,7 @@ impl UringEngine {
                 _permit: permit,
                 timing,
             },
-            coalesce: true,
+            coalesce: !parallel,
             proxy_addr: match req.proxy.as_ref() {
                 Some(proxy) => Some(self.resolve_proxy(proxy).await?),
                 None => None,
@@ -972,6 +1010,20 @@ impl UringEngine {
         if let Err(error) = self.shards[idx].wake.notify() {
             // The job already belongs to the shard. Its timer still drains the inbox.
             tracing::warn!(%error, shard = idx, "io_uring shard notification failed");
+        }
+        if let (Some(publish), Some(context)) = (publish_signature, &req.signing) {
+            let signing = crawl4rs_core::latency::Phase::start("http_signing");
+            let result = prepare_http_signature(context, req, &url, deadline).await;
+            signing.complete(result.is_ok());
+            let signed = result?;
+            signed.approval_remaining()?;
+            if let Some(policy) = &signed.network_policy {
+                policy.0.before_submit(url.as_str())?;
+            }
+            // A transport failure may have already retired the socket. Read
+            // its original error below instead of replacing it with a gate error.
+            let _ = publish.send(signed.headers);
+            let _ = self.shards[idx].wake.notify();
         }
         let WireReply { result, timing } = rx
             .await
@@ -1135,6 +1187,7 @@ fn shard_main(
             }
         } else {
             pump_pending(&mut shard);
+            resume_signed_connections(&mut shard);
             nudge_second_dial(&mut shard);
             reap_timeouts(&mut shard);
         }
@@ -1414,6 +1467,8 @@ fn start_job(shard: &mut Shard, mut job: Job) -> io::Result<()> {
         }
         let slot = alloc_slot(shard);
         let conn = Conn {
+            pending_signature: job.pending_signature,
+            pre_signature_plain: Vec::new(),
             body_prefix: job.body_prefix.clone(),
             identity_body_limit: job.identity_body_limit,
             generation: bump_generation(shard, slot),
@@ -1494,10 +1549,11 @@ fn start_job(shard: &mut Shard, mut job: Job) -> io::Result<()> {
         }
     };
     // Avoid sending signed request bytes in TCP Fast Open, which has replay caveats.
-    let signed = job
-        .headers
-        .iter()
-        .any(|(name, _)| name.eq_ignore_ascii_case("signature-input"));
+    let signed = job.pending_signature.is_some()
+        || job
+            .headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("signature-input"));
     let tfo =
         !signed && job.proxy.is_none() && shard.seen_tcp.contains(&dkey) && enable_fastopen(fd);
     // The second family waits 200ms. Dialing it immediately leaves its fd
@@ -1509,6 +1565,8 @@ fn start_job(shard: &mut Shard, mut job: Job) -> io::Result<()> {
     };
     let slot = alloc_slot(shard);
     let mut conn = Conn {
+        pending_signature: job.pending_signature,
+        pre_signature_plain: Vec::new(),
         body_prefix: job.body_prefix.clone(),
         identity_body_limit: job.identity_body_limit,
         generation: bump_generation(shard, slot),
@@ -2169,6 +2227,7 @@ fn h2_slot(shard: &Shard, host_key: &str, job: &Job) -> Option<u32> {
     shard.conns.iter().enumerate().find_map(|(index, conn)| {
         let conn = conn.as_ref()?;
         if conn.host_key != host_key
+            || conn.pending_signature.is_some()
             || conn.saw_eof
             || conn.phase == Phase::Done
             || conn.finish_after_flush
@@ -2376,9 +2435,53 @@ fn flush_h2_queue(shard: &mut Shard, slot: u32) {
     }
 }
 
+fn resume_signed_connections(shard: &mut Shard) {
+    for i in 0..shard.conns.len() {
+        match shard.conns[i].as_mut() {
+            Some(conn) if conn.phase == Phase::AwaitSignature => {
+                if let Err(error) = begin_request(conn) {
+                    fail(shard, i as u32, io::Error::other(error));
+                } else if conn.phase == Phase::Body {
+                    let buffered = std::mem::take(&mut conn.pre_signature_plain);
+                    if !buffered.is_empty() {
+                        accept_plain(shard, i as u32, &buffered);
+                    }
+                    pump_conn(shard, i as u32);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 fn begin_request(conn: &mut Conn) -> Result<(), String> {
     if conn.deadline <= Instant::now() {
         return Err("uring fetch timed out (deadline exceeded)".into());
+    }
+    if let Some(signature) = conn.pending_signature.as_mut() {
+        match signature.try_recv() {
+            Ok(headers) => {
+                if !headers
+                    .iter()
+                    .any(|(name, _)| name.eq_ignore_ascii_case("signature-input"))
+                    || !headers
+                        .iter()
+                        .any(|(name, _)| name.eq_ignore_ascii_case("signature"))
+                {
+                    return Err("missing headers on a signed connection".into());
+                }
+                conn.pending_signature = None;
+                conn.extra = headers;
+                conn.phase = Phase::Body;
+            }
+            Err(oneshot::error::TryRecvError::Empty) => {
+                conn.phase = Phase::AwaitSignature;
+                return Ok(());
+            }
+            Err(oneshot::error::TryRecvError::Closed) => {
+                return Err("signing cancelled before HTTP dispatch".into());
+            }
+        }
     }
     crawl4rs_core::request_signing::check_send_window(&conn.extra).map_err(|e| e.to_string())?;
     let alpn_h2 = conn.tls.as_ref().and_then(|t| t.alpn_protocol()) == Some(b"h2");
@@ -2783,7 +2886,11 @@ fn on_recv(shard: &mut Shard, slot: u32, n: usize, flags: u32) {
                 .tls_started
                 .map(|started| started.elapsed().as_micros() as u64);
         }
-        if maybe_ktls(shard, slot) {
+        if shard.conns[slot as usize]
+            .as_ref()
+            .is_some_and(|conn| conn.pending_signature.is_none())
+            && maybe_ktls(shard, slot)
+        {
             return;
         }
         let Some(conn) = shard.conns[slot as usize].as_mut() else {
@@ -2799,8 +2906,26 @@ fn on_recv(shard: &mut Shard, slot: u32, n: usize, flags: u32) {
         }
         dispatch_queued(shard, slot);
     }
-    if !plain.is_empty() && shard.conns[slot as usize].as_ref().unwrap().phase == Phase::Body {
-        accept_plain(shard, slot, &plain);
+    if !plain.is_empty() {
+        let conn = shard.conns[slot as usize].as_mut().unwrap();
+        if conn.phase == Phase::AwaitSignature {
+            if conn.tls.as_ref().and_then(|tls| tls.alpn_protocol()) != Some(b"h2")
+                || conn.pre_signature_plain.len() + plain.len() > HEAD_LIMIT
+            {
+                fail(
+                    shard,
+                    slot,
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "unexpected data before signed HTTP dispatch",
+                    ),
+                );
+                return;
+            }
+            conn.pre_signature_plain.extend_from_slice(&plain);
+        } else if conn.phase == Phase::Body {
+            accept_plain(shard, slot, &plain);
+        }
     }
     if shard
         .conns

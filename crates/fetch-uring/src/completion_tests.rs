@@ -162,6 +162,8 @@ fn completed_fixture() -> (Shard, std::os::unix::net::UnixStream) {
     let mut http = Http1::new(false);
     http.push(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
     shard.conns.push(Some(Box::new(Conn {
+        pending_signature: None,
+        pre_signature_plain: Vec::new(),
         body_prefix: None,
         identity_body_limit: None,
         generation: 1,
@@ -214,6 +216,49 @@ fn completed_fixture() -> (Shard, std::os::unix::net::UnixStream) {
         plain_send: false,
     })));
     (shard, peer)
+}
+
+#[test]
+fn parked_connection_cannot_emit_http_until_signature_is_delivered() {
+    let (mut shard, _peer) = completed_fixture();
+    let conn = shard.conns[0].as_mut().unwrap();
+    let (release, wait) = oneshot::channel();
+    conn.pending_signature = Some(wait);
+    conn.deadline = Instant::now() + Duration::from_secs(1);
+    begin_request(conn).unwrap();
+    assert!(conn.phase == Phase::AwaitSignature);
+    assert!(conn.out_buf.is_empty());
+    assert!(conn.pending_app.is_empty());
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let expires = now + 60;
+    release
+        .send(vec![
+            (
+                "signature-input".into(),
+                format!("crawl=();created={now};expires={expires};keyid=fixture"),
+            ),
+            ("signature".into(), "crawl=:fixture:".into()),
+        ])
+        .unwrap();
+    begin_request(conn).unwrap();
+    assert!(conn.phase == Phase::Body);
+    assert!(!conn.out_buf.is_empty());
+}
+
+#[test]
+fn cancelled_gate_cannot_emit_http() {
+    let (mut shard, _peer) = completed_fixture();
+    let conn = shard.conns[0].as_mut().unwrap();
+    let (release, wait) = oneshot::channel();
+    conn.pending_signature = Some(wait);
+    conn.deadline = Instant::now() + Duration::from_secs(1);
+    drop(release);
+    assert!(begin_request(conn).is_err());
+    assert!(conn.out_buf.is_empty());
+    assert!(conn.pending_app.is_empty());
 }
 
 #[test]
@@ -711,6 +756,7 @@ fn goaway_releases_an_expired_unsent_job_while_accepted_stream_drains() {
     conn.h2 = Some(h2);
     let (reply, mut rx) = oneshot::channel();
     conn.h2_queue.push(Job {
+        pending_signature: None,
         allow_large_pdf: false,
         body_prefix: None,
         identity_body_limit: None,
