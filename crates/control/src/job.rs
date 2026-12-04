@@ -391,6 +391,21 @@ pub trait JobStore: Send + Sync {
     async fn purge_expired_projections(&self) -> Result<usize, ControlError> {
         Ok(0)
     }
+    /// Fence the audit archive write and return its visibility.
+    async fn begin_request_audit(
+        &self,
+        crawl_id: &str,
+        record: &crawl4rs_core::request_signing::RequestAuthorization,
+    ) -> Result<bool, ControlError> {
+        let private = self.request_audit_is_private(crawl_id, record).await?;
+        self.append_event(
+            crawl_id,
+            "request_authorizing",
+            &serde_json::json!({"request_id":record.request_id,"created":record.created}),
+        )
+        .await?;
+        Ok(private)
+    }
     async fn append_event(
         &self,
         crawl_id: &str,

@@ -4135,11 +4135,11 @@ impl crawl4rs_core::request_signing::RequestAudit for ExecutionRequestAudit {
         let started = Instant::now();
         let private = crawl4rs_control::with_item_lease(
             self.item.clone(),
-            self.jobs.request_audit_is_private(&self.item.crawl_id, &record),
+            self.jobs.begin_request_audit(&self.item.crawl_id, &record),
         )
         .await
         .map_err(|error| crawl4rs_core::CrawlError::fetch(error.to_string()))?;
-        let prepared = Instant::now();
+        let fenced = Instant::now();
         let key = format!(
             "request-audit-v1/records/{:012}/{}.json",
             record.created / 60,
@@ -4156,17 +4156,6 @@ impl crawl4rs_core::request_signing::RequestAudit for ExecutionRequestAudit {
         // Validate ownership before creating an archive object; publish its index only under
         // the same delivery token afterwards. A lease lost during S3 upload leaves an orphan,
         // never an authorized send. Prefix-scoped retention cleans up such orphans.
-        crawl4rs_control::with_item_lease(
-            self.item.clone(),
-            self.jobs.append_event(
-                &self.item.crawl_id,
-                "request_authorizing",
-                &json!({"request_id":record.request_id,"created":record.created}),
-            ),
-        )
-        .await
-        .map_err(|_| crawl4rs_core::CrawlError::fetch("request audit lease validation failed"))?;
-        let fenced = Instant::now();
         self.blobs
             .put(&key, &bytes)
             .instrument(tracing::info_span!(
@@ -4200,8 +4189,7 @@ impl crawl4rs_core::request_signing::RequestAudit for ExecutionRequestAudit {
             crawl_id = %self.item.crawl_id,
             item_id = %self.item.id,
             event = "request_audit_latency",
-            preparation_us = prepared.duration_since(started).as_micros() as u64,
-            fence_us = fenced.duration_since(prepared).as_micros() as u64,
+            preparation_fence_us = fenced.duration_since(started).as_micros() as u64,
             archive_us = archived.duration_since(fenced).as_micros() as u64,
             commit_us = archived.elapsed().as_micros() as u64,
             "request audit latency"
