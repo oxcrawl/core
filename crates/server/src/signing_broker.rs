@@ -260,11 +260,35 @@ impl Broker {
             | crawl4rs_control::ControlError::LeaseSuperseded => unavailable("delivery_lease"),
             _ => unavailable("regional_reservation"),
         })?;
-        let signature = self
-            .signer
-            .sign(bytes.clone())
+        let sign_crawl = async {
+            self.signer
+                .sign(bytes.clone())
+                .await
+                .map_err(|_| unavailable("kms_crawl_signature"))
+        };
+        let sign_bot = async {
+            if !bundled {
+                return Ok(None);
+            }
+            let (copy, identity, key) = (
+                bytes.clone(),
+                self.signer.identity().to_string(),
+                self.signer.public_key().to_vec(),
+            );
+            let (base, _) = crawl4rs_core::run_cpu(move || {
+                crawl4rs_core::web_bot_auth::companion(&copy, &identity, &key)
+            })
             .await
-            .map_err(|_| unavailable("kms_crawl_signature"))?;
+            .map_err(|_| 400u16)?;
+            self.signer
+                .sign(base)
+                .await
+                .map(Some)
+                .map_err(|_| unavailable("kms_bot_signature"))
+        };
+        // Both bases are derived from the validated request. The audit below
+        // still publishes only after verification and lease fencing succeed.
+        let (signature, bot) = tokio::try_join!(sign_crawl, sign_bot)?;
         let mut headers = vec![
             ("signature-input".into(), record.signature_input.clone()),
             (
@@ -282,27 +306,11 @@ impl Broker {
         })
         .await
         .map_err(|_| unavailable("signature_verification"))?;
-        let mut bundle = crawl4rs_core::web_bot_auth::SignatureBundle {
+        let bundle = crawl4rs_core::web_bot_auth::SignatureBundle {
             crawl: signature.clone(),
-            bot: None,
+            bot,
         };
         if bundled {
-            let (copy, identity, key) = (
-                bytes.clone(),
-                self.signer.identity().to_string(),
-                self.signer.public_key().to_vec(),
-            );
-            let (bot_base, _) = crawl4rs_core::run_cpu(move || {
-                crawl4rs_core::web_bot_auth::companion(&copy, &identity, &key)
-            })
-            .await
-            .map_err(|_| 400u16)?;
-            bundle.bot = Some(
-                self.signer
-                    .sign(bot_base)
-                    .await
-                    .map_err(|_| unavailable("kms_bot_signature"))?,
-            );
             let (copy, identity, key, sigs) = (
                 bytes.clone(),
                 self.signer.identity().to_string(),
