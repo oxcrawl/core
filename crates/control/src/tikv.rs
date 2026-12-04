@@ -4091,46 +4091,6 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires disposable loopback TiKV; OXCRAWL_TEST_TIKV_PD"]
-    async fn http_hints_prioritize_recent_work_and_recover_unhinted_items() -> Result<(), ControlError> {
-        let pd = std::env::var("OXCRAWL_TEST_TIKV_PD").expect("isolated TiKV fixture");
-        let store = TikvStore::connect(&pd).await.unwrap();
-        let owned: Vec<_> = (0..partitions()).collect();
-        for use_hint in [true, false] {
-            let host = format!("{}.example", uuid::Uuid::new_v4());
-            let mut item = queued(&host, &uuid::Uuid::new_v4().to_string());
-            item.crawl_id.clone_from(&item.id);
-            item.shard = *owned.last().unwrap();
-            store.enqueue(item.clone()).await.unwrap();
-            if !use_hint {
-                let key = format!("{HTTP_QUEUE_HINT_PREFIX}{:010}", item.shard);
-                state_txn!(&store, txn, {
-                    txn.delete(key.clone()).await.map_err(txn_error)
-                })
-                .unwrap();
-            }
-            store
-                .http_recovery_at_ms
-                .store(unix_ms(), Ordering::Relaxed);
-            let mut result = store
-                .pull_with_retry(&owned, "http", 1)
-                .await
-                .unwrap()
-                .items;
-            assert_eq!(result.len(), 1);
-            let delivery = result.remove(0);
-            assert_eq!(delivery.id, item.id);
-            assert!(!delivery.lease_token.is_empty());
-            assert_eq!(
-                store.pull_cursor.load(Ordering::Relaxed),
-                usize::from(!use_hint)
-            );
-            store.ack_item(&delivery).await.unwrap();
-        }
-        Ok(())
-    }
-
-    #[tokio::test]
-    #[ignore = "requires disposable loopback TiKV; OXCRAWL_TEST_TIKV_PD"]
     async fn http_hints_prioritize_recent_work_and_recover_unhinted_items()
     -> Result<(), ControlError> {
         let pd = std::env::var("OXCRAWL_TEST_TIKV_PD").expect("isolated TiKV fixture");
