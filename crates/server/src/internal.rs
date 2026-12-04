@@ -2296,34 +2296,12 @@ async fn wait_single_page(
     let Ok(_permit) = SLOTS.try_acquire() else {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     };
-    // Drop the losing wait and the relay registration before encoding the page.
-    let (outcome, early_result) = {
-        let timeout = Duration::from_millis(query.wait_ms.unwrap_or(2_000).clamp(1, 315_000));
-        let deadline = tokio::time::Instant::now() + timeout;
-        let durable = state.service.wait_page(&id, timeout, query.include_html);
-        tokio::pin!(durable);
-        let watching =
-            query.early_result && !query.include_html && !state.service.approved_source_mode();
-        if let Some(mut early) = watching
-            .then(|| state.service.wait_trial_result(&id))
-            .flatten()
-        {
-            tokio::select! {
-                early = &mut early.receiver => match early {
-                    Ok(crate::service::TrialResult::Early(document)) => (Ok(document), true),
-                    Ok(crate::service::TrialResult::Committed) => {
-                        // Start a fresh durable read immediately, even during the polling sleep.
-                        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-                        (state.service.wait_page(&id, remaining, query.include_html).await, false)
-                    },
-                    Err(_) => (durable.await, false),
-                },
-                outcome = &mut durable => (outcome, false),
-            }
-        } else {
-            (durable.await, false)
-        }
-    };
+    let timeout = Duration::from_millis(query.wait_ms.unwrap_or(2_000).clamp(1, 315_000));
+    let watching = query.early_result && !query.include_html && !state.service.approved_source_mode();
+    let (outcome, early_result) = state
+        .service
+        .wait_page_with_notification(&id, timeout, query.include_html, watching, watching)
+        .await;
     match outcome {
         Ok(document) => {
             let mut response = Json(document).into_response();
