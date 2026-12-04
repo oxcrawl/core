@@ -15,7 +15,7 @@ crawl4rs-core = { workspace = true }
 encoding_rs = { workspace = true }
 flate2 = { workspace = true }
 brotli = { workspace = true }
-htmd = { version = "0.6.0", default-features = false, features = ["rcdom"] }
+htmd = { version = "0.7.0", default-features = false, features = ["rcdom"] }
 memchr = { workspace = true }
 ruzstd = { workspace = true }
 scraper = { workspace = true }
