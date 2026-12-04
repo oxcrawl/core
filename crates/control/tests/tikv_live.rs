@@ -1878,3 +1878,31 @@ async fn signing_reservations_share_each_workspaces_budget_only() {
         store.delete_crawl(&lease.crawl_id).await.unwrap();
     }
 }
+
+#[tokio::test]
+#[ignore = "requires disposable loopback TiKV; OXCRAWL_TEST_TIKV_PD"]
+async fn graceful_lane_exit_releases_only_the_departing_replica() {
+    let pd = std::env::var("OXCRAWL_TEST_TIKV_PD").expect("isolated TiKV fixture");
+    let store = TikvStore::connect(&pd).await.unwrap();
+    store.heartbeat("departing", "http").await.unwrap();
+    store.claim("departing", "http").await.unwrap();
+    store.heartbeat("departing", "browser").await.unwrap();
+    assert!(!store.claim("departing", "browser").await.unwrap().is_empty());
+    store.heartbeat("remaining", "http").await.unwrap();
+    store.claim("departing", "http").await.unwrap();
+    let remaining = store.claim("remaining", "http").await.unwrap();
+    assert!(!remaining.is_empty());
+    let epoch = store.wake_epoch("http").await.unwrap();
+
+    store.leave_lane("departing", "http").await.unwrap();
+
+    assert!(store.wake_epoch("http").await.unwrap() > epoch);
+    assert!(
+        store.owns_partition("remaining", "http", remaining[0]).await.unwrap()
+    );
+    assert_eq!(
+        store.claim("remaining", "http").await.unwrap().len(),
+        partitions() as usize
+    );
+    assert!(store.claim("replacement", "browser").await.unwrap().is_empty());
+}

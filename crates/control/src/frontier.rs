@@ -289,6 +289,10 @@ pub trait Frontier: Send + Sync {
     async fn heartbeat(&self, replica: &str, lane: &str) -> Result<(), ControlError>;
     /// Take or release partitions in `lane`. Does not rewrite the live key.
     async fn claim(&self, replica: &str, lane: &str) -> Result<Vec<u32>, ControlError>;
+    /// Leave the lane after the worker stops pulling and drains its deliveries.
+    async fn leave_lane(&self, _replica: &str, _lane: &str) -> Result<(), ControlError> {
+        Ok(())
+    }
     /// Advisory partition lookup for robots probes. Queue delivery still claims a lease.
     async fn owns_partition(
         &self,
@@ -542,6 +546,18 @@ impl Frontier for MemoryFrontier {
         let mut held = plan.keep;
         held.extend(plan.take);
         Ok(held)
+    }
+
+    async fn leave_lane(&self, replica: &str, lane: &str) -> Result<(), ControlError> {
+        let mut meta = self
+            .meta
+            .lock()
+            .map_err(|_| ControlError::msg("frontier lock poisoned"))?;
+        meta.presence.remove(&(lane.to_owned(), replica.to_owned()));
+        meta.claims.retain(|claim| claim.lane != lane || claim.replica != replica);
+        let epoch = meta.wake.entry(lane.to_owned()).or_default();
+        *epoch = unix_ms().max(epoch.saturating_add(1));
+        Ok(())
     }
 
     async fn signal_work(&self, lane: &str) -> Result<(), ControlError> {
