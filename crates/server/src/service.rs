@@ -99,9 +99,10 @@ impl TrialPeers {
     }
 
     #[cfg(not(test))]
-    async fn notify(&self, crawl_id: &str) {
+    async fn notify(&self, crawl_id: &str, item: &FrontierItem) {
         let started = Instant::now();
-        let notified = self.post("/internal/trial-wake", &[]).await;
+        let path = format!("/internal/trial-wake?lane={}&partition={}", item.lane, item.shard);
+        let notified = self.post(&path, &[]).await;
         tracing::info!(%crawl_id, notified, elapsed_ms = started.elapsed().as_millis(),
             "trial fetch wake dispatched");
     }
@@ -262,6 +263,7 @@ pub struct CrawlService {
     observer: Arc<dyn PageObserver>,
     /// Same-process admit→fetch wake. Cross-replica uses TiKV `c4/wake/{lane}`.
     frontier_notify: Arc<Notify>,
+    frontier_wake_partitions: Arc<std::sync::Mutex<std::collections::BTreeSet<u32>>>,
     trial_wake: Option<Arc<TrialPeers>>,
     trial_result_peers: Option<Arc<TrialPeers>>,
     trial_results: Arc<TrialResults>,
@@ -482,6 +484,7 @@ impl CrawlService {
             webhook_secret,
             observer: Arc::new(NopObserver),
             frontier_notify: Arc::new(Notify::new()),
+            frontier_wake_partitions: Default::default(),
             trial_wake: None,
             trial_result_peers: None,
             trial_results: Arc::default(),
@@ -730,13 +733,44 @@ impl CrawlService {
             })
     }
 
-    pub(crate) fn notify_page_fetcher(&self, presented: &str) -> bool {
+    pub(crate) fn notify_page_fetcher(
+        &self,
+        presented: &str,
+        target: Option<(&str, u32)>,
+    ) -> bool {
         if !self.trial_fetch_token_matches(presented) {
             return false;
+        }
+        if let Some((lane, partition)) = target {
+            if !self.role.lanes().contains(&lane) {
+                return true;
+            }
+            if partition < crawl4rs_control::partitions() {
+                self.frontier_wake_partitions.lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .insert(partition);
+            }
         }
         // A stored permit covers a wake received between two frontier polls.
         self.frontier_notify.notify_one();
         true
+    }
+
+    fn take_wake_partitions(&self, owned: &[u32]) -> Vec<u32> {
+        let mut pending = self.frontier_wake_partitions.lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut hinted = Vec::new();
+        pending.retain(|partition| {
+            if !owned.contains(partition) {
+                return false;
+            }
+            if hinted.len() < PULL_BATCH {
+                hinted.push(*partition);
+                return false;
+            }
+            true
+        });
+        hinted
     }
 
     pub fn set_max_age(&mut self, max_age: Duration) {
@@ -1279,7 +1313,7 @@ impl CrawlService {
             outcome = "committed", elapsed_ms = started.elapsed().as_millis() as u64, "page queue lifecycle");
         if let Some(item) = items.first() {
             if let Some(wake) = self.trial_wake.as_ref().filter(|_| trial) {
-                tokio::join!(self.wake_lane(&item.lane), wake.notify(&header.id));
+                tokio::join!(self.wake_lane(&item.lane), wake.notify(&header.id, item));
             } else {
                 self.wake_lane(&item.lane).await;
             }
@@ -1650,9 +1684,23 @@ impl CrawlService {
         let mut owned: Vec<u32> = Vec::new();
         let (mut next_live_ms, mut next_claim_ms, mut next_epoch_ms, mut wake_epoch) =
             (0u64, 0u64, 0u64, 0u64);
+        let mut targeted_pulls = 0;
         while !*shutdown.borrow() {
             let now_ms = unix_ms();
-            if now_ms >= next_epoch_ms {
+            // Keep full scans advancing even under a backlog of targeted wakes.
+            let use_hints = targeted_pulls < 4;
+            let priority = if use_hints && slots.available_permits() > 0
+                && !owned.is_empty()
+                && now_ms < next_live_ms
+                && now_ms < next_claim_ms
+            {
+                // A local hint already points to a committed partition. The
+                // periodic claim remains due at its normal deadline.
+                self.take_wake_partitions(&owned)
+            } else {
+                Vec::new()
+            };
+            if priority.is_empty() && now_ms >= next_epoch_ms {
                 next_epoch_ms = now_ms.saturating_add(250);
                 if let Ok(epoch) = self.frontier.wake_epoch(lane).await
                     && epoch > wake_epoch
@@ -1679,11 +1727,38 @@ impl CrawlService {
             let mut idle_ms = 2_000;
             if free > 0 && !owned.is_empty() {
                 let started = Instant::now();
-                match self
-                    .frontier
-                    .pull_with_retry(&owned, lane, free.min(PULL_BATCH))
-                    .await
-                {
+                let hinted = if use_hints && priority.is_empty() {
+                    self.take_wake_partitions(&owned)
+                } else {
+                    priority
+                };
+                let limit = free.min(PULL_BATCH);
+                let batch = if hinted.is_empty() {
+                    None
+                } else {
+                    let targeted = self.frontier.pull_with_retry(&hinted, lane, limit).await;
+                    if let Ok(batch) = &targeted
+                        && !batch.items.is_empty()
+                    {
+                        tracing::info!(
+                            lane, partitions = hinted.len(), delivered = batch.items.len(),
+                            elapsed_us = started.elapsed().as_micros() as u64,
+                            "frontier targeted pull"
+                        );
+                    }
+                    targeted.ok().filter(|batch| !batch.items.is_empty())
+                };
+                let batch = match batch {
+                    Some(batch) => {
+                        targeted_pulls += 1;
+                        Ok(batch)
+                    }
+                    None => {
+                        targeted_pulls = 0;
+                        self.frontier.pull_with_retry(&owned, lane, limit).await
+                    }
+                };
+                match batch {
                     Ok(batch) if !batch.items.is_empty() => {
                         let elapsed_ms = started.elapsed().as_millis() as u64;
                         if elapsed_ms >= 250 {
@@ -1721,6 +1796,10 @@ impl CrawlService {
                         idle_ms = 500;
                     }
                 }
+            }
+            if !use_hints && free > 0 && !owned.is_empty() {
+                // The fairness scan may have left hints that need no new wake.
+                continue;
             }
             if let Some(epoch) = crate::lane_wake::wait_for_lane_work(
                 self.frontier.as_ref(),
@@ -4134,17 +4213,24 @@ mod tests {
         let mut service = object_service(Arc::new(DelayedBlobs::default())).await;
         let notified = service.frontier_notify.clone();
         service.role = WorkerRole::Http;
-        assert!(!service.notify_page_fetcher("fixture-token"));
+        assert!(!service.notify_page_fetcher("fixture-token", None));
         service.set_board_token(Some("fixture-token".into()));
-        assert!(!service.notify_page_fetcher("wrong"));
-        assert!(service.notify_page_fetcher("fixture-token"));
+        assert!(!service.notify_page_fetcher("wrong", None));
+        assert!(service.notify_page_fetcher("fixture-token", Some(("http", 10))));
+        assert!(service.notify_page_fetcher("fixture-token", Some(("http", 10))));
+        assert!(service.notify_page_fetcher("fixture-token", Some(("http", 11))));
+        assert!(service.notify_page_fetcher("fixture-token", Some(("browser", 12))));
+        assert!(service.notify_page_fetcher("fixture-token", Some(("http", u32::MAX))));
+        assert!(!service.notify_page_fetcher("wrong", Some(("http", 13))));
+        assert_eq!(service.take_wake_partitions(&[10, 12, 13, u32::MAX]), vec![10]);
+        assert!(service.take_wake_partitions(&[10, 11]).is_empty());
         tokio::time::timeout(Duration::from_secs(1), notified.notified())
             .await
             .expect("wake received before subscribing must be retained");
         service.role = WorkerRole::Browser;
-        assert!(service.notify_page_fetcher("fixture-token"));
+        assert!(service.notify_page_fetcher("fixture-token", None));
         service.role = WorkerRole::All;
-        assert!(!service.notify_page_fetcher("fixture-token"));
+        assert!(!service.notify_page_fetcher("fixture-token", None));
     }
 
     #[tokio::test]
