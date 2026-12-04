@@ -213,6 +213,7 @@ impl Broker {
             drop(budget);
             return self.signer.sign(bytes).await.map_err(|_| 503);
         }
+        let started = Instant::now();
         let item = lease_item(lease.ok_or(400u16)?, &self.region, self.migration)?;
         let crawl_id = item.crawl_id.clone();
         let item_id = item.id.clone();
@@ -246,6 +247,7 @@ impl Broker {
         with_item_lease(item.clone(), self.jobs.validate_billing(&record))
             .await
             .map_err(|_| 403u16)?;
+        let validated = Instant::now();
         with_item_lease(
             item.clone(),
             self.jobs.reserve_request_signature(
@@ -260,6 +262,7 @@ impl Broker {
             | crawl4rs_control::ControlError::LeaseSuperseded => unavailable("delivery_lease"),
             _ => unavailable("regional_reservation"),
         })?;
+        let reserved = Instant::now();
         let sign_crawl = async {
             self.signer
                 .sign(bytes.clone())
@@ -289,6 +292,7 @@ impl Broker {
         // Both bases are derived from the validated request. The audit below
         // still publishes only after verification and lease fencing succeed.
         let (signature, bot) = tokio::try_join!(sign_crawl, sign_bot)?;
+        let signed = Instant::now();
         let mut headers = vec![
             ("signature-input".into(), record.signature_input.clone()),
             (
@@ -328,6 +332,7 @@ impl Broker {
             record.signature = headers.pop().unwrap().1;
         }
 
+        let verified = Instant::now();
         ExecutionRequestAudit {
             jobs: self.jobs.clone(),
             blobs: self.blobs.clone(),
@@ -338,6 +343,18 @@ impl Broker {
         .authorize(record)
         .await
         .map_err(|_| unavailable("authorization_audit"))?;
+        let audited = Instant::now();
+        tracing::info!(
+            %crawl_id,
+            %item_id,
+            event = "regional_signing_latency",
+            validation_us = validated.duration_since(started).as_micros() as u64,
+            reservation_us = reserved.duration_since(validated).as_micros() as u64,
+            kms_us = signed.duration_since(reserved).as_micros() as u64,
+            verification_us = verified.duration_since(signed).as_micros() as u64,
+            audit_us = audited.duration_since(verified).as_micros() as u64,
+            "regional signing latency"
+        );
         if bundled {
             serde_json::to_vec(&bundle).map_err(|_| unavailable("response_encoding"))
         } else {
