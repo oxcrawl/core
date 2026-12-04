@@ -285,6 +285,15 @@ pub trait Frontier: Send + Sync {
     async fn renew(&self, _item: &FrontierItem) -> Result<(), ControlError> {
         Ok(())
     }
+    /// Check that a provisional response has time to leave under the current lease.
+    /// Stores without a snapshot implementation can continue to renew first.
+    async fn verify_relay_lease(
+        &self,
+        item: &FrontierItem,
+        _send_budget_ms: u64,
+    ) -> Result<(), ControlError> {
+        self.renew(item).await
+    }
     /// Refresh this replica's live key without rescanning claims.
     async fn heartbeat(&self, replica: &str, lane: &str) -> Result<(), ControlError>;
     /// Take or release partitions in `lane`. Does not rewrite the live key.
