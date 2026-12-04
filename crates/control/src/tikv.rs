@@ -1545,16 +1545,80 @@ impl JobStore for TikvStore {
             }
             let row = insert_crawl(&mut txn, header, page_limit).await?;
             let count = enqueue_candidates(&mut txn, &row, items).await?;
-            let event =
-                serde_json::json!({"kind": "started", "pages": count, "page_limit": page_limit});
-            put_seq(&mut txn, &event_seq_key(&header.id), 1).await?;
+            put_started_event(&mut txn, &header.id, count, page_limit).await?;
+            Ok(None)
+        })
+    }
+
+    async fn admit_direct(
+        &self,
+        header: &CrawlHeader,
+        item: &FrontierItem,
+    ) -> Result<Option<FrontierItem>, ControlError> {
+        if self
+            .contract
+            .as_ref()
+            .is_none_or(|contract| crate::crawl_owner(&header.id) != Some(contract.region.as_str()))
+            || header.status != "running"
+            || header.idempotency_key.is_some()
+            || header.webhook_url.is_some()
+            || item.lane != "http"
+            || item.shard != crate::partition_of(&item.host)
+            || item.tenant != header.tenant
+            || item.depth != 0
+            || item.redelivered != 0
+            || !item.lease_token.is_empty()
+            || approved_policy_binding(&header.payload_json)?.is_some()
+        {
+            return Err(ControlError::msg("invalid direct admission"));
+        }
+        validate_candidates(&header.id, std::slice::from_ref(item))?;
+        state_txn!(self, txn, {
+            if get_row(&mut txn, &header.id).await?.is_some() {
+                return Err(ControlError::msg("crawl already exists"));
+            }
+            let now = unix_ms();
+            let mut dirty = HashMap::new();
+            if !host_allowed(
+                &mut txn,
+                &mut HashMap::new(),
+                &mut dirty,
+                &item.host,
+                now,
+                self.rps_milli,
+                &mut None,
+            )
+            .await?
+            {
+                return Ok(None);
+            }
+            for (key, row) in dirty {
+                let bytes =
+                    serde_json::to_vec(&row).map_err(|err| ControlError::msg(err.to_string()))?;
+                txn_put(&mut txn, &key, &bytes).await?;
+            }
+            insert_crawl(&mut txn, header, 1).await?;
             txn_put(
                 &mut txn,
-                &event_key(&header.id, 1),
-                event.to_string().as_bytes(),
+                &seen_key(&header.id, &item.url),
+                item.url.as_bytes(),
             )
             .await?;
-            Ok(None)
+            put_counters(
+                &mut txn,
+                &header.id,
+                &CrawlCounters {
+                    page_limit: 1,
+                    enqueued: 1,
+                    remaining: 1,
+                },
+            )
+            .await?;
+            let mut delivery = item.clone();
+            delivery.lease_token = uuid::Uuid::new_v4().to_string();
+            put_new_lease(&mut txn, &delivery, now).await?;
+            put_started_event(&mut txn, &header.id, 1, 1).await?;
+            Ok(Some(delivery))
         })
     }
 
@@ -3050,34 +3114,7 @@ impl TikvStore {
                             .await
                             .map_err(|err| ControlError::msg(err.to_string()))?;
                         item.lease_token = uuid::Uuid::new_v4().to_string();
-                        let lease = Lease {
-                            item: item.clone(),
-                            at_ms: now,
-                        };
-                        let bytes = serde_json::to_vec(&lease)
-                            .map_err(|err| ControlError::msg(err.to_string()))?;
-                        let lease = lease_key(partition, &item.id);
-                        txn_put(&mut txn, &lease, &bytes).await?;
-                        let ack = AckRef {
-                            shard: partition,
-                            crawl_id: item.crawl_id.clone(),
-                        };
-                        txn_put(
-                            &mut txn,
-                            &ack_key(&item.id),
-                            &serde_json::to_vec(&ack).unwrap_or_default(),
-                        )
-                        .await?;
-                        put_frontier_ref(
-                            &mut txn,
-                            &item.crawl_id,
-                            &item.id,
-                            &FrontierRef {
-                                key: lease,
-                                ack: Some(ack_key(&item.id)),
-                            },
-                        )
-                        .await?;
+                        put_new_lease(&mut txn, &item, now).await?;
                         batch.items.push(item);
                     }
                     if !full {
@@ -3259,6 +3296,48 @@ fn now_secs() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_secs() as i64)
         .unwrap_or(0)
+}
+
+async fn put_new_lease(
+    txn: &mut Transaction,
+    item: &FrontierItem,
+    now: u64,
+) -> Result<(), ControlError> {
+    let lease = Lease {
+        item: item.clone(),
+        at_ms: now,
+    };
+    let bytes = serde_json::to_vec(&lease).map_err(|err| ControlError::msg(err.to_string()))?;
+    let key = lease_key(item.shard, &item.id);
+    txn_put(txn, &key, &bytes).await?;
+    let ack = AckRef {
+        shard: item.shard,
+        crawl_id: item.crawl_id.clone(),
+    };
+    let ack_key = ack_key(&item.id);
+    let bytes = serde_json::to_vec(&ack).map_err(|err| ControlError::msg(err.to_string()))?;
+    txn_put(txn, &ack_key, &bytes).await?;
+    put_frontier_ref(
+        txn,
+        &item.crawl_id,
+        &item.id,
+        &FrontierRef {
+            key,
+            ack: Some(ack_key),
+        },
+    )
+    .await
+}
+
+async fn put_started_event(
+    txn: &mut Transaction,
+    crawl_id: &str,
+    count: usize,
+    page_limit: i64,
+) -> Result<(), ControlError> {
+    let event = serde_json::json!({"kind": "started", "pages": count, "page_limit": page_limit});
+    put_seq(txn, &event_seq_key(crawl_id), 1).await?;
+    txn_put(txn, &event_key(crawl_id, 1), event.to_string().as_bytes()).await
 }
 
 async fn insert_crawl(

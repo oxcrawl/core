@@ -2,6 +2,7 @@
 //! at a time. Quotas stay on the gateway. This service only reports a finished page.
 
 mod discovery;
+pub(crate) mod direct_page;
 mod fenced_write;
 mod lane_assignments;
 mod page_bodies;
@@ -66,6 +67,7 @@ pub trait PageObserver: Send + Sync {
 
 enum AdmissionKind {
     Standard,
+    Direct(String),
     Special(CrawlOperation),
     Trial {
         early_result: bool,
@@ -93,6 +95,7 @@ pub struct CrawlService {
     /// Same-process admit→fetch wake. Cross-replica uses TiKV `c4/wake/{lane}`.
     frontier_notify: Arc<Notify>,
     trial: Trial,
+    direct_pages: direct_page::DirectPages,
     sitemap_filter_slots: Arc<Semaphore>,
     /// Display queue. Crawl tasks only enqueue; they do not read or wait on it.
     pub board: Arc<crate::departure_board::DepartureBoard>,
@@ -272,6 +275,7 @@ impl CrawlService {
             observer: Arc::new(NopObserver),
             frontier_notify: Arc::new(Notify::new()),
             trial: Trial::default(),
+            direct_pages: direct_page::DirectPages::default(),
             sitemap_filter_slots: Arc::new(Semaphore::new(SITEMAP_FILTER_SLOTS)),
             board,
             board_token: Arc::new(std::sync::RwLock::new(None)),
@@ -426,11 +430,21 @@ impl CrawlService {
         prepare_public(&mut cfg, tenant);
         let distributed = self.frontier.is_distributed();
         if distributed {
-            // Admission screens the URL before enqueueing; do not resolve DNS twice
-            // on the synchronous page request path. Workers screen again at execution.
+            // Admission screens the URL for either execution path.
             let started = Instant::now();
             let include_html = cfg.include_raw_html;
             let timeout = Duration::from_millis(cfg.page_timeout_ms.saturating_add(15_000));
+            if let Some(crawl_id) = self.dispatch_direct_page(tenant, url, &cfg, timeout).await? {
+                let remaining = timeout.saturating_sub(started.elapsed());
+                let outcome = self.read_direct_page(&crawl_id, remaining, include_html).await;
+                tracing::info!(%crawl_id, total_ms = started.elapsed().as_millis() as u64,
+                    success = outcome.is_ok(), "synchronous direct page latency");
+                let mut document = outcome?;
+                if !document.card.success {
+                    document.request_id = Some(crawl_id);
+                }
+                return Ok(FetchOutcome::Page(document));
+            }
             let urls = vec![url.to_string()];
             let active_wake = self.trial.wake.is_some() && !self.approved_source_mode();
             let watch_commit =
@@ -644,13 +658,14 @@ impl CrawlService {
         webhook_url: Option<String>,
         kind: AdmissionKind,
     ) -> Result<AdmitOutcome, RequestFailure> {
-        let (operation, trial, probe_id) = match kind {
-            AdmissionKind::Standard => (None, None, None),
-            AdmissionKind::Special(operation) => (Some(operation), None, None),
+        let (operation, trial, probe_id, direct_id) = match kind {
+            AdmissionKind::Standard => (None, None, None, None),
+            AdmissionKind::Direct(id) => (None, None, None, Some(id)),
+            AdmissionKind::Special(operation) => (Some(operation), None, None, None),
             AdmissionKind::Trial {
                 early_result,
                 probe_id,
-            } => (None, Some(early_result), probe_id),
+            } => (None, Some(early_result), probe_id, None),
         };
         let invalid = |message| RequestFailure::new(FailureCode::InvalidOptions, message);
         if self.approved_source_mode() && webhook_url.is_some() {
@@ -774,7 +789,8 @@ impl CrawlService {
                 .await
                 .map_err(RequestFailure::from_screen)?;
         }
-        let id = crawl4rs_control::regional_crawl_id();
+        let direct = direct_id.is_some();
+        let id = direct_id.unwrap_or_else(crawl4rs_control::regional_crawl_id);
         if let Some(probe_id) = probe_id {
             tracing::info!(%probe_id, crawl_id = %id, stage = "admit_allocated", "page admission");
         }
@@ -826,6 +842,10 @@ impl CrawlService {
             created_at: 0,
             webhook_result: None,
         };
+        if direct {
+            let items = self.seed_items(&id, tenant, &urls, lane_of(&cfg), 0);
+            return self.execute_direct_page(&header, &items[0]).await;
+        }
         #[cfg(not(test))]
         {
             let items = self.seed_items(&id, tenant, &urls, lane_of(&cfg), 0);
@@ -1285,6 +1305,7 @@ impl CrawlService {
         replica: String,
         shutdown: tokio::sync::watch::Receiver<bool>,
     ) {
+        self.activate_direct_pages();
         let lanes = self.role.lanes().iter().map(|&lane| {
             Arc::clone(&self).drain_lane(replica.clone(), lane, shutdown.clone(), DRAIN_GRACE)
         });
@@ -1362,7 +1383,7 @@ impl CrawlService {
     ) -> tokio::time::Instant {
         use tokio::time::Instant as TokioInstant;
 
-        let capacity = lane_concurrency(lane);
+        let capacity = lane_concurrency(lane) - self.direct_page_capacity(lane);
         let mut next_epoch = TokioInstant::now();
         let mut assignments = LaneAssignments::new(next_epoch);
         let mut wake_epoch = 0;

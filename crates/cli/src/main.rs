@@ -456,8 +456,36 @@ async fn run_worker(bind: String) -> Result<(), CommandError> {
     let usage = Arc::new(ForgetUsage(plane.ledger));
     service.set_max_age(crawl_max_age());
     service.set_board_token(token.clone());
-    let service = Arc::new(service);
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    match role {
+        ProcessRole::Admit => {
+            if let Ok(address) = env("DIRECT_FETCH_PEER") {
+                service
+                    .set_direct_fetch_peer(
+                        &address,
+                        token.as_deref().unwrap_or_default(),
+                        auxiliary.clone(),
+                    )
+                    .map_err(failure("direct fetch peer configuration"))?;
+            }
+        }
+        ProcessRole::Fetch => {
+            if let Ok(capacity) = env("DIRECT_FETCH_SLOTS") {
+                if !is_loopback(&bind) || token.is_none() {
+                    return Err(CommandError::Invalid(
+                        "direct fetch slots require a loopback listener and internal token".into(),
+                    ));
+                }
+                let capacity = capacity
+                    .parse()
+                    .map_err(failure("direct fetch slots integer"))?;
+                service
+                    .set_direct_fetch_slots(capacity, shutdown_rx.clone())
+                    .map_err(failure("direct fetch slots configuration"))?;
+            }
+        }
+    }
+    let service = Arc::new(service);
     let signal_watcher = tokio::spawn(watch_shutdown(shutdown_tx.clone()));
     let background = {
         let service = Arc::clone(&service);

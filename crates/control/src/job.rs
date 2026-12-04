@@ -374,6 +374,16 @@ pub trait JobStore: Send + Sync {
         Err(ControlError::msg("atomic regional admission unavailable"))
     }
 
+    /// Commit a new single-page crawl with its initial delivery already leased.
+    /// A declined delivery leaves no crawl behind.
+    async fn admit_direct(
+        &self,
+        _header: &CrawlHeader,
+        _item: &crate::FrontierItem,
+    ) -> Result<Option<crate::FrontierItem>, ControlError> {
+        Err(ControlError::msg("atomic direct admission unavailable"))
+    }
+
     /// Deduplicate and spend page budget only for items committed to the frontier.
     async fn enqueue_discovered(
         &self,

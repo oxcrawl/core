@@ -112,6 +112,7 @@ struct WireTiming {
     tls_started: Option<Instant>,
     tls_us: Option<u64>,
     request_started: Option<Instant>,
+    request_started_at_ms: Option<u64>,
     first_response: Option<Instant>,
     response_complete: Option<Instant>,
 }
@@ -131,6 +132,7 @@ impl WireTiming {
             tls_started: None,
             tls_us: None,
             request_started: None,
+            request_started_at_ms: None,
             first_response: None,
             response_complete: None,
         })
@@ -139,6 +141,10 @@ impl WireTiming {
     fn request(&mut self, protocol: &'static str) {
         self.protocol = Some(protocol);
         self.request_started = Some(Instant::now());
+        self.request_started_at_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .map(|elapsed| elapsed.as_millis() as u64);
     }
 
     fn record(self, reported_at: Instant, failure: Option<FailureCode>) {
@@ -151,6 +157,7 @@ impl WireTiming {
             protocol = self.protocol,
             tcp_us = self.tcp_us,
             tls_us = self.tls_us,
+            request_started_at_ms = self.request_started_at_ms,
             before_request_us = self
                 .request_started
                 .map(|start| micros(self.submitted, start)),

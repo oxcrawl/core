@@ -179,7 +179,7 @@ impl FromRef<Arc<CrawlService>> for CrawlServiceState {
     }
 }
 
-/// Fetch replicas expose health and bounded public evidence reads, never crawl routes.
+/// Fetch replicas expose health, public evidence and authenticated direct execution.
 pub async fn serve_health(
     addr: &str,
     service: Arc<CrawlService>,
@@ -319,11 +319,17 @@ async fn serve_ingress(
 }
 
 fn fetch_router(service: Arc<CrawlService>) -> Router {
+    use crate::service::direct_page::{DIRECT_PAGE_PATH, MAX_DIRECT_REQUEST};
+
     Router::new()
         .route("/health", get(health))
         .route("/ready", get(fetch_ready))
         .route("/health/io", get(fetch_io_report))
         .route("/internal/trial-wake", post(trial_wake))
+        .route(
+            DIRECT_PAGE_PATH,
+            post(direct_page).layer(DefaultBodyLimit::max(MAX_DIRECT_REQUEST)),
+        )
         .route(
             "/internal/trial-robots",
             post(trial_robots).layer(DefaultBodyLimit::max(16 * 1024)),
@@ -339,6 +345,39 @@ fn fetch_router(service: Arc<CrawlService>) -> Router {
             post(public_signing_lookup).layer(DefaultBodyLimit::max(256)),
         )
         .with_state(service)
+}
+
+async fn direct_page(
+    State(service): State<Arc<CrawlService>>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let mut tokens = headers.get_all("x-internal-token").iter();
+    if !tokens
+        .next()
+        .and_then(|token| token.to_str().ok())
+        .is_some_and(|token| tokens.next().is_none() && service.trial_fetch_token_matches(token))
+    {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Ok(request) = crawl4rs_core::run_cpu(move || {
+        serde_json::from_slice::<crate::service::direct_page::DirectPageRequest>(&body)
+    })
+    .await
+    else {
+        return (StatusCode::BAD_REQUEST, "invalid direct fetch request").into_response();
+    };
+    match service.accept_direct_page(request).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => {
+            let declined = error.code == crawl4rs_core::FailureCode::AdmissionCapacity;
+            let mut response = request_failure_response(error);
+            if declined {
+                *response.status_mut() = StatusCode::TOO_MANY_REQUESTS;
+            }
+            response
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -1704,6 +1743,146 @@ mod readiness_tests {
             .await
             .expect("Fetch ingress and its ring thread must exit")
             .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable loopback TiKV and a real io_uring runtime"]
+    async fn synchronous_page_executes_over_loopback_and_persists_once() {
+        use crawl4rs_control::{ClusterContract, JobStore, TikvStore};
+        use crawl4rs_core::{
+            CrawlError, CrawlerRunConfig, FetchMode, FetchRequest, FetchedPage, Fetcher,
+        };
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct DirectTransport {
+            engine: Arc<crawl4rs_fetch_uring::UringEngine>,
+            completed: AtomicBool,
+            drop_reply: AtomicBool,
+        }
+        #[async_trait]
+        impl Fetcher for DirectTransport {
+            async fn fetch(&self, request: FetchRequest) -> Result<FetchedPage, CrawlError> {
+                let response = self.engine.fetch(request).await?;
+                self.completed
+                    .store(response.status == 204, Ordering::Relaxed);
+                if response.status == 204 && self.drop_reply.load(Ordering::Relaxed) {
+                    return Err(CrawlError::Io(std::io::ErrorKind::ConnectionReset.into()));
+                }
+                Ok(response)
+            }
+        }
+
+        let pd = std::env::var("OXCRAWL_TEST_TIKV_PD").expect("isolated fixture PD");
+        assert!(pd.starts_with("127.0.0.1:"));
+        let contract = ClusterContract::required_from_env().unwrap();
+        let store = Arc::new(TikvStore::connect_regional(&pd, contract).await.unwrap());
+        let directory = tempfile::tempdir().unwrap();
+        let objects = Arc::new(DirBlob::open(directory.path().join("objects")).unwrap());
+        let service = |crawler| {
+            CrawlService::new(
+                Arc::new(crawler),
+                store.clone(),
+                objects.clone(),
+                store.clone(),
+                WorkerRole::Http,
+                None,
+            )
+        };
+        let (stop_worker, shutdown) = tokio::sync::watch::channel(false);
+        let mut worker = service(Crawler::from_pipeline(crate::tests::pipeline()));
+        worker.set_board_token(Some("fixture-token".into()));
+        worker.set_direct_fetch_slots(1, shutdown.clone()).unwrap();
+        let worker = Arc::new(worker);
+        let (address, stop_ingress, ingress) =
+            start_http_fixture(fetch_router(worker.clone()), Duration::from_secs(2));
+        let engine = Arc::new(
+            crawl4rs_fetch_uring::UringEngine::start(1, false)
+                .await
+                .unwrap(),
+        );
+        let transport = Arc::new(DirectTransport {
+            engine: engine.clone(),
+            completed: AtomicBool::new(false),
+            drop_reply: AtomicBool::new(false),
+        });
+        let mut admit = service(Crawler::idle());
+        admit
+            .set_direct_fetch_peer(&address.to_string(), "fixture-token", transport.clone())
+            .unwrap();
+
+        // The direct worker becomes available when the fetch process activates.
+        let drain = tokio::spawn(worker.drain_frontier("direct-fixture".into(), shutdown));
+        tokio::task::yield_now().await;
+        let tenant = uuid::Uuid::new_v4().to_string();
+        let url = "https://1.1.1.1/direct-fixture";
+        let outcome = admit
+            .fetch_page(
+                &tenant,
+                CrawlerRunConfig {
+                    fetch_mode: FetchMode::Http,
+                    ..Default::default()
+                },
+                url,
+            )
+            .await
+            .unwrap();
+        let FetchOutcome::Page(page) = outcome else {
+            panic!("expected a document on the original request");
+        };
+        assert!(page.card.success, "{:?}", page.failure);
+        assert!(
+            transport.completed.load(Ordering::Relaxed),
+            "expected the direct RPC to complete"
+        );
+        let crawls = store.list_for_tenant(&tenant, 2).await.unwrap();
+        assert_eq!(crawls.len(), 1);
+        let id = &crawls[0].id;
+        assert_eq!(store.get(id).await.unwrap().unwrap().status, "done");
+        assert_eq!(store.list_pages(id, 0, 2).await.unwrap().len(), 1);
+        assert!(
+            store
+                .events_after(id, 0)
+                .await
+                .unwrap()
+                .iter()
+                .any(|event| event.kind == "started")
+        );
+        store.delete_crawl(id).await.unwrap();
+
+        // A transport failure after commit must never fall back to a fresh crawl.
+        transport.drop_reply.store(true, Ordering::Relaxed);
+        let recovered = admit
+            .fetch_page(
+                &tenant,
+                CrawlerRunConfig {
+                    fetch_mode: FetchMode::Http,
+                    ..Default::default()
+                },
+                "https://93.184.216.34/direct-fixture",
+            )
+            .await
+            .unwrap();
+        let FetchOutcome::Page(page) = recovered else {
+            panic!("expected the result of the already committed crawl");
+        };
+        assert!(page.card.success, "{:?}", page.failure);
+        let crawls = store.list_for_tenant(&tenant, 2).await.unwrap();
+        assert_eq!(crawls.len(), 1);
+        let id = &crawls[0].id;
+        assert_eq!(store.list_pages(id, 0, 2).await.unwrap().len(), 1);
+        store.delete_crawl(id).await.unwrap();
+        stop_worker.send_replace(true);
+        stop_ingress.send_replace(true);
+        drain.await.unwrap();
+        finish_http_fixture(ingress).await;
+        drop(admit);
+        drop(transport);
+        Arc::try_unwrap(engine)
+            .ok()
+            .unwrap()
+            .shutdown()
+            .await
             .unwrap();
     }
 

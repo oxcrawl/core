@@ -2271,3 +2271,130 @@ async fn work_and_handoff_signals_both_advance_a_lane_epoch() {
     txn.delete(key).await.unwrap();
     txn.commit().await.unwrap();
 }
+
+#[tokio::test]
+#[ignore = "requires disposable loopback TiKV; OXCRAWL_TEST_TIKV_PD"]
+async fn direct_admission_leases_atomically_and_recovers_after_expiry() {
+    use crawl4rs_control::{ClusterContract, with_item_lease};
+
+    if !run_with_rate(
+        "direct_admission_leases_atomically_and_recovers_after_expiry",
+        "0.1",
+    ) {
+        return;
+    }
+    let pd = std::env::var("OXCRAWL_TEST_TIKV_PD").expect("isolated TiKV fixture");
+    assert!(pd.starts_with("127.0.0.1:"));
+    let contract = ClusterContract::new("ap-northeast-1".into(), 256).unwrap();
+    let store = TikvStore::connect_regional(&pd, contract.clone())
+        .await
+        .unwrap();
+    let replacement = TikvStore::connect_regional(&pd, contract).await.unwrap();
+    let host = format!("{}.example", uuid::Uuid::new_v4());
+    let candidate = || {
+        let header = CrawlHeader {
+            id: format!("ap-northeast-1~{}", uuid::Uuid::new_v4()),
+            tenant: "direct-admission-fixture".into(),
+            status: "running".into(),
+            payload_json: "{}".into(),
+            idempotency_key: None,
+            webhook_url: None,
+            created_at: 0,
+            webhook_result: None,
+        };
+        let item = FrontierItem {
+            id: uuid::Uuid::new_v4().to_string(),
+            crawl_id: header.id.clone(),
+            tenant: header.tenant.clone(),
+            url: format!("https://{host}/"),
+            host: host.clone(),
+            shard: partition_of(&host),
+            lane: "http".into(),
+            logical_page_id: String::new(),
+            page_execution: None,
+            attempt: 0,
+            depth: 0,
+            redelivered: 0,
+            lease_token: String::new(),
+        };
+        (header, item)
+    };
+    let (header, item) = candidate();
+    let (other_header, other_item) = candidate();
+    let (first, second) = tokio::join!(
+        store.admit_direct(&header, &item),
+        replacement.admit_direct(&other_header, &other_item)
+    );
+    let (delivery, declined) = match (first.unwrap(), second.unwrap()) {
+        (Some(delivery), None) => (delivery, other_header),
+        (None, Some(delivery)) => (delivery, header),
+        outcomes => panic!("shared host budget admitted unexpected deliveries: {outcomes:?}"),
+    };
+    assert!(!delivery.lease_token.is_empty());
+    assert!(store.get(&declined.id).await.unwrap().is_none());
+    assert!(store.get(&delivery.crawl_id).await.unwrap().is_some());
+    assert_eq!(
+        store
+            .events_after(&delivery.crawl_id, 0)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    replacement
+        .heartbeat("direct-replacement", "http")
+        .await
+        .unwrap();
+    replacement
+        .claim_live("direct-replacement", "http")
+        .await
+        .unwrap();
+    let partitions = [delivery.shard];
+    assert!(
+        replacement
+            .pull_claimed("direct-replacement", &partitions, "http", 1)
+            .await
+            .unwrap()
+            .items
+            .is_empty()
+    );
+
+    let client = tikv_client::TransactionClient::new(vec![pd]).await.unwrap();
+    let mut txn = client.begin_optimistic().await.unwrap();
+    let lease_key = format!("c4/w/{:010}/{}", delivery.shard, delivery.id);
+    let mut lease: serde_json::Value =
+        serde_json::from_slice(&txn.get(lease_key.clone()).await.unwrap().unwrap()).unwrap();
+    lease["at_ms"] = serde_json::json!(0);
+    txn.put(lease_key, serde_json::to_vec(&lease).unwrap())
+        .await
+        .unwrap();
+    let rate_key = format!("c4/rate/{host}");
+    txn.delete(rate_key).await.unwrap();
+    txn.commit().await.unwrap();
+
+    let replacement_delivery = replacement
+        .pull_claimed("direct-replacement", &partitions, "http", 1)
+        .await
+        .unwrap()
+        .items
+        .pop()
+        .expect("expired direct lease is recoverable");
+    assert_eq!(replacement_delivery.id, delivery.id);
+    assert_eq!(replacement_delivery.redelivered, 1);
+    assert_ne!(replacement_delivery.lease_token, delivery.lease_token);
+    assert!(store.ack_item(&delivery).await.is_err());
+    assert!(
+        with_item_lease(
+            delivery.clone(),
+            store.append_event(&delivery.crawl_id, "stale", &serde_json::json!({}),)
+        )
+        .await
+        .is_err()
+    );
+    replacement.ack_item(&replacement_delivery).await.unwrap();
+    replacement
+        .leave_lane("direct-replacement", "http")
+        .await
+        .unwrap();
+    store.delete_crawl(&delivery.crawl_id).await.unwrap();
+}
