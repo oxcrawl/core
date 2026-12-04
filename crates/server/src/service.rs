@@ -1731,7 +1731,18 @@ impl CrawlService {
             }
         }
         // Wait for in-flight pages. Anything left is re-leased once its lease expires.
-        let _ = tokio::time::timeout(DRAIN_GRACE, slots.acquire_many(capacity as u32)).await;
+        if let Ok(Ok(_drained)) =
+            tokio::time::timeout(DRAIN_GRACE, slots.acquire_many(capacity as u32)).await
+        {
+            let handoff = tokio::time::timeout(
+                Duration::from_secs(1),
+                self.frontier.leave_lane(&replica, lane),
+            )
+            .await;
+            if !matches!(handoff, Ok(Ok(()))) {
+                tracing::warn!(lane, "frontier handoff incomplete; claims expire normally");
+            }
+        }
     }
 
     /// Fetches one batch from the claimed partitions. Returns false when they are empty.

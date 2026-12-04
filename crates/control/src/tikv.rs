@@ -2007,6 +2007,26 @@ impl Frontier for TikvStore {
         })
     }
 
+    async fn leave_lane(&self, replica: &str, lane: &str) -> Result<(), ControlError> {
+        state_txn!(self, txn, false, {
+            for pair in scan_prefix(&mut txn, &format!("c4/claim/{lane}/"), partitions()).await? {
+                if serde_json::from_slice::<PartitionClaim>(pair.value())
+                    .is_ok_and(|claim| claim.replica == replica)
+                {
+                    txn.delete(pair.key().clone()).await.map_err(txn_error)?;
+                }
+            }
+            txn.delete(live_key(lane, replica)).await.map_err(txn_error)?;
+            let wake = wake_key(lane);
+            let previous = txn_get(&mut txn, &wake).await?
+                .and_then(|bytes| serde_json::from_slice::<u64>(&bytes).ok())
+                .unwrap_or_default();
+            let epoch = unix_ms().max(previous.saturating_add(1));
+            txn_put(&mut txn, &wake, &epoch.to_string().into_bytes()).await?;
+            Ok(())
+        })
+    }
+
     async fn owns_partition(
         &self,
         replica: &str,
