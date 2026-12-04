@@ -35,6 +35,8 @@ use xxhash_rust::xxh3::xxh3_64;
 const PULL_FANOUT: usize = 16;
 /// A recently queued partition is a hint. Continue sweeping the normal
 /// queue regularly so old producers and expired leases still make progress.
+const HTTP_QUEUE_HINT_PREFIX: &str = "c4/queue-hint/http/";
+const HTTP_QUEUE_HINT_REFRESH_MS: u64 = 100;
 const BROWSER_QUEUE_HINT_PREFIX: &str = "c4/queue-hint/browser/";
 const BROWSER_QUEUE_HINT_AGE_MS: u64 = 10_000;
 const BROWSER_RECOVERY_INTERVAL_MS: u64 = 2_000;
@@ -113,6 +115,8 @@ pub struct TikvStore {
     rps_milli: i64,
     /// Rotates where `pull` starts so a busy low partition cannot starve the rest.
     pull_cursor: AtomicUsize,
+    http_hint_cursor: AtomicUsize,
+    http_recovery_at_ms: AtomicU64,
     browser_hint_cursor: AtomicUsize,
     browser_recovery_at_ms: AtomicU64,
     /// Last lease examined by lane and partition. Recovery scans resume after this key.
@@ -233,6 +237,8 @@ impl TikvStore {
             contract,
             rps_milli: rps_milli_from_env(),
             pull_cursor: AtomicUsize::new(0),
+            http_hint_cursor: AtomicUsize::new(0),
+            http_recovery_at_ms: AtomicU64::new(unix_ms()),
             browser_hint_cursor: AtomicUsize::new(0),
             browser_recovery_at_ms: AtomicU64::new(unix_ms()),
             lease_scan_cursors: (0..partitions())
@@ -1887,13 +1893,26 @@ impl Frontier for TikvStore {
         if partitions.is_empty() {
             return Ok(FrontierPull::default());
         }
-        let use_browser_hints = lane == "browser" && partitions.len() > PULL_FANOUT;
-        if use_browser_hints {
+        let hints = match lane {
+            "http" => Some((
+                HTTP_QUEUE_HINT_PREFIX,
+                &self.http_hint_cursor,
+                &self.http_recovery_at_ms,
+            )),
+            "browser" => Some((
+                BROWSER_QUEUE_HINT_PREFIX,
+                &self.browser_hint_cursor,
+                &self.browser_recovery_at_ms,
+            )),
+            _ => None,
+        }
+        .filter(|_| partitions.len() > PULL_FANOUT);
+        if let Some((prefix, cursor, recovery)) = hints {
             let now = unix_ms();
-            let last_recovery = self.browser_recovery_at_ms.load(Ordering::Relaxed);
+            let last_recovery = recovery.load(Ordering::Relaxed);
             let recovery_due_at = last_recovery.saturating_add(BROWSER_RECOVERY_INTERVAL_MS);
             if now < recovery_due_at {
-                match self.browser_queued_partitions(partitions).await {
+                match self.hinted_partitions(partitions, prefix, cursor).await {
                     Ok(hinted) => {
                         let wave_len = hinted.len().min(PULL_FANOUT).min(limit);
                         let mut batch = if wave_len == 0 {
@@ -1901,6 +1920,13 @@ impl Frontier for TikvStore {
                         } else {
                             self.pull_wave(&hinted[..wave_len], lane, limit).await?
                         };
+                        // Old HTTP writers may omit hints. Empty or stale hints
+                        // must not delay those items during a mixed deployment.
+                        if lane == "http" && batch.items.is_empty() {
+                            let full = self.scan_frontier(partitions, lane, limit).await?;
+                            recovery.store(unix_ms(), Ordering::Relaxed);
+                            return Ok(full);
+                        }
                         let mut retry = recovery_due_at;
                         if wave_len < hinted.len() {
                             retry = retry.min(now.saturating_add(BROWSER_HINT_RECHECK_MS));
@@ -1908,14 +1934,13 @@ impl Frontier for TikvStore {
                         batch.retry_at_ms = Some(retry.min(batch.retry_at_ms.unwrap_or(u64::MAX)));
                         return Ok(batch);
                     }
-                    Err(error) => tracing::debug!(%error, "browser queue hint lookup failed"),
+                    Err(error) => tracing::debug!(%error, lane, "queue hint lookup failed"),
                 }
             }
         }
         let batch = self.scan_frontier(partitions, lane, limit).await?;
-        if use_browser_hints {
-            self.browser_recovery_at_ms
-                .store(unix_ms(), Ordering::Relaxed);
+        if let Some((_, _, recovery)) = hints {
+            recovery.store(unix_ms(), Ordering::Relaxed);
         }
         Ok(batch)
     }
@@ -2485,10 +2510,15 @@ impl TikvStore {
 }
 
 impl TikvStore {
-    async fn browser_queued_partitions(&self, owned: &[u32]) -> Result<Vec<u32>, ControlError> {
+    async fn hinted_partitions(
+        &self,
+        owned: &[u32],
+        prefix: &str,
+        cursor: &AtomicUsize,
+    ) -> Result<Vec<u32>, ControlError> {
         let after = unix_ms().saturating_sub(BROWSER_QUEUE_HINT_AGE_MS);
         let recent = state_txn!(self, txn, false, {
-            let pairs = scan_prefix(&mut txn, BROWSER_QUEUE_HINT_PREFIX, partitions()).await?;
+            let pairs = scan_prefix(&mut txn, prefix, partitions()).await?;
             Ok(pairs
                 .into_iter()
                 .filter_map(|pair| {
@@ -2497,7 +2527,7 @@ impl TikvStore {
                         return None;
                     }
                     key_text(pair.key())
-                        .strip_prefix(BROWSER_QUEUE_HINT_PREFIX)?
+                        .strip_prefix(prefix)?
                         .parse::<u32>()
                         .ok()
                 })
@@ -2509,7 +2539,7 @@ impl TikvStore {
             .filter(|partition| recent.contains(partition))
             .collect();
         if !hinted.is_empty() {
-            let start = self.browser_hint_cursor.fetch_add(1, Ordering::Relaxed) % hinted.len();
+            let start = cursor.fetch_add(1, Ordering::Relaxed) % hinted.len();
             hinted.rotate_left(start);
         }
         Ok(hinted)
@@ -2972,13 +3002,25 @@ async fn put_queued_item(txn: &mut Transaction, item: &FrontierItem) -> Result<(
     let bytes = serde_json::to_vec(item).map_err(|err| ControlError::msg(err.to_string()))?;
     let key = queue_key(item);
     txn_put(txn, &key, &bytes).await?;
-    if item_lane(item) == "browser" {
-        txn_put(
-            txn,
-            &format!("{BROWSER_QUEUE_HINT_PREFIX}{:010}", item.shard),
-            &unix_ms().to_be_bytes(),
-        )
-        .await?;
+    let hint = match item_lane(item) {
+        "http" => Some(HTTP_QUEUE_HINT_PREFIX),
+        "browser" => Some(BROWSER_QUEUE_HINT_PREFIX),
+        _ => None,
+    };
+    if let Some(prefix) = hint {
+        let hint_key = format!("{prefix}{:010}", item.shard);
+        let now = unix_ms();
+        let fresh_http_hint = prefix == HTTP_QUEUE_HINT_PREFIX
+            && txn_get(txn, &hint_key)
+                .await?
+                .and_then(|bytes| <[u8; 8]>::try_from(bytes).ok())
+                .is_some_and(|bytes| {
+                    now.saturating_sub(u64::from_be_bytes(bytes)) < HTTP_QUEUE_HINT_REFRESH_MS
+                });
+        // Coalesce writes to a busy partition's shared hint key.
+        if !fresh_http_hint {
+            txn_put(txn, &hint_key, &now.to_be_bytes()).await?;
+        }
     }
     put_frontier_ref(
         txn,
@@ -4187,6 +4229,46 @@ async fn gc_public_origins(txn: &mut Transaction, now: u64) -> Result<(), Contro
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires disposable loopback TiKV; OXCRAWL_TEST_TIKV_PD"]
+    async fn http_hints_prioritize_recent_work_and_recover_unhinted_items() -> Result<(), ControlError> {
+        let pd = std::env::var("OXCRAWL_TEST_TIKV_PD").expect("isolated TiKV fixture");
+        let store = TikvStore::connect(&pd).await.unwrap();
+        let owned: Vec<_> = (0..partitions()).collect();
+        for use_hint in [true, false] {
+            let host = format!("{}.example", uuid::Uuid::new_v4());
+            let mut item = queued(&host, &uuid::Uuid::new_v4().to_string());
+            item.crawl_id.clone_from(&item.id);
+            item.shard = *owned.last().unwrap();
+            store.enqueue(item.clone()).await.unwrap();
+            if !use_hint {
+                let key = format!("{HTTP_QUEUE_HINT_PREFIX}{:010}", item.shard);
+                state_txn!(&store, txn, {
+                    txn.delete(key.clone()).await.map_err(txn_error)
+                })
+                .unwrap();
+            }
+            store
+                .http_recovery_at_ms
+                .store(unix_ms(), Ordering::Relaxed);
+            let mut result = store
+                .pull_with_retry(&owned, "http", 1)
+                .await
+                .unwrap()
+                .items;
+            assert_eq!(result.len(), 1);
+            let delivery = result.remove(0);
+            assert_eq!(delivery.id, item.id);
+            assert!(!delivery.lease_token.is_empty());
+            assert_eq!(
+                store.pull_cursor.load(Ordering::Relaxed),
+                usize::from(!use_hint)
+            );
+            store.ack_item(&delivery).await.unwrap();
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     #[ignore = "requires isolated local TiKV; uses OXCRAWL_TEST_TIKV_PD"]
