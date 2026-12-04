@@ -1919,6 +1919,21 @@ impl Frontier for TikvStore {
         })
     }
 
+    async fn verify_relay_lease(
+        &self,
+        item: &FrontierItem,
+        send_budget_ms: u64,
+    ) -> Result<(), ControlError> {
+        let key = lease_key(item.shard, &item.id);
+        state_txn!(self, txn, false, {
+            let lease = decode_current_lease(txn_get(&mut txn, &key).await?, item)?;
+            if !lease_matches(&lease, item, unix_ms().saturating_add(send_budget_ms)) {
+                return Err(ControlError::LeaseSuperseded);
+            }
+            Ok(())
+        })
+    }
+
     async fn pull(
         &self,
         partitions: &[u32],

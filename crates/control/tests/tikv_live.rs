@@ -1482,6 +1482,8 @@ async fn regional_wire_budget_shares_burst_cooldown_and_fences_stale_workers() {
         .await
         .unwrap()
         .remove(0);
+    store.verify_relay_lease(&leased, 40).await.unwrap();
+    assert!(store.verify_relay_lease(&leased, u64::MAX).await.is_err());
     assert_eq!(
         with_item_lease(
             leased.clone(),
@@ -1523,6 +1525,7 @@ async fn regional_wire_budget_shares_burst_cooldown_and_fences_stale_workers() {
     );
     let mut stale = leased.clone();
     stale.lease_token = uuid::Uuid::new_v4().to_string();
+    assert!(other.verify_relay_lease(&stale, 40).await.is_err());
     assert!(
         with_item_lease(stale.clone(), other.reserve_origin_budget(&origin, 1000, 0))
             .await
@@ -1534,6 +1537,7 @@ async fn regional_wire_budget_shares_burst_cooldown_and_fences_stale_workers() {
             .is_err()
     );
     store.ack_item(&leased).await.unwrap();
+    assert!(store.verify_relay_lease(&leased, 40).await.is_err());
     store.delete_crawl(&id).await.unwrap();
 }
 

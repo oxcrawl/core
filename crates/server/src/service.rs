@@ -2565,6 +2565,9 @@ impl CrawlService {
         item: &FrontierItem,
         result: &CrawlResult,
     ) {
+        let skipped = |reason| {
+            tracing::info!(crawl_id = %item.crawl_id, reason, "trial result relay skipped");
+        };
         if item.redelivered != 0
             || !result.success
             || result.markdown.raw.is_empty()
@@ -2577,15 +2580,19 @@ impl CrawlService {
                 .as_ref()
                 .is_some_and(|policy| policy.saving_mode == crawl4rs_core::SavingMode::Full)
         {
+            skipped("ineligible_result");
             return;
         }
         let Some(audit) = crawl4rs_core::request_signing::current_request_audit() else {
+            skipped("audit_unavailable");
             return;
         };
         let Ok(Some(billing)) = audit.page_allocation().await else {
+            skipped("billing_unavailable");
             return;
         };
         if billing.crawl_id.as_deref() != Some(item.crawl_id.as_str()) {
+            skipped("billing_mismatch");
             return;
         }
         let mut doc = PageDocument::from_result(result, Vec::new());
@@ -2595,15 +2602,28 @@ impl CrawlService {
         doc.html.clear();
         doc.billing = Some(billing);
         let Ok(body) = serde_json::to_vec(&doc) else {
+            skipped("serialization_failed");
             return;
         };
-        if body.len() > TRIAL_RESULT_BYTES
-            || !matches!(
-                tokio::time::timeout(Duration::from_millis(40), self.frontier.renew(item)).await,
-                Ok(Ok(())),
-            )
-        {
+        if body.len() > TRIAL_RESULT_BYTES {
+            skipped("body_limit");
             return;
+        }
+        match tokio::time::timeout(
+            Duration::from_millis(40),
+            self.frontier.verify_relay_lease(item, 40),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => {
+                skipped("lease_unavailable");
+                return;
+            }
+            Err(_) => {
+                skipped("lease_check_timeout");
+                return;
+            }
         }
         let accepted = peers
             .post(
