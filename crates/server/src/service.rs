@@ -2511,22 +2511,31 @@ impl CrawlService {
                 elapsed_ms = started.elapsed().as_millis() as u64, "page artifact writes latency");
             stored
         };
-        let (stored, billing) =
-            tokio::join!(upload, self.publication_billing(crawl_id, Some(item_id)));
+        let mut document = PageDocument::from_result(result, Vec::new());
+        // The raw HTML is already part of store_artifacts. Offload the remaining
+        // bodies concurrently without creating a second raw HTML upload.
+        if !result.html.is_empty() {
+            document.raw_html.clear();
+        }
+        let (stored, billing, bodies) = tokio::join!(
+            upload,
+            self.publication_billing(crawl_id, Some(item_id)),
+            self.offload_for_publication(crawl_id, &item.tenant, Some(item_id), &mut document),
+        );
         let artifacts = stored.inspect_err(|_| {
             tracing::warn!(%crawl_id, %item_id, %logical_page_id, lane = %item.lane,
                 event = "artifact_write_failed", stage = "persistence", reason = "artifact_write_failed",
                 outcome = "unknown", "page delivery failed");
         })?;
         let bytes: u64 = artifacts.iter().map(|artifact| artifact.bytes).sum();
-        let mut document = PageDocument::from_result(result, artifacts);
         if let Some(billing) = billing? {
             document.billing = Some(billing);
         }
+        bodies?;
+        document.artifacts.splice(..0, artifacts);
         if self
             .persist_prepared_page(
                 crawl_id,
-                &item.tenant,
                 Some(item_id),
                 document,
                 Some(PageUsage {
@@ -2559,7 +2568,10 @@ impl CrawlService {
         if let Some(billing) = self.publication_billing(crawl_id, item_id).await? {
             document.billing = Some(billing);
         }
-        self.persist_prepared_page(crawl_id, tenant, item_id, document, usage).await
+        self.offload_for_publication(crawl_id, tenant, item_id, &mut document)
+            .await?;
+        self.persist_prepared_page(crawl_id, item_id, document, usage)
+            .await
     }
 
     async fn publication_billing(
@@ -2594,16 +2606,11 @@ impl CrawlService {
     async fn persist_prepared_page(
         &self,
         crawl_id: &str,
-        tenant: &str,
         item_id: Option<&str>,
         mut document: PageDocument,
         usage: Option<PageUsage>,
     ) -> Result<bool, String> {
         let has_markdown = !document.markdown.trim().is_empty();
-        self.offload_page_bodies(tenant, &mut document).await.inspect_err(|_| {
-            tracing::warn!(%crawl_id, item_id, event = "body_write_failed",
-                stage = "persistence", reason = "artifact_write_failed", outcome = "unknown", "page delivery failed");
-        })?;
         if !document.card.success {
             document.request_id = Some(crawl_id.to_owned());
         }
@@ -2687,6 +2694,19 @@ impl CrawlService {
         )
         .await;
         Ok(true)
+    }
+
+    async fn offload_for_publication(
+        &self,
+        crawl_id: &str,
+        tenant: &str,
+        item_id: Option<&str>,
+        document: &mut PageDocument,
+    ) -> Result<(), String> {
+        self.offload_page_bodies(tenant, document).await.inspect_err(|_| {
+            tracing::warn!(%crawl_id, item_id, event = "body_write_failed",
+                stage = "persistence", reason = "artifact_write_failed", outcome = "unknown", "page delivery failed");
+        })
     }
 
     async fn offload_page_bodies(
@@ -4921,6 +4941,40 @@ mod tests {
         body["markdown"] = json!("inline");
         service.hydrate_page_body(&mut body, true).await;
         assert_eq!(body["markdown"], "inline");
+    }
+
+    #[tokio::test]
+    async fn queued_publication_preserves_one_reference_per_body() {
+        let blobs = Arc::new(DelayedBlobs::default());
+        let service = object_service(blobs.clone()).await;
+        let id = crawl4rs_control::regional_crawl_id();
+        service.jobs.insert(&CrawlHeader {
+            id: id.clone(),
+            tenant: "tenant".into(),
+            status: "running".into(),
+            idempotency_key: None,
+            webhook_url: None,
+            payload_json: "{}".into(),
+            created_at: 0,
+            webhook_result: None,
+        }).await.unwrap();
+        let url = "https://example.com/";
+        let item = service.seed_items(&id, "tenant", &[url.to_owned()], "http", 0).remove(0);
+        let mut result = CrawlResult::failure(url, "fixture");
+        result.include_raw_html = true;
+        result.html = "raw body".into();
+        result.cleaned_html = "clean body".into();
+        result.markdown.raw = "markdown body".into();
+
+        service.record_page(&item, false, false, &result).await.unwrap();
+
+        let published = service.wait_page(&id, Duration::from_secs(1), true).await.unwrap();
+        let kinds: Vec<_> = published.artifacts.iter().map(|artifact| artifact.kind.as_str()).collect();
+        assert_eq!(kinds, ["html", "markdown", "cleaned"]);
+        assert_eq!(blobs.completed.load(Ordering::Relaxed), 3);
+        assert_eq!(published.raw_html, result.html);
+        assert_eq!(published.html, result.cleaned_html);
+        assert_eq!(published.markdown, result.markdown.raw);
     }
 
     #[tokio::test]
