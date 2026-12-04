@@ -845,10 +845,11 @@ impl CrawlService {
             let include_html = cfg.include_raw_html;
             let timeout = Duration::from_millis(cfg.page_timeout_ms.saturating_add(15_000));
             let urls = vec![url.to_string()];
-            let admitted = if self.trial_wake.is_some() && !self.approved_source_mode() {
-                // The request is already waiting for its page. Wake the fetchers
-                // after durable admission, even when no direct result relay is used.
-                self.admit_trial_diagnosed(tenant, urls, cfg, None, false, None)
+            let active_wake = self.trial_wake.is_some() && !self.approved_source_mode();
+            let watch_commit =
+                active_wake && cfg.billing.is_some() && cfg.change.is_none() && !include_html;
+            let admitted = if active_wake {
+                self.admit_trial_diagnosed(tenant, urls, cfg, None, watch_commit, None)
                     .await?
             } else {
                 self.admit_diagnosed(tenant, urls, cfg, None, None).await?
@@ -860,7 +861,9 @@ impl CrawlService {
             };
             let admit_ms = started.elapsed().as_millis() as u64;
             let waiting = Instant::now();
-            let outcome = self.wait_page(&crawl_id, timeout, include_html).await;
+            let (outcome, _) = self
+                .wait_page_with_notification(&crawl_id, timeout, include_html, watch_commit, false)
+                .await;
             tracing::info!(%crawl_id, admit_ms,
                 wait_ms = waiting.elapsed().as_millis() as u64,
                 total_ms = started.elapsed().as_millis() as u64,
@@ -2445,6 +2448,34 @@ impl CrawlService {
                 }
             })
             .collect()
+    }
+
+    pub(crate) async fn wait_page_with_notification(
+        &self,
+        crawl_id: &str,
+        timeout: Duration,
+        include_html: bool,
+        watch_commit: bool,
+        allow_early: bool,
+    ) -> (Result<PageDocument, RequestFailure>, bool) {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let durable = self.wait_page(crawl_id, timeout, include_html);
+        tokio::pin!(durable);
+        if let Some(mut waiter) = watch_commit.then(|| self.wait_trial_result(crawl_id)).flatten() {
+            tokio::select! {
+                outcome = &mut durable => (outcome, false),
+                signal = &mut waiter.receiver => match signal {
+                    Ok(TrialResult::Early(document)) if allow_early => (Ok(document), true),
+                    Ok(TrialResult::Committed) => {
+                        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                        (self.wait_page(crawl_id, remaining, include_html).await, false)
+                    }
+                    _ => (durable.await, false),
+                },
+            }
+        } else {
+            (durable.await, false)
+        }
     }
 
     pub(crate) async fn wait_page(
