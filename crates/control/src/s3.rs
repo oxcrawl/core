@@ -5,9 +5,13 @@ use bytes::Bytes;
 use futures_util::{StreamExt, TryStreamExt};
 use object_store::aws::AmazonS3Builder;
 use object_store::aws::AmazonS3ConfigKey;
+use object_store::client::{
+    HttpClient, HttpConnector, HttpError, HttpRequest, HttpResponse, HttpService, ReqwestConnector,
+};
 use object_store::path::Path;
-use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload};
+use object_store::{ClientOptions, ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload};
 use std::sync::Arc;
+use std::time::Instant;
 
 pub struct S3Blob {
     store: Arc<dyn ObjectStore>,
@@ -16,10 +20,22 @@ pub struct S3Blob {
 impl S3Blob {
     pub fn from_env(bucket: &str) -> Result<Self, ControlError> {
         let region = Self::configured_region().unwrap_or_else(|_| "us-east-1".to_string());
-        Self::build(bucket, &region)
+        Self::build(bucket, &region, None)
     }
 
     pub fn from_regional_env(bucket: &str, region: &str) -> Result<Self, ControlError> {
+        Self::build_regional(bucket, region, None)
+    }
+
+    pub fn from_regional_audit_env(bucket: &str, region: &str) -> Result<Self, ControlError> {
+        Self::build_regional(bucket, region, Some(AuditHttpConnector))
+    }
+
+    fn build_regional(
+        bucket: &str,
+        region: &str,
+        connector: Option<AuditHttpConnector>,
+    ) -> Result<Self, ControlError> {
         let configured = Self::configured_region()
             .map_err(|_| ControlError::msg("regional storage requires OXCRAWL_S3_REGION"))?;
         if configured != region || bucket.trim().is_empty() {
@@ -27,14 +43,18 @@ impl S3Blob {
                 "regional storage bucket or region mismatch",
             ));
         }
-        Self::build(bucket, region)
+        Self::build(bucket, region, connector)
     }
 
     fn configured_region() -> Result<String, std::env::VarError> {
         std::env::var("OXCRAWL_S3_REGION").or_else(|_| std::env::var("CRAWL4RS_S3_REGION"))
     }
 
-    fn build(bucket: &str, region: &str) -> Result<Self, ControlError> {
+    fn build(
+        bucket: &str,
+        region: &str,
+        connector: Option<AuditHttpConnector>,
+    ) -> Result<Self, ControlError> {
         let mut builder = AmazonS3Builder::from_env()
             .with_bucket_name(bucket)
             .with_region(region)
@@ -49,12 +69,55 @@ impl S3Blob {
                 .with_endpoint(endpoint)
                 .with_allow_http(loopback_fixture);
         }
+        if let Some(connector) = connector {
+            builder = builder.with_http_connector(connector);
+        }
         let store = builder
             .build()
             .map_err(|err| ControlError::msg(err.to_string()))?;
         Ok(Self {
             store: Arc::new(store),
         })
+    }
+}
+
+#[derive(Debug)]
+struct AuditHttpConnector;
+
+impl HttpConnector for AuditHttpConnector {
+    fn connect(&self, options: &ClientOptions) -> object_store::Result<HttpClient> {
+        let client = ReqwestConnector::default().connect(options)?;
+        Ok(HttpClient::new(AuditHttpService(client)))
+    }
+}
+
+#[derive(Debug)]
+struct AuditHttpService(HttpClient);
+
+#[async_trait]
+impl HttpService for AuditHttpService {
+    async fn call(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
+        let operation = match request.uri().path() {
+            "/latest/api/token" => "metadata_token",
+            path if path.starts_with("/latest/meta-data/") => "metadata_credentials",
+            path if path.contains("/request-audit-v1/") => "audit_object",
+            _ => "other",
+        };
+        let method = request.method().clone();
+        let started = Instant::now();
+        let result = self.0.execute(request).await;
+        let elapsed_us = started.elapsed().as_micros() as u64;
+        match &result {
+            Ok(response) => tracing::info!(
+                %method, operation, status = response.status().as_u16(), elapsed_us,
+                "audit storage HTTP attempt"
+            ),
+            Err(error) => tracing::info!(
+                %method, operation, error_kind = ?error.kind(), elapsed_us,
+                "audit storage HTTP attempt"
+            ),
+        }
+        result
     }
 }
 

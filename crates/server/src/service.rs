@@ -4187,9 +4187,17 @@ impl crawl4rs_core::request_signing::RequestAudit for ExecutionRequestAudit {
         .await
         .map_err(|_| crawl4rs_core::CrawlError::fetch("request audit lease validation failed"))?;
         let fenced = Instant::now();
-        self.blobs.put(&key, &bytes).await.map_err(|_| {
-            crawl4rs_core::CrawlError::fetch("request audit archive failed; send blocked")
-        })?;
+        self.blobs
+            .put(&key, &bytes)
+            .instrument(tracing::info_span!(
+                "request_audit_archive",
+                crawl_id = %self.item.crawl_id,
+                item_id = %self.item.id,
+            ))
+            .await
+            .map_err(|_| {
+                crawl4rs_core::CrawlError::fetch("request audit archive failed; send blocked")
+            })?;
         let archived = Instant::now();
         let board_note = (
             record.request_id.clone(),
