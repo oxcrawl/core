@@ -812,7 +812,7 @@ async fn prepare_http_signature(
     url: &Url,
     deadline: tokio::time::Instant,
 ) -> Result<FetchRequest, CrawlError> {
-    const RETRY_DELAY: Duration = Duration::from_secs(1);
+    const RETRY_DELAY: Duration = Duration::from_millis(250);
     let mut retry = false;
     loop {
         request.approval_remaining()?;
@@ -3591,9 +3591,9 @@ mod signer_retry_tests {
             ..Default::default()
         };
         for (failures, timeout, attempts, success) in [
-            (1, Duration::from_secs(5), 2, true),
+            (1, Duration::from_millis(750), 2, true),
             (2, Duration::from_secs(5), 2, false),
-            (1, Duration::from_millis(500), 1, false),
+            (1, Duration::from_millis(200), 1, false),
         ] {
             let signer = Arc::new(Signer {
                 key: Arc::new(
