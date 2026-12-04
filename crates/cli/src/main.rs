@@ -326,7 +326,7 @@ async fn main() {
     }
     let request_archive = match env("REQUEST_AUDIT_BUCKET") {
         Ok(bucket) => Some(Arc::new(
-            crawl4rs_control::S3Blob::from_regional_env(&bucket, &region)
+            crawl4rs_control::S3Blob::from_regional_audit_env(&bucket, &region)
                 .expect("regional request audit archive"),
         ) as Arc<dyn crawl4rs_control::BlobStore>),
         Err(_) if crawler.signing_key_document().is_some() => {
