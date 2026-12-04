@@ -113,7 +113,7 @@ pub struct TikvStore {
     client: TransactionClient,
     contract: Option<crate::ClusterContract>,
     rps_milli: i64,
-    frontier_rate_override: Option<FrontierRateOverride>,
+    benchmark_rate_override: Option<BenchmarkRateOverride>,
     /// Rotates where `pull` starts so a busy low partition cannot starve the rest.
     pull_cursor: AtomicUsize,
     http_hint_cursor: AtomicUsize,
@@ -237,7 +237,7 @@ impl TikvStore {
             client,
             contract,
             rps_milli: rps_milli_from_env(),
-            frontier_rate_override: FrontierRateOverride::from_env(),
+            benchmark_rate_override: BenchmarkRateOverride::from_env(),
             pull_cursor: AtomicUsize::new(0),
             http_hint_cursor: AtomicUsize::new(0),
             http_recovery_at_ms: AtomicU64::new(unix_ms()),
@@ -300,6 +300,10 @@ impl TikvStore {
         {
             return Err(ControlError::msg("invalid budget origin"));
         }
+        let override_host = self.benchmark_rate_override.as_ref().and_then(|rate_override| {
+            let parsed = url::Url::parse(origin).ok()?;
+            (parsed.host_str() == Some(rate_override.host.as_str())).then_some(rate_override)
+        });
         let key = format!("c4/origin-budget-v1/{origin}");
         state_txn!(self, txn, false, {
             if let Some(item) = item {
@@ -324,14 +328,14 @@ impl TikvStore {
                 .map(|bytes| serde_json::from_slice::<crawl4rs_core::OriginBudgetState>(&bytes))
                 .transpose()
                 .map_err(|e| ControlError::msg(e.to_string()))?;
-            let (next, wait) = crawl4rs_core::OriginBudgetState::reserve_with_probe(
-                prior,
-                unix_ms(),
-                rps_milli,
-                min_spacing_ms,
-                probe,
-            )
-            .map_err(ControlError::msg)?;
+            let now = unix_ms();
+            let reserve = if override_host.is_some_and(|rate_override| now < rate_override.until_ms) {
+                crawl4rs_core::OriginBudgetState::reserve_without_token_limit
+            } else {
+                crawl4rs_core::OriginBudgetState::reserve_with_probe
+            };
+            let (next, wait) = reserve(prior, now, rps_milli, min_spacing_ms, probe)
+                .map_err(ControlError::msg)?;
             if wait == 0 {
                 // A grant changes the shared bucket and must join the lease's
                 // write conflict set. Merely reading the wait time need not.
@@ -440,14 +444,14 @@ async fn retire_lease(txn: &mut Transaction, item: &FrontierItem) -> Result<(), 
     Ok(())
 }
 
-struct FrontierRateOverride {
+struct BenchmarkRateOverride {
     host: String,
     until_ms: u64,
 }
 
-impl FrontierRateOverride {
+impl BenchmarkRateOverride {
     fn from_env() -> Option<Self> {
-        let configured = std::env::var("OXCRAWL_FRONTIER_RATE_OVERRIDE").ok()?;
+        let configured = std::env::var("OXCRAWL_BENCHMARK_RATE_OVERRIDE").ok()?;
         let (host, until) = configured.split_once(',')?;
         let until_ms: u64 = until.parse().ok()?;
         let now = unix_ms();
@@ -2643,7 +2647,7 @@ impl TikvStore {
                     continue;
                 }
                 if !self
-                    .frontier_rate_override
+                    .benchmark_rate_override
                     .as_ref()
                     .is_some_and(|override_| override_.matches(&lease.item.host, now))
                     && !host_allowed(
@@ -2716,7 +2720,7 @@ impl TikvStore {
                             continue;
                         }
                         if !self
-                            .frontier_rate_override
+                            .benchmark_rate_override
                             .as_ref()
                             .is_some_and(|override_| override_.matches(&item.host, now))
                             && !host_allowed(
@@ -4272,7 +4276,7 @@ mod tests {
 
     #[test]
     fn temporary_frontier_override_matches_one_host_until_expiry() {
-        let override_ = FrontierRateOverride {
+        let override_ = BenchmarkRateOverride {
             host: "httpbin.org".to_owned(),
             until_ms: 1_000,
         };
