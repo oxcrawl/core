@@ -1366,16 +1366,52 @@ impl JobStore for TikvStore {
         } else {
             None
         };
-        state_txn!(self, txn, {
-            let row = lock_crawl_for_result_write(&mut txn, &crawl_id).await?;
-            if kind == "request_authorizing" || kind == "request_authorized" {
+        let audit_event = matches!(kind.as_str(), "request_authorizing" | "request_authorized");
+        let active_item = crate::lease::active_item();
+        let header_key = Key::from(format!("c4/c/{crawl_id}"));
+        let anchor_key = Key::from(AUDIT_ANCHOR_STATE.to_owned());
+        let counter_key = event_seq_key(&crawl_id);
+        let event_counter_key = Key::from(counter_key.clone());
+        let execution_key = active_item.as_ref().map(|item| Key::from(lease_key(item.shard, &item.id)));
+        state_txn!(self, txn, false, {
+            let (row, audit_counter, anchor) = if audit_event {
+                let keys = [header_key.clone(), anchor_key.clone(), event_counter_key.clone()]
+                    .into_iter()
+                    .chain(execution_key.iter().cloned());
+                // Optimistic locks preserve the crawl and lease fences. The
+                // global anchor stays a snapshot read to avoid cross-crawl contention.
+                txn.lock_keys(std::iter::once(header_key.clone()).chain(execution_key.iter().cloned()))
+                    .await
+                    .map_err(txn_read_error)?;
+                let mut values: HashMap<_, _> = txn
+                    .batch_get(keys)
+                    .await
+                    .map_err(txn_read_error)?
+                    .map(|tikv_client::KvPair(key, value)| (key, value))
+                    .collect();
+                if let (Some(key), Some(item)) = (&execution_key, &active_item) {
+                    decode_current_lease(values.remove(key), item)?;
+                }
+                let row = decode_crawl_row_for_result(values.remove(&header_key))?;
+                let counter = values.remove(&event_counter_key).map_or(
+                    row.event_seq,
+                    |bytes| serde_json::from_slice::<i64>(&bytes).unwrap_or(0),
+                );
+                (row, Some(counter), values.remove(&anchor_key))
+            } else {
+                if let Some(item) = &active_item {
+                    check_item_lease(&mut txn, item).await?;
+                }
+                (lock_crawl_for_result_write(&mut txn, &crawl_id).await?, None, None)
+            };
+            if audit_event {
                 // The crawl row is already in the optimistic conflict set.
                 if billing_budget(&row.payload_json)?.is_some_and(|budget| budget.credit_contract.is_some())
                     && row.status != "running"
                 {
                     return Err(ControlError::msg("credit execution is terminal"));
                 }
-                if let Some(bytes) = txn_get(&mut txn, AUDIT_ANCHOR_STATE).await? {
+                if let Some(bytes) = anchor {
                     let state: AuditAnchorState = serde_json::from_slice(&bytes)
                         .map_err(|_| ControlError::msg("invalid audit checkpoint"))?;
                     if stored["created"].as_u64().unwrap_or(0) / 60 < state.claim.cursor.minute {
@@ -1418,7 +1454,13 @@ impl JobStore for TikvStore {
                     .await?;
                 }
             }
-            let seq = bump_seq(&mut txn, &event_seq_key(&crawl_id), |row| row.event_seq).await?;
+            let seq = if let Some(counter) = audit_counter {
+                let seq = counter + 1;
+                put_seq(&mut txn, &counter_key, seq).await?;
+                seq
+            } else {
+                bump_seq(&mut txn, &counter_key, |row| row.event_seq).await?
+            };
             txn_put(&mut txn, &event_key(&crawl_id, seq), json.as_bytes()).await?;
             if let Some(expires) = stored["expires_at"].as_u64() {
                 let marker = audit_event_expiry_key(expires, &crawl_id, seq);
@@ -2639,8 +2681,12 @@ async fn lock_crawl_for_result_write(
     let bytes = txn
         .get_for_update(format!("c4/c/{id}"))
         .await
-        .map_err(txn_error)?
-        .ok_or_else(|| ControlError::msg("missing crawl"))?;
+        .map_err(txn_error)?;
+    decode_crawl_row_for_result(bytes)
+}
+
+fn decode_crawl_row_for_result(bytes: Option<Vec<u8>>) -> Result<CrawlRow, ControlError> {
+    let bytes = bytes.ok_or_else(|| ControlError::msg("missing crawl"))?;
     let row: CrawlRow =
         serde_json::from_slice(&bytes).map_err(|err| ControlError::msg(err.to_string()))?;
     if row.status == "purging" {
