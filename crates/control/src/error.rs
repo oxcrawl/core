@@ -44,6 +44,7 @@ impl ControlError {
         match self {
             Self::LeaseMissing => "lease_missing",
             Self::LeaseSuperseded => "lease_superseded",
+            Self::SigningBillingRejected => "signing_billing_rejected",
             #[cfg(feature = "tikv")]
             Self::TiKvRetryableConflict => "tikv_conflict",
             #[cfg(feature = "tikv")]
