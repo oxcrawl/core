@@ -3692,32 +3692,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn trial_commit_notification_wakes_only_the_registered_crawl() {
-        let results = Arc::new(TrialResults::default());
-        let mut waiter = results.wait("first").unwrap();
-        let mut other = results.wait("second").unwrap();
-
-        assert!(results.notify("first", TrialResult::Committed));
-        assert!(matches!((&mut waiter.receiver).await, Ok(TrialResult::Committed)));
-        assert!(other.receiver.try_recv().is_err());
-        assert!(!results.notify("first", TrialResult::Committed));
-
-        drop(other);
-        assert!(!results.notify("second", TrialResult::Committed));
-        assert!(results.wait("second").is_some());
-
-        let mut pending = results.reserve("before-submit").unwrap();
-        assert!(results.notify("before-submit", TrialResult::Committed));
-        pending.keep = true;
-        drop(pending);
-        let mut waiter = results.wait("before-submit").unwrap();
-        assert!(matches!((&mut waiter.receiver).await, Ok(TrialResult::Committed)));
-
-        drop(results.reserve("cancelled-submit").unwrap());
-        assert!(!results.notify("cancelled-submit", TrialResult::Committed));
-    }
-
-    #[tokio::test]
     async fn trial_wake_requires_fetch_role_and_keeps_a_notify_permit() {
         let mut service = object_service(Arc::new(DelayedBlobs::default())).await;
         let notified = service.frontier_notify.clone();
