@@ -154,6 +154,43 @@ struct FrontierRef {
     ack: Option<String>,
 }
 
+fn check_signing_billing(
+    row: &CrawlRow,
+    item: &FrontierItem,
+    record: &crawl4rs_core::request_signing::RequestAuthorization,
+    allocation: Option<Vec<u8>>,
+) -> Result<(), ControlError> {
+    match (billing_budget(&row.payload_json)?, &record.billing) {
+        (None, None) => Ok(()), // v1 is identity evidence only; never payable.
+        (Some(budget), Some(auth)) => {
+            if budget.credit_contract.is_some() && row.status != "running" {
+                return Err(ControlError::msg("credit execution is terminal"));
+            }
+            let id = logical_page_id(item);
+            if auth.page.page_id != id {
+                return Err(ControlError::msg("untrusted billing authorization"));
+            }
+            let raw = allocation
+                .ok_or_else(|| ControlError::msg("page billing not allocated"))?;
+            let page: crawl4rs_core::publisher_billing::PageBilling =
+                serde_json::from_slice(&raw)
+                    .map_err(|_| ControlError::msg("invalid page billing"))?;
+            let expected = budget
+                .authorize(&page, &record.origin, auth.resource)
+                .map_err(|e| ControlError::msg(e.to_string()))?;
+            if crawl4rs_core::request_signing::encode_billing(&expected)
+                .map_err(|e| ControlError::msg(e.to_string()))?
+                != crawl4rs_core::request_signing::encode_billing(auth)
+                    .map_err(|e| ControlError::msg(e.to_string()))?
+            {
+                return Err(ControlError::msg("untrusted billing authorization"));
+            }
+            Ok(())
+        }
+        _ => Err(ControlError::msg("missing or unexpected billing context")),
+    }
+}
+
 impl TikvStore {
     pub async fn connect(pd: &str) -> Result<Self, ControlError> {
         Self::connect_configured(pd, crate::ClusterContract::from_env()?).await
@@ -208,6 +245,103 @@ impl TikvStore {
         store.register_contract().await?;
         Ok(store)
     }
+    async fn reserve_signing(
+        &self,
+        request_id: &str,
+        created: u64,
+        workspace_rps: u32,
+        record: Option<&crawl4rs_core::request_signing::RequestAuthorization>,
+    ) -> Result<(), ControlError> {
+        let item = crate::lease::active_item()
+            .ok_or_else(|| ControlError::msg("signing requires a delivery lease"))?;
+        if request_id.len() != 64
+            || !request_id
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            || !(1..=128).contains(&workspace_rps)
+        {
+            return Err(ControlError::msg("invalid signing admission"));
+        }
+        let unique = format!("c4/audit/signing-id/{request_id}");
+        let expiry = format!("c4/audit/signing-expiry/{created:020}/{request_id}");
+        let lease_key = Key::from(lease_key(item.shard, &item.id));
+        let crawl_key = Key::from(format!("c4/c/{}", item.crawl_id));
+        let unique_key = Key::from(unique.clone());
+        let allocation_key = record.and_then(|record| record.billing.as_ref())
+            .map(|auth| {
+                if auth.page.page_id.len() > 128 {
+                    return Err(ControlError::SigningBillingRejected);
+                }
+                Ok(Key::from(billing_page_key(&item.crawl_id, &auth.page.page_id)))
+            })
+            .transpose()?;
+        // Read the lease and uniqueness keys together, keeping the optimistic
+        // conflict fences in the transaction that consumes the signing budget.
+        state_txn!(self, txn, false, {
+            let now = unix_ms() / 1000;
+            if created > now.saturating_add(5) || now.saturating_sub(created) > 30 {
+                return Err(ControlError::msg("signing authorization expired in queue"));
+            }
+            let fenced_keys = [lease_key.clone(), crawl_key.clone(), unique_key.clone()];
+            txn.lock_keys(fenced_keys.clone()).await.map_err(txn_read_error)?;
+            let mut snapshot: HashMap<_, _> = txn
+                .batch_get(fenced_keys.into_iter().chain(allocation_key.iter().cloned()))
+                .await
+                .map_err(txn_read_error)?
+                .into_iter()
+                .map(|tikv_client::KvPair(key, value)| (key, value))
+                .collect();
+            let lease = decode_current_lease(snapshot.remove(&lease_key), &item)?;
+            let bytes = snapshot.remove(&crawl_key)
+                .ok_or_else(|| ControlError::msg("missing signing crawl"))?;
+            let row: CrawlRow = serde_json::from_slice(&bytes)
+                .map_err(|error| ControlError::msg(error.to_string()))?;
+            if let Some(record) = record {
+                let allocation = allocation_key.as_ref().and_then(|key| snapshot.remove(key));
+                check_signing_billing(&row, &lease.item, record, allocation)
+                    .map_err(|_| ControlError::SigningBillingRejected)?;
+            }
+            if row.status != "running" {
+                return Err(ControlError::msg("crawl no longer running"));
+            }
+            if snapshot.contains_key(&unique_key) {
+                return Err(ControlError::msg("signing identity already consumed"));
+            }
+            use sha2::{Digest, Sha256};
+            let workspace: String = Sha256::digest(row.tenant.as_bytes())
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            let budget = format!("c4/audit/signing-workspace-budget-v1/{workspace}");
+            let prior = txn
+                .get_for_update(budget.clone())
+                .await
+                .map_err(|_| ControlError::msg("signing budget read failed"))?;
+            let (second, count): (u64, u32) = match prior {
+                Some(raw) => serde_json::from_slice(&raw)
+                    .map_err(|_| ControlError::msg("invalid signing budget"))?,
+                None => (now, 0),
+            };
+            // A clock moving backwards cannot refill admission.
+            if now < second {
+                return Err(ControlError::msg("signing clock moved backwards"));
+            }
+            let count = if now == second { count } else { 0 };
+            if count >= workspace_rps {
+                return Err(ControlError::msg("workspace signing budget exhausted"));
+            }
+            txn_put(
+                &mut txn,
+                &budget,
+                &serde_json::to_vec(&(now, count + 1))
+                    .map_err(|_| ControlError::msg("signing budget encoding failed"))?,
+            )
+            .await?;
+            txn_put(&mut txn, &unique, &created.to_be_bytes()).await?;
+            txn_put(&mut txn, &expiry, unique.as_bytes()).await?;
+            Ok(())
+        })
+    }
     async fn validated_billing_context(
         &self,
         record: &crawl4rs_core::request_signing::RequestAuthorization,
@@ -245,36 +379,8 @@ impl TikvStore {
                     .ok_or_else(|| ControlError::msg("missing billing crawl"))?,
             )
             .map_err(|_| ControlError::msg("invalid billing crawl"))?;
-            match (billing_budget(&row.payload_json)?, &record.billing) {
-                (None, None) => Ok(()), // v1 is identity evidence only; never payable.
-                (Some(budget), Some(auth)) => {
-                    if budget.credit_contract.is_some() && row.status != "running" {
-                        return Err(ControlError::msg("credit execution is terminal"));
-                    }
-                    let id = logical_page_id(&lease.item);
-                    if auth.page.page_id != id {
-                        return Err(ControlError::msg("untrusted billing authorization"));
-                    }
-                    let raw = allocation_key.as_ref()
-                        .and_then(|key| values.remove(key))
-                        .ok_or_else(|| ControlError::msg("page billing not allocated"))?;
-                    let page: crawl4rs_core::publisher_billing::PageBilling =
-                        serde_json::from_slice(&raw)
-                            .map_err(|_| ControlError::msg("invalid page billing"))?;
-                    let expected = budget
-                        .authorize(&page, &record.origin, auth.resource)
-                        .map_err(|e| ControlError::msg(e.to_string()))?;
-                    if crawl4rs_core::request_signing::encode_billing(&expected)
-                        .map_err(|e| ControlError::msg(e.to_string()))?
-                        != crawl4rs_core::request_signing::encode_billing(auth)
-                            .map_err(|e| ControlError::msg(e.to_string()))?
-                    {
-                        return Err(ControlError::msg("untrusted billing authorization"));
-                    }
-                    Ok(())
-                }
-                _ => Err(ControlError::msg("missing or unexpected billing context")),
-            }?;
+            let allocation = allocation_key.as_ref().and_then(|key| values.remove(key));
+            check_signing_billing(&row, &lease.item, &record, allocation)?;
             Ok(read_policy && approved_policy_binding(&row.payload_json)?.is_some())
         })
     }
@@ -586,81 +692,18 @@ impl JobStore for TikvStore {
         created: u64,
         workspace_rps: u32,
     ) -> Result<(), ControlError> {
-        let item = crate::lease::active_item()
-            .ok_or_else(|| ControlError::msg("signing requires a delivery lease"))?;
-        if request_id.len() != 64
-            || !request_id
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            || !(1..=128).contains(&workspace_rps)
-        {
-            return Err(ControlError::msg("invalid signing admission"));
-        }
-        let unique = format!("c4/audit/signing-id/{request_id}");
-        let expiry = format!("c4/audit/signing-expiry/{created:020}/{request_id}");
-        let lease_key = Key::from(lease_key(item.shard, &item.id));
-        let crawl_key = Key::from(format!("c4/c/{}", item.crawl_id));
-        let unique_key = Key::from(unique.clone());
-        // Read the lease and uniqueness keys together, keeping the optimistic
-        // conflict fences in the transaction that consumes the signing budget.
-        state_txn!(self, txn, false, {
-            let now = unix_ms() / 1000;
-            if created > now.saturating_add(5) || now.saturating_sub(created) > 30 {
-                return Err(ControlError::msg("signing authorization expired in queue"));
-            }
-            let mut snapshot: HashMap<_, _> = txn
-                .batch_get_for_update([lease_key.clone(), crawl_key.clone(), unique_key.clone()])
-                .await
-                .map_err(txn_read_error)?
-                .into_iter()
-                .map(|tikv_client::KvPair(key, value)| (key, value))
-                .collect();
-            decode_current_lease(snapshot.remove(&lease_key), &item)?;
-            let bytes = snapshot.remove(&crawl_key)
-                .ok_or_else(|| ControlError::msg("missing signing crawl"))?;
-            let row: CrawlRow = serde_json::from_slice(&bytes)
-                .map_err(|error| ControlError::msg(error.to_string()))?;
-            if row.status != "running" {
-                return Err(ControlError::msg("crawl no longer running"));
-            }
-            if snapshot.contains_key(&unique_key) {
-                return Err(ControlError::msg("signing identity already consumed"));
-            }
-            use sha2::{Digest, Sha256};
-            let workspace: String = Sha256::digest(row.tenant.as_bytes())
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect();
-            let budget = format!("c4/audit/signing-workspace-budget-v1/{workspace}");
-            let prior = txn
-                .get_for_update(budget.clone())
-                .await
-                .map_err(|_| ControlError::msg("signing budget read failed"))?;
-            let (second, count): (u64, u32) = match prior {
-                Some(raw) => serde_json::from_slice(&raw)
-                    .map_err(|_| ControlError::msg("invalid signing budget"))?,
-                None => (now, 0),
-            };
-            // A clock moving backwards cannot refill admission.
-            if now < second {
-                return Err(ControlError::msg("signing clock moved backwards"));
-            }
-            let count = if now == second { count } else { 0 };
-            if count >= workspace_rps {
-                return Err(ControlError::msg("workspace signing budget exhausted"));
-            }
-            txn_put(
-                &mut txn,
-                &budget,
-                &serde_json::to_vec(&(now, count + 1))
-                    .map_err(|_| ControlError::msg("signing budget encoding failed"))?,
-            )
-            .await?;
-            txn_put(&mut txn, &unique, &created.to_be_bytes()).await?;
-            txn_put(&mut txn, &expiry, unique.as_bytes()).await?;
-            Ok(())
-        })
+        self.reserve_signing(request_id, created, workspace_rps, None).await
     }
+
+    async fn reserve_billed_request_signature(
+        &self,
+        record: &crawl4rs_core::request_signing::RequestAuthorization,
+        workspace_rps: u32,
+    ) -> Result<(), ControlError> {
+        self.reserve_signing(&record.request_id, record.created, workspace_rps, Some(record))
+            .await
+    }
+
     async fn prune_expired_request_signatures(&self) -> Result<(), ControlError> {
         state_txn!(self, txn, false, {
             let now = unix_ms() / 1000;

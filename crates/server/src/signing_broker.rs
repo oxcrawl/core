@@ -243,21 +243,14 @@ impl Broker {
         if billing.revenue.is_some() && !bundled {
             return Err(403);
         }
-        // The broker independently checks the signed billing against regional state.
-        with_item_lease(item.clone(), self.jobs.validate_billing(&record))
-            .await
-            .map_err(|_| 403u16)?;
-        let validated = Instant::now();
+        let parsed = Instant::now();
         with_item_lease(
             item.clone(),
-            self.jobs.reserve_request_signature(
-                &record.request_id,
-                record.created,
-                self.workspace_rps,
-            ),
+            self.jobs.reserve_billed_request_signature(&record, self.workspace_rps),
         )
         .await
         .map_err(|error| match error {
+            crawl4rs_control::ControlError::SigningBillingRejected => 403,
             crawl4rs_control::ControlError::LeaseMissing
             | crawl4rs_control::ControlError::LeaseSuperseded => unavailable("delivery_lease"),
             _ => unavailable("regional_reservation"),
@@ -348,8 +341,8 @@ impl Broker {
             %crawl_id,
             %item_id,
             event = "regional_signing_latency",
-            validation_us = validated.duration_since(started).as_micros() as u64,
-            reservation_us = reserved.duration_since(validated).as_micros() as u64,
+            request_parse_us = parsed.duration_since(started).as_micros() as u64,
+            billing_reservation_us = reserved.duration_since(parsed).as_micros() as u64,
             kms_us = signed.duration_since(reserved).as_micros() as u64,
             verification_us = verified.duration_since(signed).as_micros() as u64,
             audit_us = audited.duration_since(verified).as_micros() as u64,
@@ -780,6 +773,23 @@ mod tests {
         };
         let prepared = context.prepare(request.clone()).await.unwrap();
         let bytes = last_crawl_base();
+        let mut forged = inspect_signature_base(
+            &bytes,
+            signer.identity(),
+            signer.key_id(),
+            crawl4rs_control::unix_ms() / 1000,
+        )
+        .unwrap();
+        forged.billing.as_mut().unwrap().page.page_id = "wrong-page".into();
+        assert!(matches!(
+            with_item_lease(
+                first.clone(),
+                store.reserve_billed_request_signature(&forged, 32),
+            )
+            .await,
+            Err(ControlError::SigningBillingRejected)
+        ));
+        // Rejecting billing must leave the identity available for the real request.
         let before = signer.calls.load(Ordering::SeqCst);
         let response = broker.handle(wire(bytes.clone(), &first)).await.unwrap();
         assert_eq!(signer.calls.load(Ordering::SeqCst), before + 2);

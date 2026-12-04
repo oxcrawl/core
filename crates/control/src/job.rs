@@ -231,6 +231,19 @@ pub trait JobStore: Send + Sync {
     ) -> Result<(), ControlError> {
         Err(ControlError::msg("durable signing admission unavailable"))
     }
+    /// Verify the signed billing context before consuming signing capacity.
+    async fn reserve_billed_request_signature(
+        &self,
+        record: &crawl4rs_core::request_signing::RequestAuthorization,
+        workspace_rps: u32,
+    ) -> Result<(), ControlError> {
+        self.validate_billing(record)
+            .await
+            .map_err(|_| ControlError::SigningBillingRejected)?;
+        self.reserve_request_signature(&record.request_id, record.created, workspace_rps)
+            .await
+    }
+
     async fn prune_expired_request_signatures(&self) -> Result<(), ControlError> {
         Err(ControlError::msg(
             "durable signing identity cleanup unavailable",
