@@ -6,6 +6,8 @@ pub enum ControlError {
     LeaseMissing,
     #[error("execution lease expired or superseded")]
     LeaseSuperseded,
+    #[error("signing billing authorization rejected")]
+    SigningBillingRejected,
     #[cfg(feature = "tikv")]
     #[error("retryable TiKV transaction conflict")]
     TiKvRetryableConflict,

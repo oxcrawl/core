@@ -68,10 +68,21 @@ pub struct Plane {
 #[cfg(all(feature = "tikv", feature = "s3"))]
 impl Plane {
     pub async fn open_regional(contract: ClusterContract) -> std::io::Result<Self> {
+        Self::open_regional_with_blobs(contract, S3Blob::from_regional_env).await
+    }
+
+    pub async fn open_regional_signer(contract: ClusterContract) -> std::io::Result<Self> {
+        Self::open_regional_with_blobs(contract, S3Blob::from_regional_audit_env).await
+    }
+
+    async fn open_regional_with_blobs(
+        contract: ClusterContract,
+        build_blobs: fn(&str, &str) -> Result<S3Blob, ControlError>,
+    ) -> std::io::Result<Self> {
         let pd = regional_setting("OXCRAWL_TIKV_PD", "CRAWL4RS_TIKV_PD")?;
         let bucket = regional_setting("OXCRAWL_S3_BUCKET", "CRAWL4RS_S3_BUCKET")?;
         let blobs = Arc::new(
-            S3Blob::from_regional_env(&bucket, &contract.region).map_err(std::io::Error::other)?,
+            build_blobs(&bucket, &contract.region).map_err(std::io::Error::other)?,
         );
         let store = Arc::new(
             TikvStore::connect_regional(&pd, contract)
