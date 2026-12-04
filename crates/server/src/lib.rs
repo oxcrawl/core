@@ -7,6 +7,7 @@
 mod audit_anchor;
 mod departure_board;
 mod internal;
+mod local_rpc;
 pub use audit_anchor::spawn_audit_anchor;
 pub use departure_board::DepartureBoard;
 mod lane_wake;

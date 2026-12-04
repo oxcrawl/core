@@ -69,7 +69,10 @@ pub struct WorkerState {
 }
 
 pub fn router(state: WorkerState) -> Router {
-    let state = Arc::new(state);
+    router_with_state(Arc::new(state))
+}
+
+fn router_with_state(state: Arc<WorkerState>) -> Router {
     let api = Router::new()
         .route("/health", get(health))
         .route("/ready", get(ready))
@@ -151,13 +154,16 @@ pub async fn serve(
     state: WorkerState,
     shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> std::io::Result<()> {
-    serve_ingress(
-        open_http_ingress(addr)?,
-        router(state),
-        shutdown,
-        Duration::from_secs(15),
-    )
-    .await
+    let ingress = open_http_ingress(addr)?;
+    if let Some(path) = std::env::var_os("OXCRAWL_ADMIT_RPC_SOCKET") {
+        let state = Arc::new(state);
+        let local = crate::local_rpc::serve(std::path::Path::new(&path), state.clone(), shutdown.clone());
+        let http = serve_ingress(ingress, router_with_state(state), shutdown, Duration::from_secs(15));
+        tokio::try_join!(local, http)?;
+        Ok(())
+    } else {
+        serve_ingress(ingress, router(state), shutdown, Duration::from_secs(15)).await
+    }
 }
 
 #[derive(Clone)]
