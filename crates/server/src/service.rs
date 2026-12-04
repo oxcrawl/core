@@ -2505,18 +2505,26 @@ impl CrawlService {
                     .map(|report| report.finished_at_ms.saturating_sub(report.started_at_ms)),
                 "page execution failed");
         }
-        let stored = self.store_artifacts(&item.tenant, result).await;
-        tracing::info!(%crawl_id, %item_id, success = stored.is_ok(),
-            elapsed_ms = started.elapsed().as_millis() as u64, "page artifact writes latency");
+        let upload = async {
+            let stored = self.store_artifacts(&item.tenant, result).await;
+            tracing::info!(%crawl_id, %item_id, success = stored.is_ok(),
+                elapsed_ms = started.elapsed().as_millis() as u64, "page artifact writes latency");
+            stored
+        };
+        let (stored, billing) =
+            tokio::join!(upload, self.publication_billing(crawl_id, Some(item_id)));
         let artifacts = stored.inspect_err(|_| {
             tracing::warn!(%crawl_id, %item_id, %logical_page_id, lane = %item.lane,
                 event = "artifact_write_failed", stage = "persistence", reason = "artifact_write_failed",
                 outcome = "unknown", "page delivery failed");
         })?;
         let bytes: u64 = artifacts.iter().map(|artifact| artifact.bytes).sum();
-        let document = PageDocument::from_result(result, artifacts);
+        let mut document = PageDocument::from_result(result, artifacts);
+        if let Some(billing) = billing? {
+            document.billing = Some(billing);
+        }
         if self
-            .persist_page(
+            .persist_prepared_page(
                 crawl_id,
                 &item.tenant,
                 Some(item_id),
@@ -2548,41 +2556,50 @@ impl CrawlService {
         mut document: PageDocument,
         usage: Option<PageUsage>,
     ) -> Result<bool, String> {
-        let has_markdown = !document.markdown.trim().is_empty();
-        let prepared = async {
-            if item_id.is_some() {
-                let header = self
-                    .jobs
-                    .get(crawl_id)
-                    .await
-                    .map_err(|e| e.to_string())?
-                    .ok_or("missing crawl")?;
-                let payload: Value = serde_json::from_str(&header.payload_json)
-                    .map_err(|_| "invalid crawl payload")?;
-                if payload
-                    .pointer("/config/billing")
-                    .is_some_and(|v| !v.is_null())
-                {
-                    let audit = crawl4rs_core::request_signing::current_request_audit()
-                        .ok_or("missing page audit")?;
-                    // A stored page cites the fenced allocation. Origin validation
-                    // belongs to outgoing signatures and chargeable settlement.
-                    document.billing = Some(
-                        audit
-                            .page_allocation()
-                            .await
-                            .map_err(|e| e.to_string())?
-                            .ok_or("missing page billing")?,
-                    );
-                }
-            }
-            Ok::<_, String>(())
+        if let Some(billing) = self.publication_billing(crawl_id, item_id).await? {
+            document.billing = Some(billing);
         }
-        .await;
+        self.persist_prepared_page(crawl_id, tenant, item_id, document, usage).await
+    }
+
+    async fn publication_billing(
+        &self,
+        crawl_id: &str,
+        item_id: Option<&str>,
+    ) -> Result<Option<crawl4rs_core::publisher_billing::PageBilling>, String> {
+        let prepared = async {
+            if item_id.is_none() {
+                return Ok(None);
+            }
+            let header = self.jobs.get(crawl_id).await.map_err(|e| e.to_string())?
+                .ok_or("missing crawl")?;
+            let payload: Value = serde_json::from_str(&header.payload_json)
+                .map_err(|_| "invalid crawl payload")?;
+            if !payload.pointer("/config/billing").is_some_and(|value| !value.is_null()) {
+                return Ok(None);
+            }
+            let audit = crawl4rs_core::request_signing::current_request_audit()
+                .ok_or("missing page audit")?;
+            // Fenced publication still validates the lease at commit time.
+            let billing = audit.page_allocation().await.map_err(|e| e.to_string())?
+                .ok_or("missing page billing")?;
+            Ok::<_, String>(Some(billing))
+        }.await;
         prepared.inspect_err(|_| {
             tracing::warn!(%crawl_id, item_id, event = "publication_preparation_failed",
                 stage = "persistence", reason = "publication_failed", outcome = "failed", "page delivery failed");
-        })?;
+        })
+    }
+
+    async fn persist_prepared_page(
+        &self,
+        crawl_id: &str,
+        tenant: &str,
+        item_id: Option<&str>,
+        mut document: PageDocument,
+        usage: Option<PageUsage>,
+    ) -> Result<bool, String> {
+        let has_markdown = !document.markdown.trim().is_empty();
         self.offload_page_bodies(tenant, &mut document).await.inspect_err(|_| {
             tracing::warn!(%crawl_id, item_id, event = "body_write_failed",
                 stage = "persistence", reason = "artifact_write_failed", outcome = "unknown", "page delivery failed");
