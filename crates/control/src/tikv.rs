@@ -113,6 +113,7 @@ pub struct TikvStore {
     client: TransactionClient,
     contract: Option<crate::ClusterContract>,
     rps_milli: i64,
+    frontier_rate_override: Option<FrontierRateOverride>,
     /// Rotates where `pull` starts so a busy low partition cannot starve the rest.
     pull_cursor: AtomicUsize,
     http_hint_cursor: AtomicUsize,
@@ -236,6 +237,7 @@ impl TikvStore {
             client,
             contract,
             rps_milli: rps_milli_from_env(),
+            frontier_rate_override: FrontierRateOverride::from_env(),
             pull_cursor: AtomicUsize::new(0),
             http_hint_cursor: AtomicUsize::new(0),
             http_recovery_at_ms: AtomicU64::new(unix_ms()),
@@ -436,6 +438,36 @@ async fn retire_lease(txn: &mut Transaction, item: &FrontierItem) -> Result<(), 
         }
     }
     Ok(())
+}
+
+struct FrontierRateOverride {
+    host: String,
+    until_ms: u64,
+}
+
+impl FrontierRateOverride {
+    fn from_env() -> Option<Self> {
+        let configured = std::env::var("OXCRAWL_FRONTIER_RATE_OVERRIDE").ok()?;
+        let (host, until) = configured.split_once(',')?;
+        let until_ms: u64 = until.parse().ok()?;
+        let now = unix_ms();
+        if host.is_empty()
+            || !host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+            || !(now..=now.saturating_add(15 * 60 * 1_000)).contains(&until_ms)
+        {
+            return None;
+        }
+        Some(Self {
+            host: host.to_owned(),
+            until_ms,
+        })
+    }
+
+    fn matches(&self, host: &str, now_ms: u64) -> bool {
+        now_ms < self.until_ms && self.host == host
+    }
 }
 
 fn rps_milli_from_env() -> i64 {
@@ -2610,16 +2642,20 @@ impl TikvStore {
                 if item_lane(&lease.item) != lane {
                     continue;
                 }
-                if !host_allowed(
-                    &mut txn,
-                    &mut budgets,
-                    &mut dirty,
-                    &lease.item.host,
-                    now,
-                    rps,
-                    &mut batch.retry_at_ms,
-                )
-                .await?
+                if !self
+                    .frontier_rate_override
+                    .as_ref()
+                    .is_some_and(|override_| override_.matches(&lease.item.host, now))
+                    && !host_allowed(
+                        &mut txn,
+                        &mut budgets,
+                        &mut dirty,
+                        &lease.item.host,
+                        now,
+                        rps,
+                        &mut batch.retry_at_ms,
+                    )
+                    .await?
                 {
                     continue;
                 }
@@ -2679,16 +2715,20 @@ impl TikvStore {
                         if item_lane(&item) != lane {
                             continue;
                         }
-                        if !host_allowed(
-                            &mut txn,
-                            &mut budgets,
-                            &mut dirty,
-                            &item.host,
-                            now,
-                            rps,
-                            &mut batch.retry_at_ms,
-                        )
-                        .await?
+                        if !self
+                            .frontier_rate_override
+                            .as_ref()
+                            .is_some_and(|override_| override_.matches(&item.host, now))
+                            && !host_allowed(
+                                &mut txn,
+                                &mut budgets,
+                                &mut dirty,
+                                &item.host,
+                                now,
+                                rps,
+                                &mut batch.retry_at_ms,
+                            )
+                            .await?
                         {
                             // Keys sort by host, so one throttled site would fill the window
                             // and hide every other host behind it. Step over its whole run.
@@ -4229,6 +4269,17 @@ async fn gc_public_origins(txn: &mut Transaction, now: u64) -> Result<(), Contro
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn temporary_frontier_override_matches_one_host_until_expiry() {
+        let override_ = FrontierRateOverride {
+            host: "httpbin.org".to_owned(),
+            until_ms: 1_000,
+        };
+        assert!(override_.matches("httpbin.org", 999));
+        assert!(!override_.matches("other.example", 999));
+        assert!(!override_.matches("httpbin.org", 1_000));
+    }
 
     #[tokio::test]
     #[ignore = "requires disposable loopback TiKV; OXCRAWL_TEST_TIKV_PD"]
