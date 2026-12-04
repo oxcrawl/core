@@ -60,6 +60,7 @@ struct TrialPeers {
 impl TrialPeers {
     async fn post(&self, path: &str, body: &[u8]) -> usize {
         let Ok(_permit) = self.slots.try_acquire() else {
+            tracing::info!(outcome = "capacity", "trial peer notification");
             return 0;
         };
         let budget = Duration::from_millis(40);
@@ -77,15 +78,24 @@ impl TrialPeers {
                 ..Default::default()
             })
         });
-        tokio::time::timeout(budget, futures_util::future::join_all(requests))
-            .await
-            .map(|responses| {
-                responses
-                    .iter()
-                    .filter(|response| response.as_ref().is_ok_and(|page| page.status == 204))
-                    .count()
-            })
-            .unwrap_or_default()
+        let Ok(responses) = tokio::time::timeout(budget, futures_util::future::join_all(requests)).await
+        else {
+            tracing::info!(outcome = "timeout", "trial peer notification");
+            return 0;
+        };
+        let mut accepted = 0;
+        for response in responses {
+            match response {
+                Ok(page) => {
+                    accepted += usize::from(page.status == 204);
+                    tracing::info!(status = page.status, "trial peer notification");
+                }
+                Err(error) => {
+                    tracing::info!(reason = error.failure_code().as_str(), "trial peer notification");
+                }
+            }
+        }
+        accepted
     }
 
     #[cfg(not(test))]
@@ -104,23 +114,122 @@ struct TrialRobots {
 
 pub(crate) const TRIAL_RESULT_BYTES: usize = 256 * 1024;
 
-type TrialSender = tokio::sync::oneshot::Sender<PageDocument>;
+type TrialSender = tokio::sync::oneshot::Sender<TrialResult>;
+
+pub(crate) enum TrialResult {
+    Early(PageDocument),
+    Committed,
+}
 
 #[derive(Default)]
 struct TrialResults {
-    waiting: std::sync::Mutex<std::collections::HashMap<String, Option<TrialSender>>>,
+    waiting: std::sync::Mutex<std::collections::HashMap<String, TrialWaitState>>,
+}
+
+enum TrialWaitState {
+    Pending { until: Instant, committed: bool },
+    Waiting(Option<TrialSender>),
+}
+
+struct PendingTrialWait<'a> {
+    results: &'a TrialResults,
+    id: &'a str,
+    keep: bool,
+}
+
+impl Drop for PendingTrialWait<'_> {
+    fn drop(&mut self) {
+        if !self.keep
+            && let Ok(mut waiting) = self.results.waiting.lock()
+            && matches!(waiting.get(self.id), Some(TrialWaitState::Pending { .. }))
+        {
+            waiting.remove(self.id);
+        }
+    }
 }
 
 pub(crate) struct TrialResultWait {
     results: Arc<TrialResults>,
     id: String,
-    pub(crate) receiver: tokio::sync::oneshot::Receiver<PageDocument>,
+    pub(crate) receiver: tokio::sync::oneshot::Receiver<TrialResult>,
 }
 
 impl Drop for TrialResultWait {
     fn drop(&mut self) {
         if let Ok(mut waiting) = self.results.waiting.lock() {
             waiting.remove(&self.id);
+        }
+    }
+}
+
+impl TrialResults {
+    fn reserve<'a>(&'a self, id: &'a str) -> Option<PendingTrialWait<'a>> {
+        let mut waiting = self.waiting.lock().ok()?;
+        let now = Instant::now();
+        waiting.retain(
+            |_, entry| !matches!(entry, TrialWaitState::Pending { until, .. } if *until <= now),
+        );
+        if waiting.len() >= 32 || waiting.contains_key(id) {
+            return None;
+        }
+        // Bridge the submit response and the separate wait request. Orphaned
+        // entries expire without a background task or a retained page body.
+        waiting.insert(
+            id.to_owned(),
+            TrialWaitState::Pending {
+                until: now + Duration::from_secs(5),
+                committed: false,
+            },
+        );
+        Some(PendingTrialWait {
+            results: self,
+            id,
+            keep: false,
+        })
+    }
+
+    fn wait(self: &Arc<Self>, id: &str) -> Option<TrialResultWait> {
+        let mut waiting = self.waiting.lock().ok()?;
+        let now = Instant::now();
+        waiting.retain(
+            |_, entry| !matches!(entry, TrialWaitState::Pending { until, .. } if *until <= now),
+        );
+        let committed = match waiting.get(id) {
+            Some(TrialWaitState::Waiting(_)) => return None,
+            Some(TrialWaitState::Pending { committed, .. }) => *committed,
+            None if waiting.len() >= 32 => return None,
+            None => false,
+        };
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let sender = if committed {
+            let _ = sender.send(TrialResult::Committed);
+            None
+        } else {
+            Some(sender)
+        };
+        waiting.insert(id.to_owned(), TrialWaitState::Waiting(sender));
+        Some(TrialResultWait {
+            results: self.clone(),
+            id: id.to_owned(),
+            receiver,
+        })
+    }
+
+    fn notify(&self, id: &str, result: TrialResult) -> bool {
+        let Ok(mut waiting) = self.waiting.lock() else {
+            return false;
+        };
+        match waiting.get_mut(id) {
+            Some(TrialWaitState::Waiting(sender)) => sender
+                .take()
+                .is_some_and(|sender| sender.send(result).is_ok()),
+            Some(TrialWaitState::Pending { until, committed })
+                if *until > Instant::now() && !*committed && matches!(result, TrialResult::Committed) =>
+            {
+                *committed = true;
+                true
+            }
+            _ => false,
         }
     }
 }
@@ -590,17 +699,7 @@ impl CrawlService {
     }
 
     pub(crate) fn wait_trial_result(&self, id: &str) -> Option<TrialResultWait> {
-        let mut waiting = self.trial_results.waiting.lock().ok()?;
-        if waiting.contains_key(id) || waiting.len() >= 32 {
-            return None;
-        }
-        let (sender, receiver) = tokio::sync::oneshot::channel();
-        waiting.insert(id.to_owned(), Some(sender));
-        Some(TrialResultWait {
-            results: self.trial_results.clone(),
-            id: id.to_owned(),
-            receiver,
-        })
+        self.trial_results.wait(id)
     }
 
     pub(crate) fn relay_trial_result(&self, id: &str, doc: PageDocument) -> bool {
@@ -613,13 +712,11 @@ impl CrawlService {
         {
             return false;
         }
-        let Ok(mut waiting) = self.trial_results.waiting.lock() else {
-            return false;
-        };
-        waiting
-            .get_mut(id)
-            .and_then(Option::take)
-            .is_some_and(|sender| sender.send(doc).is_ok())
+        self.notify_trial_result(id, TrialResult::Early(doc))
+    }
+
+    pub(crate) fn notify_trial_result(&self, id: &str, result: TrialResult) -> bool {
+        self.trial_results.notify(id, result)
     }
 
     pub(crate) fn trial_fetch_token_matches(&self, presented: &str) -> bool {
@@ -1029,6 +1126,9 @@ impl CrawlService {
                 .map_err(RequestFailure::from_screen)?;
         }
         let id = crawl4rs_control::regional_crawl_id();
+        if let Some(probe_id) = probe_id {
+            tracing::info!(%probe_id, crawl_id = %id, stage = "admit_allocated", "page admission");
+        }
         let distributed = self.frontier.is_distributed();
         if cfg.billing.is_some() && !distributed {
             return Err(invalid(
@@ -1081,7 +1181,17 @@ impl CrawlService {
         {
             let items = self.seed_items(&id, tenant, &urls, lane_of(&cfg), 0);
             let wake = trial.is_some() && !self.approved_source_mode() && items.len() == 1;
-            return self.admit_items(&header, page_limit, &items, wake).await;
+            let mut registration = spec
+                .as_ref()
+                .filter(|spec| spec.trial_early_result)
+                .and_then(|_| self.trial_results.reserve(&id));
+            let outcome = self.admit_items(&header, page_limit, &items, wake).await;
+            if let (Some(registration), Ok(AdmitOutcome::Created { .. })) =
+                (&mut registration, &outcome)
+            {
+                registration.keep = true;
+            }
+            return outcome;
         }
 
         #[cfg(test)]
@@ -2056,18 +2166,21 @@ impl CrawlService {
             summary.status_code = result.status_code;
             self.record_operation(item, "legacy", result.clone(), &summary)
                 .await?;
-        } else if let Some(peers) = self
-            .trial_result_peers
-            .as_ref()
-            .filter(|_| spec.trial_early_result)
-        {
-            let (_, durable) = tokio::join!(
-                self.send_trial_result(peers, item, &result),
-                self.record_page(item, browser, llm, &result),
-            );
-            durable?;
         } else {
             self.record_page(item, browser, llm, &result).await?;
+            if let Some(peers) = self
+                .trial_result_peers
+                .as_ref()
+                .filter(|_| spec.trial_early_result)
+            {
+                let accepted = peers
+                    .post(
+                        &format!("/internal/crawls/{}/trial-committed", item.crawl_id),
+                        &[],
+                    )
+                    .await;
+                tracing::info!(crawl_id = %item.crawl_id, accepted, "trial commit notification");
+            }
         }
         let depth = item.depth;
         let seed_sitemap = spec.seeds_sitemap(depth);
@@ -2342,57 +2455,6 @@ impl CrawlService {
         )
         .await?;
         Ok(())
-    }
-
-    async fn send_trial_result(
-        &self,
-        peers: &TrialPeers,
-        item: &FrontierItem,
-        result: &CrawlResult,
-    ) {
-        if item.redelivered != 0
-            || !result.success
-            || result.markdown.raw.is_empty()
-            || result.markdown.raw.len() > TRIAL_RESULT_BYTES
-            || result.screenshot.is_some()
-            || result.pdf.is_some()
-            || result.mhtml.is_some()
-            || !result
-                .policy
-                .as_ref()
-                .is_some_and(|policy| policy.saving_mode == crawl4rs_core::SavingMode::Full)
-        {
-            return;
-        }
-        let Some(audit) = crawl4rs_core::request_signing::current_request_audit() else {
-            return;
-        };
-        let Ok(Some(billing)) = audit.page_allocation().await else {
-            return;
-        };
-        if billing.crawl_id.as_deref() != Some(item.crawl_id.as_str()) {
-            return;
-        }
-        let mut doc = PageDocument::from_result(result, Vec::new());
-        doc.billing = Some(billing);
-        let Ok(body) = serde_json::to_vec(&doc) else {
-            return;
-        };
-        if body.len() > TRIAL_RESULT_BYTES
-            || !matches!(
-                tokio::time::timeout(Duration::from_millis(40), self.frontier.renew(item)).await,
-                Ok(Ok(())),
-            )
-        {
-            return;
-        }
-        let accepted = peers
-            .post(
-                &format!("/internal/crawls/{}/trial-result", item.crawl_id),
-                &body,
-            )
-            .await;
-        tracing::info!(crawl_id = %item.crawl_id, accepted, "trial result relay");
     }
 
     /// Stores the page of one frontier item. Usage is counted once, even when the item runs twice.
@@ -3903,7 +3965,10 @@ mod tests {
         assert!(service.wait_trial_result(id).is_none());
         assert!(!service.relay_trial_result("other", doc.clone()));
         assert!(service.relay_trial_result(id, doc.clone()));
-        assert_eq!((&mut waiter.receiver).await.unwrap().markdown, "Ready");
+        assert!(matches!(
+            (&mut waiter.receiver).await.unwrap(),
+            TrialResult::Early(document) if document.markdown == "Ready"
+        ));
         assert!(!service.relay_trial_result(id, doc.clone()));
         assert!(service.wait_trial_result(id).is_none());
         drop(waiter);
@@ -3912,6 +3977,32 @@ mod tests {
         drop(replacement);
         assert!(!service.relay_trial_result(id, doc));
         assert!(service.wait_trial_result(id).is_some());
+    }
+
+    #[tokio::test]
+    async fn trial_commit_notification_wakes_only_the_registered_crawl() {
+        let results = Arc::new(TrialResults::default());
+        let mut waiter = results.wait("first").unwrap();
+        let mut other = results.wait("second").unwrap();
+
+        assert!(results.notify("first", TrialResult::Committed));
+        assert!(matches!((&mut waiter.receiver).await, Ok(TrialResult::Committed)));
+        assert!(other.receiver.try_recv().is_err());
+        assert!(!results.notify("first", TrialResult::Committed));
+
+        drop(other);
+        assert!(!results.notify("second", TrialResult::Committed));
+        assert!(results.wait("second").is_some());
+
+        let mut pending = results.reserve("before-submit").unwrap();
+        assert!(results.notify("before-submit", TrialResult::Committed));
+        pending.keep = true;
+        drop(pending);
+        let mut waiter = results.wait("before-submit").unwrap();
+        assert!(matches!((&mut waiter.receiver).await, Ok(TrialResult::Committed)));
+
+        drop(results.reserve("cancelled-submit").unwrap());
+        assert!(!results.notify("cancelled-submit", TrialResult::Committed));
     }
 
     #[tokio::test]

@@ -79,6 +79,7 @@ pub fn router(state: WorkerState) -> Router {
             post(relay_trial_result)
                 .layer(DefaultBodyLimit::max(crate::service::TRIAL_RESULT_BYTES)),
         )
+        .route("/internal/crawls/{id}/trial-committed", post(notify_trial_committed))
         .route("/internal/crawls/{id}/events", get(events))
         .route("/internal/crawls/{id}/cancel", post(cancel))
         .route("/internal/artifacts/{key}", get(artifact))
@@ -2259,6 +2260,21 @@ async fn relay_trial_result(
     }
 }
 
+async fn notify_trial_committed(
+    State(state): State<Arc<WorkerState>>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<String>,
+) -> StatusCode {
+    if !trial_token_matches(&state, &headers) {
+        return StatusCode::UNAUTHORIZED;
+    }
+    if state.service.notify_trial_result(&id, crate::service::TrialResult::Committed) {
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::NOT_FOUND
+    }
+}
+
 async fn wait_single_page(
     State(state): State<Arc<WorkerState>>,
     headers: axum::http::HeaderMap,
@@ -2272,34 +2288,44 @@ async fn wait_single_page(
     let Ok(_permit) = SLOTS.try_acquire() else {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     };
-    let durable = state.service.wait_page(
-        &id,
-        Duration::from_millis(query.wait_ms.unwrap_or(2_000).clamp(1, 315_000)),
-        query.include_html,
-    );
-    tokio::pin!(durable);
-    let watching =
-        query.early_result && !query.include_html && !state.service.approved_source_mode();
-    let outcome = if let Some(mut early) = watching
-        .then(|| state.service.wait_trial_result(&id))
-        .flatten()
-    {
-        tokio::select! {
-            early = &mut early.receiver => match early {
-                Ok(document) => return (
-                    [(CACHE_CONTROL, "no-store"),
-                     (axum::http::HeaderName::from_static("x-oxcrawl-trial-result"), "early")],
-                    Json(document),
-                ).into_response(),
-                Err(_) => durable.await,
-            },
-            outcome = &mut durable => outcome,
+    // Drop the losing wait and the relay registration before encoding the page.
+    let (outcome, early_result) = {
+        let timeout = Duration::from_millis(query.wait_ms.unwrap_or(2_000).clamp(1, 315_000));
+        let deadline = tokio::time::Instant::now() + timeout;
+        let durable = state.service.wait_page(&id, timeout, query.include_html);
+        tokio::pin!(durable);
+        let watching =
+            query.early_result && !query.include_html && !state.service.approved_source_mode();
+        if let Some(mut early) = watching
+            .then(|| state.service.wait_trial_result(&id))
+            .flatten()
+        {
+            tokio::select! {
+                early = &mut early.receiver => match early {
+                    Ok(crate::service::TrialResult::Early(document)) => (Ok(document), true),
+                    Ok(crate::service::TrialResult::Committed) => {
+                        // Start a fresh durable read immediately, even during the polling sleep.
+                        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                        (state.service.wait_page(&id, remaining, query.include_html).await, false)
+                    },
+                    Err(_) => (durable.await, false),
+                },
+                outcome = &mut durable => (outcome, false),
+            }
+        } else {
+            (durable.await, false)
         }
-    } else {
-        durable.await
     };
     match outcome {
-        Ok(document) => ([(CACHE_CONTROL, "no-store")], Json(document)).into_response(),
+        Ok(document) => {
+            let mut response = Json(document).into_response();
+            let headers = response.headers_mut();
+            headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            if early_result {
+                headers.insert("x-oxcrawl-trial-result", HeaderValue::from_static("early"));
+            }
+            response
+        }
         Err(error) => request_failure_response(error),
     }
 }
