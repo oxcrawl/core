@@ -348,13 +348,21 @@ async fn trial_robots(
     }
 }
 
+#[derive(Deserialize)]
+struct TrialWakeQuery {
+    lane: Option<String>,
+    partition: Option<u32>,
+}
+
 async fn trial_wake(
     State(service): State<Arc<CrawlService>>,
     headers: axum::http::HeaderMap,
+    Query(query): Query<TrialWakeQuery>,
 ) -> StatusCode {
+    let target = query.lane.as_deref().zip(query.partition);
     let mut tokens = headers.get_all("x-internal-token").iter();
     match tokens.next().and_then(|token| token.to_str().ok()) {
-        Some(token) if tokens.next().is_none() && service.notify_page_fetcher(token) => {
+        Some(token) if tokens.next().is_none() && service.notify_page_fetcher(token, target) => {
             StatusCode::NO_CONTENT
         }
         _ => StatusCode::UNAUTHORIZED,
