@@ -791,9 +791,15 @@ impl CrawlService {
             let started = Instant::now();
             let include_html = cfg.include_raw_html;
             let timeout = Duration::from_millis(cfg.page_timeout_ms.saturating_add(15_000));
-            let admitted = self
-                .admit_diagnosed(tenant, vec![url.to_string()], cfg, None, None)
-                .await?;
+            let urls = vec![url.to_string()];
+            let admitted = if self.trial_wake.is_some() && !self.approved_source_mode() {
+                // The request is already waiting for its page. Wake the fetchers
+                // after durable admission, even when no direct result relay is used.
+                self.admit_trial_diagnosed(tenant, urls, cfg, None, false, None)
+                    .await?
+            } else {
+                self.admit_diagnosed(tenant, urls, cfg, None, None).await?
+            };
             let crawl_id = match admitted {
                 AdmitOutcome::Created { crawl_id } | AdmitOutcome::Existing { crawl_id } => {
                     crawl_id
