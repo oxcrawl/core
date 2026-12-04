@@ -59,13 +59,18 @@ struct TrialPeers {
 
 impl TrialPeers {
     async fn post(&self, path: &str, body: &[u8]) -> usize {
+        self.post_with_retry(path, body, false).await
+    }
+
+    async fn post_with_retry(&self, path: &str, body: &[u8], retry_transport: bool) -> usize {
         let Ok(_permit) = self.slots.try_acquire() else {
             tracing::info!(outcome = "capacity", "trial peer notification");
             return 0;
         };
         let budget = Duration::from_millis(40);
-        let requests = self.addresses.iter().map(|address| {
-            self.transport.fetch(crawl4rs_core::FetchRequest {
+        let deadline = tokio::time::Instant::now() + budget;
+        let requests = self.addresses.iter().map(|address| async move {
+            let mut request = crawl4rs_core::FetchRequest {
                 url: format!("http://{address}{path}"),
                 body: body.to_vec(),
                 method: "POST".into(),
@@ -76,9 +81,23 @@ impl TrialPeers {
                     ("content-type".into(), "application/json".into()),
                 ],
                 ..Default::default()
-            })
+            };
+            if !retry_transport {
+                return self.transport.fetch(request).await;
+            }
+            let first = self.transport.fetch(request.clone()).await;
+            if first.as_ref().is_err_and(|error| {
+                error.retry_class() == crawl4rs_core::RetryClass::Transient
+            }) {
+                request.timeout = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if !request.timeout.is_zero() {
+                    tracing::info!("retrying provisional relay after transient transport failure");
+                    return self.transport.fetch(request).await;
+                }
+            }
+            first
         });
-        let Ok(responses) = tokio::time::timeout(budget, futures_util::future::join_all(requests)).await
+        let Ok(responses) = tokio::time::timeout_at(deadline, futures_util::future::join_all(requests)).await
         else {
             tracing::info!(outcome = "timeout", "trial peer notification");
             return 0;
@@ -2626,9 +2645,11 @@ impl CrawlService {
             }
         }
         let accepted = peers
-            .post(
+            // The receiver's one-shot slot makes this POST safe to retry.
+            .post_with_retry(
                 &format!("/internal/crawls/{}/trial-result", item.crawl_id),
                 &body,
+                true,
             )
             .await;
         tracing::info!(crawl_id = %item.crawl_id, accepted, "trial result relay");
@@ -4163,6 +4184,41 @@ mod tests {
             WorkerRole::All,
             None,
         )
+    }
+
+    #[tokio::test]
+    async fn provisional_relay_retries_only_transient_transport_errors() {
+        use crawl4rs_core::{CrawlError, FetchRequest, FetchedPage, Fetcher};
+        use std::{collections::VecDeque, io, sync::Mutex};
+
+        struct Transport(Mutex<VecDeque<Result<FetchedPage, CrawlError>>>);
+
+        #[async_trait::async_trait]
+        impl Fetcher for Transport {
+            async fn fetch(&self, request: FetchRequest) -> Result<FetchedPage, CrawlError> {
+                assert!(request.timeout <= Duration::from_millis(40));
+                assert_eq!(request.method, "POST");
+                self.0.lock().unwrap().pop_front().unwrap()
+            }
+        }
+
+        let reset = || Err(CrawlError::Io(io::Error::from(io::ErrorKind::ConnectionReset)));
+        let status = |status| Ok(FetchedPage { status, ..Default::default() });
+        for (responses, accepted) in [
+            (VecDeque::from([reset(), status(204)]), 1),
+            (VecDeque::from([status(503)]), 0),
+            (VecDeque::from([reset(), reset()]), 0),
+        ] {
+            let transport = Arc::new(Transport(Mutex::new(responses)));
+            let peers = TrialPeers {
+                addresses: vec!["127.0.0.1:1".parse().unwrap()],
+                token: "fixture".into(),
+                transport: transport.clone(),
+                slots: Semaphore::new(1),
+            };
+            assert_eq!(peers.post_with_retry("/trial-result", b"page", true).await, accepted);
+            assert!(transport.0.lock().unwrap().is_empty());
+        }
     }
 
     #[tokio::test]
