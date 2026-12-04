@@ -2184,12 +2184,16 @@ impl CrawlService {
             self.record_operation(item, "legacy", result.clone(), &summary)
                 .await?;
         } else {
-            self.record_page(item, browser, llm, &result).await?;
             if let Some(peers) = self
                 .trial_result_peers
                 .as_ref()
                 .filter(|_| spec.trial_early_result)
             {
+                let (_, durable) = tokio::join!(
+                    self.send_trial_result(peers, item, &result),
+                    self.record_page(item, browser, llm, &result),
+                );
+                durable?;
                 let accepted = peers
                     .post(
                         &format!("/internal/crawls/{}/trial-committed", item.crawl_id),
@@ -2197,6 +2201,8 @@ impl CrawlService {
                     )
                     .await;
                 tracing::info!(crawl_id = %item.crawl_id, accepted, "trial commit notification");
+            } else {
+                self.record_page(item, browser, llm, &result).await?;
             }
         }
         let depth = item.depth;
@@ -2472,6 +2478,61 @@ impl CrawlService {
         )
         .await?;
         Ok(())
+    }
+
+    async fn send_trial_result(
+        &self,
+        peers: &TrialPeers,
+        item: &FrontierItem,
+        result: &CrawlResult,
+    ) {
+        if item.redelivered != 0
+            || !result.success
+            || result.markdown.raw.is_empty()
+            || result.markdown.raw.len() > TRIAL_RESULT_BYTES
+            || result.screenshot.is_some()
+            || result.pdf.is_some()
+            || result.mhtml.is_some()
+            || !result
+                .policy
+                .as_ref()
+                .is_some_and(|policy| policy.saving_mode == crawl4rs_core::SavingMode::Full)
+        {
+            return;
+        }
+        let Some(audit) = crawl4rs_core::request_signing::current_request_audit() else {
+            return;
+        };
+        let Ok(Some(billing)) = audit.page_allocation().await else {
+            return;
+        };
+        if billing.crawl_id.as_deref() != Some(item.crawl_id.as_str()) {
+            return;
+        }
+        let mut doc = PageDocument::from_result(result, Vec::new());
+        // Only the Markdown response can use this path. Omit bodies that the
+        // gateway would discard so a large raw document cannot delay the relay.
+        doc.raw_html.clear();
+        doc.html.clear();
+        doc.billing = Some(billing);
+        let Ok(body) = serde_json::to_vec(&doc) else {
+            return;
+        };
+        if body.len() > TRIAL_RESULT_BYTES
+            || !matches!(
+                tokio::time::timeout(Duration::from_millis(40), self.frontier.renew(item)).await,
+                Ok(Ok(())),
+            )
+        {
+            return;
+        }
+        let accepted = peers
+            .post(
+                &format!("/internal/crawls/{}/trial-result", item.crawl_id),
+                &body,
+            )
+            .await;
+        tracing::info!(crawl_id = %item.crawl_id, accepted, "trial result relay");
     }
 
     /// Stores the page of one frontier item. Usage is counted once, even when the item runs twice.
