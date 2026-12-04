@@ -424,7 +424,7 @@ pub async fn serve_signing_broker(bind: SocketAddr) -> io::Result<()> {
             "broker cluster region mismatch",
         ));
     }
-    let plane = Plane::open_regional(contract).await?;
+    let plane = Plane::open_regional_signer(contract).await?;
     let broker = Arc::new(Broker {
         signer,
         jobs: plane.jobs,
