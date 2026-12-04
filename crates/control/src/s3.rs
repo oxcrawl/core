@@ -20,10 +20,22 @@ pub struct S3Blob {
 impl S3Blob {
     pub fn from_env(bucket: &str) -> Result<Self, ControlError> {
         let region = Self::configured_region().unwrap_or_else(|_| "us-east-1".to_string());
-        Self::build(bucket, &region)
+        Self::build(bucket, &region, None)
     }
 
     pub fn from_regional_env(bucket: &str, region: &str) -> Result<Self, ControlError> {
+        Self::build_regional(bucket, region, None)
+    }
+
+    pub fn from_regional_audit_env(bucket: &str, region: &str) -> Result<Self, ControlError> {
+        Self::build_regional(bucket, region, Some(AuditHttpConnector))
+    }
+
+    fn build_regional(
+        bucket: &str,
+        region: &str,
+        connector: Option<AuditHttpConnector>,
+    ) -> Result<Self, ControlError> {
         let configured = Self::configured_region()
             .map_err(|_| ControlError::msg("regional storage requires OXCRAWL_S3_REGION"))?;
         if configured != region || bucket.trim().is_empty() {
@@ -31,14 +43,18 @@ impl S3Blob {
                 "regional storage bucket or region mismatch",
             ));
         }
-        Self::build(bucket, region)
+        Self::build(bucket, region, connector)
     }
 
     fn configured_region() -> Result<String, std::env::VarError> {
         std::env::var("OXCRAWL_S3_REGION").or_else(|_| std::env::var("CRAWL4RS_S3_REGION"))
     }
 
-    fn build(bucket: &str, region: &str) -> Result<Self, ControlError> {
+    fn build(
+        bucket: &str,
+        region: &str,
+        connector: Option<AuditHttpConnector>,
+    ) -> Result<Self, ControlError> {
         let mut builder = AmazonS3Builder::from_env()
             .with_bucket_name(bucket)
             .with_region(region)
@@ -53,6 +69,9 @@ impl S3Blob {
             builder = builder
                 .with_endpoint(endpoint)
                 .with_allow_http(loopback_fixture);
+        }
+        if let Some(connector) = connector {
+            builder = builder.with_http_connector(connector);
         }
         let store = builder
             .build()

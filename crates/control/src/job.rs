@@ -188,6 +188,20 @@ pub trait JobStore: Send + Sync {
         Err(ControlError::msg("regional billing validation unavailable"))
     }
 
+    /// Validate any attached billing and determine the archive's visibility.
+    async fn request_audit_is_private(
+        &self,
+        crawl_id: &str,
+        record: &crawl4rs_core::request_signing::RequestAuthorization,
+    ) -> Result<bool, ControlError> {
+        if record.billing.is_some() {
+            self.validate_billing(record).await?;
+        }
+        let header = self.get(crawl_id).await?
+            .ok_or_else(|| ControlError::msg("request audit crawl missing"))?;
+        Ok(approved_policy_binding(&header.payload_json)?.is_some())
+    }
+
     async fn defer_origin_budget(
         &self,
         _origin: &str,
@@ -247,6 +261,19 @@ pub trait JobStore: Send + Sync {
     ) -> Result<(), ControlError> {
         Err(ControlError::msg("durable signing admission unavailable"))
     }
+    /// Verify the signed billing context before consuming signing capacity.
+    async fn reserve_billed_request_signature(
+        &self,
+        record: &crawl4rs_core::request_signing::RequestAuthorization,
+        workspace_rps: u32,
+    ) -> Result<(), ControlError> {
+        self.validate_billing(record)
+            .await
+            .map_err(|_| ControlError::SigningBillingRejected)?;
+        self.reserve_request_signature(&record.request_id, record.created, workspace_rps)
+            .await
+    }
+
     async fn prune_expired_request_signatures(&self) -> Result<(), ControlError> {
         Err(ControlError::msg(
             "durable signing identity cleanup unavailable",
@@ -393,6 +420,21 @@ pub trait JobStore: Send + Sync {
     /// Removes expired extracted values in a bounded batch.
     async fn purge_expired_projections(&self) -> Result<usize, ControlError> {
         Ok(0)
+    }
+    /// Fence the audit archive write and return its visibility.
+    async fn begin_request_audit(
+        &self,
+        crawl_id: &str,
+        record: &crawl4rs_core::request_signing::RequestAuthorization,
+    ) -> Result<bool, ControlError> {
+        let private = self.request_audit_is_private(crawl_id, record).await?;
+        self.append_event(
+            crawl_id,
+            "request_authorizing",
+            &serde_json::json!({"request_id":record.request_id,"created":record.created}),
+        )
+        .await?;
+        Ok(private)
     }
     async fn append_event(
         &self,
