@@ -66,7 +66,10 @@ lookups use their existing local path.
 
 Redis stores complete, directly fetched successful policies and their
 validators. Redirects, failures, partial responses, Retry-After responses,
-and responses marked private, no-store, or no-cache use the existing path.
+and responses with a Vary header or any Cache-Control field marked private,
+no-store, or no-cache use the local path.
+Workers using the current key version warm their shared cache as policies are
+re-fetched. Entries written under the earlier key version expire normally.
 The shared entry retains the original one-hour expiry, and local publisher
 pacing still applies. Redis commands have a 30 ms budget and fall back to
 normal robots acquisition on a miss, timeout, or invalid entry. Monitor
@@ -95,14 +98,17 @@ three per page) run concurrently within existing lane admission bounds. Writes
 finish before the page is published; a failed write never publishes success.
 Markdown-only requests do not download HTML. A complete bounded card can supply
 markdown directly from TiKV only when its length and content hash match the S3
-artifact reference; truncated cards still load the full object. Markdown up to
-64KiB also retains an inline TiKV copy after its S3 write succeeds; larger
-bodies continue to use object references. S3 remains the
-durable artifact store, and no local result cache or alternate task truth is used.
+artifact reference; truncated cards still load the full object. Object reads
+check the declared size when present and verify the hash of content-addressed
+objects before using the body. Markdown up to 64KiB also retains an inline TiKV
+copy after its S3 write succeeds; larger bodies continue to use object
+references. S3 remains the durable artifact store, and no local result cache
+or alternate task truth is used.
 
-Page availability is checked every 50ms after each completed read; terminal
-status is checked at most every 500ms after each completed status read. The wait
-deadline includes storage reads and body hydration. Structured logs correlate
+Page probes are spaced 50ms apart for the first two seconds and 250ms apart
+after that. Status probes use intervals of 500ms and 1s. A terminal status
+triggers an immediate page probe. The wait deadline includes storage reads
+and body hydration. Structured logs correlate
 `synchronous page latency` (admission, wait, total), `page acquisition and
 processing latency`, and `page durable publication latency` by crawl ID.
 These timings must be measured in the deployment environment before claiming
@@ -122,18 +128,19 @@ Result-read records include completed read count/time even on timeout; artifact
 write records separate object persistence from overall durable publication.
 
 Synchronous single-page requests use an internal result wait and active worker
-wake by default when the Gateway has an internal token. The direct waiter
-remains registered for the caller's request budget. Storage probes slow down
-after the first two seconds of a wait. Set
-`OXCRAWL_TRIAL_FETCH_WAKE_PEERS` on Admit to the loopback addresses of the
-HTTP and Browser fetch slots. The durable TiKV wake remains available if a
-slot cannot be reached. Set `OXCRAWL_TRIAL_ADMIT_RESULT_PEERS` on fetch
-slots to the loopback Admit addresses. An eligible document can be sent
-directly once it passes policy and lease checks and needs no durable artifact.
-The worker still publishes the durable page and history recovery settles
-its reservation. Streaming callers receive the direct result as a preview
-and a completion event after durable publication. The Gateway falls back
-to reading the same crawl ID if the direct connection is unavailable.
+wake when the Gateway has an internal token. Admit reserves a bounded notification
+slot before enqueue for eligible requests. Fetch sends the crawl ID after durable
+publication. The waiter reads the committed page on notification. Polling the
+same crawl ID recovers from lost notifications, restarts and exhausted slots.
+The registration is released when the caller stops waiting. An unused reservation
+between submit and wait expires after five seconds.
+
+Set `OXCRAWL_TRIAL_FETCH_WAKE_PEERS` on Admit to the active HTTP and Browser
+fetch loopback listeners. Set `OXCRAWL_TRIAL_ADMIT_RESULT_PEERS` on Fetch to
+the Admit listeners serving Gateway waits. During a blue/green switch, validate
+these targets against the listeners and Gateway upstream before retiring the
+old slots. Deploy the Admit handler before enabling the new Fetch notification.
+A missing handler or unavailable peer leaves durable polling in effect.
 
 General-public workers use an unsigned public `GET /robots.txt` with the
 same TiKV per-origin bucket and cooldown as page traffic. The partition owner
@@ -307,11 +314,24 @@ A contentless response titled “Redirecting” with an inline call to
 authorizes navigations through the usual network policy. HTML fragments without
 an explicit body tag can be delivered when the processor extracts visible text
 and Markdown from them.
-Any browser retries consume only the allowance left by HTTP. TiKV publishes
-the browser queue entry and retires the source item in one transaction fenced
-by the source delivery token. The outstanding logical page transfers to the
-browser item. Restarting the source after a committed handoff does not enqueue
-another copy.
+Any browser retries consume only the allowance left by HTTP. A regional
+handoff checks the source delivery token and running crawl status while
+committing the browser queue entry, source completion marker, and browser
+wake epoch together. Idle browser workers can observe the committed epoch
+even if the source worker exits immediately. Each wake probe reads a fresh
+snapshot with a 250ms budget. Idle workers can retry a stalled probe within
+their existing polling deadline. A retry after an unknown commit reuses the
+same browser delivery ID and confirms the handoff from the source completion
+marker.
+
+Each lane keeps one pull in flight. Heartbeats and partition refreshes run
+while it waits, with a one-second deadline for each ownership request. A failed
+refresh clears the local assignments for the next pull. TiKV validates
+partition ownership before issuing each delivery lease, and the Worker can
+still process leases returned by the in-flight pull. During shutdown, the
+Worker stops starting pulls and gives the current pull up to one second of
+the existing drain budget to return. It processes any returned deliveries
+within the remaining budget. Leases from an unresolved pull expire normally.
 
 For regional reliability measurement, `page terminal outcome` records the
 first durable publication with the crawl ID, logical page ID, lane, acquisition
@@ -321,9 +341,9 @@ interrupted` to investigate failed intermediate attempts, and `synchronous page
 result reads` to distinguish result failures from reader deadlines. A successful
 read can carry a failed page. Separate result readability and format-specific
 content checks from durable publication, and use terminal job state for accepted
-pages whose outcome log is missing. A synchronous reader retries consecutive
-page-body read errors at 50 ms intervals, up to five reads within its original
-deadline.
+pages whose outcome log is missing. A synchronous reader stops after five
+consecutive page-read failures, including reads after observing a terminal
+status. Retries use the normal probe interval and the original deadline.
 
 `crawl admission outcome` records accepted, existing and rejected batch or
 recursive submissions at the internal API. `crawl request outcome` records

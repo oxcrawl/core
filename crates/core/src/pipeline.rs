@@ -18,6 +18,14 @@ use url::Url;
 const RETRY_BACKOFF: Duration = Duration::from_millis(200);
 const MAX_BATCH_DELAY_MS: u64 = 300_000;
 
+fn batch_profiles(config: &CrawlerRunConfig) -> &[CrawlerRunConfig] {
+    if config.configs.is_empty() {
+        std::slice::from_ref(config)
+    } else {
+        &config.configs
+    }
+}
+
 struct RedirectRetry {
     request: FetchRequest,
     signals: crate::ContentSignals,
@@ -600,12 +608,7 @@ impl Pipeline {
     ///
     /// Panics if polled outside a Tokio runtime.
     pub async fn arun_many(&self, urls: &[String], cfg: &CrawlerRunConfig) -> Vec<CrawlResult> {
-        let configs = if cfg.configs.is_empty() {
-            std::slice::from_ref(cfg)
-        } else {
-            cfg.configs.as_slice()
-        };
-        self.arun_matched(urls, configs).await
+        self.arun_matched(urls, batch_profiles(cfg)).await
     }
 
     /// Returns results from [`Self::spawn_matched`] reordered by input index.
@@ -657,6 +660,33 @@ impl Pipeline {
         urls: &[String],
         configs: &[CrawlerRunConfig],
     ) -> mpsc::Receiver<(usize, CrawlResult)> {
+        self.spawn_batch_results(urls, configs, None, |index, result| (index, result))
+    }
+
+    /// Streams single-page results in completion order, using the same profiles
+    /// as [`Self::arun_many`]. When the result channel fills, the scheduler
+    /// stops starting pages. Closing the channel cancels unfinished page futures.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called outside a Tokio runtime.
+    pub fn spawn_many(
+        &self,
+        urls: &[String],
+        cfg: &CrawlerRunConfig,
+    ) -> mpsc::Receiver<CrawlResult> {
+        let configs = batch_profiles(cfg);
+        let buffer_limit = configs[0].semaphore_count.max(1);
+        self.spawn_batch_results(urls, configs, Some(buffer_limit), |_, result| result)
+    }
+
+    fn spawn_batch_results<T: Send + 'static>(
+        &self,
+        urls: &[String],
+        configs: &[CrawlerRunConfig],
+        buffer_limit: Option<usize>,
+        map_result: fn(usize, CrawlResult) -> T,
+    ) -> mpsc::Receiver<T> {
         let config_error = if configs.is_empty() {
             Some("batch requires a crawl configuration")
         } else {
@@ -680,7 +710,7 @@ impl Pipeline {
         } else {
             workers.saturating_mul(2).max(1)
         };
-        let (out_tx, out_rx) = mpsc::channel(result_buffer);
+        let (out_tx, out_rx) = mpsc::channel(result_buffer.min(buffer_limit.unwrap_or(usize::MAX)));
         let jobs: Vec<_> = urls
             .iter()
             .map(|url| Arc::<str>::from(url.as_str()))
@@ -703,16 +733,20 @@ impl Pipeline {
                         FailureCode::InvalidOptions,
                         message,
                     );
-                    if out_tx.send((idx, result)).await.is_err() {
+                    if out_tx.send(map_result(idx, result)).await.is_err() {
                         break;
                     }
                 }
                 return;
             }
-            let mut jobs = jobs.into_iter().enumerate();
+            let mut jobs = jobs.into_iter().enumerate().peekable();
             let mut set = JoinSet::new();
             let mut started = HashMap::with_capacity(workers);
-            loop {
+            while !set.is_empty() || jobs.peek().is_some() {
+                // Backpressure reaches admission before another URL can start.
+                let Ok(output) = out_tx.reserve().await else {
+                    break;
+                };
                 while set.len() < workers && !out_tx.is_closed() {
                     let Some((idx, url)) = jobs.next() else {
                         break;
@@ -749,9 +783,7 @@ impl Pipeline {
                         "crawl task failed",
                     )
                 });
-                if out_tx.send((idx, result)).await.is_err() {
-                    break;
-                }
+                output.send(map_result(idx, result));
             }
             set.shutdown().await;
         });

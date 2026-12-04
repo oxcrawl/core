@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Exercise the dependency gate against small, offline Cargo workspaces."""
+import json
 import os
 import shutil
 import subprocess
@@ -34,7 +35,7 @@ class ProductionDependencies(unittest.TestCase):
         )
         return package
 
-    def run_gate(self, *, locked=True):
+    def run_gate(self, *options, locked=True):
         if locked:
             subprocess.run(
                 ["cargo", "generate-lockfile", "--offline", "--quiet"],
@@ -44,7 +45,7 @@ class ProductionDependencies(unittest.TestCase):
             )
         # The gate should find the release manifest even from another directory.
         return subprocess.run(
-            [sys.executable, self.gate],
+            [sys.executable, self.gate, *options],
             cwd=self.gate.parent,
             env=self.env,
             text=True,
@@ -103,6 +104,122 @@ tokio-postgres = { path = "../tokio-postgres", optional = true }
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("Could not resolve production worker dependencies", result.stderr)
         self.assertEqual(result.stdout, "")
+
+    def test_license_inventory_is_stable_and_keeps_manifest_declarations(self):
+        self.package("crawl4rs-cli", """
+license = "UNLICENSED"
+
+[dependencies]
+normal-lib = { path = "normal-lib" }
+
+[build-dependencies]
+build-lib = { path = "build-lib" }
+
+[dev-dependencies]
+test-lib = { path = "test-lib" }
+""")
+        self.package("normal-lib", """
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+build-lib = { path = "../build-lib" }
+""")
+        self.package("build-lib")
+        self.package("test-lib", 'license = "MIT"\n')
+        result = self.run_gate("--license-inventory")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), [
+            {"package": "build-lib", "version": "0.1.0", "source": "path:build-lib", "license": None},
+            {"package": "crawl4rs-cli", "version": "0.1.0", "source": "path:.", "license": "UNLICENSED"},
+            {"package": "normal-lib", "version": "0.1.0", "source": "path:normal-lib", "license": "MIT OR Apache-2.0"},
+        ])
+
+    def test_captured_production_tree_uses_the_same_gate_as_live_resolution(self):
+        self.package("crawl4rs-cli", 'license = "UNLICENSED"\n')
+        captured = self.root / "production-dependencies.tsv"
+        captured.write_text("crawl4rs-cli v0.1.0 (/src)\tUNLICENSED\n", encoding="utf-8")
+
+        resolved = self.run_gate("--license-inventory")
+        from_builder = self.run_gate(
+            "--license-inventory", "--tree-file", captured, "--tree-root", "/src", locked=False,
+        )
+        self.assertEqual(from_builder.returncode, 0, from_builder.stderr)
+        self.assertEqual(from_builder.stdout, resolved.stdout)
+
+        with captured.open("a", encoding="utf-8") as tree:
+            tree.write("tokio-postgres v0.7.0\tMIT\n")
+        forbidden = self.run_gate("--license-inventory", "--tree-file", captured, locked=False)
+        self.assertEqual(forbidden.returncode, 1)
+        self.assertIn("forbidden dependencies: tokio-postgres", forbidden.stderr)
+        self.assertEqual(forbidden.stdout, "")
+
+    def test_inventory_keeps_a_path_and_git_dependency_with_the_same_name_and_version(self):
+        self.env["CARGO_HOME"] = str(self.root / "cargo-home")
+        local = self.package("shared-name", 'license = "MIT"\n')
+        remote = self.root / "git-source"
+        shutil.copytree(local, remote)
+        subprocess.run(["git", "init", "--quiet"], cwd=remote, check=True)
+        subprocess.run(["git", "add", "Cargo.toml", "src"], cwd=remote, check=True)
+        subprocess.run([
+            "git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+            "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "fixture",
+        ], cwd=remote, check=True)
+        self.package("crawl4rs-cli", f'''
+[dependencies]
+local-copy = {{ package = "shared-name", path = "shared-name" }}
+git-copy = {{ package = "shared-name", git = "{remote.as_uri()}" }}
+''')
+        subprocess.run(["cargo", "generate-lockfile", "--quiet"], cwd=self.root,
+                       env=self.env | {"CARGO_NET_OFFLINE": "false"}, check=True)
+        for scope in ("--license-inventory", "--workspace-license-inventory"):
+            with self.subTest(scope=scope):
+                result = self.run_gate(scope, locked=False)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                rows = [row for row in json.loads(result.stdout) if row["package"] == "shared-name"]
+                self.assertEqual(len(rows), 2)
+                self.assertTrue(all(row["version"] == "0.1.0" and row["license"] == "MIT" for row in rows))
+                self.assertIn("path:shared-name", {row["source"] for row in rows})
+                self.assertTrue(any(row["source"].startswith(remote.as_uri() + "#") for row in rows))
+
+    def test_workspace_inventory_covers_optional_dev_and_off_target_dependencies(self):
+        self.package("crawl4rs-cli", """
+[workspace]
+members = ["workspace-only"]
+exclude = ["tokio-postgres", "dev-fixture", "windows-fixture"]
+resolver = "2"
+
+[dependencies]
+tokio-postgres = { path = "tokio-postgres", optional = true }
+
+[dev-dependencies]
+dev-fixture = { path = "dev-fixture" }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-fixture = { path = "windows-fixture" }
+""")
+        self.package("tokio-postgres", 'license = "MIT"\n')
+        self.package("dev-fixture")
+        self.package("windows-fixture", 'license = "BSD-3-Clause"\n')
+        self.package("workspace-only", 'license = "Apache-2.0"\n')
+
+        production = self.run_gate("--license-inventory")
+        self.assertEqual(production.returncode, 0, production.stderr)
+        self.assertEqual(
+            [row["package"] for row in json.loads(production.stdout)],
+            ["crawl4rs-cli"],
+        )
+        workspace = self.run_gate("--workspace-license-inventory")
+        self.assertEqual(workspace.returncode, 0, workspace.stderr)
+        self.assertEqual(
+            {row["package"]: row["license"] for row in json.loads(workspace.stdout)},
+            {
+                "crawl4rs-cli": None,
+                "dev-fixture": None,
+                "tokio-postgres": "MIT",
+                "windows-fixture": "BSD-3-Clause",
+                "workspace-only": "Apache-2.0",
+            },
+        )
 
 
 if __name__ == "__main__":

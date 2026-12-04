@@ -2,6 +2,7 @@
 use crate::browser_startup::{open_or_create_directory, run_ring, startup_ring};
 use crate::ingress::operation;
 use crate::ring_file::{open_at, read_up_to_at, sync_data, write_all_at};
+use crawl4rs_core::MAX_STORED_OBJECT_BYTES;
 use io_uring::{IoUring, opcode, types};
 use std::{
     ffi::{CStr, CString},
@@ -15,7 +16,6 @@ use std::{
 };
 use tokio::sync::{Semaphore, SemaphorePermit};
 
-const MAX_BYTES: usize = 64 * 1024 * 1024;
 const CHUNK: usize = 64 * 1024;
 const OPCODES: &[u8] = &[
     opcode::MkDirAt::CODE,
@@ -43,7 +43,7 @@ impl RingLocalObjects {
     }
 
     pub async fn put(&self, key: &str, bytes: &[u8]) -> io::Result<()> {
-        if bytes.len() > MAX_BYTES {
+        if bytes.len() > MAX_STORED_OBJECT_BYTES {
             return Err(too_large());
         }
         let name = object_key(key)?;
@@ -141,18 +141,18 @@ fn read_object(ring: &mut IoUring, file: &OwnedFd) -> io::Result<Vec<u8>> {
             "local object is not a regular file",
         ));
     }
-    if stat.stx_size > MAX_BYTES as u64 {
+    if stat.stx_size > MAX_STORED_OBJECT_BYTES as u64 {
         return Err(too_large());
     }
     let mut output = Vec::with_capacity(stat.stx_size as usize);
     let mut buffer = vec![0; CHUNK];
     loop {
-        let size = CHUNK.min(MAX_BYTES + 1 - output.len());
+        let size = CHUNK.min(MAX_STORED_OBJECT_BYTES + 1 - output.len());
         let count = read_up_to_at(ring, file.as_fd(), &mut buffer[..size], output.len() as u64)?;
         if count == 0 {
             return Ok(output);
         }
-        if count > MAX_BYTES - output.len() {
+        if count > MAX_STORED_OBJECT_BYTES - output.len() {
             return Err(too_large());
         }
         output.extend_from_slice(&buffer[..count]);

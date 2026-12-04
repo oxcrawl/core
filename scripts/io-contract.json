@@ -6,6 +6,7 @@
     "Chromium",
     "TiKV/PD",
     "S3",
+    "Redis (optional shared robots cache)",
     "stunnel (independently operated TLS termination and data tunnels)"
   ],
   "unmigrated_transports": [],
@@ -48,6 +49,12 @@
       "id": "logging",
       "library": "tracing-subscriber",
       "reason": "Logging library internals are excluded; custom synchronous file or socket sinks remain in scope.",
+      "source_findings": {}
+    },
+    {
+      "id": "robots-redis",
+      "library": "redis",
+      "reason": "Existing upstream transport calls are limited to get_multiplexed_async_connection_with_config and command.query_async in crates/schedule/src/robots/shared.rs. Cache admission is capped at eight concurrent operations, with a 30 ms transport budget. This inventory entry grants no source findings.",
       "source_findings": {}
     }
   ]

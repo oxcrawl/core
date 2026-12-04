@@ -1,8 +1,17 @@
 # oxcrawl Core
 
-Rust crawling and task execution engine for oxcrawl. Core prioritizes io_uring for direct network and filesystem I/O.
+Rust crawling and task execution engine for oxcrawl. Core uses io_uring for its direct network and filesystem payload I/O.
 
-A local build, worker capability probe, and the checks used in CI are documented in the [contributor guide](CONTRIBUTING.md).
+## Build and verify
+
+After installing the Linux prerequisites, build the worker and run the contributor checks. [Contributor guide](CONTRIBUTING.md)
+
+```bash
+cargo build --locked -p crawl4rs-cli
+bash scripts/check-core.sh
+```
+
+The contributor guide also covers the worker capability probe and the database fixtures for integration tests.
 
 ## Architecture
 

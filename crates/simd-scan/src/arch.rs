@@ -110,8 +110,8 @@ pub(super) unsafe fn find_header_end_avx2(buf: &[u8]) -> Option<usize> {
             }
             i += 32;
         }
-        memchr::memmem::find(&buf[i.saturating_sub(3)..], b"\r\n\r\n")
-            .map(|pos| i.saturating_sub(3) + pos)
+        // Each vector candidate already checked its following three bytes.
+        memchr::memmem::find(&buf[i..], b"\r\n\r\n").map(|pos| i + pos)
     }
 }
 

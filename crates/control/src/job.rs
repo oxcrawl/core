@@ -92,6 +92,16 @@ pub struct CrawlEvent {
     pub body: serde_json::Value,
 }
 
+/// A window of stored crawl events and its continuation before visibility filtering.
+#[derive(Debug, Default)]
+pub struct EventWindow {
+    pub events: Vec<CrawlEvent>,
+    /// The last inspected sequence when more rows may remain.
+    pub next_after: Option<i64>,
+}
+
+pub(crate) const MAX_EVENT_SCAN_ROWS: u32 = 10_000;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct StoredPage {
     pub seq: i64,
@@ -405,6 +415,20 @@ pub trait JobStore: Send + Sync {
         crawl_id: &str,
         after: i64,
     ) -> Result<Vec<CrawlEvent>, ControlError>;
+    /// Reads at most one window. A filtered window can be empty and still have a continuation.
+    async fn event_window(
+        &self,
+        crawl_id: &str,
+        after: i64,
+        limit: u32,
+    ) -> Result<EventWindow, ControlError> {
+        let limit = limit.clamp(1, MAX_EVENT_SCAN_ROWS) as usize;
+        let mut events = self.events_after(crawl_id, after).await?;
+        let more = events.len() > limit;
+        events.truncate(limit);
+        let next_after = events.last().filter(|_| more).map(|event| event.seq);
+        Ok(EventWindow { events, next_after })
+    }
     async fn set_page_limit(&self, id: &str, page_limit: i64) -> Result<(), ControlError>;
     async fn progress(&self, id: &str) -> Result<Option<CrawlProgress>, ControlError>;
     /// Keeps unseen URLs that still fit in the page budget and counts them as outstanding.

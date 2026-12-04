@@ -1,6 +1,8 @@
 //! Worker HTTP. The public entry is the separate crawl4rs-gateway repository.
 
-use crate::service::{AdmitOutcome, CrawlService, FetchOutcome, LEGACY_OUTPUT_BYTES};
+use crate::service::{
+    AdmitOutcome, BoundedOutput, CrawlService, FetchOutcome, LEGACY_OUTPUT_BYTES, response_bytes,
+};
 use async_trait::async_trait;
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, FromRef, Path, Query, State};
@@ -14,14 +16,43 @@ use crawl4rs_core::{CrawlResult, LlmClient};
 use crawl4rs_fetch_uring::{RingStreamConnection, RingStreamIngress, STREAM_INGRESS_CONNECTIONS};
 use crawl4rs_wire::{
     AdmitOutcome as WireAdmit, AdmitRequest, CrawlView, EventPoll, LegacyJob, LegacyJobCreated,
-    LegacyJobRequest, LlmRequest, LlmResponse, MapRequest, MapResponse, PageList, PageRequest,
-    PageResponse, ParseRequest, ParseResponse, PreviewRequest, RunRequest,
+    LegacyJobRequest, LlmRequest, LlmResponse, MAX_EVENT_POLL_RESPONSE_BYTES,
+    MAX_LEGACY_JSON_RESPONSE_BYTES, MAX_PAGE_LIST_RESPONSE_BYTES, MapRequest, MapResponse,
+    PageRequest, PageResponse, ParseRequest, ParseResponse, PreviewRequest, RunRequest,
 };
 use futures_util::stream::unfold;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::Duration;
 use subtle::ConstantTimeEq;
+
+async fn json_response<T: Serialize + Send + 'static>(value: T) -> Response {
+    crawl4rs_core::run_cpu(move || Json(value).into_response()).await
+}
+
+async fn bounded_json_response<T: Serialize + Send + 'static>(value: T, limit: usize) -> Response {
+    crawl4rs_core::run_cpu(move || {
+        let mut output = BoundedOutput::new(limit);
+        match serde_json::to_writer(&mut output, &value) {
+            Ok(()) => (
+                [(axum::http::header::CONTENT_TYPE, "application/json")],
+                output.into_bytes(),
+            )
+                .into_response(),
+            Err(error) if error.io_error_kind() == Some(std::io::ErrorKind::FileTooLarge) => (
+                StatusCode::BAD_GATEWAY,
+                "regional operation exceeds the response size limit",
+            )
+                .into_response(),
+            Err(_) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "worker response encoding failed",
+            )
+                .into_response(),
+        }
+    })
+    .await
+}
 
 #[async_trait]
 pub trait TenantUsage: Send + Sync {
@@ -78,6 +109,10 @@ pub fn router(state: WorkerState) -> Router {
             "/internal/crawls/{id}/trial-result",
             post(relay_trial_result)
                 .layer(DefaultBodyLimit::max(crate::service::TRIAL_RESULT_BYTES)),
+        )
+        .route(
+            "/internal/crawls/{id}/trial-committed",
+            post(notify_trial_committed),
         )
         .route("/internal/crawls/{id}/events", get(events))
         .route("/internal/crawls/{id}/cancel", post(cancel))
@@ -758,6 +793,48 @@ mod readiness_tests {
     use crawl4rs::Crawler;
     use crawl4rs_control::{DirBlob, MemoryFrontier, PostgresJobs};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn page_list_rejects_excess_requests_until_a_response_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = Arc::new(CrawlService::new(
+            Arc::new(Crawler::idle()),
+            Arc::new(PostgresJobs::test_fixture().await),
+            Arc::new(DirBlob::open(dir.path().join("objects")).unwrap()),
+            Arc::new(MemoryFrontier::new()),
+            WorkerRole::Http,
+            None,
+        ));
+        let state = Arc::new(WorkerState {
+            service,
+            llm: Arc::new(crawl4rs_core::DisabledLlm),
+            token: None,
+            audit_read_token: None,
+            usage: None,
+        });
+        let id = uuid::Uuid::new_v4().to_string();
+        let request = || {
+            list_pages(
+                State(Arc::clone(&state)),
+                Path(id.clone()),
+                Query(PageQuery {
+                    after: 0,
+                    limit: 1,
+                    include_html: false,
+                }),
+            )
+        };
+
+        let mut responses = Vec::new();
+        for _ in 0..4 {
+            let response = request().await;
+            assert_eq!(response.status(), StatusCode::OK);
+            responses.push(response);
+        }
+        assert_eq!(request().await.status(), StatusCode::SERVICE_UNAVAILABLE);
+        drop(responses.pop().unwrap());
+        assert_eq!(request().await.status(), StatusCode::OK);
+    }
 
     #[test]
     fn standalone_model_input_requires_success_and_an_ai_input_policy() {
@@ -1978,7 +2055,7 @@ async fn pages(State(state): State<Arc<WorkerState>>, Json(body): Json<PageReque
         "crawl request outcome"
     );
     match outcome {
-        Ok(FetchOutcome::Page(document)) => Json(PageResponse::Page { document }).into_response(),
+        Ok(FetchOutcome::Page(document)) => json_response(PageResponse::Page { document }).await,
         Ok(FetchOutcome::Remote { peer }) => Json(PageResponse::Remote { peer }).into_response(),
         Err(error) => request_failure_response(error),
     }
@@ -2216,12 +2293,37 @@ async fn list_pages(
     Path(id): Path<String>,
     Query(query): Query<PageQuery>,
 ) -> Response {
+    // Each admitted response can retain up to 64 MiB of encoded JSON.
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+
+    // Accept the regional maximum plus the gateway's pagination lookahead.
+    if query.limit > crate::service::MAX_CRAWL_PAGES as i64 + 1 {
+        return (StatusCode::BAD_REQUEST, "page list limit exceeds 101").into_response();
+    }
+    let Ok(permit) = SLOTS.try_acquire() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "page list capacity exhausted",
+        )
+            .into_response();
+    };
     match state
         .service
-        .page_bodies(&id, query.after, query.limit, query.include_html)
+        .encode_page_list(
+            &id,
+            query.after,
+            query.limit,
+            query.include_html,
+            MAX_PAGE_LIST_RESPONSE_BYTES,
+            permit,
+        )
         .await
     {
-        Ok(pages) => Json(PageList { pages }).into_response(),
+        Ok(bytes) => (
+            [(axum::http::header::CONTENT_TYPE, "application/json")],
+            bytes,
+        )
+            .into_response(),
         Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err).into_response(),
     }
 }
@@ -2259,6 +2361,24 @@ async fn relay_trial_result(
     }
 }
 
+async fn notify_trial_committed(
+    State(state): State<Arc<WorkerState>>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<String>,
+) -> StatusCode {
+    if !trial_token_matches(&state, &headers) {
+        return StatusCode::UNAUTHORIZED;
+    }
+    if state
+        .service
+        .notify_trial_result(&id, crate::service::TrialResult::Committed)
+    {
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::NOT_FOUND
+    }
+}
+
 async fn wait_single_page(
     State(state): State<Arc<WorkerState>>,
     headers: axum::http::HeaderMap,
@@ -2272,34 +2392,23 @@ async fn wait_single_page(
     let Ok(_permit) = SLOTS.try_acquire() else {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     };
-    let durable = state.service.wait_page(
-        &id,
-        Duration::from_millis(query.wait_ms.unwrap_or(2_000).clamp(1, 315_000)),
-        query.include_html,
-    );
-    tokio::pin!(durable);
+    let timeout = Duration::from_millis(query.wait_ms.unwrap_or(2_000).clamp(1, 315_000));
     let watching =
         query.early_result && !query.include_html && !state.service.approved_source_mode();
-    let outcome = if let Some(mut early) = watching
-        .then(|| state.service.wait_trial_result(&id))
-        .flatten()
-    {
-        tokio::select! {
-            early = &mut early.receiver => match early {
-                Ok(document) => return (
-                    [(CACHE_CONTROL, "no-store"),
-                     (axum::http::HeaderName::from_static("x-oxcrawl-trial-result"), "early")],
-                    Json(document),
-                ).into_response(),
-                Err(_) => durable.await,
-            },
-            outcome = &mut durable => outcome,
-        }
-    } else {
-        durable.await
-    };
+    let (outcome, early_result) = state
+        .service
+        .wait_page_with_notification(&id, timeout, query.include_html, watching, watching)
+        .await;
     match outcome {
-        Ok(document) => ([(CACHE_CONTROL, "no-store")], Json(document)).into_response(),
+        Ok(document) => {
+            let mut response = json_response(document).await;
+            let headers = response.headers_mut();
+            headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            if early_result {
+                headers.insert("x-oxcrawl-trial-result", HeaderValue::from_static("early"));
+            }
+            response
+        }
         Err(error) => request_failure_response(error),
     }
 }
@@ -2315,6 +2424,14 @@ async fn events(
     Path(id): Path<String>,
     Query(query): Query<AfterQuery>,
 ) -> Response {
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+    let Ok(permit) = SLOTS.try_acquire() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "event poll capacity exhausted",
+        )
+            .into_response();
+    };
     let Ok(mut events) = state.service.events_after(&id, query.after).await else {
         return (StatusCode::INTERNAL_SERVER_ERROR, "events").into_response();
     };
@@ -2338,7 +2455,73 @@ async fn events(
         events = available;
         terminal &= events.is_empty();
     }
-    Json(EventPoll { events, terminal }).into_response()
+    crawl4rs_core::run_cpu(move || {
+        match encode_event_poll(
+            EventPoll { events, terminal },
+            MAX_EVENT_POLL_RESPONSE_BYTES,
+        ) {
+            Ok(bytes) => (
+                [(axum::http::header::CONTENT_TYPE, "application/json")],
+                response_bytes(bytes, permit),
+            )
+                .into_response(),
+            Err(error) if error.kind() == std::io::ErrorKind::FileTooLarge => (
+                StatusCode::BAD_GATEWAY,
+                "crawl event exceeds the response size limit",
+            )
+                .into_response(),
+            Err(_) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "event poll encoding failed",
+            )
+                .into_response(),
+        }
+    })
+    .await
+}
+
+fn encode_event_poll(poll: EventPoll, limit: usize) -> std::io::Result<Vec<u8>> {
+    use std::io::{Error, ErrorKind};
+    const OPEN: &[u8] = b"{\"events\":[";
+    const MORE: &[u8] = b"],\"terminal\":false}";
+    const END: &[u8] = b"],\"terminal\":true}";
+
+    let mut terminal = poll.terminal;
+    let reserved = if poll.events.is_empty() && terminal {
+        END.len()
+    } else {
+        MORE.len()
+    };
+    let body_limit = limit.checked_sub(reserved).ok_or(ErrorKind::FileTooLarge)?;
+    let mut output = BoundedOutput::new(body_limit);
+    std::io::Write::write_all(&mut output, OPEN)?;
+    for (index, event) in poll.events.into_iter().enumerate() {
+        let before = output.len();
+        let separator = if index == 0 {
+            Ok(())
+        } else {
+            std::io::Write::write_all(&mut output, b",")
+        };
+        let written = separator
+            .and_then(|()| serde_json::to_writer(&mut output, &event).map_err(Error::from));
+        match written {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::FileTooLarge && index > 0 => {
+                // Resume from the last complete event on the next poll.
+                output.truncate(before);
+                terminal = false;
+                break;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    let suffix = if terminal { END } else { MORE };
+    let mut bytes = output.into_bytes();
+    bytes
+        .try_reserve_exact(suffix.len())
+        .map_err(Error::other)?;
+    bytes.extend_from_slice(suffix);
+    Ok(bytes)
 }
 
 async fn cancel(State(state): State<Arc<WorkerState>>, Path(id): Path<String>) -> Response {
@@ -2391,7 +2574,7 @@ async fn legacy_run(
         Err(err) => return (StatusCode::BAD_REQUEST, err).into_response(),
     };
     match legacy_results(&state.service, &id).await {
-        Ok(results) => Json(results).into_response(),
+        Ok(results) => bounded_json_response(results, MAX_LEGACY_JSON_RESPONSE_BYTES).await,
         Err(err) => (StatusCode::BAD_GATEWAY, err).into_response(),
     }
 }
@@ -2416,8 +2599,9 @@ async fn legacy_stream(
             let (service, id, mut after, mut pending) = state?;
             loop {
                 if let Some(result) = pending.pop_front() {
+                    let line = crawl4rs_core::run_cpu(move || format!("{result}\n")).await;
                     return Some((
-                        Ok::<String, std::io::Error>(format!("{result}\n")),
+                        Ok::<String, std::io::Error>(line),
                         Some((service, id, after, pending)),
                     ));
                 }
@@ -2475,7 +2659,13 @@ async fn legacy_submit(
 
 async fn legacy_job(State(state): State<Arc<WorkerState>>, Path(id): Path<String>) -> Response {
     match state.service.legacy_job(&id).await {
-        Ok(Some((status, results))) => Json(LegacyJob { status, results }).into_response(),
+        Ok(Some((status, results))) => {
+            bounded_json_response(
+                LegacyJob { status, results },
+                MAX_LEGACY_JSON_RESPONSE_BYTES,
+            )
+            .await
+        }
         Ok(None) => StatusCode::NOT_FOUND.into_response(),
         Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err).into_response(),
     }
@@ -2512,7 +2702,7 @@ async fn llm(State(state): State<Arc<WorkerState>>, Json(body): Json<LlmRequest>
     };
     let prompt = format!("{}\n{source}", body.path);
     match state.llm.complete(&prompt).await {
-        Ok(result) => Json(LlmResponse { result, page }).into_response(),
+        Ok(result) => json_response(LlmResponse { result, page }).await,
         Err(err) => (StatusCode::BAD_GATEWAY, err.to_string()).into_response(),
     }
 }
@@ -2559,7 +2749,7 @@ async fn map_links(
         )
         .await
     {
-        Ok(links) => Json(MapResponse { links }).into_response(),
+        Ok(links) => json_response(MapResponse { links }).await,
         Err(err) => (StatusCode::BAD_REQUEST, err).into_response(),
     }
 }
@@ -2569,15 +2759,23 @@ async fn parse_document(
     Json(body): Json<ParseRequest>,
 ) -> Response {
     use base64::Engine;
-    let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(body.bytes.as_bytes()) else {
+    let ParseRequest {
+        content_type,
+        name,
+        bytes,
+    } = body;
+    let Ok(bytes) =
+        crawl4rs_core::run_cpu(move || base64::engine::general_purpose::STANDARD.decode(bytes))
+            .await
+    else {
         return (StatusCode::BAD_REQUEST, "invalid base64").into_response();
     };
     match state
         .service
-        .parse_document(&body.content_type, &body.name, &bytes)
+        .parse_document(&content_type, &name, &bytes)
         .await
     {
-        Ok(markdown) => Json(ParseResponse { markdown }).into_response(),
+        Ok(markdown) => json_response(ParseResponse { markdown }).await,
         Err(err) => (StatusCode::BAD_REQUEST, err).into_response(),
     }
 }
@@ -2604,7 +2802,9 @@ async fn legacy_results(service: &CrawlService, id: &str) -> Result<Vec<CrawlRes
                         .legacy_job(id)
                         .await?
                         .ok_or("missing regional job")?;
-                    return serde_json::from_value(results).map_err(|err| err.to_string());
+                    return crawl4rs_core::run_cpu(move || serde_json::from_value(results))
+                        .await
+                        .map_err(|err| err.to_string());
                 }
                 _ => return Err(format!("regional job {}", header.status)),
             }
@@ -2612,6 +2812,111 @@ async fn legacy_results(service: &CrawlService, id: &str) -> Result<Vec<CrawlRes
     })
     .await
     .map_err(|_| format!("regional job {id} is still pending"))?
+}
+
+#[cfg(test)]
+mod response_tests {
+    use super::{EventPoll, Response, bounded_json_response, encode_event_poll, json_response};
+    use axum::http::{StatusCode, header::CONTENT_TYPE};
+    use crawl4rs_control::CrawlEvent;
+    use serde::{Serialize, Serializer};
+
+    #[test]
+    fn event_poll_keeps_complete_events_and_the_resume_sequence() {
+        let event = |seq, text| CrawlEvent {
+            seq,
+            kind: "page".into(),
+            body: serde_json::json!({"text": text}),
+        };
+        let first = event(7, "\n\n");
+        let second = event(9, "\n\n");
+        let expected = serde_json::to_vec(&EventPoll {
+            events: vec![first.clone()],
+            terminal: false,
+        })
+        .unwrap();
+        let limit = expected.len();
+        let bytes = encode_event_poll(
+            EventPoll {
+                events: vec![first.clone(), second.clone()],
+                terminal: true,
+            },
+            limit,
+        )
+        .unwrap();
+        assert_eq!(bytes, expected);
+        let decoded: EventPoll = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(decoded.events.last().unwrap().seq, 7);
+        assert!(!decoded.terminal);
+        assert_eq!(
+            encode_event_poll(
+                EventPoll {
+                    events: vec![first],
+                    terminal: false
+                },
+                limit - 1
+            )
+            .unwrap_err()
+            .kind(),
+            std::io::ErrorKind::FileTooLarge,
+        );
+        let terminal = EventPoll {
+            events: vec![],
+            terminal: true,
+        };
+        let expected = serde_json::to_vec(&terminal).unwrap();
+        assert_eq!(
+            encode_event_poll(terminal, expected.len()).unwrap(),
+            expected
+        );
+        let resumed = EventPoll {
+            events: vec![second],
+            terminal: false,
+        };
+        let bytes = encode_event_poll(resumed, limit).unwrap();
+        let decoded: EventPoll = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(decoded.events[0].seq, 9);
+    }
+
+    #[tokio::test]
+    async fn bounded_json_response_counts_encoded_bytes() {
+        let response = bounded_json_response("\n", 4).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[CONTENT_TYPE], "application/json");
+        let body = axum::body::to_bytes(response.into_body(), 4).await.unwrap();
+        assert_eq!(body, br#""\n""#.as_slice());
+
+        let response = bounded_json_response("\n", 3).await;
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        let body = axum::body::to_bytes(response.into_body(), 128)
+            .await
+            .unwrap();
+        assert_eq!(body, "regional operation exceeds the response size limit");
+    }
+
+    #[tokio::test]
+    async fn worker_json_is_encoded_on_the_cpu_pool_with_the_json_content_type() {
+        struct WorkerThread;
+
+        impl Serialize for WorkerThread {
+            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                assert!(
+                    std::thread::current()
+                        .name()
+                        .is_some_and(|name| name.starts_with("oxcrawl-cpu-"))
+                );
+                serializer.serialize_str("worker payload")
+            }
+        }
+
+        let response: Response = json_response(WorkerThread).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[CONTENT_TYPE], "application/json");
+        let body = axum::body::to_bytes(response.into_body(), 64)
+            .await
+            .unwrap();
+        assert_eq!(body, br#""worker payload""#.as_slice());
+    }
 }
 
 #[cfg(test)]

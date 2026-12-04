@@ -1,4 +1,5 @@
 use super::{Entry, RobotsTxt, VERIFIED_POLICY_TTL};
+use crawl4rs_core::FetchedPage;
 use redis::aio::MultiplexedConnection;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -12,10 +13,28 @@ const RETRY_DELAY: Duration = Duration::from_secs(1);
 const MAX_BYTES: usize = 1024 * 1024;
 const MAX_IN_FLIGHT: usize = 8;
 
+pub(super) fn allows_shared_response(page: &FetchedPage) -> bool {
+    (200..300).contains(&page.status)
+        && !page.truncated
+        && !page.headers.iter().any(|(name, value)| {
+            name.eq_ignore_ascii_case("retry-after")
+                // The Redis key cannot represent arbitrary origin-selected request headers.
+                || name.eq_ignore_ascii_case("vary")
+                || (name.eq_ignore_ascii_case("cache-control")
+                    && value.split(',').any(|directive| {
+                        let name = directive.split('=').next().unwrap_or_default().trim();
+                        ["private", "no-store", "no-cache"]
+                            .iter()
+                            .any(|excluded| name.eq_ignore_ascii_case(excluded))
+                    }))
+        })
+}
+
 pub(super) struct SharedCache {
     client: redis::Client,
     namespace: String,
     unsigned_probe: bool,
+    request_budget: Duration,
     connection: Mutex<Connection>,
     in_flight: Semaphore,
 }
@@ -54,14 +73,21 @@ impl SharedCache {
             client: redis::Client::open(url).map_err(|_| "invalid robots Redis URL")?,
             namespace: namespace.to_owned(),
             unsigned_probe,
+            request_budget: BUDGET,
             connection: Mutex::default(),
             in_flight: Semaphore::new(MAX_IN_FLIGHT),
         })
     }
 
+    #[cfg(test)]
+    pub(super) fn allow_fixture_latency(&mut self) {
+        self.request_budget = Duration::from_secs(1);
+    }
+
     fn key(&self, origin: &str, ua: &str, approved: bool) -> String {
+        // Earlier entries may have been written from responses with restrictive headers.
         format!(
-            "oxcrawl:{}:robots-public:v1:{approved}:{}:{}:{ua}:{origin}",
+            "oxcrawl:{}:robots-public:v2:{approved}:{}:{}:{ua}:{origin}",
             self.namespace,
             self.unsigned_probe,
             ua.len()
@@ -157,7 +183,7 @@ impl SharedCache {
     }
 
     async fn query<T: redis::FromRedisValue>(&self, command: redis::Pipeline) -> Option<T> {
-        let deadline = tokio::time::Instant::now() + BUDGET;
+        let deadline = tokio::time::Instant::now() + self.request_budget;
         let shared = {
             let mut state = self.connection.try_lock().ok()?;
             if let Some(active) = &state.active {
@@ -167,8 +193,8 @@ impl SharedCache {
                     return None;
                 }
                 let config = redis::AsyncConnectionConfig::new()
-                    .set_connection_timeout(Some(BUDGET))
-                    .set_response_timeout(Some(BUDGET));
+                    .set_connection_timeout(Some(self.request_budget))
+                    .set_response_timeout(Some(self.request_budget));
                 let result = tokio::time::timeout_at(
                     deadline,
                     self.client
@@ -212,4 +238,31 @@ fn unix_ms() -> Option<u64> {
             .as_millis(),
     )
     .ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_later_header_can_disable_sharing() {
+        let mut page = FetchedPage {
+            status: 200,
+            headers: vec![("cache-control".into(), "public".into())],
+            ..Default::default()
+        };
+        assert!(allows_shared_response(&page));
+
+        for (name, value) in [
+            ("Cache-Control", "max-age=30, PRIVATE=\"Set-Cookie\""),
+            ("CACHE-CONTROL", "No-Store"),
+            ("cache-control", "no-cache"),
+            ("Vary", "Accept-Language"),
+            ("Retry-After", "30"),
+        ] {
+            page.headers.push((name.into(), value.into()));
+            assert!(!allows_shared_response(&page), "{name}: {value}");
+            page.headers.pop();
+        }
+    }
 }

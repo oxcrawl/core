@@ -2,7 +2,11 @@
 
 ## Local setup
 
-Use Linux with a kernel that exposes the mandatory io_uring operations to the worker. Install Rust through rustup so Cargo selects the version, rustfmt, and Clippy from `rust-toolchain.toml`. A C/C++ toolchain and CMake are needed to build native dependencies. Python 3 runs the repository's source checks. Podman runs the disposable PostgreSQL and TiKV fixtures, and strace runs the syscall checks.
+Use Linux, Git, Bash, and Python 3. Install Rust through rustup so Cargo selects
+the toolchain, rustfmt, and Clippy from `rust-toolchain.toml`. Install a C/C++
+toolchain, CMake, make, pkg-config, and libclang for native dependencies.
+Running a worker requires the mandatory io_uring operations. The database
+fixtures use containers, and the syscall checks use strace.
 
 From the repository root, build the worker and probe its admission path. The probe uses local fixtures and works without cloud credentials, TiKV, S3, or Chromium.
 
@@ -17,32 +21,104 @@ The worker writes startup diagnostics to stderr and uses a non-zero exit status 
 
 ## Before opening a pull request
 
+Run the same checks that GitHub CI uses for formatting, strict Clippy, Rust
+API documentation and doctests, production I/O and dependencies, and the
+selected library and startup tests.
+
 ```bash
-cargo fmt --all -- --check
-cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
-RUSTDOCFLAGS="-D warnings" cargo doc --workspace --locked --no-deps
-python3 scripts/test-io-contract.py
-python3 scripts/check-io-contract.py --strict
-python3 scripts/test-production-deps.py
-python3 scripts/check-production-deps.py
-bash scripts/test-local-postgres.sh cargo test --workspace --locked --lib --bins
-cargo test --workspace --locked --test '*'
-cargo test --workspace --locked --doc
+bash scripts/check-core.sh
 ```
 
-For regional state changes, run `bash scripts/test-regional-tikv.sh` to exercise the regional contract and delivery fencing. For transport changes, run the relevant `scripts/trace-*-io.sh` checks. For changes to the Rust batch APIs, run `cargo test --locked -p crawl4rs --test batch_stream` to check cancellation and invalid inputs with an injected fetcher. The [CI workflow](.github/workflows/ci.yml) lists the fixtures and checks run for each pull request.
+This check needs no cloud credentials, databases, Chromium, or working
+io_uring backend. It compares local I/O allowances against `HEAD` by
+default. If your changes are already committed, pass the commit before your
+changes. CI uses the target branch parent of the pull request merge commit.
+The contributor check and named database checks require a passing test for
+each filter. Update the corresponding script when renaming or moving tests.
 
-CI runs the public HTTPS smoke tests in a dedicated step. To run that step locally, use `cargo test --locked -p crawl4rs --test https_live -- --ignored --skip authorized_9to5linux_feed_over_https`. The 9to5Linux case requires explicit publisher authorization.
+The integration suites below exercise databases or the actual kernel.
+The database fixture scripts record container IDs before startup and use those
+IDs for cleanup. A cleanup failure reports the directory holding the IDs.
+
+Run the cross-replica robots cache test with the same disposable Redis
+fixture as hosted CI.
+
+```bash
+bash scripts/test-robots-redis.sh
+```
+
+The fixture defaults to Podman. Set `CORE_TEST_CONTAINER_RUNTIME=docker` to use
+Docker as CI does. To use an existing disposable Redis instance, set
+`OXCRAWL_TEST_ROBOTS_REDIS_URL` and run
+`bash scripts/test-robots-redis.sh --existing`. Each test run uses a unique
+cache namespace.
+
+Run the same PostgreSQL suite as hosted CI with a disposable container. The
+suite covers transaction and accounting tests and selected worker tests with
+in-memory object storage and fetchers.
+
+```bash
+bash scripts/test-local-postgres.sh --ci
+```
+
+The fixture defaults to Podman. Set `CORE_TEST_CONTAINER_RUNTIME=docker` to use
+Docker as CI does. To use a dedicated test database you already run, set
+`OXCRAWL_TEST_POSTGRES` to its DSN and run
+`bash scripts/test-local-postgres.sh --existing --ci`. The tests create separate
+schemas and accept private IPv4 addresses for this test connection.
+
+Run the full Rust suites on a runtime runner with io_uring and the test fixtures.
+
+```bash
+bash scripts/test-local-postgres.sh cargo test --workspace --locked --lib --bins
+cargo test --workspace --locked --test '*'
+```
+
+For regional state changes, run `bash scripts/test-regional-tikv.sh` to exercise the regional contract, concurrent worker admission, and delivery fencing. For transport changes, run the relevant `scripts/trace-*-io.sh` checks. For changes to the Rust batch APIs, run `cargo test --locked -p crawl4rs --test batch_stream` to check cancellation and invalid inputs with an injected fetcher. The [CI workflow](.github/workflows/ci.yml) lists the fixtures and checks run for each pull request.
+
+The hosted TiKV step runs the regional state and production admission tests
+without a worker ring or Chromium. To reproduce it on Linux, run
+`CORE_TEST_CONTAINER_RUNTIME=docker bash scripts/test-regional-tikv.sh --state-only`.
+Omit the environment variable to use Podman.
+
+The private runtime CI job runs the public HTTPS smoke tests in a dedicated step. To run that step locally, use `cargo test --locked -p crawl4rs --test https_live -- --ignored --skip authorized_9to5linux_feed_over_https`. The 9to5Linux case requires explicit publisher authorization.
 
 ## CI runners
 
-The **Rust quality** job runs on GitHub-hosted Linux for branches and fork pull requests. It covers source gates, Rust checks and injected-fetcher tests. The **regional infrastructure** job runs Terraform tests with mocked providers on the repository runner.
+The **Rust quality** job runs on GitHub-hosted Linux for pull requests from the repository and from forks. It covers source gates, Rust checks, billing and injected-fetcher tests, cross-replica robots caching against disposable Redis, PostgreSQL regressions, and regional state and admission on disposable TiKV. The **regional infrastructure** job runs Terraform tests with mocked providers on GitHub-hosted Linux.
 
-The **ci** job runs for same-repository pull requests on the private runtime runner. It covers the real io_uring and syscall checks, disposable databases and external comparisons. A skipped private job provides no runtime verification.
+In a private repository, the **ci** job runs for same-repository pull requests on the runtime runner. It covers the real io_uring and syscall checks, disposable databases and external comparisons. The native release workflow also requires a private repository.
 
-Before making the repository public, keep persistent runtime and release runners inaccessible from workflows in the public repository. The job condition configures normal routing. Runner access is controlled in GitHub settings. [GitHub runner guidance](https://docs.github.com/en/actions/reference/security/secure-use#hardening-for-self-hosted-runners)
+Before making the repository public, restrict persistent runtime and release runners to private repositories in GitHub settings. Job conditions control routing. Repository and runner group settings control access. [GitHub runner guidance](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/manage-access)
 
 Keep changes focused and document protocol, persistence, and configuration changes alongside their implementation. Explain ownership and cancellation invariants where they are enforced, especially around ring submissions and lease-protected state changes. See the [execution contract](AGENTS.md) and [architecture guide](docs/architecture.md) for the production boundaries.
+
+## Dependency license inventory
+
+The Rust quality job attaches two inventories of Cargo license declarations.
+Use Cargo's pinned toolchain to recreate them.
+
+- `production-rust-licenses` covers the locked worker's normal and build dependency tree on the Linux build platform.
+- `workspace-rust-licenses` covers the entire locked workspace, including optional features, development dependencies, benchmarks, and dependencies marked for other targets. Use it as the starting point when reviewing the source tree for publication.
+
+```bash
+python3 scripts/check-production-deps.py --license-inventory > production-licenses.json
+python3 scripts/check-production-deps.py --workspace-license-inventory > workspace-licenses.json
+```
+
+The inventory's `source` field distinguishes same-name, same-version
+packages. Local packages use paths relative to the workspace, crates.io
+packages use `crates.io`, and Git or alternative registries retain Cargo's
+source label. Use `Cargo.lock` for full Git revisions and registry URLs.
+A `null` license means Cargo provided no license expression. Review upstream
+license files, native libraries, runtime images, and redistribution notices
+separately when preparing a release.
+
+## Preparing a public repository
+
+- Confirm the project license and required third-party notices before distributing source or binaries.
+- Decide which history and deployment files to publish. Review the selected Git history and current tree for credentials and private operational details, including values embedded in workflows.
+- Verify GitHub runner access and deployment credential trust in the private release repository before enabling public contributions. Enable and test the public repository's private reporting channel before documenting it in `SECURITY.md`. [GitHub private vulnerability reporting](https://docs.github.com/en/code-security/how-tos/report-and-fix-vulnerabilities/configure-vulnerability-reporting/configure-for-a-repository)
 
 ## Rust conventions
 

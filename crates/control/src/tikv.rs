@@ -7,16 +7,37 @@
 //! replica heartbeats, `c4/rate` per-host tokens. `c4/u` is the usage ledger.
 //! Crawl execution does not read the ledger.
 
+mod frontier_keys;
+mod projections;
+mod public_archive;
 mod publisher;
+
+use self::frontier_keys::{
+    LEASE_KEYS, LIVE_KEYS, QUEUE_KEYS, ack_key, claim_key, claim_prefix, frontier_index_key,
+    frontier_index_prefix, lease_key, lease_prefix, live_key, live_prefix, queue_host_prefix,
+    queue_key, queue_prefix, rate_key, wake_key,
+};
+use self::projections::{projection_expiry_key, purge_projection_batch, write_page_with_retention};
+use self::public_archive::{
+    PUBLIC_ARCHIVE, PUBLIC_ARCHIVE_ORIGIN, PUBLIC_BY_ID, PUBLIC_BY_ORIGIN, PUBLIC_ORIGINS,
+    PUBLIC_RECORDS, PUBLIC_RETENTION_SECS, PublicRecordQuery, SIGNATURE_LOOKUP,
+    SIGNATURE_LOOKUP_EXPIRY, SIGNATURE_LOOKUP_TTL, archive_cursor, archive_entry,
+    crawl_signature_digest, departure_archive_keys, gc_public_origins, origin_digest,
+    parse_archive_query, parse_public_record_query, project_archive_entry,
+    public_departure_crawl_id, public_record_cursor, public_record_page, register_public_origin,
+    valid_signature_digest,
+};
 use crate::error::ControlError;
 use crate::frontier::{
-    Frontier, FrontierItem, FrontierPull, HeldClaim, LEASE_MS, RateRow, StoppedDelivery,
-    TOKEN_MILLI, claim_needs_refresh, classify_claims, item_lane, partitions, take_token, unix_ms,
+    CLAIM_MS, Frontier, FrontierItem, FrontierPull, HeldClaim, LEASE_MS, RateRow, StoppedDelivery,
+    TOKEN_MILLI, claim_needs_refresh, classify_claims, item_lane, next_wake_epoch, partitions,
+    take_token, unix_ms,
 };
 use crate::job::{
     AuditAnchorClaim, AuditCursor, CrawlEvent, CrawlHeader, CrawlListingScope, CrawlProgress,
-    CrawlSummary, ItemFinish, JobStore, PageUsage, PageWrite, PublicDeparture, PublicSigningRecord,
-    StoredPage, approved_policy_binding, extracted_expiry, redact_expired_projection,
+    CrawlSummary, EventWindow, ItemFinish, JobStore, MAX_EVENT_SCAN_ROWS, PageUsage, PageWrite,
+    PublicDeparture, PublicSigningRecord, StoredPage, approved_policy_binding, extracted_expiry,
+    redact_expired_projection,
 };
 use crate::ledger::{UsageLedger, today};
 use async_trait::async_trait;
@@ -35,6 +56,8 @@ use xxhash_rust::xxh3::xxh3_64;
 const PULL_FANOUT: usize = 16;
 /// A recently queued partition is a hint. Continue sweeping the normal
 /// queue regularly so old producers and expired leases still make progress.
+const HTTP_QUEUE_HINT_PREFIX: &str = "c4/queue-hint/http/";
+const HTTP_QUEUE_HINT_REFRESH_MS: u64 = 100;
 const BROWSER_QUEUE_HINT_PREFIX: &str = "c4/queue-hint/browser/";
 const BROWSER_QUEUE_HINT_AGE_MS: u64 = 10_000;
 const BROWSER_RECOVERY_INTERVAL_MS: u64 = 2_000;
@@ -44,7 +67,8 @@ const ENQUEUE_BATCH: usize = 128;
 const MAX_ADMITTED_PAGES: u32 = 100;
 /// Keys removed by one transaction while deleting a crawl. Keeps each commit small.
 const DELETE_BATCH: u32 = 512;
-const PROJECTION_EXPIRY: &str = "c4/projection-expiry/";
+/// Maximum heartbeat scan window for a single claim transaction.
+const LIVE_SCAN_LIMIT: u32 = 1024;
 /// Windows `pull_partition` reads from one partition before it gives up.
 const QUEUE_SCANS: usize = 16;
 /// Only inspect locks at least this far past the usual TiKV transaction TTL.
@@ -113,6 +137,8 @@ pub struct TikvStore {
     rps_milli: i64,
     /// Rotates where `pull` starts so a busy low partition cannot starve the rest.
     pull_cursor: AtomicUsize,
+    http_hint_cursor: AtomicUsize,
+    http_recovery_at_ms: AtomicU64,
     browser_hint_cursor: AtomicUsize,
     browser_recovery_at_ms: AtomicU64,
     /// Last lease examined by lane and partition. Recovery scans resume after this key.
@@ -233,6 +259,8 @@ impl TikvStore {
             contract,
             rps_milli: rps_milli_from_env(),
             pull_cursor: AtomicUsize::new(0),
+            http_hint_cursor: AtomicUsize::new(0),
+            http_recovery_at_ms: AtomicU64::new(unix_ms()),
             browser_hint_cursor: AtomicUsize::new(0),
             browser_recovery_at_ms: AtomicU64::new(unix_ms()),
             lease_scan_cursors: (0..partitions())
@@ -366,7 +394,7 @@ impl TikvStore {
                     return Err(ControlError::msg("regional cluster contract mismatch"));
                 }
             } else {
-                for prefix in ["c4/live/", "c4/w/", "c4/f/"] {
+                for prefix in [LIVE_KEYS, LEASE_KEYS, QUEUE_KEYS] {
                     if !scan_prefix(&mut txn, prefix, 1).await?.is_empty() {
                         return Err(ControlError::msg(
                             "drain legacy workers and frontier before registering protocol 2",
@@ -517,19 +545,17 @@ impl JobStore for TikvStore {
         let item = crate::lease::active_item()
             .ok_or_else(|| ControlError::msg("billing requires lease"))?;
         let record = record.clone();
-        state_txn!(self, txn, {
+        state_txn!(self, txn, false, {
+            let lease = check_item_lease(&mut txn, &item).await?;
             let row = get_row(&mut txn, &item.crawl_id)
                 .await?
                 .ok_or_else(|| ControlError::msg("missing billing crawl"))?;
             match (billing_budget(&row.payload_json)?, &record.billing) {
                 (None, None) => Ok(()), // v1 is identity evidence only; never payable.
                 (Some(budget), Some(auth)) => {
-                    ensure_credit_running(&mut txn, &item.crawl_id).await?;
-                    let raw_lease = txn_get(&mut txn, &lease_key(item.shard, &item.id))
-                        .await?
-                        .ok_or_else(|| ControlError::msg("missing billing lease"))?;
-                    let lease: Lease = serde_json::from_slice(&raw_lease)
-                        .map_err(|_| ControlError::msg("invalid billing lease"))?;
+                    if budget.credit_contract.is_some() {
+                        require_running_credit_crawl(&mut txn, &item.crawl_id).await?;
+                    }
                     let id = logical_page_id(&lease.item);
                     let raw = txn_get(&mut txn, &billing_page_key(&item.crawl_id, &id))
                         .await?
@@ -778,7 +804,7 @@ impl JobStore for TikvStore {
                 if value["last_authorized_at"]
                     .as_u64()
                     .unwrap_or(0)
-                    .saturating_add(90 * 86400)
+                    .saturating_add(PUBLIC_RETENTION_SECS)
                     >= unix_ms() / 1000
                 {
                     origins.push(value["origin"].clone());
@@ -822,21 +848,9 @@ impl JobStore for TikvStore {
                 }
                 let bytes = serde_json::to_vec(&value)
                     .map_err(|_| ControlError::msg("public departure encoding failed"))?;
-                let inverted = u64::MAX - crawled_at;
-                let digest = origin_digest(&row.origin);
-                let suffix = &row.id;
-                txn_put(
-                    &mut txn,
-                    &format!("{PUBLIC_ARCHIVE}{inverted:020}/{digest}/{suffix}"),
-                    &bytes,
-                )
-                .await?;
-                txn_put(
-                    &mut txn,
-                    &format!("{PUBLIC_ARCHIVE_ORIGIN}{digest}/{inverted:020}/{suffix}"),
-                    &bytes,
-                )
-                .await?;
+                let (recent, by_origin) = departure_archive_keys(&row.origin, crawled_at, &row.id);
+                txn_put(&mut txn, &recent, &bytes).await?;
+                txn_put(&mut txn, &by_origin, &bytes).await?;
             }
             Ok(())
         })
@@ -972,7 +986,7 @@ impl JobStore for TikvStore {
                     let records = if value["created"]
                         .as_u64()
                         .unwrap_or(0)
-                        .saturating_add(90 * 86400)
+                        .saturating_add(PUBLIC_RETENTION_SECS)
                         >= unix_ms() / 1000
                     {
                         vec![value]
@@ -1006,7 +1020,7 @@ impl JobStore for TikvStore {
                 if value["created"]
                     .as_u64()
                     .unwrap_or(0)
-                    .saturating_add(90 * 86400)
+                    .saturating_add(PUBLIC_RETENTION_SECS)
                     >= unix_ms() / 1000
                 {
                     records.push(value);
@@ -1376,37 +1390,7 @@ impl JobStore for TikvStore {
 
     async fn purge_expired_projections(&self) -> Result<usize, ControlError> {
         let now = unix_ms() / 1000;
-        state_txn!(self, txn, {
-            let end = format!("{PROJECTION_EXPIRY}{:020}/", now.saturating_add(1));
-            let rows = txn
-                .scan(PROJECTION_EXPIRY.to_string()..end, 128)
-                .await
-                .map_err(txn_error)?
-                .collect::<Vec<_>>();
-            let count = rows.len();
-            for row in rows {
-                let marker = key_text(row.key());
-                let target = marker
-                    .strip_prefix(PROJECTION_EXPIRY)
-                    .and_then(|rest| rest.split_once('/'))
-                    .map(|(_, target)| target)
-                    .filter(|target| target.starts_with("c4/p/"))
-                    .ok_or_else(|| ControlError::msg("invalid extracted value expiry index"))?;
-                if let Some(bytes) = txn
-                    .get_for_update(target.to_owned())
-                    .await
-                    .map_err(txn_error)?
-                {
-                    let mut body: serde_json::Value = serde_json::from_slice(&bytes)
-                        .map_err(|_| ControlError::msg("invalid indexed page"))?;
-                    if redact_expired_projection(&mut body, now) {
-                        txn_put(&mut txn, target, body.to_string().as_bytes()).await?;
-                    }
-                }
-                txn.delete(marker).await.map_err(txn_error)?;
-            }
-            Ok(count)
-        })
+        state_txn!(self, txn, { purge_projection_batch(&mut txn, now).await })
     }
 
     async fn append_event(
@@ -1466,7 +1450,13 @@ impl JobStore for TikvStore {
         state_txn!(self, txn, {
             let row = lock_crawl_for_result_write(&mut txn, &crawl_id).await?;
             if kind == "request_authorizing" || kind == "request_authorized" {
-                ensure_credit_running(&mut txn, &crawl_id).await?;
+                // The crawl row is already in the optimistic conflict set.
+                if billing_budget(&row.payload_json)?
+                    .is_some_and(|budget| budget.credit_contract.is_some())
+                    && row.status != "running"
+                {
+                    return Err(ControlError::msg("credit execution is terminal"));
+                }
                 if let Some(bytes) = txn_get(&mut txn, AUDIT_ANCHOR_STATE).await? {
                     let state: AuditAnchorState = serde_json::from_slice(&bytes)
                         .map_err(|_| ControlError::msg("invalid audit checkpoint"))?;
@@ -1530,21 +1520,48 @@ impl JobStore for TikvStore {
         crawl_id: &str,
         after: i64,
     ) -> Result<Vec<CrawlEvent>, ControlError> {
+        Ok(self
+            .event_window(crawl_id, after, MAX_EVENT_SCAN_ROWS)
+            .await?
+            .events)
+    }
+
+    async fn event_window(
+        &self,
+        crawl_id: &str,
+        after: i64,
+        limit: u32,
+    ) -> Result<EventWindow, ControlError> {
+        let Some(start) = next_sequence(after) else {
+            return Ok(EventWindow::default());
+        };
         let crawl_id = crawl_id.to_string();
+        let limit = limit.clamp(1, MAX_EVENT_SCAN_ROWS);
         state_txn!(self, txn, {
             if get_row(&mut txn, &crawl_id)
                 .await?
                 .is_none_or(|row| row.status == "purging")
             {
-                return Ok(Vec::new());
+                return Ok(EventWindow::default());
             }
-            let pairs = scan_prefix(&mut txn, &format!("c4/e/{crawl_id}/"), 10_000).await?;
+            let pairs = txn
+                .scan(
+                    event_key(&crawl_id, start)..prefix_end(&format!("c4/e/{crawl_id}/")),
+                    limit,
+                )
+                .await
+                .map_err(txn_read_error)?;
             let mut events = Vec::new();
+            let now = unix_ms() / 1000;
+            let mut inspected = 0;
+            let mut last = None;
             for pair in pairs {
+                inspected += 1;
                 let seq = seq_of(pair.key());
-                if seq <= after {
+                if seq < start {
                     continue;
                 }
+                last = Some(seq);
                 let json = String::from_utf8_lossy(pair.value());
                 let body: serde_json::Value =
                     serde_json::from_str(&json).unwrap_or(serde_json::Value::Null);
@@ -1556,13 +1573,19 @@ impl JobStore for TikvStore {
                 if matches!(kind.as_str(), "request_authorizing" | "request_authorized")
                     && body["expires_at"]
                         .as_u64()
-                        .is_some_and(|expires| expires < unix_ms() / 1000)
+                        .is_some_and(|expires| expires < now)
                 {
                     continue;
                 }
                 events.push(CrawlEvent { seq, kind, body });
             }
-            Ok(events)
+            let next_after = if inspected == limit {
+                let seq = last.ok_or_else(|| ControlError::msg("invalid crawl event cursor"))?;
+                (seq != i64::MAX).then_some(seq)
+            } else {
+                None
+            };
+            Ok(EventWindow { events, next_after })
         })
     }
 
@@ -1824,9 +1847,19 @@ impl Frontier for TikvStore {
             if txn_get(&mut txn, &done).await?.is_some() {
                 return Ok(true);
             }
+            // Order a new handoff against cancellation and purge. A committed handoff
+            // remains replayable via the completion marker above.
+            if self.contract.is_some()
+                && lock_crawl(&mut txn, &lease.item.crawl_id)
+                    .await?
+                    .is_none_or(|row| row.status != "running")
+            {
+                return Err(ControlError::CrawlTerminal);
+            }
             put_queued_item(&mut txn, &next).await?;
             // The replacement owns the same outstanding logical page.
             txn_put(&mut txn, &done, b"1").await?;
+            advance_lane_wake(&mut txn, item_lane(&next)).await?;
             Ok(true)
         })
     }
@@ -1872,7 +1905,7 @@ impl Frontier for TikvStore {
         limit: usize,
     ) -> Result<Vec<FrontierItem>, ControlError> {
         Ok(self
-            .scan_frontier(partitions, lane, limit.max(1))
+            .scan_frontier(None, partitions, lane, limit.max(1))
             .await?
             .items)
     }
@@ -1883,41 +1916,18 @@ impl Frontier for TikvStore {
         lane: &str,
         limit: usize,
     ) -> Result<FrontierPull, ControlError> {
-        let limit = limit.max(1);
-        if partitions.is_empty() {
-            return Ok(FrontierPull::default());
-        }
-        let use_browser_hints = lane == "browser" && partitions.len() > PULL_FANOUT;
-        if use_browser_hints {
-            let now = unix_ms();
-            let last_recovery = self.browser_recovery_at_ms.load(Ordering::Relaxed);
-            let recovery_due_at = last_recovery.saturating_add(BROWSER_RECOVERY_INTERVAL_MS);
-            if now < recovery_due_at {
-                match self.browser_queued_partitions(partitions).await {
-                    Ok(hinted) => {
-                        let wave_len = hinted.len().min(PULL_FANOUT).min(limit);
-                        let mut batch = if wave_len == 0 {
-                            FrontierPull::default()
-                        } else {
-                            self.pull_wave(&hinted[..wave_len], lane, limit).await?
-                        };
-                        let mut retry = recovery_due_at;
-                        if wave_len < hinted.len() {
-                            retry = retry.min(now.saturating_add(BROWSER_HINT_RECHECK_MS));
-                        }
-                        batch.retry_at_ms = Some(retry.min(batch.retry_at_ms.unwrap_or(u64::MAX)));
-                        return Ok(batch);
-                    }
-                    Err(error) => tracing::debug!(%error, "browser queue hint lookup failed"),
-                }
-            }
-        }
-        let batch = self.scan_frontier(partitions, lane, limit).await?;
-        if use_browser_hints {
-            self.browser_recovery_at_ms
-                .store(unix_ms(), Ordering::Relaxed);
-        }
-        Ok(batch)
+        self.pull_with_hints(None, partitions, lane, limit).await
+    }
+
+    async fn pull_claimed(
+        &self,
+        replica: &str,
+        partitions: &[u32],
+        lane: &str,
+        limit: usize,
+    ) -> Result<FrontierPull, ControlError> {
+        self.pull_with_hints(Some(replica), partitions, lane, limit)
+            .await
     }
 
     async fn heartbeat(&self, replica: &str, lane: &str) -> Result<(), ControlError> {
@@ -1936,74 +1946,26 @@ impl Frontier for TikvStore {
     }
 
     async fn claim(&self, replica: &str, lane: &str) -> Result<Vec<u32>, ControlError> {
-        let replica = replica.to_string();
-        let lane = lane.to_string();
-        state_txn!(self, txn, {
-            let now = unix_ms();
-            let live_pairs = scan_prefix(&mut txn, &format!("c4/live/{lane}/"), 1024).await?;
-            let mut others = 0usize;
-            for pair in live_pairs {
-                let Ok(at_ms) = serde_json::from_slice::<u64>(pair.value()) else {
-                    continue;
-                };
-                if now.saturating_sub(at_ms) >= crate::frontier::CLAIM_MS {
-                    continue;
-                }
-                let key = key_text(pair.key());
-                let Some(id) = key.rsplit('/').next() else {
-                    continue;
-                };
-                if id != replica {
-                    others += 1;
+        self.claim_partitions(replica, lane, false).await
+    }
+
+    async fn claim_live(&self, replica: &str, lane: &str) -> Result<Vec<u32>, ControlError> {
+        self.claim_partitions(replica, lane, true).await
+    }
+
+    async fn leave_lane(&self, replica: &str, lane: &str) -> Result<(), ControlError> {
+        state_txn!(self, txn, false, {
+            for pair in scan_prefix(&mut txn, &claim_prefix(lane), partitions()).await? {
+                if serde_json::from_slice::<PartitionClaim>(pair.value())
+                    .is_ok_and(|claim| claim.replica == replica)
+                {
+                    txn.delete(pair.key().clone()).await.map_err(txn_error)?;
                 }
             }
-            let claim_pairs =
-                scan_prefix(&mut txn, &format!("c4/claim/{lane}/"), partitions()).await?;
-            let mut held = Vec::new();
-            for pair in claim_pairs {
-                let key = key_text(pair.key());
-                let Some(partition) = key.rsplit('/').next().and_then(|part| part.parse().ok())
-                else {
-                    continue;
-                };
-                let Ok(claim) = serde_json::from_slice::<PartitionClaim>(pair.value()) else {
-                    continue;
-                };
-                held.push(HeldClaim {
-                    partition,
-                    replica: claim.replica,
-                    at_ms: claim.at_ms,
-                });
-            }
-            let plan = classify_claims(now, &replica, &held, others);
-            let ages: HashMap<u32, u64> = held
-                .iter()
-                .filter(|claim| claim.replica == replica)
-                .map(|claim| (claim.partition, claim.at_ms))
-                .collect();
-            for partition in &plan.release {
-                txn.delete(claim_key(&lane, *partition))
-                    .await
-                    .map_err(|err| ControlError::msg(err.to_string()))?;
-            }
-            let claim = PartitionClaim {
-                replica: replica.clone(),
-                at_ms: now,
-            };
-            let bytes =
-                serde_json::to_vec(&claim).map_err(|err| ControlError::msg(err.to_string()))?;
-            for partition in &plan.take {
-                txn_put(&mut txn, &claim_key(&lane, *partition), &bytes).await?;
-            }
-            for partition in &plan.keep {
-                let at_ms = ages.get(partition).copied().unwrap_or(0);
-                if claim_needs_refresh(now, at_ms) {
-                    txn_put(&mut txn, &claim_key(&lane, *partition), &bytes).await?;
-                }
-            }
-            let mut owned = plan.keep;
-            owned.extend(plan.take);
-            Ok(owned)
+            txn.delete(live_key(lane, replica))
+                .await
+                .map_err(txn_error)?;
+            advance_lane_wake(&mut txn, lane).await
         })
     }
 
@@ -2014,38 +1976,26 @@ impl Frontier for TikvStore {
         partition: u32,
     ) -> Result<bool, ControlError> {
         state_txn!(self, txn, false, {
-            let Some(bytes) = txn_get(&mut txn, &claim_key(lane, partition)).await? else {
-                return Ok(false);
-            };
-            let claim: PartitionClaim = serde_json::from_slice(&bytes)
-                .map_err(|error| ControlError::msg(error.to_string()))?;
-            Ok(claim.replica == replica
-                && unix_ms().saturating_sub(claim.at_ms) < crate::frontier::CLAIM_MS)
+            let claim = txn_get(&mut txn, &claim_key(lane, partition)).await?;
+            current_partition_owner(claim.as_deref(), replica, unix_ms())
         })
     }
 
     async fn signal_work(&self, lane: &str) -> Result<(), ControlError> {
-        let lane = lane.to_string();
-        state_txn!(self, txn, {
-            let now = unix_ms().max(1);
-            txn_put(
-                &mut txn,
-                &wake_key(&lane),
-                &serde_json::to_vec(&now).unwrap_or_default(),
-            )
-            .await?;
-            Ok(())
-        })
+        state_txn!(self, txn, { advance_lane_wake(&mut txn, lane).await })
     }
 
     async fn wake_epoch(&self, lane: &str) -> Result<u64, ControlError> {
-        let lane = lane.to_string();
-        state_txn!(self, txn, {
-            let Some(bytes) = txn_get(&mut txn, &wake_key(&lane)).await? else {
-                return Ok(0);
-            };
-            Ok(serde_json::from_slice::<u64>(&bytes).unwrap_or(0))
-        })
+        // A scheduler probe can be dropped on timeout or shutdown without retaining
+        // an active transaction. A fresh timestamp observes the latest committed wake.
+        let now = self.client.current_timestamp().await.map_err(txn_error)?;
+        let mut snapshot = self
+            .client
+            .snapshot(now, TransactionOptions::new_optimistic());
+        let bytes = snapshot.get(wake_key(lane)).await.map_err(txn_read_error)?;
+        Ok(bytes
+            .and_then(|bytes| serde_json::from_slice::<u64>(&bytes).ok())
+            .unwrap_or(0))
     }
 
     async fn ack(&self, id: &str) -> Result<(), ControlError> {
@@ -2200,8 +2150,152 @@ impl Frontier for TikvStore {
 }
 
 impl TikvStore {
+    async fn claim_partitions(
+        &self,
+        replica: &str,
+        lane: &str,
+        require_live: bool,
+    ) -> Result<Vec<u32>, ControlError> {
+        let replica = replica.to_string();
+        let lane = lane.to_string();
+        let presence = require_live.then(|| live_key(&lane, &replica));
+        state_txn!(self, txn, {
+            let now = unix_ms();
+            if let Some(key) = &presence {
+                let live = txn_get(&mut txn, key)
+                    .await?
+                    .and_then(|bytes| serde_json::from_slice::<u64>(&bytes).ok())
+                    .is_some_and(|at_ms| now.saturating_sub(at_ms) < CLAIM_MS);
+                if !live {
+                    return Ok(Vec::new());
+                }
+            }
+            let others = scan_lane_presence(&mut txn, &lane, &replica, now).await?;
+            let claim_pairs = scan_prefix(&mut txn, &claim_prefix(&lane), partitions()).await?;
+            let mut held = Vec::new();
+            for pair in claim_pairs {
+                let key = key_text(pair.key());
+                let Some(partition) = key.rsplit('/').next().and_then(|part| part.parse().ok())
+                else {
+                    continue;
+                };
+                let Ok(claim) = serde_json::from_slice::<PartitionClaim>(pair.value()) else {
+                    continue;
+                };
+                held.push(HeldClaim {
+                    partition,
+                    replica: claim.replica,
+                    at_ms: claim.at_ms,
+                });
+            }
+            let plan = classify_claims(now, &replica, &held, others);
+            let ages: HashMap<u32, u64> = held
+                .iter()
+                .filter(|claim| claim.replica == replica)
+                .map(|claim| (claim.partition, claim.at_ms))
+                .collect();
+            let mut changed = !plan.release.is_empty() || !plan.take.is_empty();
+            for partition in &plan.release {
+                txn.delete(claim_key(&lane, *partition))
+                    .await
+                    .map_err(txn_error)?;
+            }
+            let claim = PartitionClaim {
+                replica: replica.clone(),
+                at_ms: now,
+            };
+            let bytes =
+                serde_json::to_vec(&claim).map_err(|err| ControlError::msg(err.to_string()))?;
+            for partition in &plan.take {
+                txn_put(&mut txn, &claim_key(&lane, *partition), &bytes).await?;
+            }
+            for partition in &plan.keep {
+                let at_ms = ages.get(partition).copied().unwrap_or(0);
+                if claim_needs_refresh(now, at_ms) {
+                    changed = true;
+                    txn_put(&mut txn, &claim_key(&lane, *partition), &bytes).await?;
+                }
+            }
+            if let Some(key) = &presence
+                && changed
+            {
+                // A lane exit deletes this key even when its scan did not
+                // see the new assignments. Optimistic commit must conflict.
+                txn.lock_keys([key.clone()]).await.map_err(txn_error)?;
+            }
+            let mut owned = plan.keep;
+            owned.extend(plan.take);
+            Ok(owned)
+        })
+    }
+
+    async fn pull_with_hints(
+        &self,
+        replica: Option<&str>,
+        partitions: &[u32],
+        lane: &str,
+        limit: usize,
+    ) -> Result<FrontierPull, ControlError> {
+        let limit = limit.max(1);
+        if partitions.is_empty() {
+            return Ok(FrontierPull::default());
+        }
+        let hints = match lane {
+            "http" => Some((
+                HTTP_QUEUE_HINT_PREFIX,
+                &self.http_hint_cursor,
+                &self.http_recovery_at_ms,
+            )),
+            "browser" => Some((
+                BROWSER_QUEUE_HINT_PREFIX,
+                &self.browser_hint_cursor,
+                &self.browser_recovery_at_ms,
+            )),
+            _ => None,
+        }
+        .filter(|_| partitions.len() > PULL_FANOUT);
+        if let Some((prefix, cursor, recovery)) = hints {
+            let now = unix_ms();
+            let last_recovery = recovery.load(Ordering::Relaxed);
+            let recovery_due_at = last_recovery.saturating_add(BROWSER_RECOVERY_INTERVAL_MS);
+            if now < recovery_due_at {
+                match self.hinted_partitions(partitions, prefix, cursor).await {
+                    Ok(hinted) => {
+                        let wave_len = hinted.len().min(PULL_FANOUT).min(limit);
+                        let mut batch = if wave_len == 0 {
+                            FrontierPull::default()
+                        } else {
+                            self.pull_wave(replica, &hinted[..wave_len], lane, limit)
+                                .await?
+                        };
+                        // Old HTTP writers may omit hints. Empty or stale hints
+                        // must not delay those items during a mixed deployment.
+                        if lane == "http" && batch.items.is_empty() {
+                            let full = self.scan_frontier(replica, partitions, lane, limit).await?;
+                            recovery.store(unix_ms(), Ordering::Relaxed);
+                            return Ok(full);
+                        }
+                        let mut retry = recovery_due_at;
+                        if wave_len < hinted.len() {
+                            retry = retry.min(now.saturating_add(BROWSER_HINT_RECHECK_MS));
+                        }
+                        batch.retry_at_ms = Some(retry.min(batch.retry_at_ms.unwrap_or(u64::MAX)));
+                        return Ok(batch);
+                    }
+                    Err(error) => tracing::debug!(%error, lane, "queue hint lookup failed"),
+                }
+            }
+        }
+        let batch = self.scan_frontier(replica, partitions, lane, limit).await?;
+        if let Some((_, _, recovery)) = hints {
+            recovery.store(unix_ms(), Ordering::Relaxed);
+        }
+        Ok(batch)
+    }
+
     async fn scan_frontier(
         &self,
+        replica: Option<&str>,
         partitions: &[u32],
         lane: &str,
         limit: usize,
@@ -2221,13 +2315,11 @@ impl TikvStore {
             let remaining = limit - batch.items.len();
             let wave = &order[next..order.len().min(next + PULL_FANOUT.min(remaining))];
             next += wave.len();
-            let mut pulled = self.pull_wave(wave, lane, remaining).await?;
-            batch.items.append(&mut pulled.items);
-            batch.retry_at_ms = batch
-                .retry_at_ms
-                .into_iter()
-                .chain(pulled.retry_at_ms)
-                .min();
+            match self.pull_wave(replica, wave, lane, remaining).await {
+                Ok(pulled) => merge_pull(&mut batch, pulled),
+                Err(error) if batch.items.is_empty() => return Err(error),
+                Err(_) => break, // Deliver the leases committed by earlier waves.
+            }
         }
         Ok(batch)
     }
@@ -2244,13 +2336,16 @@ impl TikvStore {
             let Some(row) = get_row(&mut txn, &crawl_id).await? else {
                 return Ok(Vec::new());
             };
-            if (row.status == "purging") != for_purge || after == i64::MAX {
+            let Some(start) = next_sequence(after) else {
+                return Ok(Vec::new());
+            };
+            if (row.status == "purging") != for_purge {
                 return Ok(Vec::new());
             }
-            let start = page_key(&crawl_id, (after + 1).max(1));
+            let start = page_key(&crawl_id, start);
             let end = prefix_end(&format!("c4/p/{crawl_id}/"));
             let limit = u32::try_from(limit.max(1)).unwrap_or(u32::MAX);
-            let pairs = txn.scan(start..end, limit).await.map_err(txn_error)?;
+            let pairs = txn.scan(start..end, limit).await.map_err(txn_read_error)?;
             let now = unix_ms() / 1000;
             Ok(pairs
                 .map(|pair| {
@@ -2465,10 +2560,15 @@ impl TikvStore {
 }
 
 impl TikvStore {
-    async fn browser_queued_partitions(&self, owned: &[u32]) -> Result<Vec<u32>, ControlError> {
+    async fn hinted_partitions(
+        &self,
+        owned: &[u32],
+        prefix: &str,
+        cursor: &AtomicUsize,
+    ) -> Result<Vec<u32>, ControlError> {
         let after = unix_ms().saturating_sub(BROWSER_QUEUE_HINT_AGE_MS);
         let recent = state_txn!(self, txn, false, {
-            let pairs = scan_prefix(&mut txn, BROWSER_QUEUE_HINT_PREFIX, partitions()).await?;
+            let pairs = scan_prefix(&mut txn, prefix, partitions()).await?;
             Ok(pairs
                 .into_iter()
                 .filter_map(|pair| {
@@ -2477,7 +2577,7 @@ impl TikvStore {
                         return None;
                     }
                     key_text(pair.key())
-                        .strip_prefix(BROWSER_QUEUE_HINT_PREFIX)?
+                        .strip_prefix(prefix)?
                         .parse::<u32>()
                         .ok()
                 })
@@ -2489,7 +2589,7 @@ impl TikvStore {
             .filter(|partition| recent.contains(partition))
             .collect();
         if !hinted.is_empty() {
-            let start = self.browser_hint_cursor.fetch_add(1, Ordering::Relaxed) % hinted.len();
+            let start = cursor.fetch_add(1, Ordering::Relaxed) % hinted.len();
             hinted.rotate_left(start);
         }
         Ok(hinted)
@@ -2497,6 +2597,7 @@ impl TikvStore {
 
     async fn pull_wave(
         &self,
+        replica: Option<&str>,
         wave: &[u32],
         lane: &str,
         limit: usize,
@@ -2504,23 +2605,33 @@ impl TikvStore {
         // Quotas sum to `limit`, including when only one worker slot is free.
         let (each, extra) = (limit / wave.len(), limit % wave.len());
         let pulls = wave.iter().enumerate().map(|(index, partition)| {
-            self.pull_partition(*partition, lane, each + usize::from(index < extra))
+            self.pull_partition(replica, *partition, lane, each + usize::from(index < extra))
         });
         let mut batch = FrontierPull::default();
-        for result in futures_util::future::join_all(pulls).await {
-            let mut pulled = result?;
-            batch.items.append(&mut pulled.items);
-            batch.retry_at_ms = batch
-                .retry_at_ms
-                .into_iter()
-                .chain(pulled.retry_at_ms)
-                .min();
+        let mut first_error = None;
+        for (partition, result) in wave.iter().zip(futures_util::future::join_all(pulls).await) {
+            match result {
+                Ok(pulled) => merge_pull(&mut batch, pulled),
+                Err(error) => {
+                    tracing::debug!(
+                        lane,
+                        partition,
+                        reason = error.diagnostic_code(),
+                        "partition pull failed"
+                    );
+                    first_error.get_or_insert(error);
+                }
+            }
         }
-        Ok(batch)
+        match first_error {
+            Some(error) if batch.items.is_empty() => Err(error),
+            _ => Ok(batch),
+        }
     }
 
     async fn pull_partition(
         &self,
+        replica: Option<&str>,
         partition: u32,
         lane: &str,
         limit: usize,
@@ -2531,14 +2642,14 @@ impl TikvStore {
             .get(partition as usize)
             .ok_or_else(|| ControlError::msg("invalid frontier partition"))?;
         let mut cursor = cursors[usize::from(lane == "browser")].lock().await;
-        let lease_prefix = format!("c4/w/{partition:010}/");
+        let lease_prefix = lease_prefix(partition);
         let lease_start = match cursor.as_ref() {
             Some(key) => Excluded(key.clone()),
             None => Included(Key::from(lease_prefix.clone())),
         };
         let lease_end = Excluded(Key::from(prefix_end(&lease_prefix)));
         let lease_window = (limit.clamp(8, 64) * 4) as u32;
-        let (batch, next_cursor) = state_txn!(self, txn, {
+        let result = state_txn!(self, txn, {
             let now = unix_ms();
             let mut batch = FrontierPull::default();
             let mut budgets: HashMap<String, Option<RateRow>> = HashMap::new();
@@ -2546,7 +2657,7 @@ impl TikvStore {
             let leases: Vec<_> = txn
                 .scan((lease_start.clone(), lease_end.clone()), lease_window)
                 .await
-                .map_err(|err| ControlError::msg(err.to_string()))?
+                .map_err(txn_read_error)?
                 .collect();
             let mut examined = 0;
             for (index, pair) in leases.iter().enumerate() {
@@ -2602,7 +2713,7 @@ impl TikvStore {
                 None
             };
             if batch.items.len() < limit {
-                let lane_prefix = format!("c4/f/{partition:010}/{lane}/");
+                let lane_prefix = queue_prefix(partition, lane);
                 let end = prefix_end(&lane_prefix);
                 let window = limit.saturating_mul(4).max(8) as u32;
                 let mut start = lane_prefix.clone();
@@ -2610,7 +2721,7 @@ impl TikvStore {
                     let pairs = txn
                         .scan(Key::from(start.clone())..Key::from(end.clone()), window)
                         .await
-                        .map_err(|err| ControlError::msg(err.to_string()))?
+                        .map_err(txn_read_error)?
                         .collect::<Vec<_>>();
                     if pairs.is_empty() {
                         break;
@@ -2642,8 +2753,7 @@ impl TikvStore {
                         {
                             // Keys sort by host, so one throttled site would fill the window
                             // and hide every other host behind it. Step over its whole run.
-                            start =
-                                prefix_end(&format!("{lane_prefix}{}/", host_segment(&item.host)));
+                            start = prefix_end(&queue_host_prefix(&lane_prefix, &item.host));
                             continue 'scan;
                         }
                         txn.delete(last.clone())
@@ -2688,16 +2798,42 @@ impl TikvStore {
                     start = String::from_utf8(next).unwrap_or_else(|_| format!("{lane_prefix}~"));
                 }
             }
+            if let Some(replica) = replica
+                && !batch.items.is_empty()
+            {
+                // Fence the lease writes against transfers without adding a
+                // lock mutation to the transactions that only scan empty queues.
+                let claim = txn
+                    .get_for_update(claim_key(lane, partition))
+                    .await
+                    .map_err(txn_read_error)?;
+                if !current_partition_owner(claim.as_deref(), replica, unix_ms())? {
+                    return Err(ControlError::PartitionClaimLost);
+                }
+            }
             for (key, row) in dirty {
                 let bytes =
                     serde_json::to_vec(&row).map_err(|err| ControlError::msg(err.to_string()))?;
                 txn_put(&mut txn, &key, &bytes).await?;
             }
             Ok((batch, next_cursor))
-        })?;
+        });
+        let (batch, next_cursor) = match result {
+            Err(ControlError::PartitionClaimLost) => return Ok(FrontierPull::default()),
+            other => other?,
+        };
         *cursor = next_cursor;
         Ok(batch)
     }
+}
+
+fn merge_pull(batch: &mut FrontierPull, pulled: FrontierPull) {
+    batch.items.extend(pulled.items);
+    batch.retry_at_ms = batch
+        .retry_at_ms
+        .into_iter()
+        .chain(pulled.retry_at_ms)
+        .min();
 }
 
 async fn host_allowed(
@@ -2952,13 +3088,25 @@ async fn put_queued_item(txn: &mut Transaction, item: &FrontierItem) -> Result<(
     let bytes = serde_json::to_vec(item).map_err(|err| ControlError::msg(err.to_string()))?;
     let key = queue_key(item);
     txn_put(txn, &key, &bytes).await?;
-    if item_lane(item) == "browser" {
-        txn_put(
-            txn,
-            &format!("{BROWSER_QUEUE_HINT_PREFIX}{:010}", item.shard),
-            &unix_ms().to_be_bytes(),
-        )
-        .await?;
+    let hint = match item_lane(item) {
+        "http" => Some(HTTP_QUEUE_HINT_PREFIX),
+        "browser" => Some(BROWSER_QUEUE_HINT_PREFIX),
+        _ => None,
+    };
+    if let Some(prefix) = hint {
+        let hint_key = format!("{prefix}{:010}", item.shard);
+        let now = unix_ms();
+        let fresh_http_hint = prefix == HTTP_QUEUE_HINT_PREFIX
+            && txn_get(txn, &hint_key)
+                .await?
+                .and_then(|bytes| <[u8; 8]>::try_from(bytes).ok())
+                .is_some_and(|bytes| {
+                    now.saturating_sub(u64::from_be_bytes(bytes)) < HTTP_QUEUE_HINT_REFRESH_MS
+                });
+        // Coalesce writes to a busy partition's shared hint key.
+        if !fresh_http_hint {
+            txn_put(txn, &hint_key, &now.to_be_bytes()).await?;
+        }
     }
     put_frontier_ref(
         txn,
@@ -3065,16 +3213,21 @@ async fn ensure_credit_running(txn: &mut Transaction, id: &str) -> Result<(), Co
         .await?
         .ok_or_else(|| ControlError::msg("missing billing crawl"))?;
     if billing_budget(&row.payload_json)?.is_some_and(|b| b.credit_contract.is_some()) {
-        let bytes = txn
-            .get_for_update(format!("c4/c/{id}"))
-            .await
-            .map_err(txn_error)?
-            .ok_or_else(|| ControlError::msg("missing billing crawl"))?;
-        let row: CrawlRow = serde_json::from_slice(&bytes)
-            .map_err(|_| ControlError::msg("invalid billing crawl"))?;
-        if row.status != "running" {
-            return Err(ControlError::msg("credit execution is terminal"));
-        }
+        require_running_credit_crawl(txn, id).await?;
+    }
+    Ok(())
+}
+
+async fn require_running_credit_crawl(txn: &mut Transaction, id: &str) -> Result<(), ControlError> {
+    let bytes = txn
+        .get_for_update(format!("c4/c/{id}"))
+        .await
+        .map_err(txn_error)?
+        .ok_or_else(|| ControlError::msg("missing billing crawl"))?;
+    let row: CrawlRow =
+        serde_json::from_slice(&bytes).map_err(|_| ControlError::msg("invalid billing crawl"))?;
+    if row.status != "running" {
+        return Err(ControlError::msg("credit execution is terminal"));
     }
     Ok(())
 }
@@ -3160,6 +3313,42 @@ fn parse_ack(bytes: &[u8]) -> (u32, String) {
     (shard, String::new())
 }
 
+async fn advance_lane_wake(txn: &mut Transaction, lane: &str) -> Result<(), ControlError> {
+    let key = wake_key(lane);
+    let previous = txn_get(txn, &key)
+        .await?
+        .and_then(|bytes| serde_json::from_slice::<u64>(&bytes).ok())
+        .unwrap_or_default();
+    let epoch = next_wake_epoch(previous);
+    txn_put(txn, &key, epoch.to_string().as_bytes()).await
+}
+
+async fn scan_lane_presence(
+    txn: &mut Transaction,
+    lane: &str,
+    replica: &str,
+    now: u64,
+) -> Result<Option<usize>, ControlError> {
+    // Read one extra row to distinguish an exact fit from a truncated scan.
+    let rows = scan_prefix(txn, &live_prefix(lane), LIVE_SCAN_LIMIT + 1).await?;
+    let complete = rows.len() <= LIVE_SCAN_LIMIT as usize;
+    let own_key = live_key(lane, replica);
+    let mut others = 0;
+    for row in rows {
+        let Ok(at_ms) = serde_json::from_slice::<u64>(row.value()) else {
+            continue;
+        };
+        if now.saturating_sub(at_ms) >= CLAIM_MS {
+            // The optimistic delete conflicts with a concurrent heartbeat on
+            // this key. The claim is retried from a fresh snapshot in that case.
+            txn.delete(row.key().clone()).await.map_err(txn_error)?;
+        } else if key_text(row.key()) != own_key {
+            others += 1;
+        }
+    }
+    Ok(complete.then_some(others))
+}
+
 async fn txn_get(txn: &mut Transaction, key: &str) -> Result<Option<Vec<u8>>, ControlError> {
     txn.get(key.to_string()).await.map_err(txn_read_error)
 }
@@ -3179,7 +3368,7 @@ async fn scan_prefix(
     let pairs = txn
         .scan(Key::from(prefix.to_string())..Key::from(end), limit.max(1))
         .await
-        .map_err(|err| ControlError::msg(err.to_string()))?;
+        .map_err(txn_read_error)?;
     Ok(pairs.collect())
 }
 
@@ -3196,7 +3385,7 @@ async fn scan_all(
         let pairs = txn
             .scan(Key::from(start.clone())..Key::from(end.clone()), WINDOW)
             .await
-            .map_err(|err| ControlError::msg(err.to_string()))?
+            .map_err(txn_read_error)?
             .collect::<Vec<_>>();
         let count = pairs.len() as u32;
         let last = pairs.last().map(|pair| key_text(pair.key()));
@@ -3265,7 +3454,7 @@ async fn delete_frontier_index(
     crawl_id: &str,
     limit: u32,
 ) -> Result<u32, ControlError> {
-    let pairs = scan_prefix(txn, &format!("c4/x/{crawl_id}/"), limit).await?;
+    let pairs = scan_prefix(txn, &frontier_index_prefix(crawl_id), limit).await?;
     let seen = pairs.len() as u32;
     for pair in pairs {
         if let Ok(refer) = serde_json::from_slice::<FrontierRef>(pair.value()) {
@@ -3287,14 +3476,14 @@ async fn delete_frontier_index(
 
 /// Crawls written before the per-crawl index have no `c4/x` rows; find their items by value.
 async fn delete_frontier_legacy(txn: &mut Transaction, crawl_id: &str) -> Result<(), ControlError> {
-    for prefix in ["c4/f/", "c4/w/"] {
+    for prefix in [QUEUE_KEYS, LEASE_KEYS] {
         let end = prefix_end(prefix);
         let mut start = prefix.to_string();
         loop {
             let pairs = txn
                 .scan(Key::from(start.clone())..Key::from(end.clone()), 128)
                 .await
-                .map_err(|err| ControlError::msg(err.to_string()))?
+                .map_err(txn_read_error)?
                 .collect::<Vec<_>>();
             if pairs.is_empty() {
                 break;
@@ -3393,54 +3582,12 @@ fn page_key(crawl_id: &str, seq: i64) -> String {
     format!("c4/p/{crawl_id}/{seq:020}")
 }
 
-fn projection_expiry_key(expires: u64, page_key: &str) -> String {
-    format!("{PROJECTION_EXPIRY}{expires:020}/{page_key}")
-}
-
-async fn write_page_with_retention(
-    txn: &mut Transaction,
-    key: String,
-    body: &mut serde_json::Value,
-) -> Result<(), ControlError> {
-    if let Some(cutoff) = body
-        .pointer("/policy/approval_expires_at")
-        .and_then(serde_json::Value::as_u64)
-    {
-        if body["artifacts"]
-            .as_array()
-            .is_some_and(|refs| !refs.is_empty())
-        {
-            return Err(ControlError::msg(
-                "timed source approvals require inline storage",
-            ));
-        }
-        if std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(true, |now| now.as_secs() >= cutoff)
-            && let Some(body) = body.as_object_mut()
-        {
-            body.remove("extracted");
-        }
-    }
-    if let Some(expires) = extracted_expiry(body) {
-        if body["artifacts"]
-            .as_array()
-            .is_some_and(|refs| !refs.is_empty())
-        {
-            return Err(ControlError::msg(
-                "expiring extracted values require inline storage",
-            ));
-        }
-        redact_expired_projection(body, unix_ms() / 1000);
-        if body.get("extracted").is_some_and(|value| !value.is_null()) {
-            txn_put(txn, &projection_expiry_key(expires, &key), b"1").await?;
-        }
-    }
-    txn_put(txn, &key, body.to_string().as_bytes()).await
-}
-
 fn event_key(crawl_id: &str, seq: i64) -> String {
     format!("c4/e/{crawl_id}/{seq:020}")
+}
+
+fn next_sequence(after: i64) -> Option<i64> {
+    after.checked_add(1).map(|seq| seq.max(1))
 }
 
 fn audit_event_expiry_key(expires_at: u64, crawl_id: &str, seq: i64) -> String {
@@ -3470,29 +3617,6 @@ fn event_seq_key(id: &str) -> String {
     format!("c4/seq/e/{id}")
 }
 
-fn frontier_index_key(crawl_id: &str, item_id: &str) -> String {
-    format!("c4/x/{crawl_id}/{item_id}")
-}
-
-/// The host part of a queue key. Everything `queue_key` writes for one host shares it.
-fn host_segment(host: &str) -> String {
-    if host.is_empty() {
-        "_".into()
-    } else {
-        host.replace('/', "_")
-    }
-}
-
-fn queue_key(item: &FrontierItem) -> String {
-    format!(
-        "c4/f/{:010}/{}/{}/{}",
-        item.shard,
-        item_lane(item),
-        host_segment(&item.host),
-        item.id
-    )
-}
-
 fn ready_item(mut item: FrontierItem) -> FrontierItem {
     if item.id.is_empty() {
         item.id = uuid::Uuid::new_v4().to_string();
@@ -3507,39 +3631,23 @@ fn page_item_key(crawl_id: &str, item_id: &str) -> String {
     format!("c4/pi/{crawl_id}/{item_id}")
 }
 
-fn claim_key(lane: &str, partition: u32) -> String {
-    format!("c4/claim/{lane}/{partition:010}")
-}
-
-fn live_key(lane: &str, replica: &str) -> String {
-    format!("c4/live/{lane}/{replica}")
-}
-
-fn wake_key(lane: &str) -> String {
-    format!("c4/wake/{lane}")
-}
-
-fn rate_key(host: &str) -> String {
-    let name = if host.is_empty() {
-        "_".to_string()
-    } else {
-        crawl4rs_core::registrable_host(host)
-    };
-    format!("c4/rate/{}", name.replace('/', "_"))
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PartitionClaim {
     replica: String,
     at_ms: u64,
 }
 
-fn lease_key(shard: u32, id: &str) -> String {
-    format!("c4/w/{shard:010}/{id}")
-}
-
-fn ack_key(id: &str) -> String {
-    format!("c4/a/{id}")
+fn current_partition_owner(
+    bytes: Option<&[u8]>,
+    replica: &str,
+    now: u64,
+) -> Result<bool, ControlError> {
+    let Some(bytes) = bytes else {
+        return Ok(false);
+    };
+    let claim: PartitionClaim =
+        serde_json::from_slice(bytes).map_err(|error| ControlError::msg(error.to_string()))?;
+    Ok(claim.replica == replica && now.saturating_sub(claim.at_ms) < CLAIM_MS)
 }
 
 fn conflicted(err: &tikv_client::Error) -> bool {
@@ -3666,507 +3774,50 @@ fn billing_authorized_key(crawl: &str, page: &str, origin: &str) -> String {
     format!("c4/billing/authorized/{crawl}/{page}/{origin}")
 }
 
-const PUBLIC_ORIGINS: &str = "c4/audit/public-origins/";
-const SIGNATURE_LOOKUP: &str = "c4/audit/signature/";
-const SIGNATURE_LOOKUP_EXPIRY: &str = "c4/audit/signature-expiry/";
-const SIGNATURE_LOOKUP_TTL: u64 = 90 * 86400;
-
-fn valid_signature_digest(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
-fn crawl_signature_digest(header: &str) -> Option<String> {
-    use sha2::{Digest, Sha256};
-    let crawl = header
-        .split_once(", bot=:")
-        .map_or(header, |(crawl, _)| crawl);
-    let value = crawl.strip_prefix("crawl=:")?.strip_suffix(':')?;
-    let (encoded, padding) = value.split_at_checked(86)?;
-    if padding != "=="
-        || !encoded
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
-    {
-        return None;
-    }
-    Some(
-        Sha256::digest(value.as_bytes())
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect(),
-    )
-}
-
-const PUBLIC_RECORDS: &str = "c4/audit/public-records/";
-const PUBLIC_BY_ID: &str = "c4/audit/public-by-id/";
-const PUBLIC_BY_ORIGIN: &str = "c4/audit/public-by-origin/";
-const PUBLIC_ARCHIVE: &str = "c4/board/recent/";
-const PUBLIC_ARCHIVE_ORIGIN: &str = "c4/board/by-origin/";
-fn origin_digest(origin: &str) -> String {
-    use sha2::{Digest, Sha256};
-    Sha256::digest(origin.as_bytes())
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
-}
-enum PublicRecordQuery {
-    Recent,
-    Origin(String),
-    Id(String),
-}
-fn parse_archive_query(raw: &str) -> Result<PublicRecordQuery, ControlError> {
-    match parse_public_record_query(raw) {
-        Ok(PublicRecordQuery::Id(_)) => Err(ControlError::msg("invalid public crawl query")),
-        Ok(query) => Ok(query),
-        Err(err) => archive_origin_query(raw)
-            .map(PublicRecordQuery::Origin)
-            .ok_or(err),
-    }
-}
-
-fn archive_origin_query(raw: &str) -> Option<String> {
-    let raw = raw.trim();
-    let raw = raw.split_once('#').map(|(head, _)| head).unwrap_or(raw);
-    if raw.is_empty()
-        || raw.len() > 2048
-        || raw.contains('@')
-        || raw.contains("://") && !raw.starts_with("http://") && !raw.starts_with("https://")
-    {
-        return None;
-    }
-    let candidate = if raw.starts_with("http://") || raw.starts_with("https://") {
-        raw.to_string()
-    } else {
-        format!("https://{raw}")
-    };
-    let url = url::Url::parse(&candidate).ok()?;
-    let host = url.host_str()?;
-    if !matches!(url.scheme(), "http" | "https")
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || (!host.contains('.') && host.parse::<std::net::IpAddr>().is_err())
-    {
-        return None;
-    }
-    Some(url.origin().ascii_serialization())
-}
-
-fn archive_entry(
-    origin: &str,
-    url: &str,
-    crawled_at: u64,
-    crawled_at_ms: u64,
-    suffix: &str,
-) -> Option<serde_json::Value> {
-    if crawled_at == 0
-        || origin.len() > 512
-        || !(origin.starts_with("http://") || origin.starts_with("https://"))
-        || !url.starts_with(origin)
-        || url.len() > 2048
-        || url.contains('#')
-        || url.contains('@')
-        || suffix.is_empty()
-        || suffix.len() > 40
-        || !suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
-    {
-        return None;
-    }
-    Some(serde_json::json!({
-        "origin": origin,
-        "url": url,
-        "crawled_at": crawled_at,
-        "crawled_at_ms": crawled_at_ms,
-    }))
-}
-
-fn public_departure_crawl_id(id: &str) -> Option<&str> {
-    (crate::crawl_owner(id).is_some() || uuid::Uuid::parse_str(id).is_ok()).then_some(id)
-}
-
-fn project_archive_entry(value: &serde_json::Value, now: u64) -> Option<serde_json::Value> {
-    let origin = value.get("origin")?.as_str()?;
-    let crawled_at = value.get("crawled_at")?.as_u64()?;
-    if crawled_at == 0
-        || origin.len() > 512
-        || !(origin.starts_with("http://") || origin.starts_with("https://"))
-        || crawled_at.saturating_add(90 * 86400) < now
-    {
-        return None;
-    }
-    let stored = value
-        .get("url")
-        .and_then(|item| item.as_str())
-        .unwrap_or(origin);
-    let url = if stored.starts_with(origin)
-        && stored.len() <= 2048
-        && !stored.contains('#')
-        && !stored.contains('@')
-    {
-        stored
-    } else {
-        origin
-    };
-    let crawled_at_ms = value
-        .get("crawled_at_ms")
-        .and_then(|item| item.as_u64())
-        .filter(|millis| millis / 1000 == crawled_at)
-        .unwrap_or(crawled_at.saturating_mul(1000));
-    let mut entry = serde_json::json!({
-        "origin": origin,
-        "url": url,
-        "crawled_at": crawled_at,
-        "crawled_at_ms": crawled_at_ms,
-    });
-    if let Some(id) = value
-        .get("crawl_id")
-        .and_then(serde_json::Value::as_str)
-        .and_then(public_departure_crawl_id)
-    {
-        entry["crawl_id"] = serde_json::json!(id);
-    }
-    Some(entry)
-}
-
-fn archive_cursor(after: &str) -> Result<(), ControlError> {
-    let inverted_ok =
-        |value: &str| value.len() == 20 && value.bytes().all(|byte| byte.is_ascii_digit());
-    let suffix_ok = |value: &str| {
-        !value.is_empty() && value.len() <= 40 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
-    };
-    let digest_ok =
-        |value: &str| value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit());
-    let parts: Vec<&str> = after.split('/').collect();
-    let valid = match parts.as_slice() {
-        [inverted, digest, suffix] => {
-            inverted_ok(inverted) && digest_ok(digest) && suffix_ok(suffix)
-        }
-        [inverted, suffix] => inverted_ok(inverted) && suffix_ok(suffix),
-        _ => false,
-    };
-    if valid {
-        Ok(())
-    } else {
-        Err(ControlError::msg("invalid public crawl record cursor"))
-    }
-}
-
-fn parse_public_record_query(raw: &str) -> Result<PublicRecordQuery, ControlError> {
-    let raw = raw.trim();
-    if raw.is_empty() {
-        return Ok(PublicRecordQuery::Recent);
-    }
-    if raw.len() > 512 {
-        return Err(ControlError::msg("invalid public crawl query"));
-    }
-    if raw.len() == 64 && raw.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Ok(PublicRecordQuery::Id(raw.to_ascii_lowercase()));
-    }
-    if raw.contains("://") && !raw.starts_with("http://") && !raw.starts_with("https://") {
-        return Err(ControlError::msg("invalid public crawl query"));
-    }
-    let candidate = if raw.starts_with("http://") || raw.starts_with("https://") {
-        raw.to_string()
-    } else {
-        format!("https://{raw}")
-    };
-    let url =
-        url::Url::parse(&candidate).map_err(|_| ControlError::msg("invalid public crawl query"))?;
-    let host = url
-        .host_str()
-        .ok_or_else(|| ControlError::msg("invalid public crawl query"))?;
-    if !matches!(url.scheme(), "http" | "https")
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-        || (url.path() != "/" && !url.path().is_empty())
-        || (!host.contains('.') && host.parse::<std::net::IpAddr>().is_err())
-        || url.origin().ascii_serialization() != url[..url::Position::BeforePath]
-    {
-        return Err(ControlError::msg("invalid public crawl query"));
-    }
-    Ok(PublicRecordQuery::Origin(
-        url.origin().ascii_serialization(),
-    ))
-}
-fn public_record_page(
-    records: Vec<serde_json::Value>,
-    next_after: Option<String>,
-    query: String,
-) -> serde_json::Value {
-    serde_json::json!({
-        "profile": "oxcrawl-public-records-v1",
-        "evidence": "request_authorized_not_delivery",
-        "query": query,
-        "records": records,
-        "next_after": next_after,
-    })
-}
-fn public_record_cursor(after: &str) -> Result<(), ControlError> {
-    let Some((created, id)) = after.split_once('/') else {
-        return Err(ControlError::msg("invalid public crawl record cursor"));
-    };
-    if created.len() == 20
-        && created.bytes().all(|byte| byte.is_ascii_digit())
-        && id.len() == 64
-        && id.bytes().all(|byte| byte.is_ascii_hexdigit())
-        && !after[created.len() + 1..].contains('/')
-    {
-        Ok(())
-    } else {
-        Err(ControlError::msg("invalid public crawl record cursor"))
-    }
-}
-fn public_record_key(key: &str) -> bool {
-    key.strip_prefix(PUBLIC_RECORDS)
-        .is_some_and(|rest| public_record_cursor(rest).is_ok())
-}
-const PUBLIC_COUNT: &str = "c4/audit/public-count";
-const PUBLIC_GC_CURSOR: &str = "c4/audit/public-gc-cursor";
-async fn public_count(txn: &mut Transaction) -> Result<u64, ControlError> {
-    let value = txn
-        .get_for_update(PUBLIC_COUNT.to_string())
-        .await
-        .map_err(|_| ControlError::msg("public registry count unavailable"))?;
-    value
-        .map(|v| {
-            serde_json::from_slice(&v)
-                .map_err(|_| ControlError::msg("invalid public registry count"))
-        })
-        .transpose()
-        .map(|v| v.unwrap_or(0))
-}
-async fn register_public_origin(
-    txn: &mut Transaction,
-    key: &str,
-    value: &serde_json::Value,
-) -> Result<(), ControlError> {
-    let prior = txn
-        .get_for_update(key.to_string())
-        .await
-        .map_err(|_| ControlError::msg("public registry unavailable"))?;
-    if prior.is_none() {
-        let count = public_count(txn).await?;
-        if count >= 100_000 {
-            return Err(ControlError::msg(
-                "public registry capacity reached; request blocked until expired entries are reclaimed",
-            ));
-        }
-        txn_put(
-            txn,
-            PUBLIC_COUNT,
-            &serde_json::to_vec(&(count + 1))
-                .map_err(|_| ControlError::msg("public registry encoding failed"))?,
-        )
-        .await?;
-    }
-    if let Some(prior) = prior {
-        let prior: serde_json::Value = serde_json::from_slice(&prior)
-            .map_err(|_| ControlError::msg("invalid public registry entry"))?;
-        if prior["last_authorized_at"].as_u64() > value["last_authorized_at"].as_u64() {
-            return Ok(());
-        }
-    }
-    txn_put(
-        txn,
-        key,
-        &serde_json::to_vec(value)
-            .map_err(|_| ControlError::msg("public registry encoding failed"))?,
-    )
-    .await
-}
-fn archive_key_parts(key: &str) -> Option<(&str, &str, &str)> {
-    let rest = key.strip_prefix(PUBLIC_ARCHIVE)?;
-    let mut parts = rest.split('/');
-    let inverted = parts.next()?;
-    let digest = parts.next()?;
-    let suffix = parts.next()?;
-    if parts.next().is_some() {
-        return None;
-    }
-    Some((digest, inverted, suffix))
-}
-
-async fn gc_public_archive(txn: &mut Transaction, now: u64) -> Result<(), ControlError> {
-    let cutoff = now.saturating_sub(90 * 86400);
-    let start = format!(
-        "{PUBLIC_ARCHIVE}{:020}/",
-        (u64::MAX - cutoff).saturating_add(1)
-    );
-    let expired = txn
-        .scan(start..prefix_end(PUBLIC_ARCHIVE), 4096)
-        .await
-        .map_err(|_| ControlError::msg("public archive GC unavailable"))?;
-    for pair in expired {
-        let key = key_text(pair.key());
-        if let Some((digest, inverted, suffix)) = archive_key_parts(&key) {
-            txn.delete(format!(
-                "{PUBLIC_ARCHIVE_ORIGIN}{digest}/{inverted}/{suffix}"
-            ))
-            .await
-            .map_err(|_| ControlError::msg("public archive GC delete failed"))?;
-        }
-        txn.delete(key)
-            .await
-            .map_err(|_| ControlError::msg("public archive GC delete failed"))?;
-    }
-    Ok(())
-}
-
-async fn gc_public_origins(txn: &mut Transaction, now: u64) -> Result<(), ControlError> {
-    let expired_events = txn
-        .scan(
-            "c4/audit/event-expiry/".to_string()
-                ..format!("c4/audit/event-expiry/{:012}/", now / 60),
-            4096,
-        )
-        .await
-        .map_err(|_| ControlError::msg("audit event GC unavailable"))?;
-    for pair in expired_events {
-        let event = String::from_utf8_lossy(pair.value()).into_owned();
-        if !event.starts_with("c4/e/") || event.len() > 512 {
-            return Err(ControlError::msg("invalid audit event expiry pointer"));
-        }
-        txn.delete(event)
-            .await
-            .map_err(|_| ControlError::msg("audit event GC delete failed"))?;
-        txn.delete(pair.key().clone())
-            .await
-            .map_err(|_| ControlError::msg("audit event expiry GC failed"))?;
-    }
-    let expired_signatures = txn
-        .scan(
-            SIGNATURE_LOOKUP_EXPIRY.to_string()
-                ..format!("{SIGNATURE_LOOKUP_EXPIRY}{:012}/", now / 60),
-            4096,
-        )
-        .await
-        .map_err(|_| ControlError::msg("signing lookup GC unavailable"))?;
-    for pair in expired_signatures {
-        let marker = key_text(pair.key());
-        let digest = marker
-            .strip_prefix(SIGNATURE_LOOKUP_EXPIRY)
-            .and_then(|value| value.split_once('/'))
-            .map(|(_, digest)| digest)
-            .filter(|digest| valid_signature_digest(digest))
-            .ok_or_else(|| ControlError::msg("invalid signing lookup expiry key"))?;
-        txn.delete(format!("{SIGNATURE_LOOKUP}{digest}"))
-            .await
-            .map_err(|_| ControlError::msg("signing lookup GC delete failed"))?;
-        txn.delete(marker)
-            .await
-            .map_err(|_| ControlError::msg("signing lookup expiry GC delete failed"))?;
-    }
-    let cutoff = now.saturating_sub(90 * 86400) / 60;
-    let expired = txn
-        .scan(
-            "c4/audit/receipts/".to_string()..format!("c4/audit/receipts/{cutoff:012}/"),
-            4096,
-        )
-        .await
-        .map_err(|_| ControlError::msg("audit receipt GC unavailable"))?;
-    for pair in expired {
-        txn.delete(pair.key().clone())
-            .await
-            .map_err(|_| ControlError::msg("audit receipt GC delete failed"))?;
-    }
-    let record_cutoff = now.saturating_sub(90 * 86400);
-    let expired_records = txn
-        .scan(
-            PUBLIC_RECORDS.to_string()..format!("{PUBLIC_RECORDS}{record_cutoff:020}/"),
-            4096,
-        )
-        .await
-        .map_err(|_| ControlError::msg("public crawl record GC unavailable"))?;
-    for pair in expired_records {
-        let key = key_text(pair.key());
-        if !public_record_key(&key) {
-            return Err(ControlError::msg("invalid public crawl record key"));
-        }
-        let raw = pair.value();
-        let value: serde_json::Value = serde_json::from_slice(raw)
-            .map_err(|_| ControlError::msg("invalid public crawl record"))?;
-        let value = crawl4rs_core::request_signing::parse_public_crawl_record(&value)
-            .map_err(|_| ControlError::msg("invalid public crawl record"))?;
-        let id = value["request_id"]
-            .as_str()
-            .ok_or_else(|| ControlError::msg("invalid public crawl record"))?;
-        let origin = value["origin"]
-            .as_str()
-            .ok_or_else(|| ControlError::msg("invalid public crawl record"))?;
-        let created = value["created"]
-            .as_u64()
-            .ok_or_else(|| ControlError::msg("invalid public crawl record"))?;
-        txn.delete(key)
-            .await
-            .map_err(|_| ControlError::msg("public crawl record GC delete failed"))?;
-        txn.delete(format!("{PUBLIC_BY_ID}{id}"))
-            .await
-            .map_err(|_| ControlError::msg("public crawl record GC delete failed"))?;
-        txn.delete(format!(
-            "{PUBLIC_BY_ORIGIN}{}/{created:020}/{id}",
-            origin_digest(origin)
-        ))
-        .await
-        .map_err(|_| ControlError::msg("public crawl record GC delete failed"))?;
-    }
-    gc_public_archive(txn, now).await?;
-    let after = txn_get(txn, PUBLIC_GC_CURSOR)
-        .await?
-        .map(|v| String::from_utf8_lossy(&v).into_owned())
-        .unwrap_or_default();
-    let start = if after.is_empty() {
-        PUBLIC_ORIGINS.into()
-    } else {
-        format!("{after}\0")
-    };
-    let rows = txn
-        .scan(start..prefix_end(PUBLIC_ORIGINS), 512)
-        .await
-        .map_err(|_| ControlError::msg("public registry GC unavailable"))?;
-    let mut removed = 0u64;
-    let mut last = String::new();
-    for row in rows {
-        last = key_text(row.key());
-        if let Some(bytes) = txn
-            .get_for_update(last.clone())
-            .await
-            .map_err(|_| ControlError::msg("public registry GC read failed"))?
-        {
-            let value: serde_json::Value = serde_json::from_slice(&bytes)
-                .map_err(|_| ControlError::msg("invalid public registry entry"))?;
-            if value["last_authorized_at"]
-                .as_u64()
-                .unwrap_or(0)
-                .saturating_add(90 * 86400)
-                < now
-            {
-                txn.delete(last.clone())
-                    .await
-                    .map_err(|_| ControlError::msg("public registry GC delete failed"))?;
-                removed += 1;
-            }
-        }
-    }
-    if removed > 0 {
-        let count = public_count(txn).await?;
-        txn_put(
-            txn,
-            PUBLIC_COUNT,
-            &serde_json::to_vec(&count.saturating_sub(removed))
-                .map_err(|_| ControlError::msg("public registry count encoding failed"))?,
-        )
-        .await?;
-    }
-    txn_put(txn, PUBLIC_GC_CURSOR, last.as_bytes()).await
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires disposable loopback TiKV; OXCRAWL_TEST_TIKV_PD"]
+    async fn http_hints_prioritize_recent_work_and_recover_unhinted_items()
+    -> Result<(), ControlError> {
+        let pd = std::env::var("OXCRAWL_TEST_TIKV_PD").expect("isolated TiKV fixture");
+        let store = TikvStore::connect(&pd).await.unwrap();
+        let owned: Vec<_> = (0..partitions()).collect();
+        for use_hint in [true, false] {
+            let host = format!("{}.example", uuid::Uuid::new_v4());
+            let mut item = queued(&host, &uuid::Uuid::new_v4().to_string());
+            item.crawl_id.clone_from(&item.id);
+            item.shard = *owned.last().unwrap();
+            store.enqueue(item.clone()).await.unwrap();
+            if !use_hint {
+                let key = format!("{HTTP_QUEUE_HINT_PREFIX}{:010}", item.shard);
+                state_txn!(&store, txn, {
+                    txn.delete(key.clone()).await.map_err(txn_error)
+                })
+                .unwrap();
+            }
+            store
+                .http_recovery_at_ms
+                .store(unix_ms(), Ordering::Relaxed);
+            let mut result = store
+                .pull_with_retry(&owned, "http", 1)
+                .await
+                .unwrap()
+                .items;
+            assert_eq!(result.len(), 1);
+            let delivery = result.remove(0);
+            assert_eq!(delivery.id, item.id);
+            assert!(!delivery.lease_token.is_empty());
+            assert_eq!(
+                store.pull_cursor.load(Ordering::Relaxed),
+                usize::from(!use_hint)
+            );
+            store.ack_item(&delivery).await.unwrap();
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     #[ignore = "requires isolated local TiKV; uses OXCRAWL_TEST_TIKV_PD"]
@@ -4331,6 +3982,68 @@ mod tests {
             ControlError::TiKvRetryableConflict
         ));
         assert!(!conflicted(&missing_status()));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated local TiKV; uses OXCRAWL_TEST_TIKV_PD"]
+    async fn heartbeat_refresh_survives_stale_presence_cleanup() {
+        let pd = std::env::var("OXCRAWL_TEST_TIKV_PD").expect("isolated PD endpoint");
+        assert!(pd.starts_with("127.0.0.1:"));
+        let first = TikvStore::connect(&pd).await.unwrap();
+        let replica = TikvStore::connect(&pd).await.unwrap();
+        let lane = format!("refresh-fixture-{}", uuid::Uuid::new_v4());
+        let key = live_key(&lane, "peer");
+        let mut setup = first.client.begin_optimistic().await.unwrap();
+        txn_put(&mut setup, &key, b"0").await.unwrap();
+        setup.commit().await.unwrap();
+
+        let mut cleanup = first.client.begin_optimistic().await.unwrap();
+        assert_eq!(
+            scan_lane_presence(&mut cleanup, &lane, "replacement", unix_ms())
+                .await
+                .unwrap(),
+            Some(0)
+        );
+        replica.heartbeat("peer", &lane).await.unwrap();
+        let error = cleanup.commit().await.unwrap_err();
+        assert!(matches!(
+            txn_commit_error(error),
+            ControlError::TiKvRetryableConflict
+        ));
+        cleanup.rollback().await.unwrap();
+
+        let claims = first.claim("replacement", &lane).await.unwrap();
+        assert_eq!(claims.len(), (partitions() as usize).div_ceil(2));
+        first.leave_lane("replacement", &lane).await.unwrap();
+        replica.leave_lane("peer", &lane).await.unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated local TiKV; uses OXCRAWL_TEST_TIKV_PD"]
+    async fn partition_errors_preserve_deliveries_committed_elsewhere() {
+        let pd = std::env::var("OXCRAWL_TEST_TIKV_PD").expect("isolated PD endpoint");
+        assert!(pd.starts_with("127.0.0.1:"));
+        let invalid = partitions();
+        let plans = [
+            vec![invalid, 0],
+            (0..PULL_FANOUT as u32).chain([invalid]).collect(),
+        ];
+        for plan in plans {
+            let store = TikvStore::connect(&pd).await.unwrap();
+            let id = uuid::Uuid::new_v4().to_string();
+            let mut item = queued(&format!("{id}.example"), &id);
+            item.crawl_id.clone_from(&id);
+            item.shard = 0;
+            store.enqueue(item).await.unwrap();
+
+            let items = store.pull(&plan, "http", plan.len()).await.unwrap();
+            assert_eq!(items.len(), 1);
+            let delivery = &items[0];
+            assert_eq!(delivery.id, id);
+            assert!(!delivery.lease_token.is_empty());
+            store.ack_item(delivery).await.unwrap();
+            assert!(store.pull(&[invalid], "http", 1).await.is_err());
+        }
     }
 
     #[test]
@@ -4590,89 +4303,6 @@ mod tests {
     }
 
     #[test]
-    fn signature_lookup_uses_only_the_crawl_signature() {
-        let signature = format!("crawl=:{}==:", "a".repeat(86));
-        let digest = crawl_signature_digest(&signature).unwrap();
-        assert!(valid_signature_digest(&digest));
-        assert_eq!(
-            crawl_signature_digest(&format!("{signature}, bot=:AA==:")),
-            Some(digest)
-        );
-        assert!(crawl_signature_digest("crawl=:AA==:").is_none());
-    }
-
-    #[test]
-    fn public_queries_accept_a_website_or_request_id() {
-        assert!(matches!(
-            parse_public_record_query("").unwrap(),
-            PublicRecordQuery::Recent
-        ));
-        assert!(matches!(
-            parse_public_record_query("example.com").unwrap(),
-            PublicRecordQuery::Origin(origin) if origin == "https://example.com"
-        ));
-        assert!(matches!(
-            parse_public_record_query("https://example.com/").unwrap(),
-            PublicRecordQuery::Origin(origin) if origin == "https://example.com"
-        ));
-        assert!(matches!(
-            parse_public_record_query("http://example.com/").unwrap(),
-            PublicRecordQuery::Origin(origin) if origin == "http://example.com"
-        ));
-        let id = "ab".repeat(32);
-        assert!(matches!(
-            parse_public_record_query(&id.to_ascii_uppercase()).unwrap(),
-            PublicRecordQuery::Id(found) if found == id
-        ));
-        assert!(parse_public_record_query("https://example.com/secret").is_err());
-        assert!(parse_public_record_query("customer-name").is_err());
-    }
-
-    #[test]
-    fn anonymous_archive_shows_public_crawl_metadata() {
-        assert!(matches!(
-            parse_archive_query("example.com").unwrap(),
-            PublicRecordQuery::Origin(origin) if origin == "https://example.com"
-        ));
-        assert!(matches!(
-            parse_archive_query("https://example.com/docs/intro?q=1").unwrap(),
-            PublicRecordQuery::Origin(origin) if origin == "https://example.com"
-        ));
-        assert!(parse_archive_query(&"ab".repeat(32)).is_err());
-        let mut stored = serde_json::json!({
-            "origin": "https://example.com",
-            "url": "https://example.com/docs/intro?q=1",
-            "crawled_at": 1_700_000_000_u64,
-            "crawled_at_ms": 1_700_000_000_123_u64,
-            "signature": "crawl=:secret:",
-            "request_id": "ab".repeat(32),
-            "billing": {"reservation": "customer-hold"}
-        });
-        let entry = project_archive_entry(&stored, 1_700_000_100).unwrap();
-        let text = entry.to_string();
-        assert_eq!(entry["origin"], "https://example.com");
-        assert_eq!(entry["url"], "https://example.com/docs/intro?q=1");
-        assert_eq!(entry["crawled_at"], 1_700_000_000_u64);
-        assert_eq!(entry["crawled_at_ms"], 1_700_000_000_123_u64);
-        assert!(!text.contains("signature"));
-        assert!(!text.contains("request_id"));
-        assert!(!text.contains("customer-hold"));
-        assert!(entry.get("crawl_id").is_none());
-        let id = "ap-northeast-1~7c9d9a51-7149-405a-bfa6-cba4e1b2157e";
-        stored["crawl_id"] = serde_json::json!(id);
-        let entry = project_archive_entry(&stored, 1_700_000_100).unwrap();
-        assert_eq!(entry["crawl_id"], id);
-        stored["crawl_id"] = serde_json::json!("invalid-task-id");
-        assert!(
-            project_archive_entry(&stored, 1_700_000_100)
-                .unwrap()
-                .get("crawl_id")
-                .is_none()
-        );
-        assert!(project_archive_entry(&stored, 1_700_000_000 + 90 * 86400 + 1).is_none());
-    }
-
-    #[test]
     fn shard_prefixes_do_not_overlap() {
         let first = prefix_end("c4/f/0000000001/");
         assert!(first.as_str() <= "c4/f/0000000002/");
@@ -4729,9 +4359,38 @@ mod tests {
     }
 
     #[test]
+    fn frontier_keys_keep_the_persisted_format() {
+        let mut item = queued("a.example", "delivery");
+        item.lane.clear();
+        assert_eq!(queue_key(&item), "c4/f/0000000003/http/a.example/delivery");
+        item.lane = "browser".into();
+        item.host = "a/b".into();
+        assert_eq!(queue_key(&item), "c4/f/0000000003/browser/a_b/delivery");
+        let lane = queue_prefix(3, "browser");
+        assert_eq!(lane, "c4/f/0000000003/browser/");
+        assert_eq!(
+            queue_host_prefix(&lane, "a/b"),
+            "c4/f/0000000003/browser/a_b/"
+        );
+
+        assert_eq!(lease_prefix(3), "c4/w/0000000003/");
+        assert_eq!(lease_key(3, "delivery"), "c4/w/0000000003/delivery");
+        assert_eq!(ack_key("delivery"), "c4/a/delivery");
+        assert_eq!(frontier_index_prefix("c1"), "c4/x/c1/");
+        assert_eq!(frontier_index_key("c1", "delivery"), "c4/x/c1/delivery");
+        assert_eq!(claim_prefix("http"), "c4/claim/http/");
+        assert_eq!(claim_key("http", 3), "c4/claim/http/0000000003");
+        assert_eq!(live_prefix("http"), "c4/live/http/");
+        assert_eq!(live_key("http", "replica"), "c4/live/http/replica");
+        assert_eq!(wake_key("browser"), "c4/wake/browser");
+        assert_eq!(rate_key("a.example.com"), "c4/rate/example.com");
+        assert_eq!(rate_key(""), "c4/rate/_");
+    }
+
+    #[test]
     fn skipping_a_host_lands_on_the_next_one() {
         let lane = "c4/f/0000000003/http/";
-        let skip = prefix_end(&format!("{lane}{}/", host_segment("a.example")));
+        let skip = prefix_end(&queue_host_prefix(lane, "a.example"));
         let same_host = queue_key(&queued("a.example", "zzz"));
         let next_host = queue_key(&queued("b.example", "aaa"));
         assert!(

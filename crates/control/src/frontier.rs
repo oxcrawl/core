@@ -119,6 +119,11 @@ pub fn unix_ms() -> u64 {
 }
 
 #[cfg(any(test, feature = "local", feature = "tikv"))]
+pub(crate) fn next_wake_epoch(previous: u64) -> u64 {
+    unix_ms().max(previous.saturating_add(1))
+}
+
+#[cfg(any(test, feature = "local", feature = "tikv"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct HeldClaim {
     pub partition: u32,
@@ -165,12 +170,13 @@ fn plan_claims(owned: &[u32], free: &[u32], others: usize) -> ClaimPlan {
 
 /// Split live claims into what this replica should hold. Expired claims are free.
 /// A live owner hides an older claim for the same partition.
+/// Without a complete count of other replicas, retain only existing live claims.
 #[cfg(any(test, feature = "local", feature = "tikv"))]
 pub(crate) fn classify_claims(
     now: u64,
     replica: &str,
     claims: &[HeldClaim],
-    others: usize,
+    others: Option<usize>,
 ) -> ClaimPlan {
     let parts = partitions();
     let mut live_self = HashSet::new();
@@ -197,7 +203,14 @@ pub(crate) fn classify_claims(
             free.push(part);
         }
     }
-    plan_claims(&owned, &free, others)
+    match others {
+        Some(others) => plan_claims(&owned, &free, others),
+        None => ClaimPlan {
+            keep: owned,
+            take: Vec::new(),
+            release: Vec::new(),
+        },
+    }
 }
 
 /// One token from a shared host budget. `None` leaves the previous row unchanged.
@@ -238,7 +251,12 @@ pub struct FrontierPull {
 #[async_trait]
 pub trait Frontier: Send + Sync {
     async fn enqueue(&self, item: FrontierItem) -> Result<(), ControlError>;
-    /// Queue the next lane and report whether the source was retired in the same transaction.
+    /// Queue the next lane. Returns `true` when the replacement, source completion, and
+    /// destination wake epoch were committed together. With `false`, the caller records
+    /// the source completion and signals the destination separately.
+    ///
+    /// The caller still acknowledges the source lease and preserves the destination ID
+    /// on retries. Atomic implementations deduplicate retries by source delivery.
     async fn handoff(
         &self,
         _source: &FrontierItem,
@@ -248,6 +266,7 @@ pub trait Frontier: Send + Sync {
         Ok(false)
     }
     /// Lease up to `limit` items from `partitions` in `lane`.
+    /// Replica loops use [`Self::pull_claimed`] to enforce partition ownership.
     async fn pull(
         &self,
         partitions: &[u32],
@@ -264,6 +283,17 @@ pub trait Frontier: Send + Sync {
             items: self.pull(partitions, lane, limit).await?,
             retry_at_ms: None,
         })
+    }
+    /// Lease work from the replica's assigned partitions. Distributed stores
+    /// validate ownership in the transaction that issues the delivery lease.
+    async fn pull_claimed(
+        &self,
+        _replica: &str,
+        partitions: &[u32],
+        lane: &str,
+        limit: usize,
+    ) -> Result<FrontierPull, ControlError> {
+        self.pull_with_retry(partitions, lane, limit).await
     }
     async fn ack(&self, id: &str) -> Result<(), ControlError>;
     async fn ack_item(&self, item: &FrontierItem) -> Result<(), ControlError> {
@@ -289,6 +319,15 @@ pub trait Frontier: Send + Sync {
     async fn heartbeat(&self, replica: &str, lane: &str) -> Result<(), ControlError>;
     /// Take or release partitions in `lane`. Does not rewrite the live key.
     async fn claim(&self, replica: &str, lane: &str) -> Result<Vec<u32>, ControlError>;
+    /// Refresh a running worker's assignments. Distributed implementations
+    /// fence assignment writes against expiry or removal of the live record.
+    async fn claim_live(&self, replica: &str, lane: &str) -> Result<Vec<u32>, ControlError> {
+        self.claim(replica, lane).await
+    }
+    /// Leave the lane after the worker stops pulling and drains its deliveries.
+    async fn leave_lane(&self, _replica: &str, _lane: &str) -> Result<(), ControlError> {
+        Ok(())
+    }
     /// Advisory partition lookup for robots probes. Queue delivery still claims a lease.
     async fn owns_partition(
         &self,
@@ -298,7 +337,7 @@ pub trait Frontier: Send + Sync {
     ) -> Result<bool, ControlError> {
         Ok(false)
     }
-    /// Bump the lane wake epoch so idle fetchers can notice new work.
+    /// Advance the lane wake epoch so idle fetchers can notice new work.
     async fn signal_work(&self, lane: &str) -> Result<(), ControlError>;
     /// Current wake epoch for `lane` (0 when unset).
     async fn wake_epoch(&self, lane: &str) -> Result<u64, ControlError>;
@@ -488,7 +527,7 @@ impl Frontier for MemoryFrontier {
                 at_ms: claim.at_ms,
             })
             .collect();
-        let plan = classify_claims(now, replica, &held, others);
+        let plan = classify_claims(now, replica, &held, Some(others));
         let released: HashSet<u32> = plan.release.iter().copied().collect();
         let ages: HashMap<u32, u64> = held
             .iter()
@@ -544,13 +583,26 @@ impl Frontier for MemoryFrontier {
         Ok(held)
     }
 
+    async fn leave_lane(&self, replica: &str, lane: &str) -> Result<(), ControlError> {
+        let mut meta = self
+            .meta
+            .lock()
+            .map_err(|_| ControlError::msg("frontier lock poisoned"))?;
+        meta.presence.remove(&(lane.to_owned(), replica.to_owned()));
+        meta.claims
+            .retain(|claim| claim.lane != lane || claim.replica != replica);
+        let epoch = meta.wake.entry(lane.to_owned()).or_default();
+        *epoch = next_wake_epoch(*epoch);
+        Ok(())
+    }
+
     async fn signal_work(&self, lane: &str) -> Result<(), ControlError> {
         let mut meta = self
             .meta
             .lock()
             .map_err(|_| ControlError::msg("frontier lock poisoned"))?;
-        let now = unix_ms().max(1);
-        meta.wake.insert(lane.to_string(), now);
+        let epoch = meta.wake.entry(lane.to_owned()).or_default();
+        *epoch = next_wake_epoch(*epoch);
         Ok(())
     }
 
@@ -627,9 +679,35 @@ mod tests {
                 at_ms: 50_000,
             },
         ];
-        let plan = classify_claims(50_000, "old", &claims, 1);
+        let plan = classify_claims(50_000, "old", &claims, Some(1));
         assert!(!plan.keep.contains(&1));
         assert!(!plan.take.contains(&1));
+    }
+
+    #[test]
+    fn incomplete_presence_keeps_only_existing_live_claims() {
+        let now = 50_000;
+        let claims = [
+            HeldClaim {
+                partition: 0,
+                replica: "self".into(),
+                at_ms: now,
+            },
+            HeldClaim {
+                partition: 1,
+                replica: "self".into(),
+                at_ms: now - CLAIM_MS,
+            },
+            HeldClaim {
+                partition: 2,
+                replica: "peer".into(),
+                at_ms: now,
+            },
+        ];
+        let plan = classify_claims(now, "self", &claims, None);
+        assert_eq!(plan.keep, [0]);
+        assert!(plan.take.is_empty());
+        assert!(plan.release.is_empty());
     }
 
     #[test]
@@ -655,6 +733,22 @@ mod tests {
         assert_eq!(frontier.wake_epoch("http").await.unwrap(), 0);
         frontier.signal_work("http").await.unwrap();
         assert!(frontier.wake_epoch("http").await.unwrap() > 0);
+    }
+
+    #[tokio::test]
+    async fn waking_after_a_handoff_advances_the_epoch_even_if_the_clock_is_behind() {
+        let frontier = MemoryFrontier::cluster();
+        let future_epoch = unix_ms() + 60_000;
+        frontier
+            .meta
+            .lock()
+            .unwrap()
+            .wake
+            .insert("http".into(), future_epoch);
+        frontier.leave_lane("departing", "http").await.unwrap();
+        frontier.signal_work("http").await.unwrap();
+        assert_eq!(frontier.wake_epoch("http").await.unwrap(), future_epoch + 2);
+        assert_eq!(frontier.wake_epoch("browser").await.unwrap(), 0);
     }
 
     #[test]

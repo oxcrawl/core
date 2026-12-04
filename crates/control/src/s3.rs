@@ -2,12 +2,13 @@ use crate::blob::BlobStore;
 use crate::error::ControlError;
 use async_trait::async_trait;
 use bytes::Bytes;
+use crawl4rs_core::MAX_STORED_OBJECT_BYTES;
 use futures_util::{StreamExt, TryStreamExt};
 use object_store::aws::AmazonS3Builder;
 use object_store::aws::AmazonS3ConfigKey;
 use object_store::path::Path;
-use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload};
-use std::sync::Arc;
+use object_store::{GetResult, ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload};
+use std::{io, sync::Arc};
 
 pub struct S3Blob {
     store: Arc<dyn ObjectStore>,
@@ -75,9 +76,56 @@ fn s3_endpoint_allows_http(endpoint: &str) -> Result<bool, ControlError> {
     }
 }
 
+fn object_too_large() -> ControlError {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "stored object exceeds 64 MiB limit",
+    )
+    .into()
+}
+
+async fn read_object(result: GetResult) -> Result<Vec<u8>, ControlError> {
+    let size = result.meta.size;
+    if size > MAX_STORED_OBJECT_BYTES as u64 {
+        return Err(object_too_large());
+    }
+    if result.range != (0..size) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "unexpected object range").into());
+    }
+
+    let size = size as usize;
+    let mut body = result.into_stream();
+    let mut output = Vec::with_capacity(size);
+    while let Some(chunk) = body
+        .try_next()
+        .await
+        .map_err(|error| ControlError::msg(error.to_string()))?
+    {
+        if chunk.len() > size - output.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "object body exceeds its declared size",
+            )
+            .into());
+        }
+        output.extend_from_slice(&chunk);
+    }
+    if output.len() != size {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "object body ended before its declared size",
+        )
+        .into());
+    }
+    Ok(output)
+}
+
 #[async_trait]
 impl BlobStore for S3Blob {
     async fn put(&self, key: &str, bytes: &[u8]) -> Result<(), ControlError> {
+        if bytes.len() > MAX_STORED_OBJECT_BYTES {
+            return Err(object_too_large());
+        }
         let path = Path::from(key);
         let options = PutOptions {
             mode: if key.starts_with("request-audit-v1/") {
@@ -125,13 +173,7 @@ impl BlobStore for S3Blob {
     async fn get(&self, key: &str) -> Result<Option<Vec<u8>>, ControlError> {
         let path = Path::from(key);
         match self.store.get(&path).await {
-            Ok(result) => {
-                let bytes = result
-                    .bytes()
-                    .await
-                    .map_err(|err| ControlError::msg(err.to_string()))?;
-                Ok(Some(bytes.to_vec()))
-            }
+            Ok(result) => read_object(result).await.map(Some),
             Err(object_store::Error::NotFound { .. }) => Ok(None),
             Err(err) => Err(ControlError::msg(err.to_string())),
         }
@@ -150,6 +192,95 @@ impl BlobStore for S3Blob {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::{FutureExt, stream};
+    use object_store::memory::InMemory;
+    use object_store::{GetResultPayload, ObjectMeta};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn object(
+        size: u64,
+        body: impl futures_util::Stream<Item = object_store::Result<Bytes>> + Send + 'static,
+    ) -> GetResult {
+        GetResult {
+            payload: GetResultPayload::Stream(body.boxed()),
+            meta: ObjectMeta {
+                location: Path::from("fixture"),
+                last_modified: Default::default(),
+                size,
+                e_tag: None,
+                version: None,
+            },
+            range: 0..size,
+            attributes: Default::default(),
+            extensions: Default::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn blob_adapter_preserves_missing_objects_and_rejects_oversized_replacements() {
+        let blobs = S3Blob {
+            store: Arc::new(InMemory::new()),
+        };
+        assert!(blobs.get("page").await.unwrap().is_none());
+        blobs.put("page", b"original").await.unwrap();
+        let oversized = vec![0; MAX_STORED_OBJECT_BYTES + 1];
+        let error = blobs.put("page", &oversized).await.unwrap_err();
+        assert!(
+            matches!(error, ControlError::Io(error) if error.kind() == io::ErrorKind::InvalidData)
+        );
+        assert_eq!(blobs.get("page").await.unwrap().unwrap(), b"original");
+    }
+
+    #[tokio::test]
+    async fn object_stream_must_match_the_declared_size() {
+        let chunks = [Bytes::from_static(b"abc"), Bytes::from_static(b"de")];
+        let input = |size| object(size, stream::iter(chunks.clone().map(Ok)));
+        assert_eq!(read_object(input(5)).await.unwrap(), b"abcde");
+        let long = read_object(input(4)).await.unwrap_err();
+        assert!(
+            matches!(long, ControlError::Io(error) if error.kind() == io::ErrorKind::InvalidData)
+        );
+        let short = read_object(input(6)).await.unwrap_err();
+        assert!(
+            matches!(short, ControlError::Io(error) if error.kind() == io::ErrorKind::UnexpectedEof)
+        );
+    }
+
+    #[tokio::test]
+    async fn oversized_object_is_rejected_before_polling_the_body() {
+        let stream = stream::poll_fn(|_| panic!("oversized object body must stay unread"));
+        let error = read_object(object(MAX_STORED_OBJECT_BYTES as u64 + 1, stream))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, ControlError::Io(error) if error.kind() == io::ErrorKind::InvalidData)
+        );
+    }
+
+    #[tokio::test]
+    async fn dropping_an_object_read_releases_the_pending_stream() {
+        struct DropProbe(Arc<AtomicBool>);
+        impl Drop for DropProbe {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let probe = DropProbe(Arc::clone(&dropped));
+        let body = stream::once(async { Ok(Bytes::from_static(b"abc")) }).chain(stream::once(
+            async move {
+                let _probe = probe;
+                std::future::pending().await
+            },
+        ));
+        {
+            let mut read = std::pin::pin!(read_object(object(5, body)));
+            assert!(read.as_mut().now_or_never().is_none());
+            assert!(!dropped.load(Ordering::Relaxed));
+        }
+        assert!(dropped.load(Ordering::Relaxed));
+    }
 
     #[test]
     fn only_literal_loopback_endpoints_allow_cleartext() {

@@ -6,6 +6,11 @@ pub enum ControlError {
     LeaseMissing,
     #[error("execution lease expired or superseded")]
     LeaseSuperseded,
+    #[error("crawl is terminal")]
+    CrawlTerminal,
+    #[cfg(feature = "tikv")]
+    #[error("partition claim expired or superseded")]
+    PartitionClaimLost,
     #[cfg(feature = "tikv")]
     #[error("retryable TiKV transaction conflict")]
     TiKvRetryableConflict,
@@ -42,6 +47,9 @@ impl ControlError {
         match self {
             Self::LeaseMissing => "lease_missing",
             Self::LeaseSuperseded => "lease_superseded",
+            Self::CrawlTerminal => "crawl_terminal",
+            #[cfg(feature = "tikv")]
+            Self::PartitionClaimLost => "partition_claim_lost",
             #[cfg(feature = "tikv")]
             Self::TiKvRetryableConflict => "tikv_conflict",
             #[cfg(feature = "tikv")]
