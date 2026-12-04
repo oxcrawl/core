@@ -1981,7 +1981,7 @@ impl Frontier for TikvStore {
                         let mut batch = if wave_len == 0 {
                             FrontierPull::default()
                         } else {
-                            self.pull_wave(&hinted[..wave_len], lane, limit).await?
+                            self.pull_wave(&hinted[..wave_len], lane, limit, true).await?
                         };
                         // Old HTTP writers may omit hints. Empty or stale hints
                         // must not delay those items during a mixed deployment.
@@ -2006,6 +2006,19 @@ impl Frontier for TikvStore {
             recovery.store(unix_ms(), Ordering::Relaxed);
         }
         Ok(batch)
+    }
+
+    async fn pull_enqueued(
+        &self,
+        partitions: &[u32],
+        lane: &str,
+        limit: usize,
+    ) -> Result<FrontierPull, ControlError> {
+        let count = partitions.len().min(PULL_FANOUT).min(limit);
+        if count == 0 {
+            return Ok(FrontierPull::default());
+        }
+        self.pull_wave(&partitions[..count], lane, limit, false).await
     }
 
     async fn heartbeat(&self, replica: &str, lane: &str) -> Result<(), ControlError> {
@@ -2329,7 +2342,7 @@ impl TikvStore {
             let remaining = limit - batch.items.len();
             let wave = &order[next..order.len().min(next + PULL_FANOUT.min(remaining))];
             next += wave.len();
-            let mut pulled = self.pull_wave(wave, lane, remaining).await?;
+            let mut pulled = self.pull_wave(wave, lane, remaining, true).await?;
             batch.items.append(&mut pulled.items);
             batch.retry_at_ms = batch
                 .retry_at_ms
@@ -2613,11 +2626,12 @@ impl TikvStore {
         wave: &[u32],
         lane: &str,
         limit: usize,
+        recover_expired: bool,
     ) -> Result<FrontierPull, ControlError> {
         // Quotas sum to `limit`, including when only one worker slot is free.
         let (each, extra) = (limit / wave.len(), limit % wave.len());
         let pulls = wave.iter().enumerate().map(|(index, partition)| {
-            self.pull_partition(*partition, lane, each + usize::from(index < extra))
+            self.pull_partition(*partition, lane, each + usize::from(index < extra), recover_expired)
         });
         let mut batch = FrontierPull::default();
         for result in futures_util::future::join_all(pulls).await {
@@ -2637,15 +2651,20 @@ impl TikvStore {
         partition: u32,
         lane: &str,
         limit: usize,
+        recover_expired: bool,
     ) -> Result<FrontierPull, ControlError> {
         let rps = self.rps_milli;
         let cursors = self
             .lease_scan_cursors
             .get(partition as usize)
             .ok_or_else(|| ControlError::msg("invalid frontier partition"))?;
-        let mut cursor = cursors[usize::from(lane == "browser")].lock().await;
+        let mut cursor = if recover_expired {
+            Some(cursors[usize::from(lane == "browser")].lock().await)
+        } else {
+            None
+        };
         let lease_prefix = format!("c4/w/{partition:010}/");
-        let lease_start = match cursor.as_ref() {
+        let lease_start = match cursor.as_deref().and_then(Option::as_ref) {
             Some(key) => Excluded(key.clone()),
             None => Included(Key::from(lease_prefix.clone())),
         };
@@ -2656,11 +2675,14 @@ impl TikvStore {
             let mut batch = FrontierPull::default();
             let mut budgets: HashMap<String, Option<RateRow>> = HashMap::new();
             let mut dirty: HashMap<String, RateRow> = HashMap::new();
-            let leases: Vec<_> = txn
-                .scan((lease_start.clone(), lease_end.clone()), lease_window)
-                .await
-                .map_err(|err| ControlError::msg(err.to_string()))?
-                .collect();
+            let leases: Vec<_> = if recover_expired {
+                txn.scan((lease_start.clone(), lease_end.clone()), lease_window)
+                    .await
+                    .map_err(txn_read_error)?
+                    .collect()
+            } else {
+                Vec::new()
+            };
             let mut examined = 0;
             for (index, pair) in leases.iter().enumerate() {
                 examined = index + 1;
@@ -2816,7 +2838,9 @@ impl TikvStore {
             }
             Ok((batch, next_cursor))
         })?;
-        *cursor = next_cursor;
+        if let Some(cursor) = &mut cursor {
+            **cursor = next_cursor;
+        }
         Ok(batch)
     }
 }
