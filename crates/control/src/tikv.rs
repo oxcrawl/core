@@ -557,23 +557,32 @@ impl JobStore for TikvStore {
         }
         let unique = format!("c4/audit/signing-id/{request_id}");
         let expiry = format!("c4/audit/signing-expiry/{created:020}/{request_id}");
-        state_txn!(self, txn, {
+        let lease_key = Key::from(lease_key(item.shard, &item.id));
+        let crawl_key = Key::from(format!("c4/c/{}", item.crawl_id));
+        let unique_key = Key::from(unique.clone());
+        // Read the lease and uniqueness keys together, keeping the optimistic
+        // conflict fences in the transaction that consumes the signing budget.
+        state_txn!(self, txn, false, {
             let now = unix_ms() / 1000;
             if created > now.saturating_add(5) || now.saturating_sub(created) > 30 {
                 return Err(ControlError::msg("signing authorization expired in queue"));
             }
-            let row = get_row(&mut txn, &item.crawl_id)
-                .await?
+            let mut snapshot: HashMap<_, _> = txn
+                .batch_get_for_update([lease_key.clone(), crawl_key.clone(), unique_key.clone()])
+                .await
+                .map_err(txn_read_error)?
+                .into_iter()
+                .map(|tikv_client::KvPair(key, value)| (key, value))
+                .collect();
+            decode_current_lease(snapshot.remove(&lease_key), &item)?;
+            let bytes = snapshot.remove(&crawl_key)
                 .ok_or_else(|| ControlError::msg("missing signing crawl"))?;
+            let row: CrawlRow = serde_json::from_slice(&bytes)
+                .map_err(|error| ControlError::msg(error.to_string()))?;
             if row.status != "running" {
                 return Err(ControlError::msg("crawl no longer running"));
             }
-            if txn
-                .get_for_update(unique.clone())
-                .await
-                .map_err(|_| ControlError::msg("signing identity read failed"))?
-                .is_some()
-            {
+            if snapshot.contains_key(&unique_key) {
                 return Err(ControlError::msg("signing identity already consumed"));
             }
             use sha2::{Digest, Sha256};
