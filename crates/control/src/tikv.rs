@@ -1349,7 +1349,12 @@ impl JobStore for TikvStore {
         state_txn!(self, txn, {
             let row = lock_crawl_for_result_write(&mut txn, &crawl_id).await?;
             if kind == "request_authorizing" || kind == "request_authorized" {
-                ensure_credit_running(&mut txn, &crawl_id).await?;
+                // The crawl row is already in the optimistic conflict set.
+                if billing_budget(&row.payload_json)?.is_some_and(|budget| budget.credit_contract.is_some())
+                    && row.status != "running"
+                {
+                    return Err(ControlError::msg("credit execution is terminal"));
+                }
                 if let Some(bytes) = txn_get(&mut txn, AUDIT_ANCHOR_STATE).await? {
                     let state: AuditAnchorState = serde_json::from_slice(&bytes)
                         .map_err(|_| ControlError::msg("invalid audit checkpoint"))?;
