@@ -1,10 +1,11 @@
-//! Bounded full-duplex transport for HTTP served by Axum/Hyper.
-use crate::ingress::{create_ring, open_listener};
+//! Bounded full-duplex stream transport driven by io_uring.
+use crate::ingress::{create_ring, open_listener, operation};
 use io_uring::{IoUring, opcode, squeue, types};
 use std::{
     io,
     net::SocketAddr,
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
+    path::Path,
     pin::Pin,
     sync::{
         Arc,
@@ -90,7 +91,7 @@ pub struct RingStreamIngress {
     control: Arc<Control>,
     done: oneshot::Receiver<io::Result<()>>,
     worker: Option<thread::JoinHandle<()>>,
-    local_addr: SocketAddr,
+    local_addr: Option<SocketAddr>,
 }
 
 impl RingStreamIngress {
@@ -101,6 +102,42 @@ impl RingStreamIngress {
             .local_addr()?
             .as_socket()
             .ok_or_else(|| io::Error::other("HTTP ingress listener is not an IP socket"))?;
+        Self::start_listener(ring, listener, Some(local_addr))
+    }
+
+    /// Bind a pathname in a directory owned and managed by the service launcher.
+    /// The caller manages the path and its permissions across restarts.
+    pub fn start_unix(path: &Path) -> io::Result<Self> {
+        if !path.is_absolute() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Unix listener requires an absolute path",
+            ));
+        }
+        let address = socket2::SockAddr::unix(path)?;
+        let mut ring = create_ring(512, &[opcode::PollAdd::CODE, opcode::AsyncCancel::CODE])?;
+        let fd = operation(
+            &mut ring,
+            opcode::Socket::new(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0).build(),
+        )?;
+        // SAFETY: Socket returned a new descriptor owned by this listener.
+        let listener = unsafe { OwnedFd::from_raw_fd(fd) };
+        operation(
+            &mut ring,
+            opcode::Bind::new(types::Fd(fd), address.as_ptr().cast(), address.len()).build(),
+        )?;
+        operation(
+            &mut ring,
+            opcode::Listen::new(types::Fd(fd), CONNECTIONS as i32).build(),
+        )?;
+        Self::start_listener(ring, listener, None)
+    }
+
+    fn start_listener(
+        ring: IoUring,
+        listener: OwnedFd,
+        local_addr: Option<SocketAddr>,
+    ) -> io::Result<Self> {
         // SAFETY: eventfd takes an initial counter and scalar flags.
         let event = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
         if event < 0 {
@@ -148,6 +185,7 @@ impl RingStreamIngress {
 
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
+            .expect("IP address requested for Unix listener")
     }
 
     pub async fn accept(&mut self) -> Option<RingStreamConnection> {
@@ -569,5 +607,51 @@ impl Connection {
             CANCEL_SEND => self.send.cancelling = false,
             _ => unreachable!(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn unix_listener_transfers_bytes_and_drains() {
+        let mut directory = std::env::temp_dir();
+        directory.push(format!(
+            "oxcrawl-uds-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("rpc");
+        let result = unix_round_trip(&path).await;
+        std::fs::remove_dir_all(&directory).unwrap();
+        result.unwrap();
+    }
+
+    async fn unix_round_trip(path: &Path) -> io::Result<()> {
+        let mut ingress = RingStreamIngress::start_unix(path)?;
+        let transfer = async {
+            let mut client = tokio::net::UnixStream::connect(path).await?;
+            client.write_all(b"request").await?;
+            let mut server = ingress.accept().await.expect("Unix connection").io;
+            let mut request = [0; 7];
+            server.read_exact(&mut request).await?;
+            assert_eq!(&request, b"request");
+            server.write_all(b"response").await?;
+            let mut response = [0; 8];
+            client.read_exact(&mut response).await?;
+            assert_eq!(&response, b"response");
+            Ok::<_, io::Error>(())
+        };
+        let result = tokio::time::timeout(Duration::from_secs(5), transfer).await;
+        ingress.stop_accepting();
+        ingress.cancel();
+        ingress.join().await?;
+        result.expect("Unix ring round trip timed out")
     }
 }

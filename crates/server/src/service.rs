@@ -955,7 +955,7 @@ impl CrawlService {
         self.load_page_bodies(id, after, limit, include_html).await
     }
 
-    async fn load_page_bodies(
+    pub(crate) async fn load_page_bodies(
         &self,
         id: &str,
         after: i64,
