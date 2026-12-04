@@ -305,17 +305,30 @@ impl TikvStore {
             (parsed.host_str() == Some(rate_override.host.as_str())).then_some(rate_override)
         });
         let key = format!("c4/origin-budget-v1/{origin}");
+        let prior_key = Key::from(key.clone());
+        let configuration_key = Key::from("c4/origin-budget-config-v1".to_owned());
+        let crawl_key = item.map(|item| Key::from(format!("c4/c/{}", item.crawl_id)));
         state_txn!(self, txn, false, {
-            if let Some(item) = item {
-                let row = get_row(&mut txn, &item.crawl_id)
-                    .await?
-                    .ok_or_else(|| ControlError::msg("missing budget crawl"))?;
+            let keys = [configuration_key.clone(), prior_key.clone()]
+                .into_iter()
+                .chain(crawl_key.iter().cloned());
+            let mut snapshot: HashMap<_, _> = txn
+                .batch_get(keys)
+                .await
+                .map_err(txn_read_error)?
+                .map(|tikv_client::KvPair(key, value)| (key, value))
+                .collect();
+            if let Some(crawl_key) = &crawl_key {
+                let row: CrawlRow = serde_json::from_slice(
+                    &snapshot.remove(crawl_key)
+                        .ok_or_else(|| ControlError::msg("missing budget crawl"))?,
+                )
+                .map_err(|error| ControlError::msg(error.to_string()))?;
                 if row.status != "running" {
                     return Err(ControlError::msg("crawl no longer running"));
                 }
             }
-            let configured = txn_get(&mut txn, "c4/origin-budget-config-v1")
-                .await?
+            let configured = snapshot.remove(&configuration_key)
                 .ok_or_else(|| ControlError::msg("regional origin budget not configured"))?;
             if serde_json::from_slice::<u32>(&configured)
                 .map_err(|e| ControlError::msg(e.to_string()))?
@@ -323,8 +336,7 @@ impl TikvStore {
             {
                 return Err(ControlError::msg("regional origin allocation mismatch"));
             }
-            let prior = txn_get(&mut txn, &key)
-                .await?
+            let prior = snapshot.remove(&prior_key)
                 .map(|bytes| serde_json::from_slice::<crawl4rs_core::OriginBudgetState>(&bytes))
                 .transpose()
                 .map_err(|e| ControlError::msg(e.to_string()))?;
