@@ -245,6 +245,194 @@ impl TikvStore {
         store.register_contract().await?;
         Ok(store)
     }
+    async fn append_event_with_audit(
+        &self,
+        crawl_id: &str,
+        kind: &str,
+        body: &serde_json::Value,
+        record: Option<&crawl4rs_core::request_signing::RequestAuthorization>,
+    ) -> Result<(CrawlEvent, bool), ControlError> {
+        let crawl_id = crawl_id.to_string();
+        let kind = kind.to_string();
+        let mut stored = body.clone();
+        if let Some(map) = stored.as_object_mut() {
+            map.insert("kind".into(), serde_json::Value::String(kind.clone()));
+        }
+        if matches!(kind.as_str(), "request_authorizing" | "request_authorized") {
+            let created = stored["created"]
+                .as_u64()
+                .ok_or_else(|| ControlError::msg("audit event missing creation time"))?;
+            stored["expires_at"] = serde_json::json!(created.saturating_add(90 * 86400));
+        }
+        let json = stored.to_string();
+        let public_origin = if kind == "request_authorized" {
+            let origin = stored["origin"]
+                .as_str()
+                .ok_or_else(|| ControlError::msg("request authorization missing origin"))?
+                .to_string();
+            if origin.len() > 512
+                || url::Url::parse(&origin)
+                    .ok()
+                    .filter(|u| {
+                        matches!(u.scheme(), "http" | "https")
+                            && u.origin().ascii_serialization() == origin
+                    })
+                    .is_none()
+            {
+                return Err(ControlError::msg("invalid request authorization origin"));
+            }
+            let created = stored["created"]
+                .as_u64()
+                .ok_or_else(|| ControlError::msg("request authorization missing time"))?;
+            let signature = stored["signature"].as_str().unwrap_or_default().to_owned();
+            let (key, signature_lookup) = crawl4rs_core::run_cpu(move || {
+                let key = format!("{PUBLIC_ORIGINS}{}", origin_digest(&origin));
+                let lookup = crawl_signature_digest(&signature)
+                    .map(|digest| (digest, PublicSigningRecord { origin, created }));
+                (key, lookup)
+            })
+            .await;
+            let value = serde_json::json!({
+                "origin": stored["origin"],
+                "last_authorized_at": created,
+            });
+            Some((key, value, signature_lookup))
+        } else {
+            None
+        };
+        let audit_event = matches!(kind.as_str(), "request_authorizing" | "request_authorized");
+        let active_item = crate::lease::active_item();
+        if record.is_some() && !active_item.as_ref().is_some_and(|item| item.crawl_id == crawl_id) {
+            return Err(ControlError::msg("request audit requires a matching delivery lease"));
+        }
+        let allocation_key = record.and_then(|record| record.billing.as_ref())
+            .map(|auth| {
+                if auth.page.page_id.len() > 128 {
+                    return Err(ControlError::msg("invalid billing page identifier"));
+                }
+                Ok(Key::from(billing_page_key(&crawl_id, &auth.page.page_id)))
+            })
+            .transpose()?;
+        let header_key = Key::from(format!("c4/c/{crawl_id}"));
+        let anchor_key = Key::from(AUDIT_ANCHOR_STATE.to_owned());
+        let counter_key = event_seq_key(&crawl_id);
+        let event_counter_key = Key::from(counter_key.clone());
+        let execution_key = active_item.as_ref().map(|item| Key::from(lease_key(item.shard, &item.id)));
+        state_txn!(self, txn, false, {
+            let (row, audit_counter, anchor, private) = if audit_event {
+                let keys = [header_key.clone(), anchor_key.clone(), event_counter_key.clone()]
+                    .into_iter()
+                    .chain(execution_key.iter().cloned())
+                    .chain(allocation_key.iter().cloned());
+                // Optimistic locks preserve the crawl and lease fences. The
+                // global anchor stays a snapshot read to avoid cross-crawl contention.
+                txn.lock_keys(std::iter::once(header_key.clone()).chain(execution_key.iter().cloned()))
+                    .await
+                    .map_err(txn_read_error)?;
+                let mut values: HashMap<_, _> = txn
+                    .batch_get(keys)
+                    .await
+                    .map_err(txn_read_error)?
+                    .map(|tikv_client::KvPair(key, value)| (key, value))
+                    .collect();
+                let lease = if let (Some(key), Some(item)) = (&execution_key, &active_item) {
+                    Some(decode_current_lease(values.remove(key), item)?)
+                } else {
+                    None
+                };
+                let row = decode_crawl_row_for_result(values.remove(&header_key))?;
+                let private = if let Some(record) = record {
+                    if record.billing.is_some() {
+                        let lease = lease.ok_or(ControlError::LeaseMissing)?;
+                        let allocation = allocation_key.as_ref().and_then(|key| values.remove(key));
+                        check_signing_billing(&row, &lease.item, record, allocation)?;
+                    }
+                    approved_policy_binding(&row.payload_json)?.is_some()
+                } else {
+                    false
+                };
+                let counter = values.remove(&event_counter_key).map_or(
+                    row.event_seq,
+                    |bytes| serde_json::from_slice::<i64>(&bytes).unwrap_or(0),
+                );
+                (row, Some(counter), values.remove(&anchor_key), private)
+            } else {
+                if let Some(item) = &active_item {
+                    check_item_lease(&mut txn, item).await?;
+                }
+                (lock_crawl_for_result_write(&mut txn, &crawl_id).await?, None, None, false)
+            };
+            if audit_event {
+                // The crawl row is already in the optimistic conflict set.
+                if billing_budget(&row.payload_json)?.is_some_and(|budget| budget.credit_contract.is_some())
+                    && row.status != "running"
+                {
+                    return Err(ControlError::msg("credit execution is terminal"));
+                }
+                if let Some(bytes) = anchor {
+                    let state: AuditAnchorState = serde_json::from_slice(&bytes)
+                        .map_err(|_| ControlError::msg("invalid audit checkpoint"))?;
+                    if stored["created"].as_u64().unwrap_or(0) / 60 < state.claim.cursor.minute {
+                        return Err(ControlError::msg(
+                            "signing clock predates the closed audit checkpoint",
+                        ));
+                    }
+                }
+            }
+            if kind == "request_authorized" && stored.get("billing").is_some_and(|v| !v.is_null()) {
+                let record: crawl4rs_core::request_signing::RequestAuthorization =
+                    serde_json::from_value(stored.clone())
+                        .map_err(|_| ControlError::msg("invalid billing audit"))?;
+                let auth = record
+                    .billing
+                    .as_ref()
+                    .ok_or_else(|| ControlError::msg("missing billing audit"))?;
+                if !auth.resource
+                    && (auth.price.is_some()
+                        || auth.revenue.as_ref().is_some_and(|r| r.value.is_some()))
+                {
+                    let key = billing_authorized_key(&crawl_id, &auth.page.page_id, &record.origin);
+                    txn_put(&mut txn, &key, json.as_bytes()).await?;
+                }
+            }
+            if let Some((key, value, signature_lookup)) = &public_origin
+                && approved_policy_binding(&row.payload_json)?.is_none()
+            {
+                register_public_origin(&mut txn, key, value).await?;
+                if let Some((digest, record)) = signature_lookup {
+                    let bytes = serde_json::to_vec(record)
+                        .map_err(|_| ControlError::msg("invalid signing lookup record"))?;
+                    let expiry_minute = record.created.saturating_add(SIGNATURE_LOOKUP_TTL) / 60;
+                    txn_put(&mut txn, &format!("{SIGNATURE_LOOKUP}{digest}"), &bytes).await?;
+                    txn_put(
+                        &mut txn,
+                        &format!("{SIGNATURE_LOOKUP_EXPIRY}{expiry_minute:012}/{digest}"),
+                        b"",
+                    )
+                    .await?;
+                }
+            }
+            let seq = if let Some(counter) = audit_counter {
+                let seq = counter + 1;
+                put_seq(&mut txn, &counter_key, seq).await?;
+                seq
+            } else {
+                bump_seq(&mut txn, &counter_key, |row| row.event_seq).await?
+            };
+            txn_put(&mut txn, &event_key(&crawl_id, seq), json.as_bytes()).await?;
+            if let Some(expires) = stored["expires_at"].as_u64() {
+                let marker = audit_event_expiry_key(expires, &crawl_id, seq);
+                txn_put(&mut txn, &marker, event_key(&crawl_id, seq).as_bytes()).await?;
+            }
+            let body = serde_json::from_str(&json).unwrap_or(serde_json::Value::Null);
+            Ok((CrawlEvent {
+                seq,
+                kind: kind.clone(),
+                body,
+            }, private))
+        })
+    }
+
     async fn reserve_signing(
         &self,
         request_id: &str,
@@ -1396,167 +1584,30 @@ impl JobStore for TikvStore {
         })
     }
 
+    async fn begin_request_audit(
+        &self,
+        crawl_id: &str,
+        record: &crawl4rs_core::request_signing::RequestAuthorization,
+    ) -> Result<bool, ControlError> {
+        self.append_event_with_audit(
+            crawl_id,
+            "request_authorizing",
+            &serde_json::json!({"request_id":record.request_id,"created":record.created}),
+            Some(record),
+        )
+        .await
+        .map(|(_, private)| private)
+    }
+
     async fn append_event(
         &self,
         crawl_id: &str,
         kind: &str,
         body: &serde_json::Value,
     ) -> Result<CrawlEvent, ControlError> {
-        let crawl_id = crawl_id.to_string();
-        let kind = kind.to_string();
-        let mut stored = body.clone();
-        if let Some(map) = stored.as_object_mut() {
-            map.insert("kind".into(), serde_json::Value::String(kind.clone()));
-        }
-        if matches!(kind.as_str(), "request_authorizing" | "request_authorized") {
-            let created = stored["created"]
-                .as_u64()
-                .ok_or_else(|| ControlError::msg("audit event missing creation time"))?;
-            stored["expires_at"] = serde_json::json!(created.saturating_add(90 * 86400));
-        }
-        let json = stored.to_string();
-        let public_origin = if kind == "request_authorized" {
-            let origin = stored["origin"]
-                .as_str()
-                .ok_or_else(|| ControlError::msg("request authorization missing origin"))?
-                .to_string();
-            if origin.len() > 512
-                || url::Url::parse(&origin)
-                    .ok()
-                    .filter(|u| {
-                        matches!(u.scheme(), "http" | "https")
-                            && u.origin().ascii_serialization() == origin
-                    })
-                    .is_none()
-            {
-                return Err(ControlError::msg("invalid request authorization origin"));
-            }
-            let created = stored["created"]
-                .as_u64()
-                .ok_or_else(|| ControlError::msg("request authorization missing time"))?;
-            let signature = stored["signature"].as_str().unwrap_or_default().to_owned();
-            let (key, signature_lookup) = crawl4rs_core::run_cpu(move || {
-                let key = format!("{PUBLIC_ORIGINS}{}", origin_digest(&origin));
-                let lookup = crawl_signature_digest(&signature)
-                    .map(|digest| (digest, PublicSigningRecord { origin, created }));
-                (key, lookup)
-            })
-            .await;
-            let value = serde_json::json!({
-                "origin": stored["origin"],
-                "last_authorized_at": created,
-            });
-            Some((key, value, signature_lookup))
-        } else {
-            None
-        };
-        let audit_event = matches!(kind.as_str(), "request_authorizing" | "request_authorized");
-        let active_item = crate::lease::active_item();
-        let header_key = Key::from(format!("c4/c/{crawl_id}"));
-        let anchor_key = Key::from(AUDIT_ANCHOR_STATE.to_owned());
-        let counter_key = event_seq_key(&crawl_id);
-        let event_counter_key = Key::from(counter_key.clone());
-        let execution_key = active_item.as_ref().map(|item| Key::from(lease_key(item.shard, &item.id)));
-        state_txn!(self, txn, false, {
-            let (row, audit_counter, anchor) = if audit_event {
-                let keys = [header_key.clone(), anchor_key.clone(), event_counter_key.clone()]
-                    .into_iter()
-                    .chain(execution_key.iter().cloned());
-                // Optimistic locks preserve the crawl and lease fences. The
-                // global anchor stays a snapshot read to avoid cross-crawl contention.
-                txn.lock_keys(std::iter::once(header_key.clone()).chain(execution_key.iter().cloned()))
-                    .await
-                    .map_err(txn_read_error)?;
-                let mut values: HashMap<_, _> = txn
-                    .batch_get(keys)
-                    .await
-                    .map_err(txn_read_error)?
-                    .map(|tikv_client::KvPair(key, value)| (key, value))
-                    .collect();
-                if let (Some(key), Some(item)) = (&execution_key, &active_item) {
-                    decode_current_lease(values.remove(key), item)?;
-                }
-                let row = decode_crawl_row_for_result(values.remove(&header_key))?;
-                let counter = values.remove(&event_counter_key).map_or(
-                    row.event_seq,
-                    |bytes| serde_json::from_slice::<i64>(&bytes).unwrap_or(0),
-                );
-                (row, Some(counter), values.remove(&anchor_key))
-            } else {
-                if let Some(item) = &active_item {
-                    check_item_lease(&mut txn, item).await?;
-                }
-                (lock_crawl_for_result_write(&mut txn, &crawl_id).await?, None, None)
-            };
-            if audit_event {
-                // The crawl row is already in the optimistic conflict set.
-                if billing_budget(&row.payload_json)?.is_some_and(|budget| budget.credit_contract.is_some())
-                    && row.status != "running"
-                {
-                    return Err(ControlError::msg("credit execution is terminal"));
-                }
-                if let Some(bytes) = anchor {
-                    let state: AuditAnchorState = serde_json::from_slice(&bytes)
-                        .map_err(|_| ControlError::msg("invalid audit checkpoint"))?;
-                    if stored["created"].as_u64().unwrap_or(0) / 60 < state.claim.cursor.minute {
-                        return Err(ControlError::msg(
-                            "signing clock predates the closed audit checkpoint",
-                        ));
-                    }
-                }
-            }
-            if kind == "request_authorized" && stored.get("billing").is_some_and(|v| !v.is_null()) {
-                let record: crawl4rs_core::request_signing::RequestAuthorization =
-                    serde_json::from_value(stored.clone())
-                        .map_err(|_| ControlError::msg("invalid billing audit"))?;
-                let auth = record
-                    .billing
-                    .as_ref()
-                    .ok_or_else(|| ControlError::msg("missing billing audit"))?;
-                if !auth.resource
-                    && (auth.price.is_some()
-                        || auth.revenue.as_ref().is_some_and(|r| r.value.is_some()))
-                {
-                    let key = billing_authorized_key(&crawl_id, &auth.page.page_id, &record.origin);
-                    txn_put(&mut txn, &key, json.as_bytes()).await?;
-                }
-            }
-            if let Some((key, value, signature_lookup)) = &public_origin
-                && approved_policy_binding(&row.payload_json)?.is_none()
-            {
-                register_public_origin(&mut txn, key, value).await?;
-                if let Some((digest, record)) = signature_lookup {
-                    let bytes = serde_json::to_vec(record)
-                        .map_err(|_| ControlError::msg("invalid signing lookup record"))?;
-                    let expiry_minute = record.created.saturating_add(SIGNATURE_LOOKUP_TTL) / 60;
-                    txn_put(&mut txn, &format!("{SIGNATURE_LOOKUP}{digest}"), &bytes).await?;
-                    txn_put(
-                        &mut txn,
-                        &format!("{SIGNATURE_LOOKUP_EXPIRY}{expiry_minute:012}/{digest}"),
-                        b"",
-                    )
-                    .await?;
-                }
-            }
-            let seq = if let Some(counter) = audit_counter {
-                let seq = counter + 1;
-                put_seq(&mut txn, &counter_key, seq).await?;
-                seq
-            } else {
-                bump_seq(&mut txn, &counter_key, |row| row.event_seq).await?
-            };
-            txn_put(&mut txn, &event_key(&crawl_id, seq), json.as_bytes()).await?;
-            if let Some(expires) = stored["expires_at"].as_u64() {
-                let marker = audit_event_expiry_key(expires, &crawl_id, seq);
-                txn_put(&mut txn, &marker, event_key(&crawl_id, seq).as_bytes()).await?;
-            }
-            let body = serde_json::from_str(&json).unwrap_or(serde_json::Value::Null);
-            Ok(CrawlEvent {
-                seq,
-                kind: kind.clone(),
-                body,
-            })
-        })
+        self.append_event_with_audit(crawl_id, kind, body, None)
+            .await
+            .map(|(event, _)| event)
     }
 
     async fn events_after(
