@@ -74,6 +74,28 @@ impl OriginBudgetState {
         min_spacing_ms: u64,
         probe: Option<ProbeBudget<'_>>,
     ) -> Result<(Self, u64), &'static str> {
+        Self::reserve_inner(previous, now, rps_milli, min_spacing_ms, probe, true)
+    }
+
+    /// Bypasses only the token wait. Still honors the shared spacing and cooldown.
+    pub fn reserve_without_token_limit(
+        previous: Option<Self>,
+        now: u64,
+        rps_milli: u32,
+        min_spacing_ms: u64,
+        probe: Option<ProbeBudget<'_>>,
+    ) -> Result<(Self, u64), &'static str> {
+        Self::reserve_inner(previous, now, rps_milli, min_spacing_ms, probe, false)
+    }
+
+    fn reserve_inner(
+        previous: Option<Self>,
+        now: u64,
+        rps_milli: u32,
+        min_spacing_ms: u64,
+        probe: Option<ProbeBudget<'_>>,
+        enforce_token_limit: bool,
+    ) -> Result<(Self, u64), &'static str> {
         if !(1..=1000).contains(&rps_milli) {
             return Err("regional origin rate must be in 1..=1000 milli-rps");
         }
@@ -107,7 +129,7 @@ impl OriginBudgetState {
                 .position(|grant| grant.id == id && !grant.used),
             _ => None,
         };
-        let token_wait = if prepaid.is_some() || tokens >= 1000 {
+        let token_wait = if !enforce_token_limit || prepaid.is_some() || tokens >= 1000 {
             0
         } else {
             ((1000 - tokens) * 1000).div_ceil(u64::from(rps_milli))
@@ -141,7 +163,11 @@ impl OriginBudgetState {
                     used: false,
                 });
             }
-            row.tokens_milli = tokens - 1000;
+            row.tokens_milli = if enforce_token_limit {
+                tokens - 1000
+            } else {
+                tokens
+            };
             row.refill_from_ms = None;
         }
         row.updated_ms = now;
@@ -194,6 +220,33 @@ impl std::fmt::Debug for SharedOriginBudget {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn benchmark_bypasses_only_the_token_wait() {
+        let (first, _) = OriginBudgetState::reserve(None, 1000, 1000, 0).unwrap();
+        let (second, _) = OriginBudgetState::reserve(Some(first), 1000, 1000, 0).unwrap();
+        assert_eq!(
+            OriginBudgetState::reserve(Some(second.clone()), 1000, 1000, 0)
+                .unwrap()
+                .1,
+            1000
+        );
+        let (next, wait) =
+            OriginBudgetState::reserve_without_token_limit(Some(second), 1000, 1000, 50, None)
+                .unwrap();
+        assert_eq!(wait, 50);
+        let (mut next, wait) =
+            OriginBudgetState::reserve_without_token_limit(Some(next), 1050, 1000, 50, None)
+                .unwrap();
+        assert_eq!(wait, 0);
+        next.defer_until(1250);
+        assert_eq!(
+            OriginBudgetState::reserve_without_token_limit(Some(next), 1100, 1000, 0, None)
+                .unwrap()
+                .1,
+            150
+        );
+    }
+
     use super::*;
     #[test]
     fn two_initial_tokens_then_one_per_second_without_probe_starvation() {
