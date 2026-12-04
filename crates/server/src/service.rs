@@ -3049,10 +3049,19 @@ impl CrawlService {
         bytes: &[u8],
     ) -> Result<(), String> {
         let key = artifact_key(tenant, bytes);
-        self.blobs
+        let upload_started = Instant::now();
+        let stored = self
+            .blobs
             .put(&key, bytes)
-            .await
-            .map_err(|error| format!("delivery failed for {kind}: {error}"))?;
+            .instrument(tracing::info_span!("page_artifact", kind))
+            .await;
+        tracing::info!(
+            kind,
+            elapsed_us = upload_started.elapsed().as_micros() as u64,
+            success = stored.is_ok(),
+            "page artifact write"
+        );
+        stored.map_err(|error| format!("delivery failed for {kind}: {error}"))?;
         {
             refs.push(ArtifactRef {
                 kind: kind.to_string(),
