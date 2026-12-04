@@ -96,6 +96,48 @@ pub struct Crawler {
 }
 
 impl Crawler {
+    /// Builds a crawler with caller-provided fetchers, policy, and processing.
+    ///
+    /// Use an injected fetcher to exercise the batch API with fixture pages.
+    ///
+    /// ```
+    /// use async_trait::async_trait;
+    /// use crawl4rs::{
+    ///     CrawlError, Crawler, CrawlerRunConfig, FetchMode, FetchRequest, FetchedPage, Fetcher,
+    /// };
+    /// use std::sync::Arc;
+    ///
+    /// struct FixtureFetch;
+    ///
+    /// #[async_trait]
+    /// impl Fetcher for FixtureFetch {
+    ///     async fn fetch(&self, request: FetchRequest) -> Result<FetchedPage, CrawlError> {
+    ///         Ok(FetchedPage {
+    ///             url: request.url.clone(),
+    ///             final_url: request.url,
+    ///             status: 200,
+    ///             body: b"<html><body><p>Fixture page.</p></body></html>".to_vec(),
+    ///             ..FetchedPage::default()
+    ///         })
+    ///     }
+    /// }
+    ///
+    /// # #[tokio::main]
+    /// # async fn main() {
+    /// let mut pipeline = Crawler::idle().pipeline().clone();
+    /// pipeline.http = Arc::new(FixtureFetch);
+    /// let crawler = Crawler::from_pipeline(pipeline);
+    /// let urls = ["https://example.test/first".into(), "https://example.test/second".into()];
+    /// let config = CrawlerRunConfig {
+    ///     fetch_mode: FetchMode::Http,
+    ///     ..Default::default()
+    /// };
+    /// let results = crawler.arun_many(&urls, config).await;
+    /// assert!(results.iter().all(|page| page.success));
+    /// let returned = results.iter().map(|page| &page.url).collect::<Vec<_>>();
+    /// assert_eq!(returned, urls.iter().collect::<Vec<_>>());
+    /// # }
+    /// ```
     pub fn from_pipeline(pipeline: Pipeline) -> Self {
         Self {
             request_signer: None,
@@ -503,8 +545,9 @@ impl Crawler {
 
     /// Runs single-page crawls and yields available results in completion order.
     ///
-    /// The receiver is bounded. Slow reads apply backpressure, and closing or
-    /// dropping the receiver cancels pending crawl futures.
+    /// When the result queue fills, the scheduler stops starting pages.
+    /// Closing or dropping the receiver cancels unfinished page futures and
+    /// discards URLs that have not started.
     ///
     /// ```no_run
     /// use crawl4rs::{Crawler, CrawlerRunConfig, Options};
@@ -534,33 +577,7 @@ impl Crawler {
         urls: &[String],
         cfg: CrawlerRunConfig,
     ) -> mpsc::Receiver<crawl4rs_core::CrawlResult> {
-        let configs = if cfg.configs.is_empty() {
-            vec![cfg]
-        } else {
-            cfg.configs
-        };
-        let bound = configs
-            .first()
-            .map(|item| item.semaphore_count.max(1))
-            .unwrap_or(1);
-        let mut indexed = self.pipeline.spawn_matched(urls, &configs);
-        let (tx, rx) = mpsc::channel(bound.min(indexed.max_capacity()));
-        tokio::spawn(async move {
-            loop {
-                let next = tokio::select! {
-                    biased;
-                    _ = tx.closed() => break,
-                    result = indexed.recv() => result,
-                };
-                let Some((_index, result)) = next else {
-                    break;
-                };
-                if tx.send(result).await.is_err() {
-                    break;
-                }
-            }
-        });
-        rx
+        self.pipeline.spawn_many(urls, &cfg)
     }
 
     /// Writes crawl results to the supplied channel.
@@ -568,6 +585,9 @@ impl Crawler {
     /// Deep crawls publish pages as traversal progresses. Adaptive crawls
     /// publish their results after the scheduler returns. If both modes are
     /// configured, adaptive mode takes precedence, as with [`Self::arun`].
+    /// Fetching waits for space in the channel before starting. Deep crawls
+    /// also wait for space before each subsequent page or sitemap discovery.
+    /// Read from the receiver concurrently when the channel can fill.
     /// Closing the receiver cancels pending crawl futures in all modes.
     pub async fn crawl_stream(
         &self,
@@ -583,14 +603,22 @@ impl Crawler {
             biased;
             _ = tx.closed() => {}
             _ = async {
+                let Ok(output) = tx.reserve().await else {
+                    return;
+                };
                 if cfg.adaptive.is_some() {
-                    for result in self.arun(url, cfg).await {
+                    let mut results = self.arun(url, cfg).await.into_iter();
+                    let Some(first) = results.next() else {
+                        return;
+                    };
+                    output.send(first);
+                    for result in results {
                         if tx.send(result).await.is_err() {
                             break;
                         }
                     }
                 } else {
-                    let _ = tx.send(self.pipeline.arun(url, &cfg).await).await;
+                    output.send(self.pipeline.arun(url, &cfg).await);
                 }
             } => {}
         }

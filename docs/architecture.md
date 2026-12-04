@@ -6,11 +6,17 @@
 
 ## 请求和恢复路径
 
-- **接收与执行。** Gateway 提交 scrape、crawl、batch 或 map。Admit 校验来源和请求参数，把工作写入区域 TiKV。Fetch 按 lane 心跳、申请分区并按空闲槽位领取。分页和 SSE 读取持久化结果及事件。Browser Fetch 可预热常驻 Chromium，复用进程的无会话抓取使用独立上下文，页面结束后销毁该上下文。
+- **接收与执行。** Gateway 提交 scrape、crawl、batch 或 map。Admit 校验来源和请求参数，把工作写入区域 TiKV。Fetch 按 lane 心跳、申请分区并按空闲槽位领取。申请分区时会分批清理过期心跳，扫描未覆盖全部成员时保留现有有效分区。分页和 SSE 读取持久化结果及事件。Browser Fetch 可预热常驻 Chromium，复用进程的无会话抓取使用独立上下文，页面结束后销毁该上下文。
 - **同步单页。** 配置了私有端点时，Admit 可主动唤醒 HTTP 或 Browser Fetch。直返仅适用于通过策略、计费和租约校验且满足体积及产物限制的页面，两条 lane 均可交付。Admit 在调用方时限内保持等待，Fetch 并行推进持久化发布。直返不可用时，Gateway 按同一任务 ID 读回持久化结果。流式调用可先收到预览，完成事件由持久化发布给出。[抓取语义](crawling-semantics.md#synchronous-page-latency)
-- **提交与重投。** 投递 token 随重领变化。续租、确认、结果发布以及 HTTP → Browser 移交都需要当前租约。进程退出后由同区域副本接手，旧 token 失效。region~UUID 固定任务归属，历史无前缀 ID 归 Tokyo。发布者请求预算在区域内由 HTTP 和 Browser 共享，跨区使用明确分配。
-- **输出与审计。** 来源和保留策略决定正文、产物和投影的保存方式。TiKV 持久化状态和对象引用，S3 保存被授权的对象，Admit 按需读取。启用签名时，隔离进程验证投递并调用 KMS，通过 TiKV 记录审计事件并在 S3 存档授权后放行。启用审计锚定时，通过 TiKV 租约选出执行者并提交 RFC 3161 时间戳。
+- **提交与重投。** 投递 token 随重领变化。续租、确认、结果发布以及 HTTP → Browser 移交都需要当前租约。运行中的抓取与状态查询并行推进，每次状态查询和续租各有 10 秒超时。续租失败时停止该次执行，交由队列重投。分区声明刷新失败时，Worker 清除本地分区列表，等到下一次刷新成功后再领取新任务。失败后的重试间隔为 5 秒，期间的队列唤醒不会提前触发重试。TiKV 在写入分区声明的事务中验证 Worker 的心跳，停机删除心跳后，延迟的刷新不能重新创建分区声明。TiKV 发放投递租约时在同一事务中验证分区归属，接管事务会使旧 Worker 的冲突领取失效。批量领取部分失败时，已确认提交的投递继续执行。Fetch 收到关闭信号后即可退出等待中的领取或分区维护请求，给已开始的投递最多 30 秒完成，随后取消未完成的任务并停止续租。排空后释放分区并唤醒同区域副本，失败时分区声明会自然到期。提交结果未知的领取和未完成的投递由原有租约机制恢复，重领会使旧 token 失效。region~UUID 固定任务归属，历史无前缀 ID 归 Tokyo。发布者请求预算在区域内由 HTTP 和 Browser 共享，跨区使用明确分配。
+- **输出与审计。** 来源和保留策略决定正文、产物和投影的保存方式。TiKV 持久化状态和对象引用，S3 保存被授权的对象，Admit 按需读取。S3 适配器和本地对象后端都将单个对象限制在 64 MiB。S3 逐块读取并校验声明长度，超限对象和不完整的响应会返回错误。启用签名时，隔离进程验证投递并调用 KMS，通过 TiKV 记录审计事件并在 S3 存档授权后放行。启用审计锚定时，通过 TiKV 租约选出执行者并提交 RFC 3161 时间戳。
 - **运行边界。** Core 的直接网络和文件载荷走 io_uring，包括 DNS、HTTP/1.1、HTTP/2 和 Chromium 启动文件与管道。Tokio 用于编排、有界通道和计时，同时承载已记录的第三方客户端。TiKV、S3、CDP、内部 RPC、Webhook 的上游客户端传输按 I/O 合约排除。Chromium 的站点网络属于它自己的进程。配置启用的文档解析与 LLM 连接复用 Core 的 ring HTTP 客户端。
+
+内部 RPC 客户端也按 64 MiB 上限读取单个产物。错误响应正文最多读取 16 KiB，超限时返回 HTTP 状态。
+内部 RPC 客户端在有界 CPU 池中拼接并解码成功响应的 JSON。worker 使用同一类执行器编码页面、批量结果和每条 NDJSON 记录。
+旧版同步执行和任务查询接口的整包 JSON 上限为 64 MiB，按最终编码字节数计算。NDJSON 流仍按记录交付。
+分页结果接口同样使用 64 MiB 的 JSON 预算。worker 在读取正文前校验已声明的大小，并逐页编码。超限时整批报错，调用方可用原游标和更小的 `limit` 重试。请求允许最多 101 条记录，包含网关判断下一页所需的额外一条。每个 worker 进程最多同时处理四个分页请求，响应正文释放后归还名额。名额用尽时，内部接口直接返回 HTTP 503。
+事件轮询按每批最多 256 条存储记录扫描。只有内部或已过期事件的批次会在 worker 内继续扫描，扫描超时返回错误。每个 worker 同时处理最多四个事件轮询，每个编码响应最多 64 MiB。响应装不下整批时，worker 返回能容纳的连续事件，调用方按最后收到的事件序号续读。单条事件超限时返回错误，保留调用方的游标。
 - **部署与就绪。** Admit、HTTP Fetch、Browser Fetch 和隔离签名进程按职责部署。部署文档记录 Tokyo 应用服务运行在原生 systemd 单元，区域 Terraform 容器模板共享同一任务契约。监管进程可替换或回滚本地实例，任务留在区域数据面。目标运行环境必须通过强制 ring 探针以及对应的协议、取消、fencing 和 failover 验证。[AWS 部署说明](../deploy/aws/README.md)
 
 源码入口包括 [CLI](../crates/cli/src/main.rs)、[Admit 与 Fetch](../crates/server/src/service.rs)、[内部 HTTP](../crates/server/src/internal.rs)、[io_uring reactor](../crates/fetch-uring/src/engine.rs)、[内容处理](../crates/core/src/pipeline.rs) 和 [区域数据面](../crates/control/src/tikv.rs)。部署说明见 [区域拓扑](../deploy/aws/regional/README.md) 和 [原生发布](../deploy/aws/fast-release/README.md)，边界见 [I/O 合约](io-migration.md) 和 [请求签名](request-signing.md)。

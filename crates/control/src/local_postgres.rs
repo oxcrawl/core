@@ -11,19 +11,41 @@ pub(crate) struct LocalPostgres {
 
 impl LocalPostgres {
     pub(crate) async fn connect(dsn: &str) -> io::Result<Self> {
+        Self::connect_with_policy(dsn, false).await
+    }
+
+    #[cfg(any(test, feature = "postgres-test-fixtures"))]
+    pub(crate) async fn test_fixture() -> (Self, String) {
+        let schema = format!("fixture_{}", uuid::Uuid::new_v4().simple());
+        let db = Self::test_connection(&schema).await;
+        db.client
+            .lock()
+            .await
+            .batch_execute(&format!("CREATE SCHEMA {schema}"))
+            .await
+            .expect("isolated fixture schema");
+        (db, schema)
+    }
+
+    #[cfg(any(test, feature = "postgres-test-fixtures"))]
+    pub(crate) async fn test_connection(schema: &str) -> Self {
+        let dsn = std::env::var("OXCRAWL_TEST_POSTGRES")
+            .expect("run tests with scripts/test-local-postgres.sh");
+        let db = Self::connect_with_policy(&dsn, true)
+            .await
+            .expect("fixture database");
+        db.client
+            .lock()
+            .await
+            .query_one("SELECT set_config('search_path', $1, false)", &[&schema])
+            .await
+            .expect("fixture search path");
+        db
+    }
+
+    async fn connect_with_policy(dsn: &str, allow_private_fixture: bool) -> io::Result<Self> {
         let mut config: Config = dsn.parse().map_err(io::Error::other)?;
-        let loopback = |address: std::net::IpAddr| address.is_loopback();
-        let local = config.get_hosts().iter().all(|host| match host {
-            Host::Unix(_) => true,
-            Host::Tcp(address) => address.parse().is_ok_and(loopback),
-        }) && config.get_hostaddrs().iter().copied().all(loopback);
-        let endpoints = config.get_hosts().len().max(config.get_hostaddrs().len());
-        if !local || endpoints != 1 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "local PostgreSQL requires a Unix socket or a loopback IP address",
-            ));
-        }
+        validate_endpoint(&config, allow_private_fixture)?;
         config.connect_timeout(Duration::from_secs(5));
         let (client, connection) = config.connect(NoTls).await.map_err(io::Error::other)?;
         tokio::spawn(async move {
@@ -58,5 +80,52 @@ impl LocalPostgres {
         });
         let result = task.await.map_err(io::Error::other)?;
         Ok(result.map_err(io::Error::other)?)
+    }
+}
+
+fn validate_endpoint(config: &Config, allow_private_fixture: bool) -> io::Result<()> {
+    let allowed = |address: std::net::IpAddr| {
+        address.is_loopback()
+            || (allow_private_fixture
+                && matches!(address, std::net::IpAddr::V4(ip) if ip.is_private()))
+    };
+    let valid = config.get_hosts().iter().all(|host| match host {
+        Host::Unix(_) => true,
+        Host::Tcp(address) => address.parse().is_ok_and(allowed),
+    }) && config.get_hostaddrs().iter().copied().all(allowed);
+    let endpoints = config.get_hosts().len().max(config.get_hostaddrs().len());
+    if valid && endpoints == 1 {
+        return Ok(());
+    }
+    let message = if allow_private_fixture {
+        "PostgreSQL fixture requires one Unix socket, loopback IP, or private IPv4 address"
+    } else {
+        "local PostgreSQL requires a Unix socket or a loopback IP address"
+    };
+    Err(io::Error::new(io::ErrorKind::InvalidInput, message))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn private_ipv4_is_allowed_only_for_test_fixtures() {
+        for dsn in ["host=192.168.0.42", "hostaddr=192.168.0.42"] {
+            let config = dsn.parse().unwrap();
+            assert!(validate_endpoint(&config, true).is_ok());
+            assert!(validate_endpoint(&config, false).is_err());
+        }
+        for dsn in [
+            "host=example.test",
+            "host=203.0.113.10",
+            "host=127.0.0.1,192.168.0.42",
+            "host=127.0.0.1 hostaddr=203.0.113.10",
+        ] {
+            assert!(
+                validate_endpoint(&dsn.parse().unwrap(), true).is_err(),
+                "{dsn}"
+            );
+        }
     }
 }

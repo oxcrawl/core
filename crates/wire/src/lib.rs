@@ -4,13 +4,21 @@
 
 use bytes::Bytes;
 use crawl4rs_control::{CrawlEvent, CrawlHeader, StoredPage};
-use crawl4rs_core::{CrawlResult, CrawlerRunConfig, PageDocument};
-use http_body_util::{BodyExt, Full};
-use hyper::body::Incoming;
+use crawl4rs_core::{CrawlResult, CrawlerRunConfig, MAX_STORED_OBJECT_BYTES, PageDocument};
+use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
+use hyper::body::{Body, Incoming};
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use serde_json::Value;
+
+const MAX_WORKER_ERROR_BYTES: usize = 16 * 1024;
+/// Maximum encoded size of a buffered legacy run or job response.
+pub const MAX_LEGACY_JSON_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum encoded size of a crawl page list.
+pub const MAX_PAGE_LIST_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum encoded size of one crawl event poll.
+pub const MAX_EVENT_POLL_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct PageRequest {
@@ -19,8 +27,7 @@ pub struct PageRequest {
     pub config: CrawlerRunConfig,
 }
 
-/// Serialized with an internal tag. Deserialization is manual: serde's
-/// tagged-enum buffer does not accept the `u128` timings on a page.
+/// A page document or the worker that owns the request.
 #[derive(Debug, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[expect(
@@ -30,6 +37,37 @@ pub struct PageRequest {
 pub enum PageResponse {
     Page { document: PageDocument },
     Remote { peer: String },
+}
+
+impl<'de> Deserialize<'de> for PageResponse {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        enum Kind {
+            Page,
+            Remote,
+        }
+
+        // Decode the document directly to preserve its u128 timings.
+        #[derive(Deserialize)]
+        struct Envelope {
+            kind: Kind,
+            document: Option<PageDocument>,
+            peer: Option<String>,
+        }
+
+        let envelope = Envelope::deserialize(deserializer)?;
+        match envelope.kind {
+            Kind::Page => envelope
+                .document
+                .map(|document| Self::Page { document })
+                .ok_or_else(|| serde::de::Error::missing_field("document")),
+            Kind::Remote => envelope
+                .peer
+                .map(|peer| Self::Remote { peer })
+                .ok_or_else(|| serde::de::Error::missing_field("peer")),
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -221,32 +259,15 @@ impl WorkerClient {
         config: CrawlerRunConfig,
         url: &str,
     ) -> Result<PageResponse, String> {
-        let value: Value = self
-            .post_json(
-                "/internal/pages",
-                &PageRequest {
-                    tenant: tenant.to_string(),
-                    url: url.to_string(),
-                    config,
-                },
-            )
-            .await?;
-        match value.get("kind").and_then(|kind| kind.as_str()) {
-            Some("remote") => Ok(PageResponse::Remote {
-                peer: value
-                    .get("peer")
-                    .and_then(|peer| peer.as_str())
-                    .unwrap_or("")
-                    .to_string(),
-            }),
-            Some("page") => {
-                let document =
-                    serde_json::from_value(value.get("document").cloned().unwrap_or(Value::Null))
-                        .map_err(|err| err.to_string())?;
-                Ok(PageResponse::Page { document })
-            }
-            _ => Err("worker page response".into()),
-        }
+        self.post_json(
+            "/internal/pages",
+            &PageRequest {
+                tenant: tenant.to_string(),
+                url: url.to_string(),
+                config,
+            },
+        )
+        .await
     }
 
     /// Submit a recursive crawl with one seed URL.
@@ -319,6 +340,18 @@ impl WorkerClient {
         self.optional_json(&format!("/internal/crawls/{id}")).await
     }
 
+    /// Reads stored pages with sequence numbers strictly greater than `after`.
+    ///
+    /// Start with `after = 0` and advance to the last returned sequence number.
+    /// Poll again with the same cursor when a running crawl has no new pages.
+    /// The worker accepts up to 101 rows per request, including one row for
+    /// callers that use lookahead to detect another page.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on a failed request or if the encoded response exceeds
+    /// [`MAX_PAGE_LIST_RESPONSE_BYTES`]. Retry a size failure with the same cursor
+    /// and a smaller limit.
     pub async fn pages(&self, id: &str, after: i64, limit: i64) -> Result<Vec<StoredPage>, String> {
         let listed: PageList = self
             .get_json(&format!(
@@ -328,6 +361,15 @@ impl WorkerClient {
         Ok(listed.pages)
     }
 
+    /// Polls for crawl events with sequence numbers strictly greater than `after`.
+    ///
+    /// Start at zero and advance to the last returned sequence number. Keep
+    /// the cursor when a poll is empty and its `terminal` flag is false.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on request failure or if the encoded response exceeds
+    /// [`MAX_EVENT_POLL_RESPONSE_BYTES`].
     pub async fn poll_events(&self, id: &str, after: i64) -> Result<EventPoll, String> {
         self.get_json(&format!("/internal/crawls/{id}/events?after={after}"))
             .await
@@ -364,13 +406,16 @@ impl WorkerClient {
         if !response.status().is_success() {
             return Err(text_of(response).await);
         }
-        let bytes = response
-            .into_body()
-            .collect()
+        let bytes = limited_body(response.into_body(), MAX_STORED_OBJECT_BYTES)
             .await
-            .map_err(|err| err.to_string())?
-            .to_bytes();
-        Ok(Some(bytes.to_vec()))
+            .map_err(|error| {
+                if error.is::<LengthLimitError>() {
+                    "worker artifact exceeds 64 MiB limit".into()
+                } else {
+                    error.to_string()
+                }
+            })?;
+        Ok(Some(bytes.into()))
     }
 
     pub async fn run(
@@ -443,7 +488,7 @@ impl WorkerClient {
         self.post_json("/internal/preview", request).await
     }
 
-    async fn post_json<T: DeserializeOwned>(
+    async fn post_json<T: DeserializeOwned + Send + 'static>(
         &self,
         path: &str,
         body: &impl Serialize,
@@ -453,11 +498,17 @@ impl WorkerClient {
             .await
     }
 
-    async fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T, String> {
+    async fn get_json<T: DeserializeOwned + Send + 'static>(
+        &self,
+        path: &str,
+    ) -> Result<T, String> {
         self.read_json(http::Method::GET, path, None).await
     }
 
-    async fn optional_json<T: DeserializeOwned>(&self, path: &str) -> Result<Option<T>, String> {
+    async fn optional_json<T: DeserializeOwned + Send + 'static>(
+        &self,
+        path: &str,
+    ) -> Result<Option<T>, String> {
         let response = self.send(http::Method::GET, path, None).await?;
         if response.status() == http::StatusCode::NOT_FOUND {
             return Ok(None);
@@ -465,10 +516,12 @@ impl WorkerClient {
         if !response.status().is_success() {
             return Err(text_of(response).await);
         }
-        decode(response).await.map(Some)
+        decode(response.into_body(), json_response_limit(path))
+            .await
+            .map(Some)
     }
 
-    async fn read_json<T: DeserializeOwned>(
+    async fn read_json<T: DeserializeOwned + Send + 'static>(
         &self,
         method: http::Method,
         path: &str,
@@ -478,7 +531,7 @@ impl WorkerClient {
         if !response.status().is_success() {
             return Err(text_of(response).await);
         }
-        decode(response).await
+        decode(response.into_body(), json_response_limit(path)).await
     }
 
     async fn send(
@@ -516,23 +569,66 @@ impl WorkerClient {
     }
 }
 
-async fn decode<T: DeserializeOwned>(response: hyper::Response<Incoming>) -> Result<T, String> {
-    let bytes = response
-        .into_body()
-        .collect()
-        .await
-        .map_err(|err| err.to_string())?
-        .to_bytes();
-    serde_json::from_slice(&bytes).map_err(|err| err.to_string())
+fn json_response_limit(path: &str) -> Option<usize> {
+    let route = path.split_once('?').map_or(path, |(route, _)| route);
+    if let Some(crawl) = route.strip_prefix("/internal/crawls/")
+        && let Some((id, endpoint)) = crawl.split_once('/')
+        && !id.is_empty()
+    {
+        match endpoint {
+            "pages" => return Some(MAX_PAGE_LIST_RESPONSE_BYTES),
+            "events" => return Some(MAX_EVENT_POLL_RESPONSE_BYTES),
+            _ => {}
+        }
+    }
+    (path == "/internal/legacy/run" || path.starts_with("/internal/legacy/jobs/"))
+        .then_some(MAX_LEGACY_JSON_RESPONSE_BYTES)
 }
 
-async fn text_of(response: hyper::Response<Incoming>) -> String {
+async fn decode<T: DeserializeOwned + Send + 'static, B: Body<Data = Bytes>>(
+    body: B,
+    limit: Option<usize>,
+) -> Result<T, String>
+where
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    crawl4rs_core::initialize_cpu().map_err(|error| error.to_string())?;
+    let frames = match limit {
+        Some(limit) => Limited::new(body, limit).collect().await.map_err(|error| {
+            if error.is::<LengthLimitError>() {
+                "worker JSON response exceeds its size limit".into()
+            } else {
+                error.to_string()
+            }
+        })?,
+        None => body
+            .collect()
+            .await
+            .map_err(|error| error.into().to_string())?,
+    };
+    crawl4rs_core::run_cpu(move || {
+        serde_json::from_slice(&frames.to_bytes()).map_err(|error| error.to_string())
+    })
+    .await
+}
+
+async fn limited_body<B: Body<Data = Bytes>>(
+    body: B,
+    limit: usize,
+) -> Result<Bytes, Box<dyn std::error::Error + Send + Sync>>
+where
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    Ok(Limited::new(body, limit).collect().await?.to_bytes())
+}
+
+async fn text_of<B: Body<Data = Bytes>>(response: hyper::Response<B>) -> String
+where
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
     let status = response.status();
-    let bytes = response
-        .into_body()
-        .collect()
+    let bytes = limited_body(response.into_body(), MAX_WORKER_ERROR_BYTES)
         .await
-        .map(|collected| collected.to_bytes())
         .unwrap_or_default();
     let text = String::from_utf8_lossy(&bytes);
     let text = text.trim();
@@ -540,5 +636,149 @@ async fn text_of(response: hyper::Response<Incoming>) -> String {
         status.to_string()
     } else {
         text.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        future::Future,
+        task::{Context, Poll, Waker},
+    };
+
+    fn complete<T>(future: impl Future<Output = T>) -> T {
+        match std::pin::pin!(future).poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(result) => result,
+            Poll::Pending => panic!("the in-memory response should be ready"),
+        }
+    }
+
+    #[test]
+    fn crawl_result_limits_match_routes_with_query_parameters() {
+        assert_eq!(
+            json_response_limit("/internal/crawls/example/pages?after=1&limit=50"),
+            Some(MAX_PAGE_LIST_RESPONSE_BYTES)
+        );
+        assert_eq!(
+            json_response_limit("/internal/crawls/example/events?after=7"),
+            Some(MAX_EVENT_POLL_RESPONSE_BYTES)
+        );
+        assert_eq!(
+            json_response_limit("/internal/crawls/example/wait-page"),
+            None
+        );
+        assert_eq!(
+            json_response_limit("/internal/crawls/extra/segment/pages"),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_json_limit_applies_to_buffered_results_before_decoding() {
+        assert_eq!(
+            json_response_limit("/internal/legacy/run"),
+            Some(MAX_LEGACY_JSON_RESPONSE_BYTES)
+        );
+        assert_eq!(
+            json_response_limit("/internal/legacy/jobs/job-id"),
+            Some(MAX_LEGACY_JSON_RESPONSE_BYTES)
+        );
+        assert_eq!(json_response_limit("/internal/legacy/stream"), None);
+        assert_eq!(json_response_limit("/internal/pages"), None);
+
+        let body = || Full::new(Bytes::from_static(br#""ok""#));
+        assert_eq!(decode::<String, _>(body(), Some(4)).await.unwrap(), "ok");
+        assert_eq!(
+            decode::<String, _>(body(), Some(3)).await.unwrap_err(),
+            "worker JSON response exceeds its size limit"
+        );
+    }
+
+    #[tokio::test]
+    async fn worker_json_is_decoded_on_the_cpu_pool() {
+        struct WorkerThread(String);
+
+        impl<'de> Deserialize<'de> for WorkerThread {
+            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                assert!(
+                    std::thread::current()
+                        .name()
+                        .is_some_and(|name| name.starts_with("oxcrawl-cpu-"))
+                );
+                String::deserialize(deserializer).map(Self)
+            }
+        }
+
+        let response = Full::new(Bytes::from_static(br#""worker payload""#));
+        let decoded: WorkerThread = decode(response, None).await.unwrap();
+        assert_eq!(decoded.0, "worker payload");
+        assert!(
+            decode::<String, _>(Full::new(Bytes::from_static(b"{")), None)
+                .await
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn bounded_response_body_accepts_exactly_its_limit() {
+        let body = Full::new(Bytes::from_static(b"data"));
+        assert_eq!(complete(limited_body(body.clone(), 4)).unwrap(), "data");
+        assert!(
+            complete(limited_body(body, 3))
+                .unwrap_err()
+                .is::<LengthLimitError>()
+        );
+    }
+
+    #[test]
+    fn worker_error_over_the_diagnostic_limit_uses_the_status() {
+        let response = |bytes| {
+            http::Response::builder()
+                .status(http::StatusCode::BAD_GATEWAY)
+                .body(Full::new(bytes))
+                .unwrap()
+        };
+        assert_eq!(
+            complete(text_of(response(Bytes::from_static(b" unavailable ")))),
+            "unavailable"
+        );
+        assert_eq!(
+            complete(text_of(response(Bytes::from(vec![
+                b'a';
+                MAX_WORKER_ERROR_BYTES
+                    + 1
+            ])))),
+            http::StatusCode::BAD_GATEWAY.to_string()
+        );
+    }
+
+    #[test]
+    fn page_response_preserves_full_width_timings() {
+        let result = CrawlResult {
+            fetch_us: u128::MAX,
+            process_us: u128::from(u64::MAX) + 1,
+            ..CrawlResult::failure("https://example.com/", "fixture")
+        };
+        let response = PageResponse::Page {
+            document: PageDocument::from_result(&result, Vec::new()),
+        };
+        let json = serde_json::to_string(&response).unwrap();
+        assert!(json.starts_with(r#"{"kind":"page","document":{"#));
+        let PageResponse::Page { document } = serde_json::from_str(&json).unwrap() else {
+            panic!("expected a page document");
+        };
+        assert_eq!(document.card.fetch_us, result.fetch_us);
+        assert_eq!(document.card.process_us, result.process_us);
+    }
+
+    #[test]
+    fn remote_response_accepts_the_existing_envelope_and_requires_a_peer() {
+        let json = r#"{"kind":"remote","peer":"http://worker.example"}"#;
+        let response: PageResponse = serde_json::from_str(json).unwrap();
+        assert_eq!(serde_json::to_string(&response).unwrap(), json);
+
+        let error = serde_json::from_str::<PageResponse>(r#"{"kind":"remote"}"#).unwrap_err();
+        assert!(error.to_string().contains("missing field `peer`"));
     }
 }

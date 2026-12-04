@@ -113,8 +113,8 @@ impl Frontier {
 }
 
 /// Bounded local traversal. Distributed jobs use the regional TiKV frontier.
-/// The configured delay applies between page fetches. Closing a supplied result
-/// receiver cancels the traversal.
+/// The configured delay applies between page fetches. A full result channel
+/// pauses fetching and sitemap discovery. Closing it cancels the traversal.
 pub async fn deep_crawl(
     pipeline: &Pipeline,
     start: &str,
@@ -157,6 +157,7 @@ async fn deep_crawl_inner(
     let mut discovery = crawl4rs_core::run_cpu(move || Discovery::new(root, seed, options)).await;
     let mut results = Vec::new();
     let mut completed = 0usize;
+    let mut output = None;
     while completed < deep.max_pages {
         let Some(item) = discovery.frontier.pop() else {
             break;
@@ -167,6 +168,14 @@ async fn deep_crawl_inner(
                 .contains(&discovery_key(&item.url, &deep))
         {
             continue;
+        }
+        if let Some(sender) = &tx
+            && output.is_none()
+        {
+            let Ok(slot) = sender.reserve().await else {
+                break;
+            };
+            output = Some(slot);
         }
         if completed > 0 && deep.delay_ms > 0 {
             tokio::time::sleep(Duration::from_millis(deep.delay_ms)).await;
@@ -196,10 +205,8 @@ async fn deep_crawl_inner(
                 tracing::info!("local crawl reached the frontier capacity during link discovery");
             }
         }
-        if let Some(sender) = &tx {
-            if sender.send(result).await.is_err() {
-                break;
-            }
+        if let Some(slot) = output.take() {
+            slot.send(result);
         } else {
             results.push(result);
         }
@@ -210,19 +217,29 @@ async fn deep_crawl_inner(
             && deep.max_depth > 0
             && deep.sitemap != crawl4rs_core::SitemapMode::Skip
             && let Some(root) = &discovery.root
-            && let Ok(urls) =
-                crate::seed_sitemaps(pipeline, &root.origin().ascii_serialization(), &cfg).await
-            && !urls.is_empty()
         {
-            discovery = crawl4rs_core::run_cpu(move || {
-                discovery.add_sitemap(urls);
-                discovery
-            })
-            .await;
-            if !discovery.has_capacity() {
-                tracing::info!(
-                    "local crawl reached the frontier capacity during sitemap discovery"
-                );
+            // The seed is already queued. Reserve the next page's slot before
+            // probing sitemaps so discovery also respects downstream backpressure.
+            if let Some(sender) = &tx {
+                let Ok(slot) = sender.reserve().await else {
+                    break;
+                };
+                output = Some(slot);
+            }
+            if let Ok(urls) =
+                crate::seed_sitemaps(pipeline, &root.origin().ascii_serialization(), &cfg).await
+                && !urls.is_empty()
+            {
+                discovery = crawl4rs_core::run_cpu(move || {
+                    discovery.add_sitemap(urls);
+                    discovery
+                })
+                .await;
+                if !discovery.has_capacity() {
+                    tracing::info!(
+                        "local crawl reached the frontier capacity during sitemap discovery"
+                    );
+                }
             }
         }
     }
