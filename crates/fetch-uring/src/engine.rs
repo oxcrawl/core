@@ -908,7 +908,10 @@ impl UringEngine {
         // Sign a fresh copy per round trip; redirect state never carries old signature headers.
         let prepared;
         let req = if let Some(context) = &req.signing {
-            prepared = prepare_http_signature(context, req, &url, deadline).await?;
+            let signing = crawl4rs_core::latency::Phase::start("http_signing");
+            let result = prepare_http_signature(context, req, &url, deadline).await;
+            signing.complete(result.is_ok());
+            prepared = result?;
             &prepared
         } else {
             req

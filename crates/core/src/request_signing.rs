@@ -626,29 +626,21 @@ impl SigningContext {
             .signer
             .sign_bundle(bytes.clone(), self.audit.signing_lease())
             .await?;
-        let (copy, who, key, sigs) = (
-            bytes.clone(),
-            identity.clone(),
-            self.signer.public_key().to_vec(),
-            bundle.clone(),
-        );
-        let (signature_input, signature) =
-            crate::run_cpu(move || crate::web_bot_auth::headers(&copy, &who, &key, &sigs)).await?;
-        let sig = bundle.crawl;
+        let persist_locally = !self.signer.persists_audit();
+        let who = identity.clone();
+        let key = self.signer.public_key().to_vec();
+        let (signature_input, signature, evidence_hash) = crate::run_cpu(move || {
+            // Header construction verifies both signatures against the pinned key.
+            let (input, signature) = crate::web_bot_auth::headers(&bytes, &who, &key, &bundle)?;
+            let evidence_hash = persist_locally.then(|| hash(&bytes));
+            Ok::<_, CrawlError>((input, signature, evidence_hash))
+        })
+        .await?;
         req.headers.push((
             "signature-agent".into(),
             crate::web_bot_auth::signature_agent(&identity)?,
         ));
-        let key = self.signer.public_key().to_vec();
-        let evidence_hash = crate::run_cpu(move || {
-            signature::UnparsedPublicKey::new(&signature::ED25519, key)
-                .verify(&bytes, &sig)
-                .map_err(|_| error("signer returned an invalid signature"))?;
-            Ok::<_, CrawlError>((hash(&bytes), STANDARD.encode(sig)))
-        })
-        .await?;
-        let _primary_signature = evidence_hash.1;
-        if !self.signer.persists_audit() {
+        if let Some(evidence_hash) = evidence_hash {
             self.audit
                 .authorize(RequestAuthorization {
                     request_id,
@@ -660,7 +652,7 @@ impl SigningContext {
                     signer: identity,
                     signature_input: signature_input.clone(),
                     signature: signature.clone(),
-                    signature_base_sha256: evidence_hash.0,
+                    signature_base_sha256: evidence_hash,
                     billing: billing
                         .as_ref()
                         .map(|b| encode_billing(b).and_then(|s| decode_billing(&s)))
