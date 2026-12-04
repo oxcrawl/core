@@ -2397,4 +2397,53 @@ async fn direct_admission_leases_atomically_and_recovers_after_expiry() {
         .await
         .unwrap();
     store.delete_crawl(&delivery.crawl_id).await.unwrap();
+
+    let (browser_header, mut browser_item) = candidate();
+    browser_item.host = format!("{}.example", uuid::Uuid::new_v4());
+    browser_item.url = format!("https://{}/", browser_item.host);
+    browser_item.shard = partition_of(&browser_item.host);
+    browser_item.lane = "browser".into();
+    let delivery = store
+        .admit_direct(&browser_header, &browser_item)
+        .await
+        .unwrap()
+        .expect("browser lane receives a direct lease");
+    assert_eq!(delivery.lane, "browser");
+    assert!(!delivery.lease_token.is_empty());
+    store.ack_item(&delivery).await.unwrap();
+    store.delete_crawl(&browser_header.id).await.unwrap();
+
+    let (offered_header, mut offered_item) = candidate();
+    offered_item.host = format!("{}.example", uuid::Uuid::new_v4());
+    offered_item.url = format!("https://{}/", offered_item.host);
+    offered_item.shard = partition_of(&offered_item.host);
+    store
+        .admit_queued(&offered_header, 1, std::slice::from_ref(&offered_item))
+        .await
+        .unwrap();
+    assert!(
+        store
+            .lease_offered_page(&offered_header.id, &offered_item.id, "browser")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let offered_partitions = [offered_item.shard];
+    let (offered, queued) = tokio::join!(
+        store.lease_offered_page(&offered_header.id, &offered_item.id, "http"),
+        replacement.pull(&offered_partitions, "http", 1)
+    );
+    let mut leased = queued.unwrap();
+    leased.extend(offered.unwrap());
+    assert_eq!(leased.len(), 1);
+    assert_eq!(leased[0].id, offered_item.id);
+    assert!(
+        store
+            .lease_offered_page(&offered_header.id, &offered_item.id, "http")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    store.ack_item(&leased[0]).await.unwrap();
+    store.delete_crawl(&offered_header.id).await.unwrap();
 }

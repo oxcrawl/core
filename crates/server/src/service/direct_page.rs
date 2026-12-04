@@ -20,6 +20,7 @@ use tokio::sync::{Semaphore, watch};
 use super::{AdmissionKind, AdmitOutcome, CrawlService, RequestFailure, WorkerRole};
 
 pub(crate) const MAX_DIRECT_REQUEST: usize = 16 * 1024;
+pub(crate) const DIRECT_OFFER_PATH: &str = "/internal/direct-offer";
 pub(crate) const DIRECT_PAGE_PATH: &str = "/internal/direct-page";
 
 #[derive(Deserialize, Serialize)]
@@ -28,9 +29,17 @@ pub(crate) struct DirectPageRequest {
     pub(crate) page: PageRequest,
 }
 
+#[derive(Deserialize, Serialize)]
+pub(crate) struct DirectOffer {
+    pub(crate) crawl_id: String,
+    pub(crate) item_id: String,
+}
+
 #[derive(Clone, Default)]
 pub(super) struct DirectPages {
     peer: Option<Arc<DirectPeer>>,
+    browser_peer: Option<Arc<DirectPeer>>,
+    offers: bool,
     worker: Option<Arc<DirectWorker>>,
 }
 
@@ -43,18 +52,168 @@ struct DirectPeer {
 
 struct DirectWorker {
     capacity: usize,
-    slots: Semaphore,
+    slots: Arc<Semaphore>,
     active: AtomicBool,
     shutdown: watch::Receiver<bool>,
 }
 
 impl CrawlService {
+    /// Enable direct offers for durable frontier items on this process.
+    pub fn enable_direct_offers(&mut self) {
+        self.direct_pages.offers = true;
+    }
+
+    pub(super) fn direct_offers_enabled(&self) -> bool {
+        self.direct_pages.offers && !self.approved_source_mode()
+    }
+
+    pub(super) async fn offer_page(&self, crawl_id: &str, item_id: &str, lane: &str) -> bool {
+        if !self.direct_pages.offers {
+            return false;
+        }
+        let peer = if lane == "browser" {
+            &self.direct_pages.browser_peer
+        } else {
+            &self.direct_pages.peer
+        };
+        let Some(peer) = peer else { return false };
+        let Ok(_permit) = peer.slots.try_acquire() else {
+            return false;
+        };
+        let offer = DirectOffer {
+            crawl_id: crawl_id.to_owned(),
+            item_id: item_id.to_owned(),
+        };
+        let Ok(body) = serde_json::to_vec(&offer) else {
+            return false;
+        };
+        let limit = Duration::from_millis(50);
+        matches!(tokio::time::timeout(limit, peer.transport.fetch(FetchRequest {
+            url: format!("http://{}{DIRECT_OFFER_PATH}", peer.address),
+            method: "POST".into(),
+            headers: vec![
+                ("x-internal-token".into(), peer.token.clone()),
+                ("content-type".into(), "application/json".into()),
+            ],
+            body,
+            timeout: limit,
+            follow_redirects: false,
+            ..Default::default()
+        })).await, Ok(Ok(reply)) if reply.status == 202)
+    }
+
+    pub(super) async fn offer_durable_pages(&self, items: &[FrontierItem]) -> usize {
+        if !self.direct_pages.offers {
+            return 0;
+        }
+        let mut offers = Vec::with_capacity(4);
+        for item in items.iter().take(4) {
+            offers.push(self.offer_page(&item.crawl_id, &item.id, &item.lane));
+        }
+        futures_util::future::join_all(offers)
+            .await
+            .into_iter()
+            .filter(|accepted| *accepted)
+            .count()
+    }
+
+    pub(crate) async fn accept_direct_offer(
+        self: Arc<Self>,
+        offer: DirectOffer,
+    ) -> Result<bool, RequestFailure> {
+        let Some(worker) = self.direct_pages.worker.as_ref() else {
+            return Ok(false);
+        };
+        if !self.direct_pages.offers
+            || !worker.active.load(Ordering::Acquire)
+            || *worker.shutdown.borrow()
+        {
+            return Ok(false);
+        }
+        let Ok(slot) = worker.slots.clone().try_acquire_owned() else {
+            return Ok(false);
+        };
+        let mut shutdown = worker.shutdown.clone();
+        let lane = self.role.lanes()[0];
+        let (reply, response) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let _slot = slot;
+            let item = self
+                .frontier
+                .lease_offered_page(&offer.crawl_id, &offer.item_id, lane)
+                .await;
+            let item = match item {
+                Ok(Some(item)) => item,
+                Ok(None) => {
+                    let _ = reply.send(Ok(false));
+                    return;
+                }
+                Err(error) => {
+                    let _ = reply.send(Err(RequestFailure::for_crawl(
+                        FailureCode::Admission,
+                        error.to_string(),
+                        &offer.crawl_id,
+                    )));
+                    return;
+                }
+            };
+            tracing::info!(crawl_id = %item.crawl_id, item_id = %item.id, lane = %item.lane,
+                at_ms = crawl4rs_control::unix_ms(), event = "direct_offer_accepted");
+            // The worker owns the lease even if the Admit RPC has timed out.
+            let _ = reply.send(Ok(true));
+            let work = self.deliver_item(&item);
+            tokio::pin!(work);
+            tokio::select! {
+                _ = &mut work => {}
+                _ = async { let _ = shutdown.wait_for(|stopped| *stopped).await; } => {
+                    let _ = tokio::time::timeout(super::DRAIN_GRACE, work).await;
+                }
+            }
+        });
+        response.await.map_err(|_| {
+            RequestFailure::new(
+                FailureCode::Admission,
+                "direct offer execution stopped before acknowledgement",
+            )
+        })?
+    }
+
+    pub(super) async fn drain_direct_offers(&self) {
+        if let Some(worker) = &self.direct_pages.worker {
+            let _ = tokio::time::timeout(
+                super::DRAIN_GRACE,
+                worker.slots.acquire_many(worker.capacity as u32),
+            )
+            .await;
+        }
+    }
+
     /// Configure the local fetch peer used by synchronous page requests.
     pub fn set_direct_fetch_peer(
         &mut self,
         address: &str,
         token: &str,
         transport: Arc<dyn Fetcher>,
+    ) -> Result<(), &'static str> {
+        self.set_direct_peer(address, token, transport, false)
+    }
+
+    /// Configure the local Browser peer used by synchronous page requests.
+    pub fn set_direct_browser_peer(
+        &mut self,
+        address: &str,
+        token: &str,
+        transport: Arc<dyn Fetcher>,
+    ) -> Result<(), &'static str> {
+        self.set_direct_peer(address, token, transport, true)
+    }
+
+    fn set_direct_peer(
+        &mut self,
+        address: &str,
+        token: &str,
+        transport: Arc<dyn Fetcher>,
+        browser: bool,
     ) -> Result<(), &'static str> {
         let address = address
             .parse::<SocketAddr>()
@@ -68,31 +227,36 @@ impl CrawlService {
         if self.approved_source_mode() {
             return Err("direct fetch is unavailable in approved-source mode");
         }
-        self.direct_pages.peer = Some(Arc::new(DirectPeer {
+        let peer = Some(Arc::new(DirectPeer {
             address,
             token: token.into(),
             transport,
             slots: Semaphore::new(4),
         }));
+        if browser {
+            self.direct_pages.browser_peer = peer;
+        } else {
+            self.direct_pages.peer = peer;
+        }
         Ok(())
     }
 
-    /// Reserve independent, bounded execution capacity on an HTTP fetch worker.
+    /// Reserve independent, bounded execution capacity on a single-lane fetch worker.
     pub fn set_direct_fetch_slots(
         &mut self,
         capacity: usize,
         shutdown: watch::Receiver<bool>,
     ) -> Result<(), &'static str> {
-        if self.role != WorkerRole::Http
+        if self.role == WorkerRole::All
             || self.approved_source_mode()
             || !(1..=4).contains(&capacity)
-            || capacity >= super::lane_concurrency("http")
+            || capacity >= super::lane_concurrency(self.role.lanes()[0])
         {
-            return Err("direct fetch requires an HTTP fetch worker and 1..=4 slots");
+            return Err("direct fetch requires a single-lane fetch worker and 1..=4 slots");
         }
         self.direct_pages.worker = Some(Arc::new(DirectWorker {
             capacity,
-            slots: Semaphore::new(capacity),
+            slots: Arc::new(Semaphore::new(capacity)),
             active: AtomicBool::new(false),
             shutdown,
         }));
@@ -109,7 +273,7 @@ impl CrawlService {
         self.direct_pages
             .worker
             .as_ref()
-            .filter(|_| lane == "http")
+            .filter(|_| self.role.lanes().contains(&lane))
             .map_or(0, |worker| worker.capacity)
     }
 
@@ -120,12 +284,12 @@ impl CrawlService {
         config: &CrawlerRunConfig,
         timeout: Duration,
     ) -> Result<Option<String>, RequestFailure> {
-        let Some(peer) = self
-            .direct_pages
-            .peer
-            .as_ref()
-            .filter(|_| !crawl4rs_core::wants_browser(config))
-        else {
+        let peer = if crawl4rs_core::wants_browser(config) {
+            &self.direct_pages.browser_peer
+        } else {
+            &self.direct_pages.peer
+        };
+        let Some(peer) = peer else {
             return Ok(None);
         };
         let Ok(_slot) = peer.slots.try_acquire() else {
@@ -240,10 +404,11 @@ impl CrawlService {
         let DirectPageRequest { crawl_id, page } = request;
         let mut config = page.config;
         super::single_page_config(&mut config);
-        if crawl4rs_core::wants_browser(&config) || !self.frontier.is_distributed() {
+        if !self.frontier.is_distributed() || !self.role.lanes().contains(&super::lane_of(&config))
+        {
             return Err(RequestFailure::new(
                 FailureCode::InvalidOptions,
-                "direct fetch requires a regional HTTP crawl",
+                "direct fetch requires a regional crawl assigned to this worker lane",
             ));
         }
         config
