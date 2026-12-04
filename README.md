@@ -15,46 +15,47 @@ The contributor guide also covers the worker capability probe and the database f
 
 ## Architecture
 
-图依据当前仓库代码和部署配置。区域拓扑表示受支持的部署形态，生产启用状态由实际发布记录和探针确认。
+图展示代码支持的区域部署路径。各组件的启用状态以实际发布记录和探针为准。
 
 ```mermaid
 ---
 config:
-  theme: default
-  layout: dagre
   flowchart:
-    nodeSpacing: 28
-    rankSpacing: 32
-    curve: basis
+    nodeSpacing: 32
+    rankSpacing: 36
+    wrappingWidth: 200
 ---
 flowchart TB
-    GW["Gateway<br/>身份与配额<br/>区域路由"]
-    subgraph REGION["任务归属区域"]
-        ADMIT["Admit<br/>io_uring 入口<br/>来源校验"]
-        TIKV[("区域 TiKV / PD<br/>队列、租约<br/>状态、共享预算")]
-        FETCH["HTTP / Browser Fetch<br/>可替换进程 · 有界槽位<br/>共用内容流水线<br/>策略、提取、有界 CPU 池"]
-        S3[("区域 S3<br/>正文与产物<br/>签名审计")]
-        SIGN["隔离签名进程<br/>审计后签发"]
+    GW["Gateway<br/>认证、配额与区域路由"]
+    subgraph REGION["任务归属区域 · Core"]
+        ADMIT["Admit<br/>校验、入队与结果读取"]
+        FETCH["HTTP Fetch / Browser Fetch<br/>分 lane 执行 · 共用内容流水线"]
+        TIKV[("TiKV / PD<br/>队列、租约、状态与区域预算")]
+        S3[("S3<br/>正文、产物与签名归档")]
+        REDIS[("Redis · 可配置<br/>共享已验证的 robots 策略")]
+        SIGN["隔离签名进程"]
     end
-    CHROME["外部 Chromium<br/>常驻进程<br/>独立上下文"]
+    CHROME["Chromium"]
     SITE["发布者站点"]
-    KMS["AWS KMS · Ed25519"]
+    KMS["AWS KMS"]
 
-    GW <-->|"私有 RPC · 按任务归属路由"| ADMIT
-    ADMIT <-->|"入队与查询"| TIKV
-    TIKV -->|"分 lane 领取 · 唯一租约 token"| FETCH
-    FETCH -->|"HTTP → Browser 事务移交"| TIKV
-    FETCH -->|"按策略写入产物"| S3
-    FETCH -->|"用当前租约提交结果与进度"| TIKV
-    ADMIT -.->|"同步单页主动唤醒"| FETCH
-    FETCH -.->|"符合条件的同步单页直返"| ADMIT
-    FETCH -->|"按配置申请签名"| SIGN
-    SIGN -->|"io_uring HTTP + SigV4"| KMS
-    FETCH -->|"HTTP lane · io_uring"| SITE
-    FETCH -->|"Browser lane · CDP"| CHROME
+    GW <-->|"私有 HTTP · 提交 / 查询 / 等待"| ADMIT
+    ADMIT <-->|"入队 · 查状态、结果与事件"| TIKV
+    ADMIT -->|"按需读取产物"| S3
+    FETCH <-->|"领取 · 事务移交 · 发布"| TIKV
+    FETCH -->|"按保留策略写入"| S3
+    FETCH <-->|"查询 / 缓存 robots"| REDIS
+    FETCH -->|"HTTP · io_uring"| SITE
+    FETCH -->|"Browser · CDP"| CHROME
     CHROME --> SITE
+    FETCH -->|"按策略请求签名"| SIGN
+    SIGN -->|"Ed25519"| KMS
+    SIGN -->|"签名授权审计"| TIKV
+    SIGN -->|"归档后放行"| S3
+    ADMIT -.->|"提交后唤醒对应 lane"| FETCH
+    FETCH -.->|"早期 Markdown / 提交后通知"| ADMIT
 ```
 
-区域契约由 region、256 个分区和协议版本组成。Gateway 将新任务就近提交，已有任务按 ID 路由。
+新任务提交至 Gateway 所在区域。已有任务按 ID 回到归属区域。每个区域固定使用 256 个分区，并校验协议版本。
 
-虚线为同步单页加速路径。直返与持久化发布并行，直返不可用时按同一任务 ID 读取持久化结果。详细说明见[架构文档](docs/architecture.md)。
+虚线表示可配置的同步单页加速。早期 Markdown 与持久化发布并行。提交后通知触发按同一任务 ID 读回结果，通知缺失时继续轮询。只有持久化路径发布最终结果。详见[架构文档](docs/architecture.md)。
