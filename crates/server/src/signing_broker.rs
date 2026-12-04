@@ -3,7 +3,7 @@ use crate::service::ExecutionRequestAudit;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use crawl4rs_control::{BlobStore, FrontierItem, JobStore, Plane, crawl_owner, with_item_lease};
 use crawl4rs_core::request_signing::{
-    RequestAudit, RequestSigner, SigningLease, inspect_signature_base,
+    RequestSigner, SigningLease, inspect_signature_base,
 };
 use crawl4rs_fetch_uring::{RingHttpIngress, RingHttpRequest};
 use serde::Deserialize;
@@ -282,10 +282,24 @@ impl Broker {
                 .map(Some)
                 .map_err(|_| unavailable("kms_bot_signature"))
         };
-        // Both bases are derived from the validated request. The audit below
-        // still publishes only after verification and lease fencing succeed.
-        let (signature, bot) = tokio::try_join!(sign_crawl, sign_bot)?;
-        let signed = Instant::now();
+        let audit = ExecutionRequestAudit {
+            jobs: self.jobs.clone(),
+            blobs: self.blobs.clone(),
+            item,
+            board: None,
+            page_billing: tokio::sync::OnceCell::new(),
+        };
+        let signing = async {
+            let signatures = tokio::try_join!(sign_crawl, sign_bot);
+            (signatures, Instant::now())
+        };
+        // Both operations follow the durable signing reservation. Finish the
+        // lease-fenced write even if KMS fails. Only a verified signature can
+        // reach the archive and publish the final authorization.
+        let ((signatures, signed), preparation) = tokio::join!(signing, audit.begin(&record));
+        let (signature, bot) = signatures?;
+        let preparation = preparation.map_err(|_| unavailable("authorization_audit"))?;
+        let prepared = Instant::now();
         let mut headers = vec![
             ("signature-input".into(), record.signature_input.clone()),
             (
@@ -326,16 +340,9 @@ impl Broker {
         }
 
         let verified = Instant::now();
-        ExecutionRequestAudit {
-            jobs: self.jobs.clone(),
-            blobs: self.blobs.clone(),
-            item,
-            board: None,
-            page_billing: tokio::sync::OnceCell::new(),
-        }
-        .authorize(record)
-        .await
-        .map_err(|_| unavailable("authorization_audit"))?;
+        audit.archive(record, preparation)
+            .await
+            .map_err(|_| unavailable("authorization_audit"))?;
         let audited = Instant::now();
         tracing::info!(
             %crawl_id,
@@ -344,7 +351,8 @@ impl Broker {
             request_parse_us = parsed.duration_since(started).as_micros() as u64,
             billing_reservation_us = reserved.duration_since(parsed).as_micros() as u64,
             kms_us = signed.duration_since(reserved).as_micros() as u64,
-            verification_us = verified.duration_since(signed).as_micros() as u64,
+            signing_and_fence_us = prepared.duration_since(reserved).as_micros() as u64,
+            verification_us = verified.duration_since(prepared).as_micros() as u64,
             audit_us = audited.duration_since(verified).as_micros() as u64,
             "regional signing latency"
         );
@@ -571,6 +579,7 @@ mod tests {
             key: Ed25519Signer,
             bases: StdMutex<Vec<Vec<u8>>>,
             calls: AtomicUsize,
+            fail: AtomicBool,
         }
         #[async_trait::async_trait]
         impl RequestSigner for Signer {
@@ -585,6 +594,9 @@ mod tests {
             }
             async fn sign(&self, bytes: Vec<u8>) -> Result<Vec<u8>, CrawlError> {
                 self.calls.fetch_add(1, Ordering::SeqCst);
+                if self.fail.load(Ordering::SeqCst) {
+                    return Err(CrawlError::fetch("fixture signer unavailable"));
+                }
                 self.bases.lock().unwrap().push(bytes.clone());
                 self.key.sign(bytes).await
             }
@@ -726,6 +738,7 @@ mod tests {
             .unwrap(),
             bases: StdMutex::new(Vec::new()),
             calls: AtomicUsize::new(0),
+            fail: AtomicBool::new(false),
         });
         let blobs = Arc::new(Blobs::default());
         let broker = Broker {
@@ -906,6 +919,12 @@ mod tests {
             before,
             "stale token rejected before KMS"
         );
+        signer.fail.store(true, Ordering::SeqCst);
+        assert!(matches!(broker.handle(wire(bytes, &second)).await, Err(503)));
+        assert_eq!(blobs.records.lock().unwrap().len(), 1);
+        signer.fail.store(false, Ordering::SeqCst);
+        context.prepare(request.clone()).await.unwrap();
+        let bytes = last_crawl_base();
         blobs.fail.store(true, Ordering::SeqCst);
         assert!(
             broker.handle(wire(bytes, &second)).await.is_err(),

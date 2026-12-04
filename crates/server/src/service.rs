@@ -3451,13 +3451,37 @@ impl crawl4rs_core::request_signing::RequestAudit for ExecutionRequestAudit {
         &self,
         record: crawl4rs_core::request_signing::RequestAuthorization,
     ) -> Result<(), crawl4rs_core::CrawlError> {
+        let prepared = self.begin(&record).await?;
+        self.archive(record, prepared).await
+    }
+}
+
+pub(crate) struct AuditPreparation {
+    private: bool,
+    elapsed: Duration,
+}
+
+impl ExecutionRequestAudit {
+    pub(crate) async fn begin(
+        &self,
+        record: &crawl4rs_core::request_signing::RequestAuthorization,
+    ) -> Result<AuditPreparation, crawl4rs_core::CrawlError> {
         let started = Instant::now();
         let private = crawl4rs_control::with_item_lease(
             self.item.clone(),
-            self.jobs.begin_request_audit(&self.item.crawl_id, &record),
+            self.jobs.begin_request_audit(&self.item.crawl_id, record),
         )
         .await
         .map_err(|error| crawl4rs_core::CrawlError::fetch(error.to_string()))?;
+        Ok(AuditPreparation { private, elapsed: started.elapsed() })
+    }
+
+    pub(crate) async fn archive(
+        &self,
+        record: crawl4rs_core::request_signing::RequestAuthorization,
+        preparation: AuditPreparation,
+    ) -> Result<(), crawl4rs_core::CrawlError> {
+        let AuditPreparation { private, elapsed } = preparation;
         let fenced = Instant::now();
         let key = format!(
             "request-audit-v1/records/{:012}/{}.json",
@@ -3508,7 +3532,7 @@ impl crawl4rs_core::request_signing::RequestAudit for ExecutionRequestAudit {
             crawl_id = %self.item.crawl_id,
             item_id = %self.item.id,
             event = "request_audit_latency",
-            preparation_fence_us = fenced.duration_since(started).as_micros() as u64,
+            preparation_fence_us = elapsed.as_micros() as u64,
             archive_us = archived.duration_since(fenced).as_micros() as u64,
             commit_us = archived.elapsed().as_micros() as u64,
             "request audit latency"
