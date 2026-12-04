@@ -366,15 +366,26 @@ impl JobStore for TikvStore {
             .ok_or_else(|| ControlError::msg("billing requires lease"))?;
         let record = record.clone();
         state_txn!(self, txn, false, {
-            let lease = check_item_lease(&mut txn, &item).await?;
-            let row = get_row(&mut txn, &item.crawl_id)
-                .await?
-                .ok_or_else(|| ControlError::msg("missing billing crawl"))?;
+            let lease_key = Key::from(lease_key(item.shard, &item.id));
+            let row_key = Key::from(format!("c4/c/{}", item.crawl_id));
+            let mut values: HashMap<Key, Vec<u8>> = txn
+                .batch_get_for_update([lease_key.clone(), row_key.clone()])
+                .await
+                .map_err(txn_read_error)?
+                .into_iter()
+                .map(|pair| (pair.key().clone(), pair.value().clone()))
+                .collect();
+            let lease = decode_current_lease(values.remove(&lease_key), &item)?;
+            let row: CrawlRow = serde_json::from_slice(
+                &values.remove(&row_key)
+                    .ok_or_else(|| ControlError::msg("missing billing crawl"))?,
+            )
+            .map_err(|_| ControlError::msg("invalid billing crawl"))?;
             match (billing_budget(&row.payload_json)?, &record.billing) {
                 (None, None) => Ok(()), // v1 is identity evidence only; never payable.
                 (Some(budget), Some(auth)) => {
-                    if budget.credit_contract.is_some() {
-                        require_running_credit_crawl(&mut txn, &item.crawl_id).await?;
+                    if budget.credit_contract.is_some() && row.status != "running" {
+                        return Err(ControlError::msg("credit execution is terminal"));
                     }
                     let id = logical_page_id(&lease.item);
                     let raw = txn_get(&mut txn, &billing_page_key(&item.crawl_id, &id))
