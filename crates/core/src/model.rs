@@ -345,6 +345,8 @@ pub struct FetchedPage {
 
 pub const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_PDF_BODY_BYTES: usize = 12 * 1024 * 1024;
+/// Maximum size of a single object read or written through Core's blob stores.
+pub const MAX_STORED_OBJECT_BYTES: usize = 64 * 1024 * 1024;
 
 impl FetchedPage {
     pub fn header(&self, name: &str) -> Option<&str> {

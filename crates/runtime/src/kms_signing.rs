@@ -294,7 +294,10 @@ async fn send_kms_sign(
             if request.timeout.is_zero() {
                 return Err(error);
             }
-            tracing::info!(reason = error.failure_code().as_str(), "retrying KMS signing transport");
+            tracing::info!(
+                reason = error.failure_code().as_str(),
+                "retrying KMS signing transport"
+            );
             transport.fetch(request).await
         }
         outcome => outcome,
@@ -329,11 +332,18 @@ impl RequestSigner for KmsSigner {
         let response = send_kms_sign(self.transport.as_ref(), request)
             .await
             .map_err(|error| {
-                tracing::warn!(reason = error.failure_code().as_str(), "KMS signing transport failed");
+                tracing::warn!(
+                    reason = error.failure_code().as_str(),
+                    "KMS signing transport failed"
+                );
                 failure("KMS signing unavailable")
             })?;
         if response.status != 200 || response.truncated || response.body.len() > 16384 {
-            tracing::warn!(status = response.status, truncated = response.truncated, "KMS signing rejected response");
+            tracing::warn!(
+                status = response.status,
+                truncated = response.truncated,
+                "KMS signing rejected response"
+            );
             return Err(failure("KMS signing rejected request"));
         }
         let arn = self.settings.arn.clone();
@@ -360,15 +370,23 @@ mod tests {
     async fn kms_sign_retries_only_transient_transport_failures_once() {
         #[derive(Default)]
         struct Transport {
-            responses: Mutex<std::collections::VecDeque<Result<crawl4rs_core::FetchedPage, CrawlError>>>,
+            responses:
+                Mutex<std::collections::VecDeque<Result<crawl4rs_core::FetchedPage, CrawlError>>>,
             requests: Mutex<Vec<FetchRequest>>,
         }
 
         #[async_trait]
         impl Fetcher for Transport {
-            async fn fetch(&self, request: FetchRequest) -> Result<crawl4rs_core::FetchedPage, CrawlError> {
+            async fn fetch(
+                &self,
+                request: FetchRequest,
+            ) -> Result<crawl4rs_core::FetchedPage, CrawlError> {
                 self.requests.lock().await.push(request);
-                self.responses.lock().await.pop_front().expect("unexpected KMS call")
+                self.responses
+                    .lock()
+                    .await
+                    .pop_front()
+                    .expect("unexpected KMS call")
             }
         }
 
@@ -380,7 +398,11 @@ mod tests {
         };
         for terminal in [false, true] {
             let transient = || CrawlError::Io(io::ErrorKind::ConnectionReset.into());
-            let first = if terminal { failure("fixture") } else { transient() };
+            let first = if terminal {
+                failure("fixture")
+            } else {
+                transient()
+            };
             let transport = Transport {
                 responses: Mutex::new([Err(first), Err(transient())].into()),
                 ..Default::default()
@@ -388,17 +410,27 @@ mod tests {
             assert!(send_kms_sign(&transport, request.clone()).await.is_err());
             let requests = transport.requests.lock().await;
             assert_eq!(requests.len(), if terminal { 1 } else { 2 });
-            assert!(requests.iter().all(|call| call.body == request.body && call.timeout <= request.timeout));
+            assert!(
+                requests
+                    .iter()
+                    .all(|call| call.body == request.body && call.timeout <= request.timeout)
+            );
         }
 
         let transport = Transport {
-            responses: Mutex::new([Ok(crawl4rs_core::FetchedPage {
-                status: 503,
-                ..Default::default()
-            })].into()),
+            responses: Mutex::new(
+                [Ok(crawl4rs_core::FetchedPage {
+                    status: 503,
+                    ..Default::default()
+                })]
+                .into(),
+            ),
             ..Default::default()
         };
-        assert_eq!(send_kms_sign(&transport, request).await.unwrap().status, 503);
+        assert_eq!(
+            send_kms_sign(&transport, request).await.unwrap().status,
+            503
+        );
         assert_eq!(transport.requests.lock().await.len(), 1);
     }
 

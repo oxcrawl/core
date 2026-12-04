@@ -1101,6 +1101,62 @@ mod tests {
     }
 
     #[test]
+    fn multiplexed_responses_survive_every_two_read_split() {
+        let url = url::Url::parse("https://example.test/page").unwrap();
+        let mut encoder = Encoder::new();
+        let first = encoder.encode([
+            (b":status".as_slice(), b"200".as_slice()),
+            (b"content-type".as_slice(), b"text/plain".as_slice()),
+        ]);
+        let second = encoder.encode([(b":status".as_slice(), b"201".as_slice())]);
+        let (head, continuation) = first.split_at(first.len() / 2);
+        let response = [
+            frame(0x1, 0, 1, head),
+            frame(0x9, END_HEADERS, 1, continuation),
+            frame(0x1, END_HEADERS, 3, &second),
+            frame(0x0, 0, 1, b"he"),
+            frame(0x0, END_STREAM, 3, b"two"),
+            frame(0x0, END_STREAM, 1, b"llo"),
+        ]
+        .concat();
+
+        for split in 0..=response.len() {
+            let mut machine = H2Machine::new();
+            machine.request_bytes(&url, "ua", &[], None);
+            machine.request_bytes(&url, "ua", &[], None);
+            let (first, second) = response.split_at(split);
+            machine.push(first);
+            let mut done = machine.drain_finished();
+            machine.push(second);
+            done.extend(machine.drain_finished());
+            done.sort_by_key(|stream| stream.id);
+            assert_eq!(done.len(), 2, "split at {split}");
+            for (stream, id, status, body) in [
+                (&done[0], 1, 200, b"hello".as_slice()),
+                (&done[1], 3, 201, b"two".as_slice()),
+            ] {
+                assert_eq!(
+                    (stream.id, stream.status, stream.body.as_slice()),
+                    (id, status, body),
+                    "split at {split}"
+                );
+                assert!(
+                    stream.error.is_none() && !stream.truncated,
+                    "split at {split}"
+                );
+            }
+            assert_eq!(
+                done[0].headers,
+                vec![("content-type".into(), "text/plain".into())]
+            );
+            assert!(
+                machine.fatal().is_none() && machine.can_reuse(),
+                "split at {split}"
+            );
+        }
+    }
+
+    #[test]
     fn excessive_or_terminal_informational_responses_only_reset_the_affected_stream() {
         let url = url::Url::parse("https://example.com/a").unwrap();
         let mut machine = H2Machine::new();

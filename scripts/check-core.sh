@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Contributor checks shared with GitHub CI. These use local or injected fixtures.
+set -euo pipefail
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+
+if (( $# > 1 )); then
+  printf 'Usage: bash scripts/check-core.sh [baseline-ref]\n' >&2
+  exit 2
+fi
+baseline=$(git rev-parse --verify --end-of-options "${1:-HEAD}^{commit}")
+
+printf '\nChecking production I/O and dependencies\n'
+python3 scripts/test-io-contract.py
+python3 scripts/check-io-contract.py --strict --baseline-ref "$baseline"
+python3 scripts/test-production-deps.py
+python3 scripts/check-production-deps.py
+python3 scripts/test-container-fixtures.py
+python3 scripts/test-rust-test-selection.py
+python3 scripts/test-native-bundle.py
+python3 scripts/test-native-abi.py
+
+printf '\nChecking formatting and linting\n'
+cargo fmt --all -- --check
+cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
+cargo clippy --locked -p crawl4rs-control --no-default-features --all-targets -- -D warnings
+for features in tikv s3 local postgres-test-fixtures; do
+  cargo clippy --locked -p crawl4rs-control --no-default-features --all-targets --features "$features" -- -D warnings
+done
+
+printf '\nChecking API documentation\n'
+RUSTDOCFLAGS="${RUSTDOCFLAGS:+$RUSTDOCFLAGS }-D warnings" cargo doc --workspace --locked --no-deps
+cargo test --workspace --locked --doc
+
+printf '\nTesting with local or injected fixtures\n'
+cargo test --locked --lib \
+  -p crawl4rs-billing -p crawl4rs-core -p crawl4rs-extract -p crawl4rs-html -p crawl4rs-schedule -p crawl4rs-simd
+cargo test --locked -p crawl4rs-wire --lib
+python3 scripts/run-selected-rust-tests.py -p crawl4rs-fetch-uring --lib http1::tests:: h2::tests::
+python3 scripts/run-selected-rust-tests.py -p crawl4rs-control --lib \
+  frontier::tests:: tikv::tests:: tikv::projections::tests:: tikv::public_archive::tests:: s3::tests:: local_postgres::tests::
+python3 scripts/run-selected-rust-tests.py -p crawl4rs-server --lib \
+  departure_board::tests:: lane_wake::tests:: service::discovery::tests:: service::fenced_write::tests:: service::page_bodies::tests:: \
+  service::page_list::tests:: service::result_wait::tests:: service::trial::tests:: internal::response_tests::
+cargo test --locked -p crawl4rs --test batch_stream --test adaptive
+cargo test --locked -p crawl4rs-cli --test startup

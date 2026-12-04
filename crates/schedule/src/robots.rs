@@ -901,16 +901,7 @@ impl RobotsCache {
         // publisher cooldown responses retain their existing acquisition path.
         if let Some(shared) = shared
             && hop == 0
-            && (200..300).contains(&page.status)
-            && page.header("retry-after").is_none()
-            && !page.header("cache-control").is_some_and(|value| {
-                value.split(',').any(|directive| {
-                    let name = directive.split('=').next().unwrap_or_default().trim();
-                    ["private", "no-store", "no-cache"]
-                        .iter()
-                        .any(|excluded| name.eq_ignore_ascii_case(excluded))
-                })
-            })
+            && shared::allows_shared_response(&page)
         {
             shared.put(key, &self.ua, approved, verified).await;
         }
@@ -1895,7 +1886,7 @@ mod tests {
         );
         let calls = Arc::new(AtomicUsize::new(0));
         let replica = |ua: &str, endpoint: &str, unsigned| {
-            RobotsCache::new(
+            let mut cache = RobotsCache::new(
                 Arc::new(Fake {
                     calls: calls.clone(),
                     status: 200,
@@ -1904,7 +1895,10 @@ mod tests {
                 ua,
             )
             .with_shared_public_cache(endpoint, &namespace, unsigned)
-            .unwrap()
+            .unwrap();
+            // Check policy sharing independently of the CI or LAN scheduling latency.
+            cache.shared.as_mut().unwrap().allow_fixture_latency();
+            cache
         };
         let writer = replica("oxcrawl/1", &url, false);
         let reader = replica("oxcrawl/1", &url, false);

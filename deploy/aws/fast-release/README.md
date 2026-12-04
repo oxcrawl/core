@@ -31,9 +31,33 @@ Before switching workflows, run `bash scripts/check-core-runner.sh` and
 `bash scripts/trace-worker-ingress-io.sh` from a Core checkout as the guest
 runner account. For a GitHub smoke test, run a same-repository PR and dispatch
 a Bookworm build from `main` after the workflow lands. The Bookworm build
-uploads a trial artifact to GitHub. For normal Trixie builds, a GitHub-hosted
-publisher verifies the commit and binary digest before uploading to versioned
-S3. The existing GitHub-hosted staging job then uses that S3 version.
+uploads a trial artifact to GitHub. The build artifact includes the executable,
+the builder's `Cargo.lock`, `production-licenses.json` generated from the
+builder's resolved Cargo tree with package sources, and `build-info.txt` with
+the base image tag and immutable `base_image_ref` for `linux/amd64`, build image
+ID, Debian codename, glibc version, Rust compiler details, and incremental build
+mode. The build uses the exact base image reference recorded there. To reuse
+that base, pass `base_image_ref` as Dockerfile build argument `CORE_BUILD_IMAGE`.
+`SHA256SUMS` covers these files and the source commit record. The glibc version
+describes the builder environment. `required_glibc` records the highest required
+glibc version from the executable's ELF version requirements. Builds fail if
+that version exceeds the recorded builder baseline. Staging also runs the
+executable's runtime probes.
+
+After downloading a bundle, run the same verification as the publisher from a
+Core checkout. Use the full commit SHA from the trusted workflow run record.
+
+```bash
+python3 scripts/native-bundle.py verify /path/to/core-native "$EXPECTED_COMMIT"
+```
+
+The command prints the executable's SHA-256 digest on success. It also checks
+that the recorded commit matches the expected commit and that all five
+checksums match the bundle files.
+
+For normal Trixie builds, a GitHub-hosted publisher verifies the bundle before
+uploading the binary to versioned S3. The existing GitHub-hosted staging job
+then uses that S3 version.
 
 ## Tokyo builder
 

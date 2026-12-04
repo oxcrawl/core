@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       runtime_abi:
-        description: Oldest glibc supported by the executable
+        description: Debian release used to build the executable
         type: choice
         options:
           - trixie
@@ -20,7 +20,7 @@ permissions:
 
 jobs:
   build:
-    if: github.ref == 'refs/heads/main'
+    if: github.event.repository.private == true && github.ref == 'refs/heads/main'
     runs-on: [self-hosted, linux, x64, core-linux-x64]
     timeout-minutes: 45
     outputs:
@@ -67,16 +67,36 @@ jobs:
             grep -Fq 'RUSTC_WRAPPER= CARGO_INCREMENTAL=1 cargo build --release' "$dockerfile"
             grep -Fq 'id=crawl4rs-cargo-incremental-trial,' "$dockerfile"
           fi
-          podman build --layers --format docker --target build -f "$dockerfile" \
-            --build-arg "CORE_BUILD_IMAGE=docker.io/library/rust:$RUST_CHANNEL-$RUNTIME_ABI" -t "$builder" .
-          podman run --rm --network none --entrypoint cat "$builder" /out/oxcrawl-worker > "$bundle/oxcrawl-worker"
+          base_repository=docker.io/library/rust
+          base_image="$base_repository:$RUST_CHANNEL-$RUNTIME_ABI"
+          base_id=$(podman pull --policy missing --platform linux/amd64 --quiet "$base_image")
+          base_details=$(podman image inspect --format '{{.Digest}} {{.Os}}/{{.Architecture}}' "$base_id")
+          read -r base_digest base_platform <<< "$base_details"
+          [[ $base_digest =~ ^sha256:[0-9a-f]{64}$ && $base_platform == linux/amd64 ]]
+          base_ref="$base_repository@$base_digest"
+          podman build --pull=never --layers --format docker --target build -f "$dockerfile" \
+            --build-arg "CORE_BUILD_IMAGE=$base_ref" -t "$builder" .
+          builder_id=$(podman image inspect --format '{{.Id}}' "$builder")
+          [[ ${builder_id#sha256:} =~ ^[0-9a-f]{64}$ ]]
+          podman run --rm --network none --entrypoint tar "$builder" \
+            -cC /out oxcrawl-worker Cargo.lock production-dependencies.tsv build-info.txt | tar -xC "$bundle"
+          cmp Cargo.lock "$bundle/Cargo.lock"
+          grep -Fx "builder_os: $RUNTIME_ABI" "$bundle/build-info.txt"
+          grep -Fx "release: $RUST_CHANNEL" "$bundle/build-info.txt"
+          grep -Fx 'host: x86_64-unknown-linux-gnu' "$bundle/build-info.txt"
+          printf 'base_image: %s\nbase_image_ref: %s\nbuilder_image_id: sha256:%s\nincremental_trial: %s\n' \
+            "$base_image" "$base_ref" "${builder_id#sha256:}" "$INCREMENTAL_TRIAL" >> "$bundle/build-info.txt"
+          python3 scripts/check-production-deps.py --license-inventory \
+            --tree-file "$bundle/production-dependencies.tsv" --tree-root /src > "$bundle/production-licenses.json"
+          rm -- "$bundle/production-dependencies.tsv"
           chmod 0755 "$bundle/oxcrawl-worker"
+          python3 scripts/check-native-abi.py "$bundle/oxcrawl-worker" "$bundle/build-info.txt" \
+            | tee -a "$bundle/build-info.txt"
           "$bundle/oxcrawl-worker" --help >/dev/null
           readelf -W -d "$bundle/oxcrawl-worker" | grep NEEDED
           bash scripts/trace-worker-ingress-io.sh "$bundle/oxcrawl-worker"
-          cd "$bundle"
-          printf '%s\n' "$GITHUB_SHA" > commit
-          sha256sum oxcrawl-worker > SHA256SUMS
+          printf '%s\n' "$GITHUB_SHA" > "$bundle/commit"
+          python3 scripts/native-bundle.py write "$bundle" "$GITHUB_SHA"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         id: bundle
@@ -86,20 +106,34 @@ jobs:
           if-no-files-found: error
 
   publish:
-    if: github.ref == 'refs/heads/main' && inputs.runtime_abi == 'trixie' && !inputs.incremental_trial
+    if: github.event.repository.private == true && github.ref == 'refs/heads/main' && inputs.runtime_abi == 'trixie' && !inputs.incremental_trial
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
+      contents: read
       id-token: write
     outputs:
       digest: ${{ steps.publish.outputs.digest }}
       version: ${{ steps.publish.outputs.version }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.build.outputs.artifact-id }}
           path: ${{ runner.temp }}/core-native
+
+      - name: Verify the native bundle
+        id: verify
+        shell: bash
+        run: |
+          set -euo pipefail
+          digest=$(python3 scripts/native-bundle.py verify "$RUNNER_TEMP/core-native" "$GITHUB_SHA")
+          printf 'digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
 
       - uses: aws-actions/configure-aws-credentials@61cd5800c18cd650d23785df9484e8ff76655acf # v6
         with:
@@ -110,26 +144,24 @@ jobs:
       - name: Publish the shared binary to versioned S3 storage
         id: publish
         shell: bash
+        env:
+          DIGEST: ${{ steps.verify.outputs.digest }}
         run: |
           set -euo pipefail
           bundle="$RUNNER_TEMP/core-native"
-          [[ "$(cat "$bundle/commit")" == "$GITHUB_SHA" ]]
-          read -r digest file < "$bundle/SHA256SUMS"
-          [[ $digest =~ ^[0-9a-f]{64}$ && $file == oxcrawl-worker ]]
-          actual_digest=$(sha256sum "$bundle/oxcrawl-worker")
-          [[ ${actual_digest%% *} == "$digest" ]]
+          [[ $DIGEST =~ ^[0-9a-f]{64}$ ]]
           bucket=oxcrawl-native-release-723743794130-tokyo
-          key="core/$GITHUB_SHA/$digest"
+          key="core/$GITHUB_SHA/$DIGEST"
           version=$(aws s3api put-object --bucket "$bucket" --key "$key" --body "$bundle/oxcrawl-worker" \
             --server-side-encryption AES256 --query VersionId --output text)
           [[ $version =~ ^[A-Za-z0-9._+/-]{1,256}$ && $version != None && $version != null ]]
           python3 -c 'import json,sys; print(json.dumps(dict(zip(("commit","artifact","version_id"),sys.argv[1:]))))' \
             "$GITHUB_SHA" "s3://$bucket/$key" "$version" > "$bundle/artifact.json"
           cat "$bundle/artifact.json" >> "$GITHUB_STEP_SUMMARY"
-          printf 'digest=%s\nversion=%s\n' "$digest" "$version" >> "$GITHUB_OUTPUT"
+          printf 'digest=%s\nversion=%s\n' "$DIGEST" "$version" >> "$GITHUB_OUTPUT"
 
   stage:
-    if: github.ref == 'refs/heads/main' && inputs.runtime_abi == 'trixie' && !inputs.incremental_trial
+    if: github.event.repository.private == true && github.ref == 'refs/heads/main' && inputs.runtime_abi == 'trixie' && !inputs.incremental_trial
     needs: publish
     environment: native-core-stage
     runs-on: ubuntu-24.04
@@ -140,7 +172,7 @@ jobs:
       DIGEST: ${{ needs.publish.outputs.digest }}
       VERSION: ${{ needs.publish.outputs.version }}
     steps:
-      - uses: aws-actions/configure-aws-credentials@v6
+      - uses: aws-actions/configure-aws-credentials@61cd5800c18cd650d23785df9484e8ff76655acf # v6
         with:
           role-to-assume: arn:aws:iam::723743794130:role/oxcrawl-core-native-stage
           aws-region: ap-northeast-1

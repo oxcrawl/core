@@ -7,6 +7,91 @@ use crawl4rs_control::{
 };
 use std::collections::HashSet;
 
+#[tokio::test]
+#[ignore = "requires isolated local TiKV; uses OXCRAWL_TEST_TIKV_PD"]
+async fn event_cursor_reaches_rows_past_the_first_scan_window() {
+    let pd = std::env::var("OXCRAWL_TEST_TIKV_PD").expect("isolated PD endpoint");
+    assert!(pd.starts_with("127.0.0.1:"));
+    let store = TikvStore::connect(&pd).await.unwrap();
+    let client = tikv_client::TransactionClient::new(vec![pd]).await.unwrap();
+    let crawl_id = format!("event-cursor-{}", uuid::Uuid::new_v4());
+    store
+        .insert(&CrawlHeader {
+            id: crawl_id.clone(),
+            tenant: "cursor-fixture".into(),
+            status: "done".into(),
+            idempotency_key: None,
+            webhook_url: None,
+            webhook_result: None,
+            payload_json: "{}".into(),
+            created_at: 0,
+        })
+        .await
+        .unwrap();
+
+    let mut txn = client.begin_optimistic().await.unwrap();
+    let event_key = |seq: i64| format!("c4/e/{crawl_id}/{seq:020}");
+    for seq in 1..=10_000 {
+        txn.put(event_key(seq), br#"{"kind":"page"}"#.to_vec())
+            .await
+            .unwrap();
+    }
+    txn.put(
+        event_key(10_001),
+        br#"{"kind":"request_authorizing","expires_at":1}"#.to_vec(),
+    )
+    .await
+    .unwrap();
+    txn.put(event_key(10_002), br#"{"kind":"done"}"#.to_vec())
+        .await
+        .unwrap();
+    txn.put(event_key(i64::MAX), br#"{"kind":"done"}"#.to_vec())
+        .await
+        .unwrap();
+    txn.put(format!("c4/p/{crawl_id}/{:020}", i64::MAX), b"{}".to_vec())
+        .await
+        .unwrap();
+    txn.commit().await.unwrap();
+
+    let first = store.events_after(&crawl_id, i64::MIN).await.unwrap();
+    assert_eq!(first.len(), 10_000);
+    assert_eq!(first[0].seq, 1);
+    let after = first.last().unwrap().seq;
+    let hidden = store.event_window(&crawl_id, after, 1).await.unwrap();
+    assert!(hidden.events.is_empty());
+    let cursor = hidden
+        .next_after
+        .expect("the scan crossed an expired event");
+    assert_eq!(cursor, 10_001);
+    let visible = store.event_window(&crawl_id, cursor, 1).await.unwrap();
+    assert_eq!(visible.events[0].seq, 10_002);
+    let remaining = store.events_after(&crawl_id, after).await.unwrap();
+    assert_eq!(
+        remaining.iter().map(|event| event.seq).collect::<Vec<_>>(),
+        [10_002, i64::MAX],
+    );
+    assert!(remaining.iter().all(|event| event.kind == "done"));
+    assert!(
+        store
+            .events_after(&crawl_id, i64::MAX)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        store.list_pages(&crawl_id, i64::MAX - 1, 1).await.unwrap()[0].seq,
+        i64::MAX
+    );
+    assert!(
+        store
+            .list_pages(&crawl_id, i64::MAX, 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    store.delete_crawl(&crawl_id).await.unwrap();
+}
+
 // Configure the refill rate before the selected test process starts. Setting
 // process environment from a running harness can race native libraries.
 fn run_with_rate(test_name: &str, rps: &str) -> bool {
@@ -765,7 +850,7 @@ async fn crashed_worker_lease_is_recovered_past_live_leases() {
         .enqueue_many(items[..40].to_vec())
         .await
         .unwrap();
-    let live = live_worker.pull_enqueued(&shards, "browser", 40).await.unwrap().items;
+    let live = live_worker.pull_enqueued(None, &shards, "browser", 40).await.unwrap().items;
     assert_eq!(live.len(), 40);
     crashed_worker
         .enqueue_many(items[40..].to_vec())
@@ -798,7 +883,7 @@ async fn crashed_worker_lease_is_recovered_past_live_leases() {
 
     let replacement = TikvStore::connect(&pd).await.unwrap();
     assert!(
-        replacement.pull_enqueued(&shards, "browser", 1).await.unwrap().items.is_empty(),
+        replacement.pull_enqueued(None, &shards, "browser", 1).await.unwrap().items.is_empty(),
         "enqueue notifications do not process expired leases"
     );
     assert!(
@@ -1283,6 +1368,8 @@ async fn publisher_billing_survives_handoff_and_fences_completion() {
     );
     assert!(store.handoff(&first, handoff.clone()).await.unwrap());
     assert!(store.item_finished(&crawl, &first.id).await.unwrap());
+    assert!(store.handoff(&first, handoff.clone()).await.unwrap());
+    let committed_browser_id = handoff.id.clone();
     handoff.id = uuid::Uuid::new_v4().to_string();
     assert!(store.handoff(&first, handoff).await.unwrap());
     let browser = store
@@ -1290,6 +1377,7 @@ async fn publisher_billing_survives_handoff_and_fences_completion() {
         .await
         .unwrap()
         .remove(0);
+    assert_eq!(browser.id, committed_browser_id);
     assert!(
         store
             .pull(&[item.shard], "browser", 1)
@@ -1548,7 +1636,7 @@ async fn regional_wire_budget_shares_burst_cooldown_and_fences_stale_workers() {
 #[tokio::test]
 #[ignore = "requires isolated local TiKV; uses OXCRAWL_TEST_TIKV_PD"]
 async fn atomic_admission_and_publication_survive_replica_replacement() {
-    use crawl4rs_control::{ClusterContract, PageUsage, with_item_lease};
+    use crawl4rs_control::{ClusterContract, ControlError, PageUsage, with_item_lease};
     let pd = std::env::var("OXCRAWL_TEST_TIKV_PD").expect("isolated PD endpoint");
     assert!(pd.starts_with("127.0.0.1:"));
     let contract = ClusterContract::new("ap-northeast-1".into(), 256).unwrap();
@@ -1760,6 +1848,30 @@ async fn atomic_admission_and_publication_survive_replica_replacement() {
         .remove(0);
     assert_eq!(pending.id, child.id);
     second.set_status(winner, "cancelled").await.unwrap();
+    let browser = FrontierItem {
+        id: uuid::Uuid::new_v4().to_string(),
+        logical_page_id: pending.id.clone(),
+        lane: "browser".into(),
+        ..pending.clone()
+    };
+    let before_rejection = second.wake_epoch("browser").await.unwrap();
+    assert!(matches!(
+        second.handoff(&pending, browser.clone()).await,
+        Err(ControlError::CrawlTerminal)
+    ));
+    assert_eq!(
+        second.wake_epoch("browser").await.unwrap(),
+        before_rejection
+    );
+    assert!(!second.item_finished(winner, &pending.id).await.unwrap());
+    let mut txn = client.begin_optimistic().await.unwrap();
+    assert!(
+        txn.get(format!("c4/x/{winner}/{}", browser.id))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    txn.rollback().await.unwrap();
     assert!(
         with_item_lease(
             pending.clone(),
@@ -1789,6 +1901,60 @@ async fn atomic_admission_and_publication_survive_replica_replacement() {
         "cancelled"
     );
     assert_eq!(second.list_pages(winner, 0, 2).await.unwrap().len(), 1);
+
+    // A committed browser handoff remains replayable if the crawl is cancelled before the retry.
+    let replay_header = CrawlHeader {
+        id: loser.clone(),
+        idempotency_key: None,
+        ..other_header
+    };
+    let handoff_host = format!("handoff-{host}");
+    let seed = FrontierItem {
+        id: uuid::Uuid::new_v4().to_string(),
+        crawl_id: replay_header.id.clone(),
+        shard: partition_of(&handoff_host),
+        url: format!("https://{handoff_host}/"),
+        host: handoff_host,
+        ..other_item
+    };
+    second
+        .admit_queued(&replay_header, 1, std::slice::from_ref(&seed))
+        .await
+        .unwrap();
+    let source = second
+        .pull(&[seed.shard], "http", 1)
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(source.id, seed.id);
+    let destination = FrontierItem {
+        id: uuid::Uuid::new_v4().to_string(),
+        lane: "browser".into(),
+        logical_page_id: source.id.clone(),
+        ..source.clone()
+    };
+    // The source may stop immediately after handoff returns, before any separate notification.
+    let browser_epoch = second.wake_epoch("browser").await.unwrap();
+    let http_epoch = second.wake_epoch("http").await.unwrap();
+    assert!(second.handoff(&source, destination.clone()).await.unwrap());
+    let committed_epoch = second.wake_epoch("browser").await.unwrap();
+    assert!(committed_epoch > browser_epoch);
+    assert_eq!(second.wake_epoch("http").await.unwrap(), http_epoch);
+    second
+        .set_status(&source.crawl_id, "cancelled")
+        .await
+        .unwrap();
+    assert!(second.handoff(&source, destination.clone()).await.unwrap());
+    assert_eq!(second.wake_epoch("browser").await.unwrap(), committed_epoch);
+    let mut txn = client.begin_optimistic().await.unwrap();
+    assert!(
+        txn.get(format!("c4/x/{}/{}", destination.crawl_id, destination.id))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    txn.rollback().await.unwrap();
+    second.delete_crawl(&source.crawl_id).await.unwrap();
 
     second.delete_crawl(winner).await.unwrap();
     use crawl4rs_control::UsageLedger;
@@ -1889,13 +2055,65 @@ async fn signing_reservations_share_each_workspaces_budget_only() {
 
 #[tokio::test]
 #[ignore = "requires disposable loopback TiKV; OXCRAWL_TEST_TIKV_PD"]
+async fn expired_heartbeats_cannot_hide_a_replacement_replica() {
+    let pd = std::env::var("OXCRAWL_TEST_TIKV_PD").expect("isolated TiKV fixture");
+    assert!(pd.starts_with("127.0.0.1:"));
+    let store = TikvStore::connect(&pd).await.unwrap();
+    let client = tikv_client::TransactionClient::new(vec![pd]).await.unwrap();
+    let lane = format!("presence-fixture-{}", uuid::Uuid::new_v4());
+    let incumbent = "first";
+    let replacement = "z-replacement";
+    store.heartbeat(incumbent, &lane).await.unwrap();
+    let original = store.claim(incumbent, &lane).await.unwrap();
+    assert_eq!(original.len(), partitions() as usize);
+    store.heartbeat(replacement, &lane).await.unwrap();
+
+    let expired_key = |index: usize| format!("c4/live/{lane}/old-{index:04}");
+    let mut txn = client.begin_optimistic().await.unwrap();
+    for index in 0..1025 {
+        txn.put(expired_key(index), "0".to_owned()).await.unwrap();
+    }
+    txn.commit().await.unwrap();
+
+    // The existing owner keeps its partitions while the first scan compacts
+    // the prefix. A replacement's live key sorts after the expired entries.
+    assert_eq!(store.claim(incumbent, &lane).await.unwrap(), original);
+    let incumbent = store.claim(incumbent, &lane).await.unwrap();
+    let replacement_claims = store.claim(replacement, &lane).await.unwrap();
+    let half = (partitions() as usize).div_ceil(2);
+    assert_eq!(incumbent.len(), half);
+    assert_eq!(replacement_claims.len(), partitions() as usize - half);
+    assert!(
+        replacement_claims
+            .iter()
+            .all(|part| !incumbent.contains(part))
+    );
+
+    let mut txn = client.begin_optimistic().await.unwrap();
+    for index in [0, 1024] {
+        assert!(txn.get(expired_key(index)).await.unwrap().is_none());
+    }
+    txn.commit().await.unwrap();
+    store.leave_lane("first", &lane).await.unwrap();
+    store.leave_lane(replacement, &lane).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires disposable loopback TiKV; OXCRAWL_TEST_TIKV_PD"]
 async fn graceful_lane_exit_releases_only_the_departing_replica() {
     let pd = std::env::var("OXCRAWL_TEST_TIKV_PD").expect("isolated TiKV fixture");
+    assert!(pd.starts_with("127.0.0.1:"));
     let store = TikvStore::connect(&pd).await.unwrap();
     store.heartbeat("departing", "http").await.unwrap();
     store.claim("departing", "http").await.unwrap();
     store.heartbeat("departing", "browser").await.unwrap();
-    assert!(!store.claim("departing", "browser").await.unwrap().is_empty());
+    assert!(
+        !store
+            .claim("departing", "browser")
+            .await
+            .unwrap()
+            .is_empty()
+    );
     store.heartbeat("remaining", "http").await.unwrap();
     store.claim("departing", "http").await.unwrap();
     let remaining = store.claim("remaining", "http").await.unwrap();
@@ -1906,11 +2124,150 @@ async fn graceful_lane_exit_releases_only_the_departing_replica() {
 
     assert!(store.wake_epoch("http").await.unwrap() > epoch);
     assert!(
-        store.owns_partition("remaining", "http", remaining[0]).await.unwrap()
+        store
+            .owns_partition("remaining", "http", remaining[0])
+            .await
+            .unwrap()
     );
     assert_eq!(
         store.claim("remaining", "http").await.unwrap().len(),
         partitions() as usize
     );
-    assert!(store.claim("replacement", "browser").await.unwrap().is_empty());
+    assert!(
+        store
+            .claim("replacement", "browser")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Later tests register a regional contract, which requires no legacy workers.
+    store.leave_lane("remaining", "http").await.unwrap();
+    store.leave_lane("departing", "browser").await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires disposable loopback TiKV; OXCRAWL_TEST_TIKV_PD"]
+async fn claim_refresh_requires_a_current_heartbeat() {
+    let pd = std::env::var("OXCRAWL_TEST_TIKV_PD").expect("isolated TiKV fixture");
+    assert!(pd.starts_with("127.0.0.1:"));
+    let store = TikvStore::connect(&pd).await.unwrap();
+    let client = tikv_client::TransactionClient::new(vec![pd]).await.unwrap();
+    let lane = format!("claim-refresh-{}", uuid::Uuid::new_v4());
+    let replica = "original";
+    assert!(store.claim_live(replica, &lane).await.unwrap().is_empty());
+
+    store.heartbeat(replica, &lane).await.unwrap();
+    let owned = store.claim_live(replica, &lane).await.unwrap();
+    assert_eq!(owned.len(), partitions() as usize);
+
+    let key = format!("c4/live/{lane}/{replica}");
+    let expired = crawl4rs_control::unix_ms().saturating_sub(60_000);
+    let mut txn = client.begin_optimistic().await.unwrap();
+    txn.put(key, expired.to_string().into_bytes())
+        .await
+        .unwrap();
+    txn.commit().await.unwrap();
+    assert!(store.claim_live(replica, &lane).await.unwrap().is_empty());
+
+    store.leave_lane(replica, &lane).await.unwrap();
+    // A queued refresh that runs after leave cannot recreate assignments.
+    assert!(store.claim_live(replica, &lane).await.unwrap().is_empty());
+    store.heartbeat("replacement", &lane).await.unwrap();
+    assert_eq!(
+        store.claim_live("replacement", &lane).await.unwrap().len(),
+        partitions() as usize
+    );
+    store.leave_lane("replacement", &lane).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires disposable loopback TiKV; OXCRAWL_TEST_TIKV_PD"]
+async fn stale_partition_assignment_cannot_issue_delivery_leases() {
+    let pd = std::env::var("OXCRAWL_TEST_TIKV_PD").expect("isolated TiKV fixture");
+    assert!(pd.starts_with("127.0.0.1:"));
+    let store = TikvStore::connect(&pd).await.unwrap();
+    let host = "000-claim-transfer-fixture.invalid";
+    let partition = partition_of(host);
+    let crawl_id = format!("claim-transfer-{}", uuid::Uuid::new_v4());
+    let item = FrontierItem {
+        id: format!("{crawl_id}-item"),
+        crawl_id,
+        tenant: "claim-transfer-fixture".into(),
+        host: host.into(),
+        url: format!("https://{host}/"),
+        shard: partition,
+        lane: "http".into(),
+        logical_page_id: String::new(),
+        page_execution: None,
+        attempt: 0,
+        depth: 0,
+        redelivered: 0,
+        lease_token: String::new(),
+    };
+    store.heartbeat("original", "http").await.unwrap();
+    assert!(
+        store
+            .claim("original", "http")
+            .await
+            .unwrap()
+            .contains(&partition)
+    );
+    store.enqueue(item.clone()).await.unwrap();
+    store.leave_lane("original", "http").await.unwrap();
+    store.heartbeat("replacement", "http").await.unwrap();
+    assert!(
+        store
+            .claim("replacement", "http")
+            .await
+            .unwrap()
+            .contains(&partition)
+    );
+
+    let stale = store
+        .pull_claimed("original", &[partition], "http", 1)
+        .await
+        .unwrap();
+    assert!(stale.items.is_empty());
+    let batch = store
+        .pull_claimed("replacement", &[partition], "http", 1)
+        .await
+        .unwrap();
+    let [delivery] = batch.items.as_slice() else {
+        panic!("replacement must obtain the queued delivery");
+    };
+    assert_eq!(delivery.id, item.id);
+    assert_eq!(delivery.redelivered, 0);
+    assert!(!delivery.lease_token.is_empty());
+    store.ack_item(delivery).await.unwrap();
+    store.leave_lane("replacement", "http").await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires disposable loopback TiKV; OXCRAWL_TEST_TIKV_PD"]
+async fn work_and_handoff_signals_both_advance_a_lane_epoch() {
+    let pd = std::env::var("OXCRAWL_TEST_TIKV_PD").expect("isolated TiKV fixture");
+    assert!(pd.starts_with("127.0.0.1:"));
+    let store = TikvStore::connect(&pd).await.unwrap();
+    let peer = TikvStore::connect(&pd).await.unwrap();
+    let client = tikv_client::TransactionClient::new(vec![pd]).await.unwrap();
+    let lane = format!("wake-fixture-{}", uuid::Uuid::new_v4());
+    let key = format!("c4/wake/{lane}");
+    let future_epoch = crawl4rs_control::unix_ms() + 60_000;
+    let mut txn = client.begin_optimistic().await.unwrap();
+    txn.put(key.clone(), future_epoch.to_string())
+        .await
+        .unwrap();
+    txn.commit().await.unwrap();
+
+    tokio::try_join!(
+        store.leave_lane("departing", &lane),
+        peer.signal_work(&lane),
+    )
+    .unwrap();
+    assert_eq!(store.wake_epoch(&lane).await.unwrap(), future_epoch + 2);
+
+    let mut txn = client.begin_optimistic().await.unwrap();
+    txn.delete(key).await.unwrap();
+    txn.commit().await.unwrap();
 }

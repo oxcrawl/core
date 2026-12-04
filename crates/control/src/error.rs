@@ -8,6 +8,11 @@ pub enum ControlError {
     LeaseSuperseded,
     #[error("signing billing authorization rejected")]
     SigningBillingRejected,
+    #[error("crawl is terminal")]
+    CrawlTerminal,
+    #[cfg(feature = "tikv")]
+    #[error("partition claim expired or superseded")]
+    PartitionClaimLost,
     #[cfg(feature = "tikv")]
     #[error("retryable TiKV transaction conflict")]
     TiKvRetryableConflict,
@@ -45,6 +50,9 @@ impl ControlError {
             Self::LeaseMissing => "lease_missing",
             Self::LeaseSuperseded => "lease_superseded",
             Self::SigningBillingRejected => "signing_billing_rejected",
+            Self::CrawlTerminal => "crawl_terminal",
+            #[cfg(feature = "tikv")]
+            Self::PartitionClaimLost => "partition_claim_lost",
             #[cfg(feature = "tikv")]
             Self::TiKvRetryableConflict => "tikv_conflict",
             #[cfg(feature = "tikv")]

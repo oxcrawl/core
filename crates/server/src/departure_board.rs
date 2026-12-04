@@ -42,6 +42,7 @@ struct Snapshot {
     rows: Vec<Arrival>,
 }
 
+/// A bounded, best-effort display of successful crawls.
 pub struct DepartureBoard {
     tx: mpsc::Sender<Arrival>,
     signatures: Mutex<HashMap<String, SignatureNote>>,
@@ -62,9 +63,12 @@ impl DepartureBoard {
             archive: Mutex::new(None),
         });
         if tokio::runtime::Handle::try_current().is_ok() {
-            let consumer = Arc::clone(&board);
+            let consumer = Arc::downgrade(&board);
             tokio::spawn(async move {
                 while let Some(arrival) = rx.recv().await {
+                    let Some(consumer) = consumer.upgrade() else {
+                        break;
+                    };
                     let mut batch = vec![arrival];
                     while batch.len() < ARCHIVE_BATCH {
                         match rx.try_recv() {
@@ -317,6 +321,15 @@ mod tests {
     use super::*;
 
     const CRAWL_ID: &str = "ap-northeast-1~7c9d9a51-7149-405a-bfa6-cba4e1b2157e";
+
+    #[tokio::test]
+    async fn dropping_the_last_board_handle_releases_an_idle_consumer() {
+        let board = DepartureBoard::start();
+        let reference = Arc::downgrade(&board);
+        tokio::task::yield_now().await;
+        drop(board);
+        assert!(reference.upgrade().is_none());
+    }
 
     #[tokio::test]
     async fn public_board_shows_website_and_time_without_the_signature() {

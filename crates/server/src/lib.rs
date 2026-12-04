@@ -2,10 +2,13 @@
 //! claims partitions and runs pages. The public HTTP entry is crawl4rs-gateway.
 //! A finished page is reported through [`PageObserver`]; quotas stay on that gateway.
 
+#![deny(unnameable_types)]
+
 mod audit_anchor;
 mod departure_board;
 mod internal;
 pub use audit_anchor::spawn_audit_anchor;
+pub use departure_board::DepartureBoard;
 mod lane_wake;
 mod native_credentials;
 pub use native_credentials::serve_native_s3_credentials;
@@ -17,14 +20,13 @@ pub use internal::{
     TenantUsage, WorkerState, probe_worker_ingress, router as worker_router, serve, serve_health,
 };
 pub use service::{
-    CrawlService, PageObserver, ProcessRole, WorkerRole, new_replica_id, process_role_from_env,
-    worker_role_from_env,
+    AdmitOutcome, CrawlService, FetchOutcome, PageObserver, ProcessRole, WorkerRole,
+    new_replica_id, process_role_from_env, worker_role_from_env,
 };
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::service::FetchOutcome;
     use async_trait::async_trait;
     use crawl4rs::Crawler;
     use crawl4rs_core::*;
@@ -1274,10 +1276,35 @@ mod tests {
     }
 
     /// Counts lease renewals and acknowledgements on the wrapped frontier.
+    #[derive(Default)]
     struct CountingFrontier {
         inner: crawl4rs_control::MemoryFrontier,
         renewals: AtomicU64,
         acks: AtomicU64,
+        acked: tokio::sync::Notify,
+        stalled_renewal: Option<Arc<tokio::sync::Notify>>,
+        stalled_pull: Option<Arc<tokio::sync::Notify>>,
+        resume_pull: Option<Arc<tokio::sync::Notify>>,
+        stall_after_pull: bool,
+        heartbeats: AtomicU64,
+        stalled_epoch_reads: AtomicU64,
+        epoch_stalled: tokio::sync::Notify,
+        fail_claim: std::sync::atomic::AtomicBool,
+        claims: AtomicU64,
+        claim_rejected: tokio::sync::Notify,
+        pulls: AtomicU64,
+        pulled: tokio::sync::Notify,
+    }
+
+    impl CountingFrontier {
+        async fn pause_pull(&self, started: &tokio::sync::Notify) {
+            started.notify_one();
+            if let Some(resume) = &self.resume_pull {
+                resume.notified().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        }
     }
 
     #[async_trait]
@@ -1294,11 +1321,22 @@ mod tests {
             lane: &str,
             limit: usize,
         ) -> Result<Vec<crawl4rs_control::FrontierItem>, crawl4rs_control::ControlError> {
-            self.inner.pull(partitions, lane, limit).await
+            let pull = self.pulls.fetch_add(1, Ordering::Relaxed);
+            self.pulled.notify_one();
+            let stall = self.stalled_pull.as_deref().filter(|_| pull == 0);
+            if let Some(started) = stall.filter(|_| !self.stall_after_pull) {
+                self.pause_pull(started).await;
+            }
+            let batch = self.inner.pull(partitions, lane, limit).await;
+            if let Some(started) = stall.filter(|_| self.stall_after_pull) {
+                self.pause_pull(started).await;
+            }
+            batch
         }
         async fn ack(&self, id: &str) -> Result<(), crawl4rs_control::ControlError> {
             self.inner.ack(id).await?;
             self.acks.fetch_add(1, Ordering::Relaxed);
+            self.acked.notify_one();
             Ok(())
         }
         async fn renew(
@@ -1306,6 +1344,10 @@ mod tests {
             _item: &crawl4rs_control::FrontierItem,
         ) -> Result<(), crawl4rs_control::ControlError> {
             self.renewals.fetch_add(1, Ordering::Relaxed);
+            if let Some(started) = &self.stalled_renewal {
+                started.notify_one();
+                std::future::pending::<()>().await;
+            }
             Ok(())
         }
         async fn heartbeat(
@@ -1313,6 +1355,7 @@ mod tests {
             replica: &str,
             lane: &str,
         ) -> Result<(), crawl4rs_control::ControlError> {
+            self.heartbeats.fetch_add(1, Ordering::Relaxed);
             self.inner.heartbeat(replica, lane).await
         }
         async fn claim(
@@ -1320,12 +1363,36 @@ mod tests {
             replica: &str,
             lane: &str,
         ) -> Result<Vec<u32>, crawl4rs_control::ControlError> {
+            self.claims.fetch_add(1, Ordering::Relaxed);
+            if self.fail_claim.load(Ordering::Relaxed) {
+                self.claim_rejected.notify_one();
+                return Err(crawl4rs_control::ControlError::msg(
+                    "injected claim failure",
+                ));
+            }
             self.inner.claim(replica, lane).await
         }
         async fn signal_work(&self, lane: &str) -> Result<(), crawl4rs_control::ControlError> {
             self.inner.signal_work(lane).await
         }
+        async fn leave_lane(
+            &self,
+            replica: &str,
+            lane: &str,
+        ) -> Result<(), crawl4rs_control::ControlError> {
+            self.inner.leave_lane(replica, lane).await
+        }
         async fn wake_epoch(&self, lane: &str) -> Result<u64, crawl4rs_control::ControlError> {
+            if self
+                .stalled_epoch_reads
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| {
+                    remaining.checked_sub(1)
+                })
+                .is_ok()
+            {
+                self.epoch_stalled.notify_one();
+                std::future::pending::<()>().await;
+            }
             self.inner.wake_epoch(lane).await
         }
         fn is_distributed(&self) -> bool {
@@ -1444,8 +1511,7 @@ mod tests {
     async fn exhausted_delivery_acks_only_after_terminal_writes_recover() {
         let frontier = Arc::new(CountingFrontier {
             inner: crawl4rs_control::MemoryFrontier::cluster(),
-            renewals: AtomicU64::new(0),
-            acks: AtomicU64::new(0),
+            ..Default::default()
         });
         let (service, hits, jobs, crawl_id, mut item) =
             one_item(Arc::new(EchoFetch), frontier.clone()).await;
@@ -1521,8 +1587,7 @@ mod tests {
     async fn a_long_page_keeps_renewing_its_lease() {
         let frontier = Arc::new(CountingFrontier {
             inner: crawl4rs_control::MemoryFrontier::cluster(),
-            renewals: AtomicU64::new(0),
-            acks: AtomicU64::new(0),
+            ..Default::default()
         });
         let slow = Arc::new(SlowFetch(std::time::Duration::from_millis(400)));
         let (service, _, _, crawl_id, item) = one_item(slow, frontier.clone()).await;
@@ -1533,6 +1598,295 @@ mod tests {
         );
         assert!(frontier.renewals.load(Ordering::Relaxed) >= 2);
         assert_eq!(service.pages(&crawl_id, 0, 10).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn pending_renewal_does_not_block_page_completion() {
+        struct FetchAfterRenewalStarts(Arc<tokio::sync::Notify>);
+
+        #[async_trait]
+        impl Fetcher for FetchAfterRenewalStarts {
+            async fn fetch(&self, request: FetchRequest) -> Result<FetchedPage, CrawlError> {
+                self.0.notified().await;
+                EchoFetch.fetch(request).await
+            }
+        }
+
+        let renewal_started = Arc::new(tokio::sync::Notify::new());
+        let frontier = Arc::new(CountingFrontier {
+            inner: crawl4rs_control::MemoryFrontier::cluster(),
+            stalled_renewal: Some(renewal_started.clone()),
+            ..Default::default()
+        });
+        let fetch = Arc::new(FetchAfterRenewalStarts(renewal_started));
+        let (service, _, _, crawl_id, item) = one_item(fetch, frontier.clone()).await;
+        let tick = std::time::Duration::from_millis(50);
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            service.run_watched(&item, tick, tick),
+        )
+        .await
+        .expect("page completes while renewal is pending");
+        assert_eq!(outcome, Ok(service::DeliveryAck::Required));
+        assert_eq!(frontier.renewals.load(Ordering::Relaxed), 1);
+        assert_eq!(service.pages(&crawl_id, 0, 10).await.unwrap().len(), 1);
+    }
+
+    async fn http_worker_for_frontier(
+        frontier: Arc<dyn crawl4rs_control::Frontier>,
+    ) -> Arc<CrawlService> {
+        let jobs = crawl4rs_control::PostgresJobs::test_fixture().await;
+        Arc::new(CrawlService::new(
+            Arc::new(Crawler::from_pipeline(pipeline())),
+            Arc::new(jobs),
+            Arc::new(service::DelayedBlobs::default()),
+            frontier,
+            WorkerRole::Http,
+            None,
+        ))
+    }
+
+    #[tokio::test]
+    async fn stalled_epoch_reads_allow_pulls_and_shutdown() {
+        use crawl4rs_control::Frontier;
+        use std::time::Duration;
+
+        let frontier = Arc::new(CountingFrontier {
+            inner: crawl4rs_control::MemoryFrontier::cluster(),
+            stalled_epoch_reads: AtomicU64::new(2),
+            ..Default::default()
+        });
+        let service = http_worker_for_frontier(frontier.clone()).await;
+        tokio::time::pause();
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let worker = tokio::spawn(service.drain_frontier("original".into(), shutdown));
+        let deadline = Duration::from_secs(1);
+        tokio::time::timeout(deadline, frontier.epoch_stalled.notified())
+            .await
+            .unwrap();
+        tokio::time::timeout(deadline, frontier.pulled.notified())
+            .await
+            .expect("the initial epoch probe cannot block the first pull");
+
+        frontier.signal_work("http").await.unwrap();
+        tokio::time::timeout(deadline, frontier.epoch_stalled.notified())
+            .await
+            .unwrap();
+        tokio::time::timeout(deadline, frontier.pulled.notified())
+            .await
+            .expect("an idle epoch probe can recover before the poll fallback");
+
+        frontier.stalled_epoch_reads.store(1, Ordering::Relaxed);
+        tokio::time::timeout(deadline, frontier.epoch_stalled.notified())
+            .await
+            .unwrap();
+        stop.send(true).unwrap();
+        tokio::time::timeout(deadline, worker)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            frontier.claim("replacement", "http").await.unwrap().len(),
+            crawl4rs_control::partitions() as usize
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_claim_stops_pulling_until_a_bounded_retry_succeeds() {
+        use crawl4rs_control::{CLAIM_REFRESH_MS, Frontier};
+        use std::time::Duration;
+
+        let frontier = Arc::new(CountingFrontier {
+            inner: crawl4rs_control::MemoryFrontier::cluster(),
+            ..Default::default()
+        });
+        let service = http_worker_for_frontier(frontier.clone()).await;
+        tokio::time::pause();
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let worker = tokio::spawn(service.drain_frontier("fixture".into(), shutdown));
+        let retry = Duration::from_millis(CLAIM_REFRESH_MS);
+        tokio::time::timeout(retry, frontier.pulled.notified())
+            .await
+            .unwrap();
+        assert_eq!(frontier.claims.load(Ordering::Relaxed), 1);
+
+        frontier.fail_claim.store(true, Ordering::Relaxed);
+        frontier.signal_work("http").await.unwrap();
+        tokio::time::timeout(retry, frontier.claim_rejected.notified())
+            .await
+            .unwrap();
+        assert_eq!(frontier.pulls.load(Ordering::Relaxed), 1);
+
+        // A new wake and a regular idle poll must both respect the failed claim's retry delay.
+        frontier.signal_work("http").await.unwrap();
+        tokio::time::advance(Duration::from_secs(3)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(frontier.claims.load(Ordering::Relaxed), 2);
+        assert_eq!(frontier.pulls.load(Ordering::Relaxed), 1);
+
+        frontier.fail_claim.store(false, Ordering::Relaxed);
+        tokio::time::timeout(retry, frontier.pulled.notified())
+            .await
+            .unwrap();
+        assert_eq!(frontier.claims.load(Ordering::Relaxed), 3);
+        assert_eq!(frontier.pulls.load(Ordering::Relaxed), 2);
+        stop.send(true).unwrap();
+        worker.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn pending_pull_keeps_heartbeat_and_claim_refresh_running() {
+        use crawl4rs_control::{CLAIM_REFRESH_MS, Frontier, FrontierItem};
+        use std::time::Duration;
+
+        let started = Arc::new(tokio::sync::Notify::new());
+        let resume = Arc::new(tokio::sync::Notify::new());
+        let frontier = Arc::new(CountingFrontier {
+            inner: crawl4rs_control::MemoryFrontier::cluster(),
+            stalled_pull: Some(started.clone()),
+            resume_pull: Some(resume.clone()),
+            ..Default::default()
+        });
+        let service = http_worker_for_frontier(frontier.clone()).await;
+        // A deleted crawl's delivery can be acknowledged without running a fetch.
+        frontier
+            .enqueue(FrontierItem {
+                id: "pending-pull-item".into(),
+                crawl_id: "deleted-crawl".into(),
+                tenant: "fixture".into(),
+                url: "https://fixture.invalid/".into(),
+                host: "fixture.invalid".into(),
+                shard: 0,
+                lane: "http".into(),
+                logical_page_id: String::new(),
+                page_execution: None,
+                attempt: 0,
+                depth: 0,
+                redelivered: 0,
+                lease_token: String::new(),
+            })
+            .await
+            .unwrap();
+        tokio::time::pause();
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let worker = tokio::spawn(service.drain_frontier("fixture".into(), shutdown));
+        let deadline = Duration::from_secs(3);
+        tokio::time::timeout(deadline, started.notified())
+            .await
+            .unwrap();
+        frontier.pulled.notified().await;
+
+        tokio::time::sleep(Duration::from_millis(CLAIM_REFRESH_MS + 1)).await;
+        assert_eq!(frontier.pulls.load(Ordering::Relaxed), 1);
+        assert!(frontier.heartbeats.load(Ordering::Relaxed) >= 2);
+        assert!(frontier.claims.load(Ordering::Relaxed) >= 2);
+
+        tokio::time::resume();
+        resume.notify_one();
+        tokio::time::timeout(deadline, frontier.acked.notified())
+            .await
+            .unwrap();
+        tokio::time::timeout(deadline, frontier.pulled.notified())
+            .await
+            .unwrap();
+        assert!(frontier.pulls.load(Ordering::Relaxed) >= 2);
+        stop.send(true).unwrap();
+        worker.await.unwrap();
+        assert_eq!(frontier.acks.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn shutdown_collects_an_in_flight_pull_before_releasing_claims() {
+        use crawl4rs_control::{Frontier, FrontierItem};
+        use std::time::Duration;
+
+        let committed = Arc::new(tokio::sync::Notify::new());
+        let resume = Arc::new(tokio::sync::Notify::new());
+        let frontier = Arc::new(CountingFrontier {
+            inner: crawl4rs_control::MemoryFrontier::cluster(),
+            stalled_pull: Some(committed.clone()),
+            resume_pull: Some(resume.clone()),
+            stall_after_pull: true,
+            ..Default::default()
+        });
+        let service = http_worker_for_frontier(frontier.clone()).await;
+        frontier
+            .enqueue(FrontierItem {
+                id: "shutdown-pull-item".into(),
+                crawl_id: "deleted-crawl".into(),
+                tenant: "fixture".into(),
+                url: "https://fixture.invalid/".into(),
+                host: "fixture.invalid".into(),
+                shard: 0,
+                lane: "http".into(),
+                logical_page_id: String::new(),
+                page_execution: None,
+                attempt: 0,
+                depth: 0,
+                redelivered: 0,
+                lease_token: String::new(),
+            })
+            .await
+            .unwrap();
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let worker = tokio::spawn(service.drain_frontier("original".into(), shutdown));
+        let timeout = Duration::from_secs(5);
+        tokio::time::timeout(timeout, committed.notified())
+            .await
+            .expect("pull committed before shutdown");
+
+        stop.send(true).unwrap();
+        tokio::task::yield_now().await;
+        resume.notify_one();
+
+        tokio::time::timeout(timeout, worker)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(frontier.acks.load(Ordering::Relaxed), 1);
+        assert_eq!(frontier.pulls.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            frontier.claim("replacement", "http").await.unwrap().len(),
+            crawl4rs_control::partitions() as usize,
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_releases_claims_while_a_pull_is_pending() {
+        use crawl4rs_control::Frontier;
+
+        let pull_started = Arc::new(tokio::sync::Notify::new());
+        let frontier = Arc::new(CountingFrontier {
+            inner: crawl4rs_control::MemoryFrontier::cluster(),
+            stalled_pull: Some(pull_started.clone()),
+            ..Default::default()
+        });
+        let service = http_worker_for_frontier(frontier.clone()).await;
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let worker = tokio::spawn(service.drain_frontier("original".into(), shutdown));
+        let deadline = std::time::Duration::from_secs(5);
+        tokio::time::timeout(deadline, pull_started.notified())
+            .await
+            .expect("worker entered the pending pull");
+        let epoch = frontier.wake_epoch("http").await.unwrap();
+        assert!(
+            frontier
+                .claim("replacement", "http")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        stop.send(true).unwrap();
+        tokio::time::timeout(deadline, worker)
+            .await
+            .expect("pending pull does not delay shutdown")
+            .unwrap();
+        assert!(frontier.wake_epoch("http").await.unwrap() > epoch);
+        assert_eq!(
+            frontier.claim("replacement", "http").await.unwrap().len(),
+            crawl4rs_control::partitions() as usize,
+        );
     }
 
     #[tokio::test]
