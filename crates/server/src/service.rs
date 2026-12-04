@@ -861,10 +861,10 @@ impl CrawlService {
             };
             let admit_ms = started.elapsed().as_millis() as u64;
             let waiting = Instant::now();
-            let (outcome, _) = self
-                .wait_page_with_notification(&crawl_id, timeout, include_html, watch_commit, false)
+            let (outcome, early) = self
+                .wait_page_with_notification(&crawl_id, timeout, include_html, watch_commit, watch_commit)
                 .await;
-            tracing::info!(%crawl_id, admit_ms,
+            tracing::info!(%crawl_id, admit_ms, early,
                 wait_ms = waiting.elapsed().as_millis() as u64,
                 total_ms = started.elapsed().as_millis() as u64,
                 success = outcome.is_ok(), page_success = outcome.as_ref().ok().map(|page| page.card.success),
