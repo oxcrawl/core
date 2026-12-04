@@ -1938,31 +1938,35 @@ impl CrawlService {
                 .await;
         }
         let result = self.decorate(&item.tenant, &cfg, result).await;
-        // A preview is provisional: never attach a successful delivery status.
-        if cfg.emit_preview
-            && result.success
-            && result
-                .policy
-                .as_ref()
-                .is_some_and(|p| p.saving_mode == crawl4rs_core::SavingMode::Full)
-        {
-            let card = crawl4rs_core::PageCard::from_result(&result);
-            if !card.markdown.is_empty() {
-                self.jobs
-                    .append_event(
-                        &item.crawl_id,
-                        "preview",
-                        &json!({"markdown": card.markdown, "title": card.title.chars().take(1024).collect::<String>()}),
-                    )
-                    .await
-                    .inspect_err(|_| tracing::warn!(event = "preview_write_failed",
-                        stage = "persistence", reason = "publication_failed", outcome = "unknown",
-                        "page preview unavailable"))
-                    .map_err(|e| e.to_string())?;
+        // Keep stored preview ordering while the realtime copy can leave immediately.
+        let persist_preview = async {
+            // A preview is provisional: never attach a successful delivery status.
+            if cfg.emit_preview
+                && result.success
+                && result
+                    .policy
+                    .as_ref()
+                    .is_some_and(|p| p.saving_mode == crawl4rs_core::SavingMode::Full)
+            {
+                let card = crawl4rs_core::PageCard::from_result(&result);
+                if !card.markdown.is_empty() {
+                    self.jobs
+                        .append_event(
+                            &item.crawl_id,
+                            "preview",
+                            &json!({"markdown": card.markdown, "title": card.title.chars().take(1024).collect::<String>()}),
+                        )
+                        .await
+                        .inspect_err(|_| tracing::warn!(event = "preview_write_failed",
+                            stage = "persistence", reason = "publication_failed", outcome = "unknown",
+                            "page preview unavailable"))
+                        .map_err(|e| e.to_string())?;
+                }
             }
-        }
-
+            Ok::<_, String>(())
+        };
         if matches!(operation, Some(CrawlOperation::Legacy)) {
+            persist_preview.await?;
             let mut summary = CrawlResult::failure(&item.url, result.error_message.clone());
             summary.success = result.success;
             summary.status_code = result.status_code;
@@ -1977,7 +1981,10 @@ impl CrawlService {
             {
                 let (_, durable) = tokio::join!(
                     self.send_trial_result(peers, item, &result),
-                    self.record_page(item, browser, llm, &result),
+                    async {
+                        persist_preview.await?;
+                        self.record_page(item, browser, llm, &result).await
+                    },
                 );
                 durable?;
                 let accepted = peers
@@ -1988,6 +1995,7 @@ impl CrawlService {
                     .await;
                 tracing::info!(crawl_id = %item.crawl_id, accepted, "trial commit notification");
             } else {
+                persist_preview.await?;
                 self.record_page(item, browser, llm, &result).await?;
             }
         }
