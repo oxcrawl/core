@@ -190,19 +190,15 @@ build-lib = { path = "../build-lib" }
         with notices.open("a", encoding="utf-8") as file:
             file.write("----- alloc-stdlib 0.3.0 / LICENSE -----\nLicense fixture\n")
             file.write("----- pdf-extract 0.12.1 / LICENSE -----\nLicense fixture\n")
-        missing_data_notice = self.run_gate(*options, locked=False)
-        self.assertEqual(missing_data_notice.returncode, 1)
-        self.assertIn("needs Adobe Glyph List notices for pdf-extract 0.12.1", missing_data_notice.stderr)
+        for section in ("Adobe glyph lists", "Apache PDFBox glyph mappings", "Adobe Core 14 font metrics"):
+            with self.subTest(section=section):
+                incomplete = self.run_gate(*options, locked=False)
+                self.assertEqual(incomplete.returncode, 1)
+                self.assertIn(f"needs {section} notices for pdf-extract 0.12.1", incomplete.stderr)
 
-        with notices.open("a", encoding="utf-8") as file:
-            file.write("----- pdf-extract 0.12.1 / Adobe Glyph List -----\nData license fixture\n")
-        missing_pdfbox_notice = self.run_gate(*options, locked=False)
-        self.assertEqual(missing_pdfbox_notice.returncode, 1)
-        self.assertIn("needs Apache PDFBox glyph mappings notices for pdf-extract 0.12.1",
-                      missing_pdfbox_notice.stderr)
+                with notices.open("a", encoding="utf-8") as file:
+                    file.write(f"----- pdf-extract 0.12.1 / {section} -----\nData license fixture\n")
 
-        with notices.open("a", encoding="utf-8") as file:
-            file.write("----- pdf-extract 0.12.1 / Apache PDFBox glyph mappings -----\nData license fixture\n")
         complete = self.run_gate(*options, locked=False)
         self.assertEqual(complete.returncode, 0, complete.stderr)
 

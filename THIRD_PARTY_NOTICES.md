@@ -46,17 +46,25 @@ crate source is available in `vendor/selectors-0.41.0/` in the native source
 archive. The other texts come from the upstream commits recorded in the
 respective crate archives.
 
-The same file includes Adobe's BSD-3-Clause notice for Adobe Glyph List 2.0
-data in the generated glyph table in `pdf-extract` 0.12.1. All 4,281 Adobe
-records appear in the crate's glyph-list input, and the generated table
-includes each glyph with the first Unicode code point from its Adobe record.
-[Adobe Glyph List 2.0](https://github.com/adobe-type-tools/agl-aglfn/blob/4036a9ca80a62f64f9de4f7321a9a045ad0ecfd6/glyphlist.txt)
+The same file includes Adobe's shared BSD-3-Clause notice for the Adobe
+Glyph List 2.0 and ITC Zapf Dingbats Glyph List. The `pdf-extract` 0.12.1
+tables contain the first Unicode code point from each of the 4,281 Adobe
+Glyph List records and all 201 ITC Zapf Dingbats mappings.
+[Adobe Glyph List 2.0](https://github.com/adobe-type-tools/agl-aglfn/blob/4036a9ca80a62f64f9de4f7321a9a045ad0ecfd6/glyphlist.txt) ·
+[ITC Zapf Dingbats Glyph List](https://github.com/adobe-type-tools/agl-aglfn/blob/4036a9ca80a62f64f9de4f7321a9a045ad0ecfd6/zapfdingbats.txt)
 
 The file also includes the Apache-2.0 license and attribution for the 27
 glyph mappings taken from Apache PDFBox's `additional.txt` and merged into
 the same Rust table.
 [PDFBox glyph mappings](https://github.com/apache/pdfbox/blob/07d600ddf384d246969f63ba644386d236678a00/pdfbox/src/main/resources/org/apache/pdfbox/resources/glyphlist/additional.txt) ·
 [pdf-extract change importing the mappings](https://github.com/jrmuizel/pdf-extract/commit/653308d29651ae3800259bc257caec3cd2446263)
+
+The Adobe Core 14 font metrics notice preserves Adobe's redistribution
+terms and the copyright and trademark notices from the 14 AFM files in
+`afm-rs`. The generated Rust table contains all 4,172 glyph metric entries
+from those files.
+[Adobe AFM data in afm-rs](https://github.com/jrmuizel/afm-rs/tree/eb0f66ed2f5eda2fc6e1caa6efb8a3fa16742f28/assets) ·
+[pdf-extract change generating the table](https://github.com/jrmuizel/pdf-extract/commit/a84e298c411fa9ca8aef57081eda740216af1b33)
 
 Worker and Browser images install the file under
 `/usr/share/doc/oxcrawl-worker/`. The native Worker binary and source bundles
