@@ -2320,6 +2320,17 @@ async fn a_failed_partition_does_not_hide_work_in_the_next_wave() {
     assert_eq!(batch.items[0].id, blocked.id);
     assert_eq!(batch.items[0].redelivered, 0);
     store.ack_item(&batch.items.remove(0)).await.unwrap();
+    assert_eq!(
+        store.partition_pull_metrics(lane).unwrap(),
+        crawl4rs_control::PartitionPullMetrics {
+            succeeded: 2,
+            failed: 2
+        },
+    );
+    assert_eq!(
+        store.partition_pull_metrics("browser"),
+        Some(Default::default())
+    );
     store.leave_lane(replica, lane).await.unwrap();
 }
 

@@ -29,9 +29,9 @@ use self::public_archive::{
 };
 use crate::error::ControlError;
 use crate::frontier::{
-    CLAIM_MS, Frontier, FrontierItem, FrontierPull, HeldClaim, LEASE_MS, RateRow, StoppedDelivery,
-    TOKEN_MILLI, claim_needs_refresh, classify_claims, item_lane, next_wake_epoch, partitions,
-    take_token, unix_ms,
+    CLAIM_MS, Frontier, FrontierItem, FrontierPull, HeldClaim, LEASE_MS, PartitionPullMetrics,
+    RateRow, StoppedDelivery, TOKEN_MILLI, claim_needs_refresh, classify_claims, item_lane,
+    next_wake_epoch, partitions, take_token, unix_ms,
 };
 use crate::job::{
     AuditAnchorClaim, AuditCursor, CrawlEvent, CrawlHeader, CrawlListingScope, CrawlProgress,
@@ -131,6 +131,12 @@ macro_rules! state_txn {
     }};
 }
 
+#[derive(Default)]
+struct PartitionPullCounters {
+    succeeded: AtomicU64,
+    failed: AtomicU64,
+}
+
 pub struct TikvStore {
     client: TransactionClient,
     contract: Option<crate::ClusterContract>,
@@ -138,6 +144,8 @@ pub struct TikvStore {
     benchmark_rate_override: Option<BenchmarkRateOverride>,
     /// Rotates where `pull` starts so a busy low partition cannot starve the rest.
     pull_cursor: AtomicUsize,
+    http_partition_pulls: PartitionPullCounters,
+    browser_partition_pulls: PartitionPullCounters,
     http_hint_cursor: AtomicUsize,
     http_recovery_at_ms: AtomicU64,
     browser_hint_cursor: AtomicUsize,
@@ -296,6 +304,8 @@ impl TikvStore {
             rps_milli: rps_milli_from_env(),
             benchmark_rate_override: BenchmarkRateOverride::from_env(),
             pull_cursor: AtomicUsize::new(0),
+            http_partition_pulls: PartitionPullCounters::default(),
+            browser_partition_pulls: PartitionPullCounters::default(),
             http_hint_cursor: AtomicUsize::new(0),
             http_recovery_at_ms: AtomicU64::new(unix_ms()),
             browser_hint_cursor: AtomicUsize::new(0),
@@ -2189,6 +2199,14 @@ impl JobStore for TikvStore {
 
 #[async_trait]
 impl Frontier for TikvStore {
+    fn partition_pull_metrics(&self, lane: &str) -> Option<PartitionPullMetrics> {
+        let counters = self.partition_pull_counters(lane)?;
+        Some(PartitionPullMetrics {
+            succeeded: counters.succeeded.load(Ordering::Relaxed),
+            failed: counters.failed.load(Ordering::Relaxed),
+        })
+    }
+
     async fn enqueue(&self, item: FrontierItem) -> Result<(), ControlError> {
         let item = ready_item(item);
         state_txn!(self, txn, { put_queued_item(&mut txn, &item).await })
@@ -3036,6 +3054,14 @@ impl TikvStore {
 }
 
 impl TikvStore {
+    fn partition_pull_counters(&self, lane: &str) -> Option<&PartitionPullCounters> {
+        match lane {
+            "http" => Some(&self.http_partition_pulls),
+            "browser" => Some(&self.browser_partition_pulls),
+            _ => None,
+        }
+    }
+
     async fn hinted_partitions(
         &self,
         owned: &[u32],
@@ -3081,15 +3107,30 @@ impl TikvStore {
     ) -> Result<FrontierPull, ControlError> {
         // Quotas sum to `limit`, including when only one worker slot is free.
         let (each, extra) = (limit / wave.len(), limit % wave.len());
-        let pulls = wave.iter().enumerate().map(|(index, partition)| {
-            self.pull_partition(
-                replica,
-                *partition,
-                lane,
-                each + usize::from(index < extra),
-                recover_expired,
-            )
-        });
+        let counters = self.partition_pull_counters(lane);
+        let pulls = wave
+            .iter()
+            .enumerate()
+            .map(|(index, partition)| async move {
+                let result = self
+                    .pull_partition(
+                        replica,
+                        *partition,
+                        lane,
+                        each + usize::from(index < extra),
+                        recover_expired,
+                    )
+                    .await;
+                if let Some(counters) = counters {
+                    let counter = if result.is_ok() {
+                        &counters.succeeded
+                    } else {
+                        &counters.failed
+                    };
+                    counter.fetch_add(1, Ordering::Relaxed);
+                }
+                result
+            });
         let mut batch = FrontierPull::default();
         let mut first_error = None;
         for (partition, result) in wave.iter().zip(futures_util::future::join_all(pulls).await) {

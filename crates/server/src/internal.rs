@@ -331,6 +331,7 @@ fn fetch_router(service: Arc<CrawlService>) -> Router {
         .route("/health", get(health))
         .route("/ready", get(fetch_ready))
         .route("/health/io", get(fetch_io_report))
+        .route("/internal/metrics", get(fetch_metrics))
         .route("/internal/trial-wake", post(trial_wake))
         .route(
             DIRECT_OFFER_PATH,
@@ -362,7 +363,7 @@ async fn direct_offer(
     headers: axum::http::HeaderMap,
     Json(offer): Json<crate::service::direct_page::DirectOffer>,
 ) -> Response {
-    if !direct_fetch_authorized(&service, &headers) {
+    if !fetch_token_authorized(&service, &headers) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     match service.accept_direct_offer(offer).await {
@@ -372,7 +373,7 @@ async fn direct_offer(
     }
 }
 
-fn direct_fetch_authorized(service: &CrawlService, headers: &axum::http::HeaderMap) -> bool {
+fn fetch_token_authorized(service: &CrawlService, headers: &axum::http::HeaderMap) -> bool {
     let mut tokens = headers.get_all("x-internal-token").iter();
     tokens
         .next()
@@ -385,7 +386,7 @@ async fn direct_page(
     headers: axum::http::HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    if !direct_fetch_authorized(&service, &headers) {
+    if !fetch_token_authorized(&service, &headers) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let Ok(request) = crawl4rs_core::run_cpu(move || {
@@ -478,6 +479,48 @@ async fn trial_wake(
 
 async fn fetch_io_report(State(service): State<Arc<CrawlService>>) -> Json<serde_json::Value> {
     Json(service.crawler.io_report())
+}
+
+async fn fetch_metrics(
+    State(service): State<Arc<CrawlService>>,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    if !fetch_token_authorized(&service, &headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let (Some(http), Some(browser)) = (
+        service.frontier.partition_pull_metrics("http"),
+        service.frontier.partition_pull_metrics("browser"),
+    ) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    crawl4rs_core::run_cpu(move || partition_pull_metrics_response(http, browser)).await
+}
+
+fn partition_pull_metrics_response(
+    http: crawl4rs_control::PartitionPullMetrics,
+    browser: crawl4rs_control::PartitionPullMetrics,
+) -> Response {
+    let body = format!(
+        "# HELP oxcrawl_frontier_partition_pulls_total Completed frontier partition pulls.\n\
+         # TYPE oxcrawl_frontier_partition_pulls_total counter\n\
+         oxcrawl_frontier_partition_pulls_total{{lane=\"http\",outcome=\"success\"}} {}\n\
+         oxcrawl_frontier_partition_pulls_total{{lane=\"http\",outcome=\"error\"}} {}\n\
+         oxcrawl_frontier_partition_pulls_total{{lane=\"browser\",outcome=\"success\"}} {}\n\
+         oxcrawl_frontier_partition_pulls_total{{lane=\"browser\",outcome=\"error\"}} {}\n",
+        http.succeeded, http.failed, browser.succeeded, browser.failed,
+    );
+    (
+        [
+            (
+                axum::http::header::CONTENT_TYPE,
+                "text/plain; version=0.0.4; charset=utf-8",
+            ),
+            (CACHE_CONTROL, "no-store"),
+        ],
+        body,
+    )
+        .into_response()
 }
 
 async fn source_policy_report(
@@ -874,6 +917,59 @@ mod readiness_tests {
     use crawl4rs::Crawler;
     use crawl4rs_control::{DirBlob, MemoryFrontier, PostgresJobs};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    #[ignore = "requires mandatory io_uring and isolated loopback TiKV"]
+    async fn fetch_metrics_requires_a_token_and_exports_partition_pulls() {
+        let pd = std::env::var("OXCRAWL_TEST_TIKV_PD").expect("isolated TiKV fixture");
+        assert!(pd.starts_with("127.0.0.1:"));
+        let store = Arc::new(crawl4rs_control::TikvStore::connect(&pd).await.unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let service = Arc::new(CrawlService::new(
+            Arc::new(Crawler::idle()),
+            store.clone(),
+            Arc::new(DirBlob::open(dir.path().join("objects")).unwrap()),
+            store,
+            WorkerRole::Http,
+            None,
+        ));
+        service.set_board_token(Some("fixture-token".into()));
+        let reporter = service.frontier.as_ref();
+        assert!(reporter.pull(&[0], "http", 1).await.unwrap().is_empty());
+        let (addr, stop, server) =
+            start_http_fixture(fetch_router(service), Duration::from_secs(2));
+        let path = "/internal/metrics";
+        for headers in [
+            "",
+            "x-internal-token: wrong\r\n",
+            "x-internal-token: fixture-token\r\nx-internal-token: fixture-token\r\n",
+        ] {
+            let response = request_with_headers(addr, path, headers).await;
+            assert!(response.starts_with("HTTP/1.1 401"), "{response}");
+        }
+        let response =
+            request_with_headers(addr, path, "x-internal-token: fixture-token\r\n").await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+        assert!(headers.contains("content-type: text/plain; version=0.0.4; charset=utf-8"));
+        assert!(headers.contains("cache-control: no-store"));
+        assert_eq!(body.lines().count(), 6);
+        assert!(body.contains("# TYPE oxcrawl_frontier_partition_pulls_total counter\n"));
+        assert!(body.contains(
+            "oxcrawl_frontier_partition_pulls_total{lane=\"http\",outcome=\"success\"} 1\n"
+        ));
+        assert!(body.contains(
+            "oxcrawl_frontier_partition_pulls_total{lane=\"http\",outcome=\"error\"} 0\n"
+        ));
+        assert!(body.contains(
+            "oxcrawl_frontier_partition_pulls_total{lane=\"browser\",outcome=\"success\"} 0\n"
+        ));
+        assert!(body.contains(
+            "oxcrawl_frontier_partition_pulls_total{lane=\"browser\",outcome=\"error\"} 0\n"
+        ));
+        stop.send(true).unwrap();
+        finish_http_fixture(server).await;
+    }
 
     #[tokio::test]
     async fn page_list_rejects_excess_requests_until_a_response_is_dropped() {
