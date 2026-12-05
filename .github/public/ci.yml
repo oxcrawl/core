@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_PROFILE_TEST_DEBUG: line-tables-only
+
+jobs:
+  quality:
+    name: Rust quality
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 0 }}
+          persist-credentials: false
+      - name: Run the contributor checks
+        env:
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          baseline=HEAD^1
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            [[ "$PUSH_BEFORE" =~ ^[0-9a-f]{40}$ ]]
+            baseline=$PUSH_BEFORE
+            if [[ "$baseline" == 0000000000000000000000000000000000000000 ]]; then
+              baseline=HEAD
+            fi
+          fi
+          bash scripts/check-core.sh "$baseline"
+      - name: Check the minimum supported Rust version
+        run: |
+          set -euo pipefail
+          minimum=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["rust-version"])')
+          if [[ $minimum =~ ^[0-9]+\.[0-9]+$ ]]; then
+            minimum+=.0
+          fi
+          rustup toolchain install "$minimum" --profile minimal --no-self-update
+          CARGO_TARGET_DIR="$RUNNER_TEMP/core-msrv-target" \
+            cargo "+$minimum" check --locked --workspace --all-targets --all-features
+      - name: Test PostgreSQL transactions, worker shutdown, and result reads
+        env:
+          CORE_TEST_CONTAINER_RUNTIME: docker
+        run: bash scripts/test-local-postgres.sh --ci
+      - name: Verify robots policies are shared across workers
+        env:
+          CORE_TEST_CONTAINER_RUNTIME: docker
+        run: bash scripts/test-robots-redis.sh
+      - name: Verify regional state and worker admission on isolated TiKV
+        env:
+          CORE_TEST_CONTAINER_RUNTIME: docker
+        run: bash scripts/test-regional-tikv.sh --state-only
+      - name: Verify quality benchmark accounting
+        run: python3 -m unittest discover -s crates/bench/quality -p 'test_*.py'

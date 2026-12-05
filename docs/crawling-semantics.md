@@ -355,8 +355,10 @@ the fetch pipeline with its lane, trigger and remaining deadline. It does not
 count on-wire requests. Join worker events by crawl ID and logical page ID.
 These new events omit URLs, tenant identifiers and raw diagnostic messages.
 
-Use the [crawl failure runbook](crawl-failure-runbook.md) to trace an individual
-failed page or a request that ended before a page was available.
+To trace an individual failure, start with the request ID, UTC time window,
+and failure stage and code. Use the crawl ID and page sequence if a page was
+already recorded. For requests that failed before admission, use the request
+ID to trace the response and worker logs.
 
 Recursive workers enqueue links from a completed page before waiting for seed
 sitemap discovery. The seed stays outstanding and lease-fenced until discovery

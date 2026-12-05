@@ -53,7 +53,9 @@ if tool in ('curl', 'sleep'):
 action = args[0]
 if action == 'create':
     cidfile = Path(args[args.index('--cidfile') + 1])
-    container = {'database': 'a', 'pd': 'b', 'tikv': 'c'}[cidfile.stem] * 64
+    ids = {'database': 'a', 'pd-0': 'b', 'pd-1': 'd', 'pd-2': 'e',
+           'tikv-0': 'c', 'tikv-1': 'f', 'tikv-2': '0'}
+    container = ids[cidfile.stem] * 64
     record(action, container, str(cidfile))
     if mode == 'create-failed':
         sys.exit(125)
@@ -62,7 +64,8 @@ if action == 'create':
         sys.exit(125)
 elif action == 'start':
     record(action, args[-1])
-    if mode == 'start-failed' or (mode == 'second-start-failed' and args[-1] == 'c' * 64):
+    failed = {'second-start-failed': 'c' * 64, 'third-pd-start-failed': 'e' * 64}
+    if mode == 'start-failed' or args[-1] == failed.get(mode):
         sys.exit(125)
 elif action == 'exec':
     print('PONG' if mode != 'not-ready' else 'NOAUTH Authentication required')
@@ -117,6 +120,14 @@ class ContainerFixtures(unittest.TestCase):
             ["create", PD], ["start", PD], ["create", TIKV], ["start", TIKV],
             ["rm", TIKV], ["rm", PD],
         ])
+
+    def test_pd_quorum_start_failure_releases_each_created_member(self):
+        events, _ = self.run_fixture("test-regional-tikv.sh", ("--pd-failover",),
+                                     mode="third-pd-start-failed", code=125)
+        members = [PD, "d" * 64, "e" * 64]
+        expected = [[action, member] for member in members for action in ("create", "start")]
+        expected.extend(["rm", member] for member in reversed(members))
+        self.assertEqual([event[:2] for event in events], expected)
 
     def test_regional_state_checks_use_separate_stores(self):
         events, _ = self.run_fixture("test-regional-tikv.sh", ("--state-only",))

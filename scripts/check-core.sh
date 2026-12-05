@@ -23,12 +23,17 @@ if [[ ! $rust_channel =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
   exit 1
 fi
 for dockerfile in Dockerfile Dockerfile.browser; do
-  if ! grep -Fxq "ARG CORE_BUILD_IMAGE=rust:$rust_channel-trixie" "$dockerfile" \
-    || ! grep -Fxq 'FROM ${CORE_BUILD_IMAGE} AS build' "$dockerfile"; then
-    printf '%s build stage must default to the Rust %s Trixie build image.\n' "$dockerfile" "$rust_channel" >&2
+  if ! grep -Fxq "ARG CORE_BUILD_IMAGE=rust:$rust_channel-trixie" "$dockerfile"; then
+    printf '%s must default to the Rust %s Trixie build image.\n' "$dockerfile" "$rust_channel" >&2
     exit 1
   fi
 done
+if ! grep -Fxq 'FROM ${CORE_BUILD_IMAGE} AS toolchain' Dockerfile \
+  || ! grep -Fxq 'FROM toolchain AS build' Dockerfile \
+  || ! grep -Fxq 'FROM ${CORE_BUILD_IMAGE} AS build' Dockerfile.browser; then
+  printf '%s\n' 'Both container build stages must inherit the configured Rust build image.' >&2
+  exit 1
+fi
 
 printf '\nChecking production I/O and dependencies\n'
 python3 scripts/test-io-contract.py
