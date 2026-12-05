@@ -2363,34 +2363,39 @@ async fn work_and_handoff_signals_both_advance_a_lane_epoch() {
     txn.commit().await.unwrap();
 }
 
-async fn restart_tikv_fixture_if_requested(
+async fn disrupt_tikv_fixture_if_requested(
     pd: &str,
     contract: &crawl4rs_control::ClusterContract,
     replacement: TikvStore,
+    lease_key: &str,
 ) -> TikvStore {
-    let Some(container) = std::env::var_os("OXCRAWL_TEST_TIKV_RESTART_ID") else {
+    let Some(helper) = std::env::var_os("OXCRAWL_TEST_TIKV_DISRUPTION") else {
         return replacement;
     };
-    let container = container.to_str().expect("TiKV fixture container ID");
-    assert_eq!(container.len(), 64);
-    assert!(container.bytes().all(|byte| byte.is_ascii_hexdigit()));
-    let runtime = std::env::var("OXCRAWL_TEST_TIKV_RESTART_RUNTIME").expect("fixture runtime");
-    assert!(matches!(runtime.as_str(), "podman" | "docker"));
-    for command in [
-        vec!["kill", "--signal", "KILL", container],
-        vec!["start", container],
-    ] {
-        let result = std::process::Command::new("timeout")
-            .args(["--kill-after=2s", "15s", &runtime])
-            .args(&command)
-            .output()
-            .expect("operate on the disposable TiKV fixture");
-        assert!(
-            result.status.success(),
-            "fixture command {command:?} failed: {}",
-            String::from_utf8_lossy(&result.stderr),
-        );
+    let mode = std::env::var("OXCRAWL_TEST_TIKV_DISRUPTION_MODE").expect("fixture disruption mode");
+    assert!(matches!(mode.as_str(), "restart" | "failover"));
+    let mut command = std::process::Command::new("timeout");
+    command
+        .args(["--kill-after=2s", "80s", "python3"])
+        .arg(helper)
+        .arg(&mode);
+    if mode == "failover" {
+        let encoded = tikv_client::Key::from(lease_key.to_owned()).to_encoded();
+        let key = <&[u8]>::from(&encoded)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        command.arg(key);
     }
+    let result = command
+        .output()
+        .expect("operate on the disposable TiKV fixture");
+    assert!(
+        result.status.success(),
+        "TiKV fixture {mode} failed: {}",
+        String::from_utf8_lossy(&result.stderr),
+    );
+    print!("{}", String::from_utf8_lossy(&result.stdout));
 
     // Wait for a fresh client to open the regional store.
     tokio::time::timeout(std::time::Duration::from_secs(30), async {
@@ -2402,7 +2407,7 @@ async fn restart_tikv_fixture_if_requested(
         }
     })
     .await
-    .expect("TiKV fixture recovered its regional state after restart")
+    .expect("TiKV fixture recovered its regional state after the disruption")
 }
 
 #[tokio::test]
@@ -2466,7 +2471,9 @@ async fn direct_admission_leases_atomically_and_recovers_after_expiry() {
         outcomes => panic!("shared host budget admitted unexpected deliveries: {outcomes:?}"),
     };
     assert!(!delivery.lease_token.is_empty());
-    let replacement = restart_tikv_fixture_if_requested(&pd, &contract, replacement).await;
+    let lease_key = format!("c4/w/{:010}/{}", delivery.shard, delivery.id);
+    let replacement =
+        disrupt_tikv_fixture_if_requested(&pd, &contract, replacement, &lease_key).await;
     assert!(replacement.get(&declined.id).await.unwrap().is_none());
     assert!(replacement.get(&delivery.crawl_id).await.unwrap().is_some());
     assert_eq!(
@@ -2497,7 +2504,6 @@ async fn direct_admission_leases_atomically_and_recovers_after_expiry() {
 
     let client = tikv_client::TransactionClient::new(vec![pd]).await.unwrap();
     let mut txn = client.begin_optimistic().await.unwrap();
-    let lease_key = format!("c4/w/{:010}/{}", delivery.shard, delivery.id);
     let mut lease: serde_json::Value =
         serde_json::from_slice(&txn.get(lease_key.clone()).await.unwrap().unwrap()).unwrap();
     lease["at_ms"] = serde_json::json!(0);

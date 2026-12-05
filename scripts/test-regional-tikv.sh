@@ -24,6 +24,7 @@ if [[ $# == 0 || ${1:-} == --state-only ]]; then
     exit 0
   fi
   bash "$0" --restart
+  bash "$0" --failover
   bash "$0" env OXCRAWL_CLUSTER_REGION=ap-northeast-1 OXCRAWL_PARTITIONS=256 \
     "${selected_tests[@]}" -p crawl4rs-server --lib --ignored --exact \
     internal::readiness_tests::synchronous_page_executes_over_loopback_and_persists_once
@@ -44,27 +45,36 @@ if [[ $# == 0 || ${1:-} == --state-only ]]; then
     tests::batch_503_retry_publishes_one_terminal_result
   exit
 fi
-restart_fixture=0
-unset OXCRAWL_TEST_TIKV_RESTART_ID OXCRAWL_TEST_TIKV_RESTART_RUNTIME
+mode=steady
+replicas=1
+unset OXCRAWL_TEST_TIKV_DISRUPTION
 storage=(--tmpfs /fixture:rw,size=768m)
-if [[ ${1:-} == --restart ]]; then
-  shift
-  restart_fixture=1
-  # The same disposable volume must survive the TiKV process restart.
-  storage=(--volume /fixture)
-  if (( $# == 0 )); then
-    set -- python3 "$script_dir/run-selected-rust-tests.py" -p crawl4rs-control \
-      --test tikv_live --ignored --exact direct_admission_leases_atomically_and_recovers_after_expiry
-  fi
+case ${1:-} in
+  --restart)
+    shift
+    mode=restart
+    # The same disposable volume must survive the TiKV process restart.
+    storage=(--volume /fixture)
+    ;;
+  --failover)
+    shift
+    mode=failover
+    replicas=3
+    ;;
+esac
+if (( $# == 0 )); then
+  set -- python3 "$script_dir/run-selected-rust-tests.py" -p crawl4rs-control \
+    --test tikv_live --ignored --exact direct_admission_leases_atomically_and_recovers_after_expiry
 fi
 command -v curl >/dev/null
 source "$script_dir/fixtures/container.sh"
 fixture_init TiKV
 # Keep this disposable fixture independent of the runner's free disk space.
 printf '[storage]\nreserve-space = "0MB"\n' > "$fixture_dir/tikv.toml"
-read -r pd_port peer_port kv_port status_port < <(python3 - <<'PY'
+read -r pd_port peer_port kv_ports < <(python3 - "$replicas" <<'PY'
 import socket
-sockets = [socket.socket() for _ in range(4)]
+import sys
+sockets = [socket.socket() for _ in range(2 + 2 * int(sys.argv[1]))]
 for sock in sockets:
     sock.bind(('127.0.0.1', 0))
 print(*(sock.getsockname()[1] for sock in sockets))
@@ -78,29 +88,54 @@ fixture_start pd --network host --memory 512m \
   --advertise-client-urls="http://127.0.0.1:$pd_port" --advertise-peer-urls="http://127.0.0.1:$peer_port" \
   --initial-cluster="local=http://127.0.0.1:$peer_port"
 pd_id=$fixture_id
-fixture_start tikv --network host --memory 1536m \
-  "${storage[@]}" -v "$fixture_dir/tikv.toml:/fixture-config.toml:ro,Z" \
-  docker.io/pingcap/tikv@sha256:cdb681d570c490424d69ecc1ecda6865999f2b86ae3b2d2cb070989bf4d2701d \
-  --data-dir=/fixture --config=/fixture-config.toml \
-  --addr="127.0.0.1:$kv_port" --advertise-addr="127.0.0.1:$kv_port" \
-  --status-addr="127.0.0.1:$status_port" --pd="127.0.0.1:$pd_port"
-kv_id=$fixture_id
+read -r -a ports <<< "$kv_ports"
+status_ports=()
+kv_ids=()
+for (( index = 0; index < replicas; index++ )); do
+  kv_port=${ports[index * 2]}
+  status_port=${ports[index * 2 + 1]}
+  fixture_start "tikv-$index" --network host --memory 1536m \
+    "${storage[@]}" -v "$fixture_dir/tikv.toml:/fixture-config.toml:ro,z" \
+    docker.io/pingcap/tikv@sha256:cdb681d570c490424d69ecc1ecda6865999f2b86ae3b2d2cb070989bf4d2701d \
+    --data-dir=/fixture --config=/fixture-config.toml \
+    --addr="127.0.0.1:$kv_port" --advertise-addr="127.0.0.1:$kv_port" \
+    --status-addr="127.0.0.1:$status_port" --pd="127.0.0.1:$pd_port"
+  printf '127.0.0.1:%s\t%s\n' "$kv_port" "$fixture_id" >> "$fixture_dir/stores.tsv"
+  status_ports+=("$status_port")
+  kv_ids+=("$fixture_id")
+done
+
+fixture_is_ready() {
+  local port
+  curl -fsS --max-time 1 "http://127.0.0.1:$pd_port/health" >/dev/null 2>&1 || return 1
+  for port in "${status_ports[@]}"; do
+    curl -fsS --max-time 1 "http://127.0.0.1:$port/status" >/dev/null 2>&1 || return 1
+  done
+}
+
 fixture_ready=0
 for attempt in $(seq 1 60); do
-  if curl -fsS --max-time 1 "http://127.0.0.1:$pd_port/health" >/dev/null 2>&1 \
-    && curl -fsS --max-time 1 "http://127.0.0.1:$status_port/status" >/dev/null 2>&1; then
+  if fixture_is_ready; then
     fixture_ready=1
     break
   fi
   sleep 1
 done
 if [[ "$fixture_ready" != 1 ]]; then
-  "$fixture_runtime" logs --tail 20 "$pd_id" >&2
-  "$fixture_runtime" logs --tail 20 "$kv_id" >&2
+  for id in "$pd_id" "${kv_ids[@]}"; do
+    "$fixture_runtime" logs --tail 20 "$id" >&2
+  done
   exit 1
 fi
-if (( restart_fixture )); then
-  export OXCRAWL_TEST_TIKV_RESTART_ID="$kv_id"
-  export OXCRAWL_TEST_TIKV_RESTART_RUNTIME="$fixture_runtime"
+
+export OXCRAWL_TEST_TIKV_PD="127.0.0.1:$pd_port"
+if [[ "$mode" != steady ]]; then
+  export OXCRAWL_TEST_TIKV_DISRUPTION="$script_dir/fixtures/tikv_disruption.py"
+  export OXCRAWL_TEST_TIKV_DISRUPTION_MODE="$mode"
+  export OXCRAWL_TEST_TIKV_DISRUPTION_RUNTIME="$fixture_runtime"
+  export OXCRAWL_TEST_TIKV_DISRUPTION_STORES="$fixture_dir/stores.tsv"
+  if [[ "$mode" == failover ]]; then
+    python3 "$OXCRAWL_TEST_TIKV_DISRUPTION" ready
+  fi
 fi
-OXCRAWL_TEST_TIKV_PD="127.0.0.1:$pd_port" "$@"
+"$@"
