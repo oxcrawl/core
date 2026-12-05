@@ -10,9 +10,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-aho-corasick = { workspace = true }
 crawl4rs-core = { workspace = true }
-encoding_rs = { workspace = true }
 flate2 = { workspace = true }
 brotli = { workspace = true }
 htmd = { version = "0.6.0", default-features = false, features = ["rcdom"] }
