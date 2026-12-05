@@ -105,14 +105,20 @@ impl LaneAssignments {
         // TiKV checks each partition's current owner before issuing leases. Keep this
         // pull alive to collect any leases it already committed under that check.
         let partitions = Arc::clone(&self.partitions);
+        let hinted_shutdown = (!hints.is_empty()).then(|| shutdown.clone());
         let pull = async {
-            if !hints.is_empty()
-                && let Ok(batch) = frontier
+            if let Some(shutdown) = hinted_shutdown {
+                let batch = frontier
                     .pull_enqueued(Some(replica), hints, lane, limit)
-                    .await
-                && !batch.items.is_empty()
-            {
-                return Ok(batch);
+                    .await;
+                // Settling a hinted pull can recover its leases after shutdown.
+                // A fallback scan would start a fresh request.
+                if batch.as_ref().is_ok_and(|batch| !batch.items.is_empty())
+                    || *shutdown.borrow()
+                    || shutdown.has_changed().is_err()
+                {
+                    return batch;
+                }
             }
             frontier
                 .pull_claimed(replica, &partitions, lane, limit)
