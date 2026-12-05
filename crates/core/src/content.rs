@@ -1453,6 +1453,55 @@ mod document_tests {
     }
 
     #[test]
+    fn pdf_output_limit_counts_every_byte_of_a_tounicode_expansion() {
+        use lopdf::{Document, Object, Stream, dictionary};
+
+        let pdf = pdf_with_content(b"BT /F1 12 Tf 20 100 Td (X) Tj ET", None);
+        let mut document = Document::load_mem(&pdf).unwrap();
+        let cmap = document.add_object(Stream::new(
+            dictionary! {},
+            br#"/CIDInit /ProcSet findresource begin
+12 dict begin
+begincmap
+/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def
+/CMapName /CoreTest def
+/CMapType 2 def
+1 begincodespacerange
+<00> <FF>
+endcodespacerange
+1 beginbfchar
+<58> <0066006900E9>
+endbfchar
+endcmap
+CMapName currentdict /CMap defineresource pop
+end
+end"#
+                .to_vec(),
+        ));
+        let font = document
+            .objects
+            .values_mut()
+            .filter_map(|object| object.as_dict_mut().ok())
+            .find(|font| font.has_type(b"Font"))
+            .unwrap();
+        font.set("ToUnicode", Object::Reference(cmap));
+
+        let mut pdf = Vec::new();
+        document.save_to(&mut pdf).unwrap();
+
+        let expected = "\n\nfié";
+        assert_eq!(
+            document_markdown(&pdf, "application/pdf", "tounicode.pdf").unwrap(),
+            expected,
+        );
+        assert_eq!(extract_pdf_text(&pdf, expected.len()).unwrap(), expected);
+        assert_eq!(
+            extract_pdf_text(&pdf, expected.len() - 1).unwrap_err(),
+            DOCUMENT_OUTPUT_LIMIT_ERROR,
+        );
+    }
+
+    #[test]
     fn rejects_a_pdf_page_that_exceeds_the_output_limit() {
         let mut content = b"BT /F1 12 Tf 20 100 Td ".to_vec();
         let text_per_operator = 1024;
