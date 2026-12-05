@@ -2,16 +2,19 @@
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 fixtures="$root/scripts/fixtures/worker-handoff"
+roundtrip="$fixtures/core-roundtrip.py"
 if [[ ${1:-} != --fixture ]]; then
-    if [[ $# != 2 || ! -x $1 || ! $2 =~ ^(http|browser)$ ]]; then
-        echo "Usage: $0 WORKER_BINARY http|browser" >&2
+    if [[ $# != 3 || ! -x $1 || ! $2 =~ ^(http|browser)$ ]]; then
+        echo "Usage: $0 WORKER_BINARY http|browser HTTPS_FIXTURE_URL" >&2
         exit 2
     fi
-    exec bash "$root/scripts/test-regional-tikv.sh" bash "$0" --fixture "$(realpath "$1")" "$2"
+    python3 "$roundtrip" --check-url "$3"
+    exec bash "$root/scripts/test-regional-tikv.sh" bash "$0" --fixture "$(realpath "$1")" "$2" "$3"
 fi
 shift
 worker=$1
 lane=$2
+fixture_url=$3
 [[ ${OXCRAWL_TEST_TIKV_PD:-} =~ ^127\.0\.0\.1:[0-9]+$ ]] || exit 2
 read -r admit_port old_port new_port < <(python3 - <<'PORTS'
 import socket
@@ -26,12 +29,23 @@ nodes=()
 store_pid=
 signer_pid=
 cleanup() {
-    if (( ${#nodes[@]} )); then kill "${nodes[@]}" 2>/dev/null || true; wait "${nodes[@]}" 2>/dev/null || true; fi
-    if [[ -n $store_pid ]]; then kill "$store_pid" 2>/dev/null || true; fi
-    if [[ -n $signer_pid ]]; then kill "$signer_pid" 2>/dev/null || true; fi
-    rm -r "$scratch"
+    local status=$? pid
+    if (( status != 0 )); then
+        for log in "$scratch"/admit.log "$scratch"/fetch-0.log "$scratch"/fetch-1.log "$scratch"/signer.log; do
+            if [[ -f $log ]]; then tail -15 "$log" >&2; fi
+        done
+    fi
+    for pid in "${nodes[@]}" "$signer_pid" "$store_pid"; do
+        if [[ -n $pid ]]; then kill "$pid" 2>/dev/null || true; fi
+    done
+    for pid in "${nodes[@]}" "$signer_pid" "$store_pid"; do
+        if [[ -n $pid ]]; then wait "$pid" 2>/dev/null || true; fi
+    done
+    rm -r -- "$scratch"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 python3 "$fixtures"/core-test-fixture.py > "$scratch/port" &
 store_pid=$!
 for attempt in {1..40}; do
@@ -43,7 +57,7 @@ read -r store_port < "$scratch/port"
 token=$(python3 -c 'import secrets; print(secrets.token_hex(24))')
 keydir="$scratch/keys"
 install -d -m 0700 "$keydir"
-openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -noenc -days 1 -subj /CN=ubuntu-rehearsal-ca -addext basicConstraints=critical,CA:TRUE -keyout "$keydir/ca.key" -out "$keydir/ca.pem" 2>/dev/null
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -noenc -days 1 -subj /CN=core-handoff-fixture-ca -addext basicConstraints=critical,CA:TRUE -keyout "$keydir/ca.key" -out "$keydir/ca.pem" 2>/dev/null
 for leaf in server client; do
     openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -noenc -subj "/CN=$leaf" -keyout "$keydir/$leaf.key" -out "$keydir/$leaf.csr" 2>/dev/null
     case "$leaf" in
@@ -105,14 +119,14 @@ for scenario in admit fetch-0 fetch-1; do
     nodes+=("$node")
     ready=0
     for attempt in {1..30}; do
-        if curl -fsS --max-time 2 "http://127.0.0.1:$port/ready" >/dev/null 2>&1; then ready=1; break; fi
+        if curl -fsS --noproxy '*' --max-time 2 "http://127.0.0.1:$port/ready" >/dev/null 2>&1; then ready=1; break; fi
         if ! kill -0 "$node" 2>/dev/null; then break; fi
         sleep .25
     done
     if [[ $ready != 1 ]]; then tail -15 "$scratch/$scenario.log" >&2; exit 1; fi
     printf '%s ready\n' "$scenario"
 done
-python3 "$fixtures/core-roundtrip.py" "$lane" "$admit_port" "$token" "${nodes[1]}" "${nodes[2]}" "$scratch"
+python3 "$roundtrip" "$lane" "$admit_port" "$token" "${nodes[1]}" "${nodes[2]}" "$scratch" "$fixture_url"
 wait "${nodes[1]}"
 
 grep -Ec "^/v1/sign(-v3)?$" "$scratch/signer.log" | grep -Eq "^[2-9][0-9]*$|^1[0-9]+$"
