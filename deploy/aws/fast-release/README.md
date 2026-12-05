@@ -34,7 +34,8 @@ a Bookworm build from `main` after the workflow lands. The Bookworm build
 uploads a trial artifact to GitHub. The build artifact includes the executable,
 the builder's `Cargo.lock`, `LICENSE`, `THIRD_PARTY_NOTICES.md`,
 `NATIVE_CRYPTO_LICENSES.txt`, `production-licenses.json` generated from the
-builder's resolved Cargo tree with package sources, and `build-info.txt` with
+builder's resolved Cargo tree with package sources, `core-source.tar.gz` for
+[offline Core builds](../../../docs/native-source.md), and `build-info.txt` with
 the base image tag and immutable `base_image_ref` for `linux/amd64`, build image
 ID, Debian codename, glibc version, Rust compiler details, and incremental build
 mode. The build uses the exact base image reference recorded there. To reuse

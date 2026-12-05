@@ -97,6 +97,7 @@ jobs:
           readelf -W -d "$bundle/oxcrawl-worker" | grep NEEDED
           bash scripts/trace-worker-ingress-io.sh "$bundle/oxcrawl-worker"
           printf '%s\n' "$GITHUB_SHA" > "$bundle/commit"
+          bash scripts/package-native-source.sh "$GITHUB_SHA" "$bundle/core-source.tar.gz"
           python3 scripts/native-bundle.py write "$bundle" "$GITHUB_SHA"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
