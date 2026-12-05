@@ -4,6 +4,9 @@ The native Worker bundle includes `core-source.tar.gz`. The archive contains
 the committed build inputs, the matching `Cargo.lock`, and the Rust
 dependencies at the versions in that lockfile. The `commit` file identifies
 the source revision. Verify the bundle's `SHA256SUMS` before extracting it.
+The bundle verification command below also checks that the archive contains
+the same commit, lockfile, project license, and third-party notices as the
+files alongside the executable.
 
 On Linux, preinstall the Rust toolchain from `rust-toolchain.toml`, a C/C++
 toolchain, CMake, Make, pkg-config, and libclang. Use the architecture and
