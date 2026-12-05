@@ -186,8 +186,14 @@ generic SPDX text. Recover any required original notices from the exact
 upstream source before preparing the distribution notices. The scan covers
 Cargo packages. Review embedded inputs and native code separately, including
 PDF glyph and font data in `pdf-extract` and the AWS-LC sources under
-`aws-lc-sys`. Review the runtime image's OS packages separately as well.
+`aws-lc-sys`.
 [Cargo About output format](https://embarkstudios.github.io/cargo-about/cli/generate/output.html)
+
+Review OS packages in the exact Worker and Browser images selected for
+release. Read `/usr/share/doc/oxcrawl-worker/debian-packages.tsv` in each image
+and use its source package and version columns to identify the corresponding
+Debian source. The inventory also points to the package's copyright file in
+that image. [Debian `dpkg-query` fields](https://manpages.debian.org/trixie/dpkg/dpkg-query.1.en.html)
 
 ## Preparing a public repository
 
