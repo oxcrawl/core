@@ -9,10 +9,11 @@ content region, not a production extraction override.
 ## Local HTTP performance
 
 Run a fixed corpus of 2,000 generated HTML documents on Linux with io_uring.
-The benchmark starts 16 HTTP origins on ephemeral loopback ports and warms
-up to 16 pages before timing. Core retains its normal per-origin pacing. Use
-the same host, build profile, page count, and Core configuration for repeat
-runs. Pass a number from 1 to 2,000 after `measure` for a smaller run.
+The benchmark starts 16 HTTP origins on ephemeral loopback ports. Up to 16
+warmup pages must pass the same status and content checks as timed pages.
+Core retains its normal per-origin pacing. Use the same host, build profile,
+page count, and Core configuration for repeat runs. Pass a number from 1 to
+2,000 after `measure` for a smaller run.
 
 ```sh
 OXCRAWL_ROBOTS_REDIS_URL= cargo run --release --locked -p crawl4rs-bench \
@@ -26,6 +27,20 @@ and unexpected results make the command fail. The workload uses HTTP,
 robots checks, cache bypass, one ring shard, and concurrency 16. The timings
 cover the local crawler pipeline and fixture server. Regional queue latency and
 horizontal capacity require a regional test.
+
+To compare builds, run the same page count on the same host and keep the JSON
+from several independent processes per build.
+
+```sh
+cargo build --release --locked -p crawl4rs-bench --bin crawl4rs-biglocal
+python3 crates/bench/quality/repeat_loopback.py target/release/crawl4rs-biglocal \
+  --pages 2000 --runs 5 > loopback-results.json
+```
+
+The report records the binary SHA-256, Linux kernel, CPU model and available
+logical CPUs, and every raw trial. For complete trial sets it reports the
+minimum, median, and maximum of throughput and of each trial's fetch and
+processing p99. Any incomplete trial makes the combined command exit nonzero.
 
 For the optional Crawl4AI comparison, install `scripts/requirements-compare.txt`
 in a Python environment, then start `crawl4rs-biglocal serve` in one terminal

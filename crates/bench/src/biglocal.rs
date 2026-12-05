@@ -281,7 +281,9 @@ fn request_path(head: &str) -> String {
 async fn measure(count: usize) -> bool {
     let (origins, _servers) = start_fixture(std::iter::repeat_n(0, usize::from(FIXTURE_ORIGINS)));
     let urls = document_urls(&origins, count);
-    let (elapsed, summary) = measure_core(&urls, &default_user_agent()).await;
+    let Some((elapsed, summary)) = measure_core(&urls, &default_user_agent()).await else {
+        return false;
+    };
     println!("{}", summary.report(count, elapsed));
     summary.is_complete(count)
 }
@@ -295,7 +297,9 @@ async fn compare() -> bool {
     }
     let urls = document_urls(&origins, PAGES);
     let ua = default_user_agent();
-    let (elapsed, summary) = measure_core(&urls, &ua).await;
+    let Some((elapsed, summary)) = measure_core(&urls, &ua).await else {
+        return false;
+    };
     eprintln!("time crawl4ai");
     let ai = crawl4ai(&ua, &urls).await.expect("crawl4ai");
     print_report(elapsed, &summary, &ai)
@@ -307,7 +311,7 @@ fn document_urls(origins: &[String], count: usize) -> Vec<String> {
         .collect()
 }
 
-async fn measure_core(urls: &[String], ua: &str) -> (Duration, Summary) {
+async fn measure_core(urls: &[String], ua: &str) -> Option<(Duration, Summary)> {
     let crawler = Crawler::bootstrap_async(Options {
         shards: 1,
         sqpoll: false,
@@ -319,9 +323,24 @@ async fn measure_core(urls: &[String], ua: &str) -> (Duration, Summary) {
     .await
     .expect("probe io_uring and start the HTTP crawler");
     let cfg = run_cfg(ua);
-    let mut warmup = crawler.arun_many_stream(&urls[..urls.len().min(CONCURRENCY)], cfg.clone());
-    while warmup.recv().await.is_some() {}
+    let warmup_urls = &urls[..urls.len().min(CONCURRENCY)];
+    let (elapsed, warmup) = measure_pages(&crawler, warmup_urls, cfg.clone()).await;
+    if !warmup.is_complete(warmup_urls.len()) {
+        eprintln!(
+            "benchmark warmup did not verify every page: {}",
+            warmup.report(warmup_urls.len(), elapsed),
+        );
+        return None;
+    }
 
+    Some(measure_pages(&crawler, urls, cfg).await)
+}
+
+async fn measure_pages(
+    crawler: &Crawler,
+    urls: &[String],
+    cfg: CrawlerRunConfig,
+) -> (Duration, Summary) {
     let mut summary = Summary::default();
     let mut pending = urls.iter().map(String::as_str).collect::<HashSet<_>>();
     let started = Instant::now();
