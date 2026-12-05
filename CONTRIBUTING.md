@@ -255,6 +255,17 @@ binaries, images, or the vendored source archive.
 [PDF glyph list generator at the locked revision](https://github.com/jrmuizel/pdf-extract/blob/47b792ba04c5f3b6e478072b2efb8e1a2a06ec7e/src/glyphlist-export.py) ·
 [Cargo About output format](https://embarkstudios.github.io/cargo-about/cli/generate/output.html)
 
+When evaluating a PDF backend, run
+`cargo test --locked -p crawl4rs-core --lib content::document_tests`.
+The large-page case uses 1 KiB text operands in a PDF below the input limit
+and requires the explicit 8 MiB output-limit error. Returning an error after
+assembling the full page does not bound extraction memory. In an isolated
+test, `pdf_oxide` 0.3.78 with only `legacy-crypto` tried to allocate 2 GiB
+before returning text for a comparable single-page input. Review Adobe
+CID mappings and any bundled fonts separately from a replacement crate's
+license declaration.
+[PDFOxide 0.3.78 extraction implementation](https://github.com/yfedoseev/pdf_oxide/blob/ad49c4cb3638dc950a29350ef882161372fde473/src/document.rs)
+
 Review OS packages in the exact Worker and Browser images selected for
 release. Read `/usr/share/doc/oxcrawl-worker/debian-packages.tsv` in each image
 and use its source package and version columns to identify the corresponding
