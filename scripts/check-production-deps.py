@@ -10,8 +10,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 WORKER = "crawl4rs-cli"
 LICENSE_FILES = {
-    "NATIVE_CRYPTO_LICENSES.txt": {"aws-lc-rs", "aws-lc-sys", "ring"},
-    "SUPPLEMENTAL_DEPENDENCY_LICENSES.txt": {"alloc-stdlib", "base64-simd", "prost", "selectors", "vsimd"},
+    ("NATIVE_CRYPTO_LICENSES.txt", "LICENSE"): {"aws-lc-rs", "aws-lc-sys", "ring"},
+    ("SUPPLEMENTAL_DEPENDENCY_LICENSES.txt", "LICENSE"): {
+        "alloc-stdlib", "base64-simd", "prost", "selectors", "vsimd",
+    },
+    ("SUPPLEMENTAL_DEPENDENCY_LICENSES.txt", "Adobe Glyph List"): {"pdf-extract"},
 }
 FORBIDDEN = {
     "rusqlite",
@@ -40,7 +43,7 @@ def package_row(line, tree_root):
     return name, version[1:], source, license_expression
 
 
-def check_license_notices(packages, filename, covered):
+def check_license_notices(packages, filename, section, covered):
     required = sorted((name, version, source) for name, version, source, _ in packages
                       if name in covered)
     if not required:
@@ -49,10 +52,10 @@ def check_license_notices(packages, filename, covered):
     headers = set((ROOT / filename).read_text(encoding="utf-8").splitlines())
     missing = [
         f"{name} {version} ({source})" for name, version, source in required
-        if source != "crates.io" or f"----- {name} {version} / LICENSE -----" not in headers
+        if source != "crates.io" or f"----- {name} {version} / {section} -----" not in headers
     ]
     if missing:
-        raise ValueError(f"{filename} needs original license texts for {', '.join(missing)}.")
+        raise ValueError(f"{filename} needs {section} notices for {', '.join(missing)}.")
 
 
 def main():
@@ -129,8 +132,8 @@ def main():
             return 1
 
         try:
-            for filename, covered in LICENSE_FILES.items():
-                check_license_notices(packages, filename, covered)
+            for (filename, section), covered in LICENSE_FILES.items():
+                check_license_notices(packages, filename, section, covered)
         except (OSError, ValueError) as error:
             print(error, file=sys.stderr)
             return 1
