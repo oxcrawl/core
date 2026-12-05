@@ -312,6 +312,7 @@ OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ----- pdftotext-rs 0.1.0 / Adobe CMap resources -----
+Source: https://github.com/adobe-type-tools/cmap-resources/blob/f5cf3bca7fdfeaceb77aa82847e974f2306c20b4/LICENSE.md
 Source: https://github.com/Opex-Technologies-Pte-Ltd/pdftotext-rs/tree/3da23605a23e2bc29c64d352014ab11ac8a87414/pdftotext-rs/src/data/cid2uni/LICENSE-adobe-cmap-resources.md
 
 Copyright 1990-2023 Adobe. All rights reserved.
