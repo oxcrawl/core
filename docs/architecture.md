@@ -4,6 +4,42 @@
 
 总览图见 [README 的架构章节](../README.md#architecture)。
 
+## 组件职责与跨仓库契约
+
+| 组件 | 职责 | 不负责 |
+| --- | --- | --- |
+| Admit | 内部请求接收、任务入队、结果读取和等待 | 站点抓取、用户账务 |
+| HTTP / Browser Fetch | 分区领取、租约续期、抓取与内容处理 | 公网认证、配额结算 |
+| 区域 TiKV | 任务、分区、租约、事件及结果元数据 | 用户账号账本 |
+| 对象存储 | 按策略保存正文、产物及归档 | 任务调度 |
+| Gateway（独立仓库） | 公网 API、租户认证、配额和账务 | 直接抓取站点 |
+
+```mermaid
+sequenceDiagram
+    participant G as Gateway
+    participant A as Admit
+    participant T as Regional TiKV
+    participant F as Fetch lane
+    participant O as Object storage
+    G->>A: Submit
+    A->>T: Admit task
+    A-->>G: Task identity
+    F->>T: Claim with lease
+    F->>F: Fetch and process
+    opt Eligible fast path
+        F-->>A: Early Markdown
+        A-->>G: Provisional result
+    end
+    F->>O: Store retained artifacts
+    F->>T: Fenced durable publication
+    F-->>A: Commit notification (optional)
+    G->>A: Wait or read by task ID
+    A->>T: Read committed state
+    A-->>G: Durable result
+```
+
+图为逻辑交互，不限定同步接口的实际响应顺序；早期结果和通知均不是持久化确认。Gateway 的账务及公开响应契约见 [Gateway 架构](https://github.com/oxcrawl/gateway/blob/main/docs/architecture.md)。
+
 ## 请求和恢复路径
 
 - **接收与执行。** Gateway 提交 scrape、crawl、batch 或 map。Admit 校验来源和请求参数，把工作写入区域 TiKV。Fetch 按 lane 心跳、申请分区并按空闲槽位领取。申请分区时会分批清理过期心跳，扫描未覆盖全部成员时保留现有有效分区。分页和 SSE 读取持久化结果及事件。Browser Fetch 可预热常驻 Chromium，复用进程的无会话抓取使用独立上下文，页面结束后销毁该上下文。
