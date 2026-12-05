@@ -19,6 +19,7 @@ MEMBERS = {
     "LICENSE": b"AGPL license text fixture\n",
     "THIRD_PARTY_NOTICES.md": b"# Fixture notices\n",
     "NATIVE_CRYPTO_LICENSES.txt": b"Native crypto license fixture\n",
+    "SUPPLEMENTAL_DEPENDENCY_LICENSES.txt": b"Supplemental license fixture\n",
     "core-source.tar.gz": b"Source archive fixture\n",
 }
 

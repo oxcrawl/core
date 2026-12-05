@@ -171,6 +171,26 @@ build-lib = { path = "../build-lib" }
         current = self.run_gate(*options, locked=False)
         self.assertEqual(current.returncode, 0, current.stderr)
 
+    def test_captured_dependency_versions_require_each_supplemental_notice(self):
+        captured = self.root / "production-dependencies.tsv"
+        captured.write_text(
+            "crawl4rs-cli v0.1.0 (/src)\tAGPL-3.0-only\n"
+            "alloc-stdlib v0.2.4\tBSD-3-Clause\nalloc-stdlib v0.3.0\tBSD-3-Clause\n",
+            encoding="utf-8",
+        )
+        notices = self.root / "SUPPLEMENTAL_DEPENDENCY_LICENSES.txt"
+        notices.write_text("----- alloc-stdlib 0.2.4 / LICENSE -----\nLicense fixture\n", encoding="utf-8")
+        options = ("--license-inventory", "--tree-file", captured, "--tree-root", "/src")
+        missing = self.run_gate(*options, locked=False)
+        self.assertEqual(missing.returncode, 1)
+        self.assertIn("alloc-stdlib 0.3.0 (crates.io)", missing.stderr)
+        self.assertEqual(missing.stdout, "")
+
+        with notices.open("a", encoding="utf-8") as file:
+            file.write("----- alloc-stdlib 0.3.0 / LICENSE -----\nLicense fixture\n")
+        complete = self.run_gate(*options, locked=False)
+        self.assertEqual(complete.returncode, 0, complete.stderr)
+
     def test_inventory_keeps_a_path_and_git_dependency_with_the_same_name_and_version(self):
         self.env["CARGO_HOME"] = str(self.root / "cargo-home")
         local = self.package("shared-name", 'license = "MIT"\n')

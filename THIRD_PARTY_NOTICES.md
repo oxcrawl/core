@@ -36,6 +36,19 @@ file alongside the executable. When updating these crates, refresh these
 texts from the locked releases and check their native sources for additional
 license files.
 
+## Additional Rust dependencies
+
+`SUPPLEMENTAL_DEPENDENCY_LICENSES.txt` contains license texts for the locked
+`alloc-stdlib`, `base64-simd`, `prost`, `selectors`, and `vsimd` versions.
+The file records the source of each text. The `selectors` source includes
+MPL-2.0 notices that point to Mozilla's published license, and its unmodified
+crate source is available in `vendor/selectors-0.41.0/` in the native source
+archive. The other texts come from the upstream commits recorded in the
+respective crate archives. Worker and Browser images install the file under
+`/usr/share/doc/oxcrawl-worker/`. The native Worker binary and source bundles
+include the same file.
+[Mozilla Public License 2.0](https://www.mozilla.org/en-US/MPL/2.0/)
+
 ## Debian runtime packages
 
 The Worker and Browser images include Debian software. In each image,

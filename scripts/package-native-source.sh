@@ -22,7 +22,7 @@ source="$staging/core-source"
 mkdir -p "$source/.cargo" "$staging/cargo-home"
 git -C "$root" archive "$revision" -- \
     Cargo.toml Cargo.lock rust-toolchain.toml crates \
-    LICENSE THIRD_PARTY_NOTICES.md NATIVE_CRYPTO_LICENSES.txt \
+    LICENSE THIRD_PARTY_NOTICES.md NATIVE_CRYPTO_LICENSES.txt SUPPLEMENTAL_DEPENDENCY_LICENSES.txt \
     .dockerignore Dockerfile Dockerfile.browser \
     scripts/crawl4ai_biglocal.py scripts/install-sccache.sh scripts/io-contract.json \
     docs/native-source.md |
