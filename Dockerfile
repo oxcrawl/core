@@ -1,10 +1,12 @@
 ARG WORKER_BUILD_IMAGE=build
 ARG CORE_BUILD_IMAGE=rust:1.100.0-trixie
-FROM ${CORE_BUILD_IMAGE} AS build
+FROM ${CORE_BUILD_IMAGE} AS toolchain
 WORKDIR /src
 RUN apt-get update \
     && apt-get install -y --no-install-recommends cmake g++ make pkg-config libclang-dev \
     && rm -rf /var/lib/apt/lists/*
+
+FROM toolchain AS build
 ARG CARGO_BUILD_JOBS=4
 ENV CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}
 # The base image pins Rust; CI images do not need the editor lint components.
