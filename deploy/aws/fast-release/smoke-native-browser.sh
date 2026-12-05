@@ -45,7 +45,14 @@ output=$(systemd-run --quiet --wait --collect --pipe \
     --property=NoNewPrivileges=yes --property=ProtectSystem=strict --property=LimitMEMLOCK=8M \
     --property=RuntimeMaxSec=40 --setenv=HOME=/tmp --setenv=OXCRAWL_ROLE=fetch \
     --setenv=OXCRAWL_IO_POLICY=strict --setenv=OXCRAWL_WORKER_ROLE=browser --setenv=OXCRAWL_CHROME_NO_SANDBOX=1 \
-    --setenv=PATH=/usr/local/bin:/usr/bin:/bin /usr/local/bin/oxcrawl-worker probe-io)
+    --setenv=PATH=/usr/local/bin:/usr/bin:/bin /bin/sh -eu -c '
+        . /etc/os-release
+        if [ "$ID:$VERSION_ID" != ubuntu:26.04 ]; then
+            printf "Native Browser staging requires an Ubuntu 26.04 runtime.\n" >&2
+            exit 1
+        fi
+        exec /usr/local/bin/oxcrawl-worker probe-io
+    ')
 printf '%s\n' "$output"
 python3 -c 'import json,sys; result=json.loads(sys.argv[1].splitlines()[-1]); assert all(result.get(k) is True for k in ("browser_startup_probed","worker_ingress_roundtrip","strict_process_ready"))' "$output"
 printf 'Native Browser probe passed with runtime %s and Core %s\n' "${root##*/}" "$commit"
