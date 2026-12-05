@@ -1,11 +1,11 @@
 //! Local multi-page site and a timed HTTP comparison against crawl4ai.
 //!
-//! `serve` keeps the site up. `compare` fetches every article with crawl4rs,
-//! then asks crawl4ai for the same list.
+//! `measure` runs Core against its own loopback fixture. `serve` and `compare`
+//! run the same corpus for an optional comparison with crawl4ai.
 
 use crawl4rs::{CacheMode, Crawler, CrawlerRunConfig, FetchMode, Options, default_user_agent};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -16,42 +16,80 @@ use std::time::{Duration, Instant};
 const PAGES: usize = 2000;
 const SECTIONS: usize = 10;
 const CONCURRENCY: usize = 16;
-const PORT: u16 = 8765;
-const PYTHON: &str = "/home/operator/.cache/crawl4ai-venv/bin/python";
-const AI_PY: &str = "/tmp/bigsite_ai.py";
+const FIRST_PORT: u16 = 8765;
+const FIXTURE_ORIGINS: u16 = 16;
+const MAX_CONNECTIONS: usize = CONCURRENCY * 4;
+const MAX_REQUEST_HEADER_BYTES: usize = 16 * 1024;
 
 fn main() {
-    match std::env::args().nth(1).as_deref() {
-        Some("serve") => serve_forever(),
-        Some("compare") => {
-            let runtime = tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()
-                .expect("runtime");
-            runtime.block_on(compare());
+    let mut args = std::env::args().skip(1);
+    let command = args.next();
+    let pages = args.next();
+    match (command.as_deref(), pages.as_deref(), args.next()) {
+        (Some("serve"), None, None) => serve_forever(),
+        (Some("compare"), None, None) => {
+            if !runtime().block_on(compare()) {
+                std::process::exit(1);
+            }
         }
-        _ => {
-            eprintln!("usage: crawl4rs-biglocal serve|compare");
-            std::process::exit(2);
+        (Some("measure"), pages, None) => {
+            let count = match pages {
+                None => PAGES,
+                Some(value) => match value.parse::<usize>() {
+                    Ok(count) if (1..=PAGES).contains(&count) => count,
+                    _ => usage(),
+                },
+            };
+            if !runtime().block_on(measure(count)) {
+                std::process::exit(1);
+            }
         }
+        _ => usage(),
     }
 }
 
+fn usage() -> ! {
+    eprintln!("usage: crawl4rs-biglocal serve | compare | measure [1..={PAGES}]");
+    std::process::exit(2);
+}
+
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("runtime")
+}
+
 fn serve_forever() {
-    let pages = Arc::new(site());
-    let docs: Vec<_> = pages
-        .iter()
-        .filter(|(path, _)| path.starts_with("/doc/"))
-        .map(|(_, body)| body.len())
-        .collect();
-    let avg = docs.iter().sum::<usize>() / docs.len().max(1);
-    let listener = TcpListener::bind(("127.0.0.1", PORT)).expect("bind 127.0.0.1:8765");
+    let (origins, servers) = start_fixture(FIRST_PORT..FIRST_PORT + FIXTURE_ORIGINS);
     println!(
-        "listening http://127.0.0.1:{PORT} pages {} docs {} avg_doc_bytes {avg}",
-        pages.len(),
-        docs.len()
+        "serving {PAGES} documents on {} loopback origins",
+        origins.len()
     );
-    serve(listener, pages);
+    for server in servers {
+        server.join().expect("fixture listener");
+    }
+}
+
+fn start_fixture(
+    ports: impl IntoIterator<Item = u16>,
+) -> (Vec<String>, Vec<std::thread::JoinHandle<()>>) {
+    let listeners = ports
+        .into_iter()
+        .map(|port| TcpListener::bind(("127.0.0.1", port)).expect("bind loopback fixture"))
+        .collect::<Vec<_>>();
+    let pages = Arc::new(site());
+    let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
+    listeners
+        .into_iter()
+        .map(|listener| {
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            let pages = pages.clone();
+            let slots = slots.clone();
+            let server = std::thread::spawn(move || serve(listener, pages, slots));
+            (origin, server)
+        })
+        .unzip()
 }
 
 fn site() -> HashMap<String, Vec<u8>> {
@@ -74,6 +112,7 @@ fn site() -> HashMap<String, Vec<u8>> {
     hub.push_str("</ul></body></html>");
     pages.insert("/".into(), hub.into_bytes());
     pages.insert("/health".into(), b"ok".to_vec());
+    pages.insert("/robots.txt".into(), b"User-agent: *\nAllow: /\n".to_vec());
     pages
 }
 
@@ -158,19 +197,30 @@ fn doc_page(doc: usize) -> String {
     html
 }
 
-fn serve(listener: TcpListener, pages: Arc<HashMap<String, Vec<u8>>>) {
+fn serve(
+    listener: TcpListener,
+    pages: Arc<HashMap<String, Vec<u8>>>,
+    slots: Arc<tokio::sync::Semaphore>,
+) {
     for stream in listener.incoming() {
         let Ok(sock) = stream else {
             break;
         };
+        let Ok(slot) = slots.clone().try_acquire_owned() else {
+            continue;
+        };
         let pages = Arc::clone(&pages);
-        std::thread::spawn(move || handle(sock, pages));
+        std::thread::spawn(move || {
+            let _slot = slot;
+            handle(sock, pages);
+        });
     }
 }
 
 fn handle(mut sock: TcpStream, pages: Arc<HashMap<String, Vec<u8>>>) {
     let _ = sock.set_nodelay(true);
     let _ = sock.set_read_timeout(Some(Duration::from_secs(8)));
+    let _ = sock.set_write_timeout(Some(Duration::from_secs(8)));
     let mut buf = Vec::new();
     let mut tmp = [0u8; 8192];
     loop {
@@ -179,12 +229,17 @@ fn handle(mut sock: TcpStream, pages: Arc<HashMap<String, Vec<u8>>>) {
             Ok(n) => buf.extend_from_slice(&tmp[..n]),
         }
         while let Some(end) = header_end(&buf) {
+            if end > MAX_REQUEST_HEADER_BYTES {
+                return;
+            }
             let head = String::from_utf8_lossy(&buf[..end]).to_string();
             buf.drain(..end);
             let path = request_path(&head);
             let close = head.to_ascii_lowercase().contains("connection: close");
             let (status, kind, body) = match pages.get(&path) {
-                Some(body) if path == "/health" => ("200 OK", "text/plain", body.as_slice()),
+                Some(body) if matches!(path.as_str(), "/health" | "/robots.txt") => {
+                    ("200 OK", "text/plain", body.as_slice())
+                }
                 Some(body) => ("200 OK", "text/html; charset=utf-8", body.as_slice()),
                 None => ("404 Not Found", "text/plain", &b""[..]),
             };
@@ -199,6 +254,9 @@ fn handle(mut sock: TcpStream, pages: Arc<HashMap<String, Vec<u8>>>) {
             if close {
                 return;
             }
+        }
+        if buf.len() >= MAX_REQUEST_HEADER_BYTES {
+            return;
         }
     }
 }
@@ -220,38 +278,62 @@ fn request_path(head: &str) -> String {
     }
 }
 
-async fn compare() {
-    let origin = format!("http://127.0.0.1:{PORT}");
-    wait_ready(&origin);
-    let urls: Vec<String> = (0..PAGES)
-        .map(|doc| format!("{origin}/doc/{doc}"))
-        .collect();
+async fn measure(count: usize) -> bool {
+    let (origins, _servers) = start_fixture(std::iter::repeat_n(0, usize::from(FIXTURE_ORIGINS)));
+    let urls = document_urls(&origins, count);
+    let (elapsed, summary) = measure_core(&urls, &default_user_agent()).await;
+    println!("{}", summary.report(count, elapsed));
+    summary.is_complete(count)
+}
+
+async fn compare() -> bool {
+    let origins = (FIRST_PORT..FIRST_PORT + FIXTURE_ORIGINS)
+        .map(|port| format!("http://127.0.0.1:{port}"))
+        .collect::<Vec<_>>();
+    for origin in &origins {
+        wait_ready(origin);
+    }
+    let urls = document_urls(&origins, PAGES);
     let ua = default_user_agent();
-    let cache_dir = std::env::temp_dir().join(format!("crawl4rs-biglocal-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&cache_dir);
-    let crawler = Crawler::bootstrap(Options {
-        shards: 1,
-        sqpoll: false,
-        cache_dir,
-        per_host_rps: 10_000.0,
-        max_in_flight: CONCURRENCY,
-        browser: Default::default(),
-        local_browser: true,
-        request_signer: None,
-        require_request_signing: false,
-    })
-    .expect("bootstrap");
-    let cfg = run_cfg(&ua);
-    eprintln!("warmup crawl4rs");
-    let _ = crawler.arun_many(&urls[..CONCURRENCY], cfg.clone()).await;
-    eprintln!("time crawl4rs");
-    let started = Instant::now();
-    let pages = crawler.arun_many(&urls, cfg).await;
-    let rs_ms = started.elapsed().as_secs_f64() * 1000.0;
-    let rs = summarize(&pages);
+    let (elapsed, summary) = measure_core(&urls, &ua).await;
     eprintln!("time crawl4ai");
     let ai = crawl4ai(&ua, &urls).await.expect("crawl4ai");
-    print_report(rs_ms, &rs, &ai);
+    print_report(elapsed, &summary, &ai)
+}
+
+fn document_urls(origins: &[String], count: usize) -> Vec<String> {
+    (0..count)
+        .map(|doc| format!("{}/doc/{doc}", origins[doc % origins.len()]))
+        .collect()
+}
+
+async fn measure_core(urls: &[String], ua: &str) -> (Duration, Summary) {
+    let crawler = Crawler::bootstrap_async(Options {
+        shards: 1,
+        sqpoll: false,
+        per_host_rps: 10_000.0,
+        max_in_flight: CONCURRENCY,
+        local_browser: false,
+        ..Options::default()
+    })
+    .await
+    .expect("probe io_uring and start the HTTP crawler");
+    let cfg = run_cfg(ua);
+    let mut warmup = crawler.arun_many_stream(&urls[..urls.len().min(CONCURRENCY)], cfg.clone());
+    while warmup.recv().await.is_some() {}
+
+    let mut summary = Summary::default();
+    let mut pending = urls.iter().map(String::as_str).collect::<HashSet<_>>();
+    let started = Instant::now();
+    let mut results = crawler.arun_many_stream(urls, cfg);
+    while let Some(page) = results.recv().await {
+        summary.record(&mut pending, page);
+    }
+    let elapsed = started.elapsed();
+    summary.missing = pending.len();
+    summary.fetch_ms.sort_by(f64::total_cmp);
+    summary.process_ms.sort_by(f64::total_cmp);
+    (elapsed, summary)
 }
 
 fn run_cfg(ua: &str) -> CrawlerRunConfig {
@@ -267,59 +349,76 @@ fn run_cfg(ua: &str) -> CrawlerRunConfig {
     }
 }
 
+#[derive(Default)]
 struct Summary {
-    pages: usize,
-    ok_pages: usize,
-    marker_hits: usize,
-    markdown_chars: usize,
+    verified: usize,
+    failed: usize,
+    first_failed_status: Option<u16>,
+    first_error: Option<String>,
+    invalid_content: usize,
+    missing: usize,
+    unexpected: usize,
+    markdown_bytes: usize,
     fetch_ms: Vec<f64>,
     process_ms: Vec<f64>,
-    error: String,
 }
 
-fn summarize(pages: &[crawl4rs::CrawlResult]) -> Summary {
-    let mut fetch_ms = Vec::with_capacity(pages.len());
-    let mut process_ms = Vec::with_capacity(pages.len());
-    let mut markdown_chars = 0;
-    let mut marker_hits = 0;
-    let mut errors = Vec::new();
-    for page in pages {
-        fetch_ms.push(page.fetch_us as f64 / 1000.0);
-        process_ms.push(page.process_us as f64 / 1000.0);
-        markdown_chars += page.markdown.raw.len();
-        if let Some(token) = token_of(&page.url)
-            && page.markdown.raw.contains(&token)
-        {
-            marker_hits += 1;
-        }
-        if !page.success && !page.error_message.is_empty() {
-            errors.push(page.error_message.clone());
+impl Summary {
+    fn is_complete(&self, requested: usize) -> bool {
+        self.verified == requested && self.unexpected == 0
+    }
+
+    fn record(&mut self, pending: &mut HashSet<&str>, page: crawl4rs::CrawlResult) {
+        if !pending.remove(page.url.as_str()) {
+            self.unexpected += 1;
+        } else if !page.success || page.status_code != Some(200) {
+            if self.failed == 0 {
+                self.first_failed_status = page.status_code;
+                self.first_error = Some(page.error_message.chars().take(160).collect());
+            }
+            self.failed += 1;
+        } else if !token_of(&page.url).is_some_and(|token| page.markdown.raw.contains(&token)) {
+            self.invalid_content += 1;
+        } else {
+            self.verified += 1;
+            self.markdown_bytes += page.markdown.raw.len();
+            self.fetch_ms.push(page.fetch_us as f64 / 1000.0);
+            self.process_ms.push(page.process_us as f64 / 1000.0);
         }
     }
-    fetch_ms.sort_by(f64::total_cmp);
-    process_ms.sort_by(f64::total_cmp);
-    Summary {
-        pages: pages.len(),
-        ok_pages: pages.iter().filter(|page| page.success).count(),
-        marker_hits,
-        markdown_chars,
-        fetch_ms,
-        process_ms,
-        error: errors.join("; "),
+
+    fn report(&self, requested: usize, elapsed: Duration) -> Value {
+        json!({
+            "requested": requested,
+            "verified": self.verified,
+            "failed": self.failed,
+            "first_failed_status": self.first_failed_status,
+            "first_error": self.first_error,
+            "invalid_content": self.invalid_content,
+            "missing": self.missing,
+            "duplicate_or_unexpected": self.unexpected,
+            "concurrency": CONCURRENCY,
+            "fixture_origins": FIXTURE_ORIGINS,
+            "elapsed_ms": elapsed.as_secs_f64() * 1000.0,
+            "verified_pages_per_second": pages_per_sec(self.verified, elapsed.as_secs_f64() * 1000.0),
+            "verified_markdown_bytes": self.markdown_bytes,
+            "verified_fetch_ms": percentiles(&self.fetch_ms),
+            "verified_process_ms": percentiles(&self.process_ms),
+        })
     }
 }
 
 fn token_of(url: &str) -> Option<String> {
-    let tail = url.trim_end_matches('/').rsplit('/').next()?;
-    Some(format!("page-token-{tail}"))
+    let tail = url.rsplit('/').next()?;
+    Some(format!("page-token-{tail}。"))
 }
 
-fn percentile(sorted: &[f64], p: f64) -> f64 {
-    if sorted.is_empty() {
-        return 0.0;
-    }
-    let index = ((sorted.len() - 1) as f64 * p).round() as usize;
-    sorted[index]
+fn percentiles(sorted: &[f64]) -> Value {
+    let at = |percent: usize| {
+        let rank = (sorted.len() * percent).div_ceil(100);
+        rank.checked_sub(1).map(|index| sorted[index])
+    };
+    json!({"p50": at(50), "p95": at(95), "p99": at(99)})
 }
 
 async fn crawl4ai(ua: &str, urls: &[String]) -> std::io::Result<Value> {
@@ -328,8 +427,9 @@ async fn crawl4ai(ua: &str, urls: &[String]) -> std::io::Result<Value> {
         "urls": urls,
         "concurrency": CONCURRENCY,
     });
-    let mut child = tokio::process::Command::new(PYTHON)
-        .arg(AI_PY)
+    let python = std::env::var_os("CRAWL4AI_PYTHON").unwrap_or_else(|| "python3".into());
+    let mut child = tokio::process::Command::new(python)
+        .args(["-c", include_str!("../../../scripts/crawl4ai_biglocal.py")])
         .env("CRAWL4AI_NO_CLOUD_NOTICE", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -364,43 +464,20 @@ async fn crawl4ai(ua: &str, urls: &[String]) -> std::io::Result<Value> {
         .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err.to_string()))
 }
 
-fn print_report(rs_ms: f64, rs: &Summary, ai: &Value) {
+fn print_report(elapsed: Duration, rs: &Summary, ai: &Value) -> bool {
+    let rs_ms = elapsed.as_secs_f64() * 1000.0;
     let ai_ms = ai["ms"].as_f64().unwrap_or(0.0);
-    let ai_ok = ai["ok_pages"].as_u64().unwrap_or(0);
-    let ai_pages = ai["pages"].as_u64().unwrap_or(0);
-    let ai_hits = ai["marker_hits"].as_u64().unwrap_or(0);
-    let ai_chars = ai["markdown_chars"].as_u64().unwrap_or(0);
-    let ai_version = ai["version"].as_str().unwrap_or("");
-    let ai_error = ai["error"].as_str().unwrap_or("");
-    println!("site http://127.0.0.1:{PORT}");
-    println!(
-        "docs {PAGES}  concurrency {CONCURRENCY}  http  cache bypass  robots off  per_host_rps 10000"
-    );
-    println!(
-        "crawl4rs  {rs_ms:.1} ms  ok {}/{}  marker {}  markdown_chars {}  fetch_p50 {:.1} ms  fetch_p95 {:.1} ms  process_p50 {:.1} ms  process_p95 {:.1} ms  {:.1} pages/s",
-        rs.ok_pages,
-        rs.pages,
-        rs.marker_hits,
-        rs.markdown_chars,
-        percentile(&rs.fetch_ms, 0.50),
-        percentile(&rs.fetch_ms, 0.95),
-        percentile(&rs.process_ms, 0.50),
-        percentile(&rs.process_ms, 0.95),
-        pages_per_sec(rs.ok_pages, rs_ms),
-    );
-    if !rs.error.is_empty() {
-        println!("crawl4rs_error {}", trim(&rs.error));
-    }
-    println!(
-        "crawl4ai {ai_version}  {ai_ms:.1} ms  ok {ai_ok}/{ai_pages}  marker {ai_hits}  markdown_chars {ai_chars}  {:.1} pages/s",
-        pages_per_sec(ai_ok as usize, ai_ms),
-    );
-    if !ai_error.is_empty() {
-        println!("crawl4ai_error {}", trim(ai_error));
-    }
-    if rs_ms > 0.0 && ai_ms > 0.0 {
+    println!("site {FIXTURE_ORIGINS} loopback origins starting at port {FIRST_PORT}");
+    println!("docs {PAGES}  concurrency {CONCURRENCY}  http  cache bypass  robots on");
+    println!("crawl4rs {}", rs.report(PAGES, elapsed));
+    println!("crawl4ai {ai}");
+    let complete = rs.is_complete(PAGES)
+        && ai["verified"].as_u64() == Some(PAGES as u64)
+        && ai["duplicate_or_unexpected"].as_u64() == Some(0);
+    if complete && rs_ms > 0.0 && ai_ms > 0.0 {
         println!("wall_ratio crawl4rs/crawl4ai {:.3}", rs_ms / ai_ms);
     }
+    complete
 }
 
 fn pages_per_sec(pages: usize, ms: f64) -> f64 {
@@ -409,10 +486,6 @@ fn pages_per_sec(pages: usize, ms: f64) -> f64 {
     } else {
         pages as f64 / (ms / 1000.0)
     }
-}
-
-fn trim(text: &str) -> String {
-    text.chars().take(300).collect()
 }
 
 fn wait_ready(origin: &str) {
@@ -432,4 +505,58 @@ fn wait_ready(origin: &str) {
     }
     eprintln!("site is not up at {origin}");
     std::process::exit(1);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accounting_requires_one_successful_response_with_the_exact_marker_per_url() {
+        let urls = document_urls(
+            &[
+                "http://127.0.0.1:8765".into(),
+                "http://127.0.0.1:8766".into(),
+            ],
+            4,
+        );
+        assert_eq!(urls[2], "http://127.0.0.1:8765/doc/2");
+        assert_eq!(urls[3], "http://127.0.0.1:8766/doc/3");
+        let mut pending = urls.iter().map(String::as_str).collect::<HashSet<_>>();
+        let page = |index: usize, status, marker: &str| {
+            let mut result = crawl4rs::CrawlResult::failure(&urls[index], "");
+            result.success = true;
+            result.status_code = Some(status);
+            result.markdown.raw = marker.into();
+            result
+        };
+        let mut summary = Summary::default();
+        summary.record(&mut pending, page(0, 200, "page-token-0。"));
+        summary.record(&mut pending, page(0, 200, "page-token-0。"));
+        summary.record(&mut pending, page(1, 200, "page-token-10。"));
+        summary.record(&mut pending, page(2, 404, "page-token-2。"));
+        summary.missing = pending.len();
+        let report = summary.report(urls.len(), Duration::from_secs(2));
+        assert_eq!(report["verified"], 1);
+        assert_eq!(report["invalid_content"], 1);
+        assert_eq!(report["failed"], 1);
+        assert_eq!(report["first_failed_status"], 404);
+        assert_eq!(report["missing"], 1);
+        assert_eq!(report["duplicate_or_unexpected"], 1);
+        assert_eq!(report["verified_pages_per_second"], 0.5);
+        assert!(!summary.is_complete(urls.len()));
+    }
+
+    #[test]
+    fn latency_percentiles_use_nearest_rank_and_distinguish_empty_samples() {
+        let values = (1..=20).map(f64::from).collect::<Vec<_>>();
+        assert_eq!(
+            percentiles(&values),
+            json!({"p50": 10.0, "p95": 19.0, "p99": 20.0})
+        );
+        assert_eq!(
+            percentiles(&[]),
+            json!({"p50": null, "p95": null, "p99": null})
+        );
+    }
 }

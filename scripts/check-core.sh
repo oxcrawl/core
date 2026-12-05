@@ -64,3 +64,4 @@ python3 scripts/run-selected-rust-tests.py -p crawl4rs-server --lib \
   service::page_list::tests:: service::result_wait::tests:: service::trial::tests:: internal::response_tests::
 cargo test --locked -p crawl4rs --lib --test batch_stream --test adaptive
 cargo test --locked -p crawl4rs-cli --test startup
+cargo test --locked -p crawl4rs-bench --bin crawl4rs-biglocal

@@ -6,6 +6,35 @@ credentials. `sites.json` contains the twelve original pages and four explicit
 replacement pages; original failures are retained. Roots describe the reference
 content region, not a production extraction override.
 
+## Local HTTP performance
+
+Run a fixed corpus of 2,000 generated HTML documents on Linux with io_uring.
+The benchmark starts 16 HTTP origins on ephemeral loopback ports and warms
+up to 16 pages before timing. Core retains its normal per-origin pacing. Use
+the same host, build profile, page count, and Core configuration for repeat
+runs. Pass a number from 1 to 2,000 after `measure` for a smaller run.
+
+```sh
+OXCRAWL_ROBOTS_REDIS_URL= cargo run --release --locked -p crawl4rs-bench \
+  --bin crawl4rs-biglocal -- measure
+```
+
+The JSON result includes batch wall time, verified pages per second, failures,
+and fetch and processing p50, p95, and p99 for verified pages. Fetch time
+includes waiting for the origin's request interval. Every URL must return HTTP 200 and its exact Markdown marker. Missing, duplicate,
+and unexpected results make the command fail. The workload uses HTTP,
+robots checks, cache bypass, one ring shard, and concurrency 16. The timings
+cover the local crawler pipeline and fixture server. Regional queue latency and
+horizontal capacity require a regional test.
+
+For the optional Crawl4AI comparison, install `scripts/requirements-compare.txt`
+in a Python environment, then start `crawl4rs-biglocal serve` in one terminal
+and run `CRAWL4AI_PYTHON=/path/to/python crawl4rs-biglocal compare` in another.
+Both commands use the same local fixtures on ports 8765 through 8780. The
+comparison prints a wall-time ratio only when both sides verify the full corpus.
+Core retains its normal publisher pacing in the comparison. The ratio includes
+any differences in scheduling and rate policy.
+
 ## Firecrawl public scrape-content dataset
 
 Download the CSV export of the
