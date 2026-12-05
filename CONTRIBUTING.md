@@ -266,6 +266,16 @@ CID mappings and any bundled fonts separately from a replacement crate's
 license declaration.
 [PDFOxide 0.3.78 extraction implementation](https://github.com/yfedoseev/pdf_oxide/blob/ad49c4cb3638dc950a29350ef882161372fde473/src/document.rs)
 
+Hayro 0.9.0's interpreter can deliver glyph runs as it walks a page.
+Its `Device` interface has no return value that can stop interpretation.
+In an isolated test with its bundled fonts and CMaps enabled, Hayro
+continued processing the page after the text device reached its limit.
+With both features disabled, it emitted no glyphs for the unembedded
+Helvetica fixtures. A replacement using this interpreter would need a way
+to stop interpretation and a verified source for its required font data.
+[Hayro 0.9.0 device interface](https://docs.rs/hayro-interpret/0.9.0/hayro_interpret/trait.Device.html) ·
+[Hayro font data notices](https://docs.rs/hayro-font/0.5.0/hayro_font/)
+
 Review OS packages in the exact Worker and Browser images selected for
 release. Read `/usr/share/doc/oxcrawl-worker/debian-packages.tsv` in each image
 and use its source package and version columns to identify the corresponding
