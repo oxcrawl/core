@@ -211,93 +211,28 @@ locked revision. A license entry with a missing `source_path` can contain a
 generic SPDX text. Recover any required original notices from the exact
 upstream source before preparing the distribution notices. The scan covers
 Cargo packages. Review embedded inputs and native code separately, including
-PDF glyph and font data in `pdf-extract` and the AWS-LC sources under
-`aws-lc-sys`.
+the PDF glyph maps under `third_party/pdftotext-rs` and the AWS-LC sources
+under `aws-lc-sys`.
 
-The locked `adobe-cmap-parser` 0.4.1, `pdf-extract` 0.12.1, and
-`type1-encoding-parser` 0.1.1 declare MIT in their manifests. Their crates and
-matching upstream commits lack standalone license texts.
-`SUPPLEMENTAL_DEPENDENCY_LICENSES.txt` records the Adobe and Apache PDFBox
-glyph list notices and the Adobe Core 14 font metrics terms for the
-`pdf-extract` tables. Resolve these remaining data origins before publishing
-binaries, images, or the vendored source archive.
-
-- **Extended glyph list.** The `glyphlist-extended.txt` input in the locked
-  crate is byte-for-byte identical to the HTFGEN copy. It contains LCDF
-  Typetools 2.33 data, plus a section labeled as additions by Michal Hoftich
-  and changes elsewhere in the table. The LCDF 2.33 README offers GPL version
-  2 or any later version. HTFGEN's pinned tree has no license file, and the
-  glyph list states no terms for the extra mappings. Verify those terms
-  separately from the LCDF and Adobe inputs.
-  [HTFGEN glyph list](https://github.com/michal-h21/htfgen/blob/bdc31a45e1b8dc412ab417fe6bb56d850479ec65/glyphlists/glyphlist-extended.txt) ·
-  [LCDF 2.33 terms](https://github.com/kohler/lcdf-typetools/blob/f8f36d3789b41ef33feecaf93cb96013b800f380/README)
-- **TeX glyph list.** The generator also imports `texglyphlist.txt`. The
-  later LCDF list contains matches in the locked Rust table that are absent
-  from its pre-2006 license-change revision. The later upstream README
-  specifies GPL version 2 only, and the data file gives no separate terms.
-  Establish terms permitting use of the later mappings in the AGPL build or
-  replace the affected input. The older grant does not establish terms for
-  later additions.
-  [TeX glyph list](https://github.com/kohler/lcdf-typetools/blob/46fa0a9f2fe86fbd0eb11ac1fc83a1ad43a20615/texglyphlist.txt) ·
-  [LCDF license change](https://github.com/kohler/lcdf-typetools/commit/51c8265a778d2748a6c97489412382bec06d542f) ·
-  [GNU license compatibility FAQ](https://www.gnu.org/licenses/gpl-faq.html#AllCompatibility)
-- **Standalone encodings.** All seven 256-entry tables in
-  `src/encodings.rs` match Xpdf 3.04 and the compared Poppler revision
-  entry for entry, including unused positions. The `pdf-extract` commit
-  introducing the tables leaves their source unspecified. Xpdf 3.04
-  distributes the matching file with a Glyph & Cog copyright and offers
-  GPL version 2 or 3 in its README. Confirm the direct source and applicable
-  terms before settling the attribution.
-  [pdf-extract encoding import](https://github.com/jrmuizel/pdf-extract/commit/63827d9d020cbc3562f71f4c2c9e20f2dd6ae91c) ·
-  [Xpdf 3.04 source archive](https://dl.xpdfreader.com/old/xpdf-3.04.tar.gz) ·
-  [Poppler encoding tables](https://skia.googlesource.com/third_party/poppler/+/d2b283de005c2d0eed99102bc285ddc624039ca9/poppler/FontEncodingTables.cc)
-
-[PDF glyph list generator at the locked revision](https://github.com/jrmuizel/pdf-extract/blob/47b792ba04c5f3b6e478072b2efb8e1a2a06ec7e/src/glyphlist-export.py) ·
+The built-in PDF parser uses the pinned native `pdftotext-rs` library under
+`third_party/pdftotext-rs/`. When changing it, preserve the upstream file
+notices and Adobe data attribution, update
+`SUPPLEMENTAL_DEPENDENCY_LICENSES.txt`, and run
+`cargo test --locked -p crawl4rs-core --lib content::document_tests`.
+The suite covers the 8 MiB UTF-8 output budget, incomplete ToUnicode maps,
+font-specific encodings, password handling, and nested Form XObjects.
+Verify any change to extraction order and text boundaries against
+representative documents.
+[PDF dependency and upstream revision](third_party/pdftotext-rs/README.md) ·
 [Cargo About output format](https://embarkstudios.github.io/cargo-about/cli/generate/output.html)
 
-When evaluating a PDF backend, run
-`cargo test --locked -p crawl4rs-core --lib content::document_tests`.
-The large-page case uses 1 KiB text operands in a PDF below the input limit
-and requires the explicit 8 MiB output-limit error. Returning an error after
-assembling the full page does not bound extraction memory. In an isolated
-test, `pdf_oxide` 0.3.78 with only `legacy-crypto` tried to allocate 2 GiB
-before returning text for a comparable single-page input. Review Adobe
-CID mappings and any bundled fonts separately from a replacement crate's
-license declaration.
-[PDFOxide 0.3.78 extraction implementation](https://github.com/yfedoseev/pdf_oxide/blob/ad49c4cb3638dc950a29350ef882161372fde473/src/document.rs)
-
-Hayro 0.9.0's interpreter can deliver glyph runs as it walks a page.
-Its `Device` interface has no return value that can stop interpretation.
-In an isolated test with its bundled fonts and CMaps enabled, Hayro
-continued processing the page after the text device reached its limit.
-With both features disabled, it emitted no glyphs for the unembedded
-Helvetica fixtures. A replacement using this interpreter would need a way
-to stop interpretation and a verified source for its required font data.
-[Hayro 0.9.0 device interface](https://docs.rs/hayro-interpret/0.9.0/hayro_interpret/trait.Device.html) ·
-[Hayro font data notices](https://docs.rs/hayro-font/0.5.0/hayro_font/)
-
-A local prototype based on `pdftotext-rs` 0.1.0 disabled `lopdf` default
-features and returned explicit errors when text decoding or content stream
-inflation exceeded its budget. An isolated Core integration passed the
-document regression suite and returned a separate error for excessive
-Form XObject nesting. Its content-stream mode retained the source order,
-crop-box-external text, repeated draws, and invisible OCR text in the
-comparison fixtures. Whitespace still differed between some runs and at
-page boundaries. Before adopting this backend, verify those differences
-against downstream callers, expand the fidelity checks to representative
-PDFs, and include the original Adobe data notices in the distribution.
-[pdftotext-rs 0.1.0](https://docs.rs/crate/pdftotext-rs/0.1.0) ·
-[pdftotext-rs third-party material](https://docs.rs/crate/pdftotext-rs/0.1.0/source/THIRD_PARTY.md)
-
-The isolated integration was also exercised through
-`BuiltinDocumentParser` with RFC 9110, *Attention Is All You Need*, and the
-Chinese LaTeX introduction. After Unicode NFKC normalization and removal of
-whitespace, RFC 9110 produced the same character sequence in both engines.
-The paper retained the same character counts with a small ordering
-difference. The replacement extracted CJK text from the LaTeX guide, where
-the existing engine panicked while decoding an incomplete font mapping.
-The built-in parser now reports such panics as PDF parse errors. Download
-these fixtures separately when comparing text fidelity.
+Compared with the previous parser, RFC 9110 produced the same character
+sequence after NFKC normalization and removal of whitespace. The attention
+paper retained the same normalized character counts with a small ordering
+difference. The replacement recovered CJK text from the Chinese LaTeX guide
+where the previous parser panicked. The new parser inserts a blank line
+between nonempty pages. Download these fixtures separately when comparing
+text fidelity.
 [RFC 9110 PDF](https://www.rfc-editor.org/rfc/rfc9110.pdf) ·
 [Attention Is All You Need](https://arxiv.org/abs/1706.03762) ·
 [Chinese LaTeX introduction](https://ctan.org/pkg/lshort-zh-cn)

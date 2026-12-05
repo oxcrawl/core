@@ -176,7 +176,7 @@ build-lib = { path = "../build-lib" }
         captured.write_text(
             "crawl4rs-cli v0.1.0 (/src)\tAGPL-3.0-only\n"
             "alloc-stdlib v0.2.4\tBSD-3-Clause\nalloc-stdlib v0.3.0\tBSD-3-Clause\n"
-            "pdf-extract v0.12.1\tMIT\n",
+            "pdftotext-rs v0.1.0 (/src/third_party/pdftotext-rs)\tApache-2.0\n",
             encoding="utf-8",
         )
         notices = self.root / "SUPPLEMENTAL_DEPENDENCY_LICENSES.txt"
@@ -189,15 +189,14 @@ build-lib = { path = "../build-lib" }
 
         with notices.open("a", encoding="utf-8") as file:
             file.write("----- alloc-stdlib 0.3.0 / LICENSE -----\nLicense fixture\n")
-            file.write("----- pdf-extract 0.12.1 / LICENSE -----\nLicense fixture\n")
-        for section in ("Adobe glyph lists", "Apache PDFBox glyph mappings", "Adobe Core 14 font metrics"):
+        for section in ("LICENSE", "Adobe glyph lists", "Adobe CMap resources", "Adobe Zapf Dingbats character codes"):
             with self.subTest(section=section):
                 incomplete = self.run_gate(*options, locked=False)
                 self.assertEqual(incomplete.returncode, 1)
-                self.assertIn(f"needs {section} notices for pdf-extract 0.12.1", incomplete.stderr)
+                self.assertIn(f"needs {section} notices for pdftotext-rs 0.1.0", incomplete.stderr)
 
                 with notices.open("a", encoding="utf-8") as file:
-                    file.write(f"----- pdf-extract 0.12.1 / {section} -----\nData license fixture\n")
+                    file.write(f"----- pdftotext-rs 0.1.0 / {section} -----\nData license fixture\n")
 
         complete = self.run_gate(*options, locked=False)
         self.assertEqual(complete.returncode, 0, complete.stderr)

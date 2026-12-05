@@ -9,6 +9,7 @@ on:
       - Cargo.lock
       - Cargo.toml
       - crates/*/Cargo.toml
+      - third_party/**
       - LICENSE
       - THIRD_PARTY_NOTICES.md
       - NATIVE_CRYPTO_LICENSES.txt
