@@ -100,8 +100,8 @@ when the direct response is lost. Both modes start isolated TiKV fixtures.
 For transport changes, run the relevant `scripts/trace-*-io.sh` checks. For
 changes to the Rust batch APIs, run
 `cargo test --locked -p crawl4rs --test batch_stream` to check cancellation and
-invalid inputs with an injected fetcher. The [CI workflow](.github/workflows/ci.yml)
-lists the fixtures and checks run for each pull request.
+invalid inputs with an injected fetcher. The repository's
+`.github/workflows/ci.yml` lists the fixtures and checks run for each pull request.
 
 The private runtime CI job checks Web Bot Auth signatures at a local TLS
 origin. Run the same fixture on a runner with io_uring and Chromium. It

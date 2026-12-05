@@ -104,7 +104,9 @@ bash scripts/test-strict-worker-startup.sh \
   /path/to/deny-default-seccomp.json
 ```
 
-The harness starts a loopback TiKV fixture and an S3 response stub. Its dummy
+The harness uses `scripts/prepare-seccomp.py` to add the three io_uring
+syscalls to the supplied profile while preserving the other rules. It starts
+a loopback TiKV fixture and an S3 response stub. Its dummy
 signer configuration is used only to initialize the fetch roles. It runs no
 crawl jobs and terminates each worker with SIGTERM.
 Set `OXCRAWL_TEST_APPROVED_SOURCES=1` to rehearse a synthetic manifest and

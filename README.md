@@ -28,7 +28,7 @@ own Rust program, initialize a `Crawler` with `Crawler::bootstrap_async` and
 set `Options::local_browser` to `false`. Pass a URL and an HTTP
 `CrawlerRunConfig` to `arun`, then read `page.markdown.raw` on a successful
 result. For the regional Admit and Fetch topology, see the
-[deployment guide](deploy/aws/regional/README.md).
+[architecture guide](docs/architecture.md).
 
 ## Contributor checks
 

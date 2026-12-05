@@ -54,8 +54,8 @@ sequenceDiagram
 旧版同步执行和任务查询接口的整包 JSON 上限为 64 MiB，按最终编码字节数计算。NDJSON 流仍按记录交付。
 分页结果接口同样使用 64 MiB 的 JSON 预算。worker 在读取正文前校验已声明的大小，并逐页编码。超限时整批报错，调用方可用原游标和更小的 `limit` 重试。请求允许最多 101 条记录，包含网关判断下一页所需的额外一条。每个 worker 进程最多同时处理四个分页请求，响应正文释放后归还名额。名额用尽时，内部接口直接返回 HTTP 503。
 事件轮询按每批最多 256 条存储记录扫描。只有内部或已过期事件的批次会在 worker 内继续扫描，扫描超时返回错误。每个 worker 同时处理最多四个事件轮询，每个编码响应最多 64 MiB。响应装不下整批时，worker 返回能容纳的连续事件，调用方按最后收到的事件序号续读。单条事件超限时返回错误，保留调用方的游标。
-- **部署与就绪。** Admit、HTTP Fetch、Browser Fetch 和隔离签名进程按职责部署。部署文档记录 Tokyo 应用服务运行在原生 systemd 单元，区域 Terraform 容器模板共享同一任务契约。监管进程可替换或回滚本地实例，任务留在区域数据面。目标运行环境必须通过强制 ring 探针以及对应的协议、取消、fencing 和 failover 验证。[AWS 部署说明](../deploy/aws/README.md)
+- **部署与就绪。** Admit、HTTP Fetch、Browser Fetch 和隔离签名进程按职责部署。部署文档记录 Tokyo 应用服务运行在原生 systemd 单元，区域 Terraform 容器模板共享同一任务契约。监管进程可替换或回滚本地实例，任务留在区域数据面。目标运行环境必须通过强制 ring 探针以及对应的协议、取消、fencing 和 failover 验证。[运行时验证](io-migration.md#release-evidence)
 
 Fetch 提供 `GET /internal/metrics`，使用与其他 Fetch 内部请求相同的 `x-internal-token`。TiKV 支持的 `oxcrawl_frontier_partition_pulls_total` 是进程内累计计数，按 `lane`（`http` 或 `browser`）和 `outcome`（`success` 或 `error`）区分。一次队列扫描可以同时增加两种计数。成功代表分区读取结束，也包括空队列，任务是否完成仍取决于持久化结果。抓取每个 Fetch 实例可观察局部错误，进程重启后计数归零。
 
-源码入口包括 [CLI](../crates/cli/src/main.rs)、[Admit 与 Fetch](../crates/server/src/service.rs)、[内部 HTTP](../crates/server/src/internal.rs)、[io_uring reactor](../crates/fetch-uring/src/engine.rs)、[内容处理](../crates/core/src/pipeline.rs) 和 [区域数据面](../crates/control/src/tikv.rs)。部署说明见 [区域拓扑](../deploy/aws/regional/README.md) 和 [原生发布](../deploy/aws/fast-release/README.md)，边界见 [I/O 合约](io-migration.md) 和 [请求签名](request-signing.md)。
+源码入口包括 [CLI](../crates/cli/src/main.rs)、[Admit 与 Fetch](../crates/server/src/service.rs)、[内部 HTTP](../crates/server/src/internal.rs)、[io_uring reactor](../crates/fetch-uring/src/engine.rs)、[内容处理](../crates/core/src/pipeline.rs) 和 [区域数据面](../crates/control/src/tikv.rs)。本地验证见 [贡献指南](../CONTRIBUTING.md)，运行边界见 [I/O 合约](io-migration.md) 和 [请求签名](request-signing.md)。

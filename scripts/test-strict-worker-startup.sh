@@ -34,7 +34,7 @@ cleanup() {
     rm -rf "$scratch"
 }
 trap cleanup EXIT
-python3 deploy/aws/security/prepare_seccomp.py --baseline "$profile" --output "$scratch/seccomp.json"
+python3 scripts/prepare-seccomp.py --baseline "$profile" --output "$scratch/seccomp.json"
 python3 -u - > "$scratch/s3.log" <<'PY' &
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
