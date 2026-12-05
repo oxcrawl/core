@@ -1,6 +1,8 @@
 #!/bin/sh
-# List installed Debian packages and verify their copyright files are present.
+# List packages installed in the Ubuntu image and verify their copyright files.
 set -eu
+. /etc/os-release
+test "$ID:$VERSION_ID" = ubuntu:26.04
 
 export LC_ALL=C
 packages=$(dpkg-query -W \
@@ -20,7 +22,7 @@ printf '%s\n' "$packages" | awk -F '\t' '
         }
         copyright = "/usr/share/doc/" $2 "/copyright"
         if ((getline line < copyright) != 1) {
-            print "Missing or unreadable Debian copyright file: " copyright > "/dev/stderr"
+            print "Missing or unreadable package copyright file: " copyright > "/dev/stderr"
             failed = 1
         }
         close(copyright)
@@ -28,7 +30,7 @@ printf '%s\n' "$packages" | awk -F '\t' '
     }
     END {
         if (!installed) {
-            print "No installed Debian packages found" > "/dev/stderr"
+            print "No installed Ubuntu packages found" > "/dev/stderr"
             failed = 1
         }
         exit failed

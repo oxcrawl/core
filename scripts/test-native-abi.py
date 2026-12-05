@@ -25,7 +25,7 @@ class NativeAbi(unittest.TestCase):
             readelf.write_text('#!/bin/sh\n[ "$LC_ALL" = C ] || exit 2\ncat "$REPORT"\n')
             readelf.chmod(0o700)
             info = root / "build-info.txt"
-            info.write_text(f"builder_os: bookworm\nbuilder_libc: glibc {baseline}\n")
+            info.write_text(f"builder_os: resolute\nbuilder_libc: glibc {baseline}\n")
             env = dict(os.environ, PATH=f"{root}:{os.environ['PATH']}", REPORT=str(root / "version-info"))
             return subprocess.run([sys.executable, SCRIPT, root / "worker", info],
                                   env=env, text=True, capture_output=True, check=False)

@@ -37,7 +37,7 @@ MEMBERS = {
     "Cargo.lock": SOURCE_MEMBERS["Cargo.lock"],
     "production-licenses.json": b"[]\n",
     "commit": SOURCE_MEMBERS["commit"],
-    "build-info.txt": b"builder_os: trixie\n",
+    "build-info.txt": b"builder_os: resolute\n",
     **{name: SOURCE_MEMBERS[name] for name in (
         "LICENSE", "THIRD_PARTY_NOTICES.md", "NATIVE_CRYPTO_LICENSES.txt",
         "SUPPLEMENTAL_DEPENDENCY_LICENSES.txt",

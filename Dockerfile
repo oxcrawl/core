@@ -1,17 +1,17 @@
 ARG WORKER_BUILD_IMAGE=build
-ARG CORE_BUILD_IMAGE=rust:1.100.0-trixie
+ARG CORE_BUILD_IMAGE=ubuntu:26.04
 FROM ${CORE_BUILD_IMAGE} AS toolchain
 WORKDIR /src
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends cmake g++ make pkg-config libclang-dev \
-    && rm -rf /var/lib/apt/lists/*
+ENV CARGO_HOME=/usr/local/cargo RUSTUP_HOME=/usr/local/rustup PATH="/usr/local/cargo/bin:${PATH}"
+RUN --mount=type=bind,source=rust-toolchain.toml,target=/tmp/core-rust-toolchain.toml \
+    --mount=type=bind,source=scripts/install-ubuntu-toolchain.sh,target=/tmp/install-ubuntu-toolchain.sh \
+    sh /tmp/install-ubuntu-toolchain.sh /tmp/core-rust-toolchain.toml
 
 FROM toolchain AS build
 ARG CARGO_BUILD_JOBS=4
 ENV CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}
-# The base image pins Rust; CI images do not need the editor lint components.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends curl ccache \
+    && apt-get install -y --no-install-recommends ccache \
     && rm -rf /var/lib/apt/lists/*
 COPY scripts/install-sccache.sh /tmp/install-sccache.sh
 RUN sh /tmp/install-sccache.sh
@@ -41,14 +41,14 @@ RUN --mount=type=cache,id=crawl4rs-core-sccache,target=/cache/sccache,sharing=lo
 
 FROM ${WORKER_BUILD_IMAGE} AS release-binary
 
-FROM debian:trixie-slim
+FROM ${CORE_BUILD_IMAGE}
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=release-binary /out/oxcrawl-worker /usr/local/bin/oxcrawl-worker
 COPY LICENSE THIRD_PARTY_NOTICES.md NATIVE_CRYPTO_LICENSES.txt SUPPLEMENTAL_DEPENDENCY_LICENSES.txt /usr/share/doc/oxcrawl-worker/
-RUN --mount=type=bind,source=scripts/list-debian-packages.sh,target=/tmp/list-debian-packages.sh \
-    sh /tmp/list-debian-packages.sh > /usr/share/doc/oxcrawl-worker/debian-packages.tsv
+RUN --mount=type=bind,source=scripts/list-ubuntu-packages.sh,target=/tmp/list-ubuntu-packages.sh \
+    sh /tmp/list-ubuntu-packages.sh > /usr/share/doc/oxcrawl-worker/ubuntu-packages.tsv
 # Existing ECS revisions still invoke the pre-rename command.
 RUN ln -s oxcrawl-worker /usr/local/bin/crawl4rs-worker
 EXPOSE 8080

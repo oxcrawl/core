@@ -1,5 +1,6 @@
-# Build context contains ONLY the reviewed Debian-built binary.
-# Supply the exact captured worker/browser digest; preserve its OS and Chromium.
+# Build context contains only the reviewed Ubuntu 26.04 binary.
+# Supply the exact Ubuntu 26.04 Worker or Browser image digest.
 ARG BASE_IMAGE
 FROM ${BASE_IMAGE}
+RUN . /etc/os-release && test "$ID:$VERSION_ID" = ubuntu:26.04
 COPY --chmod=0755 oxcrawl-worker /usr/local/bin/oxcrawl-worker

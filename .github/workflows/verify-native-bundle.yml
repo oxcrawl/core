@@ -28,7 +28,9 @@ on:
       - scripts/crawl4ai_biglocal.py
       - scripts/install-sccache.sh
       - scripts/io-contract.json
-      - scripts/list-debian-packages.sh
+      - scripts/install-ubuntu-toolchain.sh
+      - scripts/install-ubuntu-chromium.sh
+      - scripts/list-ubuntu-packages.sh
 
 permissions:
   contents: read
@@ -36,7 +38,7 @@ permissions:
 jobs:
   verify:
     name: Rebuild Worker and verify runtime images
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -48,7 +50,7 @@ jobs:
           rustup show
           bash scripts/package-native-source.sh "$GITHUB_SHA" "$RUNNER_TEMP/core-source.tar.gz"
 
-      - name: Prepare the Debian toolchain
+      - name: Prepare the Ubuntu 26.04 toolchain
         run: docker build --platform linux/amd64 --target toolchain -t core-native-toolchain .
 
       - name: Build offline and verify the resulting bundle
@@ -65,7 +67,7 @@ jobs:
           build_input="$RUNNER_TEMP/core-image-input"
           install -Dm755 "$binary" "$build_input/out/oxcrawl-worker"
           expected_digest=$(sha256sum "$binary" | cut -d' ' -f1)
-          inventory=/usr/share/doc/oxcrawl-worker/debian-packages.tsv
+          inventory=/usr/share/doc/oxcrawl-worker/ubuntu-packages.tsv
 
           verify_image() {
             local dockerfile=$1 image=$2 actual_digest
@@ -85,7 +87,7 @@ jobs:
             docker run --rm --network none --entrypoint cat "$image" "$inventory" \
               > "$RUNNER_TEMP/$image.inventory.tsv"
             docker run --rm -i --network none --entrypoint /bin/sh "$image" -s \
-              < scripts/list-debian-packages.sh > "$RUNNER_TEMP/$image.installed.tsv"
+              < scripts/list-ubuntu-packages.sh > "$RUNNER_TEMP/$image.installed.tsv"
             cmp "$RUNNER_TEMP/$image.inventory.tsv" "$RUNNER_TEMP/$image.installed.tsv"
           }
 

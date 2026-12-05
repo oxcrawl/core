@@ -5,6 +5,11 @@ if [[ $(uname -s) != Linux || $(uname -m) != x86_64 ]]; then
   printf 'The Core runner requires x86_64 Linux.\n' >&2
   exit 1
 fi
+. /etc/os-release
+if [[ "$ID:$VERSION_ID" != ubuntu:26.04 ]]; then
+  printf 'The Core runner requires Ubuntu 26.04.\n' >&2
+  exit 1
+fi
 
 if [[ ! -r /proc/sys/kernel/io_uring_disabled || $(< /proc/sys/kernel/io_uring_disabled) != 0 ]]; then
   printf 'The Core runner requires kernel.io_uring_disabled=0.\n' >&2

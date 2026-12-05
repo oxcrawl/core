@@ -16,7 +16,7 @@ Python 3.14 with venv support, rootless Podman, strace, binutils, GCC and G++,
 CMake, make, pkg-config, libclang development headers, mold, ccache and
 sccache. Install Rust from `rust-toolchain.toml` and put rustup and the build
 tools on the runner account's PATH. The native release uses that same Rust
-version inside the selected Debian ABI image.
+version inside the Ubuntu 26.04 toolchain image.
 
 The same laptop or EC2 host can run both jobs. Create a fresh VM from the
 trusted base for each job, register its GitHub runner for `crawl4rs/core`
@@ -30,15 +30,15 @@ the pool. [GitHub ephemeral runner guidance](https://docs.github.com/en/actions/
 Before switching workflows, run `bash scripts/check-core-runner.sh` and
 `bash scripts/trace-worker-ingress-io.sh` from a Core checkout as the guest
 runner account. For a GitHub smoke test, run a same-repository PR and dispatch
-a Bookworm build from `main` after the workflow lands. The Bookworm build
-uploads a trial artifact to GitHub. The build artifact includes the executable,
+an incremental trial build from `main` after the workflow lands. The trial
+uploads an artifact to GitHub. The build artifact includes the executable,
 the builder's `Cargo.lock`, `LICENSE`, `THIRD_PARTY_NOTICES.md`,
 `NATIVE_CRYPTO_LICENSES.txt`, `SUPPLEMENTAL_DEPENDENCY_LICENSES.txt`,
 `production-licenses.json` generated from the builder's resolved Cargo tree
 with package sources, `core-source.tar.gz` for
 [offline Core builds](../../../docs/native-source.md), and `build-info.txt` with
 the base image tag and immutable `base_image_ref` for `linux/amd64`, build image
-ID, Debian codename, glibc version, Rust compiler details, and incremental build
+ID, Ubuntu codename, glibc version, Rust compiler details, and incremental build
 mode. The build uses the exact base image reference recorded there. To reuse
 that base, pass `base_image_ref` as Dockerfile build argument `CORE_BUILD_IMAGE`.
 `SHA256SUMS` covers these files and the source commit record. The glibc version
@@ -59,7 +59,7 @@ The command prints the executable's SHA-256 digest on success. It also checks
 that the recorded commit matches the expected commit and that the checksums
 match all required bundle files.
 
-For normal Trixie builds, a GitHub-hosted publisher verifies the bundle before
+For normal builds, a GitHub-hosted publisher verifies the bundle before
 uploading the binary to versioned S3. The existing GitHub-hosted staging job
 then uses that S3 version.
 
