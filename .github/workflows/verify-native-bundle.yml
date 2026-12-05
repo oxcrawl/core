@@ -35,9 +35,9 @@ permissions:
 
 jobs:
   verify:
-    name: Rebuild Worker from source
+    name: Rebuild Worker and verify runtime images
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -57,3 +57,39 @@ jobs:
             "$RUNNER_TEMP/core-source.tar.gz" "$RUNNER_TEMP/core-native" core-native-toolchain
           cmp Cargo.lock "$RUNNER_TEMP/core-native/Cargo.lock"
           python3 scripts/native-bundle.py verify "$RUNNER_TEMP/core-native" "$GITHUB_SHA"
+
+      - name: Verify the Worker and Browser images
+        shell: bash
+        run: |
+          binary="$RUNNER_TEMP/core-native/oxcrawl-worker"
+          build_input="$RUNNER_TEMP/core-image-input"
+          install -Dm755 "$binary" "$build_input/out/oxcrawl-worker"
+          expected_digest=$(sha256sum "$binary" | cut -d' ' -f1)
+          inventory=/usr/share/doc/oxcrawl-worker/debian-packages.tsv
+
+          verify_image() {
+            local dockerfile=$1 image=$2 actual_digest
+            docker buildx build --platform linux/amd64 --load \
+              --build-context "core-native-binary=$build_input" \
+              --build-arg WORKER_BUILD_IMAGE=core-native-binary \
+              -f "$dockerfile" -t "$image" .
+            actual_digest=$(docker run --rm --network none --entrypoint sha256sum \
+              "$image" /usr/local/bin/oxcrawl-worker | cut -d' ' -f1)
+            if [[ "$actual_digest" != "$expected_digest" ]]; then
+              printf '%s: expected Worker checksum %s, got %s\n' \
+                "$image" "$expected_digest" "$actual_digest" >&2
+              return 1
+            fi
+            docker run --rm --network none --entrypoint /usr/local/bin/oxcrawl-worker \
+              "$image" --help >/dev/null
+            docker run --rm --network none --entrypoint cat "$image" "$inventory" \
+              > "$RUNNER_TEMP/$image.inventory.tsv"
+            docker run --rm -i --network none --entrypoint /bin/sh "$image" -s \
+              < scripts/list-debian-packages.sh > "$RUNNER_TEMP/$image.installed.tsv"
+            cmp "$RUNNER_TEMP/$image.inventory.tsv" "$RUNNER_TEMP/$image.installed.tsv"
+          }
+
+          verify_image Dockerfile core-worker-check
+          verify_image Dockerfile.browser core-browser-check
+          docker run --rm --network none --entrypoint /usr/local/bin/chromium \
+            core-browser-check --version
