@@ -2,13 +2,15 @@ name: Verify native bundle
 
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
   pull_request:
     paths:
       - .github/workflows/verify-native-bundle.yml
       - Dockerfile
       - Cargo.lock
       - Cargo.toml
-      - crates/*/Cargo.toml
+      - crates/**
       - third_party/**
       - LICENSE
       - THIRD_PARTY_NOTICES.md

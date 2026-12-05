@@ -159,9 +159,10 @@ Rust checks, billing and injected-fetcher tests, cross-replica robots caching
 against disposable Redis, PostgreSQL regressions, and regional state and
 admission on disposable TiKV. These checks use the Core source and fixtures.
 
-**Verify native bundle** runs on GitHub-hosted Linux when release inputs change
-in a pull request, and can also be started manually. It packages the checked-out
-revision, then rebuilds the Worker in a Debian container with networking disabled
+**Verify native bundle** runs on GitHub-hosted Linux on pushes to `main`
+and when a pull request changes Core source or another release input. It can
+also run on demand. It packages the checked-out revision, then rebuilds the
+Worker in a Debian container with networking disabled
 and an empty Cargo cache. The job checks the resulting executable's ABI,
 dependency inventory, and bundle checksums. The test bundle stays on the runner.
 
@@ -259,7 +260,7 @@ history in place. The source snapshot references the locked Rust dependencies;
 the vendored archive is created separately for native binaries.
 
 - Confirm the project license and required third-party notices before distributing source or binaries.
-- Decide which history and deployment files to publish. Review the selected Git history and current tree for credentials and private operational details, including values embedded in workflows.
+- Decide which history and deployment files to publish. Review the selected Git history and current tree for credentials and private operational details, including values embedded in workflows. Scan the exported tree with `gitleaks dir --redact=100 ../core-public-preview` and review each match in context. Scan any history selected for publication separately.
 - Verify GitHub runner access and deployment credential trust in the private release repository before enabling public contributions. Enable and test the public repository's private reporting channel before documenting it in `SECURITY.md`. [GitHub private vulnerability reporting](https://docs.github.com/en/code-security/how-tos/report-and-fix-vulnerabilities/configure-vulnerability-reporting/configure-for-a-repository)
 
 ## Rust conventions
