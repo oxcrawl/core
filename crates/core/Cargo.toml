@@ -44,7 +44,7 @@ unicode-segmentation = "1"
 unicode-normalization = "0.1"
 ammonia = "4"
 
-pdf-extract = "0.12.1"
+pdftotext-rs = { path = "../../third_party/pdftotext-rs" }
 lopdf = { version = "0.47", default-features = false }
 zip = { version = "9.5.1", default-features = false, features = ["deflate"] }
 calamine = "0.38.0"

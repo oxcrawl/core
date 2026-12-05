@@ -823,60 +823,29 @@ pub fn pdf_text(bytes: &[u8]) -> String {
     extract_pdf_text(bytes, DOCUMENT_OUTPUT_LIMIT).unwrap_or_default()
 }
 
-struct PdfTextBuffer {
-    text: String,
-    limit: usize,
-    exceeded: bool,
-}
-
-impl std::fmt::Write for PdfTextBuffer {
-    fn write_str(&mut self, text: &str) -> std::fmt::Result {
-        if text.len() > self.limit - self.text.len() {
-            self.exceeded = true;
-            return Err(std::fmt::Error);
-        }
-        self.text.push_str(text);
-        Ok(())
-    }
-}
-
-impl<'a> pdf_extract::ConvertToFmt for &'a mut PdfTextBuffer {
-    type Writer = &'a mut PdfTextBuffer;
-
-    fn convert(self) -> Self::Writer {
-        self
-    }
-}
-
 fn extract_pdf_text(bytes: &[u8], limit: usize) -> Result<String, String> {
-    // The dependency can panic while decoding incomplete font mappings.
-    // Keep that failure inside the document API, including direct callers.
+    let parse_error = |error| match error {
+        pdftotext::Error::OutputLimit => DOCUMENT_OUTPUT_LIMIT_ERROR.to_owned(),
+        error => format!("PDF parse failed: {error}"),
+    };
+    // Keep an unexpected dependency panic inside both document APIs.
     std::panic::catch_unwind(|| {
-        let parse_error = |error: pdf_extract::OutputError| format!("PDF parse failed: {error}");
-        // pdf-extract re-exports the version of lopdf used by its output devices.
-        let mut document = pdf_extract::Document::load_mem(bytes)
-            .map_err(pdf_extract::OutputError::from)
-            .map_err(parse_error)?;
-        if document.is_encrypted() {
-            document
-                .decrypt("")
-                .map_err(pdf_extract::OutputError::from)
+        let document = pdftotext::Document::parse(bytes).map_err(parse_error)?;
+        let mut result = String::new();
+        for index in 0..document.page_count() {
+            let page = document
+                .extract_text_limited(index, (limit - result.len()).saturating_sub(1))
                 .map_err(parse_error)?;
+            let text = page.strip_suffix('\n').unwrap_or(&page);
+            if !text.is_empty() {
+                if text.len() + 2 > limit - result.len() {
+                    return Err(DOCUMENT_OUTPUT_LIMIT_ERROR.into());
+                }
+                result.push_str("\n\n");
+                result.push_str(text);
+            }
         }
-        let mut buffer = PdfTextBuffer {
-            text: String::new(),
-            limit,
-            exceeded: false,
-        };
-        let result = pdf_extract::output_doc(
-            &document,
-            &mut pdf_extract::PlainTextOutput::new(&mut buffer),
-        );
-        if buffer.exceeded {
-            return Err(DOCUMENT_OUTPUT_LIMIT_ERROR.into());
-        }
-        result.map_err(parse_error)?;
-        Ok(buffer.text)
+        Ok(result)
     })
     .unwrap_or_else(|_| Err("PDF parse failed: extractor panicked".into()))
 }
@@ -1515,23 +1484,26 @@ end"#
     }
 
     #[tokio::test]
-    async fn rejects_a_pdf_with_no_mapping_for_a_glyph_without_unwinding() {
+    async fn extracts_text_from_a_pdf_with_an_incomplete_unicode_map() {
         use crate::traits::{BuiltinDocumentParser, DocumentParser};
 
         let pdf = pdf_with_tounicode(b"BT /F1 12 Tf 20 100 Td (XY) Tj ET", |font| {
             font.set("BaseFont", lopdf::Object::Name(b"CoreTestFont".to_vec()));
             font.remove(b"Encoding");
         });
-        let error = document_markdown(&pdf, "application/pdf", "partial-cmap.pdf").unwrap_err();
-        assert!(error.starts_with("PDF parse failed:"), "{error}");
-        assert!(pdf_text(&pdf).is_empty());
+        let expected = "\n\nfiéY";
+        assert_eq!(
+            document_markdown(&pdf, "application/pdf", "partial-cmap.pdf").unwrap(),
+            expected,
+        );
+        assert_eq!(pdf_text(&pdf), expected);
 
         let parser = BuiltinDocumentParser;
-        let error = parser
+        let parsed = parser
             .parse(pdf, "application/pdf".into(), "partial-cmap.pdf".into())
             .await
-            .unwrap_err();
-        assert!(error.to_string().contains("PDF parse failed:"));
+            .unwrap();
+        assert_eq!(parsed, expected);
 
         let valid = pdf_with_content(b"BT /F1 12 Tf 20 100 Td (Readable) Tj ET", None);
         let text = parser
@@ -1539,6 +1511,23 @@ end"#
             .await
             .unwrap();
         assert_eq!(text, "\n\nReadable");
+    }
+
+    #[test]
+    fn resolves_mac_expert_and_zapf_dingbats_when_the_unicode_map_is_incomplete() {
+        let pdf = pdf_with_tounicode(b"BT /F1 12 Tf 20 100 Td (!) Tj ET", |font| {
+            font.set(
+                "Encoding",
+                lopdf::Object::Name(b"MacExpertEncoding".to_vec()),
+            );
+        });
+        assert_eq!(pdf_text(&pdf), "\n\n\u{F721}");
+
+        let pdf = pdf_with_tounicode(b"BT /F1 12 Tf 20 100 Td (!\") Tj ET", |font| {
+            font.set("BaseFont", lopdf::Object::Name(b"ZapfDingbats".to_vec()));
+            font.remove(b"Encoding");
+        });
+        assert_eq!(pdf_text(&pdf), "\n\n✁✂");
     }
 
     #[test]
@@ -1556,6 +1545,78 @@ end"#
         assert_eq!(
             document_markdown(&pdf, "application/pdf", "large-page.pdf").unwrap_err(),
             DOCUMENT_OUTPUT_LIMIT_ERROR,
+        );
+    }
+
+    #[test]
+    fn nested_pdf_forms_have_an_explicit_depth_limit() {
+        use lopdf::{Document, Object, Stream, dictionary};
+
+        fn with_nested_forms(wrappers: usize) -> Vec<u8> {
+            let pdf = pdf_with_content(
+                b"q /Fm Do Q",
+                Some(b"BT /F1 12 Tf 20 100 Td (Nested form) Tj ET"),
+            );
+            let mut document = Document::load_mem(&pdf).unwrap();
+            let page_id = document.get_pages()[&1];
+            let resources = document
+                .get_dictionary(page_id)
+                .unwrap()
+                .get(b"Resources")
+                .unwrap()
+                .as_dict()
+                .unwrap()
+                .clone();
+            let mut child = resources
+                .get(b"XObject")
+                .unwrap()
+                .as_dict()
+                .unwrap()
+                .get(b"Fm")
+                .unwrap()
+                .as_reference()
+                .unwrap();
+            for _ in 0..wrappers {
+                child = document.add_object(Stream::new(
+                    dictionary! {
+                        "Type" => "XObject",
+                        "Subtype" => "Form",
+                        "BBox" => vec![0.into(), 0.into(), 300.into(), 200.into()],
+                        "Resources" => dictionary! { "XObject" => dictionary! { "Fm" => child } },
+                    },
+                    b"q /Fm Do Q".to_vec(),
+                ));
+            }
+            document
+                .get_object_mut(page_id)
+                .unwrap()
+                .as_dict_mut()
+                .unwrap()
+                .set(
+                    "Resources",
+                    dictionary! { "XObject" => dictionary! { "Fm" => Object::Reference(child) } },
+                );
+            let mut output = Vec::new();
+            document.save_to(&mut output).unwrap();
+            output
+        }
+
+        let inner = with_nested_forms(2);
+        assert_eq!(
+            document_markdown(&inner, "application/pdf", "nested.pdf").unwrap(),
+            "\n\nNested form"
+        );
+        let deep = with_nested_forms(16);
+        let document = pdftotext::Document::parse(&deep).unwrap();
+        let error = document
+            .extract_text_limited(0, DOCUMENT_OUTPUT_LIMIT)
+            .unwrap_err();
+        assert!(
+            matches!(error, pdftotext::Error::Limit(message) if message.contains("Form XObject nesting"))
+        );
+        assert_eq!(
+            document_markdown(&deep, "application/pdf", "deep.pdf").unwrap_err(),
+            "PDF parse failed: limit: page Form XObject nesting limit exceeded"
         );
     }
 

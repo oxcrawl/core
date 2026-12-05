@@ -19,6 +19,7 @@ ENV RUSTC_WRAPPER=sccache SCCACHE_DIR=/cache/sccache SCCACHE_CACHE_SIZE=8G \
     CMAKE_C_COMPILER_LAUNCHER=ccache CMAKE_CXX_COMPILER_LAUNCHER=ccache
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
+COPY third_party ./third_party
 COPY scripts/io-contract.json ./scripts/io-contract.json
 RUN --mount=type=cache,id=crawl4rs-core-sccache,target=/cache/sccache,sharing=locked \
     --mount=type=cache,id=crawl4rs-core-ccache,target=/cache/ccache,sharing=locked \

@@ -12,12 +12,13 @@ WORKER = "crawl4rs-cli"
 LICENSE_FILES = {
     ("NATIVE_CRYPTO_LICENSES.txt", "LICENSE"): {"aws-lc-rs", "aws-lc-sys", "ring"},
     ("SUPPLEMENTAL_DEPENDENCY_LICENSES.txt", "LICENSE"): {
-        "alloc-stdlib", "base64-simd", "prost", "selectors", "vsimd",
+        "alloc-stdlib", "base64-simd", "pdftotext-rs", "prost", "selectors", "vsimd",
     },
-    ("SUPPLEMENTAL_DEPENDENCY_LICENSES.txt", "Adobe glyph lists"): {"pdf-extract"},
-    ("SUPPLEMENTAL_DEPENDENCY_LICENSES.txt", "Apache PDFBox glyph mappings"): {"pdf-extract"},
-    ("SUPPLEMENTAL_DEPENDENCY_LICENSES.txt", "Adobe Core 14 font metrics"): {"pdf-extract"},
+    ("SUPPLEMENTAL_DEPENDENCY_LICENSES.txt", "Adobe glyph lists"): {"pdftotext-rs"},
+    ("SUPPLEMENTAL_DEPENDENCY_LICENSES.txt", "Adobe CMap resources"): {"pdftotext-rs"},
+    ("SUPPLEMENTAL_DEPENDENCY_LICENSES.txt", "Adobe Zapf Dingbats character codes"): {"pdftotext-rs"},
 }
+LICENSE_SOURCES = {"pdftotext-rs": "path:third_party/pdftotext-rs"}
 FORBIDDEN = {
     "rusqlite",
     "libsqlite3-sys",
@@ -54,7 +55,7 @@ def check_license_notices(packages, filename, section, covered):
     headers = set((ROOT / filename).read_text(encoding="utf-8").splitlines())
     missing = [
         f"{name} {version} ({source})" for name, version, source in required
-        if source != "crates.io" or f"----- {name} {version} / {section} -----" not in headers
+        if source != LICENSE_SOURCES.get(name, "crates.io") or f"----- {name} {version} / {section} -----" not in headers
     ]
     if missing:
         raise ValueError(f"{filename} needs {section} notices for {', '.join(missing)}.")

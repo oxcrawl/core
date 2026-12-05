@@ -1,0 +1,16 @@
+# Modified for Core as a native text-only library.
+[package]
+name = "pdftotext-rs"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+publish = false
+license = "Apache-2.0"
+repository = "https://github.com/Opex-Technologies-Pte-Ltd/pdftotext-rs"
+
+[lib]
+name = "pdftotext"
+
+[dependencies]
+flate2 = "1"
+lopdf = { version = "0.44", default-features = false }
