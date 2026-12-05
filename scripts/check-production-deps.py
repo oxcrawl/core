@@ -9,6 +9,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKER = "crawl4rs-cli"
+NATIVE_CRYPTO = {"aws-lc-rs", "aws-lc-sys", "ring"}
 FORBIDDEN = {
     "rusqlite",
     "libsqlite3-sys",
@@ -34,6 +35,22 @@ def package_row(line, tree_root):
             source = f"path:{os.path.relpath(source, tree_root)}"
     license_expression = license_expression.removesuffix("(*)").strip()
     return name, version[1:], source, license_expression
+
+
+def check_native_crypto_notices(packages):
+    required = sorted((name, version, source) for name, version, source, _ in packages
+                      if name in NATIVE_CRYPTO)
+    if not required:
+        return
+
+    filename = "NATIVE_CRYPTO_LICENSES.txt"
+    headers = set((ROOT / filename).read_text(encoding="utf-8").splitlines())
+    missing = [
+        f"{name} {version} ({source})" for name, version, source in required
+        if source != "crates.io" or f"----- {name} {version} / LICENSE -----" not in headers
+    ]
+    if missing:
+        raise ValueError(f"{filename} needs original license texts for {', '.join(missing)}.")
 
 
 def main():
@@ -107,6 +124,12 @@ def main():
                 f"Production worker includes forbidden dependencies: {', '.join(forbidden)}",
                 file=sys.stderr,
             )
+            return 1
+
+        try:
+            check_native_crypto_notices(packages)
+        except (OSError, ValueError) as error:
+            print(error, file=sys.stderr)
             return 1
 
     if args.license_inventory or args.workspace_license_inventory:

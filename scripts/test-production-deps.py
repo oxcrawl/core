@@ -153,6 +153,24 @@ build-lib = { path = "../build-lib" }
         self.assertIn("forbidden dependencies: tokio-postgres", forbidden.stderr)
         self.assertEqual(forbidden.stdout, "")
 
+    def test_captured_native_crypto_version_requires_matching_notices(self):
+        captured = self.root / "production-dependencies.tsv"
+        captured.write_text(
+            "crawl4rs-cli v0.1.0 (/src)\tAGPL-3.0-only\nring v0.17.14\tISC\n",
+            encoding="utf-8",
+        )
+        notices = self.root / "NATIVE_CRYPTO_LICENSES.txt"
+        notices.write_text("----- ring 0.17.13 / LICENSE -----\nOld license\n", encoding="utf-8")
+        options = ("--license-inventory", "--tree-file", captured, "--tree-root", "/src")
+        stale = self.run_gate(*options, locked=False)
+        self.assertEqual(stale.returncode, 1)
+        self.assertIn("ring 0.17.14 (crates.io)", stale.stderr)
+        self.assertEqual(stale.stdout, "")
+
+        notices.write_text("----- ring 0.17.14 / LICENSE -----\nLicense fixture\n", encoding="utf-8")
+        current = self.run_gate(*options, locked=False)
+        self.assertEqual(current.returncode, 0, current.stderr)
+
     def test_inventory_keeps_a_path_and_git_dependency_with_the_same_name_and_version(self):
         self.env["CARGO_HOME"] = str(self.root / "cargo-home")
         local = self.package("shared-name", 'license = "MIT"\n')
