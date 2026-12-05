@@ -216,9 +216,11 @@ PDF glyph and font data in `pdf-extract` and the AWS-LC sources under
 
 The locked `adobe-cmap-parser` 0.4.1, `pdf-extract` 0.12.1, and
 `type1-encoding-parser` 0.1.1 declare MIT in their manifests. Their crates and
-matching upstream commits lack standalone license texts. For `pdf-extract`,
-review the original terms for the Adobe and TeX glyph lists and PDFBox data
-used by the generator. Trace the font metrics and encodings in
+matching upstream commits lack standalone license texts. The Adobe Glyph
+List portion of the `pdf-extract` glyph table has a separate notice in
+`SUPPLEMENTAL_DEPENDENCY_LICENSES.txt`. Review the original terms for the TeX
+glyph lists and PDFBox data used by the generator. Trace the font metrics and
+encodings in
 `src/core_fonts.rs`, `src/encodings.rs`, and `src/zapfglyphnames.rs` to their
 original sources before publishing binaries or the vendored source archive.
 [PDF glyph list generator at the locked revision](https://github.com/jrmuizel/pdf-extract/blob/47b792ba04c5f3b6e478072b2efb8e1a2a06ec7e/src/glyphlist-export.py) ·
