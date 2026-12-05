@@ -849,31 +849,36 @@ impl<'a> pdf_extract::ConvertToFmt for &'a mut PdfTextBuffer {
 }
 
 fn extract_pdf_text(bytes: &[u8], limit: usize) -> Result<String, String> {
-    let parse_error = |error: pdf_extract::OutputError| format!("PDF parse failed: {error}");
-    // pdf-extract re-exports the version of lopdf used by its output devices.
-    let mut document = pdf_extract::Document::load_mem(bytes)
-        .map_err(pdf_extract::OutputError::from)
-        .map_err(parse_error)?;
-    if document.is_encrypted() {
-        document
-            .decrypt("")
+    // The dependency can panic while decoding incomplete font mappings.
+    // Keep that failure inside the document API, including direct callers.
+    std::panic::catch_unwind(|| {
+        let parse_error = |error: pdf_extract::OutputError| format!("PDF parse failed: {error}");
+        // pdf-extract re-exports the version of lopdf used by its output devices.
+        let mut document = pdf_extract::Document::load_mem(bytes)
             .map_err(pdf_extract::OutputError::from)
             .map_err(parse_error)?;
-    }
-    let mut buffer = PdfTextBuffer {
-        text: String::new(),
-        limit,
-        exceeded: false,
-    };
-    let result = pdf_extract::output_doc(
-        &document,
-        &mut pdf_extract::PlainTextOutput::new(&mut buffer),
-    );
-    if buffer.exceeded {
-        return Err(DOCUMENT_OUTPUT_LIMIT_ERROR.into());
-    }
-    result.map_err(parse_error)?;
-    Ok(buffer.text)
+        if document.is_encrypted() {
+            document
+                .decrypt("")
+                .map_err(pdf_extract::OutputError::from)
+                .map_err(parse_error)?;
+        }
+        let mut buffer = PdfTextBuffer {
+            text: String::new(),
+            limit,
+            exceeded: false,
+        };
+        let result = pdf_extract::output_doc(
+            &document,
+            &mut pdf_extract::PlainTextOutput::new(&mut buffer),
+        );
+        if buffer.exceeded {
+            return Err(DOCUMENT_OUTPUT_LIMIT_ERROR.into());
+        }
+        result.map_err(parse_error)?;
+        Ok(buffer.text)
+    })
+    .unwrap_or_else(|_| Err("PDF parse failed: extractor panicked".into()))
 }
 
 pub(crate) fn checked_archive(
@@ -1452,11 +1457,13 @@ mod document_tests {
         );
     }
 
-    #[test]
-    fn pdf_output_limit_counts_every_byte_of_a_tounicode_expansion() {
+    fn pdf_with_tounicode(
+        content: &[u8],
+        configure_font: impl FnOnce(&mut lopdf::Dictionary),
+    ) -> Vec<u8> {
         use lopdf::{Document, Object, Stream, dictionary};
 
-        let pdf = pdf_with_content(b"BT /F1 12 Tf 20 100 Td (X) Tj ET", None);
+        let pdf = pdf_with_content(content, None);
         let mut document = Document::load_mem(&pdf).unwrap();
         let cmap = document.add_object(Stream::new(
             dictionary! {},
@@ -1485,10 +1492,16 @@ end"#
             .find(|font| font.has_type(b"Font"))
             .unwrap();
         font.set("ToUnicode", Object::Reference(cmap));
+        configure_font(font);
 
         let mut pdf = Vec::new();
         document.save_to(&mut pdf).unwrap();
+        pdf
+    }
 
+    #[test]
+    fn pdf_output_limit_counts_every_byte_of_a_tounicode_expansion() {
+        let pdf = pdf_with_tounicode(b"BT /F1 12 Tf 20 100 Td (X) Tj ET", |_| {});
         let expected = "\n\nfié";
         assert_eq!(
             document_markdown(&pdf, "application/pdf", "tounicode.pdf").unwrap(),
@@ -1499,6 +1512,33 @@ end"#
             extract_pdf_text(&pdf, expected.len() - 1).unwrap_err(),
             DOCUMENT_OUTPUT_LIMIT_ERROR,
         );
+    }
+
+    #[tokio::test]
+    async fn rejects_a_pdf_with_no_mapping_for_a_glyph_without_unwinding() {
+        use crate::traits::{BuiltinDocumentParser, DocumentParser};
+
+        let pdf = pdf_with_tounicode(b"BT /F1 12 Tf 20 100 Td (XY) Tj ET", |font| {
+            font.set("BaseFont", lopdf::Object::Name(b"CoreTestFont".to_vec()));
+            font.remove(b"Encoding");
+        });
+        let error = document_markdown(&pdf, "application/pdf", "partial-cmap.pdf").unwrap_err();
+        assert!(error.starts_with("PDF parse failed:"), "{error}");
+        assert!(pdf_text(&pdf).is_empty());
+
+        let parser = BuiltinDocumentParser;
+        let error = parser
+            .parse(pdf, "application/pdf".into(), "partial-cmap.pdf".into())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("PDF parse failed:"));
+
+        let valid = pdf_with_content(b"BT /F1 12 Tf 20 100 Td (Readable) Tj ET", None);
+        let text = parser
+            .parse(valid, "application/pdf".into(), "readable.pdf".into())
+            .await
+            .unwrap();
+        assert_eq!(text, "\n\nReadable");
     }
 
     #[test]
