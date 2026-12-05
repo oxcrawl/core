@@ -26,6 +26,7 @@ if [[ ${1:-} == --ci ]]; then
     tests::failed_claim_stops_pulling_until_a_bounded_retry_succeeds \
     tests::pending_pull_keeps_heartbeat_and_claim_refresh_running \
     tests::shutdown_collects_an_in_flight_pull_before_releasing_claims \
+    tests::shutdown_does_not_scan_after_an_empty_hinted_pull \
     tests::shutdown_releases_claims_while_a_pull_is_pending \
     tests::stalled_epoch_reads_allow_pulls_and_shutdown
 elif (( $# == 0 )); then

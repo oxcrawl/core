@@ -1853,6 +1853,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shutdown_does_not_scan_after_an_empty_hinted_pull() {
+        use std::time::Duration;
+
+        let started = Arc::new(tokio::sync::Notify::new());
+        let resume = Arc::new(tokio::sync::Notify::new());
+        let frontier = Arc::new(CountingFrontier {
+            inner: crawl4rs_control::MemoryFrontier::cluster(),
+            stalled_pull: Some(started.clone()),
+            resume_pull: Some(resume.clone()),
+            stall_after_pull: true,
+            ..Default::default()
+        });
+        let service = http_worker_for_frontier(frontier.clone()).await;
+        service.set_board_token(Some("fixture-token".into()));
+        assert!(service.notify_page_fetcher("fixture-token", Some(("http", 0))));
+
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let worker = tokio::spawn(service.drain_frontier("original".into(), shutdown));
+        let timeout = Duration::from_secs(5);
+        tokio::time::timeout(timeout, started.notified())
+            .await
+            .expect("hinted pull computed its empty result");
+
+        stop.send(true).unwrap();
+        resume.notify_one();
+
+        tokio::time::timeout(timeout, worker)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(frontier.pulls.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
     async fn shutdown_releases_claims_while_a_pull_is_pending() {
         use crawl4rs_control::Frontier;
 
