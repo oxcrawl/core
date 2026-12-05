@@ -15,6 +15,10 @@ The contributor guide also covers the worker capability probe and the database f
 
 ## Architecture
 
+Core 是区域执行数据面：Admit 接收任务，Fetch 持有执行租约，TiKV 保存权威任务状态；公网身份、配额和账务由 Gateway 管理。早期 Markdown 不代表持久化完成。
+
+组件职责与请求时序见 [架构文档](docs/architecture.md)。
+
 图展示代码支持的区域部署路径。各组件的启用状态以实际发布记录和探针为准。
 
 ```mermaid
