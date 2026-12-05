@@ -2284,7 +2284,7 @@ async fn work_and_handoff_signals_both_advance_a_lane_epoch() {
 #[tokio::test]
 #[ignore = "requires disposable loopback TiKV; OXCRAWL_TEST_TIKV_PD"]
 async fn direct_admission_leases_atomically_and_recovers_after_expiry() {
-    use crawl4rs_control::{ClusterContract, with_item_lease};
+    use crawl4rs_control::{ClusterContract, ControlError, PageUsage, with_item_lease};
 
     if !run_with_rate(
         "direct_admission_leases_atomically_and_recovers_after_expiry",
@@ -2381,6 +2381,16 @@ async fn direct_admission_leases_atomically_and_recovers_after_expiry() {
     txn.delete(rate_key).await.unwrap();
     txn.commit().await.unwrap();
 
+    // Expiration fences the original token even before a replacement takes ownership.
+    assert!(matches!(
+        store.renew(&delivery).await,
+        Err(ControlError::LeaseSuperseded)
+    ));
+    assert!(matches!(
+        store.ack_item(&delivery).await,
+        Err(ControlError::LeaseSuperseded)
+    ));
+
     let replacement_delivery = replacement
         .pull_claimed("direct-replacement", &partitions, "http", 1)
         .await
@@ -2391,16 +2401,80 @@ async fn direct_admission_leases_atomically_and_recovers_after_expiry() {
     assert_eq!(replacement_delivery.id, delivery.id);
     assert_eq!(replacement_delivery.redelivered, 1);
     assert_ne!(replacement_delivery.lease_token, delivery.lease_token);
-    assert!(store.ack_item(&delivery).await.is_err());
-    assert!(
+    assert!(matches!(
+        store.ack_item(&delivery).await,
+        Err(ControlError::LeaseSuperseded)
+    ));
+    let crawl_id = &delivery.crawl_id;
+    let item_id = &delivery.id;
+    assert!(matches!(
         with_item_lease(
             delivery.clone(),
-            store.append_event(&delivery.crawl_id, "stale", &serde_json::json!({}),)
+            store.append_event(crawl_id, "stale", &serde_json::json!({})),
         )
-        .await
-        .is_err()
+        .await,
+        Err(ControlError::LeaseSuperseded)
+    ));
+    let body =
+        serde_json::json!({"card": {"url": delivery.url, "title": "replacement", "success": true}});
+    let stale_body =
+        serde_json::json!({"card": {"url": delivery.url, "title": "stale", "success": false}});
+    let usage = PageUsage {
+        browser: false,
+        llm: false,
+        artifact_bytes: 0,
+    };
+    let (stale, current) = tokio::join!(
+        with_item_lease(
+            delivery.clone(),
+            store.publish_page(crawl_id, item_id, &stale_body, usage)
+        ),
+        with_item_lease(
+            replacement_delivery.clone(),
+            replacement.publish_page(crawl_id, item_id, &body, usage)
+        ),
     );
+    assert!(matches!(stale, Err(ControlError::LeaseSuperseded)));
+    let written = current.unwrap();
+    assert!(written.created);
+    let replayed = with_item_lease(
+        replacement_delivery.clone(),
+        replacement.publish_page(crawl_id, item_id, &body, usage),
+    )
+    .await
+    .unwrap();
+    assert_eq!(replayed.seq, written.seq);
+    assert!(!replayed.created);
+    assert!(matches!(
+        with_item_lease(delivery.clone(), store.finish_item(crawl_id, item_id)).await,
+        Err(ControlError::LeaseSuperseded)
+    ));
+    let finished = with_item_lease(
+        replacement_delivery.clone(),
+        replacement.finish_item(crawl_id, item_id),
+    )
+    .await
+    .unwrap();
+    assert!(finished.applied && finished.done);
+    assert_eq!(finished.remaining, 0);
     replacement.ack_item(&replacement_delivery).await.unwrap();
+    assert!(matches!(
+        replacement.renew(&replacement_delivery).await,
+        Err(ControlError::LeaseMissing)
+    ));
+    let pages = store.list_pages(crawl_id, 0, 10).await.unwrap();
+    assert_eq!(pages.len(), 1);
+    assert_eq!(pages[0].seq, written.seq);
+    assert_eq!(pages[0].body, body);
+    let events = store.events_after(crawl_id, 0).await.unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .map(|event| event.kind.as_str())
+            .collect::<Vec<_>>(),
+        ["started", "page", "done"]
+    );
+    assert_eq!(store.get(crawl_id).await.unwrap().unwrap().status, "done");
     replacement
         .leave_lane("direct-replacement", "http")
         .await
