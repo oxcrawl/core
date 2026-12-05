@@ -51,6 +51,16 @@ The integration suites below exercise databases or the actual kernel.
 The database fixture scripts record container IDs before startup and use those
 IDs for cleanup. A cleanup failure reports the directory holding the IDs.
 
+On Linux with the required io_uring operations, run the loopback HTTP and
+publisher policy tests without a database or Chromium.
+
+```bash
+OXCRAWL_ROBOTS_REDIS_URL= cargo test --locked -p crawl4rs --test http_crawl --test compliance
+```
+
+Browser cases in those suites are marked ignored and run explicitly in the
+Browser image.
+
 Run the cross-replica robots cache test with the same disposable Redis
 fixture as hosted CI.
 
