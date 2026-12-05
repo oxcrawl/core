@@ -27,3 +27,19 @@ To create the archive from a Git checkout, run
 `bash scripts/package-native-source.sh "$(git rev-parse HEAD)" ./core-source.tar.gz`.
 Cargo may download the locked dependencies during packaging. The script
 validates that the archived source resolves offline with an empty Cargo cache.
+
+## Verify a bundle build locally
+
+Use this from the same Git checkout that produced the source archive. The
+first command prepares the compiler image using the network. The rebuild
+uses a read-only source tree and an empty Cargo cache in a container with
+networking disabled.
+
+```sh
+docker build --platform linux/amd64 --target toolchain -t core-native-toolchain .
+bash scripts/build-native-from-source.sh ./core-source.tar.gz ./core-native core-native-toolchain
+python3 scripts/native-bundle.py verify ./core-native "$(git rev-parse HEAD)"
+```
+
+The **Verify native bundle** workflow runs this build and verification on a
+GitHub-hosted runner.

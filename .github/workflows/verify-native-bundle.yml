@@ -1,0 +1,49 @@
+name: Verify native bundle
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/verify-native-bundle.yml
+      - Dockerfile
+      - Cargo.lock
+      - Cargo.toml
+      - crates/*/Cargo.toml
+      - LICENSE
+      - THIRD_PARTY_NOTICES.md
+      - NATIVE_CRYPTO_LICENSES.txt
+      - SUPPLEMENTAL_DEPENDENCY_LICENSES.txt
+      - rust-toolchain.toml
+      - scripts/build-native-from-source.sh
+      - scripts/package-native-source.sh
+      - scripts/native-bundle.py
+      - scripts/check-native-abi.py
+      - scripts/check-production-deps.py
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Rebuild Worker from source
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Package the pinned source
+        run: |
+          rustup show
+          bash scripts/package-native-source.sh "$GITHUB_SHA" "$RUNNER_TEMP/core-source.tar.gz"
+
+      - name: Prepare the Debian toolchain
+        run: docker build --platform linux/amd64 --target toolchain -t core-native-toolchain .
+
+      - name: Build offline and verify the resulting bundle
+        run: |
+          bash scripts/build-native-from-source.sh \
+            "$RUNNER_TEMP/core-source.tar.gz" "$RUNNER_TEMP/core-native" core-native-toolchain
+          cmp Cargo.lock "$RUNNER_TEMP/core-native/Cargo.lock"
+          python3 scripts/native-bundle.py verify "$RUNNER_TEMP/core-native" "$GITHUB_SHA"

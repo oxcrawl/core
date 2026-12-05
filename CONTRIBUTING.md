@@ -139,6 +139,12 @@ Rust checks, billing and injected-fetcher tests, cross-replica robots caching
 against disposable Redis, PostgreSQL regressions, and regional state and
 admission on disposable TiKV. These checks use the Core source and fixtures.
 
+**Verify native bundle** runs on GitHub-hosted Linux when release inputs change
+in a pull request, and can also be started manually. It packages the checked-out
+revision, then rebuilds the Worker in a Debian container with networking disabled
+and an empty Cargo cache. The job checks the resulting executable's ABI,
+dependency inventory, and bundle checksums. The test bundle stays on the runner.
+
 Private repositories also run rollout configuration tests in **Rust quality**
 and Terraform tests with mocked providers in **regional infrastructure**. The
 **ci** job runs on the runtime runner for same-repository pull requests in a
