@@ -1036,19 +1036,15 @@ async fn short_deadline_does_not_delay_the_next_admissible_crawl() {
 #[tokio::test]
 async fn crawls_a_local_page_over_http() {
     let port = serve_with_policy_status(418).await;
-    let dir = std::env::temp_dir().join(format!("crawl4rs-it-{}-{}", std::process::id(), port));
-    let _ = std::fs::remove_dir_all(&dir);
-    let crawler = Crawler::bootstrap(Options {
+    let crawler = Crawler::bootstrap_async(Options {
         shards: 1,
         sqpoll: false,
-        cache_dir: dir.clone(),
         per_host_rps: 100.0,
         max_in_flight: 4,
-        browser: Default::default(),
-        local_browser: true,
-        request_signer: None,
-        require_request_signing: false,
+        local_browser: false,
+        ..Options::default()
     })
+    .await
     .expect("bootstrap");
     let cfg = CrawlerRunConfig {
         cache_mode: CacheMode::Bypass,
@@ -1066,7 +1062,6 @@ async fn crawls_a_local_page_over_http() {
     let results = crawler
         .arun(&format!("http://127.0.0.1:{port}/"), cfg)
         .await;
-    let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(results.len(), 1);
     let page = &results[0];
     assert!(page.success, "{}", page.error_message);
