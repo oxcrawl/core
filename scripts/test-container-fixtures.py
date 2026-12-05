@@ -30,7 +30,7 @@ def record(*entry):
 if tool == 'cargo':
     target = args[args.index('--test') + 1] if '--test' in args else None
     if target:
-        record('test', target)
+        record('test', target, args)
     else:
         record('test')
     if mode == 'interrupt':
@@ -120,15 +120,21 @@ class ContainerFixtures(unittest.TestCase):
 
     def test_regional_state_checks_use_separate_stores(self):
         events, _ = self.run_fixture("test-regional-tikv.sh", ("--state-only",))
+        startup = [["create", PD], ["start", PD], ["create", TIKV], ["start", TIKV]]
+        cleanup = [["rm", TIKV], ["rm", PD]]
         self.assertEqual([event[:2] for event in events], [
-            ["create", PD], ["start", PD], ["create", TIKV], ["start", TIKV],
-            ["test", "tikv_live"], ["rm", TIKV], ["rm", PD],
-            ["create", PD], ["start", PD], ["create", TIKV], ["start", TIKV],
-            ["test", "regional_admission"], ["rm", TIKV], ["rm", PD],
+            *startup, ["test", "tikv_live"], *cleanup,
+            *startup, ["test", "tikv_live"], *cleanup,
+            *startup, ["test", "regional_admission"], *cleanup,
         ])
-        first, second = [Path(event[2]).parent for event in events if event[:2] == ["create", PD]]
-        self.assertNotEqual(first, second)
-        self.assertFalse(first.exists() or second.exists())
+        targets = [event[2] for event in events if event[:2] == ["test", "tikv_live"]]
+        separate = "direct_admission_leases_atomically_and_recovers_after_expiry"
+        self.assertEqual(targets[0][-2:], ["--skip", separate])
+        self.assertIn("--exact", targets[1])
+        self.assertEqual(targets[1][-1], separate)
+        stores = {Path(event[2]).parent for event in events if event[:2] == ["create", PD]}
+        self.assertEqual(len(stores), 3)
+        self.assertFalse(any(store.exists() for store in stores))
 
     def test_create_failure_after_recording_an_id_releases_the_container(self):
         events, _ = self.run_fixture("test-local-postgres.sh", ("--ci",),
