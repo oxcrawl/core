@@ -248,8 +248,20 @@ pub struct FrontierPull {
     pub retry_at_ms: Option<u64>,
 }
 
+/// Process-local counts of completed partition pulls in a worker lane.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct PartitionPullMetrics {
+    pub succeeded: u64,
+    pub failed: u64,
+}
+
 #[async_trait]
 pub trait Frontier: Send + Sync {
+    /// Return the current counters if this backend tracks partition pulls.
+    fn partition_pull_metrics(&self, _lane: &str) -> Option<PartitionPullMetrics> {
+        None
+    }
+
     async fn enqueue(&self, item: FrontierItem) -> Result<(), ControlError>;
     /// Queue the next lane. Returns `true` when the replacement, source completion, and
     /// destination wake epoch were committed together. With `false`, the caller records
