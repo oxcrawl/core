@@ -207,7 +207,9 @@ pub trait JobStore: Send + Sync {
         if record.billing.is_some() {
             self.validate_billing(record).await?;
         }
-        let header = self.get(crawl_id).await?
+        let header = self
+            .get(crawl_id)
+            .await?
             .ok_or_else(|| ControlError::msg("request audit crawl missing"))?;
         Ok(approved_policy_binding(&header.payload_json)?.is_some())
     }

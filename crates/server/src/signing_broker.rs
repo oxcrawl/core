@@ -2,9 +2,7 @@
 use crate::service::ExecutionRequestAudit;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use crawl4rs_control::{BlobStore, FrontierItem, JobStore, Plane, crawl_owner, with_item_lease};
-use crawl4rs_core::request_signing::{
-    RequestSigner, SigningLease, inspect_signature_base,
-};
+use crawl4rs_core::request_signing::{RequestSigner, SigningLease, inspect_signature_base};
 use crawl4rs_fetch_uring::{RingHttpIngress, RingHttpRequest};
 use serde::Deserialize;
 use std::{
@@ -246,7 +244,8 @@ impl Broker {
         let parsed = Instant::now();
         with_item_lease(
             item.clone(),
-            self.jobs.reserve_billed_request_signature(&record, self.workspace_rps),
+            self.jobs
+                .reserve_billed_request_signature(&record, self.workspace_rps),
         )
         .await
         .map_err(|error| match error {
@@ -340,7 +339,8 @@ impl Broker {
         }
 
         let verified = Instant::now();
-        audit.archive(record, preparation)
+        audit
+            .archive(record, preparation)
             .await
             .map_err(|_| unavailable("authorization_audit"))?;
         let audited = Instant::now();
@@ -920,7 +920,10 @@ mod tests {
             "stale token rejected before KMS"
         );
         signer.fail.store(true, Ordering::SeqCst);
-        assert!(matches!(broker.handle(wire(bytes, &second)).await, Err(503)));
+        assert!(matches!(
+            broker.handle(wire(bytes, &second)).await,
+            Err(503)
+        ));
         assert_eq!(blobs.records.lock().unwrap().len(), 1);
         signer.fail.store(false, Ordering::SeqCst);
         context.prepare(request.clone()).await.unwrap();

@@ -1,8 +1,8 @@
 //! Admit writes the frontier. Fetch replicas claim partitions and run one page
 //! at a time. Quotas stay on the gateway. This service only reports a finished page.
 
-mod discovery;
 pub(crate) mod direct_page;
+mod discovery;
 mod fenced_write;
 mod lane_assignments;
 mod page_bodies;
@@ -17,8 +17,8 @@ use self::fenced_write::retry_fenced_write;
 use self::lane_assignments::{LaneAssignments, LanePull};
 #[cfg(test)]
 pub(crate) use self::test_support::DelayedBlobs;
-use self::trial::{Trial, TrialPeers};
 pub(crate) use self::trial::{TRIAL_RESULT_BYTES, TrialResult};
+use self::trial::{Trial, TrialPeers};
 use crawl4rs::Crawler;
 use crawl4rs_control::{
     BlobStore, ControlError, CrawlEvent, CrawlHeader, CrawlListingScope, CrawlProgress,
@@ -434,9 +434,14 @@ impl CrawlService {
             let started = Instant::now();
             let include_html = cfg.include_raw_html;
             let timeout = Duration::from_millis(cfg.page_timeout_ms.saturating_add(15_000));
-            if let Some(crawl_id) = self.dispatch_direct_page(tenant, url, &cfg, timeout).await? {
+            if let Some(crawl_id) = self
+                .dispatch_direct_page(tenant, url, &cfg, timeout)
+                .await?
+            {
                 let remaining = timeout.saturating_sub(started.elapsed());
-                let outcome = self.read_direct_page(&crawl_id, remaining, include_html).await;
+                let outcome = self
+                    .read_direct_page(&crawl_id, remaining, include_html)
+                    .await;
                 tracing::info!(%crawl_id, total_ms = started.elapsed().as_millis() as u64,
                     success = outcome.is_ok(), "synchronous direct page latency");
                 let mut document = outcome?;
@@ -463,7 +468,13 @@ impl CrawlService {
             let admit_ms = started.elapsed().as_millis() as u64;
             let waiting = Instant::now();
             let (outcome, _) = self
-                .wait_page_with_notification(&crawl_id, timeout, include_html, watch_commit, watch_commit)
+                .wait_page_with_notification(
+                    &crawl_id,
+                    timeout,
+                    include_html,
+                    watch_commit,
+                    watch_commit,
+                )
                 .await;
             tracing::info!(%crawl_id, admit_ms,
                 wait_ms = waiting.elapsed().as_millis() as u64,
@@ -941,7 +952,9 @@ impl CrawlService {
         tracing::info!(crawl_id = %header.id, at_ms = unix_ms(), event = "enqueue_committed",
             outcome = "committed", elapsed_ms = started.elapsed().as_millis() as u64, "page queue lifecycle");
         let offered = self.offer_durable_pages(items).await;
-        if offered < items.len() && let Some(item) = items.first() {
+        if offered < items.len()
+            && let Some(item) = items.first()
+        {
             if let Some(wake) = self.trial.wake.as_ref().filter(|_| trial) {
                 tokio::join!(self.wake_lane(&item.lane), wake.notify(&header.id, item));
             } else {
@@ -1311,14 +1324,11 @@ impl CrawlService {
         let lanes = self.role.lanes().iter().map(|&lane| {
             Arc::clone(&self).drain_lane(replica.clone(), lane, shutdown.clone(), DRAIN_GRACE)
         });
-        tokio::join!(
-            futures_util::future::join_all(lanes),
-            async {
-                let mut shutdown = shutdown.clone();
-                let _ = shutdown.wait_for(|stopped| *stopped).await;
-                self.drain_direct_offers().await;
-            }
-        );
+        tokio::join!(futures_util::future::join_all(lanes), async {
+            let mut shutdown = shutdown.clone();
+            let _ = shutdown.wait_for(|stopped| *stopped).await;
+            self.drain_direct_offers().await;
+        });
     }
 
     pub async fn expire_projections(&self, mut shutdown: tokio::sync::watch::Receiver<bool>) {
@@ -1394,7 +1404,7 @@ impl CrawlService {
 
         let capacity = lane_concurrency(lane) - self.direct_page_capacity(lane);
         let mut next_epoch = TokioInstant::now();
-        let mut assignments = LaneAssignments::new(next_epoch);
+        let mut assignments = LaneAssignments::new(next_epoch, drain_grace);
         let mut wake_epoch = 0;
         let mut targeted_pulls = 0;
         loop {
@@ -1428,7 +1438,11 @@ impl CrawlService {
                 } else {
                     Vec::new()
                 };
-                targeted_pulls = if hints.is_empty() { 0 } else { targeted_pulls + 1 };
+                targeted_pulls = if hints.is_empty() {
+                    0
+                } else {
+                    targeted_pulls + 1
+                };
                 let (batch, deadline) = match assignments
                     .pull(
                         self.frontier.as_ref(),
@@ -1437,7 +1451,6 @@ impl CrawlService {
                         free.min(PULL_BATCH),
                         &hints,
                         shutdown,
-                        drain_grace,
                     )
                     .await
                 {
@@ -1894,7 +1907,9 @@ impl CrawlService {
             cfg.adaptive = Some(adaptive.clone());
             let pages = self.crawler.arun(&item.url, cfg).await;
             if item.lane != "browser" && pages.iter().any(|page| page.needs_browser) {
-                return self.handoff_to_browser(item, None, spec.direct_offers).await;
+                return self
+                    .handoff_to_browser(item, None, spec.direct_offers)
+                    .await;
             }
             let mut result = CrawlResult::failure(&item.url, "");
             result.success = pages.iter().any(|page| page.success);
@@ -1979,13 +1994,11 @@ impl CrawlService {
                 .as_ref()
                 .filter(|_| spec.trial_early_result)
             {
-                let (_, durable) = tokio::join!(
-                    self.send_trial_result(peers, item, &result),
-                    async {
+                let (_, durable) =
+                    tokio::join!(self.send_trial_result(peers, item, &result), async {
                         persist_preview.await?;
                         self.record_page(item, browser, llm, &result).await
-                    },
-                );
+                    },);
                 durable?;
                 let accepted = peers
                     .post(
@@ -2037,7 +2050,14 @@ impl CrawlService {
         if !children.is_empty() {
             let lane = lane_of(&spec.config);
             let count = self
-                .enqueue_discovery(&item.crawl_id, &item.tenant, &children, lane, depth + 1, spec.direct_offers)
+                .enqueue_discovery(
+                    &item.crawl_id,
+                    &item.tenant,
+                    &children,
+                    lane,
+                    depth + 1,
+                    spec.direct_offers,
+                )
                 .await?;
             if count > 0 {
                 tracing::info!(
@@ -2084,7 +2104,8 @@ impl CrawlService {
                     event = "enqueue_committed", outcome = "committed",
                     handoff_ms = handoff_started.elapsed().as_millis() as u64,
                     "page queue lifecycle");
-                let offered = direct_offers && self.offer_page(&item.crawl_id, &next_id, "browser").await;
+                let offered =
+                    direct_offers && self.offer_page(&item.crawl_id, &next_id, "browser").await;
                 if committed_atomically {
                     if !offered {
                         self.kick_frontier();
@@ -2408,20 +2429,31 @@ impl CrawlService {
             if item_id.is_none() {
                 return Ok(None);
             }
-            let header = self.jobs.get(crawl_id).await.map_err(|e| e.to_string())?
+            let header = self
+                .jobs
+                .get(crawl_id)
+                .await
+                .map_err(|e| e.to_string())?
                 .ok_or("missing crawl")?;
-            let payload: Value = serde_json::from_str(&header.payload_json)
-                .map_err(|_| "invalid crawl payload")?;
-            if !payload.pointer("/config/billing").is_some_and(|value| !value.is_null()) {
+            let payload: Value =
+                serde_json::from_str(&header.payload_json).map_err(|_| "invalid crawl payload")?;
+            if !payload
+                .pointer("/config/billing")
+                .is_some_and(|value| !value.is_null())
+            {
                 return Ok(None);
             }
             let audit = crawl4rs_core::request_signing::current_request_audit()
                 .ok_or("missing page audit")?;
             // Fenced publication still validates the lease at commit time.
-            let billing = audit.page_allocation().await.map_err(|e| e.to_string())?
+            let billing = audit
+                .page_allocation()
+                .await
+                .map_err(|e| e.to_string())?
                 .ok_or("missing page billing")?;
             Ok::<_, String>(Some(billing))
-        }.await;
+        }
+        .await;
         prepared.inspect_err(|_| {
             tracing::warn!(%crawl_id, item_id, event = "publication_preparation_failed",
                 stage = "persistence", reason = "publication_failed", outcome = "failed", "page delivery failed");
@@ -3520,7 +3552,10 @@ impl ExecutionRequestAudit {
         )
         .await
         .map_err(|error| crawl4rs_core::CrawlError::fetch(error.to_string()))?;
-        Ok(AuditPreparation { private, elapsed: started.elapsed() })
+        Ok(AuditPreparation {
+            private,
+            elapsed: started.elapsed(),
+        })
     }
 
     pub(crate) async fn archive(
@@ -3776,7 +3811,10 @@ mod tests {
         assert!(service.notify_page_fetcher("fixture-token", Some(("browser", 12))));
         assert!(service.notify_page_fetcher("fixture-token", Some(("http", u32::MAX))));
         assert!(!service.notify_page_fetcher("wrong", Some(("http", 13))));
-        assert_eq!(service.take_wake_partitions("http", &[10, 12, 13, u32::MAX]), vec![10]);
+        assert_eq!(
+            service.take_wake_partitions("http", &[10, 12, 13, u32::MAX]),
+            vec![10]
+        );
         assert!(service.take_wake_partitions("http", &[10, 11]).is_empty());
         tokio::time::timeout(Duration::from_secs(1), notified.notified())
             .await
@@ -4676,28 +4714,44 @@ mod tests {
         let blobs = Arc::new(DelayedBlobs::default());
         let service = object_service(blobs.clone()).await;
         let id = crawl4rs_control::regional_crawl_id();
-        service.jobs.insert(&CrawlHeader {
-            id: id.clone(),
-            tenant: "tenant".into(),
-            status: "running".into(),
-            idempotency_key: None,
-            webhook_url: None,
-            payload_json: "{}".into(),
-            created_at: 0,
-            webhook_result: None,
-        }).await.unwrap();
+        service
+            .jobs
+            .insert(&CrawlHeader {
+                id: id.clone(),
+                tenant: "tenant".into(),
+                status: "running".into(),
+                idempotency_key: None,
+                webhook_url: None,
+                payload_json: "{}".into(),
+                created_at: 0,
+                webhook_result: None,
+            })
+            .await
+            .unwrap();
         let url = "https://example.com/";
-        let item = service.seed_items(&id, "tenant", &[url.to_owned()], "http", 0).remove(0);
+        let item = service
+            .seed_items(&id, "tenant", &[url.to_owned()], "http", 0)
+            .remove(0);
         let mut result = CrawlResult::failure(url, "fixture");
         result.include_raw_html = true;
         result.html = "raw body".into();
         result.cleaned_html = "clean body".into();
         result.markdown.raw = "markdown body".into();
 
-        service.record_page(&item, false, false, &result).await.unwrap();
+        service
+            .record_page(&item, false, false, &result)
+            .await
+            .unwrap();
 
-        let published = service.wait_page(&id, Duration::from_secs(1), true).await.unwrap();
-        let kinds: Vec<_> = published.artifacts.iter().map(|artifact| artifact.kind.as_str()).collect();
+        let published = service
+            .wait_page(&id, Duration::from_secs(1), true)
+            .await
+            .unwrap();
+        let kinds: Vec<_> = published
+            .artifacts
+            .iter()
+            .map(|artifact| artifact.kind.as_str())
+            .collect();
         assert_eq!(kinds, ["html", "markdown", "cleaned"]);
         assert_eq!(blobs.completed.load(Ordering::Relaxed), 3);
         assert_eq!(published.raw_html, result.html);

@@ -23,15 +23,17 @@ pub(super) struct LaneAssignments {
     next_live: Instant,
     next_claim: Instant,
     claim_failed: bool,
+    drain_grace: Duration,
 }
 
 impl LaneAssignments {
-    pub(super) fn new(now: Instant) -> Self {
+    pub(super) fn new(now: Instant, drain_grace: Duration) -> Self {
         Self {
             partitions: Arc::default(),
             next_live: now,
             next_claim: now,
             claim_failed: false,
+            drain_grace,
         }
     }
 
@@ -93,12 +95,11 @@ impl LaneAssignments {
         limit: usize,
         hints: &[u32],
         shutdown: &mut watch::Receiver<bool>,
-        drain_grace: Duration,
     ) -> LanePull {
         if *shutdown.borrow() || shutdown.has_changed().is_err() {
             return LanePull::Stopping {
                 batch: None,
-                deadline: Instant::now() + drain_grace,
+                deadline: Instant::now() + self.drain_grace,
             };
         }
         // TiKV checks each partition's current owner before issuing leases. Keep this
@@ -106,12 +107,16 @@ impl LaneAssignments {
         let partitions = Arc::clone(&self.partitions);
         let pull = async {
             if !hints.is_empty()
-                && let Ok(batch) = frontier.pull_enqueued(Some(replica), hints, lane, limit).await
+                && let Ok(batch) = frontier
+                    .pull_enqueued(Some(replica), hints, lane, limit)
+                    .await
                 && !batch.items.is_empty()
             {
                 return Ok(batch);
             }
-            frontier.pull_claimed(replica, &partitions, lane, limit).await
+            frontier
+                .pull_claimed(replica, &partitions, lane, limit)
+                .await
         };
         tokio::pin!(pull);
         // Poll once before allowing shutdown to wait on this pull.
@@ -132,8 +137,8 @@ impl LaneAssignments {
             }
         }
         let stopped_at = Instant::now();
-        let deadline = stopped_at + drain_grace;
-        let settle_by = stopped_at + drain_grace.min(PULL_SHUTDOWN_TIMEOUT);
+        let deadline = stopped_at + self.drain_grace;
+        let settle_by = stopped_at + self.drain_grace.min(PULL_SHUTDOWN_TIMEOUT);
         let batch = timeout_at(settle_by, pull).await.ok();
         if batch.is_none() {
             tracing::debug!(

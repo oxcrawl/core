@@ -4,15 +4,15 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use crawl4rs_core::MAX_STORED_OBJECT_BYTES;
 use futures_util::{StreamExt, TryStreamExt};
+use object_store::ClientOptions;
 use object_store::aws::AmazonS3Builder;
 use object_store::aws::AmazonS3ConfigKey;
 use object_store::client::{
     HttpClient, HttpConnector, HttpError, HttpRequest, HttpResponse, HttpService, ReqwestConnector,
 };
 use object_store::path::Path;
-use object_store::ClientOptions;
-use std::time::Instant;
 use object_store::{GetResult, ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload};
+use std::time::Instant;
 use std::{io, sync::Arc};
 
 pub struct S3Blob {

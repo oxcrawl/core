@@ -229,11 +229,9 @@ fn check_signing_billing(
             if auth.page.page_id != id {
                 return Err(ControlError::msg("untrusted billing authorization"));
             }
-            let raw = allocation
-                .ok_or_else(|| ControlError::msg("page billing not allocated"))?;
-            let page: crawl4rs_core::publisher_billing::PageBilling =
-                serde_json::from_slice(&raw)
-                    .map_err(|_| ControlError::msg("invalid page billing"))?;
+            let raw = allocation.ok_or_else(|| ControlError::msg("page billing not allocated"))?;
+            let page: crawl4rs_core::publisher_billing::PageBilling = serde_json::from_slice(&raw)
+                .map_err(|_| ControlError::msg("invalid page billing"))?;
             let expected = budget
                 .authorize(&page, &record.origin, auth.resource)
                 .map_err(|e| ControlError::msg(e.to_string()))?;
@@ -359,10 +357,13 @@ impl TikvStore {
         {
             return Err(ControlError::msg("invalid budget origin"));
         }
-        let override_host = self.benchmark_rate_override.as_ref().and_then(|rate_override| {
-            let parsed = url::Url::parse(origin).ok()?;
-            (parsed.host_str() == Some(rate_override.host.as_str())).then_some(rate_override)
-        });
+        let override_host = self
+            .benchmark_rate_override
+            .as_ref()
+            .and_then(|rate_override| {
+                let parsed = url::Url::parse(origin).ok()?;
+                (parsed.host_str() == Some(rate_override.host.as_str())).then_some(rate_override)
+            });
         let key = format!("c4/origin-budget-v1/{origin}");
         let prior_key = Key::from(key.clone());
         let configuration_key = Key::from("c4/origin-budget-config-v1".to_owned());
@@ -379,7 +380,8 @@ impl TikvStore {
                 .collect();
             if let Some(crawl_key) = &crawl_key {
                 let row: CrawlRow = serde_json::from_slice(
-                    &snapshot.remove(crawl_key)
+                    &snapshot
+                        .remove(crawl_key)
                         .ok_or_else(|| ControlError::msg("missing budget crawl"))?,
                 )
                 .map_err(|error| ControlError::msg(error.to_string()))?;
@@ -387,7 +389,8 @@ impl TikvStore {
                     return Err(ControlError::msg("crawl no longer running"));
                 }
             }
-            let configured = snapshot.remove(&configuration_key)
+            let configured = snapshot
+                .remove(&configuration_key)
                 .ok_or_else(|| ControlError::msg("regional origin budget not configured"))?;
             if serde_json::from_slice::<u32>(&configured)
                 .map_err(|e| ControlError::msg(e.to_string()))?
@@ -395,18 +398,20 @@ impl TikvStore {
             {
                 return Err(ControlError::msg("regional origin allocation mismatch"));
             }
-            let prior = snapshot.remove(&prior_key)
+            let prior = snapshot
+                .remove(&prior_key)
                 .map(|bytes| serde_json::from_slice::<crawl4rs_core::OriginBudgetState>(&bytes))
                 .transpose()
                 .map_err(|e| ControlError::msg(e.to_string()))?;
             let now = unix_ms();
-            let reserve = if override_host.is_some_and(|rate_override| now < rate_override.until_ms) {
+            let reserve = if override_host.is_some_and(|rate_override| now < rate_override.until_ms)
+            {
                 crawl4rs_core::OriginBudgetState::reserve_without_token_limit
             } else {
                 crawl4rs_core::OriginBudgetState::reserve_with_probe
             };
-            let (next, wait) = reserve(prior, now, rps_milli, min_spacing_ms, probe)
-                .map_err(ControlError::msg)?;
+            let (next, wait) =
+                reserve(prior, now, rps_milli, min_spacing_ms, probe).map_err(ControlError::msg)?;
             if wait == 0 {
                 // A grant changes the shared bucket and must join the lease's
                 // write conflict set. Merely reading the wait time need not.
@@ -484,10 +489,17 @@ impl TikvStore {
         };
         let audit_event = matches!(kind.as_str(), "request_authorizing" | "request_authorized");
         let active_item = crate::lease::active_item();
-        if record.is_some() && !active_item.as_ref().is_some_and(|item| item.crawl_id == crawl_id) {
-            return Err(ControlError::msg("request audit requires a matching delivery lease"));
+        if record.is_some()
+            && !active_item
+                .as_ref()
+                .is_some_and(|item| item.crawl_id == crawl_id)
+        {
+            return Err(ControlError::msg(
+                "request audit requires a matching delivery lease",
+            ));
         }
-        let allocation_key = record.and_then(|record| record.billing.as_ref())
+        let allocation_key = record
+            .and_then(|record| record.billing.as_ref())
             .map(|auth| {
                 if auth.page.page_id.len() > 128 {
                     return Err(ControlError::msg("invalid billing page identifier"));
@@ -499,18 +511,26 @@ impl TikvStore {
         let anchor_key = Key::from(AUDIT_ANCHOR_STATE.to_owned());
         let counter_key = event_seq_key(&crawl_id);
         let event_counter_key = Key::from(counter_key.clone());
-        let execution_key = active_item.as_ref().map(|item| Key::from(lease_key(item.shard, &item.id)));
+        let execution_key = active_item
+            .as_ref()
+            .map(|item| Key::from(lease_key(item.shard, &item.id)));
         state_txn!(self, txn, false, {
             let (row, audit_counter, anchor, private) = if audit_event {
-                let keys = [header_key.clone(), anchor_key.clone(), event_counter_key.clone()]
-                    .into_iter()
-                    .chain(execution_key.iter().cloned())
-                    .chain(allocation_key.iter().cloned());
+                let keys = [
+                    header_key.clone(),
+                    anchor_key.clone(),
+                    event_counter_key.clone(),
+                ]
+                .into_iter()
+                .chain(execution_key.iter().cloned())
+                .chain(allocation_key.iter().cloned());
                 // Optimistic locks preserve the crawl and lease fences. The
                 // global anchor stays a snapshot read to avoid cross-crawl contention.
-                txn.lock_keys(std::iter::once(header_key.clone()).chain(execution_key.iter().cloned()))
-                    .await
-                    .map_err(txn_read_error)?;
+                txn.lock_keys(
+                    std::iter::once(header_key.clone()).chain(execution_key.iter().cloned()),
+                )
+                .await
+                .map_err(txn_read_error)?;
                 let mut values: HashMap<_, _> = txn
                     .batch_get(keys)
                     .await
@@ -533,20 +553,27 @@ impl TikvStore {
                 } else {
                     false
                 };
-                let counter = values.remove(&event_counter_key).map_or(
-                    row.event_seq,
-                    |bytes| serde_json::from_slice::<i64>(&bytes).unwrap_or(0),
-                );
+                let counter = values
+                    .remove(&event_counter_key)
+                    .map_or(row.event_seq, |bytes| {
+                        serde_json::from_slice::<i64>(&bytes).unwrap_or(0)
+                    });
                 (row, Some(counter), values.remove(&anchor_key), private)
             } else {
                 if let Some(item) = &active_item {
                     check_item_lease(&mut txn, item).await?;
                 }
-                (lock_crawl_for_result_write(&mut txn, &crawl_id).await?, None, None, false)
+                (
+                    lock_crawl_for_result_write(&mut txn, &crawl_id).await?,
+                    None,
+                    None,
+                    false,
+                )
             };
             if audit_event {
                 // The crawl row is already in the optimistic conflict set.
-                if billing_budget(&row.payload_json)?.is_some_and(|budget| budget.credit_contract.is_some())
+                if billing_budget(&row.payload_json)?
+                    .is_some_and(|budget| budget.credit_contract.is_some())
                     && row.status != "running"
                 {
                     return Err(ControlError::msg("credit execution is terminal"));
@@ -607,11 +634,14 @@ impl TikvStore {
                 txn_put(&mut txn, &marker, event_key(&crawl_id, seq).as_bytes()).await?;
             }
             let body = serde_json::from_str(&json).unwrap_or(serde_json::Value::Null);
-            Ok((CrawlEvent {
-                seq,
-                kind: kind.clone(),
-                body,
-            }, private))
+            Ok((
+                CrawlEvent {
+                    seq,
+                    kind: kind.clone(),
+                    body,
+                },
+                private,
+            ))
         })
     }
 
@@ -637,12 +667,16 @@ impl TikvStore {
         let lease_key = Key::from(lease_key(item.shard, &item.id));
         let crawl_key = Key::from(format!("c4/c/{}", item.crawl_id));
         let unique_key = Key::from(unique.clone());
-        let allocation_key = record.and_then(|record| record.billing.as_ref())
+        let allocation_key = record
+            .and_then(|record| record.billing.as_ref())
             .map(|auth| {
                 if auth.page.page_id.len() > 128 {
                     return Err(ControlError::SigningBillingRejected);
                 }
-                Ok(Key::from(billing_page_key(&item.crawl_id, &auth.page.page_id)))
+                Ok(Key::from(billing_page_key(
+                    &item.crawl_id,
+                    &auth.page.page_id,
+                )))
             })
             .transpose()?;
         // Read the lease and uniqueness keys together, keeping the optimistic
@@ -653,16 +687,22 @@ impl TikvStore {
                 return Err(ControlError::msg("signing authorization expired in queue"));
             }
             let fenced_keys = [lease_key.clone(), crawl_key.clone(), unique_key.clone()];
-            txn.lock_keys(fenced_keys.clone()).await.map_err(txn_read_error)?;
+            txn.lock_keys(fenced_keys.clone())
+                .await
+                .map_err(txn_read_error)?;
             let mut snapshot: HashMap<_, _> = txn
-                .batch_get(fenced_keys.into_iter().chain(allocation_key.iter().cloned()))
+                .batch_get(
+                    fenced_keys
+                        .into_iter()
+                        .chain(allocation_key.iter().cloned()),
+                )
                 .await
                 .map_err(txn_read_error)?
-                .into_iter()
                 .map(|tikv_client::KvPair(key, value)| (key, value))
                 .collect();
             let lease = decode_current_lease(snapshot.remove(&lease_key), &item)?;
-            let bytes = snapshot.remove(&crawl_key)
+            let bytes = snapshot
+                .remove(&crawl_key)
                 .ok_or_else(|| ControlError::msg("missing signing crawl"))?;
             let row: CrawlRow = serde_json::from_slice(&bytes)
                 .map_err(|error| ControlError::msg(error.to_string()))?;
@@ -719,7 +759,11 @@ impl TikvStore {
     ) -> Result<bool, ControlError> {
         let item = crate::lease::active_item()
             .ok_or_else(|| ControlError::msg("billing requires lease"))?;
-        if record.billing.as_ref().is_some_and(|auth| auth.page.page_id.len() > 128) {
+        if record
+            .billing
+            .as_ref()
+            .is_some_and(|auth| auth.page.page_id.len() > 128)
+        {
             return Err(ControlError::msg("invalid billing page identifier"));
         }
         let record = record.clone();
@@ -728,10 +772,12 @@ impl TikvStore {
             let row_key = Key::from(format!("c4/c/{}", item.crawl_id));
             // The signed page identifier tells us which allocation to read in the
             // same snapshot. It must still match the server-held delivery lease.
-            let allocation_key = record.billing.as_ref().map(|auth| {
-                Key::from(billing_page_key(&item.crawl_id, &auth.page.page_id))
-            });
-            let keys = [lease_key.clone(), row_key.clone()].into_iter()
+            let allocation_key = record
+                .billing
+                .as_ref()
+                .map(|auth| Key::from(billing_page_key(&item.crawl_id, &auth.page.page_id)));
+            let keys = [lease_key.clone(), row_key.clone()]
+                .into_iter()
                 .chain(allocation_key.iter().cloned());
             txn.lock_keys([lease_key.clone(), row_key.clone()])
                 .await
@@ -740,12 +786,12 @@ impl TikvStore {
                 .batch_get(keys)
                 .await
                 .map_err(txn_read_error)?
-                .into_iter()
                 .map(|pair| (pair.key().clone(), pair.value().clone()))
                 .collect();
             let lease = decode_current_lease(values.remove(&lease_key), &item)?;
             let row: CrawlRow = serde_json::from_slice(
-                &values.remove(&row_key)
+                &values
+                    .remove(&row_key)
                     .ok_or_else(|| ControlError::msg("missing billing crawl"))?,
             )
             .map_err(|_| ControlError::msg("invalid billing crawl"))?;
@@ -954,7 +1000,9 @@ impl JobStore for TikvStore {
         &self,
         record: &crawl4rs_core::request_signing::RequestAuthorization,
     ) -> Result<(), ControlError> {
-        self.validated_billing_context(record, false).await.map(drop)
+        self.validated_billing_context(record, false)
+            .await
+            .map(drop)
     }
 
     async fn request_audit_is_private(
@@ -964,11 +1012,15 @@ impl JobStore for TikvStore {
     ) -> Result<bool, ControlError> {
         if record.billing.is_some() {
             if !crate::lease::active_item().is_some_and(|item| item.crawl_id == crawl_id) {
-                return Err(ControlError::msg("request audit crawl differs from execution lease"));
+                return Err(ControlError::msg(
+                    "request audit crawl differs from execution lease",
+                ));
             }
             return self.validated_billing_context(record, true).await;
         }
-        let header = self.get(crawl_id).await?
+        let header = self
+            .get(crawl_id)
+            .await?
             .ok_or_else(|| ControlError::msg("request audit crawl missing"))?;
         Ok(approved_policy_binding(&header.payload_json)?.is_some())
     }
@@ -1068,7 +1120,8 @@ impl JobStore for TikvStore {
         created: u64,
         workspace_rps: u32,
     ) -> Result<(), ControlError> {
-        self.reserve_signing(request_id, created, workspace_rps, None).await
+        self.reserve_signing(request_id, created, workspace_rps, None)
+            .await
     }
 
     async fn reserve_billed_request_signature(
@@ -1076,8 +1129,13 @@ impl JobStore for TikvStore {
         record: &crawl4rs_core::request_signing::RequestAuthorization,
         workspace_rps: u32,
     ) -> Result<(), ControlError> {
-        self.reserve_signing(&record.request_id, record.created, workspace_rps, Some(record))
-            .await
+        self.reserve_signing(
+            &record.request_id,
+            record.created,
+            workspace_rps,
+            Some(record),
+        )
+        .await
     }
 
     async fn prune_expired_request_signatures(&self) -> Result<(), ControlError> {
@@ -2337,7 +2395,8 @@ impl Frontier for TikvStore {
         if count == 0 {
             return Ok(FrontierPull::default());
         }
-        self.pull_wave(replica, &partitions[..count], lane, limit, false).await
+        self.pull_wave(replica, &partitions[..count], lane, limit, false)
+            .await
     }
 
     async fn heartbeat(&self, replica: &str, lane: &str) -> Result<(), ControlError> {
@@ -3016,7 +3075,13 @@ impl TikvStore {
         // Quotas sum to `limit`, including when only one worker slot is free.
         let (each, extra) = (limit / wave.len(), limit % wave.len());
         let pulls = wave.iter().enumerate().map(|(index, partition)| {
-            self.pull_partition(replica, *partition, lane, each + usize::from(index < extra), recover_expired)
+            self.pull_partition(
+                replica,
+                *partition,
+                lane,
+                each + usize::from(index < extra),
+                recover_expired,
+            )
         });
         let mut batch = FrontierPull::default();
         let mut first_error = None;

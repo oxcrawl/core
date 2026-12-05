@@ -6,8 +6,7 @@ use std::time::{Duration, Instant};
 
 use crawl4rs_control::partition_of;
 use crawl4rs_core::{
-    Fetcher, PageDocument, host_of_url, parse_canonical_http_url,
-    screen_public_url_diagnosed,
+    Fetcher, PageDocument, host_of_url, parse_canonical_http_url, screen_public_url_diagnosed,
 };
 use serde_json::json;
 use subtle::ConstantTimeEq;
@@ -38,7 +37,12 @@ impl TrialPeers {
         self.post_with_retry(path, body, false).await
     }
 
-    pub(super) async fn post_with_retry(&self, path: &str, body: &[u8], retry_transport: bool) -> usize {
+    pub(super) async fn post_with_retry(
+        &self,
+        path: &str,
+        body: &[u8],
+        retry_transport: bool,
+    ) -> usize {
         let Ok(_permit) = self.slots.try_acquire() else {
             tracing::info!(outcome = "capacity", "trial peer notification");
             return 0;
@@ -62,9 +66,10 @@ impl TrialPeers {
                 return self.transport.fetch(request).await;
             }
             let first = self.transport.fetch(request.clone()).await;
-            if first.as_ref().is_err_and(|error| {
-                error.retry_class() == crawl4rs_core::RetryClass::Transient
-            }) {
+            if first
+                .as_ref()
+                .is_err_and(|error| error.retry_class() == crawl4rs_core::RetryClass::Transient)
+            {
                 request.timeout = deadline.saturating_duration_since(tokio::time::Instant::now());
                 if !request.timeout.is_zero() {
                     tracing::info!("retrying provisional relay after transient transport failure");
@@ -73,7 +78,8 @@ impl TrialPeers {
             }
             first
         });
-        let Ok(responses) = tokio::time::timeout_at(deadline, futures_util::future::join_all(requests)).await
+        let Ok(responses) =
+            tokio::time::timeout_at(deadline, futures_util::future::join_all(requests)).await
         else {
             tracing::info!(outcome = "timeout", "trial peer notification");
             return 0;
@@ -86,7 +92,10 @@ impl TrialPeers {
                     tracing::info!(status = page.status, "trial peer notification");
                 }
                 Err(error) => {
-                    tracing::info!(reason = error.failure_code().as_str(), "trial peer notification");
+                    tracing::info!(
+                        reason = error.failure_code().as_str(),
+                        "trial peer notification"
+                    );
                 }
             }
         }
@@ -96,7 +105,10 @@ impl TrialPeers {
     #[cfg(not(test))]
     pub(super) async fn notify(&self, crawl_id: &str, item: &crawl4rs_control::FrontierItem) {
         let started = Instant::now();
-        let path = format!("/internal/trial-wake?lane={}&partition={}", item.lane, item.shard);
+        let path = format!(
+            "/internal/trial-wake?lane={}&partition={}",
+            item.lane, item.shard
+        );
         let notified = self.post(&path, &[]).await;
         tracing::info!(%crawl_id, notified, elapsed_ms = started.elapsed().as_millis(),
             "trial fetch wake dispatched");
@@ -433,7 +445,12 @@ impl CrawlService {
         }
         if let Some((lane, partition)) = target
             && partition < crawl4rs_control::partitions()
-            && let Some(lane) = self.role.lanes().iter().copied().find(|&candidate| candidate == lane)
+            && let Some(lane) = self
+                .role
+                .lanes()
+                .iter()
+                .copied()
+                .find(|&candidate| candidate == lane)
             && let Ok(mut hints) = self.trial.wake_partitions.lock()
         {
             hints.insert((lane, partition));
@@ -443,7 +460,9 @@ impl CrawlService {
         true
     }
     pub(super) fn take_wake_partitions(&self, lane: &'static str, owned: &[u32]) -> Vec<u32> {
-        let Ok(mut hints) = self.trial.wake_partitions.lock() else { return Vec::new() };
+        let Ok(mut hints) = self.trial.wake_partitions.lock() else {
+            return Vec::new();
+        };
         let mut pending = Vec::new();
         hints.retain(|&(candidate, partition)| {
             if candidate != lane {
@@ -456,7 +475,6 @@ impl CrawlService {
         });
         pending
     }
-
 }
 
 #[cfg(test)]
