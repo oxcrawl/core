@@ -219,9 +219,39 @@ The locked `adobe-cmap-parser` 0.4.1, `pdf-extract` 0.12.1, and
 matching upstream commits lack standalone license texts.
 `SUPPLEMENTAL_DEPENDENCY_LICENSES.txt` records the Adobe and Apache PDFBox
 glyph list notices and the Adobe Core 14 font metrics terms for the
-`pdf-extract` tables. Trace the TeX glyph inputs and the standalone encodings
-in `src/encodings.rs` to their original sources before publishing binaries
-or the vendored source archive.
+`pdf-extract` tables. Resolve these remaining data origins before publishing
+binaries, images, or the vendored source archive.
+
+- **Extended glyph list.** The `glyphlist-extended.txt` input in the locked
+  crate is byte-for-byte identical to the HTFGEN copy. It contains LCDF
+  Typetools 2.33 data, plus a section labeled as additions by Michal Hoftich
+  and changes elsewhere in the table. The LCDF 2.33 README offers GPL version
+  2 or any later version. HTFGEN's pinned tree has no license file, and the
+  glyph list states no terms for the extra mappings. Verify those terms
+  separately from the LCDF and Adobe inputs.
+  [HTFGEN glyph list](https://github.com/michal-h21/htfgen/blob/bdc31a45e1b8dc412ab417fe6bb56d850479ec65/glyphlists/glyphlist-extended.txt) ·
+  [LCDF 2.33 terms](https://github.com/kohler/lcdf-typetools/blob/f8f36d3789b41ef33feecaf93cb96013b800f380/README)
+- **TeX glyph list.** The generator also imports `texglyphlist.txt`. The
+  later LCDF list contains matches in the locked Rust table that are absent
+  from its pre-2006 license-change revision. The later upstream README
+  specifies GPL version 2 only, and the data file gives no separate terms.
+  Establish terms permitting use of the later mappings in the AGPL build or
+  replace the affected input. The older grant does not establish terms for
+  later additions.
+  [TeX glyph list](https://github.com/kohler/lcdf-typetools/blob/46fa0a9f2fe86fbd0eb11ac1fc83a1ad43a20615/texglyphlist.txt) ·
+  [LCDF license change](https://github.com/kohler/lcdf-typetools/commit/51c8265a778d2748a6c97489412382bec06d542f) ·
+  [GNU license compatibility FAQ](https://www.gnu.org/licenses/gpl-faq.html#AllCompatibility)
+- **Standalone encodings.** All seven 256-entry tables in
+  `src/encodings.rs` match Xpdf 3.04 and the compared Poppler revision
+  entry for entry, including unused positions. The `pdf-extract` commit
+  introducing the tables leaves their source unspecified. Xpdf 3.04
+  distributes the matching file with a Glyph & Cog copyright and offers
+  GPL version 2 or 3 in its README. Confirm the direct source and applicable
+  terms before settling the attribution.
+  [pdf-extract encoding import](https://github.com/jrmuizel/pdf-extract/commit/63827d9d020cbc3562f71f4c2c9e20f2dd6ae91c) ·
+  [Xpdf 3.04 source archive](https://dl.xpdfreader.com/old/xpdf-3.04.tar.gz) ·
+  [Poppler encoding tables](https://skia.googlesource.com/third_party/poppler/+/d2b283de005c2d0eed99102bc285ddc624039ca9/poppler/FontEncodingTables.cc)
+
 [PDF glyph list generator at the locked revision](https://github.com/jrmuizel/pdf-extract/blob/47b792ba04c5f3b6e478072b2efb8e1a2a06ec7e/src/glyphlist-export.py) ·
 [Cargo About output format](https://embarkstudios.github.io/cargo-about/cli/generate/output.html)
 
