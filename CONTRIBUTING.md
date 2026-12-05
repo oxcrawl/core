@@ -240,9 +240,13 @@ text fidelity.
 
 Review OS packages in the exact Worker and Browser images selected for
 release. Read `/usr/share/doc/oxcrawl-worker/debian-packages.tsv` in each image
-and use its source package and version columns to identify the corresponding
-Debian source. The inventory also points to the package's copyright file in
-that image. [Debian `dpkg-query` fields](https://manpages.debian.org/trixie/dpkg/dpkg-query.1.en.html)
+and use its source package and version columns to retrieve the exact Debian
+source. With the corresponding `deb-src` indexes enabled, use
+`apt-get source SOURCE_PACKAGE=SOURCE_VERSION`. Use the Debian Snapshot
+archive for versions superseded on the active mirrors. Image builds check
+that every listed package has a readable copyright file at the recorded
+path. [Debian `dpkg-query` fields](https://manpages.debian.org/trixie/dpkg/dpkg-query.1.en.html) ·
+[Debian Snapshot](https://snapshot.debian.org/)
 
 ## Preparing a public repository
 
