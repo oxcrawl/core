@@ -2129,3 +2129,46 @@ async fn network_idle_waits_for_a_request_started_by_the_load_handler() {
         result.markdown.raw
     );
 }
+
+#[tokio::test]
+async fn nonresponding_llm_http_endpoint_times_out_over_io_uring() {
+    use crawl4rs::{LlmSettings, OpenAiLlm};
+    use crawl4rs_core::LlmClient;
+    use std::{sync::Arc, time::Duration};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (connected, connection) = tokio::sync::oneshot::channel();
+    let held = tokio::spawn(async move {
+        let (_socket, _) = listener.accept().await.unwrap();
+        let _ = connected.send(());
+        std::future::pending::<()>().await;
+    });
+    let llm = OpenAiLlm::new(
+        LlmSettings {
+            provider: "openai/test".into(),
+            api_token: String::new(),
+            base_url: format!("http://{addr}"),
+            model: "test".into(),
+            temperature: 0.0,
+            attempts: 1,
+            base_delay: Duration::from_millis(1),
+            factor: 1.0,
+            request_timeout: Duration::from_millis(250),
+        },
+        Arc::new(
+            crawl4rs_fetch_uring::UringEngine::start(1, false)
+                .await
+                .unwrap(),
+        ),
+    );
+    let error = tokio::time::timeout(Duration::from_secs(5), llm.complete("hello"))
+        .await
+        .expect("the request to a nonresponding server must be bounded")
+        .unwrap_err();
+    held.abort();
+    connection
+        .await
+        .expect("the loopback server must accept the request");
+    assert!(error.to_string().contains("timed out"), "{error}");
+}

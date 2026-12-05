@@ -205,36 +205,45 @@ mod tests {
 
     #[tokio::test]
     async fn a_provider_that_never_answers_times_out() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        // Accept the connection and then say nothing.
-        let held = tokio::spawn(async move {
-            let (socket, _) = listener.accept().await.unwrap();
-            tokio::time::sleep(Duration::from_secs(30)).await;
-            drop(socket);
-        });
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        const REQUEST_TIMEOUT: Duration = Duration::from_millis(250);
+
+        #[derive(Default)]
+        struct NonRespondingFetcher(AtomicBool);
+
+        #[async_trait]
+        impl Fetcher for NonRespondingFetcher {
+            async fn fetch(
+                &self,
+                request: FetchRequest,
+            ) -> Result<crawl4rs_core::FetchedPage, CrawlError> {
+                assert_eq!(request.timeout, REQUEST_TIMEOUT);
+                self.0.store(true, Ordering::Relaxed);
+                std::future::pending().await
+            }
+        }
+
+        let transport = Arc::new(NonRespondingFetcher::default());
         let llm = OpenAiLlm::new(
             LlmSettings {
                 provider: "openai/test".into(),
                 api_token: String::new(),
-                base_url: format!("http://{addr}"),
+                base_url: "https://example.test/v1".into(),
                 model: "test".into(),
                 temperature: 0.0,
                 attempts: 1,
                 base_delay: Duration::from_millis(1),
                 factor: 1.0,
-                request_timeout: Duration::from_millis(150),
+                request_timeout: REQUEST_TIMEOUT,
             },
-            Arc::new(
-                crawl4rs_fetch_uring::UringEngine::start(1, false)
-                    .await
-                    .unwrap(),
-            ),
+            transport.clone(),
         );
-        let started = std::time::Instant::now();
-        let err = llm.complete("hello").await.unwrap_err();
-        assert!(err.to_string().contains("timed out"), "{err}");
-        assert!(started.elapsed() < Duration::from_secs(5));
-        held.abort();
+        let error = tokio::time::timeout(Duration::from_secs(5), llm.complete("hello"))
+            .await
+            .expect("the client must enforce its own request timeout")
+            .unwrap_err();
+        assert!(transport.0.load(Ordering::Relaxed));
+        assert_eq!(error.to_string(), "llm request timed out after 0.25s");
     }
 }
