@@ -232,6 +232,19 @@ that image. [Debian `dpkg-query` fields](https://manpages.debian.org/trixie/dpkg
 
 ## Preparing a public repository
 
+Prepare a reviewable source tree from one committed revision with the public
+GitHub workflows. Give the command a directory that does not yet exist.
+
+```bash
+bash scripts/export-public-source.sh "$(git rev-parse HEAD)" ../core-public-preview
+```
+
+The snapshot records its origin in `SOURCE_REVISION` and contains the source,
+contributor checks, and protocol documentation. Review it before initializing
+a new Git repository. The command leaves the private repository and Git
+history in place. The source snapshot references the locked Rust dependencies;
+the vendored archive is created separately for native binaries.
+
 - Confirm the project license and required third-party notices before distributing source or binaries.
 - Decide which history and deployment files to publish. Review the selected Git history and current tree for credentials and private operational details, including values embedded in workflows.
 - Verify GitHub runner access and deployment credential trust in the private release repository before enabling public contributions. Enable and test the public repository's private reporting channel before documenting it in `SECURITY.md`. [GitHub private vulnerability reporting](https://docs.github.com/en/code-security/how-tos/report-and-fix-vulnerabilities/configure-vulnerability-reporting/configure-for-a-repository)

@@ -58,11 +58,10 @@ key from configuration, never follows an arbitrary key URL supplied by a request
 
 ## Worker integration
 
-The deployed dedicated-host signing broker and rollback runbook are in
-`deploy/aws/security/README.md`. Workers use its pinned private TLS endpoint; only
-the isolated broker role can invoke the unchanged regional KMS key, from its fixed
-egress address. The broker uses a leased JSON private API at `/v1/sign-v3`
-for signature bundles and retains `/v1/sign` for legacy v2 workers.
+Workers connect to the signing broker over a private TLS endpoint and verify
+its trusted certificate. A dedicated broker role invokes the regional KMS
+key. The broker uses a leased JSON API at `/v1/sign-v3` for signature bundles
+and retains `/v1/sign` for legacy v2 workers.
 
 `Options.request_signer` accepts an `Arc<dyn RequestSigner>`. Software
 `Ed25519Signer::from_seed` is available for tests and explicitly trusted hosts;
