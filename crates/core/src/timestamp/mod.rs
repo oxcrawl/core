@@ -272,6 +272,10 @@ mod tests {
     #[test]
     fn real_digicert_timestamp_verifies_and_tampering_or_nonce_substitution_fails() {
         let evidence = verify_response(REQUEST, RESPONSE, None).unwrap();
+        assert_eq!(
+            evidence.root_sha256,
+            "552f7bdcf1a7af9e6ce672017f4f12abf77240c78e761ac203d1d9d20ac89988"
+        );
         assert!(verify_response(REQUEST, RESPONSE, Some(evidence.generated_at)).is_ok());
         assert!(verify_response(REQUEST, RESPONSE, Some(evidence.generated_at + 301)).is_err());
         assert!(verify_response(&make_request([0; 32]).unwrap(), RESPONSE, None).is_err());
