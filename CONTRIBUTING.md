@@ -103,6 +103,16 @@ changes to the Rust batch APIs, run
 invalid inputs with an injected fetcher. The [CI workflow](.github/workflows/ci.yml)
 lists the fixtures and checks run for each pull request.
 
+The private runtime CI job checks Web Bot Auth signatures at a local TLS
+origin. Run the same fixture on a runner with io_uring and Chromium. It
+verifies robots requests, both sides of a redirect, and browser resources
+with billing enabled and disabled.
+
+```bash
+python3 scripts/run-selected-rust-tests.py -p crawl4rs --lib --ignored --exact \
+  signed_wire_tests::worker_web_bot_auth_on_robots_documents_redirects_and_browser_resources
+```
+
 The private runtime CI job runs the public HTTPS smoke tests in a dedicated step. To run that step locally, use `cargo test --locked -p crawl4rs --test https_live -- --ignored --skip authorized_9to5linux_feed_over_https`. The 9to5Linux case requires explicit publisher authorization.
 
 ## CI runners
