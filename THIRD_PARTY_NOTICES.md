@@ -39,12 +39,14 @@ license files.
 ## Additional Rust dependencies and embedded data
 
 `SUPPLEMENTAL_DEPENDENCY_LICENSES.txt` contains license texts for the locked
-`alloc-stdlib`, `base64-simd`, `prost`, `selectors`, and `vsimd` versions.
-The file records the source of each text. The `selectors` source includes
+`alloc-stdlib`, `async-stream`, `async-stream-impl`, `base64-simd`,
+`brotli-decompressor`, `prost`, `selectors`, and `vsimd` versions. The
+`async-stream` and `brotli-decompressor` entries use the original crate
+license files. These preserve attribution that an automated license report
+can omit when it falls back to generic text. The `selectors` source includes
 MPL-2.0 notices that point to Mozilla's published license, and its unmodified
 crate source is available in `vendor/selectors-0.41.0/` in the native source
-archive. The other texts come from the upstream commits recorded in the
-respective crate archives.
+archive. The file records the source of each text.
 
 The same file carries the Apache-2.0 license and upstream NOTICE for the
 vendored `pdftotext-rs` text library, the BSD-3-Clause notices for its Adobe
