@@ -52,6 +52,12 @@ records appear in the crate's glyph-list input, and the generated table
 includes each glyph with the first Unicode code point from its Adobe record.
 [Adobe Glyph List 2.0](https://github.com/adobe-type-tools/agl-aglfn/blob/4036a9ca80a62f64f9de4f7321a9a045ad0ecfd6/glyphlist.txt)
 
+The file also includes the Apache-2.0 license and attribution for the 27
+glyph mappings taken from Apache PDFBox's `additional.txt` and merged into
+the same Rust table.
+[PDFBox glyph mappings](https://github.com/apache/pdfbox/blob/07d600ddf384d246969f63ba644386d236678a00/pdfbox/src/main/resources/org/apache/pdfbox/resources/glyphlist/additional.txt) ·
+[pdf-extract change importing the mappings](https://github.com/jrmuizel/pdf-extract/commit/653308d29651ae3800259bc257caec3cd2446263)
+
 Worker and Browser images install the file under
 `/usr/share/doc/oxcrawl-worker/`. The native Worker binary and source bundles
 include the same file.
