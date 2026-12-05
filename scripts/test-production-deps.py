@@ -196,6 +196,13 @@ build-lib = { path = "../build-lib" }
 
         with notices.open("a", encoding="utf-8") as file:
             file.write("----- pdf-extract 0.12.1 / Adobe Glyph List -----\nData license fixture\n")
+        missing_pdfbox_notice = self.run_gate(*options, locked=False)
+        self.assertEqual(missing_pdfbox_notice.returncode, 1)
+        self.assertIn("needs Apache PDFBox glyph mappings notices for pdf-extract 0.12.1",
+                      missing_pdfbox_notice.stderr)
+
+        with notices.open("a", encoding="utf-8") as file:
+            file.write("----- pdf-extract 0.12.1 / Apache PDFBox glyph mappings -----\nData license fixture\n")
         complete = self.run_gate(*options, locked=False)
         self.assertEqual(complete.returncode, 0, complete.stderr)
 

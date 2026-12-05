@@ -15,6 +15,7 @@ LICENSE_FILES = {
         "alloc-stdlib", "base64-simd", "prost", "selectors", "vsimd",
     },
     ("SUPPLEMENTAL_DEPENDENCY_LICENSES.txt", "Adobe Glyph List"): {"pdf-extract"},
+    ("SUPPLEMENTAL_DEPENDENCY_LICENSES.txt", "Apache PDFBox glyph mappings"): {"pdf-extract"},
 }
 FORBIDDEN = {
     "rusqlite",
