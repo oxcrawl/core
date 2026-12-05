@@ -272,6 +272,8 @@ Ordinary page downloads with PDF parsing enabled accept up to 12 MiB for a
 complete HTTP 200 response with PDF media type, PDF signature and identity
 encoding. The standard 8 MiB cap still applies to HTML and other ordinary
 responses. Approved sources use their own existing identity-body cap.
+The built-in PDF parser rejects text that exceeds the 8 MiB output limit during
+extraction.
 HTTP/1 and HTTP/2 preserve all members of a gzip response. A decoding failure
 on a successful response can retry a read-only request within the existing
 page budget. An unsuccessful response retains its HTTP status and headers when
