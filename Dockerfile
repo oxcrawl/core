@@ -43,7 +43,7 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=release-binary /out/oxcrawl-worker /usr/local/bin/oxcrawl-worker
-COPY LICENSE /usr/share/doc/oxcrawl-worker/LICENSE
+COPY LICENSE THIRD_PARTY_NOTICES.md /usr/share/doc/oxcrawl-worker/
 # Existing ECS revisions still invoke the pre-rename command.
 RUN ln -s oxcrawl-worker /usr/local/bin/crawl4rs-worker
 EXPOSE 8080

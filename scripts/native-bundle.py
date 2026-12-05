@@ -8,7 +8,15 @@ import re
 import sys
 from tempfile import NamedTemporaryFile
 
-MEMBERS = ("oxcrawl-worker", "Cargo.lock", "production-licenses.json", "commit", "build-info.txt", "LICENSE")
+MEMBERS = (
+    "oxcrawl-worker",
+    "Cargo.lock",
+    "production-licenses.json",
+    "commit",
+    "build-info.txt",
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md",
+)
 MANIFEST = "SHA256SUMS"
 COMMIT = re.compile(r"[0-9a-f]{40}")
 

@@ -32,7 +32,8 @@ Before switching workflows, run `bash scripts/check-core-runner.sh` and
 runner account. For a GitHub smoke test, run a same-repository PR and dispatch
 a Bookworm build from `main` after the workflow lands. The Bookworm build
 uploads a trial artifact to GitHub. The build artifact includes the executable,
-the builder's `Cargo.lock`, the Core `LICENSE`, `production-licenses.json`
+the builder's `Cargo.lock`, `LICENSE`, `THIRD_PARTY_NOTICES.md`,
+`production-licenses.json`
 generated from the builder's resolved Cargo tree with package sources, and
 `build-info.txt` with
 the base image tag and immutable `base_image_ref` for `linux/amd64`, build image

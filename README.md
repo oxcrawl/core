@@ -97,4 +97,4 @@ flowchart TB
 
 Core’s original code is licensed under the [GNU Affero General Public License
 version 3](LICENSE) (`AGPL-3.0-only`). Third-party components retain their
-respective licenses.
+respective licenses. See the [notices for bundled files](THIRD_PARTY_NOTICES.md).
