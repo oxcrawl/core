@@ -137,10 +137,14 @@ The **Rust quality** job runs on GitHub-hosted Linux for pushes to `main`
 and pull requests from the repository and from forks. It covers source gates,
 Rust checks, billing and injected-fetcher tests, cross-replica robots caching
 against disposable Redis, PostgreSQL regressions, and regional state and
-admission on disposable TiKV. The **regional infrastructure** job runs
-Terraform tests with mocked providers on GitHub-hosted Linux.
+admission on disposable TiKV. These checks use the Core source and fixtures.
 
-In a private repository, the **ci** job runs for same-repository pull requests on the runtime runner. It covers the real io_uring and syscall checks, disposable databases and external comparisons. The native release workflow also requires a private repository.
+Private repositories also run rollout configuration tests in **Rust quality**
+and Terraform tests with mocked providers in **regional infrastructure**. The
+**ci** job runs on the runtime runner for same-repository pull requests in a
+private repository. It covers real io_uring and syscall checks, disposable
+databases, and external comparisons. The native release workflow also
+requires a private repository.
 
 Before making the repository public, restrict persistent runtime and release runners to private repositories in GitHub settings. Job conditions control routing. Repository and runner group settings control access. [GitHub runner guidance](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/manage-access)
 
