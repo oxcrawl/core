@@ -766,6 +766,7 @@ pub fn sniff_document(bytes: &[u8], content_type: &str, name: &str) -> &'static 
 
 const DOCUMENT_INPUT_LIMIT: usize = 10 * 1024 * 1024;
 const DOCUMENT_OUTPUT_LIMIT: usize = 8 * 1024 * 1024;
+const DOCUMENT_OUTPUT_LIMIT_ERROR: &str = "document output exceeds 8MB limit";
 const ARCHIVE_LIMIT: u64 = 64 * 1024 * 1024;
 
 pub fn document_markdown(bytes: &[u8], content_type: &str, name: &str) -> Result<String, String> {
@@ -785,8 +786,7 @@ pub fn document_markdown(bytes: &[u8], content_type: &str, name: &str) -> Result
     }
     let result = match sniff_document(bytes, content_type, name) {
         "pdf" => {
-            let text = pdf_extract::extract_text_from_mem(bytes)
-                .map_err(|error| format!("PDF parse failed: {error}"))?;
+            let text = extract_pdf_text(bytes, DOCUMENT_OUTPUT_LIMIT)?;
             if text.trim().is_empty() {
                 return Err("OCR unavailable: PDF has no extractable text layer".into());
             }
@@ -809,14 +809,71 @@ pub fn document_markdown(bytes: &[u8], content_type: &str, name: &str) -> Result
         _ => String::from_utf8_lossy(bytes).into_owned(),
     };
     if result.len() > DOCUMENT_OUTPUT_LIMIT {
-        return Err("document output exceeds 8MB limit".into());
+        return Err(DOCUMENT_OUTPUT_LIMIT_ERROR.into());
     }
     Ok(result)
 }
 
-/// Compatibility helper. Production parsing uses document_markdown to retain errors.
+/// Returns an empty string on parse failure or when a PDF exceeds the document size limits.
+/// Use [`document_markdown`] to retain errors.
 pub fn pdf_text(bytes: &[u8]) -> String {
-    pdf_extract::extract_text_from_mem(bytes).unwrap_or_default()
+    if bytes.len() > crate::MAX_PDF_BODY_BYTES {
+        return String::new();
+    }
+    extract_pdf_text(bytes, DOCUMENT_OUTPUT_LIMIT).unwrap_or_default()
+}
+
+struct PdfTextBuffer {
+    text: String,
+    limit: usize,
+    exceeded: bool,
+}
+
+impl std::fmt::Write for PdfTextBuffer {
+    fn write_str(&mut self, text: &str) -> std::fmt::Result {
+        if text.len() > self.limit - self.text.len() {
+            self.exceeded = true;
+            return Err(std::fmt::Error);
+        }
+        self.text.push_str(text);
+        Ok(())
+    }
+}
+
+impl<'a> pdf_extract::ConvertToFmt for &'a mut PdfTextBuffer {
+    type Writer = &'a mut PdfTextBuffer;
+
+    fn convert(self) -> Self::Writer {
+        self
+    }
+}
+
+fn extract_pdf_text(bytes: &[u8], limit: usize) -> Result<String, String> {
+    let parse_error = |error: pdf_extract::OutputError| format!("PDF parse failed: {error}");
+    // pdf-extract re-exports the version of lopdf used by its output devices.
+    let mut document = pdf_extract::Document::load_mem(bytes)
+        .map_err(pdf_extract::OutputError::from)
+        .map_err(parse_error)?;
+    if document.is_encrypted() {
+        document
+            .decrypt("")
+            .map_err(pdf_extract::OutputError::from)
+            .map_err(parse_error)?;
+    }
+    let mut buffer = PdfTextBuffer {
+        text: String::new(),
+        limit,
+        exceeded: false,
+    };
+    let result = pdf_extract::output_doc(
+        &document,
+        &mut pdf_extract::PlainTextOutput::new(&mut buffer),
+    );
+    if buffer.exceeded {
+        return Err(DOCUMENT_OUTPUT_LIMIT_ERROR.into());
+    }
+    result.map_err(parse_error)?;
+    Ok(buffer.text)
 }
 
 pub(crate) fn checked_archive(
@@ -1270,34 +1327,128 @@ mod document_tests {
         zip.finish().unwrap().into_inner()
     }
 
+    fn pdf_with_content(content: &[u8], form: Option<&[u8]>) -> Vec<u8> {
+        use lopdf::{Document, Object, Stream, dictionary};
+
+        let mut document = Document::with_version("1.4");
+        let pages_id = document.new_object_id();
+        let font = document.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+            "Encoding" => "WinAnsiEncoding",
+        });
+        let mut resources = dictionary! { "Font" => dictionary! { "F1" => font } };
+        if let Some(form) = form {
+            let form_id = document.add_object(Stream::new(
+                dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => "Form",
+                    "BBox" => vec![0.into(), 0.into(), 300.into(), 200.into()],
+                    "Resources" => resources.clone(),
+                },
+                form.to_vec(),
+            ));
+            resources.set("XObject", dictionary! { "Fm" => form_id });
+        }
+        let contents = document.add_object(Stream::new(dictionary! {}, content.to_vec()));
+        let page = document.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 300.into(), 200.into()],
+            "Resources" => resources,
+            "Contents" => contents,
+        });
+        document.objects.insert(
+            pages_id,
+            dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page)],
+                "Count" => 1,
+            }
+            .into(),
+        );
+        let catalog = document.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        document.trailer.set("Root", catalog);
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).unwrap();
+        bytes
+    }
+
     #[test]
     fn parses_a_real_pdf_text_layer_and_rejects_fake_pdf() {
-        let content = "BT /F1 12 Tf 20 100 Td (Hello World) Tj ET";
-        let objects = [
-            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
-            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>".to_string(),
-            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
-            format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()),
-        ];
-        let mut pdf = String::from("%PDF-1.4\n");
-        let mut offsets = Vec::new();
-        for (index, object) in objects.iter().enumerate() {
-            offsets.push(pdf.len());
-            pdf.push_str(&format!("{} 0 obj\n{object}\nendobj\n", index + 1));
+        let pdf = pdf_with_content(b"BT /F1 12 Tf 20 100 Td (Hello World) Tj ET", None);
+        let text = document_markdown(&pdf, "application/pdf", "sample.pdf").unwrap();
+        assert_eq!(text, "\n\nHello World");
+        assert_eq!(pdf_text(&pdf), text);
+        let invalid = b"%PDF (not a document)";
+        let error = document_markdown(invalid, "application/pdf", "fake.pdf").unwrap_err();
+        assert!(error.starts_with("PDF parse failed:"), "{error}");
+        assert!(pdf_text(invalid).is_empty());
+    }
+
+    #[test]
+    fn extracts_pdf_form_text_and_rejects_empty_text_layers() {
+        let form = b"BT /F1 12 Tf 20 100 Td (Text inside a form) Tj ET";
+        let pdf = pdf_with_content(b"q /Fm Do Q", Some(form));
+        assert_eq!(
+            document_markdown(&pdf, "application/pdf", "form.pdf").unwrap(),
+            "\n\nText inside a form",
+        );
+
+        let empty = pdf_with_content(b"q Q", None);
+        assert_eq!(
+            document_markdown(&empty, "application/pdf", "empty.pdf").unwrap_err(),
+            "OCR unavailable: PDF has no extractable text layer",
+        );
+        assert!(pdf_text(&empty).is_empty());
+    }
+
+    #[test]
+    fn pdf_text_accepts_an_empty_document_password_and_reports_locked_files() {
+        use lopdf::{Document, EncryptionState, EncryptionVersion, Object, Permissions};
+
+        let pdf = pdf_with_content(b"BT /F1 12 Tf 20 100 Td (Encrypted text) Tj ET", None);
+        for user_password in ["", "document-password"] {
+            let mut document = Document::load_mem(&pdf).unwrap();
+            document.trailer.set(
+                "ID",
+                vec![
+                    Object::string_literal("0123456789abcdef"),
+                    Object::string_literal("fedcba9876543210"),
+                ],
+            );
+            let state = EncryptionState::try_from(EncryptionVersion::V2 {
+                document: &document,
+                owner_password: "owner-password",
+                user_password,
+                key_length: 128,
+                permissions: Permissions::all(),
+            })
+            .unwrap();
+            document.encrypt(&state).unwrap();
+            let mut encrypted = Vec::new();
+            document.save_to(&mut encrypted).unwrap();
+
+            let result = document_markdown(&encrypted, "application/pdf", "encrypted.pdf");
+            if user_password.is_empty() {
+                assert_eq!(result.unwrap(), "\n\nEncrypted text");
+            } else {
+                let error = result.unwrap_err();
+                assert!(error.starts_with("PDF parse failed:"), "{error}");
+                assert!(pdf_text(&encrypted).is_empty());
+            }
         }
-        let xref = pdf.len();
-        pdf.push_str("xref\n0 6\n0000000000 65535 f \n");
-        for offset in offsets {
-            pdf.push_str(&format!("{offset:010} 00000 n \n"));
-        }
-        pdf.push_str(&format!(
-            "trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n"
-        ));
-        let text = document_markdown(pdf.as_bytes(), "application/pdf", "sample.pdf").unwrap();
-        assert!(text.contains("Hello World"), "{text}");
-        assert!(
-            document_markdown(b"%PDF (not a document)", "application/pdf", "fake.pdf").is_err()
+    }
+
+    #[test]
+    fn pdf_text_output_limit_counts_utf8_bytes() {
+        let pdf = pdf_with_content(br"BT /F1 12 Tf 20 100 Td (caf\351) Tj ET", None);
+        let expected = "\n\ncafé";
+        assert_eq!(extract_pdf_text(&pdf, expected.len()).unwrap(), expected);
+        assert_eq!(
+            extract_pdf_text(&pdf, expected.len() - 1).unwrap_err(),
+            DOCUMENT_OUTPUT_LIMIT_ERROR,
         );
     }
 
