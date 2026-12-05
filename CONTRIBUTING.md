@@ -289,6 +289,19 @@ PDFs, and include the original Adobe data notices in the distribution.
 [pdftotext-rs 0.1.0](https://docs.rs/crate/pdftotext-rs/0.1.0) ·
 [pdftotext-rs third-party material](https://docs.rs/crate/pdftotext-rs/0.1.0/source/THIRD_PARTY.md)
 
+The isolated integration was also exercised through
+`BuiltinDocumentParser` with RFC 9110, *Attention Is All You Need*, and the
+Chinese LaTeX introduction. After Unicode NFKC normalization and removal of
+whitespace, RFC 9110 produced the same character sequence in both engines.
+The paper retained the same character counts with a small ordering
+difference. The replacement extracted CJK text from the LaTeX guide, where
+the existing engine panicked while decoding an incomplete font mapping.
+The built-in parser now reports such panics as PDF parse errors. Download
+these fixtures separately when comparing text fidelity.
+[RFC 9110 PDF](https://www.rfc-editor.org/rfc/rfc9110.pdf) ·
+[Attention Is All You Need](https://arxiv.org/abs/1706.03762) ·
+[Chinese LaTeX introduction](https://ctan.org/pkg/lshort-zh-cn)
+
 Review OS packages in the exact Worker and Browser images selected for
 release. Read `/usr/share/doc/oxcrawl-worker/debian-packages.tsv` in each image
 and use its source package and version columns to identify the corresponding
