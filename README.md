@@ -44,11 +44,11 @@ to measure throughput and latency against a fixed loopback corpus.
 
 ## Architecture
 
-Core 是区域执行数据面：Admit 接收任务，Fetch 持有执行租约，TiKV 保存权威任务状态；公网身份、配额和账务由 Gateway 管理。早期 Markdown 不代表持久化完成。
+Core is the regional execution data plane. Admit accepts tasks, Fetch holds execution leases, and TiKV stores authoritative task state. Gateway manages public identity, quotas, and billing. Early Markdown is provisional until durable publication.
 
-组件职责与请求时序见 [架构文档](docs/architecture.md)。
+See the [architecture guide](docs/architecture.md) for component responsibilities and request flow.
 
-图展示代码支持的区域部署路径。各组件的启用状态以实际发布记录和探针为准。
+The diagram shows the regional deployment paths supported by the code. Consult release records and probes to determine which components are active.
 
 ```mermaid
 ---
@@ -59,39 +59,39 @@ config:
     wrappingWidth: 200
 ---
 flowchart TB
-    GW["Gateway<br/>认证、配额与区域路由"]
-    subgraph REGION["任务归属区域 · Core"]
-        ADMIT["Admit<br/>校验、入队与结果读取"]
-        FETCH["HTTP Fetch / Browser Fetch<br/>分 lane 执行 · 共用内容流水线"]
-        TIKV[("TiKV / PD<br/>队列、租约、状态与区域预算")]
-        S3[("S3<br/>正文、产物与签名归档")]
-        REDIS[("Redis · 可配置<br/>共享已验证的 robots 策略")]
-        SIGN["隔离签名进程"]
+    GW["Gateway<br/>Authentication, quotas, and regional routing"]
+    subgraph REGION["Core in the task's home region"]
+        ADMIT["Admit<br/>Validation, queueing, and result reads"]
+        FETCH["HTTP Fetch / Browser Fetch<br/>Lane-specific execution, shared content pipeline"]
+        TIKV[("TiKV / PD<br/>Queues, leases, state, and regional budgets")]
+        S3[("S3<br/>Page bodies, artifacts, and signing archives")]
+        REDIS[("Redis (optional)<br/>Shared validated robots policies")]
+        SIGN["Isolated signer"]
     end
     CHROME["Chromium"]
-    SITE["发布者站点"]
+    SITE["Publisher sites"]
     KMS["AWS KMS"]
 
-    GW <-->|"私有 HTTP · 提交 / 查询 / 等待"| ADMIT
-    ADMIT <-->|"入队 · 查状态、结果与事件"| TIKV
-    ADMIT -->|"按需读取产物"| S3
-    FETCH <-->|"领取 · 事务移交 · 发布"| TIKV
-    FETCH -->|"按保留策略写入"| S3
-    FETCH <-->|"查询 / 缓存 robots"| REDIS
-    FETCH -->|"HTTP · io_uring"| SITE
-    FETCH -->|"Browser · CDP"| CHROME
+    GW <-->|"Private HTTP for submit, read, and wait"| ADMIT
+    ADMIT <-->|"Queue tasks and read state, results, and events"| TIKV
+    ADMIT -->|"Read artifacts on demand"| S3
+    FETCH <-->|"Claim, hand off transactionally, and publish"| TIKV
+    FETCH -->|"Write according to retention policy"| S3
+    FETCH <-->|"Read and cache robots policies"| REDIS
+    FETCH -->|"HTTP over io_uring"| SITE
+    FETCH -->|"Browser over CDP"| CHROME
     CHROME --> SITE
-    FETCH -->|"按策略请求签名"| SIGN
+    FETCH -->|"Request signatures according to policy"| SIGN
     SIGN -->|"Ed25519"| KMS
-    SIGN -->|"签名授权审计"| TIKV
-    SIGN -->|"归档后放行"| S3
-    ADMIT -.->|"提交后唤醒对应 lane"| FETCH
-    FETCH -.->|"早期 Markdown / 提交后通知"| ADMIT
+    SIGN -->|"Audit signing authorization"| TIKV
+    SIGN -->|"Archive before authorizing"| S3
+    ADMIT -.->|"Wake the relevant lane after submission"| FETCH
+    FETCH -.->|"Early Markdown and post-commit notification"| ADMIT
 ```
 
-新任务提交至 Gateway 所在区域。已有任务按 ID 回到归属区域。每个区域固定使用 256 个分区，并校验协议版本。
+New tasks enter through the Gateway's region. Existing tasks route to their home region by ID. Every region uses exactly 256 partitions and validates the protocol version.
 
-虚线表示可配置的同步单页加速。早期 Markdown 与持久化发布并行。提交后通知触发按同一任务 ID 读回结果，通知缺失时继续轮询。只有持久化路径发布最终结果。详见[架构文档](docs/architecture.md)。
+Dashed lines show the optional fast path for synchronous single-page requests. Early Markdown can arrive while durable publication proceeds. A commit notification triggers a read using the same task ID. Without a notification, Admit continues polling. Durable publication produces the final result. See the [architecture guide](docs/architecture.md).
 
 ## License
 

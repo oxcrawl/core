@@ -1,3 +1,3 @@
-很高兴能在今天宣布我们的网站正式上线。
+We are glad to announce that our website is live.
 
-我们是oxcrawl，名字取自rust与爬虫结合的意思，oxide和crawl。我们是一款实时、高质量、合规的爬虫API服务提供商，致力于成为最合规的采集基础设施，提供托管采集器及AI就绪的数据采集API。
+We are oxcrawl. The name combines oxide, a nod to Rust, with crawl. We provide a live, high-quality, compliant crawling API. Our aim is to build the most compliant data collection infrastructure, with a hosted crawler and an AI-ready data collection API.
