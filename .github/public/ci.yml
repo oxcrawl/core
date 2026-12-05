@@ -27,6 +27,19 @@ jobs:
         with:
           fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 0 }}
           persist-credentials: false
+      - name: Check documentation links and anchors
+        shell: bash
+        run: |
+          tool_dir=$(mktemp -d "$RUNNER_TEMP/core-docs.XXXXXXXX")
+          archive=lychee-x86_64-unknown-linux-musl.tar.gz
+          curl --fail --silent --show-error --location --retry 3 \
+            "https://github.com/lycheeverse/lychee/releases/download/lychee-v0.24.2/$archive" \
+            -o "$tool_dir/$archive"
+          printf '%s  %s\n' 73657a111819a30c47c08352896796f23d64e4eb2b3ed39b6d32149241566fc5 \
+            "$tool_dir/$archive" | sha256sum --check
+          tar -xzf "$tool_dir/$archive" -C "$tool_dir"
+          "$tool_dir/${archive%.tar.gz}/lychee" --offline --include-fragments=anchor-only \
+            --no-progress --root-dir "$PWD" '**/*.md' '.github/*.md'
       - name: Run the contributor checks
         env:
           PUSH_BEFORE: ${{ github.event.before }}
@@ -41,6 +54,24 @@ jobs:
             fi
           fi
           bash scripts/check-core.sh "$baseline"
+      - name: Inventory Cargo license declarations
+        run: |
+          python3 scripts/check-production-deps.py --license-inventory > "$RUNNER_TEMP/production-licenses.json"
+          python3 scripts/check-production-deps.py --workspace-license-inventory > "$RUNNER_TEMP/workspace-licenses.json"
+      - name: Attach production Cargo license declarations
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: production-rust-licenses
+          path: ${{ runner.temp }}/production-licenses.json
+          if-no-files-found: error
+          retention-days: 7
+      - name: Attach workspace Cargo license declarations
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: workspace-rust-licenses
+          path: ${{ runner.temp }}/workspace-licenses.json
+          if-no-files-found: error
+          retention-days: 7
       - name: Check the minimum supported Rust version
         run: |
           set -euo pipefail
