@@ -113,6 +113,22 @@ python3 scripts/run-selected-rust-tests.py -p crawl4rs --lib --ignored --exact \
   signed_wire_tests::worker_web_bot_auth_on_robots_documents_redirects_and_browser_resources
 ```
 
+Use the native handoff rehearsal on Linux with io_uring, Podman or Docker,
+OpenSSL, Python 3, and curl. Select an HTTPS test page that allows both the
+crawl and an added query parameter. Core applies its normal public destination
+and robots policy. Use the `browser` lane with Chromium on `PATH`.
+
+```bash
+cargo build --locked -p crawl4rs-cli --bin oxcrawl-worker
+bash scripts/test-native-worker-handoff.sh target/debug/oxcrawl-worker http "$FIXTURE_URL"
+```
+
+The rehearsal starts disposable TiKV, a loopback S3 fixture and an mTLS
+signer with a fresh test key. It submits a job, stops the active Fetch worker
+while a signature is in flight, and activates the standby. It verifies one
+stored page for that job and for a second job submitted after the first
+worker has exited. Use a URL without credentials or a fragment.
+
 The private runtime CI job runs the public HTTPS smoke tests in a dedicated step. To run that step locally, use `cargo test --locked -p crawl4rs --test https_live -- --ignored --skip authorized_9to5linux_feed_over_https`. The 9to5Linux case requires explicit publisher authorization.
 
 ## CI runners
