@@ -137,9 +137,27 @@ The inventory's `source` field distinguishes same-name, same-version
 packages. Local packages use paths relative to the workspace, crates.io
 packages use `crates.io`, and Git or alternative registries retain Cargo's
 source label. Use `Cargo.lock` for full Git revisions and registry URLs.
-A `null` license means Cargo provided no license expression. Review upstream
-license files, native libraries, runtime images, and redistribution notices
-separately when preparing a release.
+A `null` license means Cargo provided no license expression.
+
+For the Linux x86_64 worker, use the same lockfile to gather license texts for
+review. `cargo fetch` populates the cache before the offline scan.
+
+```bash
+cargo install --locked --features cli --version 0.9.3 cargo-about
+cargo fetch --locked
+cargo about generate --locked --offline --fail --manifest-path crates/cli/Cargo.toml \
+  --config scripts/about-production.toml --format json > production-license-review.json
+```
+
+Compare the crate names and versions in the generated report with the
+production inventory. Inspect license text and copyright notices at the exact
+locked revision. A license entry with a missing `source_path` can contain a
+generic SPDX text. Recover any required original notices from the exact
+upstream source before preparing the distribution notices. The scan covers
+Cargo packages. Review embedded inputs and native code separately, including
+PDF glyph and font data in `pdf-extract` and the AWS-LC sources under
+`aws-lc-sys`. Review the runtime image's OS packages separately as well.
+[Cargo About output format](https://embarkstudios.github.io/cargo-about/cli/generate/output.html)
 
 ## Preparing a public repository
 
