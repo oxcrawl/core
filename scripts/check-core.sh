@@ -9,6 +9,20 @@ if (( $# > 1 )); then
 fi
 baseline=$(git rev-parse --verify --end-of-options "${1:-HEAD}^{commit}")
 
+printf '\nChecking container build toolchains\n'
+rust_channel=$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)"[[:space:]]*(#.*)?$/\1/p' rust-toolchain.toml)
+if [[ ! $rust_channel =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+  printf '%s\n' 'rust-toolchain.toml must specify a pinned Rust version.' >&2
+  exit 1
+fi
+for dockerfile in Dockerfile Dockerfile.browser; do
+  if ! grep -Fxq "ARG CORE_BUILD_IMAGE=rust:$rust_channel-trixie" "$dockerfile" \
+    || ! grep -Fxq 'FROM ${CORE_BUILD_IMAGE} AS build' "$dockerfile"; then
+    printf '%s build stage must default to the Rust %s Trixie build image.\n' "$dockerfile" "$rust_channel" >&2
+    exit 1
+  fi
+done
+
 printf '\nChecking production I/O and dependencies\n'
 python3 scripts/test-io-contract.py
 python3 scripts/check-io-contract.py --strict --baseline-ref "$baseline"

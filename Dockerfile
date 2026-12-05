@@ -1,5 +1,5 @@
 ARG WORKER_BUILD_IMAGE=build
-ARG CORE_BUILD_IMAGE=rust:1.99.1-trixie
+ARG CORE_BUILD_IMAGE=rust:1.100.0-trixie
 FROM ${CORE_BUILD_IMAGE} AS build
 WORKDIR /src
 RUN apt-get update \
