@@ -180,6 +180,8 @@ and pull requests from the repository and from forks. It covers source gates,
 Rust checks, billing and injected-fetcher tests, cross-replica robots caching
 against disposable Redis, PostgreSQL regressions, and regional state and
 admission on disposable TiKV. These checks use the Core source and fixtures.
+In the public source tree, the job also checks relative documentation links
+and heading anchors without reaching out to external sites.
 
 **Verify native bundle** runs on GitHub-hosted Linux on pushes to `main`
 and when a pull request changes Core source or another release input. It can
