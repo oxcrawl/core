@@ -946,7 +946,6 @@ dependencies = [
  "hyper 1.12.0",
  "hyper-rustls",
  "hyper-util",
- "memchr",
  "rustls 0.23.46",
  "serde",
  "serde_json",
@@ -991,7 +990,6 @@ dependencies = [
  "crawl4rs-fetch-uring",
  "futures-util",
  "hmac",
- "http 1.5.0",
  "http-body-util",
  "hyper 1.12.0",
  "hyper-rustls",
@@ -1127,11 +1125,9 @@ dependencies = [
 name = "crawl4rs-html"
 version = "0.1.0"
 dependencies = [
- "aho-corasick",
  "brotli",
  "crawl4rs-core",
  "ego-tree",
- "encoding_rs",
  "flate2",
  "htmd",
  "memchr",
@@ -1164,7 +1160,6 @@ dependencies = [
  "crawl4rs-core",
  "crawl4rs-simd",
  "flate2",
- "memchr",
  "quick-xml 0.42.0",
  "redis",
  "serde",
