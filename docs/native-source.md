@@ -45,4 +45,5 @@ python3 scripts/native-bundle.py verify ./core-native "$(git rev-parse HEAD)"
 ```
 
 The **Verify native bundle** workflow runs this build and verification on a
-GitHub-hosted runner.
+GitHub-hosted runner. It uses the rebuilt executable to check the Worker
+and Browser image builds and their Debian package inventories.

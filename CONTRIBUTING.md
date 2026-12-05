@@ -164,7 +164,10 @@ and when a pull request changes Core source or another release input. It can
 also run on demand. It packages the checked-out revision, then rebuilds the
 Worker in a Debian container with networking disabled
 and an empty Cargo cache. The job checks the resulting executable's ABI,
-dependency inventory, and bundle checksums. The test bundle stays on the runner.
+dependency inventory, and bundle checksums. It builds both runtime images
+from that executable, verifies its checksum inside each image, regenerates
+the Debian package inventory inside each image, and checks that Chromium
+reports its version in the Browser image. The test bundle stays on the runner.
 
 Private repositories also run rollout configuration tests in **Rust quality**
 and Terraform tests with mocked providers in **regional infrastructure**. The
