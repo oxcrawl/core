@@ -1453,6 +1453,24 @@ mod document_tests {
     }
 
     #[test]
+    fn rejects_a_pdf_page_that_exceeds_the_output_limit() {
+        let mut content = b"BT /F1 12 Tf 20 100 Td ".to_vec();
+        let text_per_operator = 1024;
+        for _ in 0..=DOCUMENT_OUTPUT_LIMIT / text_per_operator {
+            content.push(b'(');
+            content.resize(content.len() + text_per_operator, b'X');
+            content.extend_from_slice(b") Tj ");
+        }
+        content.extend_from_slice(b"ET");
+        let pdf = pdf_with_content(&content, None);
+        assert!(pdf.len() <= crate::MAX_PDF_BODY_BYTES);
+        assert_eq!(
+            document_markdown(&pdf, "application/pdf", "large-page.pdf").unwrap_err(),
+            DOCUMENT_OUTPUT_LIMIT_ERROR,
+        );
+    }
+
+    #[test]
     fn presentation_reads_slides_in_numeric_order() {
         let pptx = archive(&[
             ("ppt/slides/slide10.xml", "<slide>Tenth slide</slide>"),
