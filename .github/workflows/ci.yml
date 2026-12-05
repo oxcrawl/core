@@ -1,12 +1,14 @@
 name: CI
 
-# Run these checks for pull requests. Direct pushes do not trigger this workflow.
 on:
   pull_request:
+  push:
+    branches: [main]
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+  # Each main update has its own before SHA and must retain its check.
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -26,13 +28,29 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          # The pull request merge commit and both parents supply the baseline.
-          fetch-depth: 2
+          # A push can contain multiple commits. Its previous main tip may be
+          # older than HEAD's immediate parent.
+          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 0 }}
           persist-credentials: false
       - name: Activate the pinned Rust toolchain
         run: rustup show
       - name: Run the contributor checks
-        run: bash scripts/check-core.sh 'HEAD^1'
+        env:
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          baseline=HEAD^1
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            if [[ ! "$PUSH_BEFORE" =~ ^[0-9a-f]{40}$ ]]; then
+              echo 'Push event did not provide a valid previous commit.' >&2
+              exit 1
+            fi
+            baseline=$PUSH_BEFORE
+            if [[ "$baseline" == 0000000000000000000000000000000000000000 ]]; then
+              baseline=HEAD
+            fi
+          fi
+          bash scripts/check-core.sh "$baseline"
       - name: Check rollout shutdown configuration
         run: |
           python3 .github/scripts/test-rollout-optimization.py
@@ -79,7 +97,7 @@ jobs:
     name: ci
     needs: rust-quality
     # The shared runner pool provides real rings, local databases and syscall tracing.
-    if: github.event.repository.private == true && github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event_name == 'pull_request' && github.event.repository.private == true && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, linux, x64, core-linux-x64]
     timeout-minutes: 90
     env:

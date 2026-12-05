@@ -32,7 +32,10 @@ bash scripts/check-core.sh
 This check needs no cloud credentials, databases, Chromium, or working
 io_uring backend. It compares local I/O allowances against `HEAD` by
 default. If your changes are already committed, pass the commit before your
-changes. CI uses the target branch parent of the pull request merge commit.
+changes. For a pull request, CI checks its merge commit against the target
+branch parent. For a push to main, it compares against the previous main tip,
+including all commits in the push. When main is first created, it runs the
+strict source checks against the initial snapshot.
 The contributor check and named database checks require a passing test for
 each filter. Update the corresponding script when renaming or moving tests.
 
@@ -85,7 +88,12 @@ The private runtime CI job runs the public HTTPS smoke tests in a dedicated step
 
 ## CI runners
 
-The **Rust quality** job runs on GitHub-hosted Linux for pull requests from the repository and from forks. It covers source gates, Rust checks, billing and injected-fetcher tests, cross-replica robots caching against disposable Redis, PostgreSQL regressions, and regional state and admission on disposable TiKV. The **regional infrastructure** job runs Terraform tests with mocked providers on GitHub-hosted Linux.
+The **Rust quality** job runs on GitHub-hosted Linux for pushes to `main`
+and pull requests from the repository and from forks. It covers source gates,
+Rust checks, billing and injected-fetcher tests, cross-replica robots caching
+against disposable Redis, PostgreSQL regressions, and regional state and
+admission on disposable TiKV. The **regional infrastructure** job runs
+Terraform tests with mocked providers on GitHub-hosted Linux.
 
 In a private repository, the **ci** job runs for same-repository pull requests on the runtime runner. It covers the real io_uring and syscall checks, disposable databases and external comparisons. The native release workflow also requires a private repository.
 
