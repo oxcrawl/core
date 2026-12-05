@@ -58,8 +58,20 @@ publisher policy tests without a database or Chromium.
 OXCRAWL_ROBOTS_REDIS_URL= cargo test --locked -p crawl4rs --test http_crawl --test compliance
 ```
 
-Browser cases in those suites are marked ignored and run explicitly in the
-Browser image.
+Run the browser cases explicitly on Linux with Chromium on `PATH` and the
+mandatory io_uring operations available. The cases use loopback fixtures
+for rendered Markdown, iframe and shadow DOM projection, and request policy.
+The private runtime CI runs the same functional suite.
+
+```bash
+OXCRAWL_ROBOTS_REDIS_URL= cargo test --release --locked -p crawl4rs \
+  --test http_crawl --test compliance --test child_frame --test rendered_text \
+  -- --ignored --skip crawl_latency_fixtures --test-threads=1
+```
+
+Run the latency fixture separately with
+`OXCRAWL_ROBOTS_REDIS_URL= cargo test --release --locked -p crawl4rs --test http_crawl -- --ignored --exact crawl_latency_fixtures --nocapture`
+to print cold and repeat navigation measurements.
 
 Run the cross-replica robots cache test with the same disposable Redis
 fixture as hosted CI.

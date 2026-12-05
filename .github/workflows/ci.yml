@@ -167,6 +167,14 @@ jobs:
         run: bash scripts/trace-signing-io.sh
       - name: Run integration tests
         run: cargo test --workspace --locked --test '*'
+      - name: Verify Chromium rendering and request policy on loopback
+        timeout-minutes: 10
+        env:
+          OXCRAWL_ROBOTS_REDIS_URL: ""
+        run: |
+          cargo test --locked -p crawl4rs \
+            --test http_crawl --test compliance --test child_frame --test rendered_text \
+            -- --ignored --skip crawl_latency_fixtures --test-threads=1
       - name: Verify signed HTTP and Chromium requests at a local TLS origin
         run: |
           python3 scripts/run-selected-rust-tests.py -p crawl4rs --lib --ignored --exact \
