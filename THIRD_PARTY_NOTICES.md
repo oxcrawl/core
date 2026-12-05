@@ -18,3 +18,12 @@ requires that certificates be kept in full and that use follow the Relying
 Party Agreement.
 [DigiCert Public Trust CP/CPS](https://www.digicert.com/content/dam/digicert/pdfs/legal/digicert-public-trust-cp-cps-v7-10.pdf) ·
 [DigiCert Legal Repository](https://www.digicert.com/legal-repository)
+
+## Debian runtime packages
+
+The Worker and Browser images include Debian software. In each image,
+`/usr/share/doc/oxcrawl-worker/debian-packages.tsv` records installed binary
+packages, their architectures and versions, the matching Debian source package
+and version, and the location of each package's copyright file. The copyright
+files are supplied by the Debian packages under `/usr/share/doc`.
+[Debian Policy Manual](https://www.debian.org/doc/debian-policy/ch-docs.html#copyright-information)
