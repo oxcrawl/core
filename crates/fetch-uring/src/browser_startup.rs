@@ -73,6 +73,12 @@ pub(crate) fn startup_ring(required: &[u8]) -> io::Result<IoUring> {
 }
 
 pub fn probe_browser_startup() -> io::Result<()> {
+    find_chromium_on_path()?.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "executable Chromium not found on PATH",
+        )
+    })?;
     startup_ring(&[
         opcode::Socket::CODE,
         opcode::Bind::CODE,
@@ -91,10 +97,10 @@ pub fn probe_browser_startup() -> io::Result<()> {
 }
 
 pub fn find_chromium_on_path() -> io::Result<Option<PathBuf>> {
-    let mut ring = startup_ring(&[opcode::Statx::CODE])?;
     let Some(path) = std::env::var_os("PATH") else {
         return Ok(None);
     };
+    let mut ring = startup_ring(&[opcode::Statx::CODE])?;
     let names = [
         "chromium",
         "chromium-browser",
@@ -113,14 +119,16 @@ pub fn find_chromium_on_path() -> io::Result<Option<PathBuf>> {
                 path.as_ptr(),
                 stat.as_mut_ptr().cast(),
             )
-            .mask(libc::STATX_TYPE)
+            .mask(libc::STATX_TYPE | libc::STATX_MODE)
             .build();
             match operation(&mut ring, request) {
                 Ok(_) => {
                     // SAFETY: The successful Statx CQE guarantees the kernel initialized stat.
                     let stat = unsafe { stat.assume_init() };
-                    if stat.stx_mask & libc::STATX_TYPE != 0
+                    let required = libc::STATX_TYPE | libc::STATX_MODE;
+                    if stat.stx_mask & required == required
                         && stat.stx_mode & libc::S_IFMT as u16 == libc::S_IFREG as u16
+                        && stat.stx_mode & 0o111 != 0
                     {
                         return Ok(Some(candidate));
                     }
