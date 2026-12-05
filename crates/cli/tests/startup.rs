@@ -45,6 +45,16 @@ fn invalid_worker_roles_fail_with_actionable_diagnostics() {
 }
 
 #[test]
+fn browser_probe_requires_chromium_on_path() {
+    let output = worker(&["probe-io"])
+        .env("OXCRAWL_ROLE", "fetch")
+        .env("OXCRAWL_WORKER_ROLE", "browser")
+        .output()
+        .unwrap();
+    assert_failure(output, 1, "executable Chromium not found on PATH");
+}
+
+#[test]
 fn malformed_partition_count_does_not_fall_back_to_legacy_settings() {
     let output = worker(&["serve"])
         .env("OXCRAWL_ROLE", "admit")

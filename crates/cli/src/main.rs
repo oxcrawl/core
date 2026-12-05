@@ -584,12 +584,12 @@ async fn probe_io(sqpoll: bool) -> Result<serde_json::Value, String> {
     let role = process_role_from_env()?;
     let browser_startup_probed =
         role == ProcessRole::Fetch && worker_role_from_env()? != WorkerRole::Http;
-    crawl4rs::initialize_memory_monitor()
-        .await
-        .map_err(|error| format!("memory sampler: {error}"))?;
     if browser_startup_probed {
         crawl4rs::probe_browser_startup().map_err(|error| format!("Chromium startup: {error}"))?;
     }
+    crawl4rs::initialize_memory_monitor()
+        .await
+        .map_err(|error| format!("memory sampler: {error}"))?;
     let engine = crawl4rs::UringEngine::start(1, sqpoll)
         .await
         .map_err(|error| format!("fetch ring: {error}"))?;
@@ -599,7 +599,7 @@ async fn probe_io(sqpoll: bool) -> Result<serde_json::Value, String> {
     ingress.map_err(|error| format!("worker HTTP ingress: {error}"))?;
     shutdown.map_err(|error| format!("fetch ring shutdown: {error}"))?;
     Ok(serde_json::json!({
-        "scope": "ring capability probe only",
+        "scope": "startup capability probe",
         "memory_sampler_ready": true,
         "memory_sampling_backend": "io_uring",
         "worker_ingress_roundtrip": true,

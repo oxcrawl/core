@@ -58,9 +58,10 @@ binary. Unsupported or malformed contracts fail closed. It cannot scan the
 source tree at runtime; release source and dependency gates are still required.
 `probe-io` starts a temporary loopback worker ingress, makes an HTTP request
 using the fetch ring, and waits for both rings to stop before reporting success.
-It checks Chromium startup opcodes when the configured worker role enables the
-browser. The report identifies the policy scope and marks third-party I/O as
-uncertified.
+For a browser role, it checks that PATH contains an executable Chromium file
+and that the startup ring supports all required opcodes. Verify actual browser
+launch and navigation with the signed Chromium fixture. The report identifies
+the policy scope and marks third-party I/O as uncertified.
 
 The source contract records zero remaining owned transport gaps. The raw
 regression baseline retains two exact ring startup and shutdown calls that
