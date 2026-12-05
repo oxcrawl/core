@@ -5,8 +5,12 @@ runtime tests and can stage a verified binary without activating it. The applica
 candidate in the Chromium runtime used by a running native Browser slot.
 That probe uses the installed root-owned `smoke-native-browser.sh` referenced
 by the `oxcrawl-stage-native-core` Systems Manager document. Update that
-script in place when changing the probe. Compare cached and incremental
-compilation using separate Cargo target directories.
+script in place when changing the probe. Before staging an Ubuntu 26.04
+native build, prepare the Browser slot root from a reviewed Ubuntu 26.04
+Browser image digest. Rehearse the slot transition and retain the prior
+runtime for rollback. Staging checks the host and Browser runtime versions.
+Compare cached and incremental compilation using separate Cargo target
+directories.
 
 ## Core runner pool
 

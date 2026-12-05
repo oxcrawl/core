@@ -5,6 +5,11 @@ if [[ $# != 3 || ! $2 =~ ^[0-9a-f]{40}$ || ! $3 =~ ^[0-9a-f]{64}$ ]]; then
     echo "Usage: $0 BINARY COMMIT_SHA BINARY_SHA256" >&2
     exit 2
 fi
+. /etc/os-release
+if [[ "$ID:$VERSION_ID" != ubuntu:26.04 ]]; then
+    printf 'Native Core staging requires an Ubuntu 26.04 host.\n' >&2
+    exit 1
+fi
 
 binary=$1
 commit=$2
