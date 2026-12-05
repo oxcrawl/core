@@ -7,7 +7,6 @@ import tempfile
 import unittest
 
 import render
-import prepare_seccomp
 from gate_template import pause_template
 
 
@@ -26,16 +25,6 @@ class SecurityRenderTests(unittest.TestCase):
         self.assertNotIn(b'\\n',paused)
         with self.assertRaises(ValueError):pause_template(paused)
         with self.assertRaises(ValueError):pause_template(b'server { server_name unrelated; }')
-    def test_seccomp_only_adds_the_three_required_ring_syscalls(self):
-        baseline={"defaultAction":"SCMP_ACT_ERRNO","defaultErrnoRet":38,"architectures":["SCMP_ARCH_X86_64"],
-            "syscalls":[{"names":["read","write"],"action":"SCMP_ACT_ALLOW"},
-                {"names":["ptrace","io_uring_setup"],"action":"SCMP_ACT_ERRNO","errnoRet":1}]}
-        result=prepare_seccomp.prepare(baseline)
-        self.assertEqual(result["defaultAction"],baseline["defaultAction"])
-        self.assertEqual(result["syscalls"][:2],[baseline["syscalls"][0],{"names":["ptrace"],"action":"SCMP_ACT_ERRNO","errnoRet":1}])
-        self.assertEqual(set(result["syscalls"][-1]["names"]),prepare_seccomp.RING_SYSCALLS)
-        self.assertIn("io_uring_setup",baseline["syscalls"][1]["names"])
-        with self.assertRaises(ValueError):prepare_seccomp.prepare({"defaultAction":"SCMP_ACT_ALLOW","syscalls":[]})
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)

@@ -32,6 +32,7 @@ done
 
 printf '\nChecking production I/O and dependencies\n'
 python3 scripts/test-io-contract.py
+python3 scripts/test-prepare-seccomp.py
 python3 scripts/check-io-contract.py "${io_check[@]}"
 python3 scripts/test-production-deps.py
 python3 scripts/check-production-deps.py
