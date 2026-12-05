@@ -13,4 +13,4 @@ name = "pdftotext"
 
 [dependencies]
 flate2 = "1"
-lopdf = { version = "0.44", default-features = false }
+lopdf = { version = "0.47", default-features = false }
