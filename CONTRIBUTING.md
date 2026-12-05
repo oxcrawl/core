@@ -39,6 +39,11 @@ strict source checks against the initial snapshot.
 The contributor check and named database checks require a passing test for
 each filter. Update the corresponding script when renaming or moving tests.
 
+Hosted CI also checks all workspace targets and features with the minimum Rust
+version declared in `Cargo.toml`, using patch zero when only a major and minor
+version are listed. Formatting, Clippy, and Cargo lint checks use the pinned
+toolchain in `rust-toolchain.toml`.
+
 The integration suites below exercise databases or the actual kernel.
 The database fixture scripts record container IDs before startup and use those
 IDs for cleanup. A cleanup failure reports the directory holding the IDs.
