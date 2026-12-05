@@ -253,9 +253,11 @@ when a proxy is configured. The existing
 `object_store` client reads the token and fetches the document through its
 container credential provider.
 
-The helper uses IMDSv2 and Tokyo STS to assume the pinned
-`oxcrawl-native-core-runtime` role for 15 minutes. The instance profile needs
-permission to assume that role, and the role must trust that profile. Verify
-those prerequisites and the actual systemd ring capabilities during rehearsal.
+The helper reads the instance account from the IMDSv2 identity document. It
+uses Tokyo STS to assume `oxcrawl-native-core-runtime` in that account for
+15 minutes and checks the account, role, and session in the returned ARN. The
+instance profile needs permission to assume the role, and the role must trust
+that profile. During rehearsal, verify both prerequisites and the actual
+systemd ring capabilities.
 The listener is loopback-only, serves only authenticated requests and returns
 503 before a session is available or when it is within one minute of expiry.

@@ -62,5 +62,6 @@ python3 scripts/run-selected-rust-tests.py -p crawl4rs-control --lib \
 python3 scripts/run-selected-rust-tests.py -p crawl4rs-server --lib \
   departure_board::tests:: lane_wake::tests:: service::discovery::tests:: service::fenced_write::tests:: service::page_bodies::tests:: \
   service::page_list::tests:: service::result_wait::tests:: service::trial::tests:: internal::response_tests::
+cargo test --locked -p crawl4rs --lib native_credentials::tests::
 cargo test --locked -p crawl4rs --test batch_stream --test adaptive
 cargo test --locked -p crawl4rs-cli --test startup
