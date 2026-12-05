@@ -43,8 +43,10 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=release-binary /out/oxcrawl-worker /usr/local/bin/oxcrawl-worker
+COPY LICENSE /usr/share/doc/oxcrawl-worker/LICENSE
 # Existing ECS revisions still invoke the pre-rename command.
 RUN ln -s oxcrawl-worker /usr/local/bin/crawl4rs-worker
 EXPOSE 8080
 ENTRYPOINT ["oxcrawl-worker", "serve", "--bind", "0.0.0.0:8080"]
-LABEL org.opencontainers.image.source="https://github.com/crawl4rs/core"
+LABEL org.opencontainers.image.source="https://github.com/crawl4rs/core" \
+      org.opencontainers.image.licenses="AGPL-3.0-only"

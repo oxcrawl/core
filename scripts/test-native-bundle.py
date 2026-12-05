@@ -16,6 +16,7 @@ MEMBERS = {
     "production-licenses.json": b"[]\n",
     "commit": f"{COMMIT}\n".encode("ascii"),
     "build-info.txt": b"builder_os: trixie\n",
+    "LICENSE": b"AGPL license text fixture\n",
 }
 
 
@@ -35,7 +36,7 @@ class NativeBundle(unittest.TestCase):
         self.assertEqual(result.returncode, status, result.stderr)
         return result
 
-    def test_round_trip_preserves_existing_manifest_and_digest_format(self):
+    def test_round_trip_writes_canonical_manifest_and_binary_digest(self):
         expected = "".join(f"{hashlib.sha256(content).hexdigest()}  {name}\n"
                            for name, content in MEMBERS.items())
         self.assertEqual(self.manifest.read_bytes(), expected.encode("ascii"))
