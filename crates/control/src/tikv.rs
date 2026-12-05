@@ -2731,25 +2731,25 @@ impl TikvStore {
                 match self.hinted_partitions(partitions, prefix, cursor).await {
                     Ok(hinted) => {
                         let wave_len = hinted.len().min(PULL_FANOUT).min(limit);
-                        let mut batch = if wave_len == 0 {
-                            FrontierPull::default()
+                        let batch = if wave_len == 0 {
+                            Ok(FrontierPull::default())
                         } else {
                             self.pull_wave(replica, &hinted[..wave_len], lane, limit, true)
-                                .await?
+                                .await
                         };
-                        // Old HTTP writers may omit hints. Empty or stale hints
-                        // must not delay those items during a mixed deployment.
-                        if lane == "http" && batch.items.is_empty() {
-                            let full = self.scan_frontier(replica, partitions, lane, limit).await?;
-                            recovery.store(unix_ms(), Ordering::Relaxed);
-                            return Ok(full);
+                        // Failed hinted pulls fall back to the full scan. An empty
+                        // HTTP pull also sweeps the queue for older writers without hints.
+                        if let Ok(mut batch) = batch
+                            && (lane != "http" || !batch.items.is_empty())
+                        {
+                            let mut retry = recovery_due_at;
+                            if wave_len < hinted.len() {
+                                retry = retry.min(now.saturating_add(BROWSER_HINT_RECHECK_MS));
+                            }
+                            batch.retry_at_ms =
+                                Some(retry.min(batch.retry_at_ms.unwrap_or(u64::MAX)));
+                            return Ok(batch);
                         }
-                        let mut retry = recovery_due_at;
-                        if wave_len < hinted.len() {
-                            retry = retry.min(now.saturating_add(BROWSER_HINT_RECHECK_MS));
-                        }
-                        batch.retry_at_ms = Some(retry.min(batch.retry_at_ms.unwrap_or(u64::MAX)));
-                        return Ok(batch);
                     }
                     Err(error) => tracing::debug!(%error, lane, "queue hint lookup failed"),
                 }
@@ -2779,6 +2779,7 @@ impl TikvStore {
             .copied()
             .collect();
         let mut batch = FrontierPull::default();
+        let mut first_error = None;
         let mut next = 0;
         while batch.items.len() < limit && next < order.len() {
             let remaining = limit - batch.items.len();
@@ -2786,11 +2787,17 @@ impl TikvStore {
             next += wave.len();
             match self.pull_wave(replica, wave, lane, remaining, true).await {
                 Ok(pulled) => merge_pull(&mut batch, pulled),
-                Err(error) if batch.items.is_empty() => return Err(error),
-                Err(_) => break, // Deliver the leases committed by earlier waves.
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
             }
         }
-        Ok(batch)
+        // A failed wave cannot hide work in later partitions or discard leases
+        // that another wave already committed.
+        match first_error {
+            Some(error) if batch.items.is_empty() => Err(error),
+            _ => Ok(batch),
+        }
     }
 
     async fn read_pages(

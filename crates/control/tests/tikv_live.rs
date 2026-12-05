@@ -2254,6 +2254,77 @@ async fn stale_partition_assignment_cannot_issue_delivery_leases() {
 
 #[tokio::test]
 #[ignore = "requires disposable loopback TiKV; OXCRAWL_TEST_TIKV_PD"]
+async fn a_failed_partition_does_not_hide_work_in_the_next_wave() {
+    let pd = std::env::var("OXCRAWL_TEST_TIKV_PD").expect("isolated TiKV fixture");
+    assert!(pd.starts_with("127.0.0.1:"));
+    let store = TikvStore::connect(&pd).await.unwrap();
+    let crawl_id = format!("partial-pull-{}", uuid::Uuid::new_v4());
+    let lane = "http";
+    let replica = "fixture-worker";
+    let item_for = |host: String| FrontierItem {
+        id: uuid::Uuid::new_v4().to_string(),
+        crawl_id: crawl_id.clone(),
+        tenant: "partial-pull-fixture".into(),
+        url: format!("https://{host}/"),
+        shard: partition_of(&host),
+        host,
+        lane: lane.into(),
+        logical_page_id: String::new(),
+        page_execution: None,
+        attempt: 0,
+        depth: 0,
+        redelivered: 0,
+        lease_token: String::new(),
+    };
+    let blocked = item_for(format!("{crawl_id}.example"));
+    let healthy = (0..256)
+        .map(|index| item_for(format!("{crawl_id}-{index}.example")))
+        .find(|item| item.shard != blocked.shard)
+        .unwrap();
+    store.heartbeat(replica, lane).await.unwrap();
+    let owned = store.claim_live(replica, lane).await.unwrap();
+    assert!(owned.contains(&blocked.shard) && owned.contains(&healthy.shard));
+    store.enqueue(blocked.clone()).await.unwrap();
+    store.enqueue(healthy.clone()).await.unwrap();
+
+    let client = tikv_client::TransactionClient::new(vec![pd]).await.unwrap();
+    let claim_key = format!("c4/claim/{lane}/{:010}", blocked.shard);
+    let mut txn = client.begin_optimistic().await.unwrap();
+    let original_claim = txn.get(claim_key.clone()).await.unwrap().unwrap();
+    txn.put(claim_key.clone(), b"invalid claim".to_vec())
+        .await
+        .unwrap();
+    txn.commit().await.unwrap();
+
+    // With one free slot, the blocked and healthy partitions use separate waves.
+    let mut batch = store
+        .pull_claimed(replica, &[blocked.shard, healthy.shard], lane, 1)
+        .await
+        .unwrap();
+    assert_eq!(batch.items.len(), 1);
+    assert_eq!(batch.items[0].id, healthy.id);
+    store.ack_item(&batch.items.remove(0)).await.unwrap();
+    assert!(matches!(
+        store.pull_claimed(replica, &[blocked.shard], lane, 1).await,
+        Err(crawl4rs_control::ControlError::Message(_))
+    ));
+
+    let mut txn = client.begin_optimistic().await.unwrap();
+    txn.put(claim_key, original_claim).await.unwrap();
+    txn.commit().await.unwrap();
+    let mut batch = store
+        .pull_claimed(replica, &[blocked.shard], lane, 1)
+        .await
+        .unwrap();
+    assert_eq!(batch.items.len(), 1);
+    assert_eq!(batch.items[0].id, blocked.id);
+    assert_eq!(batch.items[0].redelivered, 0);
+    store.ack_item(&batch.items.remove(0)).await.unwrap();
+    store.leave_lane(replica, lane).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires disposable loopback TiKV; OXCRAWL_TEST_TIKV_PD"]
 async fn work_and_handoff_signals_both_advance_a_lane_epoch() {
     let pd = std::env::var("OXCRAWL_TEST_TIKV_PD").expect("isolated TiKV fixture");
     assert!(pd.starts_with("127.0.0.1:"));
