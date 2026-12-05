@@ -166,6 +166,10 @@ jobs:
         run: bash scripts/trace-signing-io.sh
       - name: Run integration tests
         run: cargo test --workspace --locked --test '*'
+      - name: Verify signed HTTP and Chromium requests at a local TLS origin
+        run: |
+          python3 scripts/run-selected-rust-tests.py -p crawl4rs --lib --ignored --exact \
+            signed_wire_tests::worker_web_bot_auth_on_robots_documents_redirects_and_browser_resources
       - name: Verify crawls against public HTTPS endpoints
         run: cargo test --locked -p crawl4rs --test https_live -- --ignored --skip authorized_9to5linux_feed_over_https
       - name: Build the compare binaries
