@@ -1081,7 +1081,7 @@ async fn routes_content_formats_and_exposes_provenance() {
         per_host_rps: 100.0,
         max_in_flight: 4,
         browser: Default::default(),
-        local_browser: true,
+        local_browser: false,
         request_signer: None,
         require_request_signing: false,
     })
@@ -1219,6 +1219,7 @@ async fn page_retries_http2_internal_error_and_extracts_the_next_response() {
     let owner = Crawler::bootstrap_async(Options {
         shards: 1,
         sqpoll: false,
+        local_browser: false,
         ..Default::default()
     })
     .await

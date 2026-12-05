@@ -72,7 +72,7 @@ async fn serve_with_robots_status(
     });
     (base, visits, task)
 }
-fn crawler(tag: &str) -> (Crawler, std::path::PathBuf) {
+fn crawler(tag: &str, mode: FetchMode) -> (Crawler, std::path::PathBuf) {
     let dir = std::env::temp_dir().join(format!("oxcrawl-compliance-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let c = Crawler::bootstrap(Options {
@@ -82,7 +82,7 @@ fn crawler(tag: &str) -> (Crawler, std::path::PathBuf) {
         per_host_rps: 100.0,
         max_in_flight: 4,
         browser: Default::default(),
-        local_browser: true,
+        local_browser: mode == FetchMode::Browser,
         request_signer: None,
         require_request_signing: false,
     })
@@ -99,7 +99,7 @@ fn cfg() -> CrawlerRunConfig {
 #[tokio::test]
 async fn robots_file_403_falls_back_without_overriding_page_access_controls() {
     let (base, visits, task) = serve_with_robots_status(403, "").await;
-    let (c, dir) = crawler("missing-robots");
+    let (c, dir) = crawler("missing-robots", FetchMode::Http);
     let public = c.arun(&format!("{base}/public"), cfg()).await;
     assert!(public[0].success, "{}", public[0].error_message);
     let denied = c.arun(&format!("{base}/challenge"), cfg()).await;
@@ -155,7 +155,7 @@ async fn unavailable_robots_budget_still_requires_page_budget() {
     }
     for allow_page in [true, false] {
         let (base, visits, task) = serve("").await;
-        let (c, dir) = crawler("robots-budget");
+        let (c, dir) = crawler("robots-budget", FetchMode::Http);
         let budget = Arc::new(Budget {
             calls: AtomicUsize::new(0),
             allow_page,
@@ -181,7 +181,7 @@ async fn unavailable_robots_budget_still_requires_page_budget() {
 async fn redirect_and_sitemap_denials_send_zero_content_requests() {
     let (base, visits, task) =
         serve("User-agent: *\nDisallow: /blocked\nDisallow: /sitemap.xml\n").await;
-    let (c, dir) = crawler("deny");
+    let (c, dir) = crawler("deny", FetchMode::Http);
     let result = c.arun(&format!("{base}/redirect"), cfg()).await;
     assert!(!result[0].success, "{:?}", result[0]);
     assert!(
@@ -202,7 +202,7 @@ async fn redirect_and_sitemap_denials_send_zero_content_requests() {
 #[tokio::test]
 async fn signals_scrub_outputs_and_never_write_body_blobs() {
     let (base, _, task) = serve("User-agent: *\nAllow: /\n").await;
-    let (c, dir) = crawler("signals");
+    let (c, dir) = crawler("signals", FetchMode::Http);
     for (path, mode) in [
         ("reference", SavingMode::Reference),
         ("immediate", SavingMode::Immediate),
@@ -231,7 +231,7 @@ async fn signals_scrub_outputs_and_never_write_body_blobs() {
 async fn challenge_stops_following_tasks_and_long_retry_after_is_not_shortened() {
     for path in ["challenge", "limited"] {
         let (base, visits, task) = serve("User-agent: *\nAllow: /\n").await;
-        let (c, dir) = crawler(path);
+        let (c, dir) = crawler(path, FetchMode::Http);
         let mut conf = cfg();
         conf.max_retries = 3;
         conf.page_timeout_ms = 4000;
@@ -257,7 +257,7 @@ async fn challenge_stops_following_tasks_and_long_retry_after_is_not_shortened()
 async fn robots_use_limits_and_forbidden_purposes_prevent_requests() {
     let (base, visits, task) =
         serve("User-agent: *\nContent-signal: ai-input=no, use=reference\nAllow: /\n").await;
-    let (c, dir) = crawler("purpose");
+    let (c, dir) = crawler("purpose", FetchMode::Http);
     let mut conf = cfg();
     conf.content_purpose = ContentPurpose::AiInput;
     assert!(!c.arun(&format!("{base}/article"), conf).await[0].success);
@@ -274,7 +274,7 @@ async fn robots_use_limits_and_forbidden_purposes_prevent_requests() {
 #[tokio::test]
 async fn concurrent_requests_are_serialized_and_paced_including_robots() {
     let (base, visits, task) = serve("User-agent: *\nAllow: /\n").await;
-    let (c, dir) = crawler("pace");
+    let (c, dir) = crawler("pace", FetchMode::Http);
     let urls = vec![format!("{base}/a"), format!("{base}/b")];
     assert!(c.arun_many(&urls, cfg()).await.iter().all(|p| p.success));
     let times: Vec<_> = visits.lock().unwrap().iter().map(|(_, t)| *t).collect();
@@ -287,17 +287,18 @@ async fn concurrent_requests_are_serialized_and_paced_including_robots() {
 #[tokio::test]
 #[ignore = "requires an installed Chromium browser; run explicitly in the browser image"]
 async fn browser_subrequests_cannot_access_disallowed_paths() {
-    if crawl4rs_fetch_browser::find_browser().is_none() {
-        return;
-    }
     let (base, visits, task) = serve("User-agent: *\nAllow: /\nDisallow: /blocked\n").await;
-    let (c, dir) = crawler("browser");
+    let (c, dir) = crawler("browser", FetchMode::Browser);
     let mut conf = cfg();
     conf.fetch_mode = FetchMode::Browser;
     conf.page_timeout_ms = 8000;
     let page = c.arun(&format!("{base}/browser"), conf).await;
     assert!(!page[0].success);
-    assert!(!visits.lock().unwrap().iter().any(|(p, _)| p == "/blocked"));
+    {
+        let visits = visits.lock().unwrap();
+        assert!(visits.iter().any(|(path, _)| path == "/browser"));
+        assert!(!visits.iter().any(|(path, _)| path == "/blocked"));
+    }
     task.abort();
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -305,12 +306,8 @@ async fn browser_subrequests_cannot_access_disallowed_paths() {
 #[tokio::test]
 #[ignore = "requires an installed Chromium browser"]
 async fn browser_tdm_metadata_prevents_publisher_script_execution() {
-    assert!(
-        crawl4rs_fetch_browser::find_browser().is_some(),
-        "Chromium required"
-    );
     let (base, visits, task) = serve("User-agent: *\nAllow: /\n").await;
-    let (c, dir) = crawler("tdm-browser");
+    let (c, dir) = crawler("tdm-browser", FetchMode::Browser);
     let mut conf = cfg();
     conf.fetch_mode = FetchMode::Browser;
     conf.content_purpose = ContentPurpose::AiInput;
@@ -372,7 +369,7 @@ async fn browser_tdm_metadata_prevents_publisher_script_execution() {
 #[tokio::test]
 async fn origin_tdm_rules_block_requests_and_apply_the_first_matching_rule() {
     let (base, visits, task) = serve("User-agent: *\nAllow: /\n").await;
-    let (c, dir) = crawler("tdm-origin");
+    let (c, dir) = crawler("tdm-origin", FetchMode::Http);
     let mut conf = cfg();
     conf.content_purpose = ContentPurpose::AiTrain;
     let mut restricted = conf.clone();
