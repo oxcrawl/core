@@ -157,8 +157,14 @@ pub async fn serve(
     let ingress = open_http_ingress(addr)?;
     if let Some(path) = std::env::var_os("OXCRAWL_ADMIT_RPC_SOCKET") {
         let state = Arc::new(state);
-        let local = crate::local_rpc::serve(std::path::Path::new(&path), state.clone(), shutdown.clone());
-        let http = serve_ingress(ingress, router_with_state(state), shutdown, Duration::from_secs(15));
+        let local =
+            crate::local_rpc::serve(std::path::Path::new(&path), state.clone(), shutdown.clone());
+        let http = serve_ingress(
+            ingress,
+            router_with_state(state),
+            shutdown,
+            Duration::from_secs(15),
+        );
         tokio::try_join!(local, http)?;
         Ok(())
     } else {
@@ -326,7 +332,10 @@ fn fetch_router(service: Arc<CrawlService>) -> Router {
         .route("/ready", get(fetch_ready))
         .route("/health/io", get(fetch_io_report))
         .route("/internal/trial-wake", post(trial_wake))
-        .route(DIRECT_OFFER_PATH, post(direct_offer).layer(DefaultBodyLimit::max(1024)))
+        .route(
+            DIRECT_OFFER_PATH,
+            post(direct_offer).layer(DefaultBodyLimit::max(1024)),
+        )
         .route(
             DIRECT_PAGE_PATH,
             post(direct_page).layer(DefaultBodyLimit::max(MAX_DIRECT_REQUEST)),
@@ -1826,9 +1835,13 @@ mod readiness_tests {
         impl crawl4rs_core::NetworkPolicy for FixturePolicy {
             async fn before(&self, url: &str) -> Result<crawl4rs_core::NetworkLease, CrawlError> {
                 if !url.starts_with(&self.origin) {
-                    return Err(CrawlError::PolicyDenied("outside disposable Chromium fixture".into()));
+                    return Err(CrawlError::PolicyDenied(
+                        "outside disposable Chromium fixture".into(),
+                    ));
                 }
-                Ok(crawl4rs_core::NetworkLease::new(self.slot.clone().lock_owned().await))
+                Ok(crawl4rs_core::NetworkLease::new(
+                    self.slot.clone().lock_owned().await,
+                ))
             }
 
             fn after(&self, _: &str, _: u16, _: &[(String, String)], _: &[u8]) {}
@@ -1849,7 +1862,7 @@ mod readiness_tests {
                     FixturePolicy {
                         origin: request.url.clone(),
                         slot: Arc::new(tokio::sync::Mutex::new(std::time::Instant::now())),
-                    }
+                    },
                 )));
                 request.origin_budget = None;
                 self.inner.fetch(request).await.inspect_err(|error| {
@@ -1865,14 +1878,19 @@ mod readiness_tests {
                 shards: 1,
                 sqpoll: false,
                 ..Default::default()
-            }).await.expect("real Chromium test runtime");
+            })
+            .await
+            .expect("real Chromium test runtime");
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
             let fixture = Router::new().route("/", get(|| async {
                 axum::response::Html("<!doctype html><html><body><main><h1>Chromium fixture</h1><p id='rendered'></p></main><script>document.querySelector('#rendered').textContent = 'Chromium rendered the direct page and committed the visible article.';</script></body></html>")
             }));
             let http = tokio::spawn(async move { axum::serve(listener, fixture).await.unwrap() });
-            pipeline.browser = Arc::new(FixtureBrowser { inner: chromium.pipeline().browser.clone(), address });
+            pipeline.browser = Arc::new(FixtureBrowser {
+                inner: chromium.pipeline().browser.clone(),
+                address,
+            });
             Some((chromium, http))
         } else {
             None
@@ -1917,7 +1935,7 @@ mod readiness_tests {
             .fetch_page(
                 &tenant,
                 CrawlerRunConfig {
-                    fetch_mode: mode.clone(),
+                    fetch_mode: mode,
                     ..Default::default()
                 },
                 url,
@@ -1953,7 +1971,7 @@ mod readiness_tests {
             .fetch_page(
                 &tenant,
                 CrawlerRunConfig {
-                    fetch_mode: mode.clone(),
+                    fetch_mode: mode,
                     ..Default::default()
                 },
                 "https://93.184.216.34/direct-fixture",
