@@ -89,3 +89,9 @@ flowchart TB
 新任务提交至 Gateway 所在区域。已有任务按 ID 回到归属区域。每个区域固定使用 256 个分区，并校验协议版本。
 
 虚线表示可配置的同步单页加速。早期 Markdown 与持久化发布并行。提交后通知触发按同一任务 ID 读回结果，通知缺失时继续轮询。只有持久化路径发布最终结果。详见[架构文档](docs/architecture.md)。
+
+## License
+
+Core’s original code is licensed under the [GNU Affero General Public License
+version 3](LICENSE) (`AGPL-3.0-only`). Third-party components retain their
+respective licenses.
