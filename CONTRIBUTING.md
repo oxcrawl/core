@@ -106,9 +106,16 @@ and publication of exactly one terminal result.
 `bash scripts/test-regional-tikv.sh --failover` starts three disposable TiKV
 stores and waits for three healthy voting replicas. After direct admission
 commits, it locates the Region that owns the committed lease key, kills its
-leader, and waits for a surviving store to take over. The test reuses the lease
-and publication assertions. Both fault tests run in the full suite. The
-failover fixture runs with a single PD instance.
+leader, and waits for a surviving store to take over. This fixture uses a
+single PD instance.
+
+`bash scripts/test-regional-tikv.sh --pd-failover` starts three PD members
+with three TiKV stores. After admission commits, it kills the PD leader and
+waits for a surviving member of the same PD cluster to take over. The test
+checks reads through both the original and a fresh Core client configured
+with all three endpoints. The original client renews the lease before the
+test checks expiry, fencing, and terminal publication.
+All three fault tests run in the full suite.
 
 For transport changes, run the relevant `scripts/trace-*-io.sh` checks. For
 changes to the Rust batch APIs, run

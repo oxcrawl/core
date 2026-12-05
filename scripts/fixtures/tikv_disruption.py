@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Interrupt one store in the disposable loopback TiKV test fixture."""
+"""Interrupt a TiKV store or PD member in the disposable loopback fixture."""
 import json
 import os
 from pathlib import Path
@@ -54,19 +54,66 @@ def all_replicas_ready(state):
     )
 
 
-def main(action, key=None):
-    pd = os.environ["OXCRAWL_TEST_TIKV_PD"]
-    runtime = os.environ["OXCRAWL_TEST_TIKV_DISRUPTION_RUNTIME"]
-    if not LOOPBACK.fullmatch(pd) or runtime not in {"podman", "docker"}:
-        raise ValueError("Expected the disposable loopback PD and container runtime")
-    path = Path(os.environ["OXCRAWL_TEST_TIKV_DISRUPTION_STORES"])
-    stores = dict(line.split("\t") for line in path.read_text().splitlines())
-    expected = 1 if action == "restart" else 3
-    if len(stores) != expected or len(set(stores.values())) != expected:
-        raise ValueError(f"Expected {expected} distinct fixture stores")
+def fixture_members(env_name, expected):
+    path = Path(os.environ[env_name])
+    members = dict(line.split("\t") for line in path.read_text().splitlines())
+    if len(members) != expected or len(set(members.values())) != expected:
+        raise ValueError(f"Expected {expected} distinct fixture containers in {path}")
     if any(not LOOPBACK.fullmatch(address) or not CONTAINER_ID.fullmatch(container)
-           for address, container in stores.items()):
-        raise ValueError("Invalid fixture store mapping")
+           for address, container in members.items()):
+        raise ValueError("Invalid fixture member mapping")
+    return members
+
+
+def pd_membership(addresses):
+    for address in addresses:
+        try:
+            membership = pd_json(address, "members")
+            if membership.get("leader"):
+                return membership
+        except (URLError, TimeoutError):
+            continue
+    return None
+
+
+def pd_member_address(member):
+    urls = member["client_urls"]
+    if len(urls) != 1 or not urls[0].startswith("http://"):
+        raise ValueError("Expected one HTTP client address per fixture PD member")
+    return urls[0].removeprefix("http://")
+
+
+def disrupt_pd(runtime, addresses):
+    containers = fixture_members("OXCRAWL_TEST_TIKV_DISRUPTION_PD_MEMBERS", 3)
+    if set(addresses) != containers.keys():
+        raise ValueError("PD endpoints do not match the disposable containers")
+    before = pd_membership(addresses)
+    if not before or {pd_member_address(member) for member in before["members"]} != containers.keys():
+        raise ValueError("Expected three registered PD members before leader failure")
+    cluster_id = before["header"]["cluster_id"]
+    leader = pd_member_address(before["leader"])
+    subprocess.run([runtime, "kill", "--signal", "KILL", containers[leader]], check=True, timeout=15)
+    survivors = [address for address in addresses if address != leader]
+    after = wait_for_state(
+        lambda: pd_membership(survivors),
+        lambda state: state["header"]["cluster_id"] == cluster_id
+        and pd_member_address(state["leader"]) in survivors,
+        "a new leader of the original PD cluster",
+    )
+    print(f"PD fixture changed leader from {before['leader']['name']} "
+          f"to {after['leader']['name']}", flush=True)
+
+
+def main(action, key=None):
+    addresses = os.environ["OXCRAWL_TEST_TIKV_PD"].split(",")
+    runtime = os.environ["OXCRAWL_TEST_TIKV_DISRUPTION_RUNTIME"]
+    if not all(LOOPBACK.fullmatch(address) for address in addresses) or runtime not in {"podman", "docker"}:
+        raise ValueError("Expected disposable loopback PD endpoints and a container runtime")
+    if action == "pd-failover":
+        disrupt_pd(runtime, addresses)
+        return
+    pd = addresses[0]
+    stores = fixture_members("OXCRAWL_TEST_TIKV_DISRUPTION_STORES", 1 if action == "restart" else 3)
 
     if action == "restart":
         container = next(iter(stores.values()))
@@ -111,7 +158,7 @@ def main(action, key=None):
 
 if __name__ == "__main__":
     arguments = sys.argv[1:]
-    if arguments in (["ready"], ["restart"]) or (len(arguments) == 2 and arguments[0] == "failover"):
+    if arguments in (["ready"], ["restart"], ["pd-failover"]) or (len(arguments) == 2 and arguments[0] == "failover"):
         main(*arguments)
     else:
-        raise SystemExit(f"Usage: {sys.argv[0]} <ready|restart|failover ENCODED_KEY>")
+        raise SystemExit(f"Usage: {sys.argv[0]} <ready|restart|failover ENCODED_KEY|pd-failover>")

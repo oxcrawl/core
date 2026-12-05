@@ -2373,7 +2373,10 @@ async fn disrupt_tikv_fixture_if_requested(
         return replacement;
     };
     let mode = std::env::var("OXCRAWL_TEST_TIKV_DISRUPTION_MODE").expect("fixture disruption mode");
-    assert!(matches!(mode.as_str(), "restart" | "failover"));
+    assert!(matches!(
+        mode.as_str(),
+        "restart" | "failover" | "pd-failover"
+    ));
     let mut command = std::process::Command::new("timeout");
     command
         .args(["--kill-after=2s", "80s", "python3"])
@@ -2476,6 +2479,14 @@ async fn direct_admission_leases_atomically_and_recovers_after_expiry() {
         disrupt_tikv_fixture_if_requested(&pd, &contract, replacement, &lease_key).await;
     assert!(replacement.get(&declined.id).await.unwrap().is_none());
     assert!(replacement.get(&delivery.crawl_id).await.unwrap().is_some());
+    assert!(
+        store.get(&delivery.crawl_id).await.unwrap().is_some(),
+        "existing client rejoined"
+    );
+    store
+        .renew(&delivery)
+        .await
+        .expect("the original client can still renew the live lease after recovery");
     assert_eq!(
         replacement
             .events_after(&delivery.crawl_id, 0)
@@ -2502,7 +2513,10 @@ async fn direct_admission_leases_atomically_and_recovers_after_expiry() {
             .is_empty()
     );
 
-    let client = tikv_client::TransactionClient::new(vec![pd]).await.unwrap();
+    let endpoints = pd.split(',').map(str::to_owned).collect();
+    let client = tikv_client::TransactionClient::new(endpoints)
+        .await
+        .unwrap();
     let mut txn = client.begin_optimistic().await.unwrap();
     let mut lease: serde_json::Value =
         serde_json::from_slice(&txn.get(lease_key.clone()).await.unwrap().unwrap()).unwrap();
