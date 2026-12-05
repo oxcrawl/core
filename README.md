@@ -39,6 +39,9 @@ bash scripts/check-core.sh
 The [contributor guide](CONTRIBUTING.md) covers the database fixtures, runtime
 checks, and the pull request workflow.
 
+Use the [local HTTP benchmark](crates/bench/quality/README.md#local-http-performance)
+to measure throughput and latency against a fixed loopback corpus.
+
 ## Architecture
 
 Core 是区域执行数据面：Admit 接收任务，Fetch 持有执行租约，TiKV 保存权威任务状态；公网身份、配额和账务由 Gateway 管理。早期 Markdown 不代表持久化完成。
