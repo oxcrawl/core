@@ -43,7 +43,7 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=release-binary /out/oxcrawl-worker /usr/local/bin/oxcrawl-worker
-COPY LICENSE THIRD_PARTY_NOTICES.md NATIVE_CRYPTO_LICENSES.txt /usr/share/doc/oxcrawl-worker/
+COPY LICENSE THIRD_PARTY_NOTICES.md NATIVE_CRYPTO_LICENSES.txt SUPPLEMENTAL_DEPENDENCY_LICENSES.txt /usr/share/doc/oxcrawl-worker/
 RUN set -eu; \
     packages=$(LC_ALL=C dpkg-query -W \
         -f='${db:Status-Status}\t${Package}\t${Architecture}\t${Version}\t${source:Package}\t${source:Version}\n'); \

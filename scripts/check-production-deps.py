@@ -9,7 +9,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKER = "crawl4rs-cli"
-NATIVE_CRYPTO = {"aws-lc-rs", "aws-lc-sys", "ring"}
+LICENSE_FILES = {
+    "NATIVE_CRYPTO_LICENSES.txt": {"aws-lc-rs", "aws-lc-sys", "ring"},
+    "SUPPLEMENTAL_DEPENDENCY_LICENSES.txt": {"alloc-stdlib", "base64-simd", "prost", "selectors", "vsimd"},
+}
 FORBIDDEN = {
     "rusqlite",
     "libsqlite3-sys",
@@ -37,13 +40,12 @@ def package_row(line, tree_root):
     return name, version[1:], source, license_expression
 
 
-def check_native_crypto_notices(packages):
+def check_license_notices(packages, filename, covered):
     required = sorted((name, version, source) for name, version, source, _ in packages
-                      if name in NATIVE_CRYPTO)
+                      if name in covered)
     if not required:
         return
 
-    filename = "NATIVE_CRYPTO_LICENSES.txt"
     headers = set((ROOT / filename).read_text(encoding="utf-8").splitlines())
     missing = [
         f"{name} {version} ({source})" for name, version, source in required
@@ -127,7 +129,8 @@ def main():
             return 1
 
         try:
-            check_native_crypto_notices(packages)
+            for filename, covered in LICENSE_FILES.items():
+                check_license_notices(packages, filename, covered)
         except (OSError, ValueError) as error:
             print(error, file=sys.stderr)
             return 1

@@ -17,6 +17,7 @@ MEMBERS = (
     "LICENSE",
     "THIRD_PARTY_NOTICES.md",
     "NATIVE_CRYPTO_LICENSES.txt",
+    "SUPPLEMENTAL_DEPENDENCY_LICENSES.txt",
     "core-source.tar.gz",
 )
 MANIFEST = "SHA256SUMS"
