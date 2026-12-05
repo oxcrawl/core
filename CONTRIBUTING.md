@@ -278,14 +278,14 @@ to stop interpretation and a verified source for its required font data.
 
 A local prototype based on `pdftotext-rs` 0.1.0 disabled `lopdf` default
 features and returned explicit errors when text decoding or content stream
-inflation exceeded its budget. It passed the standalone fixtures for Form
-XObjects, WinAnsi, positioned lines, and empty-password PDFs. It also rejected
-a large page, a single text operand whose ToUnicode expansion exceeded the
-budget, and a compressed stream with text beyond the decoder limit. The
-published crate needs changes for these limits. Before integrating it, verify
-its reading order and clipping against the existing extractor, test limits
-for nested forms and page layout, and include the original Adobe data notices
-in the distribution.
+inflation exceeded its budget. An isolated Core integration passed the
+document regression suite and returned a separate error for excessive
+Form XObject nesting. Its content-stream mode retained the source order,
+crop-box-external text, repeated draws, and invisible OCR text in the
+comparison fixtures. Whitespace still differed between some runs and at
+page boundaries. Before adopting this backend, verify those differences
+against downstream callers, expand the fidelity checks to representative
+PDFs, and include the original Adobe data notices in the distribution.
 [pdftotext-rs 0.1.0](https://docs.rs/crate/pdftotext-rs/0.1.0) ·
 [pdftotext-rs third-party material](https://docs.rs/crate/pdftotext-rs/0.1.0/source/THIRD_PARTY.md)
 
