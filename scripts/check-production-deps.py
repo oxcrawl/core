@@ -12,7 +12,8 @@ WORKER = "crawl4rs-cli"
 LICENSE_FILES = {
     ("NATIVE_CRYPTO_LICENSES.txt", "LICENSE"): {"aws-lc-rs", "aws-lc-sys", "ring"},
     ("SUPPLEMENTAL_DEPENDENCY_LICENSES.txt", "LICENSE"): {
-        "alloc-stdlib", "base64-simd", "pdftotext-rs", "prost", "selectors", "vsimd",
+        "alloc-stdlib", "async-stream", "async-stream-impl", "base64-simd",
+        "brotli-decompressor", "pdftotext-rs", "prost", "selectors", "vsimd",
     },
     ("SUPPLEMENTAL_DEPENDENCY_LICENSES.txt", "Adobe glyph lists"): {"pdftotext-rs"},
     ("SUPPLEMENTAL_DEPENDENCY_LICENSES.txt", "Adobe CMap resources"): {"pdftotext-rs"},
