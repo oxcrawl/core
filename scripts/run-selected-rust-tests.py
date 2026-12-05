@@ -21,6 +21,8 @@ def run_tests(args):
         command.append("--ignored")
     if args.test_threads is not None:
         command.extend(["--test-threads", str(args.test_threads)])
+    for name in args.skip:
+        command.extend(["--skip", name])
     command.extend(args.filters)
 
     # Keep output from test bodies from interrupting libtest's result lines.
@@ -55,6 +57,7 @@ def main():
     target.add_argument("--test")
     parser.add_argument("--exact", action="store_true")
     parser.add_argument("--ignored", action="store_true")
+    parser.add_argument("--skip", action="append", default=[], metavar="NAME")
     parser.add_argument("--test-threads", type=int)
     parser.add_argument("filters", nargs="*")
     return run_tests(parser.parse_args())

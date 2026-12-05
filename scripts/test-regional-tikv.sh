@@ -11,8 +11,13 @@ if [[ $# == 0 || ${1:-} == --state-only ]]; then
   # empty legacy frontier. Give these groups independent stores.
   browser_handoff=tikv::tests::browser_handoff_uses_queue_hints_and_reports_rate_deadline
   stopped_delivery=tikv::tests::stopped_delivery_is_atomic_across_redelivery_and_lost_commit_reply
+  direct_admission=direct_admission_leases_atomically_and_recovers_after_expiry
   selected_tests=(python3 "$script_dir/run-selected-rust-tests.py")
-  bash "$0" "${selected_tests[@]}" -p crawl4rs-control --test tikv_live --ignored --test-threads 1
+  # Direct admission registers a regional contract. Keep that store separate
+  # from the integration tests that also exercise unregistered clusters.
+  bash "$0" "${selected_tests[@]}" -p crawl4rs-control --test tikv_live \
+    --ignored --test-threads 1 --skip "$direct_admission"
+  bash "$0" "${selected_tests[@]}" -p crawl4rs-control --test tikv_live --ignored --exact "$direct_admission"
   bash "$0" env OXCRAWL_CLUSTER_REGION=ap-northeast-1 OXCRAWL_PARTITIONS=256 \
     "${selected_tests[@]}" -p crawl4rs-server --test regional_admission --ignored
   if [[ ${1:-} == --state-only ]]; then
