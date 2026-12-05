@@ -7,7 +7,14 @@ if (( $# > 1 )); then
   printf 'Usage: bash scripts/check-core.sh [baseline-ref]\n' >&2
   exit 2
 fi
-baseline=$(git rev-parse --verify --end-of-options "${1:-HEAD}^{commit}")
+io_check=(--strict)
+if [[ -e .git || -L .git ]]; then
+  baseline=$(git rev-parse --verify --end-of-options "${1:-HEAD}^{commit}")
+  io_check+=(--baseline-ref "$baseline")
+elif (( $# != 0 )); then
+  printf '%s\n' 'A baseline commit requires a Git checkout of Core.' >&2
+  exit 2
+fi
 
 printf '\nChecking container build toolchains\n'
 rust_channel=$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)"[[:space:]]*(#.*)?$/\1/p' rust-toolchain.toml)
@@ -25,7 +32,7 @@ done
 
 printf '\nChecking production I/O and dependencies\n'
 python3 scripts/test-io-contract.py
-python3 scripts/check-io-contract.py --strict --baseline-ref "$baseline"
+python3 scripts/check-io-contract.py "${io_check[@]}"
 python3 scripts/test-production-deps.py
 python3 scripts/check-production-deps.py
 python3 scripts/test-container-fixtures.py

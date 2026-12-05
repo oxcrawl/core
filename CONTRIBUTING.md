@@ -35,7 +35,10 @@ default. If your changes are already committed, pass the commit before your
 changes. For a pull request, CI checks its merge commit against the target
 branch parent. For a push to main, it compares against the previous main tip,
 including all commits in the push. When main is first created, it runs the
-strict source checks against the initial snapshot.
+strict source checks against the initial snapshot. In an unpacked source
+archive, run the command without a baseline ref. It runs the same strict
+checks against the contract included in the archive. Comparing the contract
+with an earlier commit requires a Git checkout.
 The contributor check and named database checks require a passing test for
 each filter. Update the corresponding script when renaming or moving tests.
 
