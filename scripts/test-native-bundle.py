@@ -2,25 +2,47 @@
 """Exercise the bundle format and verification command without release credentials."""
 
 import hashlib
+import io
 from pathlib import Path
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 
 SCRIPT = Path(__file__).with_name("native-bundle.py")
 COMMIT = "a" * 40
-MEMBERS = {
-    "oxcrawl-worker": b"a binary fixture\x00\x01",
+SOURCE_MEMBERS = {
     "Cargo.lock": b"version = 4\n",
-    "production-licenses.json": b"[]\n",
     "commit": f"{COMMIT}\n".encode("ascii"),
-    "build-info.txt": b"builder_os: trixie\n",
     "LICENSE": b"AGPL license text fixture\n",
     "THIRD_PARTY_NOTICES.md": b"# Fixture notices\n",
     "NATIVE_CRYPTO_LICENSES.txt": b"Native crypto license fixture\n",
     "SUPPLEMENTAL_DEPENDENCY_LICENSES.txt": b"Supplemental license fixture\n",
-    "core-source.tar.gz": b"Source archive fixture\n",
+}
+
+
+def source_archive(entries):
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+        for name, content in entries:
+            member = tarfile.TarInfo(f"core-source/{name}")
+            member.size = len(content)
+            archive.addfile(member, io.BytesIO(content))
+    return buffer.getvalue()
+
+
+MEMBERS = {
+    "oxcrawl-worker": b"a binary fixture\x00\x01",
+    "Cargo.lock": SOURCE_MEMBERS["Cargo.lock"],
+    "production-licenses.json": b"[]\n",
+    "commit": SOURCE_MEMBERS["commit"],
+    "build-info.txt": b"builder_os: trixie\n",
+    **{name: SOURCE_MEMBERS[name] for name in (
+        "LICENSE", "THIRD_PARTY_NOTICES.md", "NATIVE_CRYPTO_LICENSES.txt",
+        "SUPPLEMENTAL_DEPENDENCY_LICENSES.txt",
+    )},
+    "core-source.tar.gz": source_archive(SOURCE_MEMBERS.items()),
 }
 
 
@@ -74,6 +96,33 @@ class NativeBundle(unittest.TestCase):
         self.assertIn("Cargo.lock", self.run_command("verify", status=1).stderr)
         self.run_command("write", status=1)
         self.assertEqual(self.manifest.read_bytes(), original)
+
+    def test_rejects_inconsistent_source_archive_even_with_matching_hashes(self):
+        archive = self.root / "core-source.tar.gz"
+        original_manifest = self.manifest.read_bytes()
+        original_digest = hashlib.sha256(MEMBERS[archive.name]).hexdigest()
+        entries = list(SOURCE_MEMBERS.items())
+        mismatched = {**SOURCE_MEMBERS, "commit": b"b" * 40 + b"\n"}
+        missing = dict(SOURCE_MEMBERS)
+        del missing["LICENSE"]
+        cases = (
+            (source_archive(mismatched.items()), "commit"),
+            (source_archive(missing.items()), "LICENSE"),
+            (source_archive([*entries, ("Cargo.lock", SOURCE_MEMBERS["Cargo.lock"])]),
+             "Duplicate source archive entry"),
+            (b"not an archive", "gzip"),
+        )
+        for content, error in cases:
+            with self.subTest(error=error):
+                archive.write_bytes(content)
+                self.manifest.write_bytes(original_manifest)
+                self.assertIn(error, self.run_command("write", status=1).stderr)
+                self.assertEqual(self.manifest.read_bytes(), original_manifest)
+                self.manifest.write_bytes(original_manifest.replace(
+                    original_digest.encode("ascii"),
+                    hashlib.sha256(content).hexdigest().encode("ascii"),
+                ))
+                self.assertIn(error, self.run_command("verify", status=1).stderr)
 
 
 if __name__ == "__main__":

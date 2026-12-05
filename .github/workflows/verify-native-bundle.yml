@@ -7,7 +7,9 @@ on:
   pull_request:
     paths:
       - .github/workflows/verify-native-bundle.yml
+      - .dockerignore
       - Dockerfile
+      - Dockerfile.browser
       - Cargo.lock
       - Cargo.toml
       - crates/**
@@ -17,11 +19,15 @@ on:
       - NATIVE_CRYPTO_LICENSES.txt
       - SUPPLEMENTAL_DEPENDENCY_LICENSES.txt
       - rust-toolchain.toml
+      - docs/native-source.md
       - scripts/build-native-from-source.sh
       - scripts/package-native-source.sh
       - scripts/native-bundle.py
       - scripts/check-native-abi.py
       - scripts/check-production-deps.py
+      - scripts/crawl4ai_biglocal.py
+      - scripts/install-sccache.sh
+      - scripts/io-contract.json
 
 permissions:
   contents: read

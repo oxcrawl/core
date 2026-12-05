@@ -6,6 +6,7 @@ import hashlib
 from pathlib import Path
 import re
 import sys
+import tarfile
 from tempfile import NamedTemporaryFile
 
 MEMBERS = (
@@ -22,6 +23,14 @@ MEMBERS = (
 )
 MANIFEST = "SHA256SUMS"
 COMMIT = re.compile(r"[0-9a-f]{40}")
+SOURCE_MEMBERS = (
+    "commit",
+    "Cargo.lock",
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md",
+    "NATIVE_CRYPTO_LICENSES.txt",
+    "SUPPLEMENTAL_DEPENDENCY_LICENSES.txt",
+)
 
 
 def regular_file(bundle, name):
@@ -49,9 +58,33 @@ def check_commit(bundle, expected):
         raise ValueError("Bundle commit does not match the expected commit")
 
 
+def check_source_archive(bundle):
+    remaining = {f"core-source/{name}": name for name in SOURCE_MEMBERS}
+    seen = set()
+    with tarfile.open(regular_file(bundle, "core-source.tar.gz"), "r|gz") as archive:
+        for member in archive:
+            if member.name in seen:
+                raise ValueError(f"Duplicate source archive entry: {member.name}")
+            name = remaining.pop(member.name, None)
+            if name is None:
+                continue
+            seen.add(member.name)
+            with regular_file(bundle, name).open("rb") as bundled:
+                if not member.isfile() or member.size != bundled.seek(0, 2):
+                    raise ValueError(f"Source archive entry does not match {name}")
+                bundled.seek(0)
+                with archive.extractfile(member) as archived:
+                    for block in iter(lambda: bundled.read(1024 * 1024), b""):
+                        if archived.read(len(block)) != block:
+                            raise ValueError(f"Source archive entry does not match {name}")
+    if remaining:
+        raise ValueError(f"Missing source archive entries: {', '.join(remaining)}")
+
+
 def write_manifest(bundle, expected):
     check_commit(bundle, expected)
     manifest = b"".join(checksums(bundle))
+    check_source_archive(bundle)
     with NamedTemporaryFile(dir=bundle, prefix=f".{MANIFEST}.", delete=False) as stream:
         temporary = Path(stream.name)
         try:
@@ -71,6 +104,7 @@ def verify(bundle, expected):
                 raise ValueError(f"Checksum or manifest entry mismatch for {name}")
         if stream.read(1):
             raise ValueError(f"Unexpected entries in {MANIFEST}")
+    check_source_archive(bundle)
     return records[0][:64].decode("ascii")
 
 
@@ -87,7 +121,7 @@ def main():
             write_manifest(args.bundle, args.commit)
         else:
             print(verify(args.bundle, args.commit))
-    except (OSError, ValueError) as error:
+    except (OSError, EOFError, ValueError, tarfile.TarError) as error:
         print(f"Native bundle check failed: {error}", file=sys.stderr)
         return 1
     return 0
