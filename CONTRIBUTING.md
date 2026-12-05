@@ -77,12 +77,23 @@ bash scripts/test-local-postgres.sh cargo test --workspace --locked --lib --bins
 cargo test --workspace --locked --test '*'
 ```
 
-For regional state changes, run `bash scripts/test-regional-tikv.sh` to exercise the regional contract, concurrent worker admission, and delivery fencing. For transport changes, run the relevant `scripts/trace-*-io.sh` checks. For changes to the Rust batch APIs, run `cargo test --locked -p crawl4rs --test batch_stream` to check cancellation and invalid inputs with an injected fetcher. The [CI workflow](.github/workflows/ci.yml) lists the fixtures and checks run for each pull request.
-
-The hosted TiKV step runs the regional state and production admission tests
-without a worker ring or Chromium. To reproduce it on Linux, run
-`CORE_TEST_CONTAINER_RUNTIME=docker bash scripts/test-regional-tikv.sh --state-only`.
+For regional state changes, run
+`CORE_TEST_CONTAINER_RUNTIME=docker bash scripts/test-regional-tikv.sh --state-only`
+to reproduce the hosted checks for the regional contract, concurrent worker
+admission, and delivery fencing. This subset needs no worker ring or Chromium.
 Omit the environment variable to use Podman.
+
+Run `bash scripts/test-regional-tikv.sh` on a Linux runtime runner with the
+mandatory io_uring operations and Chromium on `PATH` for the full suite.
+It also exercises direct HTTP and browser delivery over loopback. The browser
+test uses a disposable page with JavaScript and verifies durable publication
+when the direct response is lost. Both modes start isolated TiKV fixtures.
+
+For transport changes, run the relevant `scripts/trace-*-io.sh` checks. For
+changes to the Rust batch APIs, run
+`cargo test --locked -p crawl4rs --test batch_stream` to check cancellation and
+invalid inputs with an injected fetcher. The [CI workflow](.github/workflows/ci.yml)
+lists the fixtures and checks run for each pull request.
 
 The private runtime CI job runs the public HTTPS smoke tests in a dedicated step. To run that step locally, use `cargo test --locked -p crawl4rs --test https_live -- --ignored --skip authorized_9to5linux_feed_over_https`. The 9to5Linux case requires explicit publisher authorization.
 
