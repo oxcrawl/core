@@ -28,6 +28,7 @@ on:
       - scripts/crawl4ai_biglocal.py
       - scripts/install-sccache.sh
       - scripts/io-contract.json
+      - scripts/list-debian-packages.sh
 
 permissions:
   contents: read
