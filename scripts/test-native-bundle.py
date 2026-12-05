@@ -18,6 +18,7 @@ MEMBERS = {
     "build-info.txt": b"builder_os: trixie\n",
     "LICENSE": b"AGPL license text fixture\n",
     "THIRD_PARTY_NOTICES.md": b"# Fixture notices\n",
+    "NATIVE_CRYPTO_LICENSES.txt": b"Native crypto license fixture\n",
 }
 
 

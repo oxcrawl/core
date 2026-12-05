@@ -16,6 +16,7 @@ MEMBERS = (
     "build-info.txt",
     "LICENSE",
     "THIRD_PARTY_NOTICES.md",
+    "NATIVE_CRYPTO_LICENSES.txt",
 )
 MANIFEST = "SHA256SUMS"
 COMMIT = re.compile(r"[0-9a-f]{40}")

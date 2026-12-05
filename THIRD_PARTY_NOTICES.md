@@ -19,6 +19,23 @@ Party Agreement.
 [DigiCert Public Trust CP/CPS](https://www.digicert.com/content/dam/digicert/pdfs/legal/digicert-public-trust-cp-cps-v7-10.pdf) ·
 [DigiCert Legal Repository](https://www.digicert.com/legal-repository)
 
+## Native cryptography
+
+The Worker executable statically links native cryptography from AWS-LC and
+ring. `NATIVE_CRYPTO_LICENSES.txt` contains license texts from the locked
+`aws-lc-rs`, `aws-lc-sys`, and `ring` packages, including their vendored
+code. Two referenced AWS-LC license files omitted by the crates.io archive
+come from the AWS-LC revision pinned by that archive's source commit.
+[AWS-LC crate](https://crates.io/crates/aws-lc-sys/0.47.0) ·
+[Pinned AWS-LC source](https://github.com/aws/aws-lc/tree/cd481c207e38f06aeb5766f4a1cdfce10a4c0af8) ·
+[ring crate](https://crates.io/crates/ring/0.17.14)
+
+Worker and Browser images install the file under
+`/usr/share/doc/oxcrawl-worker/`. The native Worker bundle includes the same
+file alongside the executable. When updating these crates, refresh these
+texts from the locked releases and check their native sources for additional
+license files.
+
 ## Debian runtime packages
 
 The Worker and Browser images include Debian software. In each image,
