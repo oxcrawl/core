@@ -578,9 +578,27 @@ fn recovery_content_ready(selector: &str) -> String {
             try {{
                 const media = 'img[src], img[srcset], video[src], audio[src], video source[src], audio source[src]';
                 const hidden = '[hidden], [aria-hidden="true" i]';
+                const skipText = `script, style, template, noscript, ${{hidden}}`;
+                let textBudget = 2048;
+                const hasEarlyText = (target) => {{
+                    if (document.readyState !== 'interactive' || textBudget <= 0) return false;
+                    // Chromium can leave innerText empty while a deferred script holds DOMContentLoaded.
+                    const walker = document.createTreeWalker(target, NodeFilter.SHOW_TEXT);
+                    while (textBudget > 0) {{
+                        const node = walker.nextNode();
+                        if (!node) break;
+                        textBudget--;
+                        const parent = node.parentElement;
+                        if (parent && !parent.closest(skipText) && node.data.slice(0, 2048).trim() &&
+                            parent.checkVisibility({{checkOpacity: true, checkVisibilityCSS: true}})) {{
+                            return true;
+                        }}
+                    }}
+                    return false;
+                }};
                 const ready = (target) => !!target && !target.closest(hidden) &&
                     getComputedStyle(target).display !== 'none' && (!!target.innerText?.trim() ||
-                    target.matches(media) || !!target.querySelector(media));
+                    hasEarlyText(target) || target.matches(media) || !!target.querySelector(media));
                 if (ready(document.querySelector({selector}))) return true;
                 const roots = [document];
                 let visited = 0;
