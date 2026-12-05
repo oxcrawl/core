@@ -81,6 +81,7 @@ jobs:
           podman run --rm --network none --entrypoint tar "$builder" \
             -cC /out oxcrawl-worker Cargo.lock production-dependencies.tsv build-info.txt | tar -xC "$bundle"
           cmp Cargo.lock "$bundle/Cargo.lock"
+          cp LICENSE "$bundle/LICENSE"
           grep -Fx "builder_os: $RUNTIME_ABI" "$bundle/build-info.txt"
           grep -Fx "release: $RUST_CHANNEL" "$bundle/build-info.txt"
           grep -Fx 'host: x86_64-unknown-linux-gnu' "$bundle/build-info.txt"
