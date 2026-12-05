@@ -2363,6 +2363,48 @@ async fn work_and_handoff_signals_both_advance_a_lane_epoch() {
     txn.commit().await.unwrap();
 }
 
+async fn restart_tikv_fixture_if_requested(
+    pd: &str,
+    contract: &crawl4rs_control::ClusterContract,
+    replacement: TikvStore,
+) -> TikvStore {
+    let Some(container) = std::env::var_os("OXCRAWL_TEST_TIKV_RESTART_ID") else {
+        return replacement;
+    };
+    let container = container.to_str().expect("TiKV fixture container ID");
+    assert_eq!(container.len(), 64);
+    assert!(container.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    let runtime = std::env::var("OXCRAWL_TEST_TIKV_RESTART_RUNTIME").expect("fixture runtime");
+    assert!(matches!(runtime.as_str(), "podman" | "docker"));
+    for command in [
+        vec!["kill", "--signal", "KILL", container],
+        vec!["start", container],
+    ] {
+        let result = std::process::Command::new("timeout")
+            .args(["--kill-after=2s", "15s", &runtime])
+            .args(&command)
+            .output()
+            .expect("operate on the disposable TiKV fixture");
+        assert!(
+            result.status.success(),
+            "fixture command {command:?} failed: {}",
+            String::from_utf8_lossy(&result.stderr),
+        );
+    }
+
+    // Wait for a fresh client to open the regional store.
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            match TikvStore::connect_regional(pd, contract.clone()).await {
+                Ok(store) => break store,
+                Err(_) => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
+            }
+        }
+    })
+    .await
+    .expect("TiKV fixture recovered its regional state after restart")
+}
+
 #[tokio::test]
 #[ignore = "requires disposable loopback TiKV; OXCRAWL_TEST_TIKV_PD"]
 async fn direct_admission_leases_atomically_and_recovers_after_expiry() {
@@ -2380,7 +2422,9 @@ async fn direct_admission_leases_atomically_and_recovers_after_expiry() {
     let store = TikvStore::connect_regional(&pd, contract.clone())
         .await
         .unwrap();
-    let replacement = TikvStore::connect_regional(&pd, contract).await.unwrap();
+    let replacement = TikvStore::connect_regional(&pd, contract.clone())
+        .await
+        .unwrap();
     let host = format!("{}.example", uuid::Uuid::new_v4());
     let candidate = || {
         let header = CrawlHeader {
@@ -2422,10 +2466,11 @@ async fn direct_admission_leases_atomically_and_recovers_after_expiry() {
         outcomes => panic!("shared host budget admitted unexpected deliveries: {outcomes:?}"),
     };
     assert!(!delivery.lease_token.is_empty());
-    assert!(store.get(&declined.id).await.unwrap().is_none());
-    assert!(store.get(&delivery.crawl_id).await.unwrap().is_some());
+    let replacement = restart_tikv_fixture_if_requested(&pd, &contract, replacement).await;
+    assert!(replacement.get(&declined.id).await.unwrap().is_none());
+    assert!(replacement.get(&delivery.crawl_id).await.unwrap().is_some());
     assert_eq!(
-        store
+        replacement
             .events_after(&delivery.crawl_id, 0)
             .await
             .unwrap()

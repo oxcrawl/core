@@ -97,6 +97,13 @@ It also exercises direct HTTP and browser delivery over loopback. The browser
 test uses a disposable page with JavaScript and verifies durable publication
 when the direct response is lost. Both modes start isolated TiKV fixtures.
 
+The full suite also runs `bash scripts/test-regional-tikv.sh --restart`. This
+case commits a direct delivery, kills the disposable TiKV process, then starts
+it on the same volume. A fresh client checks that admission and the live lease
+survived. The test ages the lease to exercise redelivery, stale-token fencing,
+and publication of exactly one terminal result. It covers restart of a single
+store with its data intact. Multi-replica leader failover needs a cluster test.
+
 For transport changes, run the relevant `scripts/trace-*-io.sh` checks. For
 changes to the Rust batch APIs, run
 `cargo test --locked -p crawl4rs --test batch_stream` to check cancellation and

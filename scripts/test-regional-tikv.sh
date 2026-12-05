@@ -23,6 +23,7 @@ if [[ $# == 0 || ${1:-} == --state-only ]]; then
   if [[ ${1:-} == --state-only ]]; then
     exit 0
   fi
+  bash "$0" --restart
   bash "$0" env OXCRAWL_CLUSTER_REGION=ap-northeast-1 OXCRAWL_PARTITIONS=256 \
     "${selected_tests[@]}" -p crawl4rs-server --lib --ignored --exact \
     internal::readiness_tests::synchronous_page_executes_over_loopback_and_persists_once
@@ -42,6 +43,19 @@ if [[ $# == 0 || ${1:-} == --state-only ]]; then
   bash "$0" "${selected_tests[@]}" -p crawl4rs-server --lib --ignored --exact \
     tests::batch_503_retry_publishes_one_terminal_result
   exit
+fi
+restart_fixture=0
+unset OXCRAWL_TEST_TIKV_RESTART_ID OXCRAWL_TEST_TIKV_RESTART_RUNTIME
+storage=(--tmpfs /fixture:rw,size=768m)
+if [[ ${1:-} == --restart ]]; then
+  shift
+  restart_fixture=1
+  # The same disposable volume must survive the TiKV process restart.
+  storage=(--volume /fixture)
+  if (( $# == 0 )); then
+    set -- python3 "$script_dir/run-selected-rust-tests.py" -p crawl4rs-control \
+      --test tikv_live --ignored --exact direct_admission_leases_atomically_and_recovers_after_expiry
+  fi
 fi
 command -v curl >/dev/null
 source "$script_dir/fixtures/container.sh"
@@ -65,7 +79,7 @@ fixture_start pd --network host --memory 512m \
   --initial-cluster="local=http://127.0.0.1:$peer_port"
 pd_id=$fixture_id
 fixture_start tikv --network host --memory 1536m \
-  --tmpfs /fixture:rw,size=768m -v "$fixture_dir/tikv.toml:/fixture-config.toml:ro,Z" \
+  "${storage[@]}" -v "$fixture_dir/tikv.toml:/fixture-config.toml:ro,Z" \
   docker.io/pingcap/tikv@sha256:cdb681d570c490424d69ecc1ecda6865999f2b86ae3b2d2cb070989bf4d2701d \
   --data-dir=/fixture --config=/fixture-config.toml \
   --addr="127.0.0.1:$kv_port" --advertise-addr="127.0.0.1:$kv_port" \
@@ -84,5 +98,9 @@ if [[ "$fixture_ready" != 1 ]]; then
   "$fixture_runtime" logs --tail 20 "$pd_id" >&2
   "$fixture_runtime" logs --tail 20 "$kv_id" >&2
   exit 1
+fi
+if (( restart_fixture )); then
+  export OXCRAWL_TEST_TIKV_RESTART_ID="$kv_id"
+  export OXCRAWL_TEST_TIKV_RESTART_RUNTIME="$fixture_runtime"
 fi
 OXCRAWL_TEST_TIKV_PD="127.0.0.1:$pd_port" "$@"
