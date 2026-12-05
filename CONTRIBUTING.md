@@ -101,8 +101,14 @@ The full suite also runs `bash scripts/test-regional-tikv.sh --restart`. This
 case commits a direct delivery, kills the disposable TiKV process, then starts
 it on the same volume. A fresh client checks that admission and the live lease
 survived. The test ages the lease to exercise redelivery, stale-token fencing,
-and publication of exactly one terminal result. It covers restart of a single
-store with its data intact. Multi-replica leader failover needs a cluster test.
+and publication of exactly one terminal result.
+
+`bash scripts/test-regional-tikv.sh --failover` starts three disposable TiKV
+stores and waits for three healthy voting replicas. After direct admission
+commits, it locates the Region that owns the committed lease key, kills its
+leader, and waits for a surviving store to take over. The test reuses the lease
+and publication assertions. Both fault tests run in the full suite. The
+failover fixture runs with a single PD instance.
 
 For transport changes, run the relevant `scripts/trace-*-io.sh` checks. For
 changes to the Rust batch APIs, run
