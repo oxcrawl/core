@@ -40,6 +40,8 @@ channel=$(python3 -c 'import sys,tomllib; print(tomllib.load(open(sys.argv[1], "
     --env CARGO_HOME=/tmp/core-cargo --env CARGO_TARGET_DIR=/tmp/core-target \
     --entrypoint bash "$image_id" -c '
         set -euo pipefail
+        . /etc/os-release
+        test "$ID:$VERSION_ID" = ubuntu:26.04
         test ! -e "$CARGO_HOME"
         cargo build --frozen --release -p crawl4rs-cli --jobs 4
         install -m 0755 "$CARGO_TARGET_DIR/release/oxcrawl-worker" /out/oxcrawl-worker

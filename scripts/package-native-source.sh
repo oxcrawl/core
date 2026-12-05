@@ -25,7 +25,7 @@ git -C "$root" archive "$revision" -- \
     LICENSE THIRD_PARTY_NOTICES.md NATIVE_CRYPTO_LICENSES.txt SUPPLEMENTAL_DEPENDENCY_LICENSES.txt \
     .dockerignore Dockerfile Dockerfile.browser \
     scripts/crawl4ai_biglocal.py scripts/install-sccache.sh scripts/io-contract.json \
-    scripts/list-debian-packages.sh \
+    scripts/install-ubuntu-toolchain.sh scripts/install-ubuntu-chromium.sh scripts/list-ubuntu-packages.sh \
     docs/native-source.md |
     tar -xf - -C "$source"
 printf '%s\n' "$revision" > "$source/commit"

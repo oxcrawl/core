@@ -64,11 +64,15 @@ Worker and Browser images install the file under
 include the same file.
 [Mozilla Public License 2.0](https://www.mozilla.org/en-US/MPL/2.0/)
 
-## Debian runtime packages
+## Ubuntu runtime packages
 
-The Worker and Browser images include Debian software. In each image,
-`/usr/share/doc/oxcrawl-worker/debian-packages.tsv` records installed binary
-packages, their architectures and versions, the matching Debian source package
-and version, and the location of each package's copyright file. The copyright
-files are supplied by the Debian packages under `/usr/share/doc`.
-[Debian Policy Manual](https://www.debian.org/doc/debian-policy/ch-docs.html#copyright-information)
+The Worker and Browser images use Ubuntu 26.04. In each image,
+`/usr/share/doc/oxcrawl-worker/ubuntu-packages.tsv` records installed binary
+packages, architectures and versions, matching source package versions, and
+the locations of the original copyright files under `/usr/share/doc`.
+[Ubuntu package archive](https://archive.ubuntu.com/ubuntu/)
+
+The Browser image uses Chromium and Chromium Common built for Ubuntu 26.04
+by xtradeb. Its build verifies the exact package checksums. The corresponding
+source is published in the same archive.
+[xtradeb Chromium packages and source](https://ppa.launchpadcontent.net/xtradeb/apps/ubuntu/pool/main/c/chromium/)

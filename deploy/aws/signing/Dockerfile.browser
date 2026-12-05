@@ -1,5 +1,8 @@
-# Preserve the reviewed live Chromium/OS image. Only replace the worker binary.
-ARG WORKER_IMAGE=localhost/oxcrawl-signing-review:2026-11-13
+# Supply reviewed Ubuntu 26.04 Worker and Browser image digests.
+ARG WORKER_IMAGE
+ARG BROWSER_IMAGE
 FROM ${WORKER_IMAGE} AS worker
-FROM 723743794130.dkr.ecr.ap-northeast-1.amazonaws.com/crawl4rs-browser@sha256:6daaad4c88570c4588f2134127dede034a3bf4f4bbb6b70f90a99a26e6abaa20
+RUN . /etc/os-release && test "$ID:$VERSION_ID" = ubuntu:26.04
+FROM ${BROWSER_IMAGE}
+RUN . /etc/os-release && test "$ID:$VERSION_ID" = ubuntu:26.04
 COPY --from=worker /usr/local/bin/oxcrawl-worker /usr/local/bin/oxcrawl-worker

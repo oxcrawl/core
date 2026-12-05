@@ -3,13 +3,6 @@ name: Build native Core
 on:
   workflow_dispatch:
     inputs:
-      runtime_abi:
-        description: Debian release used to build the executable
-        type: choice
-        options:
-          - trixie
-          - bookworm
-        default: trixie
       incremental_trial:
         description: Compare an isolated incremental release build
         type: boolean
@@ -44,7 +37,6 @@ jobs:
       - name: Compile and package the shared Core executable
         shell: bash
         env:
-          RUNTIME_ABI: ${{ inputs.runtime_abi }}
           INCREMENTAL_TRIAL: ${{ inputs.incremental_trial }}
           RUST_CHANNEL: ${{ steps.contract.outputs.rust-channel }}
         run: |
@@ -54,21 +46,15 @@ jobs:
           bundle="$RUNNER_TEMP/core-native-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           mkdir -p "$bundle"
           trap 'podman image rm --no-prune "$builder" >/dev/null 2>&1 || true' EXIT
-          case "$RUNTIME_ABI" in trixie|bookworm) ;; *) exit 2 ;; esac
           dockerfile=Dockerfile
-          if [[ "$RUNTIME_ABI" == bookworm ]]; then
-            dockerfile="$RUNNER_TEMP/Dockerfile.core-bookworm"
-            sed 's/id=crawl4rs-/id=crawl4rs-bookworm-/g' Dockerfile > "$dockerfile"
-          fi
           if [[ "$INCREMENTAL_TRIAL" == true ]]; then
-            [[ "$RUNTIME_ABI" == trixie ]] || exit 2
             dockerfile="$RUNNER_TEMP/Dockerfile.core-incremental-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
             sed 's/cargo build --release/RUSTC_WRAPPER= CARGO_INCREMENTAL=1 cargo build --release/;s/id=crawl4rs-cargo-target,/id=crawl4rs-cargo-incremental-trial,/' Dockerfile > "$dockerfile"
             grep -Fq 'RUSTC_WRAPPER= CARGO_INCREMENTAL=1 cargo build --release' "$dockerfile"
             grep -Fq 'id=crawl4rs-cargo-incremental-trial,' "$dockerfile"
           fi
-          base_repository=docker.io/library/rust
-          base_image="$base_repository:$RUST_CHANNEL-$RUNTIME_ABI"
+          base_repository=docker.io/library/ubuntu
+          base_image="$base_repository:26.04"
           base_id=$(podman pull --policy missing --platform linux/amd64 --quiet "$base_image")
           base_details=$(podman image inspect --format '{{.Digest}} {{.Os}}/{{.Architecture}}' "$base_id")
           read -r base_digest base_platform <<< "$base_details"
@@ -83,7 +69,7 @@ jobs:
           cmp Cargo.lock "$bundle/Cargo.lock"
           cp LICENSE THIRD_PARTY_NOTICES.md NATIVE_CRYPTO_LICENSES.txt \
             SUPPLEMENTAL_DEPENDENCY_LICENSES.txt "$bundle/"
-          grep -Fx "builder_os: $RUNTIME_ABI" "$bundle/build-info.txt"
+          grep -Fx 'builder_os: resolute' "$bundle/build-info.txt"
           grep -Fx "release: $RUST_CHANNEL" "$bundle/build-info.txt"
           grep -Fx 'host: x86_64-unknown-linux-gnu' "$bundle/build-info.txt"
           printf 'base_image: %s\nbase_image_ref: %s\nbuilder_image_id: sha256:%s\nincremental_trial: %s\n' \
@@ -109,9 +95,9 @@ jobs:
           if-no-files-found: error
 
   publish:
-    if: github.event.repository.private == true && github.ref == 'refs/heads/main' && inputs.runtime_abi == 'trixie' && !inputs.incremental_trial
+    if: github.event.repository.private == true && github.ref == 'refs/heads/main' && !inputs.incremental_trial
     needs: build
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions:
       contents: read
@@ -164,10 +150,10 @@ jobs:
           printf 'digest=%s\nversion=%s\n' "$DIGEST" "$version" >> "$GITHUB_OUTPUT"
 
   stage:
-    if: github.event.repository.private == true && github.ref == 'refs/heads/main' && inputs.runtime_abi == 'trixie' && !inputs.incremental_trial
+    if: github.event.repository.private == true && github.ref == 'refs/heads/main' && !inputs.incremental_trial
     needs: publish
     environment: native-core-stage
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 4
     permissions:
       id-token: write

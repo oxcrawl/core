@@ -23,8 +23,9 @@ if [[ ! $rust_channel =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
   exit 1
 fi
 for dockerfile in Dockerfile Dockerfile.browser; do
-  if ! grep -Fxq "ARG CORE_BUILD_IMAGE=rust:$rust_channel-trixie" "$dockerfile"; then
-    printf '%s must default to the Rust %s Trixie build image.\n' "$dockerfile" "$rust_channel" >&2
+  if ! grep -Fxq 'ARG CORE_BUILD_IMAGE=ubuntu:26.04' "$dockerfile" \
+    || ! grep -Fxq 'FROM ${CORE_BUILD_IMAGE}' "$dockerfile"; then
+    printf '%s must default to Ubuntu 26.04 for its build and runtime stages.\n' "$dockerfile" >&2
     exit 1
   fi
 done

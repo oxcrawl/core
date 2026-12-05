@@ -186,11 +186,11 @@ and heading anchors without reaching out to external sites.
 **Verify native bundle** runs on GitHub-hosted Linux on pushes to `main`
 and when a pull request changes Core source or another release input. It can
 also run on demand. It packages the checked-out revision, then rebuilds the
-Worker in a Debian container with networking disabled
+Worker in an Ubuntu 26.04 container with networking disabled
 and an empty Cargo cache. The job checks the resulting executable's ABI,
 dependency inventory, and bundle checksums. It builds both runtime images
 from that executable, verifies its checksum inside each image, regenerates
-the Debian package inventory inside each image, and checks that Chromium
+the Ubuntu package inventory inside each image, and checks that Chromium
 reports its version in the Browser image. The test bundle stays on the runner.
 
 Private repositories also run rollout configuration tests in **Rust quality**
@@ -266,14 +266,16 @@ text fidelity.
 [Chinese LaTeX introduction](https://ctan.org/pkg/lshort-zh-cn)
 
 Review OS packages in the exact Worker and Browser images selected for
-release. Read `/usr/share/doc/oxcrawl-worker/debian-packages.tsv` in each image
-and use its source package and version columns to retrieve the exact Debian
+release. Read `/usr/share/doc/oxcrawl-worker/ubuntu-packages.tsv` in each image
+and use its source package and version columns to retrieve the exact Ubuntu
 source. With the corresponding `deb-src` indexes enabled, use
-`apt-get source SOURCE_PACKAGE=SOURCE_VERSION`. Use the Debian Snapshot
-archive for versions superseded on the active mirrors. Image builds check
+`apt-get source SOURCE_PACKAGE=SOURCE_VERSION`. Use Ubuntu Snapshot for
+versions superseded on the active mirrors. The Browser image records its
+Chromium package version from the xtradeb Resolute archive. Image builds check
 that every listed package has a readable copyright file at the recorded
-path. [Debian `dpkg-query` fields](https://manpages.debian.org/trixie/dpkg/dpkg-query.1.en.html) ·
-[Debian Snapshot](https://snapshot.debian.org/)
+path. [Ubuntu `dpkg-query` fields](https://manpages.ubuntu.com/manpages/resolute/en/man1/dpkg-query.1.html) ·
+[Ubuntu Snapshot](https://snapshot.ubuntu.com/) ·
+[xtradeb Chromium source index](https://ppa.launchpadcontent.net/xtradeb/apps/ubuntu/dists/resolute/main/source/)
 
 ## Preparing a public repository
 
