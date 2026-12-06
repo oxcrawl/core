@@ -5,10 +5,21 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    allow:
+      - dependency-type: direct
+      - dependency-type: indirect
     groups:
       rust-dependencies:
         patterns:
           - "*"
+
+  - package-ecosystem: cargo
+    directory: /third_party/pdftotext-rs
+    schedule:
+      interval: weekly
+    allow:
+      - dependency-type: direct
+      - dependency-type: indirect
 
   - package-ecosystem: github-actions
     directory: /
@@ -26,5 +37,45 @@ updates:
 
   - package-ecosystem: pip
     directory: /scripts
+    schedule:
+      interval: weekly
+
+  - package-ecosystem: terraform
+    directory: /deploy/aws
+    schedule:
+      interval: weekly
+
+  - package-ecosystem: terraform
+    directory: /deploy/aws/global-routing
+    schedule:
+      interval: weekly
+
+  - package-ecosystem: terraform
+    directory: /deploy/aws/peer-network
+    schedule:
+      interval: weekly
+
+  - package-ecosystem: terraform
+    directory: /deploy/aws/regional
+    schedule:
+      interval: weekly
+
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+
+  - package-ecosystem: docker
+    directory: /deploy/aws/security
+    schedule:
+      interval: weekly
+
+  - package-ecosystem: docker
+    directory: /deploy/aws/signing
+    schedule:
+      interval: weekly
+
+  - package-ecosystem: docker-compose
+    directory: /deploy/tikv
     schedule:
       interval: weekly
