@@ -124,7 +124,7 @@ jobs:
           digest=$(python3 scripts/native-bundle.py verify "$RUNNER_TEMP/core-native" "$GITHUB_SHA")
           printf 'digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
 
-      - uses: aws-actions/configure-aws-credentials@61cd5800c18cd650d23785df9484e8ff76655acf # v6
+      - uses: aws-actions/configure-aws-credentials@8d5ef864865e3413d35dfb24a39631c6d584c1b3 # v6
         with:
           role-to-assume: arn:aws:iam::723743794130:role/oxcrawl-core-native-publisher
           aws-region: ap-northeast-1
@@ -161,7 +161,7 @@ jobs:
       DIGEST: ${{ needs.publish.outputs.digest }}
       VERSION: ${{ needs.publish.outputs.version }}
     steps:
-      - uses: aws-actions/configure-aws-credentials@61cd5800c18cd650d23785df9484e8ff76655acf # v6
+      - uses: aws-actions/configure-aws-credentials@8d5ef864865e3413d35dfb24a39631c6d584c1b3 # v6
         with:
           role-to-assume: arn:aws:iam::723743794130:role/oxcrawl-core-native-stage
           aws-region: ap-northeast-1
