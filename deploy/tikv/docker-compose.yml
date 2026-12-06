@@ -43,7 +43,7 @@ services:
     volumes: [pd2:/data]
     networks: [data]
   tikv0:
-    image: pingcap/tikv:v8.5.0
+    image: pingcap/tikv:v8.5.8
     command:
       - --addr=0.0.0.0:20160
       - --advertise-addr=tikv0:20160
@@ -54,7 +54,7 @@ services:
     depends_on: [pd0, pd1, pd2]
     networks: [data]
   tikv1:
-    image: pingcap/tikv:v8.5.0
+    image: pingcap/tikv:v8.5.8
     command:
       - --addr=0.0.0.0:20160
       - --advertise-addr=tikv1:20160
@@ -65,7 +65,7 @@ services:
     depends_on: [pd0, pd1, pd2]
     networks: [data]
   tikv2:
-    image: pingcap/tikv:v8.5.0
+    image: pingcap/tikv:v8.5.8
     command:
       - --addr=0.0.0.0:20160
       - --advertise-addr=tikv2:20160
