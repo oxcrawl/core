@@ -72,7 +72,8 @@ flowchart TB
     SITE["Publisher sites"]
     KMS["AWS KMS"]
 
-    GW <-->|"Private HTTP for submit, read, and wait"| ADMIT
+    GW <-->|"Regional private HTTP"| ADMIT
+    GW <-.->|"Same-host Unix RPC via io_uring"| ADMIT
     ADMIT <-->|"Queue tasks and read state, results, and events"| TIKV
     ADMIT -->|"Read artifacts on demand"| S3
     FETCH <-->|"Claim, hand off transactionally, and publish"| TIKV
@@ -85,13 +86,13 @@ flowchart TB
     SIGN -->|"Ed25519"| KMS
     SIGN -->|"Audit signing authorization"| TIKV
     SIGN -->|"Archive before authorizing"| S3
-    ADMIT -.->|"Wake the relevant lane after submission"| FETCH
+    ADMIT -.->|"Queue wakeup or direct dispatch"| FETCH
     FETCH -.->|"Early Markdown and post-commit notification"| ADMIT
 ```
 
 New tasks enter through the Gateway's region. Existing tasks route to their home region by ID. Every region uses exactly 256 partitions and validates the protocol version.
 
-Dashed lines show the optional fast path for synchronous single-page requests. Early Markdown can arrive while durable publication proceeds. A commit notification triggers a read using the same task ID. Without a notification, Admit continues polling. Durable publication produces the final result. See the [architecture guide](docs/architecture.md).
+Dashed lines show optional paths. Same-host Gateway and Admit can use Unix RPC for supported single-page and event operations. Admit can wake Fetch after queueing a task or dispatch eligible work to a configured lane. Early Markdown can arrive while durable publication proceeds. A commit notification prompts Admit to read the same task ID, and polling covers requests without a notification. See the [architecture guide](docs/architecture.md).
 
 ## License
 
