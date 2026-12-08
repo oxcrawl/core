@@ -1,0 +1,16 @@
+# Google Rust Style Guide.
+# https://google.github.io/styleguide/rustguide.html
+#
+# Borrowing and naming rules apply to exported items, not only to private ones.
+avoid-breaking-exported-api = false
+
+# Tests may panic, print, and use dbg. Production code still follows the guide.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-dbg-in-tests = true
+allow-print-in-tests = true
+
+disallowed-methods = [
+  { path = "std::panic::catch_unwind", reason = "Google Rust style prohibits panic::catch_unwind. Document-parser isolation goes through crawl4rs_core::fault::isolate. The io_uring ingress thread may catch only to abort before destructors release kernel-visible memory." },
+  { path = "std::sync::PoisonError::into_inner", reason = "Google Rust style: do not continue after a poisoned mutex or rwlock. Use expect so the broken invariant stays visible." },
+]

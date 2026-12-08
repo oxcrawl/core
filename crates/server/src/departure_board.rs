@@ -88,14 +88,14 @@ impl DepartureBoard {
 
     /// The archive writer is the display consumer. Crawl tasks never call it.
     pub fn attach_archive(&self, jobs: Arc<dyn crawl4rs_control::JobStore>) {
-        *self.archive.lock().unwrap_or_else(|err| err.into_inner()) = Some(jobs);
+        *self.archive.lock().expect("departure board mutex poisoned") = Some(jobs);
     }
 
     async fn archive_batch(&self, batch: &[Arrival]) {
         let Some(jobs) = self
             .archive
             .lock()
-            .unwrap_or_else(|err| err.into_inner())
+            .expect("departure board mutex poisoned")
             .clone()
         else {
             return;
@@ -144,7 +144,7 @@ impl DepartureBoard {
         let mut stash = self
             .signatures
             .lock()
-            .unwrap_or_else(|err| err.into_inner());
+            .expect("departure board mutex poisoned");
         let now = unix_secs();
         stash.retain(|_, note| now.saturating_sub(note.at) < SIGNATURE_TTL_SECS);
         if stash.len() >= SIGNATURE_STASH && !stash.contains_key(item_id) {
@@ -170,7 +170,7 @@ impl DepartureBoard {
         let note = item_id.and_then(|id| {
             self.signatures
                 .lock()
-                .unwrap_or_else(|err| err.into_inner())
+                .expect("departure board mutex poisoned")
                 .remove(id)
         });
         let arrival = Arrival {
@@ -194,14 +194,14 @@ impl DepartureBoard {
     }
 
     fn push(&self, arrival: Arrival) {
-        let mut view = self.view.lock().unwrap_or_else(|err| err.into_inner());
+        let mut view = self.view.lock().expect("departure board mutex poisoned");
         view.rows.insert(0, arrival);
         view.rows.truncate(BOARD_ROWS);
         view.revision = view.revision.wrapping_add(1);
     }
 
     pub fn public_json(&self) -> Value {
-        let view = self.view.lock().unwrap_or_else(|err| err.into_inner());
+        let view = self.view.lock().expect("departure board mutex poisoned");
         json!({
             "profile": "oxcrawl-crawl-board-v1",
             "evidence": "successful_crawl_display",
@@ -217,7 +217,7 @@ impl DepartureBoard {
     }
 
     pub fn signed_json(&self) -> Value {
-        let view = self.view.lock().unwrap_or_else(|err| err.into_inner());
+        let view = self.view.lock().expect("departure board mutex poisoned");
         json!({
             "profile": "oxcrawl-crawl-board-v1",
             "evidence": "successful_crawl_display",

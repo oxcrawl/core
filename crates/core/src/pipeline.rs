@@ -507,7 +507,7 @@ impl Pipeline {
                             let url = prefix.final_url.clone();
                             let prefix_bytes = prefix.body.clone();
                             let (html, _) = decode_page(&prefix);
-                            let processed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(||processor.process(&page_with_text(&prefix,&html), &config))).ok()?;
+                            let processed = processor.process(&page_with_text(&prefix, &html), &config);
                             let markdown: String = processed.markdown.raw.chars().take(8000).collect();
                             let title: String = processed.metadata.get("title").cloned().unwrap_or_default().chars().take(1024).collect();
                             (!markdown.trim().is_empty()).then_some(PreviewCandidate {
@@ -1594,10 +1594,9 @@ impl Pipeline {
                         && !crate::model::projected_main_frame_has_content(&html);
                 let loading_content = matches!(upgrade, Some(BrowserUpgrade::LoadingContent))
                     && crate::model::still_loading_content(&html);
-                let processed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    if invalid_json {
-                        return crate::ProcessedPage::default();
-                    }
+                let processed = if invalid_json {
+                    crate::ProcessedPage::default()
+                } else {
                     let mut processed = process.process(&page_with_text(&page, &html), &cfg_cpu);
                     if let Some(summary) = video_summary {
                         let summary = process.process(&page_with_text(&page, &summary), &cfg_cpu);
@@ -1607,7 +1606,7 @@ impl Pipeline {
                         processed.fit_html = summary.fit_html;
                     }
                     processed
-                }));
+                };
                 (
                     html,
                     processed,
@@ -1623,29 +1622,6 @@ impl Pipeline {
             page.headers
                 .push(("x-crawl4rs-truncated".into(), "1".into()));
         }
-        let processed = match processed {
-            Ok(processed) => processed,
-            Err(_) => {
-                tracing::error!(
-                    stage = "parsing",
-                    reason = "parser_panicked",
-                    "HTML processing panicked"
-                );
-                let mut result = CrawlResult::failure(url, "html processing panicked");
-                result.fetch_us = fetch_us;
-                result.status_code = Some(page.status);
-                result.final_url = page.final_url.clone();
-                if decision.saving_mode == crate::SavingMode::Full {
-                    result.html = html;
-                }
-                result.response_headers = page.headers.clone();
-                if decision.saving_mode != crate::SavingMode::Full {
-                    result.error_message = "restricted document could not be processed".into();
-                    crate::restrict_result(&mut result, decision);
-                }
-                return result;
-            }
-        };
         if let Some(context) = &cfg.execution {
             context.report.lock().unwrap().parsing =
                 if invalid_json { "failed" } else { "succeeded" }.into();
@@ -2135,7 +2111,7 @@ impl HostPace {
     }
 
     fn cooldown(&self, host: &str) -> (Duration, bool) {
-        let mut guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        let mut guard = self.inner.lock().expect("host pace lock poisoned");
         let now = Instant::now();
         if guard
             .origins
@@ -2152,7 +2128,7 @@ impl HostPace {
     }
 
     pub(crate) fn same_origin_remaining(&self, origin: &str) -> Duration {
-        let guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        let guard = self.inner.lock().expect("host pace lock poisoned");
         let now = Instant::now();
         guard.origins.get(origin).map_or(Duration::ZERO, |pace| {
             pace.until.saturating_duration_since(now)
@@ -2178,7 +2154,7 @@ impl HostPace {
         if host.is_empty() {
             return Duration::ZERO;
         }
-        let mut guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        let mut guard = self.inner.lock().expect("host pace lock poisoned");
         let now = Instant::now();
         guard
             .update(host, now, |previous| {
@@ -2207,7 +2183,7 @@ impl HostPace {
         if host.is_empty() {
             return Duration::ZERO;
         }
-        let mut guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        let mut guard = self.inner.lock().expect("host pace lock poisoned");
         let now = Instant::now();
         guard
             .update(host, now, |previous| {
@@ -2232,7 +2208,7 @@ impl HostPace {
         if host.is_empty() {
             return;
         }
-        let mut guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        let mut guard = self.inner.lock().expect("host pace lock poisoned");
         let Some(pace) = guard.origins.get_mut(host) else {
             return;
         };

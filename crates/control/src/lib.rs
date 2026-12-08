@@ -55,48 +55,5 @@ pub use s3::S3Blob;
 pub use tikv::TikvStore;
 pub use webhook::{deliver, sign};
 
-use std::sync::Arc;
-
-pub struct Plane {
-    pub jobs: Arc<dyn JobStore>,
-    pub blobs: Arc<dyn BlobStore>,
-    pub frontier: Arc<dyn Frontier>,
-    /// Daily usage counters. Crawl rows and the frontier do not read this.
-    pub ledger: Arc<dyn UsageLedger>,
-}
-
-#[cfg(all(feature = "tikv", feature = "s3"))]
-impl Plane {
-    pub async fn open_regional(contract: ClusterContract) -> std::io::Result<Self> {
-        let pd = regional_setting("OXCRAWL_TIKV_PD", "CRAWL4RS_TIKV_PD")?;
-        let bucket = regional_setting("OXCRAWL_S3_BUCKET", "CRAWL4RS_S3_BUCKET")?;
-        let blobs = Arc::new(
-            S3Blob::from_regional_env(&bucket, &contract.region).map_err(std::io::Error::other)?,
-        );
-        let store = Arc::new(
-            TikvStore::connect_regional(&pd, contract)
-                .await
-                .map_err(std::io::Error::other)?,
-        );
-        Ok(Self {
-            jobs: store.clone(),
-            blobs,
-            frontier: store.clone(),
-            ledger: store,
-        })
-    }
-}
-
-#[cfg(all(feature = "tikv", feature = "s3"))]
-fn regional_setting(name: &str, legacy: &str) -> std::io::Result<String> {
-    std::env::var(name)
-        .or_else(|_| std::env::var(legacy))
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-        .ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("regional worker requires {name}"),
-            )
-        })
-}
+mod plane;
+pub use plane::Plane;

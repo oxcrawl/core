@@ -32,6 +32,14 @@ unsafe_op_in_unsafe_fn = "deny"
 [workspace.lints.clippy]
 missing_safety_doc = "deny"
 undocumented_unsafe_blocks = "deny"
+# Google Rust style: no catch_unwind, no poisoned-lock recovery. See clippy.toml.
+disallowed_methods = "deny"
+# Google Rust style: prefer a for loop over Iterator::for_each.
+needless_for_each = "deny"
+# Google Rust style: Option<&T> instead of &Option<T> on function inputs.
+ref_option = "deny"
+# Google Rust style: format!/write! instead of String addition.
+string_add = "deny"
 
 [workspace.lints.cargo]
 missing_lints_inheritance = "deny"

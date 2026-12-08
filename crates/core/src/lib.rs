@@ -12,6 +12,7 @@ mod config;
 mod content;
 mod cpu;
 mod error;
+mod fault;
 mod feed;
 mod model;
 mod pipeline;
