@@ -6,9 +6,9 @@ use bytes::Bytes;
 use crawl4rs_control::{CrawlEvent, CrawlHeader, StoredPage};
 use crawl4rs_core::{CrawlResult, CrawlerRunConfig, MAX_STORED_OBJECT_BYTES, PageDocument};
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
+use crawl4rs_async::hyper_exec::IslandExecutor;
 use hyper::body::{Body, Incoming};
 use hyper_util::client::legacy::Client;
-use hyper_util::rt::TokioExecutor;
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 
@@ -200,6 +200,7 @@ pub struct WorkerClient {
 
 impl WorkerClient {
     pub fn new(base: impl Into<String>, token: Option<String>) -> Self {
+        crawl4rs_async::island::initialize();
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let connector = hyper_rustls::HttpsConnectorBuilder::new()
             .with_webpki_roots()
@@ -210,7 +211,8 @@ impl WorkerClient {
             base: base.into().trim_end_matches('/').to_string(),
             token,
             source_policy: None,
-            client: Client::builder(TokioExecutor::new()).build(connector),
+            // IslandExecutor keeps Hyper connection tasks on the excluded Tokio island.
+            client: Client::builder(IslandExecutor).build(connector),
         }
     }
 
@@ -376,46 +378,44 @@ impl WorkerClient {
     }
 
     pub async fn cancel(&self, id: &str) -> Result<bool, String> {
-        let response = self
-            .send(
-                http::Method::POST,
-                &format!("/internal/crawls/{id}/cancel"),
-                None,
-            )
-            .await?;
-        if response.status() == http::StatusCode::NOT_FOUND {
-            return Ok(false);
-        }
-        if response.status().is_success() {
-            return Ok(true);
-        }
-        Err(text_of(response).await)
+        let this = self.clone();
+        let path = format!("/internal/crawls/{id}/cancel");
+        crawl4rs_async::island::spawn(async move {
+            let response = this.send(http::Method::POST, &path, None).await?;
+            if response.status() == http::StatusCode::NOT_FOUND {
+                return Ok(false);
+            }
+            if response.status().is_success() {
+                return Ok(true);
+            }
+            Err(text_of(response).await)
+        })
+        .await
     }
 
     pub async fn artifact(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
-        let response = self
-            .send(
-                http::Method::GET,
-                &format!("/internal/artifacts/{key}"),
-                None,
-            )
-            .await?;
-        if response.status() == http::StatusCode::NOT_FOUND {
-            return Ok(None);
-        }
-        if !response.status().is_success() {
-            return Err(text_of(response).await);
-        }
-        let bytes = limited_body(response.into_body(), MAX_STORED_OBJECT_BYTES)
-            .await
-            .map_err(|error| {
-                if error.is::<LengthLimitError>() {
-                    "worker artifact exceeds 64 MiB limit".into()
-                } else {
-                    error.to_string()
-                }
-            })?;
-        Ok(Some(bytes.into()))
+        let this = self.clone();
+        let path = format!("/internal/artifacts/{key}");
+        crawl4rs_async::island::spawn(async move {
+            let response = this.send(http::Method::GET, &path, None).await?;
+            if response.status() == http::StatusCode::NOT_FOUND {
+                return Ok(None);
+            }
+            if !response.status().is_success() {
+                return Err(text_of(response).await);
+            }
+            let bytes = limited_body(response.into_body(), MAX_STORED_OBJECT_BYTES)
+                .await
+                .map_err(|error| {
+                    if error.is::<LengthLimitError>() {
+                        "worker artifact exceeds 64 MiB limit".into()
+                    } else {
+                        error.to_string()
+                    }
+                })?;
+            Ok(Some(bytes.into()))
+        })
+        .await
     }
 
     pub async fn run(
@@ -432,15 +432,19 @@ impl WorkerClient {
         urls: Vec<String>,
         config: CrawlerRunConfig,
     ) -> Result<Incoming, String> {
-        let payload =
-            serde_json::to_vec(&RunRequest { urls, config }).map_err(|err| err.to_string())?;
-        let response = self
-            .send(http::Method::POST, "/internal/legacy/stream", Some(payload))
-            .await?;
-        if !response.status().is_success() {
-            return Err(text_of(response).await);
-        }
-        Ok(response.into_body())
+        let this = self.clone();
+        crawl4rs_async::island::spawn(async move {
+            let payload =
+                serde_json::to_vec(&RunRequest { urls, config }).map_err(|err| err.to_string())?;
+            let response = this
+                .send(http::Method::POST, "/internal/legacy/stream", Some(payload))
+                .await?;
+            if !response.status().is_success() {
+                return Err(text_of(response).await);
+            }
+            Ok(response.into_body())
+        })
+        .await
     }
 
     pub async fn legacy_submit(
@@ -509,16 +513,21 @@ impl WorkerClient {
         &self,
         path: &str,
     ) -> Result<Option<T>, String> {
-        let response = self.send(http::Method::GET, path, None).await?;
-        if response.status() == http::StatusCode::NOT_FOUND {
-            return Ok(None);
-        }
-        if !response.status().is_success() {
-            return Err(text_of(response).await);
-        }
-        decode(response.into_body(), json_response_limit(path))
-            .await
-            .map(Some)
+        let this = self.clone();
+        let path = path.to_string();
+        crawl4rs_async::island::spawn(async move {
+            let response = this.send(http::Method::GET, &path, None).await?;
+            if response.status() == http::StatusCode::NOT_FOUND {
+                return Ok(None);
+            }
+            if !response.status().is_success() {
+                return Err(text_of(response).await);
+            }
+            decode(response.into_body(), json_response_limit(&path))
+                .await
+                .map(Some)
+        })
+        .await
     }
 
     async fn read_json<T: DeserializeOwned + Send + 'static>(
@@ -527,13 +536,20 @@ impl WorkerClient {
         path: &str,
         body: Option<Vec<u8>>,
     ) -> Result<T, String> {
-        let response = self.send(method, path, body).await?;
-        if !response.status().is_success() {
-            return Err(text_of(response).await);
-        }
-        decode(response.into_body(), json_response_limit(path)).await
+        let this = self.clone();
+        let path = path.to_string();
+        crawl4rs_async::island::spawn(async move {
+            let response = this.send(method, &path, body).await?;
+            if !response.status().is_success() {
+                return Err(text_of(response).await);
+            }
+            decode(response.into_body(), json_response_limit(&path)).await
+        })
+        .await
     }
 
+    /// Issue one Hyper request. Call only from island-spawned helpers so
+    /// nested Tokio timers/IO stay on the excluded-client runtime.
     async fn send(
         &self,
         method: http::Method,

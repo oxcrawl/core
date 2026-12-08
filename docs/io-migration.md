@@ -15,19 +15,30 @@ migration scope; do not fork those libraries solely to replace their I/O.
 Keep timeouts, bounded concurrency/retries, cancellation, authentication and
 regional ownership enforcement around those clients.
 
+Process orchestration uses **compio** (`crawl4rs-async`). Owned payload I/O
+stays on the custom **io_uring** reactors. Excluded transports are scheduled on
+bounded **Tokio islands** (`crawl4rs_async::island::spawn` / `initialize`) so
+compio does not host their upstream drivers: TiKV connect, S3 construction and
+object I/O, Redis robots-cache commands, CDP/browser pool work, and
+wire/webhook Hyper clients.
+
 ## Approved dependency integrations
 
 `scripts/io-contract.json` schema 2 records the `core_owned_io` scope, owned
 transport gaps, external services, and each excluded library with a reason.
 The current integrations are:
 
-- `tikv-client`: TiKV/PD gRPC transport.
-- `object_store`: S3 HTTP and credential handling, including library-internal I/O.
-- `hyper-rustls` / `hyper-util`: library-managed internal RPC and webhook HTTP.
-- `tokio-tungstenite`: library-managed CDP WebSocket transport.
+- `tikv-client`: TiKV/PD gRPC transport (island-spawned connect).
+- `object_store`: S3 HTTP and credential handling, including library-internal I/O
+  (island-entered construction; island-spawned get/put/list/delete).
+- `hyper-rustls` / `hyper-util`: library-managed internal RPC and webhook HTTP
+  (island-spawned request helpers / deliver).
+- `tokio-tungstenite`: library-managed CDP WebSocket transport (island-spawned
+  browser pool/session work).
 - `tracing-subscriber`: the library's logging internals.
 - `redis`: upstream connection and command transport for the optional shared
-  robots cache. Its existing call sites and bounds are recorded in the contract.
+  robots cache (island-spawned I/O). Its existing call sites and bounds are
+  recorded in the contract.
 
 The source guard excludes only the six exact, count-limited client integration
 findings recorded in the contract. It does not exempt whole files, crates, or
