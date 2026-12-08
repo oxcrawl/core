@@ -23,6 +23,7 @@ required-features = ["tikv"]
 [dependencies]
 async-trait = { workspace = true }
 bytes = { workspace = true }
+crawl4rs-async = { workspace = true }
 crawl4rs-core = { workspace = true }
 crawl4rs-fetch-uring = { workspace = true, optional = true }
 futures-util = { workspace = true }

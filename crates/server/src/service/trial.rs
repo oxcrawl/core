@@ -10,8 +10,8 @@ use crawl4rs_core::{
 };
 use serde_json::json;
 use subtle::ConstantTimeEq;
-use tokio::sync::{Semaphore, oneshot};
-use tokio::time::Instant as TokioInstant;
+use crawl4rs_async::sync::{Semaphore, oneshot};
+use crawl4rs_async::Instant as TokioInstant;
 use uuid::Uuid;
 
 use super::{CrawlService, WorkerRole};
@@ -48,7 +48,7 @@ impl TrialPeers {
             return 0;
         };
         let budget = Duration::from_millis(40);
-        let deadline = tokio::time::Instant::now() + budget;
+        let deadline = crawl4rs_async::Instant::now() + budget;
         let requests = self.addresses.iter().map(|address| async move {
             let mut request = crawl4rs_core::FetchRequest {
                 url: format!("http://{address}{path}"),
@@ -70,7 +70,7 @@ impl TrialPeers {
                 .as_ref()
                 .is_err_and(|error| error.retry_class() == crawl4rs_core::RetryClass::Transient)
             {
-                request.timeout = deadline.saturating_duration_since(tokio::time::Instant::now());
+                request.timeout = deadline.saturating_duration_since(crawl4rs_async::Instant::now());
                 if !request.timeout.is_zero() {
                     tracing::info!("retrying provisional relay after transient transport failure");
                     return self.transport.fetch(request).await;
@@ -79,7 +79,7 @@ impl TrialPeers {
             first
         });
         let Ok(responses) =
-            tokio::time::timeout_at(deadline, futures_util::future::join_all(requests)).await
+            crawl4rs_async::timeout_at(deadline, futures_util::future::join_all(requests)).await
         else {
             tracing::info!(outcome = "timeout", "trial peer notification");
             return 0;
@@ -374,7 +374,7 @@ impl CrawlService {
             return false;
         };
         let crawler = self.crawler.clone();
-        tokio::spawn(async move {
+        crawl4rs_async::spawn_detached(async move {
             let _permit = permit;
             let started = Instant::now();
             let probe = async {
@@ -391,7 +391,7 @@ impl CrawlService {
                     .await
             };
             let completed = matches!(
-                tokio::time::timeout(
+                crawl4rs_async::timeout(
                     Duration::from_secs(12),
                     crawl4rs_core::with_page_probe(Some((origin, probe_id.to_string())), probe)
                 )

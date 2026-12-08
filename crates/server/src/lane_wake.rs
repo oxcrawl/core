@@ -2,13 +2,13 @@
 
 use crawl4rs_control::Frontier;
 use std::time::Duration;
-use tokio::sync::Notify;
+use crawl4rs_async::sync::Notify;
 
 pub(crate) const EPOCH_CHECK: Duration = Duration::from_millis(250);
 
 pub(crate) async fn probe_lane_epoch(frontier: &dyn Frontier, lane: &str) -> Option<u64> {
     // A stalled advisory read should leave time for claims and queue scans.
-    tokio::time::timeout(EPOCH_CHECK, frontier.wake_epoch(lane))
+    crawl4rs_async::timeout(EPOCH_CHECK, frontier.wake_epoch(lane))
         .await
         .ok()?
         .ok()
@@ -22,8 +22,8 @@ pub(crate) async fn wait_for_lane_work(
     idle: Duration,
 ) -> Option<u64> {
     let mut probes =
-        tokio::time::interval_at(tokio::time::Instant::now() + EPOCH_CHECK, EPOCH_CHECK);
-    probes.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        crawl4rs_async::interval_at(crawl4rs_async::Instant::now() + EPOCH_CHECK, EPOCH_CHECK);
+    probes.set_missed_tick_behavior(crawl4rs_async::MissedTickBehavior::Skip);
     let changed_epoch = async {
         loop {
             probes.tick().await;
@@ -35,9 +35,9 @@ pub(crate) async fn wait_for_lane_work(
         }
     };
     // Bound the idle wait even if an epoch lookup stalls.
-    tokio::select! {
+    crawl4rs_async::select! {
         _ = notification.notified() => None,
-        _ = tokio::time::sleep(idle) => None,
+        _ = crawl4rs_async::sleep(idle) => None,
         epoch = changed_epoch => Some(epoch),
     }
 }

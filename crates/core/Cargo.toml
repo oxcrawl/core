@@ -10,6 +10,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+crawl4rs-async = { workspace = true }
 libc = { workspace = true }
 cms = { version = "0.3.0-rc.2", default-features = false }
 der = { version = "0.8", features = ["alloc", "derive"] }

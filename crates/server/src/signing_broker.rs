@@ -12,7 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 use subtle::ConstantTimeEq;
-use tokio::{sync::Mutex, task::JoinSet};
+use crawl4rs_async::{sync::Mutex, JoinSet};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -286,7 +286,7 @@ impl Broker {
             blobs: self.blobs.clone(),
             item,
             board: None,
-            page_billing: tokio::sync::OnceCell::new(),
+            page_billing: crawl4rs_async::sync::OnceCell::new(),
         };
         let signing = async {
             let signatures = tokio::try_join!(sign_crawl, sign_bot);
@@ -439,14 +439,14 @@ pub async fn serve_signing_broker(bind: SocketAddr) -> io::Result<()> {
     });
     let mut ingress = RingHttpIngress::start(bind)?;
     let cleanup_jobs = broker.jobs.clone();
-    let cleanup = tokio::spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_secs(1));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let cleanup = crawl4rs_async::spawn(async move {
+        let mut tick = crawl4rs_async::interval(Duration::from_secs(1));
+        tick.set_missed_tick_behavior(crawl4rs_async::MissedTickBehavior::Skip);
         loop {
             tick.tick().await;
             let operation = cleanup_jobs.prune_expired_request_signatures();
             if !matches!(
-                tokio::time::timeout(Duration::from_secs(5), operation).await,
+                crawl4rs_async::timeout(Duration::from_secs(5), operation).await,
                 Ok(Ok(()))
             ) {
                 tracing::warn!("expired signing identity cleanup will retry");
@@ -454,19 +454,20 @@ pub async fn serve_signing_broker(bind: SocketAddr) -> io::Result<()> {
         }
     });
     let mut handlers = JoinSet::new();
-    let mut termination =
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    let interrupt = tokio::signal::ctrl_c();
-    tokio::pin!(interrupt);
+    let termination = crawl4rs_async::signal::unix::signal(
+        crawl4rs_async::signal::unix::SignalKind::terminate(),
+    );
+    let interrupt = crawl4rs_async::signal::ctrl_c();
+    crawl4rs_async::pin!(interrupt, termination);
     loop {
-        tokio::select! {
+        crawl4rs_async::select! {
             _ = &mut interrupt => break,
-            _ = termination.recv() => break,
+            _ = &mut termination => break,
             Some(_) = handlers.join_next(), if !handlers.is_empty() => {},
             Some(RingHttpRequest { wire, reply }) = ingress.requests.recv(), if handlers.len() < 8 => {
                 let broker = broker.clone();
                 handlers.spawn(async move {
-                    let result = tokio::time::timeout(Duration::from_secs(8), broker.handle(wire)).await;
+                    let result = crawl4rs_async::timeout(Duration::from_secs(8), broker.handle(wire)).await;
                     let wire = match result {
                         Ok(Ok(body)) => response(200, &body),
                         Ok(Err(status)) => response(status, b"request rejected"),
@@ -487,12 +488,8 @@ pub async fn serve_signing_broker(bind: SocketAddr) -> io::Result<()> {
     ingress.requests.close();
     // Finite request deadlines drain work; dropping a caller never frees ring-visible memory.
     while handlers.join_next().await.is_some() {}
-    cleanup.abort();
-    if let Err(error) = cleanup.await
-        && !error.is_cancelled()
-    {
-        tracing::warn!(%error, "signing identity cleanup task stopped");
-    }
+    // Compio cancels on JoinHandle drop; there is no abort().
+    drop(cleanup);
     ingress.shutdown().await;
     drop(broker);
     Arc::try_unwrap(engine)

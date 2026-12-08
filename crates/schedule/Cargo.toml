@@ -12,6 +12,7 @@ workspace = true
 [dependencies]
 aho-corasick = { workspace = true }
 async-trait = { workspace = true }
+crawl4rs-async = { workspace = true }
 crawl4rs-core = { workspace = true }
 crawl4rs-simd = { workspace = true }
 flate2 = { workspace = true }

@@ -17,6 +17,7 @@ base64 = { workspace = true }
 url = { workspace = true }
 async-trait = { workspace = true }
 bytes = { workspace = true }
+crawl4rs-async = { workspace = true }
 crawl4rs-core = { workspace = true }
 crawl4rs-extract = { workspace = true }
 crawl4rs-fetch-browser = { workspace = true }

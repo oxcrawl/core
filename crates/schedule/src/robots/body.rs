@@ -1,4 +1,5 @@
 use async_trait::async_trait;
+use crawl4rs_async::sync::Mutex;
 use crawl4rs_core::{
     ContentSignals, CrawlError, FetchRequest, Fetcher, RetryClass, RobotsAccess, RobotsPolicy,
     access_restriction_reason, origin, redirect_location,
@@ -8,7 +9,6 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::sync::Mutex;
 use url::Url;
 
 const ROBOTS_VERIFICATION_BUDGET: Duration = Duration::from_secs(10);
@@ -520,7 +520,7 @@ impl RobotsCache {
         let fetched = async {
             let mut url = format!("{key}/robots.txt");
             let mut approval_expires_at = u64::MAX;
-            let deadline = tokio::time::Instant::now() + ROBOTS_VERIFICATION_BUDGET;
+            let deadline = Instant::now() + ROBOTS_VERIFICATION_BUDGET;
             let mut retried = false;
             loop {
                 stage = "publisher_admission";
@@ -539,7 +539,7 @@ impl RobotsCache {
                     })?;
                     *slot = (*slot).max(next);
                 }
-                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
                     return Err(robots_deadline_error(stage, retry_cause.as_deref()));
                 }
@@ -561,7 +561,7 @@ impl RobotsCache {
                 // A slow first exchange should leave time for the existing
                 // transient retry. Both attempts still require a policy slot.
                 let response = if !retried && remaining > FIRST_FETCH_BUDGET {
-                    match tokio::time::timeout(FIRST_FETCH_BUDGET, self.fetcher.fetch(request))
+                    match crawl4rs_async::timeout(FIRST_FETCH_BUDGET, self.fetcher.fetch(request))
                         .await
                     {
                         Ok(result) => result,
@@ -644,7 +644,7 @@ impl RobotsCache {
                 "robots redirect limit exceeded".into(),
             ))
         };
-        let fetched = tokio::time::timeout(ROBOTS_VERIFICATION_BUDGET, fetched)
+        let fetched = crawl4rs_async::timeout(ROBOTS_VERIFICATION_BUDGET, fetched)
             .await
             .unwrap_or_else(|_| Err(robots_deadline_error(stage, retry_cause.as_deref())));
         probe.complete(fetched.is_ok());

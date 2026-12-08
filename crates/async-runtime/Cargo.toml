@@ -1,0 +1,36 @@
+[package]
+name = "crawl4rs-async"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Process orchestration facade: compio runtime with Tokio sync and excluded-client islands"
+
+[lints]
+workspace = true
+
+[features]
+default = ["compio-runtime"]
+# Process orchestration on compio (Iggy-style). Owned payload I/O stays on fetch-uring.
+compio-runtime = ["dep:compio"]
+# Test-only / fixture path that keeps a process-wide Tokio runtime.
+tokio-runtime = []
+
+[dependencies]
+compio = { workspace = true, optional = true }
+futures-util = { workspace = true }
+hyper = { workspace = true }
+libc = { workspace = true }
+tokio = { workspace = true, features = [
+    "rt",
+    "rt-multi-thread",
+    "sync",
+    "time",
+    "macros",
+    "signal",
+    "io-util",
+] }
+
+[dev-dependencies]
+compio = { workspace = true }

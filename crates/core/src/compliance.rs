@@ -9,7 +9,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::OwnedMutexGuard;
+use crawl4rs_async::sync::OwnedMutexGuard;
 use url::Url;
 
 mod tdm_document;
@@ -689,7 +689,7 @@ impl CrawlNetworkPolicy {
                     origin,
                     min_spacing,
                     self.lease.clone(),
-                    tokio::time::Instant::now() + self.config.remaining_timeout(),
+                    crawl4rs_async::Instant::now() + self.config.remaining_timeout(),
                 )
                 .await?;
         }
@@ -714,7 +714,7 @@ impl CrawlNetworkPolicy {
                 phase.complete(true);
                 return Ok(());
             }
-            tokio::time::sleep(wait).await;
+            crawl4rs_async::sleep(wait).await;
         }
     }
 }

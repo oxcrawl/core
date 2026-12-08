@@ -1,4 +1,5 @@
 use aho_corasick::AhoCorasick;
+use crawl4rs_async::sync::mpsc::Sender;
 use crawl4rs_core::{
     CrawlResult, CrawlerRunConfig, DeepCrawlConfig, DeepStrategy, FailureCode, Link, PathFilter,
     Pipeline,
@@ -8,7 +9,6 @@ use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::mpsc::Sender;
 use url::Url;
 
 const FRONTIER_CAPACITY: usize = 4096;
@@ -124,7 +124,7 @@ pub async fn deep_crawl(
     let Some(cancellation) = tx.clone() else {
         return deep_crawl_inner(pipeline, start, cfg, None).await;
     };
-    tokio::select! {
+    crawl4rs_async::select! {
         biased;
         _ = cancellation.closed() => Vec::new(),
         results = deep_crawl_inner(pipeline, start, cfg, tx) => results,
@@ -178,7 +178,7 @@ async fn deep_crawl_inner(
             output = Some(slot);
         }
         if completed > 0 && deep.delay_ms > 0 {
-            tokio::time::sleep(Duration::from_millis(deep.delay_ms)).await;
+            crawl4rs_async::sleep(Duration::from_millis(deep.delay_ms)).await;
         }
         let mut result = pipeline.arun(&item.url, &cfg).await;
         result.depth = item.depth;

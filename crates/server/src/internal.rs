@@ -152,7 +152,7 @@ async fn no_store_internal(request: Request<Body>, next: Next) -> Response {
 pub async fn serve(
     addr: &str,
     state: WorkerState,
-    shutdown: tokio::sync::watch::Receiver<bool>,
+    shutdown: crawl4rs_async::sync::watch::Receiver<bool>,
 ) -> std::io::Result<()> {
     let ingress = open_http_ingress(addr)?;
     if let Some(path) = std::env::var_os("OXCRAWL_ADMIT_RPC_SOCKET") {
@@ -189,7 +189,7 @@ impl FromRef<Arc<CrawlService>> for CrawlServiceState {
 pub async fn serve_health(
     addr: &str,
     service: Arc<CrawlService>,
-    shutdown: tokio::sync::watch::Receiver<bool>,
+    shutdown: crawl4rs_async::sync::watch::Receiver<bool>,
 ) -> std::io::Result<()> {
     serve_ingress(
         open_http_ingress(addr)?,
@@ -208,7 +208,7 @@ pub async fn probe_worker_ingress(
 
     let ingress = open_http_ingress("127.0.0.1:0")?;
     let address = ingress.local_addr();
-    let (stop, shutdown) = tokio::sync::watch::channel(false);
+    let (stop, shutdown) = crawl4rs_async::sync::watch::channel(false);
     let app = Router::new().route("/health", get(health));
     let run = serve_ingress(ingress, app, shutdown, Duration::from_secs(2));
     let request = async {
@@ -251,15 +251,18 @@ fn open_http_ingress(addr: &str) -> std::io::Result<RingStreamIngress> {
 async fn serve_ingress(
     mut ingress: RingStreamIngress,
     app: Router,
-    mut shutdown: tokio::sync::watch::Receiver<bool>,
+    mut shutdown: crawl4rs_async::sync::watch::Receiver<bool>,
     drain_time: Duration,
 ) -> std::io::Result<()> {
+    use crawl4rs_async::hyper_exec::serve_on_island;
     use hyper_util::{
         rt::{TokioExecutor, TokioIo, TokioTimer},
         server::conn::auto::Builder,
         service::TowerToHyperService,
     };
 
+    // Accept stays on the ring; Hyper's Tokio Io/timer/executor run on the island.
+    crawl4rs_async::island::initialize();
     let mut builder = Builder::new(TokioExecutor::new());
     builder
         .http1()
@@ -267,9 +270,9 @@ async fn serve_ingress(
         .header_read_timeout(Duration::from_secs(10));
     builder.http2().max_concurrent_streams(64);
     let builder = Arc::new(builder);
-    let mut connections = tokio::task::JoinSet::new();
+    let mut connections = crawl4rs_async::JoinSet::new();
     while !*shutdown.borrow() {
-        tokio::select! {
+        crawl4rs_async::select! {
             biased;
             _ = shutdown.changed() => break,
             Some(result) = connections.join_next(), if !connections.is_empty() => {
@@ -283,33 +286,37 @@ async fn serve_ingress(
                 let service = TowerToHyperService::new(app.clone());
                 let mut signal = shutdown.clone();
                 connections.spawn(async move {
-                    let connection = builder.serve_connection_with_upgrades(TokioIo::new(io), service);
-                    tokio::pin!(connection);
-                    let result = tokio::select! {
-                        biased;
-                        _ = &mut closed => return,
-                        _ = async {
-                            if !*signal.borrow() {
-                                let _ = signal.changed().await;
+                    serve_on_island(async move {
+                        let connection =
+                            builder.serve_connection_with_upgrades(TokioIo::new(io), service);
+                        tokio::pin!(connection);
+                        let result = tokio::select! {
+                            biased;
+                            _ = &mut closed => return,
+                            _ = async {
+                                if !*signal.borrow() {
+                                    let _ = signal.changed().await;
+                                }
+                            } => {
+                                connection.as_mut().graceful_shutdown();
+                                tokio::select! {
+                                    result = &mut connection => result,
+                                    _ = &mut closed => return,
+                                }
                             }
-                        } => {
-                            connection.as_mut().graceful_shutdown();
-                            tokio::select! {
-                                result = &mut connection => result,
-                                _ = &mut closed => return,
-                            }
+                            result = &mut connection => result,
+                        };
+                        if let Err(error) = result {
+                            tracing::trace!(%error, "Worker HTTP connection closed with an error");
                         }
-                        result = &mut connection => result,
-                    };
-                    if let Err(error) = result {
-                        tracing::trace!(%error, "Worker HTTP connection closed with an error");
-                    }
+                    })
+                    .await;
                 });
             }
         }
     }
     ingress.stop_accepting();
-    match tokio::time::timeout(drain_time, async {
+    match crawl4rs_async::timeout(drain_time, async {
         while connections.join_next().await.is_some() {}
         ingress.join().await
     })
@@ -608,9 +615,9 @@ async fn public_signing_origins(
     State(state): State<CrawlServiceState>,
     Query(query): Query<PublicOriginsQuery>,
 ) -> Response {
-    static SLOTS: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    static SLOTS: std::sync::OnceLock<crawl4rs_async::sync::Semaphore> = std::sync::OnceLock::new();
     let Ok(_permit) = SLOTS
-        .get_or_init(|| tokio::sync::Semaphore::new(16))
+        .get_or_init(|| crawl4rs_async::sync::Semaphore::new(16))
         .try_acquire()
     else {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
@@ -655,10 +662,10 @@ async fn public_signing_records(
     Query(query): Query<BoardQuery>,
 ) -> Response {
     if matches!(query.archive.as_str(), "1" | "true") {
-        static ARCHIVE_SLOTS: std::sync::OnceLock<tokio::sync::Semaphore> =
+        static ARCHIVE_SLOTS: std::sync::OnceLock<crawl4rs_async::sync::Semaphore> =
             std::sync::OnceLock::new();
         let Ok(_archive) = ARCHIVE_SLOTS
-            .get_or_init(|| tokio::sync::Semaphore::new(8))
+            .get_or_init(|| crawl4rs_async::sync::Semaphore::new(8))
             .try_acquire()
         else {
             return StatusCode::TOO_MANY_REQUESTS.into_response();
@@ -696,9 +703,9 @@ async fn public_signing_records(
             Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
         };
     }
-    static SLOTS: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    static SLOTS: std::sync::OnceLock<crawl4rs_async::sync::Semaphore> = std::sync::OnceLock::new();
     let Ok(_permit) = SLOTS
-        .get_or_init(|| tokio::sync::Semaphore::new(16))
+        .get_or_init(|| crawl4rs_async::sync::Semaphore::new(16))
         .try_acquire()
     else {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
@@ -713,7 +720,7 @@ async fn departure_board(service: &CrawlService, signed: bool) -> Response {
         "public, max-age=1"
     };
     if service.frontier.is_distributed() {
-        let shared = tokio::time::timeout(
+        let shared = crawl4rs_async::timeout(
             Duration::from_secs(2),
             service.jobs.recent_departure_board(signed),
         )
@@ -730,7 +737,7 @@ async fn departure_board(service: &CrawlService, signed: bool) -> Response {
             _ if signed => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
             _ => {}
         }
-        let archive = tokio::time::timeout(
+        let archive = crawl4rs_async::timeout(
             Duration::from_secs(2),
             service.jobs.public_recent_archive("", "", 32),
         )
@@ -763,9 +770,9 @@ async fn fetch_signing_board(
 }
 
 async fn signing_board(State(state): State<Arc<WorkerState>>) -> Response {
-    static SLOTS: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    static SLOTS: std::sync::OnceLock<crawl4rs_async::sync::Semaphore> = std::sync::OnceLock::new();
     let Ok(_permit) = SLOTS
-        .get_or_init(|| tokio::sync::Semaphore::new(8))
+        .get_or_init(|| crawl4rs_async::sync::Semaphore::new(8))
         .try_acquire()
     else {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
@@ -785,14 +792,14 @@ async fn search_request_audits(
     State(state): State<Arc<WorkerState>>,
     Json(query): Json<AuditSearch>,
 ) -> Response {
-    static SLOTS: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    static SLOTS: std::sync::OnceLock<crawl4rs_async::sync::Semaphore> = std::sync::OnceLock::new();
     let Ok(_permit) = SLOTS
-        .get_or_init(|| tokio::sync::Semaphore::new(4))
+        .get_or_init(|| crawl4rs_async::sync::Semaphore::new(4))
         .try_acquire()
     else {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     };
-    match tokio::time::timeout(
+    match crawl4rs_async::timeout(
         Duration::from_secs(10),
         state
             .service
@@ -823,14 +830,14 @@ async fn public_signing_lookup(
     {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    static SLOTS: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    static SLOTS: std::sync::OnceLock<crawl4rs_async::sync::Semaphore> = std::sync::OnceLock::new();
     let Ok(_permit) = SLOTS
-        .get_or_init(|| tokio::sync::Semaphore::new(8))
+        .get_or_init(|| crawl4rs_async::sync::Semaphore::new(8))
         .try_acquire()
     else {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     };
-    let result = match tokio::time::timeout(
+    let result = match crawl4rs_async::timeout(
         Duration::from_secs(2),
         state.0.jobs.public_signing_record(&query.digest),
     )
@@ -852,14 +859,14 @@ async fn public_signing_proof(
     Path(id): Path<String>,
     Query(query): Query<PublicProofQuery>,
 ) -> Response {
-    static SLOTS: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    static SLOTS: std::sync::OnceLock<crawl4rs_async::sync::Semaphore> = std::sync::OnceLock::new();
     let Ok(_permit) = SLOTS
-        .get_or_init(|| tokio::sync::Semaphore::new(16))
+        .get_or_init(|| crawl4rs_async::sync::Semaphore::new(16))
         .try_acquire()
     else {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     };
-    match tokio::time::timeout(
+    match crawl4rs_async::timeout(
         Duration::from_secs(5),
         state.0.public_request_proof(&id, query.created),
     )
@@ -897,7 +904,7 @@ async fn control_ready(service: &CrawlService) -> StatusCode {
         }
         Ok::<(), crawl4rs_control::ControlError>(())
     };
-    match tokio::time::timeout(Duration::from_secs(2), check).await {
+    match crawl4rs_async::timeout(Duration::from_secs(2), check).await {
         Ok(Ok(())) => StatusCode::OK,
         Ok(Err(err)) => {
             tracing::warn!(%err, "control plane readiness check failed");
@@ -1190,10 +1197,10 @@ mod readiness_tests {
         let partitions = store.claim("projection-fixture", "http").await.unwrap();
         let partition = partition_of("93.184.215.14");
         assert!(partitions.contains(&partition));
-        tokio::time::timeout(Duration::from_secs(6), async {
+        crawl4rs_async::timeout(Duration::from_secs(6), async {
             while service.header(&crawl_id).await.unwrap().unwrap().status == "running" {
                 if !service.drain_once(&[partition], "http").await {
-                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    crawl4rs_async::sleep(Duration::from_millis(100)).await;
                 }
             }
         })
@@ -1243,7 +1250,7 @@ mod readiness_tests {
             .as_u64()
             .unwrap();
         let seq = approved["seq"].as_i64().unwrap();
-        tokio::time::sleep(Duration::from_millis(
+        crawl4rs_async::sleep(Duration::from_millis(
             (expiry * 1000).saturating_sub(unix_ms()),
         ))
         .await;
@@ -1255,16 +1262,16 @@ mod readiness_tests {
         let approved = stored.iter().find(|page| page.seq == seq).unwrap();
         assert_eq!(approved.body["extracted"], json!({"count": 15}));
 
-        let (stop_cleanup, shutdown) = tokio::sync::watch::channel(false);
-        let cleanup = tokio::spawn(async move { service.expire_projections(shutdown).await });
-        let sweep = tokio::time::timeout(Duration::from_secs(5), async {
+        let (stop_cleanup, shutdown) = crawl4rs_async::sync::watch::channel(false);
+        let cleanup = crawl4rs_async::spawn(async move { service.expire_projections(shutdown).await });
+        let sweep = crawl4rs_async::timeout(Duration::from_secs(5), async {
             loop {
                 let stored = store.list_pages_for_purge(&crawl_id, 0, 3).await.unwrap();
                 let approved = stored.iter().find(|page| page.seq == seq).unwrap();
                 if approved.body.get("extracted").is_none() {
                     break;
                 }
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                crawl4rs_async::sleep(Duration::from_millis(50)).await;
             }
         })
         .await;
@@ -1390,7 +1397,7 @@ mod readiness_tests {
                     "POST {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n{headers}Content-Type: application/json\r\nContent-Length: 1\r\n\r\n{{"
                 ).as_bytes()).await.unwrap();
                 let mut response = String::new();
-                tokio::time::timeout(Duration::from_secs(2), stream.read_to_string(&mut response))
+                crawl4rs_async::timeout(Duration::from_secs(2), stream.read_to_string(&mut response))
                     .await
                     .unwrap()
                     .unwrap();
@@ -1505,7 +1512,7 @@ mod readiness_tests {
                 body.len(),
             ).as_bytes()).await.unwrap();
             let mut response = String::new();
-            tokio::time::timeout(Duration::from_secs(2), stream.read_to_string(&mut response))
+            crawl4rs_async::timeout(Duration::from_secs(2), stream.read_to_string(&mut response))
                 .await
                 .unwrap()
                 .unwrap();
@@ -1580,7 +1587,7 @@ mod readiness_tests {
                     "POST {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nx-internal-token: test-token\r\nContent-Type: application/json\r\nContent-Length: 1\r\n\r\n{{"
                 ).as_bytes()).await.unwrap();
                 let mut response = String::new();
-                tokio::time::timeout(Duration::from_secs(2), stream.read_to_string(&mut response))
+                crawl4rs_async::timeout(Duration::from_secs(2), stream.read_to_string(&mut response))
                     .await
                     .unwrap()
                     .unwrap();
@@ -1801,10 +1808,10 @@ mod readiness_tests {
                 wait_ms: Some(5_000),
             }),
         );
-        tokio::pin!(waiting);
+        crawl4rs_async::pin!(waiting);
         assert!(futures_util::poll!(&mut waiting).is_pending());
-        let grace = tokio::time::sleep(Duration::from_millis(2100));
-        tokio::select! {
+        let grace = crawl4rs_async::sleep(Duration::from_millis(2100));
+        crawl4rs_async::select! {
             _ = grace => {}
             _ = &mut waiting => panic!("the direct waiter expired before its deadline"),
         }
@@ -1851,19 +1858,19 @@ mod readiness_tests {
         drain: Duration,
     ) -> (
         std::net::SocketAddr,
-        tokio::sync::watch::Sender<bool>,
-        tokio::task::JoinHandle<std::io::Result<()>>,
+        crawl4rs_async::sync::watch::Sender<bool>,
+        crawl4rs_async::JoinHandle<std::io::Result<()>>,
     ) {
         let ingress = RingStreamIngress::start("127.0.0.1:0".parse().unwrap())
             .expect("mandatory Fetch ingress ring capabilities");
         let address = ingress.local_addr();
-        let (stop, signal) = tokio::sync::watch::channel(false);
-        let server = tokio::spawn(serve_ingress(ingress, app, signal, drain));
+        let (stop, signal) = crawl4rs_async::sync::watch::channel(false);
+        let server = crawl4rs_async::spawn(serve_ingress(ingress, app, signal, drain));
         (address, stop, server)
     }
 
-    async fn finish_http_fixture(server: tokio::task::JoinHandle<std::io::Result<()>>) {
-        tokio::time::timeout(Duration::from_secs(3), server)
+    async fn finish_http_fixture(server: crawl4rs_async::JoinHandle<std::io::Result<()>>) {
+        crawl4rs_async::timeout(Duration::from_secs(3), server)
             .await
             .expect("Fetch ingress and its ring thread must exit")
             .unwrap()
@@ -1922,10 +1929,10 @@ mod readiness_tests {
                 None,
             )
         };
-        let (stop_worker, shutdown) = tokio::sync::watch::channel(false);
+        let (stop_worker, shutdown) = crawl4rs_async::sync::watch::channel(false);
         struct FixturePolicy {
             origin: String,
-            slot: Arc<tokio::sync::Mutex<std::time::Instant>>,
+            slot: Arc<crawl4rs_async::sync::Mutex<std::time::Instant>>,
         }
         #[async_trait]
         impl crawl4rs_core::NetworkPolicy for FixturePolicy {
@@ -1957,7 +1964,7 @@ mod readiness_tests {
                 request.network_policy = Some(crawl4rs_core::SharedNetworkPolicy(Arc::new(
                     FixturePolicy {
                         origin: request.url.clone(),
-                        slot: Arc::new(tokio::sync::Mutex::new(std::time::Instant::now())),
+                        slot: Arc::new(crawl4rs_async::sync::Mutex::new(std::time::Instant::now())),
                     },
                 )));
                 request.origin_budget = None;
@@ -1982,7 +1989,7 @@ mod readiness_tests {
             let fixture = Router::new().route("/", get(|| async {
                 axum::response::Html("<!doctype html><html><body><main><h1>Chromium fixture</h1><p id='rendered'></p></main><script>document.querySelector('#rendered').textContent = 'Chromium rendered the direct page and committed the visible article.';</script></body></html>")
             }));
-            let http = tokio::spawn(async move { axum::serve(listener, fixture).await.unwrap() });
+            let http = crawl4rs_async::spawn(async move { axum::serve(listener, fixture).await.unwrap() });
             pipeline.browser = Arc::new(FixtureBrowser {
                 inner: chromium.pipeline().browser.clone(),
                 address,
@@ -2023,7 +2030,7 @@ mod readiness_tests {
         .unwrap();
 
         // The direct worker becomes available when the fetch process activates.
-        let drain = tokio::spawn(worker.drain_frontier("direct-fixture".into(), shutdown));
+        let drain = crawl4rs_async::spawn(worker.drain_frontier("direct-fixture".into(), shutdown));
         tokio::task::yield_now().await;
         let tenant = uuid::Uuid::new_v4().to_string();
         let url = "https://1.1.1.1/direct-fixture";
@@ -2152,8 +2159,8 @@ mod readiness_tests {
         drain.await.unwrap();
         finish_http_fixture(ingress).await;
         if let Some((_chromium, http)) = browser_fixture {
-            http.abort();
-            let _ = http.await;
+            // Compio cancels on JoinHandle drop; there is no abort().
+            drop(http);
         }
         drop(admit);
         drop(transport);
@@ -2182,13 +2189,13 @@ mod readiness_tests {
             .await
             .unwrap();
         // Let the ring observe one fragment before writing the next.
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        crawl4rs_async::sleep(Duration::from_millis(20)).await;
         client.write_all(b"st: fixture\r\n\r\n").await.unwrap();
         let mut first = Vec::new();
         let expected = br#"{"status":"ok"}"#;
         while !first.ends_with(expected) {
             let mut chunk = [0u8; 256];
-            let n = tokio::time::timeout(Duration::from_secs(2), client.read(&mut chunk))
+            let n = crawl4rs_async::timeout(Duration::from_secs(2), client.read(&mut chunk))
                 .await
                 .unwrap()
                 .unwrap();
@@ -2201,7 +2208,7 @@ mod readiness_tests {
             .await
             .unwrap();
         let mut second = String::new();
-        tokio::time::timeout(Duration::from_secs(2), client.read_to_string(&mut second))
+        crawl4rs_async::timeout(Duration::from_secs(2), client.read_to_string(&mut second))
             .await
             .unwrap()
             .unwrap();
@@ -2219,7 +2226,7 @@ mod readiness_tests {
         let mut admitted = Vec::new();
         for _ in 0..STREAM_INGRESS_CONNECTIONS {
             let socket = TcpStream::connect(address).await.unwrap();
-            let stream = tokio::time::timeout(Duration::from_secs(2), ingress.accept())
+            let stream = crawl4rs_async::timeout(Duration::from_secs(2), ingress.accept())
                 .await
                 .unwrap()
                 .unwrap();
@@ -2227,7 +2234,7 @@ mod readiness_tests {
         }
         let extra = TcpStream::connect(address).await.unwrap();
         assert!(
-            tokio::time::timeout(Duration::from_millis(80), ingress.accept())
+            crawl4rs_async::timeout(Duration::from_millis(80), ingress.accept())
                 .await
                 .is_err()
         );
@@ -2235,24 +2242,24 @@ mod readiness_tests {
         drop(socket);
         let mut byte = [0u8; 1];
         assert_eq!(
-            tokio::time::timeout(Duration::from_secs(2), io.read(&mut byte))
+            crawl4rs_async::timeout(Duration::from_secs(2), io.read(&mut byte))
                 .await
                 .unwrap()
                 .unwrap(),
             0
         );
         drop(io);
-        tokio::time::timeout(Duration::from_secs(2), closed)
+        crawl4rs_async::timeout(Duration::from_secs(2), closed)
             .await
             .unwrap()
             .unwrap_err();
-        let replacement = tokio::time::timeout(Duration::from_secs(2), ingress.accept())
+        let replacement = crawl4rs_async::timeout(Duration::from_secs(2), ingress.accept())
             .await
             .unwrap()
             .unwrap();
         ingress.stop_accepting();
         ingress.cancel();
-        tokio::time::timeout(Duration::from_secs(2), ingress.join())
+        crawl4rs_async::timeout(Duration::from_secs(2), ingress.join())
             .await
             .unwrap()
             .unwrap();
@@ -2261,7 +2268,7 @@ mod readiness_tests {
 
     #[tokio::test]
     async fn fetch_ingress_drains_and_cancels_at_deadline() {
-        use tokio::sync::Notify;
+        use crawl4rs_async::sync::Notify;
 
         for complete in [true, false] {
             let entered = Arc::new(Notify::new());
@@ -2299,7 +2306,7 @@ mod readiness_tests {
                 .write_all(b"GET /delayed HTTP/1.1\r\nHost: fixture\r\n\r\n")
                 .await
                 .unwrap();
-            tokio::time::timeout(Duration::from_secs(2), entered.notified())
+            crawl4rs_async::timeout(Duration::from_secs(2), entered.notified())
                 .await
                 .unwrap();
             stop.send(true).unwrap();
@@ -2307,7 +2314,7 @@ mod readiness_tests {
                 release.notify_one();
             }
             let mut response = String::new();
-            tokio::time::timeout(Duration::from_secs(3), client.read_to_string(&mut response))
+            crawl4rs_async::timeout(Duration::from_secs(3), client.read_to_string(&mut response))
                 .await
                 .unwrap()
                 .unwrap();
@@ -2317,7 +2324,7 @@ mod readiness_tests {
                 assert!(response.is_empty());
             }
             finish_http_fixture(server).await;
-            tokio::time::timeout(Duration::from_secs(1), cancelled.notified())
+            crawl4rs_async::timeout(Duration::from_secs(1), cancelled.notified())
                 .await
                 .unwrap();
         }
@@ -2343,14 +2350,14 @@ mod readiness_tests {
             .await
             .unwrap();
         let mut first = [0u8; 12];
-        tokio::time::timeout(Duration::from_secs(2), reader.read_exact(&mut first))
+        crawl4rs_async::timeout(Duration::from_secs(2), reader.read_exact(&mut first))
             .await
             .unwrap()
             .unwrap();
         assert_eq!(&first, b"HTTP/1.1 200");
         // The client abandons a streaming response with unread data.
         drop(reader);
-        let health = tokio::time::timeout(Duration::from_secs(2), request(address, "/health"))
+        let health = crawl4rs_async::timeout(Duration::from_secs(2), request(address, "/health"))
             .await
             .unwrap();
         assert!(health.starts_with("HTTP/1.1 200"));
@@ -2359,7 +2366,7 @@ mod readiness_tests {
         slow.write_all(b"GET /large HTTP/1.1\r\nHost: fixture\r\n\r\n")
             .await
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(2), slow.read_exact(&mut first))
+        crawl4rs_async::timeout(Duration::from_secs(2), slow.read_exact(&mut first))
             .await
             .unwrap()
             .unwrap();
@@ -2766,7 +2773,7 @@ async fn list_pages(
     Query(query): Query<PageQuery>,
 ) -> Response {
     // Each admitted response can retain up to 64 MiB of encoded JSON.
-    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+    static SLOTS: crawl4rs_async::sync::Semaphore = crawl4rs_async::sync::Semaphore::const_new(4);
 
     // Accept the regional maximum plus the gateway's pagination lookahead.
     if query.limit > crate::service::MAX_CRAWL_PAGES as i64 + 1 {
@@ -2860,7 +2867,7 @@ async fn wait_single_page(
     if !trial_token_matches(&state, &headers) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(32);
+    static SLOTS: crawl4rs_async::sync::Semaphore = crawl4rs_async::sync::Semaphore::const_new(32);
     let Ok(_permit) = SLOTS.try_acquire() else {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     };
@@ -2896,7 +2903,7 @@ async fn events(
     Path(id): Path<String>,
     Query(query): Query<AfterQuery>,
 ) -> Response {
-    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+    static SLOTS: crawl4rs_async::sync::Semaphore = crawl4rs_async::sync::Semaphore::const_new(4);
     let Ok(permit) = SLOTS.try_acquire() else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -2917,7 +2924,7 @@ async fn events(
         };
         terminal = header.status != "running";
         if !terminal {
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            crawl4rs_async::sleep(Duration::from_millis(100)).await;
         }
         // Observe terminal state before the final read so the completion event
         // cannot be missed if another replica committed it between reads.
@@ -3059,7 +3066,7 @@ async fn legacy_stream(
         Ok(id) => id,
         Err(err) => return (StatusCode::BAD_REQUEST, err).into_response(),
     };
-    let deadline = tokio::time::Instant::now() + LEGACY_WAIT;
+    let deadline = crawl4rs_async::Instant::now() + LEGACY_WAIT;
     let stream = unfold(
         Some((
             state.service.clone(),
@@ -3077,7 +3084,7 @@ async fn legacy_stream(
                         Some((service, id, after, pending)),
                     ));
                 }
-                let page = tokio::time::timeout_at(deadline, async {
+                let page = crawl4rs_async::timeout_at(deadline, async {
                     loop {
                         if let Some(page) =
                             service.legacy_next(&id, after, LEGACY_OUTPUT_BYTES).await?
@@ -3091,7 +3098,7 @@ async fn legacy_stream(
                         {
                             return service.legacy_next(&id, after, LEGACY_OUTPUT_BYTES).await;
                         }
-                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        crawl4rs_async::sleep(Duration::from_millis(100)).await;
                     }
                 })
                 .await;
@@ -3264,11 +3271,11 @@ async fn preview_crawl(
 const LEGACY_WAIT: Duration = Duration::from_secs(300);
 
 async fn legacy_results(service: &CrawlService, id: &str) -> Result<Vec<CrawlResult>, String> {
-    tokio::time::timeout(LEGACY_WAIT, async {
+    crawl4rs_async::timeout(LEGACY_WAIT, async {
         loop {
             let header = service.header(id).await?.ok_or("missing regional job")?;
             match header.status.as_str() {
-                "running" => tokio::time::sleep(Duration::from_millis(100)).await,
+                "running" => crawl4rs_async::sleep(Duration::from_millis(100)).await,
                 "done" => {
                     let (_, results) = service
                         .legacy_job(id)
@@ -3409,14 +3416,14 @@ async fn publisher_command(
     State(state): State<Arc<WorkerState>>,
     Json(command): Json<crawl4rs_control::PublisherCommand>,
 ) -> Response {
-    static SLOTS: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    static SLOTS: std::sync::OnceLock<crawl4rs_async::sync::Semaphore> = std::sync::OnceLock::new();
     let Ok(_permit) = SLOTS
-        .get_or_init(|| tokio::sync::Semaphore::new(4))
+        .get_or_init(|| crawl4rs_async::sync::Semaphore::new(4))
         .try_acquire()
     else {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     };
-    match tokio::time::timeout(
+    match crawl4rs_async::timeout(
         Duration::from_secs(15),
         state.service.jobs.publisher_ledger(command),
     )
@@ -3444,9 +3451,9 @@ async fn public_signing_directory(
     if headers.get("host").and_then(|s| s.to_str().ok()) != Some(authority) {
         return StatusCode::MISDIRECTED_REQUEST.into_response();
     }
-    static SLOTS: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    static SLOTS: std::sync::OnceLock<crawl4rs_async::sync::Semaphore> = std::sync::OnceLock::new();
     let Ok(_permit) = SLOTS
-        .get_or_init(|| tokio::sync::Semaphore::new(2))
+        .get_or_init(|| crawl4rs_async::sync::Semaphore::new(2))
         .try_acquire()
     else {
         return StatusCode::TOO_MANY_REQUESTS.into_response();

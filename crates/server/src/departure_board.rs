@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::sync::mpsc;
+use crawl4rs_async::sync::mpsc;
 
 const BOARD_ROWS: usize = 32;
 const QUEUE_CAPACITY: usize = 1024;
@@ -62,27 +62,26 @@ impl DepartureBoard {
             }),
             archive: Mutex::new(None),
         });
-        if tokio::runtime::Handle::try_current().is_ok() {
-            let consumer = Arc::downgrade(&board);
-            tokio::spawn(async move {
-                while let Some(arrival) = rx.recv().await {
-                    let Some(consumer) = consumer.upgrade() else {
-                        break;
-                    };
-                    let mut batch = vec![arrival];
-                    while batch.len() < ARCHIVE_BATCH {
-                        match rx.try_recv() {
-                            Ok(more) => batch.push(more),
-                            Err(_) => break,
-                        }
+        let consumer = Arc::downgrade(&board);
+        // Compio cancels on JoinHandle drop; detach the display consumer.
+        crawl4rs_async::spawn_detached(async move {
+            while let Some(arrival) = rx.recv().await {
+                let Some(consumer) = consumer.upgrade() else {
+                    break;
+                };
+                let mut batch = vec![arrival];
+                while batch.len() < ARCHIVE_BATCH {
+                    match rx.try_recv() {
+                        Ok(more) => batch.push(more),
+                        Err(_) => break,
                     }
-                    for arrival in &batch {
-                        consumer.push(arrival.clone());
-                    }
-                    consumer.archive_batch(&batch).await;
                 }
-            });
-        }
+                for arrival in &batch {
+                    consumer.push(arrival.clone());
+                }
+                consumer.archive_batch(&batch).await;
+            }
+        });
         board
     }
 

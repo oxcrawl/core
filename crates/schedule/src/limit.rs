@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use crawl4rs_core::HostLimiter;
 use std::collections::HashMap;
 use std::time::Duration;
-use tokio::{sync::Mutex, time::Instant};
+use crawl4rs_async::{Instant, sync::Mutex};
 use xxhash_rust::xxh3::xxh3_64;
 
 const SHARDS: usize = 32;
@@ -118,7 +118,7 @@ impl TokenLimiter {
             let Some(wait) = wait else {
                 return;
             };
-            tokio::time::sleep(wait).await;
+            crawl4rs_async::sleep(wait).await;
         }
     }
 }

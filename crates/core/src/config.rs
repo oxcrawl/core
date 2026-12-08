@@ -726,7 +726,7 @@ where
 #[serde(default)]
 pub struct CrawlerRunConfig {
     #[serde(skip)]
-    pub body_prefix: Option<tokio::sync::mpsc::Sender<crate::BodyPrefix>>,
+    pub body_prefix: Option<crawl4rs_async::sync::mpsc::Sender<crate::BodyPrefix>>,
 
     /// Emit bounded provisional text for an explicitly requested page stream.
     #[serde(default)]
@@ -1288,7 +1288,7 @@ impl CrawlerRunConfig {
 /// One HTTP round trip. Redirect following lives above the ring.
 #[derive(Clone)]
 pub struct FetchRequest {
-    pub body_prefix: Option<tokio::sync::mpsc::Sender<crate::BodyPrefix>>,
+    pub body_prefix: Option<crawl4rs_async::sync::mpsc::Sender<crate::BodyPrefix>>,
     /// Internal regional wire admission, never accepted from request JSON.
     pub origin_budget: Option<crate::SharedOriginBudget>,
     pub origin_spacing: Duration,

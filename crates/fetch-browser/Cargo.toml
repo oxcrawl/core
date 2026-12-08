@@ -12,6 +12,7 @@ workspace = true
 [dependencies]
 async-trait = { workspace = true }
 base64 = { workspace = true }
+crawl4rs-async = { workspace = true }
 crawl4rs-core = { workspace = true }
 crawl4rs-fetch-uring = { workspace = true }
 futures-util = { workspace = true }

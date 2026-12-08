@@ -13,12 +13,12 @@ const A: u16 = 1;
 const AAAA: u16 = 28;
 type LookupResult = Result<Vec<IpAddr>, (io::ErrorKind, String)>;
 type Cached = Option<(Instant, LookupResult)>;
-type Cell = Arc<tokio::sync::Mutex<Cached>>;
+type Cell = Arc<crawl4rs_async::sync::Mutex<Cached>>;
 struct Authority {
     transport: Arc<crate::dns_ring::Resolver>,
     cache: Mutex<HashMap<String, (Instant, Cell)>>,
-    admission: tokio::sync::Semaphore,
-    waiters: tokio::sync::Semaphore,
+    admission: crawl4rs_async::sync::Semaphore,
+    waiters: crawl4rs_async::sync::Semaphore,
 }
 static AUTHORITY: OnceLock<Arc<Authority>> = OnceLock::new();
 static START: Mutex<()> = Mutex::new(());
@@ -29,8 +29,8 @@ pub(crate) fn initialize() -> std::io::Result<()> {
         let authority = Arc::new(Authority {
             transport: crate::dns_ring::Resolver::start()?,
             cache: Mutex::new(HashMap::new()),
-            admission: tokio::sync::Semaphore::new(64),
-            waiters: tokio::sync::Semaphore::new(256),
+            admission: crawl4rs_async::sync::Semaphore::new(64),
+            waiters: crawl4rs_async::sync::Semaphore::new(256),
         });
         let _ = AUTHORITY.set(authority.clone());
         crawl4rs_core::install_name_resolver(authority);
@@ -99,7 +99,7 @@ impl crawl4rs_core::NameResolver for Authority {
             }
             let entry = cache
                 .entry(key.clone())
-                .or_insert_with(|| (Instant::now(), Arc::new(tokio::sync::Mutex::new(None))));
+                .or_insert_with(|| (Instant::now(), Arc::new(crawl4rs_async::sync::Mutex::new(None))));
             entry.0 = Instant::now();
             entry.1.clone()
         };
@@ -114,7 +114,7 @@ impl crawl4rs_core::NameResolver for Authority {
             .waiters
             .try_acquire()
             .map_err(|_| dns_failure(io::Error::other("DNS cache wait admission full")))?;
-        let mut cached = tokio::time::timeout(
+        let mut cached = crawl4rs_async::timeout(
             deadline.saturating_duration_since(Instant::now()),
             cell.lock(),
         )
@@ -285,7 +285,7 @@ mod tests {
 
     #[tokio::test]
     async fn cached_answers_do_not_require_ring_or_cache_wait_admission() {
-        let cell = Arc::new(tokio::sync::Mutex::new(Some((
+        let cell = Arc::new(crawl4rs_async::sync::Mutex::new(Some((
             Instant::now() + Duration::from_secs(60),
             Ok(vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]),
         ))));
@@ -295,8 +295,8 @@ mod tests {
                 "fixture.test".into(),
                 (Instant::now(), cell.clone()),
             )])),
-            admission: tokio::sync::Semaphore::new(0),
-            waiters: tokio::sync::Semaphore::new(0),
+            admission: crawl4rs_async::sync::Semaphore::new(0),
+            waiters: crawl4rs_async::sync::Semaphore::new(0),
         };
         assert_eq!(
             authority.resolve("fixture.test", 443).await.unwrap().len(),
@@ -325,15 +325,15 @@ mod tests {
 
     #[tokio::test]
     async fn coalesced_waiters_are_bounded_and_reuse_one_completed_answer() {
-        let cell = Arc::new(tokio::sync::Mutex::new(None));
+        let cell = Arc::new(crawl4rs_async::sync::Mutex::new(None));
         let authority = Authority {
             transport: crate::dns_ring::Resolver::start().unwrap(),
             cache: Mutex::new(HashMap::from([(
                 "fixture.test".into(),
                 (Instant::now(), cell.clone()),
             )])),
-            admission: tokio::sync::Semaphore::new(0),
-            waiters: tokio::sync::Semaphore::new(2),
+            admission: crawl4rs_async::sync::Semaphore::new(0),
+            waiters: crawl4rs_async::sync::Semaphore::new(2),
         };
         let mut held = cell.lock().await;
         let calls = async {

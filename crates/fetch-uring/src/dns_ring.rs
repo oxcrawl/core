@@ -8,13 +8,13 @@ use std::{
     sync::{Arc, Mutex, mpsc},
     time::{Duration, Instant},
 };
-use tokio::sync::{Semaphore, oneshot};
+use crawl4rs_async::sync::{Semaphore, oneshot};
 
 struct Job {
     host: String,
     deadline: Instant,
     reply: oneshot::Sender<io::Result<(Vec<IpAddr>, u32)>>,
-    _permit: tokio::sync::OwnedSemaphorePermit,
+    _permit: crawl4rs_async::sync::OwnedSemaphorePermit,
 }
 pub(crate) struct Resolver {
     sender: mpsc::SyncSender<Job>,
@@ -146,7 +146,7 @@ impl Resolver {
             .map_err(|_| io::Error::other("DNS queue unavailable"))?;
         // The job retains its admission permit and any kernel-visible buffers
         // after the caller stops waiting. A queued job with no reader is skipped.
-        tokio::time::timeout_at(deadline.into(), rx)
+        crawl4rs_async::timeout_at(deadline, rx)
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "DNS deadline"))?
             .map_err(io::Error::other)?

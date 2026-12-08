@@ -2,7 +2,7 @@
 
 use super::{BoundedOutput, CrawlService, StoredPage, page_bodies, response_bytes};
 use axum::body::Bytes;
-use tokio::sync::SemaphorePermit;
+use crawl4rs_async::sync::SemaphorePermit;
 
 pub(super) const PAGE_LIST_TOO_LARGE: &str =
     "page list exceeds its response size limit. Retry with a smaller limit.";

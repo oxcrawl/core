@@ -15,10 +15,8 @@ use std::{
     thread,
     time::Duration,
 };
-use tokio::{
-    io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf},
-    sync::{mpsc, oneshot},
-};
+use crawl4rs_async::sync::{mpsc, oneshot};
+use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
 
 pub const STREAM_INGRESS_CONNECTIONS: usize = 64;
 use STREAM_INGRESS_CONNECTIONS as CONNECTIONS;

@@ -6,12 +6,11 @@ use crawl4rs_wire::{AdmitRequest, EventPoll, PageRequest, PageResponse};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{io, path::Path, sync::Arc, time::Duration};
 use subtle::ConstantTimeEq;
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt, WriteHalf},
+use crawl4rs_async::{
+    JoinSet, sleep, timeout,
     sync::{Semaphore, watch},
-    task::JoinSet,
-    time::{sleep, timeout},
 };
+use tokio::io::{AsyncReadExt, AsyncWriteExt, WriteHalf};
 
 const MAGIC: [u8; 4] = *b"OXRP";
 const REQUEST_MAX: usize = 256 * 1024;
@@ -62,7 +61,7 @@ pub(crate) async fn serve(
     let mut tasks = JoinSet::new();
     let reads = Arc::new(Semaphore::new(8));
     while !*shutdown.borrow() {
-        tokio::select! {
+        crawl4rs_async::select! {
             biased;
             _ = shutdown.changed() => break,
             _ = tasks.join_next(), if !tasks.is_empty() => {},
@@ -109,7 +108,7 @@ async fn handle(
     })
     .await??;
     let mut unexpected = [0];
-    tokio::select! {
+    crawl4rs_async::select! {
         _ = connection.closed => Ok(()),
         _ = reader.read(&mut unexpected) => Ok(()),
         result = dispatch(&state, &reads, op, body, &mut writer) => result,
@@ -369,7 +368,7 @@ async fn dispatch(
 async fn subscribe(state: &WorkerState, writer: &mut Writer, body: Subscribe) -> io::Result<()> {
     let mut after = body.after.max(0);
     // Finite subscriptions allow a blue/green client to resume at its last cursor.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    let deadline = crawl4rs_async::Instant::now() + Duration::from_secs(60);
     loop {
         let terminal = match state.service.header(&body.id).await {
             Ok(Some(header)) => header.status != "running",
@@ -405,7 +404,7 @@ async fn subscribe(state: &WorkerState, writer: &mut Writer, body: Subscribe) ->
             )
             .await;
         } else {
-            if tokio::time::Instant::now() >= deadline {
+            if crawl4rs_async::Instant::now() >= deadline {
                 return frame(writer, 3, ()).await;
             }
             sleep(Duration::from_millis(250)).await;

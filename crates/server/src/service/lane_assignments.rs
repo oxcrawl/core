@@ -4,8 +4,8 @@ use crawl4rs_control::{CLAIM_REFRESH_MS, ControlError, Frontier, FrontierPull, L
 use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
-use tokio::sync::watch;
-use tokio::time::{Instant, sleep_until, timeout, timeout_at};
+use crawl4rs_async::sync::watch;
+use crawl4rs_async::{Instant, sleep_until, timeout, timeout_at};
 
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(1);
 const PULL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
@@ -124,19 +124,19 @@ impl LaneAssignments {
                 .pull_claimed(replica, &partitions, lane, limit)
                 .await
         };
-        tokio::pin!(pull);
+        crawl4rs_async::pin!(pull);
         // Poll once before allowing shutdown to wait on this pull.
         if let Poll::Ready(batch) = futures_util::poll!(&mut pull) {
             return LanePull::Completed(batch);
         }
         loop {
-            tokio::select! {
+            crawl4rs_async::select! {
                 biased;
                 _ = shutdown.wait_for(|stopped| *stopped) => break,
                 batch = &mut pull => return LanePull::Completed(batch),
                 _ = sleep_until(self.deadline()) => {}
             }
-            tokio::select! {
+            crawl4rs_async::select! {
                 biased;
                 _ = shutdown.wait_for(|stopped| *stopped) => break,
                 () = self.refresh(frontier, replica, lane) => {}
