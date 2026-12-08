@@ -70,7 +70,7 @@ pub(crate) fn from_env(transport: Arc<UringEngine>) -> io::Result<Option<Arc<dyn
         || endpoint.query().is_some()
         || endpoint.path() != "/v1/sign"
         || identity.scheme() != "https"
-        || identity.origin().ascii_serialization() + "/" != values[3]
+        || format!("{}/", identity.origin().ascii_serialization()) != values[3]
         || !safe(&values[2])
         || !safe(&values[3])
         || !(43..=4096).contains(&values[1].len())

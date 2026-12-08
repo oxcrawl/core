@@ -429,10 +429,7 @@ impl CrawlService {
     }
 
     pub(crate) fn trial_fetch_token_matches(&self, presented: &str) -> bool {
-        let token = self
-            .board_token
-            .read()
-            .unwrap_or_else(|err| err.into_inner());
+        let token = self.board_token.read().expect("board token lock poisoned");
         self.role != WorkerRole::All
             && token.as_deref().is_some_and(|token| {
                 !token.is_empty() && bool::from(token.as_bytes().ct_eq(presented.as_bytes()))

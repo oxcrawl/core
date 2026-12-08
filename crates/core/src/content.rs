@@ -828,26 +828,22 @@ fn extract_pdf_text(bytes: &[u8], limit: usize) -> Result<String, String> {
         pdftotext::Error::OutputLimit => DOCUMENT_OUTPUT_LIMIT_ERROR.to_owned(),
         error => format!("PDF parse failed: {error}"),
     };
-    // Keep an unexpected dependency panic inside both document APIs.
-    std::panic::catch_unwind(|| {
-        let document = pdftotext::Document::parse(bytes).map_err(parse_error)?;
-        let mut result = String::new();
-        for index in 0..document.page_count() {
-            let page = document
-                .extract_text_limited(index, (limit - result.len()).saturating_sub(1))
-                .map_err(parse_error)?;
-            let text = page.strip_suffix('\n').unwrap_or(&page);
-            if !text.is_empty() {
-                if text.len() + 2 > limit - result.len() {
-                    return Err(DOCUMENT_OUTPUT_LIMIT_ERROR.into());
-                }
-                result.push_str("\n\n");
-                result.push_str(text);
+    let document = pdftotext::Document::parse(bytes).map_err(parse_error)?;
+    let mut result = String::new();
+    for index in 0..document.page_count() {
+        let page = document
+            .extract_text_limited(index, (limit - result.len()).saturating_sub(1))
+            .map_err(parse_error)?;
+        let text = page.strip_suffix('\n').unwrap_or(&page);
+        if !text.is_empty() {
+            if text.len() + 2 > limit - result.len() {
+                return Err(DOCUMENT_OUTPUT_LIMIT_ERROR.into());
             }
+            result.push_str("\n\n");
+            result.push_str(text);
         }
-        Ok(result)
-    })
-    .unwrap_or_else(|_| Err("PDF parse failed: extractor panicked".into()))
+    }
+    Ok(result)
 }
 
 pub(crate) fn checked_archive(

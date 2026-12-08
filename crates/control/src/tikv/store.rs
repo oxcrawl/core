@@ -1,24 +1,14 @@
-//! Cluster state in TiKV. Large page bodies and binaries stay in the object store.
-//!
-//! `c4/c` crawl meta, `c4/n` crawl counters, `c4/seq/p` and `c4/seq/e` sequences,
-//! `c4/i` idempotency, `c4/t` tenant index, `c4/p` page meta, `c4/e` events,
-//! `c4/s` seen URLs, `c4/d` finished items, `c4/f` queued URLs, `c4/w` leases,
-//! `c4/x` per-crawl frontier index, `c4/claim` partition owners, `c4/live`
-//! replica heartbeats, `c4/rate` per-host tokens. `c4/u` is the usage ledger.
-//! Crawl execution does not read the ledger.
+//! TiKV transaction implementation for [`TikvStore`].
 
-mod frontier_keys;
-mod projections;
-mod public_archive;
-mod publisher;
-
-use self::frontier_keys::{
+use super::frontier_keys::{
     LEASE_KEYS, LIVE_KEYS, QUEUE_KEYS, ack_key, claim_key, claim_prefix, frontier_index_key,
     frontier_index_prefix, lease_key, lease_prefix, live_key, live_prefix, queue_host_prefix,
     queue_key, queue_prefix, rate_key, wake_key,
 };
-use self::projections::{projection_expiry_key, purge_projection_batch, write_page_with_retention};
-use self::public_archive::{
+use super::projections::{
+    projection_expiry_key, purge_projection_batch, write_page_with_retention,
+};
+use super::public_archive::{
     PUBLIC_ARCHIVE, PUBLIC_ARCHIVE_ORIGIN, PUBLIC_BY_ID, PUBLIC_BY_ORIGIN, PUBLIC_ORIGINS,
     PUBLIC_RECORDS, PUBLIC_RETENTION_SECS, PublicRecordQuery, SIGNATURE_LOOKUP,
     SIGNATURE_LOOKUP_EXPIRY, SIGNATURE_LOOKUP_TTL, archive_cursor, archive_entry,
@@ -27,11 +17,12 @@ use self::public_archive::{
     public_departure_crawl_id, public_record_cursor, public_record_page, register_public_origin,
     valid_signature_digest,
 };
-use crate::error::ControlError;
+pub(in crate::tikv) use crate::error::ControlError;
+pub(in crate::tikv) use crate::frontier::unix_ms;
 use crate::frontier::{
     CLAIM_MS, Frontier, FrontierItem, FrontierPull, HeldClaim, LEASE_MS, PartitionPullMetrics,
     RateRow, StoppedDelivery, TOKEN_MILLI, claim_needs_refresh, classify_claims, item_lane,
-    next_wake_epoch, partitions, take_token, unix_ms,
+    next_wake_epoch, partitions, take_token,
 };
 use crate::job::{
     AuditAnchorClaim, AuditCursor, CrawlEvent, CrawlHeader, CrawlListingScope, CrawlProgress,
@@ -45,9 +36,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::ops::Bound::{Excluded, Included};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+pub(in crate::tikv) use tikv_client::Transaction;
 use tikv_client::transaction::ResolveLocksOptions;
 use tikv_client::{
-    CheckLevel, Key, Timestamp, TimestampExt, Transaction, TransactionClient, TransactionOptions,
+    CheckLevel, Key, Timestamp, TimestampExt, TransactionClient, TransactionOptions,
 };
 use tokio::sync::Mutex;
 use xxhash_rust::xxh3::xxh3_64;
@@ -952,7 +944,9 @@ impl JobStore for TikvStore {
         command: crate::PublisherCommand,
     ) -> Result<serde_json::Value, ControlError> {
         command.validate()?;
-        state_txn!(self, txn, { publisher::apply(&mut txn, &command).await })
+        state_txn!(self, txn, {
+            super::publisher::apply(&mut txn, &command).await
+        })
     }
 
     async fn page_billing(
@@ -3914,11 +3908,18 @@ async fn scan_lane_presence(
     Ok(complete.then_some(others))
 }
 
-async fn txn_get(txn: &mut Transaction, key: &str) -> Result<Option<Vec<u8>>, ControlError> {
+pub(in crate::tikv) async fn txn_get(
+    txn: &mut Transaction,
+    key: &str,
+) -> Result<Option<Vec<u8>>, ControlError> {
     txn.get(key.to_string()).await.map_err(txn_read_error)
 }
 
-async fn txn_put(txn: &mut Transaction, key: &str, value: &[u8]) -> Result<(), ControlError> {
+pub(in crate::tikv) async fn txn_put(
+    txn: &mut Transaction,
+    key: &str,
+    value: &[u8],
+) -> Result<(), ControlError> {
     txn.put(key.to_string(), value.to_vec())
         .await
         .map_err(txn_error)
@@ -3978,7 +3979,7 @@ struct UsageRow {
     llm_calls: i64,
 }
 
-fn prefix_end(prefix: &str) -> String {
+pub(in crate::tikv) fn prefix_end(prefix: &str) -> String {
     let mut bytes = prefix.as_bytes().to_vec();
     while let Some(last) = bytes.pop() {
         if last < 0xff {
@@ -3989,7 +3990,7 @@ fn prefix_end(prefix: &str) -> String {
     String::from_utf8(bytes).unwrap_or_else(|_| format!("{prefix}~"))
 }
 
-fn key_text(key: &Key) -> String {
+pub(in crate::tikv) fn key_text(key: &Key) -> String {
     let bytes: &[u8] = key.into();
     String::from_utf8_lossy(bytes).into_owned()
 }
@@ -4230,7 +4231,7 @@ fn conflicted(err: &tikv_client::Error) -> bool {
     }
 }
 
-fn txn_error(error: tikv_client::Error) -> ControlError {
+pub(in crate::tikv) fn txn_error(error: tikv_client::Error) -> ControlError {
     if matches!(error, tikv_client::Error::UndeterminedError(_)) {
         ControlError::TiKvCommitUnknown
     } else if conflicted(&error) {

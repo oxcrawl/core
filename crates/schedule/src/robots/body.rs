@@ -11,11 +11,8 @@ use std::{
 use tokio::sync::Mutex;
 use url::Url;
 
-mod shared;
-mod tdm;
-
 const ROBOTS_VERIFICATION_BUDGET: Duration = Duration::from_secs(10);
-const VERIFIED_POLICY_TTL: Duration = Duration::from_secs(3600);
+pub(in crate::robots) const VERIFIED_POLICY_TTL: Duration = Duration::from_secs(3600);
 const FIRST_FETCH_BUDGET: Duration = Duration::from_secs(7);
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -196,7 +193,7 @@ impl RobotsTxt {
         out
     }
 }
-fn normalize(value: &str) -> String {
+pub(in crate::robots) fn normalize(value: &str) -> String {
     let bytes = value.as_bytes();
     let mut out = String::new();
     let mut i = 0;
@@ -225,7 +222,7 @@ fn normalize(value: &str) -> String {
     }
     out
 }
-fn pattern_matches(pattern: &str, text: &str) -> bool {
+pub(in crate::robots) fn pattern_matches(pattern: &str, text: &str) -> bool {
     let anchored = pattern.ends_with('$');
     let p = pattern.strip_suffix('$').unwrap_or(pattern).as_bytes();
     let t = text.as_bytes();
@@ -267,14 +264,14 @@ const MAX_ORIGINS_PER_SCOPE: usize = 1_024;
 const EVICTED_POLICY_UNAVAILABLE: &str = "robots policy could not be verified after cache eviction";
 
 #[derive(Clone)]
-struct Entry {
-    robots: Option<Arc<RobotsTxt>>,
-    last_known: Option<Arc<RobotsTxt>>,
-    observed: Option<Instant>,
-    expires: Instant,
-    etag: Option<String>,
-    modified: Option<String>,
-    error: Option<String>,
+pub(in crate::robots) struct Entry {
+    pub(in crate::robots) robots: Option<Arc<RobotsTxt>>,
+    pub(in crate::robots) last_known: Option<Arc<RobotsTxt>>,
+    pub(in crate::robots) observed: Option<Instant>,
+    pub(in crate::robots) expires: Instant,
+    pub(in crate::robots) etag: Option<String>,
+    pub(in crate::robots) modified: Option<String>,
+    pub(in crate::robots) error: Option<String>,
 }
 
 impl Entry {
@@ -345,14 +342,14 @@ impl OriginCache {
 }
 
 pub struct RobotsCache {
-    coordinator: Arc<crawl4rs_core::HostPace>,
-    approved_sources: Option<Arc<crawl4rs_core::ApprovedSources>>,
-    fetcher: Arc<dyn Fetcher>,
+    pub(in crate::robots) coordinator: Arc<crawl4rs_core::HostPace>,
+    pub(in crate::robots) approved_sources: Option<Arc<crawl4rs_core::ApprovedSources>>,
+    pub(in crate::robots) fetcher: Arc<dyn Fetcher>,
     ua: String,
     cache: Mutex<OriginCache>,
     public_cache: Mutex<OriginCache>,
-    tdm: tdm::Cache,
-    shared: Option<shared::SharedCache>,
+    pub(in crate::robots) tdm: super::tdm::Cache,
+    shared: Option<super::shared::SharedCache>,
 }
 fn robots_deadline_error(stage: &str, retry_cause: Option<&str>) -> CrawlError {
     if stage == "publisher_admission" {
@@ -376,7 +373,7 @@ impl RobotsCache {
             ua: ua.into(),
             cache: Mutex::new(OriginCache::default()),
             public_cache: Mutex::new(OriginCache::default()),
-            tdm: tdm::Cache::default(),
+            tdm: super::tdm::Cache::default(),
             shared: None,
         }
     }
@@ -387,7 +384,11 @@ impl RobotsCache {
         namespace: &str,
         unsigned_probe: bool,
     ) -> Result<Self, &'static str> {
-        self.shared = Some(shared::SharedCache::new(url, namespace, unsigned_probe)?);
+        self.shared = Some(super::shared::SharedCache::new(
+            url,
+            namespace,
+            unsigned_probe,
+        )?);
         Ok(self)
     }
     pub fn with_coordinator(mut self, coordinator: Arc<crawl4rs_core::HostPace>) -> Self {
@@ -424,7 +425,7 @@ impl RobotsCache {
             && page.header("retry-after").is_none()
     }
 
-    fn approved_policy_spacing(&self, url: &str) -> Duration {
+    pub(in crate::robots) fn approved_policy_spacing(&self, url: &str) -> Duration {
         self.approved_sources
             .as_ref()
             .map_or(Duration::ZERO, |sources| {
@@ -901,7 +902,7 @@ impl RobotsCache {
         // publisher cooldown responses retain their existing acquisition path.
         if let Some(shared) = shared
             && hop == 0
-            && shared::allows_shared_response(&page)
+            && super::shared::allows_shared_response(&page)
         {
             shared.put(key, &self.ua, approved, verified).await;
         }

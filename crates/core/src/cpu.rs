@@ -1,7 +1,6 @@
 //! Process-lifetime bounded CPU workers. Request cancellation never frees a busy slot.
 use std::{
     io,
-    panic::{AssertUnwindSafe, catch_unwind},
     sync::{Arc, Mutex, OnceLock, mpsc},
     thread,
 };
@@ -23,8 +22,8 @@ fn owned_work<T: Send + 'static>(
 ) -> (Work, oneshot::Receiver<Outcome<T>>) {
     let (reply, result) = oneshot::channel();
     let job = Box::new(move || {
-        // Catch per-job panics so a bad parser cannot retire a worker.
-        let value = catch_unwind(AssertUnwindSafe(work));
+        // A bad parser returns its panic payload. The worker thread keeps running.
+        let value = crate::fault::isolate(work);
         let _ = reply.send(value); // A cancelled caller does not cancel the CPU job.
     });
     (job, result)
