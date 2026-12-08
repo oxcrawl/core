@@ -53,6 +53,18 @@ jobs:
             docker run --rm --network none "$image" --version
           done
           bash scripts/test-regional-tikv.sh --state-only
+      - name: Export deployment candidate
+        shell: bash
+        if: github.event_name == 'pull_request' && github.head_ref == 'codex/ubuntu-26.04'
+        run: docker save localhost/oxcrawl-pd:ubuntu26.04 localhost/oxcrawl-tikv:ubuntu26.04 | gzip -1 > "$RUNNER_TEMP/ubuntu-candidate.tar.gz"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: github.event_name == 'pull_request' && github.head_ref == 'codex/ubuntu-26.04'
+        with:
+          name: ubuntu-pd-tikv-images
+          path: ${{ runner.temp }}/ubuntu-candidate.tar.gz
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 3
 
   rust-quality:
     name: Rust quality
