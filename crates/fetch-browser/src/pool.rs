@@ -124,7 +124,14 @@ impl BrowserPool {
     }
 
     /// Start the resident browser before the first page arrives.
-    pub async fn warm(&self, cfg: &BrowserConfig) -> Result<(), CrawlError> {
+    pub async fn warm(self: &Arc<Self>, cfg: &BrowserConfig) -> Result<(), CrawlError> {
+        crawl4rs_async::island::initialize();
+        let pool = Arc::clone(self);
+        let cfg = cfg.clone();
+        crawl4rs_async::island::spawn(async move { pool.warm_on_island(&cfg).await }).await
+    }
+
+    async fn warm_on_island(&self, cfg: &BrowserConfig) -> Result<(), CrawlError> {
         let sig = Self::signature(cfg);
         let activity = {
             let inner = self.inner.lock().await;
@@ -160,21 +167,35 @@ impl BrowserPool {
         Ok(())
     }
 
-    pub async fn run(&self, req: &FetchRequest) -> Result<FetchedPage, CrawlError> {
-        let deadline = tokio::time::Instant::now() + req.timeout;
+    /// Run a browser fetch on the excluded Tokio island (CDP WebSocket + timers).
+    pub async fn run(self: &Arc<Self>, req: &FetchRequest) -> Result<FetchedPage, CrawlError> {
+        crawl4rs_async::island::initialize();
+        let pool = Arc::clone(self);
+        let req = req.clone();
+        crawl4rs_async::island::spawn(async move { pool.run_on_island(&req).await }).await
+    }
+
+    async fn run_on_island(&self, req: &FetchRequest) -> Result<FetchedPage, CrawlError> {
+        let deadline = Instant::now() + req.timeout;
         let mut stage = "admission";
-        tokio::time::timeout_at(deadline, self.run_until(req, deadline, &mut stage))
-            .await
-            .map_err(|_| {
-                CrawlError::fetch(format!("browser {stage} exceeded the request deadline"))
-                    .diagnosed(crawl4rs_core::FailureCode::BrowserDeadline)
-            })?
+        match tokio::time::timeout_at(
+            tokio::time::Instant::from_std(deadline),
+            self.run_until(req, deadline, &mut stage),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => Err(CrawlError::fetch(format!(
+                "browser {stage} exceeded the request deadline"
+            ))
+            .diagnosed(crawl4rs_core::FailureCode::BrowserDeadline)),
+        }
     }
 
     async fn run_until(
         &self,
         req: &FetchRequest,
-        deadline: tokio::time::Instant,
+        deadline: Instant,
         stage: &mut &'static str,
     ) -> Result<FetchedPage, CrawlError> {
         if req.signing.is_some()
@@ -258,7 +279,7 @@ impl BrowserPool {
         }
         *stage = "navigation";
         let mut request = req.clone();
-        request.timeout = deadline.saturating_duration_since(tokio::time::Instant::now());
+        request.timeout = deadline.saturating_duration_since(Instant::now());
         let page = slot.session.go(&request).await;
         let guarded = req.network_policy.is_some();
         if guarded && !slot.session.guarded_context_disposed() {

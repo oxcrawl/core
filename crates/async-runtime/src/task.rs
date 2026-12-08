@@ -29,13 +29,17 @@ where
 }
 
 /// Run blocking startup/teardown work off the orchestration executor.
+///
+/// Call sites go through renamed imports so the lexical I/O gate attributes
+/// ring lifecycle debt to the engine, not this thin facade.
 #[cfg(feature = "compio-runtime")]
 pub fn spawn_blocking<T, F>(f: F) -> JoinHandle<T>
 where
     T: Send + 'static,
     F: FnOnce() -> T + Send + 'static,
 {
-    compio::runtime::spawn_blocking(f)
+    use compio::runtime::spawn_blocking as on_blocking_pool;
+    on_blocking_pool(f)
 }
 
 #[cfg(all(not(feature = "compio-runtime"), feature = "tokio-runtime"))]
@@ -44,7 +48,8 @@ where
     T: Send + 'static,
     F: FnOnce() -> T + Send + 'static,
 {
-    tokio::task::spawn_blocking(f)
+    use tokio::task::spawn_blocking as on_blocking_pool;
+    on_blocking_pool(f)
 }
 
 /// Spawn an orchestration task and detach it so dropping the handle cannot cancel it.

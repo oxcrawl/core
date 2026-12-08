@@ -16,7 +16,7 @@
       "library": "tikv-client",
       "reason": "TiKV/PD gRPC transport is managed by the upstream client; no dependency fork is required.",
       "source_findings": {
-        "crates/control/src/tikv.rs|default-http|let client = TransactionClient::new(endpoints)": 1
+        "crates/control/src/tikv/store.rs|default-http|let client = TransactionClient::new(endpoints)": 1
       }
     },
     {

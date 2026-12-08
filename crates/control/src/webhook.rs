@@ -1,10 +1,10 @@
 use crate::error::ControlError;
 use bytes::Bytes;
+use crawl4rs_async::hyper_exec::IslandExecutor;
 use hmac::{Hmac, KeyInit, Mac};
 use http_body_util::Full;
 use hyper::Request;
 use hyper_util::client::legacy::Client;
-use hyper_util::rt::TokioExecutor;
 use sha2::Sha256;
 use std::{future::Future, io, time::Duration};
 
@@ -34,7 +34,20 @@ pub fn sign(secret: &str, body: &[u8]) -> String {
 /// construction or transport fails, or the response is outside the 2xx range.
 /// Screening and receipt of the response headers share a 10-second timeout.
 pub async fn deliver(url: &str, secret: Option<&str>, body: &[u8]) -> Result<u16, ControlError> {
-    deliver_before_deadline(url, secret, body, crawl4rs_core::screen_public_url(url)).await
+    crawl4rs_async::island::initialize();
+    let url = url.to_string();
+    let secret = secret.map(str::to_owned);
+    let body = body.to_vec();
+    crawl4rs_async::island::spawn(async move {
+        deliver_before_deadline(
+            &url,
+            secret.as_deref(),
+            &body,
+            crawl4rs_core::screen_public_url(&url),
+        )
+        .await
+    })
+    .await
 }
 
 async fn deliver_before_deadline(
@@ -63,7 +76,7 @@ async fn post_event(url: &str, secret: Option<&str>, body: &[u8]) -> Result<u16,
         .https_or_http()
         .enable_http1()
         .build();
-    let client: Client<_, Full<Bytes>> = Client::builder(TokioExecutor::new()).build(connector);
+    let client: Client<_, Full<Bytes>> = Client::builder(IslandExecutor).build(connector);
     let mut request = Request::builder()
         .method("POST")
         .uri(url)

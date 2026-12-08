@@ -268,46 +268,51 @@ impl TikvStore {
         pd: &str,
         contract: Option<crate::ClusterContract>,
     ) -> Result<Self, ControlError> {
-        let endpoints: Vec<String> = pd
-            .split(',')
-            .map(str::trim)
-            .filter(|endpoint| !endpoint.is_empty())
-            .map(str::to_string)
-            .collect();
-        if endpoints.is_empty() {
-            return Err(ControlError::msg("OXCRAWL_TIKV_PD is empty"));
-        }
-        if endpoints.iter().any(|endpoint| {
-            endpoint
-                .split_once("://")
-                .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("https"))
-        }) {
-            // The default upstream client rewrites endpoint schemes to HTTP.
-            return Err(ControlError::msg(
-                "HTTPS PD endpoints require a configured TiKV TLS client",
-            ));
-        }
-        let client = TransactionClient::new(endpoints)
-            .await
-            .map_err(|err| ControlError::msg(err.to_string()))?;
-        let store = Self {
-            client,
-            contract,
-            rps_milli: rps_milli_from_env(),
-            benchmark_rate_override: BenchmarkRateOverride::from_env(),
-            pull_cursor: AtomicUsize::new(0),
-            http_partition_pulls: PartitionPullCounters::default(),
-            browser_partition_pulls: PartitionPullCounters::default(),
-            http_hint_cursor: AtomicUsize::new(0),
-            http_recovery_at_ms: AtomicU64::new(unix_ms()),
-            browser_hint_cursor: AtomicUsize::new(0),
-            browser_recovery_at_ms: AtomicU64::new(unix_ms()),
-            lease_scan_cursors: (0..partitions())
-                .map(|_| [Mutex::new(None), Mutex::new(None)])
-                .collect(),
-        };
-        store.register_contract().await?;
-        Ok(store)
+        crawl4rs_async::island::initialize();
+        let pd = pd.to_string();
+        crawl4rs_async::island::spawn(async move {
+            let endpoints: Vec<String> = pd
+                .split(',')
+                .map(str::trim)
+                .filter(|endpoint| !endpoint.is_empty())
+                .map(str::to_string)
+                .collect();
+            if endpoints.is_empty() {
+                return Err(ControlError::msg("OXCRAWL_TIKV_PD is empty"));
+            }
+            if endpoints.iter().any(|endpoint| {
+                endpoint
+                    .split_once("://")
+                    .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("https"))
+            }) {
+                // The default upstream client rewrites endpoint schemes to HTTP.
+                return Err(ControlError::msg(
+                    "HTTPS PD endpoints require a configured TiKV TLS client",
+                ));
+            }
+            let client = TransactionClient::new(endpoints)
+                .await
+                .map_err(|err| ControlError::msg(err.to_string()))?;
+            let store = Self {
+                client,
+                contract,
+                rps_milli: rps_milli_from_env(),
+                benchmark_rate_override: BenchmarkRateOverride::from_env(),
+                pull_cursor: AtomicUsize::new(0),
+                http_partition_pulls: PartitionPullCounters::default(),
+                browser_partition_pulls: PartitionPullCounters::default(),
+                http_hint_cursor: AtomicUsize::new(0),
+                http_recovery_at_ms: AtomicU64::new(unix_ms()),
+                browser_hint_cursor: AtomicUsize::new(0),
+                browser_recovery_at_ms: AtomicU64::new(unix_ms()),
+                lease_scan_cursors: (0..partitions())
+                    .map(|_| [Mutex::new(None), Mutex::new(None)])
+                    .collect(),
+            };
+            store.register_contract().await?;
+            Ok(store)
+        })
+        .await
     }
     async fn defer_budget(&self, origin: &str, duration_ms: u64) -> Result<(), ControlError> {
         if origin.len() > 512

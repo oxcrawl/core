@@ -35,7 +35,7 @@ pub(super) struct SharedCache {
     namespace: String,
     unsigned_probe: bool,
     request_budget: Duration,
-    connection: Mutex<Connection>,
+    connection: Arc<Mutex<Connection>>,
     in_flight: Semaphore,
 }
 
@@ -74,7 +74,7 @@ impl SharedCache {
             namespace: namespace.to_owned(),
             unsigned_probe,
             request_budget: BUDGET,
-            connection: Mutex::default(),
+            connection: Arc::new(Mutex::default()),
             in_flight: Semaphore::new(MAX_IN_FLIGHT),
         })
     }
@@ -182,51 +182,65 @@ impl SharedCache {
         let _: Option<()> = self.query(command).await;
     }
 
-    async fn query<T: redis::FromRedisValue>(&self, command: redis::Pipeline) -> Option<T> {
-        let deadline = crawl4rs_async::Instant::now() + self.request_budget;
-        let shared = {
-            let mut state = self.connection.try_lock().ok()?;
-            if let Some(active) = &state.active {
-                active.clone()
-            } else {
-                if state.retry_at.is_some_and(|retry| retry > Instant::now()) {
-                    return None;
+    async fn query<T: redis::FromRedisValue + Send + 'static>(
+        &self,
+        command: redis::Pipeline,
+    ) -> Option<T> {
+        crawl4rs_async::island::initialize();
+        let client = self.client.clone();
+        let connection = Arc::clone(&self.connection);
+        let request_budget = self.request_budget;
+        crawl4rs_async::island::spawn(async move {
+            let deadline = Instant::now() + request_budget;
+            let shared = {
+                let mut state = connection.try_lock().ok()?;
+                if let Some(active) = &state.active {
+                    active.clone()
+                } else {
+                    if state.retry_at.is_some_and(|retry| retry > Instant::now()) {
+                        return None;
+                    }
+                    let config = redis::AsyncConnectionConfig::new()
+                        .set_connection_timeout(Some(request_budget))
+                        .set_response_timeout(Some(request_budget));
+                    let result = tokio::time::timeout_at(
+                        tokio::time::Instant::from_std(deadline),
+                        client.get_multiplexed_async_connection_with_config(&config),
+                    )
+                    .await;
+                    let Ok(Ok(active)) = result else {
+                        state.retry_at = Some(Instant::now() + RETRY_DELAY);
+                        return None;
+                    };
+                    let active = Arc::new(active);
+                    state.active = Some(active.clone());
+                    state.retry_at = None;
+                    active
                 }
-                let config = redis::AsyncConnectionConfig::new()
-                    .set_connection_timeout(Some(self.request_budget))
-                    .set_response_timeout(Some(self.request_budget));
-                let result = crawl4rs_async::timeout_at(
-                    deadline,
-                    self.client
-                        .get_multiplexed_async_connection_with_config(&config),
-                )
-                .await;
-                let Ok(Ok(active)) = result else {
-                    state.retry_at = Some(Instant::now() + RETRY_DELAY);
-                    return None;
-                };
-                let active = Arc::new(active);
-                state.active = Some(active.clone());
-                state.retry_at = None;
-                active
-            }
-        };
-        let mut connection = shared.as_ref().clone();
-        match crawl4rs_async::timeout_at(deadline, command.query_async(&mut connection)).await {
-            Ok(Ok(value)) => Some(value),
-            _ => {
-                if let Ok(mut state) = self.connection.try_lock()
-                    && state
-                        .active
-                        .as_ref()
-                        .is_some_and(|active| Arc::ptr_eq(active, &shared))
-                {
-                    state.active = None;
-                    state.retry_at = Some(Instant::now() + RETRY_DELAY);
+            };
+            let mut conn = shared.as_ref().clone();
+            match tokio::time::timeout_at(
+                tokio::time::Instant::from_std(deadline),
+                command.query_async(&mut conn),
+            )
+            .await
+            {
+                Ok(Ok(value)) => Some(value),
+                _ => {
+                    if let Ok(mut state) = connection.try_lock()
+                        && state
+                            .active
+                            .as_ref()
+                            .is_some_and(|active| Arc::ptr_eq(active, &shared))
+                    {
+                        state.active = None;
+                        state.retry_at = Some(Instant::now() + RETRY_DELAY);
+                    }
+                    None
                 }
-                None
             }
-        }
+        })
+        .await
     }
 }
 
