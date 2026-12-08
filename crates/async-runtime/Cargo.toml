@@ -19,10 +19,12 @@ tokio-runtime = []
 
 [dependencies]
 compio = { workspace = true, optional = true }
+core_affinity = { workspace = true }
 futures-util = { workspace = true }
 hyper = { workspace = true }
 libc = { workspace = true }
 pin-project-lite = "0.2"
+tracing = { workspace = true }
 tokio = { workspace = true, features = [
     "rt",
     "rt-multi-thread",

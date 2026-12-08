@@ -4,13 +4,13 @@ use crate::UringEngine;
 use async_trait::async_trait;
 use aws_credential_types::Credentials;
 use base64::{Engine, engine::general_purpose::STANDARD};
+use crawl4rs_async::sync::Mutex;
 use crawl4rs_core::{CrawlError, FetchRequest, Fetcher, request_signing::RequestSigner};
 use std::{
     io,
     sync::Arc,
     time::{Duration, SystemTime},
 };
-use crawl4rs_async::sync::Mutex;
 
 fn failure(message: &str) -> CrawlError {
     CrawlError::fetch(message)

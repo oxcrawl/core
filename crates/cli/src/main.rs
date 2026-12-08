@@ -260,6 +260,7 @@ async fn check_health(url: String) -> Result<(), CommandError> {
 }
 
 async fn run_worker(bind: String) -> Result<(), CommandError> {
+    crawl4rs_async::affinity::pin_orchestrator();
     crawl4rs_async::island::initialize();
     let token = env("INTERNAL_TOKEN").ok().filter(|value| !value.is_empty());
     if token.is_none() && !is_loopback(&bind) {

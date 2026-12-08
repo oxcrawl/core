@@ -1092,11 +1092,13 @@ name = "crawl4rs-async"
 version = "0.1.0"
 dependencies = [
  "compio",
+ "core_affinity",
  "futures-util",
  "hyper 1.12.0",
  "libc",
  "pin-project-lite",
  "tokio",
+ "tracing",
 ]
 
 [[package]]

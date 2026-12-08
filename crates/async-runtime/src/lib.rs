@@ -8,6 +8,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod affinity;
 pub mod hyper_exec;
 pub mod island;
 pub mod join_set;

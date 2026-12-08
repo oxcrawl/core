@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use crawl4rs_async::sync::mpsc::{self, Sender};
 use crawl4rs_core::request_signing;
 use crawl4rs_core::{
     AllowAllRobots, ApprovedSources, BrowserConfig, CrawlError, CrawlResult, CrawlerRunConfig,
@@ -19,7 +20,6 @@ use crawl4rs_fetch_uring::UringEngine;
 use crawl4rs_html::HtmlProcessor;
 use crawl4rs_observe::AdaptiveMemory;
 use crawl4rs_schedule::{RobotsCache, TokenLimiter, adaptive_crawl, deep_crawl};
-use tokio::sync::mpsc::{self, Sender};
 
 use super::document;
 use super::initialize_memory_monitor;
@@ -427,12 +427,12 @@ impl Crawler {
             .map_err(|_| CrawlError::fetch("invalid signing clock"))?
             .as_secs();
         type DirectoryCache = Option<(String, u64, (String, Vec<(String, String)>))>;
-        static CACHE: std::sync::OnceLock<tokio::sync::Mutex<DirectoryCache>> =
+        static CACHE: std::sync::OnceLock<crawl4rs_async::sync::Mutex<DirectoryCache>> =
             std::sync::OnceLock::new();
         let cache_key = format!("{}:{:?}", signer.identity(), signer.public_key());
         // One bounded metadata signature in flight; concurrent directory lookups share it.
         let mut cache = CACHE
-            .get_or_init(|| tokio::sync::Mutex::new(None))
+            .get_or_init(|| crawl4rs_async::sync::Mutex::new(None))
             .lock()
             .await;
         if let Some((key, until, value)) = &*cache
@@ -598,7 +598,7 @@ impl Crawler {
             let _ = deep_crawl(&self.pipeline, url, cfg, Some(tx)).await;
             return;
         }
-        tokio::select! {
+        crawl4rs_async::select! {
             biased;
             _ = tx.closed() => {}
             _ = async {

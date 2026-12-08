@@ -249,23 +249,21 @@ impl DeepSeek {
             }
         };
         let client = self.client.clone();
-        let response = match crawl4rs_async::island::spawn(async move {
-            client.request(request).await
-        })
-        .await
-        {
-            Ok(response) => response,
-            Err(err) => {
-                return Side {
-                    ms: started.elapsed().as_secs_f64() * 1000.0,
-                    ok: false,
-                    title: String::new(),
-                    markdown_chars: 0,
-                    cjk: 0,
-                    error: err.to_string(),
-                };
-            }
-        };
+        let response =
+            match crawl4rs_async::island::spawn(async move { client.request(request).await }).await
+            {
+                Ok(response) => response,
+                Err(err) => {
+                    return Side {
+                        ms: started.elapsed().as_secs_f64() * 1000.0,
+                        ok: false,
+                        title: String::new(),
+                        markdown_chars: 0,
+                        cjk: 0,
+                        error: err.to_string(),
+                    };
+                }
+            };
         let status = response.status();
         let bytes = match crawl4rs_async::island::spawn(async move {
             response.into_body().collect().await
