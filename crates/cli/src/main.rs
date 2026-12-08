@@ -261,6 +261,7 @@ async fn check_health(url: String) -> Result<(), CommandError> {
 
 async fn run_worker(bind: String) -> Result<(), CommandError> {
     crawl4rs_async::affinity::pin_orchestrator();
+    crawl4rs_async::orchestrator::bind();
     crawl4rs_async::island::initialize();
     let token = env("INTERNAL_TOKEN").ok().filter(|value| !value.is_empty());
     if token.is_none() && !is_loopback(&bind) {
@@ -280,7 +281,7 @@ async fn run_worker(bind: String) -> Result<(), CommandError> {
     let activation = match std::env::var(standby_variable).as_deref() {
         Ok("1") => Some(crawl4rs_async::signal::unix::signal(
             crawl4rs_async::signal::unix::SignalKind::user_defined2(),
-        )),
+        )), // registers immediately via Signal::watch
         Ok("0") | Err(std::env::VarError::NotPresent) => None,
         _ => {
             return Err(CommandError::Usage(format!(
@@ -746,8 +747,18 @@ async fn watch_shutdown(tx: crawl4rs_async::sync::watch::Sender<bool>) {
     let ctrl_c = crawl4rs_async::signal::ctrl_c();
     crawl4rs_async::pin!(ctrl_c);
     crawl4rs_async::select! {
-        _ = term => {}
-        _ = &mut ctrl_c => {}
+        result = term => {
+            if let Err(error) = result {
+                eprintln!("Shutdown SIGTERM listener failed: {error}");
+                return;
+            }
+        }
+        result = &mut ctrl_c => {
+            if let Err(error) = result {
+                eprintln!("Shutdown ctrl_c listener failed: {error}");
+                return;
+            }
+        }
     }
     let _ = tx.send(true);
 }

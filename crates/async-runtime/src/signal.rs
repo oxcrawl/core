@@ -1,6 +1,14 @@
 //! Process signal helpers for worker supervision.
 
-use std::io;
+use std::{
+    future::Future,
+    io,
+    pin::Pin,
+    task::{Context, Poll},
+};
+
+use futures_util::task::noop_waker_ref;
+use pin_project_lite::pin_project;
 
 #[cfg(feature = "compio-runtime")]
 pub async fn ctrl_c() -> io::Result<()> {
@@ -14,7 +22,7 @@ pub async fn ctrl_c() -> io::Result<()> {
 
 #[cfg(unix)]
 pub mod unix {
-    use std::io;
+    use super::*;
 
     #[derive(Debug, Clone, Copy)]
     pub struct SignalKind(i32);
@@ -33,14 +41,46 @@ pub mod unix {
         }
     }
 
+    pin_project! {
+        /// Signal wait that registers the process handler on construction.
+        pub struct Signal {
+            #[pin]
+            inner: Pin<Box<dyn Future<Output = io::Result<()>> + Send>>,
+        }
+    }
+
+    impl Signal {
+        /// Register for `kind` immediately so early deliveries are not lost.
+        pub fn watch(kind: SignalKind) -> Self {
+            let mut inner: Pin<Box<dyn Future<Output = io::Result<()>> + Send>> =
+                Box::pin(wait(kind));
+            // First poll runs the listener constructor and installs the handler.
+            let mut cx = Context::from_waker(noop_waker_ref());
+            match inner.as_mut().poll(&mut cx) {
+                Poll::Ready(result) => Self {
+                    inner: Box::pin(std::future::ready(result)),
+                },
+                Poll::Pending => Self { inner },
+            }
+        }
+    }
+
+    impl Future for Signal {
+        type Output = io::Result<()>;
+
+        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+            self.project().inner.poll(cx)
+        }
+    }
+
     /// One-shot wait for the given signal.
     #[cfg(feature = "compio-runtime")]
-    pub async fn signal(kind: SignalKind) -> io::Result<()> {
+    async fn wait(kind: SignalKind) -> io::Result<()> {
         compio::signal::unix::signal(kind.as_raw()).await
     }
 
     #[cfg(all(not(feature = "compio-runtime"), feature = "tokio-runtime"))]
-    pub async fn signal(kind: SignalKind) -> io::Result<()> {
+    async fn wait(kind: SignalKind) -> io::Result<()> {
         let mut signals = tokio::signal::unix::signal(match kind.as_raw() {
             value if value == libc::SIGTERM => tokio::signal::unix::SignalKind::terminate(),
             value if value == libc::SIGUSR2 => tokio::signal::unix::SignalKind::user_defined2(),
@@ -53,5 +93,10 @@ pub mod unix {
         })?;
         signals.recv().await;
         Ok(())
+    }
+
+    /// One-shot wait for the given signal with eager handler registration.
+    pub fn signal(kind: SignalKind) -> Signal {
+        Signal::watch(kind)
     }
 }

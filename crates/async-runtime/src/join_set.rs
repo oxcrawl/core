@@ -1,8 +1,9 @@
 //! Bounded task set for orchestration drains.
 
 use std::{
-    future::Future,
+    future::{Future, poll_fn},
     pin::Pin,
+    sync::{Arc, Mutex},
     task::{Context, Poll},
 };
 
@@ -39,6 +40,7 @@ impl AbortHandle {
 pub struct JoinSet<T> {
     next_id: u64,
     tasks: FuturesUnordered<TaskFuture<T>>,
+    slots: Vec<Arc<Mutex<Option<JoinHandle<T>>>>>,
 }
 
 impl<T: 'static> Default for JoinSet<T> {
@@ -52,6 +54,7 @@ impl<T: 'static> JoinSet<T> {
         Self {
             next_id: 1,
             tasks: FuturesUnordered::new(),
+            slots: Vec::new(),
         }
     }
 
@@ -74,14 +77,28 @@ impl<T: 'static> JoinSet<T> {
     {
         let id = Id(self.next_id);
         self.next_id = self.next_id.wrapping_add(1).max(1);
-        // Abort on drop so clearing the set cancels Tokio-island tasks the same
-        // way dropping a Compio join handle does.
-        let tracked = CancelOnDrop(Some(spawn(task)));
+        let slot = Arc::new(Mutex::new(Some(spawn(task))));
+        self.slots.push(Arc::clone(&slot));
         self.tasks.push(Box::pin(async move {
-            match tracked.join().await {
-                Ok(value) => Ok((id, value)),
-                Err(error) => Err((id, error)),
-            }
+            // Poll through the slot so abort_all can still take the handle.
+            poll_fn(|cx| {
+                let mut guard = slot.lock().expect("orchestration mutex");
+                match guard.as_mut() {
+                    None => Poll::Ready(Err((id, JoinError::Cancelled))),
+                    Some(handle) => match Pin::new(handle).poll(cx) {
+                        Poll::Ready(Ok(value)) => {
+                            *guard = None;
+                            Poll::Ready(Ok((id, value)))
+                        }
+                        Poll::Ready(Err(error)) => {
+                            *guard = None;
+                            Poll::Ready(Err((id, error)))
+                        }
+                        Poll::Pending => Poll::Pending,
+                    },
+                }
+            })
+            .await
         }));
         AbortHandle { id }
     }
@@ -110,16 +127,30 @@ impl<T: 'static> JoinSet<T> {
     }
 
     pub fn abort_all(&mut self) {
-        self.tasks = FuturesUnordered::new();
+        for slot in &self.slots {
+            if let Some(handle) = slot.lock().expect("orchestration mutex").take() {
+                handle.abort();
+            }
+        }
     }
 
-    /// Drop tracked join futures and drain until the set is empty.
-    ///
-    /// Pending tasks are aborted when their join futures are dropped so channel
-    /// teardown cancels in-flight page work on Compio and the Tokio island.
+    /// Abort pending tasks, then drain joins until the set is empty.
     pub async fn shutdown(&mut self) {
         self.abort_all();
         while self.join_next().await.is_some() {}
+        self.slots.clear();
+    }
+}
+
+impl<T> Drop for JoinSet<T> {
+    fn drop(&mut self) {
+        // Tokio join handles detach on drop; abort so cancelled adaptive/batch
+        // pages still tear down their fetch futures.
+        for slot in &self.slots {
+            if let Some(handle) = slot.lock().expect("orchestration mutex").take() {
+                handle.abort();
+            }
+        }
     }
 }
 
@@ -135,29 +166,6 @@ impl JoinedError {
     }
 
     pub fn is_panic(&self) -> bool {
-        join_error_is_panic(&self.error)
-    }
-}
-
-fn join_error_is_panic(error: &JoinError) -> bool {
-    error.is_panic()
-}
-
-/// Aborts the inner join handle unless the task already completed.
-struct CancelOnDrop<T>(Option<JoinHandle<T>>);
-
-impl<T> CancelOnDrop<T> {
-    async fn join(mut self) -> Result<T, JoinError> {
-        let result = self.0.as_mut().expect("join handle present").await;
-        self.0.take();
-        result
-    }
-}
-
-impl<T> Drop for CancelOnDrop<T> {
-    fn drop(&mut self) {
-        if let Some(handle) = self.0.take() {
-            handle.abort();
-        }
+        self.error.is_panic()
     }
 }
