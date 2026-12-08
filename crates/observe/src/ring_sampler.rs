@@ -1,5 +1,6 @@
 //! One bounded, process-lifetime io_uring sampler; request threads only read snapshots.
 use crate::memory::{MemorySnapshot, cgroup_pressure, proc_pressure};
+use crawl4rs_async::sync::watch;
 use io_uring::{IoUring, Probe, opcode, squeue, types};
 use std::{
     io,
@@ -7,7 +8,6 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use crawl4rs_async::sync::watch;
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
 const MAX_AGE: Duration = Duration::from_secs(2);
 const FILE_BOUND: usize = 32768;

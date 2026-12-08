@@ -2372,88 +2372,94 @@ async fn read_cdp(socket: &mut PolicySocket) -> Result<Value, CrawlError> {
                 } else {
                     None
                 };
-                socket.tasks.push(crawl4rs_async::island::handle().spawn(async move {
-                    let result = async {
-                        // One session may wait on the shared origin policy with
-                        // only one optional request at a time. Document requests
-                        // enter the shared policy directly.
-                        let _slot = if let Some(gate) = &resource_gate {
-                            Some(gate.acquire(priority).await)
-                        } else {
-                            None
-                        };
-                        drop(ticket);
-                        let lease = policy.0.before(&url).await?;
-                        let headers = if let Some(signing) = signing {
-                            let has_body = wire_request["hasPostData"].as_bool() == Some(true)
-                                || wire_request.get("postDataEntries").is_some();
-                            let wire_url = url.clone();
-                            let mut request = crawl4rs_core::run_cpu(move || {
-                                browser_signing_request(&wire_url, &wire_request)
-                            })
-                            .await?;
-                            request.signing_resource = billing_resource;
-                            if billing_resource {
-                                policy.0.acquire_origin_for_lease(&url, &lease).await?;
-                            } else {
-                                policy
-                                    .0
-                                    .acquire_document_origin_for_lease(&url, &lease)
-                                    .await?;
-                            }
-                            let retry = signing_retry_deadline
-                                .filter(|_| !has_body)
-                                .map(|deadline| (deadline, request.clone()));
-                            let prepared = match (signing.prepare(request).await, retry) {
-                                (Err(CrawlError::SignerUnavailable), Some((deadline, request))) => {
-                                    let next = tokio::time::Instant::now() + Duration::from_secs(1);
-                                    if next >= deadline {
-                                        return Err(CrawlError::SignerUnavailable);
-                                    }
-                                    // The browser is paused. Recheck policy and origin
-                                    // pacing before trying a fresh signature.
-                                    tokio::time::sleep_until(next).await;
-                                    policy.0.before_submit(&url)?;
-                                    policy.0.acquire_origin_for_lease(&url, &lease).await?;
-                                    policy.0.before_submit(&url)?;
-                                    signing.prepare(request).await?
-                                }
-                                (result, _) => result?,
-                            };
-                            let body = if has_body {
-                                Some(
-                                    crawl4rs_core::run_cpu(move || {
-                                        base64::engine::general_purpose::STANDARD
-                                            .encode(prepared.body)
-                                    })
-                                    .await,
-                                )
+                socket
+                    .tasks
+                    .push(crawl4rs_async::island::handle().spawn(async move {
+                        let result = async {
+                            // One session may wait on the shared origin policy with
+                            // only one optional request at a time. Document requests
+                            // enter the shared policy directly.
+                            let _slot = if let Some(gate) = &resource_gate {
+                                Some(gate.acquire(priority).await)
                             } else {
                                 None
                             };
-                            Some(SignedBrowserRequest {
-                                headers: prepared.headers,
-                                body,
-                            })
-                        } else {
-                            policy.0.acquire_origin_for_lease(&url, &lease).await?;
-                            None
-                        };
-                        Ok((lease, headers))
-                    }
-                    .await;
-                    let _ = tx
-                        .send(AuthorizedRequest {
-                            session,
-                            request,
-                            network,
-                            url,
-                            subresource,
-                            document_frame,
-                            result,
-                        })
+                            drop(ticket);
+                            let lease = policy.0.before(&url).await?;
+                            let headers = if let Some(signing) = signing {
+                                let has_body = wire_request["hasPostData"].as_bool() == Some(true)
+                                    || wire_request.get("postDataEntries").is_some();
+                                let wire_url = url.clone();
+                                let mut request = crawl4rs_core::run_cpu(move || {
+                                    browser_signing_request(&wire_url, &wire_request)
+                                })
+                                .await?;
+                                request.signing_resource = billing_resource;
+                                if billing_resource {
+                                    policy.0.acquire_origin_for_lease(&url, &lease).await?;
+                                } else {
+                                    policy
+                                        .0
+                                        .acquire_document_origin_for_lease(&url, &lease)
+                                        .await?;
+                                }
+                                let retry = signing_retry_deadline
+                                    .filter(|_| !has_body)
+                                    .map(|deadline| (deadline, request.clone()));
+                                let prepared = match (signing.prepare(request).await, retry) {
+                                    (
+                                        Err(CrawlError::SignerUnavailable),
+                                        Some((deadline, request)),
+                                    ) => {
+                                        let next =
+                                            tokio::time::Instant::now() + Duration::from_secs(1);
+                                        if next >= deadline {
+                                            return Err(CrawlError::SignerUnavailable);
+                                        }
+                                        // The browser is paused. Recheck policy and origin
+                                        // pacing before trying a fresh signature.
+                                        tokio::time::sleep_until(next).await;
+                                        policy.0.before_submit(&url)?;
+                                        policy.0.acquire_origin_for_lease(&url, &lease).await?;
+                                        policy.0.before_submit(&url)?;
+                                        signing.prepare(request).await?
+                                    }
+                                    (result, _) => result?,
+                                };
+                                let body = if has_body {
+                                    Some(
+                                        crawl4rs_core::run_cpu(move || {
+                                            base64::engine::general_purpose::STANDARD
+                                                .encode(prepared.body)
+                                        })
+                                        .await,
+                                    )
+                                } else {
+                                    None
+                                };
+                                Some(SignedBrowserRequest {
+                                    headers: prepared.headers,
+                                    body,
+                                })
+                            } else {
+                                policy.0.acquire_origin_for_lease(&url, &lease).await?;
+                                None
+                            };
+                            Ok((lease, headers))
+                        }
                         .await;
-                }));
+                        let _ = tx
+                            .send(AuthorizedRequest {
+                                session,
+                                request,
+                                network,
+                                url,
+                                subresource,
+                                document_frame,
+                                result,
+                            })
+                            .await;
+                    }));
             } else if url.starts_with("data:") || url == "about:blank" || url.starts_with("blob:") {
                 socket
                     .command(

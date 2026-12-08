@@ -20,7 +20,9 @@ stays on the custom **io_uring** reactors. Excluded transports are scheduled on
 bounded **Tokio islands** (`crawl4rs_async::island::spawn` / `initialize`) so
 compio does not host their upstream drivers: TiKV connect, S3 construction and
 object I/O, Redis robots-cache commands, CDP/browser pool work, and
-wire/webhook Hyper clients.
+wire/webhook Hyper clients. Optional `OXCRAWL_PIN_CORES=1` pins the
+orchestration thread and ring shards for thread-per-core locality; measure
+before enabling in production.
 
 ## Approved dependency integrations
 

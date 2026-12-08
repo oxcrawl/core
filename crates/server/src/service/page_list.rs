@@ -122,13 +122,14 @@ mod tests {
         buffer.output.write_all(br#"{"pages":[]}"#).unwrap();
         let (started, running) = oneshot::channel();
         let (resume, paused) = std::sync::mpsc::channel();
+        // Tokio test runtime: abort-then-await matches `tokio::task::JoinHandle`.
         let request = tokio::spawn(crawl4rs_core::run_cpu(move || {
             started.send(()).unwrap();
             paused.recv().unwrap();
             buffer
         }));
         let timeout = Duration::from_secs(5);
-        tokio::time::timeout(timeout, running)
+        crawl4rs_async::timeout(timeout, running)
             .await
             .unwrap()
             .unwrap();
@@ -136,7 +137,7 @@ mod tests {
         assert!(matches!(request.await, Err(error) if error.is_cancelled()));
         assert!(SLOTS.try_acquire().is_err());
         resume.send(()).unwrap();
-        let _permit = tokio::time::timeout(timeout, SLOTS.acquire())
+        let _permit = crawl4rs_async::timeout(timeout, SLOTS.acquire())
             .await
             .unwrap()
             .unwrap();

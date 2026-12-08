@@ -203,8 +203,8 @@ impl SharedCache {
                     let config = redis::AsyncConnectionConfig::new()
                         .set_connection_timeout(Some(request_budget))
                         .set_response_timeout(Some(request_budget));
-                    let result = tokio::time::timeout_at(
-                        tokio::time::Instant::from_std(deadline),
+                    let result = crawl4rs_async::timeout_at(
+                        deadline,
                         client.get_multiplexed_async_connection_with_config(&config),
                     )
                     .await;
@@ -219,12 +219,7 @@ impl SharedCache {
                 }
             };
             let mut conn = shared.as_ref().clone();
-            match tokio::time::timeout_at(
-                tokio::time::Instant::from_std(deadline),
-                command.query_async(&mut conn),
-            )
-            .await
-            {
+            match crawl4rs_async::timeout_at(deadline, command.query_async(&mut conn)).await {
                 Ok(Ok(value)) => Some(value),
                 _ => {
                     if let Ok(mut state) = connection.try_lock()

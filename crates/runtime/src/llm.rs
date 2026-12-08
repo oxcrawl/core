@@ -105,17 +105,15 @@ impl LlmClient for OpenAiLlm {
         let attempts = self.settings.attempts.clamp(1, 6);
         let mut last = CrawlError::Other("llm request failed".into());
         for attempt in 0..attempts {
-            let outcome = crawl4rs_async::timeout(
-                self.settings.request_timeout,
-                self.once(&url, &payload),
-            )
-            .await
-            .unwrap_or_else(|_| {
-                Err(CrawlError::Other(format!(
-                    "llm request timed out after {}s",
-                    self.settings.request_timeout.as_secs_f32()
-                )))
-            });
+            let outcome =
+                crawl4rs_async::timeout(self.settings.request_timeout, self.once(&url, &payload))
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(CrawlError::Other(format!(
+                            "llm request timed out after {}s",
+                            self.settings.request_timeout.as_secs_f32()
+                        )))
+                    });
             match outcome {
                 Ok(text) => return Ok(text),
                 Err(err) => {

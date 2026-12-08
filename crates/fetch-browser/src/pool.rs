@@ -1,11 +1,11 @@
 use async_trait::async_trait;
+use crawl4rs_async::sync::{Mutex, Notify};
 use crawl4rs_core::{BrowserConfig, CrawlError, FetchRequest, FetchedPage, Fetcher};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
-use tokio::sync::{Mutex, Notify};
 use xxhash_rust::xxh3::Xxh3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -178,8 +178,7 @@ impl BrowserPool {
     async fn run_on_island(&self, req: &FetchRequest) -> Result<FetchedPage, CrawlError> {
         let deadline = Instant::now() + req.timeout;
         let mut stage = "admission";
-        match crawl4rs_async::timeout_at(deadline, self.run_until(req, deadline, &mut stage))
-            .await
+        match crawl4rs_async::timeout_at(deadline, self.run_until(req, deadline, &mut stage)).await
         {
             Ok(result) => result,
             Err(_) => Err(CrawlError::fetch(format!(
