@@ -315,7 +315,7 @@ series. Run the existing I/O capability probes inside the deployed runtime
 with its actual seccomp and service settings. Use measurements to qualify
 optional SQPOLL, NAPI busy polling and kTLS before enabling them.
 
-Require the `Ubuntu 26.04 baseline` and existing CI checks through the GitHub
+Require the `Ubuntu 26.04 baseline`, `Ubuntu PD and TiKV`, and existing CI checks through the GitHub
 `main` branch ruleset. Require pull requests, require checks on the current
 merge candidate, and configure an empty bypass list. GitHub must enforce
 these settings to block direct pushes and merges on failed or missing checks.

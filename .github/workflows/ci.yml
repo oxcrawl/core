@@ -30,6 +30,30 @@ jobs:
           persist-credentials: false
       - run: bash scripts/check-ubuntu-baseline.sh
       - run: python3 scripts/check-ubuntu-images.py
+  ubuntu-data:
+    name: Ubuntu PD and TiKV
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: bash scripts/check-ubuntu-baseline.sh
+      - name: Verify regional state and worker admission on Ubuntu PD and TiKV
+        env:
+          CORE_TEST_CONTAINER_RUNTIME: docker
+          CORE_TEST_PD_IMAGE: localhost/oxcrawl-pd:ubuntu26.04
+          CORE_TEST_TIKV_IMAGE: localhost/oxcrawl-tikv:ubuntu26.04
+        run: |
+          set -euo pipefail
+          for component in pd tikv; do
+            image="localhost/oxcrawl-$component:ubuntu26.04"
+            docker build -f "deploy/tikv/Dockerfile.$component" -t "$image" deploy/tikv
+            docker run --rm --network none --entrypoint sh "$image" -ec '. /etc/os-release; test "$ID:$VERSION_ID" = ubuntu:26.04'
+            docker run --rm --network none "$image" --version
+          done
+          bash scripts/test-regional-tikv.sh --state-only
+
   rust-quality:
     name: Rust quality
     runs-on: ubuntu-26.04
@@ -108,20 +132,6 @@ jobs:
         env:
           CORE_TEST_CONTAINER_RUNTIME: docker
         run: bash scripts/test-robots-redis.sh
-      - name: Verify regional state and worker admission on Ubuntu PD and TiKV
-        env:
-          CORE_TEST_CONTAINER_RUNTIME: docker
-          CORE_TEST_PD_IMAGE: localhost/oxcrawl-pd:ubuntu26.04
-          CORE_TEST_TIKV_IMAGE: localhost/oxcrawl-tikv:ubuntu26.04
-        run: |
-          set -euo pipefail
-          for component in pd tikv; do
-            image="localhost/oxcrawl-$component:ubuntu26.04"
-            docker build -f "deploy/tikv/Dockerfile.$component" -t "$image" deploy/tikv
-            docker run --rm --network none --entrypoint sh "$image" -ec '. /etc/os-release; test "$ID:$VERSION_ID" = ubuntu:26.04'
-            docker run --rm --network none "$image" --version
-          done
-          bash scripts/test-regional-tikv.sh --state-only
       - name: Verify quality benchmark accounting
         run: python3 -m unittest discover -s crates/bench/quality -p 'test_*.py'
 
