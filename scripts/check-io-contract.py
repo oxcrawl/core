@@ -119,6 +119,18 @@ def strict_blocked(owned, contract):
     return bool(owned or contract["unmigrated_transports"])
 
 
+def allowance_increases(current, previous):
+    """Keys that grew, but only when the recorded total grew too.
+
+    A file move rewrites the path in the key and drops the old one. That is
+    not a larger allowance. A net-new call site raises the total and is refused.
+    """
+    increases = {key: count for key, count in current.items() if count > previous.get(key, 0)}
+    if increases and sum(current.values()) > sum(previous.values()):
+        return increases
+    return {}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--strict", action="store_true")
@@ -154,7 +166,7 @@ def main():
         previous = subprocess.run(["git", "show", f"{args.baseline_ref}:scripts/io-debt.json"], cwd=ROOT, text=True, capture_output=True)
         if previous.returncode == 0:
             old = json.loads(previous.stdout)
-            increases = {key: count for key, count in baseline.items() if count > old.get(key, 0)}
+            increases = allowance_increases(baseline, old)
             if increases:
                 print("Refusing to increase the migration allowance:", json.dumps(increases, indent=2), file=sys.stderr)
                 return 1
@@ -171,7 +183,7 @@ def main():
                 except (ValueError, TypeError) as error:
                     print(f"Invalid baseline I/O contract: {error}", file=sys.stderr)
                     return 1
-                increases = {key: count for key, count in exclusions.items() if count > old_exclusions.get(key, 0)}
+                increases = allowance_increases(exclusions, old_exclusions)
                 if increases:
                     print("Refusing to expand external dependency exclusions:", json.dumps(increases, indent=2), file=sys.stderr)
                     return 1
