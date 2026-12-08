@@ -9,8 +9,8 @@ if [[ $# == 0 || ${1:-} == --state-only ]]; then
   fi
   # Scans can see leftover queue entries, and protocol registration requires an
   # empty legacy frontier. Give these groups independent stores.
-  browser_handoff=tikv::tests::browser_handoff_uses_queue_hints_and_reports_rate_deadline
-  stopped_delivery=tikv::tests::stopped_delivery_is_atomic_across_redelivery_and_lost_commit_reply
+  browser_handoff=tikv::store::tests::browser_handoff_uses_queue_hints_and_reports_rate_deadline
+  stopped_delivery=tikv::store::tests::stopped_delivery_is_atomic_across_redelivery_and_lost_commit_reply
   direct_admission=direct_admission_leases_atomically_and_recovers_after_expiry
   selected_tests=(python3 "$script_dir/run-selected-rust-tests.py")
   # Direct admission registers a regional contract. Keep that store separate
@@ -20,6 +20,8 @@ if [[ $# == 0 || ${1:-} == --state-only ]]; then
   bash "$0" "${selected_tests[@]}" -p crawl4rs-control --test tikv_live --ignored --exact "$direct_admission"
   bash "$0" env OXCRAWL_CLUSTER_REGION=ap-northeast-1 OXCRAWL_PARTITIONS=256 \
     "${selected_tests[@]}" -p crawl4rs-server --test regional_admission --ignored
+  pending_age=tikv::store::tests::oldest_pending_age_tracks_lane_and_survives_legacy_dequeue
+  bash "$0" "${selected_tests[@]}" -p crawl4rs-control --lib --ignored --exact "$pending_age"
   if [[ ${1:-} == --state-only ]]; then
     exit 0
   fi
@@ -36,8 +38,8 @@ if [[ $# == 0 || ${1:-} == --state-only ]]; then
     internal::readiness_tests::fetch_metrics_requires_a_token_and_exports_partition_pulls
   bash "$0" "${selected_tests[@]}" -p crawl4rs-control --lib --ignored --exact "$browser_handoff"
   bash "$0" "${selected_tests[@]}" -p crawl4rs-control --lib --ignored --exact "$stopped_delivery"
-  bash "$0" cargo test --locked -p crawl4rs-control --lib tikv::tests -- --ignored --test-threads=1 \
-    --skip "$browser_handoff" --skip "$stopped_delivery"
+  bash "$0" cargo test --locked -p crawl4rs-control --lib tikv::store::tests -- --ignored --test-threads=1 \
+    --skip "$browser_handoff" --skip "$stopped_delivery" --skip "$pending_age"
   bash "$0" "${selected_tests[@]}" -p crawl4rs-server --lib --ignored --exact \
     signing_broker::tests::broker_persists_before_release_and_fences_stale_and_failed_archives
   bash "$0" "${selected_tests[@]}" -p crawl4rs-server --lib --ignored --exact \
@@ -105,7 +107,7 @@ for (( index = 0; index < pd_members; index++ )); do
   peer="http://127.0.0.1:${ports[index * 2 + 1]}"
   fixture_start "pd-$index" --network host --memory 512m \
     -v "$fixture_dir/pd.toml:/fixture-pd.toml:ro,z" \
-    docker.io/pingcap/pd@sha256:507b401ece53aba15db9628a90a1e350c3cd1b9b39c086c708e2e88541b0e7fd \
+    "${CORE_TEST_PD_IMAGE:-docker.io/pingcap/pd@sha256:507b401ece53aba15db9628a90a1e350c3cd1b9b39c086c708e2e88541b0e7fd}" \
     --name="pd-$index" --client-urls="http://$address" --advertise-client-urls="http://$address" \
     --peer-urls="$peer" --advertise-peer-urls="$peer" --initial-cluster="$initial_cluster" \
     --config=/fixture-pd.toml
@@ -121,7 +123,7 @@ for (( index = 0; index < replicas; index++ )); do
   # TiKV checks this limit at startup independently of the test container memory.
   fixture_start "tikv-$index" --network host --memory 1536m --ulimit nofile=262144:262144 \
     "${storage[@]}" -v "$fixture_dir/tikv.toml:/fixture-config.toml:ro,z" \
-    docker.io/pingcap/tikv@sha256:cdb681d570c490424d69ecc1ecda6865999f2b86ae3b2d2cb070989bf4d2701d \
+    "${CORE_TEST_TIKV_IMAGE:-docker.io/pingcap/tikv@sha256:cdb681d570c490424d69ecc1ecda6865999f2b86ae3b2d2cb070989bf4d2701d}" \
     --data-dir=/fixture --config=/fixture-config.toml \
     --addr="127.0.0.1:$kv_port" --advertise-addr="127.0.0.1:$kv_port" \
     --status-addr="127.0.0.1:$status_port" --pd="$pd_endpoints"
@@ -162,6 +164,9 @@ if [[ "$mode" != steady ]]; then
   export OXCRAWL_TEST_TIKV_DISRUPTION_RUNTIME="$fixture_runtime"
   export OXCRAWL_TEST_TIKV_DISRUPTION_STORES="$fixture_dir/stores.tsv"
   export OXCRAWL_TEST_TIKV_DISRUPTION_PD_MEMBERS="$fixture_dir/pd.tsv"
+  if [[ "$mode" == restart ]]; then
+    export OXCRAWL_TEST_TIKV_STATUS="127.0.0.1:${status_ports[0]}"
+  fi
   if [[ "$mode" == failover || "$mode" == pd-failover ]]; then
     python3 "$OXCRAWL_TEST_TIKV_DISRUPTION" ready
   fi

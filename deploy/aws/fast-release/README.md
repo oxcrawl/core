@@ -170,6 +170,34 @@ During a pending release the controller leaves slot ownership with the
 transaction. Verify adapter recovery before enabling the units in production.
 
 
+### Isolated native release rehearsal
+
+Keep Gateway and Admit on the same host and set up their shared Unix socket
+directory and slot paths before staging. Use the independent Browser smoke
+for the pinned Chromium runtime. [Socket configuration](../../../docs/local-admit-rpc.md)
+
+From a checkout of the candidate commit on the isolated Ubuntu host, put the
+bundle somewhere its sandboxed service identity can read outside home
+directories. As the host's release administrator, record the candidate evidence:
+
+```sh
+bash deploy/aws/fast-release/verify-native-candidate.sh "$bundle" "$commit" > native-evidence.log
+```
+
+The verifier checks bundle integrity, records the host kernel and unit template
+digests, verifies strict source and production dependency gates, and runs
+Admit and HTTP Fetch probes in transient systemd units and an ingress syscall
+trace. Then start the actual staging slots using the release controller and
+disposable TiKV/PD and S3 resources. Record the effective unit settings and
+drop-in digests without printing the contents of credential files.
+Rehearse blue → green → blue through Gateway, submitting and reading a page
+and resuming subscriptions from the last delivered sequence. Stop the
+selected Admit and verify the transport error. Restart it and verify socket
+cleanup and recovery using Gateway's actual service identity.
+Run the Browser smoke and record the pinned runtime digest separately.
+Exercise worker restarts and temporary TiKV/PD and S3 loss with an active
+delivery and verify that reissued leases reject old tokens.
+
 Confirm only after the component and public probes pass. An unconfirmed
 activation is reverted by the recovery timer. Component adapters, source
 routing and the Gateway state transfer must pass the production-equivalent

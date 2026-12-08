@@ -501,14 +501,34 @@ async fn fetch_metrics(
     ) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    crawl4rs_core::run_cpu(move || partition_pull_metrics_response(http, browser)).await
+    // Concurrent scrapes share one bounded TiKV sampling slot per process.
+    static QUEUE_AGE_SCRAPE: crawl4rs_async::sync::Semaphore =
+        crawl4rs_async::sync::Semaphore::const_new(1);
+    let pending_ages = if let Ok(_permit) = QUEUE_AGE_SCRAPE.try_acquire() {
+        let frontier = &service.frontier;
+        let sample = |lane| async move {
+            crawl4rs_async::timeout(Duration::from_secs(1), frontier.oldest_pending_age_ms(lane))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .flatten()
+        };
+        let (http, browser) = futures_util::future::join(sample("http"), sample("browser")).await;
+        [http, browser]
+    } else {
+        [None, None]
+    };
+    crawl4rs_core::run_cpu(move || fetch_metrics_response(http, browser, pending_ages, &service))
+        .await
 }
 
-fn partition_pull_metrics_response(
+fn fetch_metrics_response(
     http: crawl4rs_control::PartitionPullMetrics,
     browser: crawl4rs_control::PartitionPullMetrics,
+    pending_ages: [Option<u64>; 2],
+    service: &CrawlService,
 ) -> Response {
-    let body = format!(
+    let mut body = format!(
         "# HELP oxcrawl_frontier_partition_pulls_total Completed frontier partition pulls.\n\
          # TYPE oxcrawl_frontier_partition_pulls_total counter\n\
          oxcrawl_frontier_partition_pulls_total{{lane=\"http\",outcome=\"success\"}} {}\n\
@@ -517,6 +537,53 @@ fn partition_pull_metrics_response(
          oxcrawl_frontier_partition_pulls_total{{lane=\"browser\",outcome=\"error\"}} {}\n",
         http.succeeded, http.failed, browser.succeeded, browser.failed,
     );
+    body.push_str(
+        "# HELP oxcrawl_fetch_active_deliveries Fetch deliveries currently executing.\n\
+         # TYPE oxcrawl_fetch_active_deliveries gauge\n\
+         # HELP oxcrawl_fetch_lease_renew_failures_total Failed lease renewals, including timeouts and rejections.\n\
+         # TYPE oxcrawl_fetch_lease_renew_failures_total counter\n\
+         # HELP oxcrawl_fetch_lease_rejections_total Operations rejected for a missing or superseded lease.\n\
+         # TYPE oxcrawl_fetch_lease_rejections_total counter\n\
+         # HELP oxcrawl_fetch_page_commit_seconds Time to commit a newly created durable page after preparation.\n\
+         # TYPE oxcrawl_fetch_page_commit_seconds histogram\n",
+    );
+    crate::service::metrics::LaneMetrics::render(
+        &mut body,
+        ["http", "browser"].map(|lane| (lane, service.lane_metrics(lane))),
+    );
+    use std::fmt::Write;
+    body.push_str(
+        "# HELP oxcrawl_fetch_delivery_capacity Configured concurrent delivery slots.\n\
+         # TYPE oxcrawl_fetch_delivery_capacity gauge\n",
+    );
+    for lane in ["http", "browser"] {
+        let capacity = service.lane_capacity(lane);
+        let _ = writeln!(
+            body,
+            "oxcrawl_fetch_delivery_capacity{{lane=\"{lane}\"}} {capacity}"
+        );
+    }
+    body.push_str(
+        "# HELP oxcrawl_frontier_oldest_pending_age_seconds Age of the oldest timestamped queued delivery.\n\
+         # TYPE oxcrawl_frontier_oldest_pending_age_seconds gauge\n",
+    );
+    for (lane, age) in ["http", "browser"].into_iter().zip(pending_ages) {
+        if let Some(age) = age {
+            let _ = writeln!(
+                body,
+                "oxcrawl_frontier_oldest_pending_age_seconds{{lane=\"{lane}\"}} {}",
+                age as f64 / 1_000.0,
+            );
+        }
+    }
+    if let Some(conflicts) = service.frontier.transaction_conflicts() {
+        let _ = writeln!(
+            body,
+            "# HELP oxcrawl_tikv_transaction_conflicts_total Retryable TiKV state transaction conflicts observed by this process.\n\
+             # TYPE oxcrawl_tikv_transaction_conflicts_total counter\n\
+             oxcrawl_tikv_transaction_conflicts_total {conflicts}"
+        );
+    }
     (
         [
             (
@@ -960,7 +1027,15 @@ mod readiness_tests {
         let (headers, body) = response.split_once("\r\n\r\n").unwrap();
         assert!(headers.contains("content-type: text/plain; version=0.0.4; charset=utf-8"));
         assert!(headers.contains("cache-control: no-store"));
-        assert_eq!(body.lines().count(), 6);
+        assert!(body.contains("oxcrawl_fetch_active_deliveries{lane=\"http\"} 0\n"));
+        assert!(body.contains("oxcrawl_fetch_delivery_capacity{lane=\"browser\"} 0\n"));
+        assert!(body.contains("oxcrawl_fetch_lease_renew_failures_total{lane=\"browser\"} 0\n"));
+        assert!(body.contains(
+            "oxcrawl_fetch_lease_rejections_total{lane=\"http\",operation=\"publish\"} 0\n"
+        ));
+        assert!(body.contains("oxcrawl_fetch_page_commit_seconds_count{lane=\"http\"} 0\n"));
+        assert!(body.contains("oxcrawl_tikv_transaction_conflicts_total 0\n"));
+        assert!(body.contains("oxcrawl_frontier_oldest_pending_age_seconds{lane=\"browser\"} 0\n"));
         assert!(body.contains("# TYPE oxcrawl_frontier_partition_pulls_total counter\n"));
         assert!(body.contains(
             "oxcrawl_frontier_partition_pulls_total{lane=\"http\",outcome=\"success\"} 1\n"

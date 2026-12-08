@@ -21,6 +21,43 @@ Only Admit and trusted administrators should be able to create or replace
 socket paths. The launcher owns cleanup of a stopped slot's socket before
 restarting it. Use separate paths for concurrently running slots.
 
+For native systemd slots, provision a persistent `oxcrawl-admit-rpc` system
+user and group with the same name. A tmpfiles entry gives the directory a
+lifetime independent of both slots:
+
+```text
+d /run/oxcrawl-admit-rpc 2750 oxcrawl-admit-rpc oxcrawl-admit-rpc -
+```
+
+On a same-host installation, add this drop-in to
+`oxcrawl-native-admit@.service`. The supported instances are `admit-blue`
+and `admit-green`. systemd runs the pre-start command after the prior
+instance has stopped. It only removes the stale path for the selected
+instance.
+
+```ini
+[Service]
+DynamicUser=no
+User=oxcrawl-admit-rpc
+Group=oxcrawl-admit-rpc
+UMask=0007
+Environment=OXCRAWL_ADMIT_RPC_SOCKET=/run/oxcrawl-admit-rpc/%i.sock
+ExecStartPre=/usr/bin/rm -f -- /run/oxcrawl-admit-rpc/%i.sock
+```
+
+Add this drop-in to `oxcrawl-native-gateway@.service`:
+
+```ini
+[Service]
+SupplementaryGroups=oxcrawl-admit-rpc
+Environment=OXCRAWL_ADMIT_RPC_DIRECTORY=/run/oxcrawl-admit-rpc
+```
+
+Both slots still need the existing worker token and selector configuration.
+Verify socket write access and parent directory traversal from the running
+Gateway identity. Run the blue and green units together during the rehearsal
+and verify that restarting either Admit leaves the other socket usable.
+
 ## Protocol
 
 Each connection carries one request and one or more responses. The 10-byte
@@ -47,4 +84,4 @@ Compile the Gateway library tests and supply the test binary's absolute path as
 `OXCRAWL_TEST_RPC_GATEWAY_BIN` when running Core's
 `local_rpc::tests::reads_durable_page_and_replays_events_over_uds` test with a
 disposable PostgreSQL fixture. This exercises the actual Gateway client against the
-Admit RPC handler with a stored page and a resumed event cursor.
+Admit RPC handlers with a stored page and a resumed event cursor, selecting blue, then green, then blue again.

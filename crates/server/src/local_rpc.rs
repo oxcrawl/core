@@ -450,8 +450,8 @@ mod tests {
         jobs.set_status(&id, "done").await.unwrap();
         let state = Arc::new(WorkerState {
             service: Arc::new(crate::service::CrawlService::new(
-                Arc::new(crawl4rs::Crawler::idle()),
-                jobs,
+                Arc::new(crawl4rs::Crawler::from_pipeline(crate::tests::pipeline())),
+                jobs.clone(),
                 Arc::new(DirBlob::open(directory.path().join("blobs")).unwrap()),
                 Arc::new(MemoryFrontier::cluster()),
                 crate::service::WorkerRole::Http,
@@ -464,10 +464,41 @@ mod tests {
         });
         let (stop, shutdown) = watch::channel(false);
         let listen = socket.clone();
-        let server = tokio::spawn(async move { serve(&listen, state, shutdown).await });
-        timeout(Duration::from_secs(5), async {
-            while !socket.exists() {
+        let blue = tokio::spawn({
+            let state = state.clone();
+            let shutdown = shutdown.clone();
+            async move { serve(&listen, state, shutdown).await }
+        });
+        let green_socket = directory.path().join("admit-green.sock");
+        let green = tokio::spawn({
+            let listen = green_socket.clone();
+            async move { serve(&listen, state, shutdown).await }
+        });
+        timeout(Duration::from_secs(15), async {
+            while !socket.exists() || !green_socket.exists() {
                 sleep(Duration::from_millis(5)).await;
+            }
+            for (slot, path) in [("blue", &socket), ("green", &green_socket)] {
+                let mut submit = connect(
+                    path,
+                    2,
+                    "fixture-token",
+                    json!({
+                        "admission": {
+                            "tenant": "local-rpc-test",
+                            "urls": ["https://example.com/"],
+                            "config": crawl4rs_core::CrawlerRunConfig::default(),
+                            "idempotency_key": slot,
+                        },
+                        "early_result": false,
+                    }),
+                )
+                .await;
+                let (tag, payload) = read(&mut submit).await;
+                assert_eq!(tag, 1, "{payload}");
+                assert_eq!(payload["kind"], "created");
+                let submitted_id = payload["crawl_id"].as_str().unwrap();
+                assert!(jobs.get(submitted_id).await.unwrap().is_some());
             }
             let mut rejected = connect(&socket, 5, "wrong-token", json!(id)).await;
             assert_eq!(read(&mut rejected).await.0, 2);
@@ -490,25 +521,39 @@ mod tests {
             assert_eq!(payload["events"][0]["seq"], done.seq);
             assert_eq!(read(&mut stream).await.1["terminal"], true);
             if let Some(gateway) = std::env::var_os("OXCRAWL_TEST_RPC_GATEWAY_BIN") {
-                std::fs::write(directory.path().join("admit-slot"), b"blue\n").unwrap();
                 let dir = directory.path().to_owned();
                 let id = id.clone();
                 let status = tokio::task::spawn_blocking(move || {
-                    std::process::Command::new(gateway)
-                        .args(["--ignored", "--exact", "worker::local_rpc::admit_fixture::gateway_reads_admit_page_and_replays_events"])
-                        .env("OXCRAWL_TEST_RPC_DIRECTORY", dir)
-                        .env("OXCRAWL_TEST_RPC_CRAWL_ID", id)
-                        .env("OXCRAWL_TEST_RPC_AFTER", cursor.seq.to_string())
-                        .status()
-                        .unwrap()
-                }).await.unwrap();
-                assert!(status.success());
+                    let selector = dir.join("admit-slot");
+                    let blue = dir.join("admit-blue.sock");
+                    let offline_blue = dir.join("admit-blue.offline");
+                    for slot in ["blue", "green", "blue"] {
+                        if slot == "green" {
+                            // A client ignoring the selector must fail this leg.
+                            std::fs::rename(&blue, &offline_blue).unwrap();
+                        }
+                        std::fs::write(&selector, format!("{slot}\n")).unwrap();
+                        let status = std::process::Command::new(&gateway)
+                            .args(["--ignored", "--exact", "worker::local_rpc::admit_fixture::gateway_reads_admit_page_and_replays_events"])
+                            .env("OXCRAWL_TEST_RPC_DIRECTORY", &dir)
+                            .env("OXCRAWL_TEST_RPC_CRAWL_ID", &id)
+                            .env("OXCRAWL_TEST_RPC_AFTER", cursor.seq.to_string())
+                            .status()
+                            .unwrap();
+                        if slot == "green" {
+                            std::fs::rename(&offline_blue, &blue).unwrap();
+                        }
+                        assert!(status.success(), "{slot} fixture failed");
+                    }
+                }).await;
+                status.unwrap();
             }
         })
         .await
         .unwrap();
         stop.send(true).unwrap();
-        server.await.unwrap().unwrap();
+        blue.await.unwrap().unwrap();
+        green.await.unwrap().unwrap();
     }
 
     async fn connect(path: &Path, op: u8, token: &str, body: Value) -> UnixStream {

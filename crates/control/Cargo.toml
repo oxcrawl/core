@@ -47,6 +47,7 @@ uuid = { workspace = true }
 xxhash-rust = { workspace = true }
 
 [dev-dependencies]
+compio = { workspace = true }
 tokio = { workspace = true, features = ["macros", "net", "test-util"] }
 tokio-postgres = "0.7.18"
 crawl4rs-fetch-uring = { workspace = true }
