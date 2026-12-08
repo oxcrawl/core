@@ -7,7 +7,7 @@ name: crawl4rs-tikv
 
 services:
   pd0:
-    image: pingcap/pd:v8.5.0
+    image: pingcap/pd:v8.5.8
     command:
       - --name=pd0
       - --client-urls=http://0.0.0.0:2379
@@ -19,7 +19,7 @@ services:
     volumes: [pd0:/data]
     networks: [data]
   pd1:
-    image: pingcap/pd:v8.5.0
+    image: pingcap/pd:v8.5.8
     command:
       - --name=pd1
       - --client-urls=http://0.0.0.0:2379
@@ -31,7 +31,7 @@ services:
     volumes: [pd1:/data]
     networks: [data]
   pd2:
-    image: pingcap/pd:v8.5.0
+    image: pingcap/pd:v8.5.8
     command:
       - --name=pd2
       - --client-urls=http://0.0.0.0:2379
