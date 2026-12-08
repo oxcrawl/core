@@ -306,3 +306,16 @@ The guide's own `[chrome]` and `[Fuchsia]` labels stay in those projects: flat `
 - Prefer `&str`, `&[T]`, and `Option<&T>` over `&String`, `&Vec<T>`, and `&Option<T>`. Return `Result` or `Option` for recoverable failures. Panic only for a broken invariant, and use `expect` with the invariant stated. Do not turn a panic into `Ok` or `Err`. `crawl4rs_core::fault::isolate` only carries a panic from a CPU worker so the caller can `resume_unwind`. The io_uring ingress thread catches only to abort before destructors drop kernel-visible buffers.
 - Document observable behavior, errors, and panic or safety preconditions on public entry points. Give user-facing APIs a runnable example when a call sequence needs one. Each unsafe operation needs a local safety explanation covering the actual preconditions. For io_uring submissions, document the owner and how completion or cancellation ends kernel access. Justify performance-only unsafe with measurements. Use a reasoned item-level `#[expect]` when a lint conflicts with an existing interface or invariant.
 - Run formatting, strict Clippy, and the relevant tests locally before review. [Apache Iggy contributor guide](https://github.com/apache/iggy/blob/master/CONTRIBUTING.md#quality-checks)
+
+## Ubuntu 26.04 baseline
+
+Build and deploy Core on Ubuntu 26.04 LTS. The x86-64 host baseline is the
+Ubuntu Linux 7.0 kernel series, including security and ABI updates within that
+series. Run the existing I/O capability probes inside the deployed runtime
+with its actual seccomp and service settings. Use measurements to qualify
+optional SQPOLL, NAPI busy polling and kTLS before enabling them.
+
+Require the `Ubuntu 26.04 baseline` and existing CI checks through the GitHub
+`main` branch ruleset. Require pull requests, require checks on the current
+merge candidate, and configure an empty bypass list. GitHub must enforce
+these settings to block direct pushes and merges on failed or missing checks.

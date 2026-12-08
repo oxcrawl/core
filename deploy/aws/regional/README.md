@@ -267,7 +267,8 @@ disabled, matching the core fresh-fetch contract.
 
 Worker hosts initially need at least three
 `c7i.2xlarge` instances per region; this is a placement starting point. The ASG
-must use a pinned, tested AL2023 6.18 AMI, ECS cluster registration matching the
+must use a pinned, tested Ubuntu 26.04 LTS AMI with a Linux 7.0 kernel
+and a preinstalled ECS agent. Require ECS cluster registration matching the
 new cluster, instance scale-in protection, and enough ENI/IP capacity. Set its
 maximum only after quota, storage and bandwidth tests. Never upgrade and reboot
 serving hosts in place as part of a worker release. Replace drained hosts.

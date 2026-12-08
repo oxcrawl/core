@@ -2,6 +2,7 @@ name: CI
 
 on:
   pull_request:
+  merge_group:
   push:
     branches: [main]
 
@@ -19,6 +20,16 @@ env:
   CARGO_PROFILE_TEST_DEBUG: line-tables-only
 
 jobs:
+  ubuntu-baseline:
+    name: Ubuntu 26.04 baseline
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: bash scripts/check-ubuntu-baseline.sh
+      - run: python3 scripts/check-ubuntu-images.py
   rust-quality:
     name: Rust quality
     runs-on: ubuntu-26.04
@@ -97,10 +108,20 @@ jobs:
         env:
           CORE_TEST_CONTAINER_RUNTIME: docker
         run: bash scripts/test-robots-redis.sh
-      - name: Verify regional state and worker admission on isolated TiKV
+      - name: Verify regional state and worker admission on Ubuntu PD and TiKV
         env:
           CORE_TEST_CONTAINER_RUNTIME: docker
-        run: bash scripts/test-regional-tikv.sh --state-only
+          CORE_TEST_PD_IMAGE: localhost/oxcrawl-pd:ubuntu26.04
+          CORE_TEST_TIKV_IMAGE: localhost/oxcrawl-tikv:ubuntu26.04
+        run: |
+          set -euo pipefail
+          for component in pd tikv; do
+            image="localhost/oxcrawl-$component:ubuntu26.04"
+            docker build -f "deploy/tikv/Dockerfile.$component" -t "$image" deploy/tikv
+            docker run --rm --network none --entrypoint sh "$image" -ec '. /etc/os-release; test "$ID:$VERSION_ID" = ubuntu:26.04'
+            docker run --rm --network none "$image" --version
+          done
+          bash scripts/test-regional-tikv.sh --state-only
       - name: Verify quality benchmark accounting
         run: python3 -m unittest discover -s crates/bench/quality -p 'test_*.py'
 
@@ -108,7 +129,7 @@ jobs:
     name: ci
     needs: rust-quality
     # The shared runner pool provides real rings, local databases and syscall tracing.
-    if: github.event_name == 'pull_request' && github.event.repository.private == true && github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event.repository.private == true && (github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))
     runs-on: [self-hosted, linux, x64, core-linux-x64]
     timeout-minutes: 90
     env:
