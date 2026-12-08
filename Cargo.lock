@@ -1106,7 +1106,9 @@ dependencies = [
  "async-trait",
  "base64 0.23.1",
  "bytes",
+ "compio",
  "crawl4rs",
+ "crawl4rs-async",
  "crawl4rs-core",
  "crawl4rs-fetch-uring",
  "crawl4rs-html",
@@ -1134,9 +1136,9 @@ name = "crawl4rs-billing"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "compio",
  "crawl4rs-async",
  "crawl4rs-control",
- "tokio",
  "tracing",
 ]
 
@@ -1324,11 +1326,12 @@ name = "crawl4rs-observe"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "compio",
+ "crawl4rs-async",
  "crawl4rs-core",
  "io-uring",
  "libc",
  "tempfile",
- "tokio",
  "tracing",
 ]
 

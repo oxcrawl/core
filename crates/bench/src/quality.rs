@@ -70,7 +70,7 @@ fn save_result(dir: &Path, mut result: CrawlResult) {
         &serde_json::to_value(result).unwrap(),
     );
 }
-#[tokio::main]
+#[compio::main]
 async fn main() {
     let args: Vec<_> = std::env::args().collect();
     match args.get(1).map(String::as_str) {

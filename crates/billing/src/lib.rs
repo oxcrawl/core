@@ -191,11 +191,11 @@ impl UsageReporter {
     }
 
     /// Flushes every `every` until the returned task is aborted.
-    pub fn spawn_flusher(&self, every: Duration) -> tokio::task::JoinHandle<()> {
+    pub fn spawn_flusher(&self, every: Duration) -> crawl4rs_async::JoinHandle<()> {
         let reporter = self.clone();
-        tokio::spawn(async move {
-            let mut tick = tokio::time::interval(every);
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        crawl4rs_async::spawn(async move {
+            let mut tick = crawl4rs_async::interval(every);
+            tick.set_missed_tick_behavior(crawl4rs_async::MissedTickBehavior::Delay);
             tick.tick().await;
             loop {
                 tick.tick().await;
@@ -292,7 +292,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn pages_of_one_tenant_become_one_ledger_write() {
         let ledger = TestLedger::failing(0);
         let usage = UsageReporter::new(ledger.clone());
@@ -319,7 +319,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn a_failed_write_is_kept_and_added_to_the_next_batch() {
         let ledger = TestLedger::failing(1);
         let usage = UsageReporter::new(ledger.clone());
@@ -334,7 +334,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn forgetting_a_tenant_drops_what_it_had_not_written() {
         let ledger = TestLedger::failing(0);
         let usage = UsageReporter::new(ledger.clone());

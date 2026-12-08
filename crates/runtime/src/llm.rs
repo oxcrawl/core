@@ -105,21 +105,23 @@ impl LlmClient for OpenAiLlm {
         let attempts = self.settings.attempts.clamp(1, 6);
         let mut last = CrawlError::Other("llm request failed".into());
         for attempt in 0..attempts {
-            let outcome =
-                tokio::time::timeout(self.settings.request_timeout, self.once(&url, &payload))
-                    .await
-                    .unwrap_or_else(|_| {
-                        Err(CrawlError::Other(format!(
-                            "llm request timed out after {}s",
-                            self.settings.request_timeout.as_secs_f32()
-                        )))
-                    });
+            let outcome = crawl4rs_async::timeout(
+                self.settings.request_timeout,
+                self.once(&url, &payload),
+            )
+            .await
+            .unwrap_or_else(|_| {
+                Err(CrawlError::Other(format!(
+                    "llm request timed out after {}s",
+                    self.settings.request_timeout.as_secs_f32()
+                )))
+            });
             match outcome {
                 Ok(text) => return Ok(text),
                 Err(err) => {
                     last = err;
                     if attempt + 1 < attempts {
-                        tokio::time::sleep(delay).await;
+                        crawl4rs_async::sleep(delay).await;
                         delay = delay.mul_f32(self.settings.factor.max(1.0));
                     }
                 }
@@ -203,7 +205,7 @@ mod tests {
         assert!(!debug.contains("fixture-key"));
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn a_provider_that_never_answers_times_out() {
         use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -239,7 +241,7 @@ mod tests {
             },
             transport.clone(),
         );
-        let error = tokio::time::timeout(Duration::from_secs(5), llm.complete("hello"))
+        let error = crawl4rs_async::timeout(Duration::from_secs(5), llm.complete("hello"))
             .await
             .expect("the client must enforce its own request timeout")
             .unwrap_err();

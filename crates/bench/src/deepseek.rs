@@ -7,10 +7,10 @@
 
 use bytes::Bytes;
 use crawl4rs::{CacheMode, Crawler, CrawlerRunConfig, FetchMode, Options, default_user_agent};
+use crawl4rs_async::hyper_exec::IslandExecutor;
 use http_body_util::{BodyExt, Full};
 use hyper_rustls::HttpsConnectorBuilder;
 use hyper_util::client::legacy::Client;
-use hyper_util::rt::TokioExecutor;
 use serde_json::{Value, json};
 use std::time::Instant;
 
@@ -42,7 +42,7 @@ struct DeepSeek {
     >,
 }
 
-#[tokio::main]
+#[compio::main]
 async fn main() {
     let api_key = match std::env::var("DEEPSEEK_API_KEY") {
         Ok(key) if !key.trim().is_empty() => key,
@@ -200,6 +200,7 @@ async fn main() {
 
 impl DeepSeek {
     fn new(api_key: String) -> Self {
+        crawl4rs_async::island::initialize();
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let https = HttpsConnectorBuilder::new()
             .with_webpki_roots()
@@ -208,7 +209,7 @@ impl DeepSeek {
             .build();
         Self {
             api_key,
-            client: Client::builder(TokioExecutor::new()).build(https),
+            client: Client::builder(IslandExecutor).build(https),
         }
     }
 
@@ -247,7 +248,12 @@ impl DeepSeek {
                 };
             }
         };
-        let response = match self.client.request(request).await {
+        let client = self.client.clone();
+        let response = match crawl4rs_async::island::spawn(async move {
+            client.request(request).await
+        })
+        .await
+        {
             Ok(response) => response,
             Err(err) => {
                 return Side {
@@ -261,7 +267,11 @@ impl DeepSeek {
             }
         };
         let status = response.status();
-        let bytes = match response.into_body().collect().await {
+        let bytes = match crawl4rs_async::island::spawn(async move {
+            response.into_body().collect().await
+        })
+        .await
+        {
             Ok(collected) => collected.to_bytes(),
             Err(err) => {
                 return Side {

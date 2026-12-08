@@ -17,14 +17,19 @@ use tokio::{
 struct Coordinator(String);
 impl Coordinator {
     async fn call(&self, op: &str, key: &str, ms: u64) -> Result<u64, CrawlError> {
-        let mut sock = UnixStream::connect(&self.0).await?;
-        sock.write_all(format!("{}\n", json!([op, key, ms])).as_bytes())
-            .await?;
-        let mut line = String::new();
-        BufReader::new(sock).read_line(&mut line).await?;
-        line.trim()
-            .parse()
-            .map_err(|_| CrawlError::Other("benchmark coordinator unavailable".into()))
+        let path = self.0.clone();
+        let payload = format!("{}\n", json!([op, key, ms]));
+        crawl4rs_async::island::initialize();
+        crawl4rs_async::island::spawn(async move {
+            let mut sock = UnixStream::connect(&path).await?;
+            sock.write_all(payload.as_bytes()).await?;
+            let mut line = String::new();
+            BufReader::new(sock).read_line(&mut line).await?;
+            line.trim()
+                .parse()
+                .map_err(|_| CrawlError::Other("benchmark coordinator unavailable".into()))
+        })
+        .await
     }
 }
 #[async_trait]
@@ -130,7 +135,7 @@ impl PageProcessor for MeasuredProcessor {
     }
 }
 
-#[tokio::main(flavor = "multi_thread", worker_threads = 4)]
+#[compio::main]
 async fn main() {
     let coordinator = Arc::new(Coordinator(
         std::env::args().nth(1).expect("coordinator socket"),
@@ -171,7 +176,7 @@ async fn main() {
         let job: Value = serde_json::from_str(&line.unwrap()).unwrap();
         let mut pipeline = pipeline.clone();
         let permit = admission.clone().acquire_owned().await.unwrap();
-        tokio::spawn(async move {
+        crawl4rs_async::spawn(async move {
             let _permit = permit;
             let start = Instant::now();
             let mode = if job["mode"] == "auto" {

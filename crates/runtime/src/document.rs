@@ -26,7 +26,7 @@ pub fn parser_from_env(transport: Arc<dyn Fetcher>) -> std::io::Result<Arc<dyn D
         transport,
         endpoint,
         token: std::env::var("CRAWL4RS_DOCUMENT_PARSER_TOKEN").unwrap_or_default(),
-        slots: tokio::sync::Semaphore::new(4),
+        slots: crawl4rs_async::sync::Semaphore::new(4),
     }))
 }
 
@@ -34,7 +34,7 @@ struct RemoteParser {
     transport: Arc<dyn Fetcher>,
     endpoint: String,
     token: String,
-    slots: tokio::sync::Semaphore,
+    slots: crawl4rs_async::sync::Semaphore,
 }
 
 #[async_trait]
@@ -80,7 +80,7 @@ impl DocumentParser for RemoteParser {
         if !self.token.is_empty() {
             headers.push(("authorization".into(), format!("Bearer {}", self.token)));
         }
-        let response = tokio::time::timeout(
+        let response = crawl4rs_async::timeout(
             Duration::from_secs(60),
             self.transport.fetch(FetchRequest {
                 url: self.endpoint.clone(),

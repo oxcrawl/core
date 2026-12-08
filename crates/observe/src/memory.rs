@@ -1,8 +1,8 @@
 use async_trait::async_trait;
+use crawl4rs_async::sync::Notify;
 use crawl4rs_core::MemoryGate;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use tokio::sync::Notify;
 
 #[derive(Debug, Clone)]
 pub struct MemorySnapshot {
@@ -109,7 +109,7 @@ impl MemoryGate for AdaptiveMemory {
             {
                 return;
             }
-            tokio::select! {
+            crawl4rs_async::select! {
                 _ = notified => {},
                 changed = samples.changed(), if monitoring => { if changed.is_err() {monitoring=false;} }
             }
@@ -137,7 +137,7 @@ mod tests {
         assert!(proc_pressure("MemAvailable: 40 kB").is_none());
         assert!(proc_pressure("MemTotal: 1 kB\nMemAvailable: 40 kB").is_none());
     }
-    #[tokio::test]
+    #[compio::test]
     async fn pressure_is_in_range() {
         crate::ring_sampler::initialize().await.unwrap();
         let snap = memory_pressure();
@@ -145,7 +145,7 @@ mod tests {
         assert!(snap.total_bytes > 0);
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn gate_enter_exit() {
         let gate = AdaptiveMemory::new(1, 4);
         gate.enter().await;
