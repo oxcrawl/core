@@ -21,8 +21,10 @@ bounded **Tokio islands** (`crawl4rs_async::island::spawn` / `initialize`) so
 compio does not host their upstream drivers: TiKV connect, S3 construction and
 object I/O, Redis robots-cache commands, CDP/browser pool work, and
 wire/webhook Hyper clients. Optional `OXCRAWL_PIN_CORES=1` pins the
-orchestration thread and ring shards for thread-per-core locality; measure
-before enabling in production.
+orchestration thread after island/CPU/ring pools start, and pins ring shards
+for thread-per-core locality; measure before enabling in production.
+Orchestration itself may fall back to compio's polling driver when the host
+denies io_uring for that ring; owned payload I/O still requires fetch-uring.
 
 ## Approved dependency integrations
 

@@ -9,7 +9,8 @@ integration call sites and their limits are in scripts/io-contract.json.
 - Process orchestration (Admit/Fetch scheduling, timers, join sets, signals) runs
   on compio via `crawl4rs-async`. Do not reintroduce a process-wide multi-thread
   Tokio runtime for worker orchestration. Optional `OXCRAWL_PIN_CORES=1` pins the
-  orchestration thread and fetch-uring shards; measure before enabling.
+  orchestration thread after worker pools start, and pins fetch-uring shards;
+  measure before enabling.
 - Core-owned direct socket and filesystem payload I/O must use io_uring.
   Do not add Tokio/Mio sockets, synchronous file/network I/O, blocking DNS, or wrap I/O in
   spawn_blocking. Async syntax alone does not establish compliance.

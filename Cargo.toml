@@ -69,6 +69,9 @@ compio = { version = "0.19", default-features = false, features = [
     "time",
     "signal",
     "io-uring",
+    # Fusion fallback when the host denies io_uring for the orchestration ring
+    # (owned payload I/O still uses crawl4rs-fetch-uring).
+    "polling",
 ] }
 async-trait = "0.1"
 serde = { version = "1", features = ["derive"] }
