@@ -9,13 +9,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crawl4rs_async::sync::{Semaphore, watch};
 use crawl4rs_control::{CrawlHeader, FrontierItem};
 use crawl4rs_core::{
     CrawlError, CrawlerRunConfig, FailureCode, FetchRequest, Fetcher, PageDocument,
 };
 use crawl4rs_wire::PageRequest;
 use serde::{Deserialize, Serialize};
-use crawl4rs_async::sync::{Semaphore, watch};
 
 use super::{AdmissionKind, AdmitOutcome, CrawlService, RequestFailure, WorkerRole};
 

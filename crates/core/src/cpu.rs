@@ -1,10 +1,10 @@
 //! Process-lifetime bounded CPU workers. Request cancellation never frees a busy slot.
+use crawl4rs_async::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use std::{
     io,
     sync::{Arc, Mutex, OnceLock, mpsc},
     thread,
 };
-use crawl4rs_async::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 type Work = Box<dyn FnOnce() + Send>;
 type Outcome<T> = std::thread::Result<T>;
 struct Job {

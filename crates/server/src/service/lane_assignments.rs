@@ -1,11 +1,11 @@
 //! Refresh lane ownership without replacing an in-flight queue pull.
 
+use crawl4rs_async::sync::watch;
+use crawl4rs_async::{Instant, sleep_until, timeout, timeout_at};
 use crawl4rs_control::{CLAIM_REFRESH_MS, ControlError, Frontier, FrontierPull, LIVE_REFRESH_MS};
 use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
-use crawl4rs_async::sync::watch;
-use crawl4rs_async::{Instant, sleep_until, timeout, timeout_at};
 
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(1);
 const PULL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);

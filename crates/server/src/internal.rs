@@ -1263,7 +1263,8 @@ mod readiness_tests {
         assert_eq!(approved.body["extracted"], json!({"count": 15}));
 
         let (stop_cleanup, shutdown) = crawl4rs_async::sync::watch::channel(false);
-        let cleanup = crawl4rs_async::spawn(async move { service.expire_projections(shutdown).await });
+        let cleanup =
+            crawl4rs_async::spawn(async move { service.expire_projections(shutdown).await });
         let sweep = crawl4rs_async::timeout(Duration::from_secs(5), async {
             loop {
                 let stored = store.list_pages_for_purge(&crawl_id, 0, 3).await.unwrap();
@@ -1397,10 +1398,13 @@ mod readiness_tests {
                     "POST {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n{headers}Content-Type: application/json\r\nContent-Length: 1\r\n\r\n{{"
                 ).as_bytes()).await.unwrap();
                 let mut response = String::new();
-                crawl4rs_async::timeout(Duration::from_secs(2), stream.read_to_string(&mut response))
-                    .await
-                    .unwrap()
-                    .unwrap();
+                crawl4rs_async::timeout(
+                    Duration::from_secs(2),
+                    stream.read_to_string(&mut response),
+                )
+                .await
+                .unwrap()
+                .unwrap();
                 assert!(
                     response.starts_with(&format!("HTTP/1.1 {status}")),
                     "{path}: {response}"
@@ -1587,10 +1591,13 @@ mod readiness_tests {
                     "POST {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nx-internal-token: test-token\r\nContent-Type: application/json\r\nContent-Length: 1\r\n\r\n{{"
                 ).as_bytes()).await.unwrap();
                 let mut response = String::new();
-                crawl4rs_async::timeout(Duration::from_secs(2), stream.read_to_string(&mut response))
-                    .await
-                    .unwrap()
-                    .unwrap();
+                crawl4rs_async::timeout(
+                    Duration::from_secs(2),
+                    stream.read_to_string(&mut response),
+                )
+                .await
+                .unwrap()
+                .unwrap();
                 assert!(response.starts_with(expected), "{path}: {response}");
             }
             let token = "x-internal-token: test-token\r\n";
@@ -1989,7 +1996,8 @@ mod readiness_tests {
             let fixture = Router::new().route("/", get(|| async {
                 axum::response::Html("<!doctype html><html><body><main><h1>Chromium fixture</h1><p id='rendered'></p></main><script>document.querySelector('#rendered').textContent = 'Chromium rendered the direct page and committed the visible article.';</script></body></html>")
             }));
-            let http = crawl4rs_async::spawn(async move { axum::serve(listener, fixture).await.unwrap() });
+            let http =
+                crawl4rs_async::spawn(async move { axum::serve(listener, fixture).await.unwrap() });
             pipeline.browser = Arc::new(FixtureBrowser {
                 inner: chromium.pipeline().browser.clone(),
                 address,

@@ -44,9 +44,9 @@ impl Interval {
                 }
                 MissedTickBehavior::Skip => {
                     let period_ns = self.period.as_nanos().max(1);
-                    let periods =
-                        u32::try_from((now - self.next).as_nanos() / period_ns).unwrap_or(u32::MAX)
-                            + 1;
+                    let periods = u32::try_from((now - self.next).as_nanos() / period_ns)
+                        .unwrap_or(u32::MAX)
+                        + 1;
                     self.next += self.period.saturating_mul(periods);
                     if self.next > now {
                         sleep_until(self.next).await;
@@ -77,6 +77,8 @@ pub fn interval_at(start: StdInstant, period: Duration) -> Interval {
 
 #[cfg(feature = "compio-runtime")]
 fn enter_sleep(duration: Duration) -> tokio::time::Sleep {
+    // Always create timers on the island so they stay aligned with wall-clock
+    // `Instant` used across orchestration. Do not bind to a paused test runtime.
     crate::island::with_entered(|| tokio::time::sleep(duration))
 }
 

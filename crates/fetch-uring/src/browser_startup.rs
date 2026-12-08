@@ -1,5 +1,6 @@
 //! Bounded startup I/O for core's Chromium launcher.
 use crate::ingress::{operation, timed};
+use crawl4rs_async::sync::{Semaphore, oneshot};
 use io_uring::{IoUring, Probe, opcode, types};
 use std::{
     ffi::CString,
@@ -15,7 +16,6 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use crawl4rs_async::sync::{Semaphore, oneshot};
 
 static STARTUP_SLOTS: Semaphore = Semaphore::const_new(8);
 static STDERR_SLOTS: Semaphore = Semaphore::const_new(32);

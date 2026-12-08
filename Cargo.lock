@@ -1060,6 +1060,7 @@ dependencies = [
  "aws-sigv4",
  "base64 0.23.1",
  "bytes",
+ "compio",
  "crawl4rs-async",
  "crawl4rs-core",
  "crawl4rs-extract",
@@ -1094,6 +1095,7 @@ dependencies = [
  "futures-util",
  "hyper 1.12.0",
  "libc",
+ "pin-project-lite",
  "tokio",
 ]
 
@@ -1144,6 +1146,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "clap",
+ "compio",
  "crawl4rs",
  "crawl4rs-async",
  "crawl4rs-control",

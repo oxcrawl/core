@@ -26,12 +26,9 @@ RULES = {
 }
 
 
-# These exact closures only start or join the ring threads. Keep them in the
-# raw regression baseline and never classify added occurrences as lifecycle.
-RING_LIFECYCLE = {
-    "crates/fetch-uring/src/engine.rs|blocking-io-adapter|crawl4rs_async::spawn_blocking(move || Self::spawn(shards, sqpoll))": 1,
-    "crates/fetch-uring/src/engine.rs|blocking-io-adapter|crawl4rs_async::spawn_blocking(move || drop(shards))": 1,
-}
+# Former ring start/join spawn_blocking call sites were removed; startup and
+# teardown now join ring threads synchronously on the orchestrator.
+RING_LIFECYCLE = {}
 
 
 def production_source(source):

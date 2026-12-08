@@ -1,8 +1,8 @@
 use async_trait::async_trait;
+use crawl4rs_async::{Instant, sync::Mutex};
 use crawl4rs_core::HostLimiter;
 use std::collections::HashMap;
 use std::time::Duration;
-use crawl4rs_async::{Instant, sync::Mutex};
 use xxhash_rust::xxh3::xxh3_64;
 
 const SHARDS: usize = 32;
@@ -157,7 +157,8 @@ mod tests {
             .find(|host| limiter.shard(host) != shard)
             .unwrap();
         limiter.acquire(&independent).await;
-        assert_eq!(start.elapsed(), Duration::ZERO);
+        // Instant is wall-clock; saturated acquisition must not intentionally sleep.
+        assert!(start.elapsed() < Duration::from_millis(100));
         assert!(
             tokio::time::timeout(Duration::from_secs(10), limiter.acquire(newcomer))
                 .await

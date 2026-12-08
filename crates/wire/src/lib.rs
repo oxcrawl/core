@@ -3,10 +3,10 @@
 //! The gateway does not link the crawler. The worker does not serve the public API.
 
 use bytes::Bytes;
+use crawl4rs_async::hyper_exec::IslandExecutor;
 use crawl4rs_control::{CrawlEvent, CrawlHeader, StoredPage};
 use crawl4rs_core::{CrawlResult, CrawlerRunConfig, MAX_STORED_OBJECT_BYTES, PageDocument};
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
-use crawl4rs_async::hyper_exec::IslandExecutor;
 use hyper::body::{Body, Incoming};
 use hyper_util::client::legacy::Client;
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};

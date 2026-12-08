@@ -65,7 +65,7 @@ cargo test --locked --lib \
 cargo test --locked -p crawl4rs-wire --lib
 python3 scripts/run-selected-rust-tests.py -p crawl4rs-fetch-uring --lib http1::tests:: h2::tests::
 python3 scripts/run-selected-rust-tests.py -p crawl4rs-control --lib \
-  frontier::tests:: tikv::tests:: tikv::projections::tests:: tikv::public_archive::tests:: s3::tests:: local_postgres::tests::
+  frontier::tests:: tikv::store::tests:: tikv::projections::tests:: tikv::public_archive::tests:: s3::tests:: local_postgres::tests::
 python3 scripts/run-selected-rust-tests.py -p crawl4rs-server --lib \
   departure_board::tests:: lane_wake::tests:: service::discovery::tests:: service::fenced_write::tests:: service::page_bodies::tests:: \
   service::page_list::tests:: service::result_wait::tests:: service::trial::tests:: internal::response_tests::

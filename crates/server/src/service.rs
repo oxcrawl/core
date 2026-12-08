@@ -20,6 +20,8 @@ pub(crate) use self::test_support::DelayedBlobs;
 pub(crate) use self::trial::{TRIAL_RESULT_BYTES, TrialResult};
 use self::trial::{Trial, TrialPeers};
 use crawl4rs::Crawler;
+use crawl4rs_async::sync::{Notify, OwnedSemaphorePermit, Semaphore};
+use crawl4rs_async::{JoinError, JoinSet};
 use crawl4rs_control::{
     BlobStore, ControlError, CrawlEvent, CrawlHeader, CrawlListingScope, CrawlProgress,
     CrawlSummary, Frontier, FrontierItem, JobStore, LEASE_RENEW_MS, MAX_REDELIVERIES, PageUsage,
@@ -40,8 +42,6 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
-use crawl4rs_async::sync::{Notify, OwnedSemaphorePermit, Semaphore};
-use crawl4rs_async::{JoinError, JoinSet};
 use tracing::Instrument;
 use uuid::Uuid;
 
@@ -963,7 +963,8 @@ impl CrawlService {
     async fn wake_lane(&self, lane: &str) {
         // The durable queue is the source of truth. A lost wake is recovered by polling.
         let _ =
-            crawl4rs_async::timeout(Duration::from_millis(250), self.frontier.signal_work(lane)).await;
+            crawl4rs_async::timeout(Duration::from_millis(250), self.frontier.signal_work(lane))
+                .await;
         self.kick_frontier();
     }
 
@@ -1325,7 +1326,10 @@ impl CrawlService {
         });
     }
 
-    pub async fn expire_projections(&self, mut shutdown: crawl4rs_async::sync::watch::Receiver<bool>) {
+    pub async fn expire_projections(
+        &self,
+        mut shutdown: crawl4rs_async::sync::watch::Receiver<bool>,
+    ) {
         while !*shutdown.borrow() {
             let result = crawl4rs_async::select! {
                 result = self.jobs.purge_expired_projections() => result,
@@ -1743,7 +1747,8 @@ impl CrawlService {
                 }
                 renewed = crawl4rs_async::Instant::now();
             }
-            let status = crawl4rs_async::timeout(WATCH_REQUEST_TIMEOUT, self.jobs.get(&item.crawl_id));
+            let status =
+                crawl4rs_async::timeout(WATCH_REQUEST_TIMEOUT, self.jobs.get(&item.crawl_id));
             if let Ok(Ok(header)) = status.await {
                 let Some(header) = header.filter(|header| header.status != "purging") else {
                     return Ok(None);

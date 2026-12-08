@@ -18,7 +18,8 @@ where
     F::Output: Send + 'static,
 {
     fn execute(&self, fut: F) {
-        let _ = island::handle().spawn(fut);
+        // Dropping a Tokio JoinHandle detaches the task; do not await it here.
+        drop(island::handle().spawn(fut));
     }
 }
 

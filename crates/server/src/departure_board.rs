@@ -4,12 +4,12 @@
 //! rows the public page reads. A full queue drops the notice; the crawl never
 //! waits, and neither side reads crawl-task state.
 
+use crawl4rs_async::sync::mpsc;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
-use crawl4rs_async::sync::mpsc;
 
 const BOARD_ROWS: usize = 32;
 const QUEUE_CAPACITY: usize = 1024;

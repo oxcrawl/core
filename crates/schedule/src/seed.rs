@@ -1,8 +1,8 @@
+use crawl4rs_async::{Instant, timeout_at};
 use crawl4rs_core::{CrawlError, CrawlerRunConfig, FailureCode, Pipeline};
 use quick_xml::{Reader, events::Event};
 use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
-use crawl4rs_async::{Instant, timeout_at};
 
 const MAX_SITEMAPS: usize = 100;
 const MAX_URLS: usize = 100_000;
