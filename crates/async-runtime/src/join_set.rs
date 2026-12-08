@@ -104,26 +104,34 @@ impl<T: 'static> JoinSet<T> {
     }
 
     pub async fn join_next(&mut self) -> Option<Result<T, JoinError>> {
-        match self.tasks.next().await? {
+        let result = match self.tasks.next().await? {
             Ok((_id, value)) => Some(Ok(value)),
             Err((_id, error)) => Some(Err(error)),
-        }
+        };
+        self.prune_slots();
+        result
     }
 
     pub async fn join_next_with_id(&mut self) -> Option<Result<(Id, T), JoinedError>> {
-        match self.tasks.next().await? {
+        let result = match self.tasks.next().await? {
             Ok(pair) => Some(Ok(pair)),
             Err((id, error)) => Some(Err(JoinedError { id, error })),
-        }
+        };
+        self.prune_slots();
+        result
     }
 
     pub fn try_join_next(&mut self) -> Option<Result<T, JoinError>> {
         let mut cx = Context::from_waker(futures_util::task::noop_waker_ref());
-        match Pin::new(&mut self.tasks).poll_next(&mut cx) {
+        let result = match Pin::new(&mut self.tasks).poll_next(&mut cx) {
             Poll::Ready(Some(Ok((_id, value)))) => Some(Ok(value)),
             Poll::Ready(Some(Err((_id, error)))) => Some(Err(error)),
             Poll::Ready(None) | Poll::Pending => None,
+        };
+        if result.is_some() {
+            self.prune_slots();
         }
+        result
     }
 
     pub fn abort_all(&mut self) {
@@ -132,6 +140,7 @@ impl<T: 'static> JoinSet<T> {
                 handle.abort();
             }
         }
+        self.prune_slots();
     }
 
     /// Abort pending tasks, then drain joins until the set is empty.
@@ -139,6 +148,16 @@ impl<T: 'static> JoinSet<T> {
         self.abort_all();
         while self.join_next().await.is_some() {}
         self.slots.clear();
+    }
+
+    fn prune_slots(&mut self) {
+        self.slots
+            .retain(|slot| slot.lock().expect("orchestration mutex").is_some());
+    }
+
+    #[cfg(test)]
+    fn tracked_slots(&self) -> usize {
+        self.slots.len()
     }
 }
 
@@ -167,5 +186,45 @@ impl JoinedError {
 
     pub fn is_panic(&self) -> bool {
         self.error.is_panic()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::time::sleep;
+    use std::time::Duration;
+
+    #[crate::test]
+    async fn join_next_prunes_completed_slots() {
+        let mut set = JoinSet::new();
+        for value in 0..16u8 {
+            set.spawn(async move { value });
+        }
+        assert_eq!(set.tracked_slots(), 16);
+        let mut seen = 0;
+        while set.join_next().await.is_some() {
+            seen += 1;
+        }
+        assert_eq!(seen, 16);
+        assert_eq!(set.tracked_slots(), 0);
+        assert!(set.is_empty());
+    }
+
+    #[crate::test]
+    async fn abort_all_clears_slots_after_drain() {
+        let mut set = JoinSet::new();
+        set.spawn(async {
+            sleep(Duration::from_secs(60)).await;
+            1u8
+        });
+        set.spawn(async {
+            sleep(Duration::from_secs(60)).await;
+            2u8
+        });
+        assert_eq!(set.tracked_slots(), 2);
+        set.shutdown().await;
+        assert_eq!(set.tracked_slots(), 0);
+        assert!(set.is_empty());
     }
 }

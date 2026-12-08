@@ -8,7 +8,6 @@ use std::{
 };
 
 use pin_project_lite::pin_project;
-use tokio::sync::oneshot;
 
 use crate::orchestrator::RemoteState;
 
@@ -47,7 +46,7 @@ impl std::fmt::Display for JoinError {
 
 impl std::error::Error for JoinError {}
 
-type BridgedRemote = Arc<Mutex<RemoteState>>;
+type BridgedRemote<T> = Arc<Mutex<RemoteState<T>>>;
 
 pin_project! {
     /// Join handle that can come from the compio orchestrator or the Tokio island.
@@ -69,9 +68,7 @@ pin_project! {
             handle: tokio::task::JoinHandle<T>,
         },
         Bridged {
-            #[pin]
-            result: oneshot::Receiver<T>,
-            remote: BridgedRemote,
+            remote: BridgedRemote<T>,
         },
     }
 }
@@ -102,19 +99,59 @@ impl<T> Future for JoinHandle<T> {
                 Poll::Ready(Err(_)) => Poll::Ready(Err(JoinError::Cancelled)),
                 Poll::Pending => Poll::Pending,
             },
-            JoinInnerProj::Bridged { result, remote: _ } => match result.poll(cx) {
-                Poll::Ready(Ok(value)) => Poll::Ready(Ok(value)),
-                Poll::Ready(Err(_)) => Poll::Ready(Err(JoinError::Cancelled)),
-                Poll::Pending => Poll::Pending,
-            },
+            JoinInnerProj::Bridged { remote } => poll_bridged(remote, cx),
+        }
+    }
+}
+
+fn poll_bridged<T>(remote: &BridgedRemote<T>, cx: &mut Context<'_>) -> Poll<Result<T, JoinError>> {
+    let mut state = remote.lock().expect("orchestration mutex");
+    match &*state {
+        RemoteState::Pending { .. } => {
+            if let RemoteState::Pending { waker } = &mut *state {
+                *waker = Some(cx.waker().clone());
+            }
+            return Poll::Pending;
+        }
+        RemoteState::Aborted | RemoteState::Done | RemoteState::Detached => {
+            return Poll::Ready(Err(JoinError::Cancelled));
+        }
+        RemoteState::Running(_) => {}
+    }
+
+    // Take the handle so a Ready result can move the panic payload without
+    // overlapping borrows of `state`.
+    let mut handle = match std::mem::replace(&mut *state, RemoteState::Done) {
+        RemoteState::Running(handle) => handle,
+        other => {
+            *state = other;
+            unreachable!("bridged poll only takes Running handles");
+        }
+    };
+    match Pin::new(&mut handle).poll(cx) {
+        Poll::Pending => {
+            *state = RemoteState::Running(handle);
+            Poll::Pending
+        }
+        Poll::Ready(Ok(value)) => {
+            *state = RemoteState::Done;
+            Poll::Ready(Ok(value))
+        }
+        Poll::Ready(Err(compio::runtime::JoinError::Cancelled)) => {
+            *state = RemoteState::Aborted;
+            Poll::Ready(Err(JoinError::Cancelled))
+        }
+        Poll::Ready(Err(compio::runtime::JoinError::Panicked(payload))) => {
+            *state = RemoteState::Done;
+            Poll::Ready(Err(JoinError::Panicked(payload)))
         }
     }
 }
 
 impl<T> JoinHandle<T> {
-    pub(crate) fn from_bridge(result: oneshot::Receiver<T>, remote: BridgedRemote) -> Self {
+    pub(crate) fn from_bridge(remote: BridgedRemote<T>) -> Self {
         Self {
-            inner: JoinInner::Bridged { result, remote },
+            inner: JoinInner::Bridged { remote },
         }
     }
 
@@ -122,7 +159,11 @@ impl<T> JoinHandle<T> {
         match &self.inner {
             JoinInner::Compio { handle } => handle.is_finished(),
             JoinInner::Tokio { handle } => handle.is_finished(),
-            JoinInner::Bridged { result, .. } => result.is_empty(),
+            JoinInner::Bridged { remote } => match &*remote.lock().expect("orchestration mutex") {
+                RemoteState::Pending { .. } => false,
+                RemoteState::Running(handle) => handle.is_finished(),
+                RemoteState::Done | RemoteState::Detached | RemoteState::Aborted => true,
+            },
         }
     }
 
@@ -130,11 +171,14 @@ impl<T> JoinHandle<T> {
         match self.inner {
             JoinInner::Compio { handle } => drop(handle),
             JoinInner::Tokio { handle } => handle.abort(),
-            JoinInner::Bridged { result: _, remote } => {
+            JoinInner::Bridged { remote } => {
                 let mut state = remote.lock().expect("orchestration mutex");
                 match std::mem::replace(&mut *state, RemoteState::Aborted) {
                     RemoteState::Running(handle) => drop(handle),
-                    RemoteState::Pending | RemoteState::Detached | RemoteState::Aborted => {}
+                    RemoteState::Pending { .. }
+                    | RemoteState::Detached
+                    | RemoteState::Aborted
+                    | RemoteState::Done => {}
                 }
             }
         }
@@ -144,13 +188,16 @@ impl<T> JoinHandle<T> {
         match self.inner {
             JoinInner::Compio { handle } => handle.detach(),
             JoinInner::Tokio { handle } => drop(handle),
-            JoinInner::Bridged { result: _, remote } => {
+            JoinInner::Bridged { remote } => {
                 let mut state = remote.lock().expect("orchestration mutex");
                 match std::mem::replace(&mut *state, RemoteState::Detached) {
                     RemoteState::Running(handle) => {
                         handle.detach();
                     }
-                    RemoteState::Pending | RemoteState::Detached | RemoteState::Aborted => {}
+                    RemoteState::Pending { .. }
+                    | RemoteState::Detached
+                    | RemoteState::Aborted
+                    | RemoteState::Done => {}
                 }
             }
         }

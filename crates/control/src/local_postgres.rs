@@ -1,7 +1,7 @@
 //! PostgreSQL client for the optional local control plane.
 use crate::ControlError;
+use crawl4rs_async::sync::{Mutex, Semaphore, oneshot};
 use std::{future::Future, io, sync::Arc, time::Duration};
-use tokio::sync::{Mutex, Semaphore};
 use tokio_postgres::{Client, Config, NoTls, config::Host};
 
 pub(crate) struct LocalPostgres {
@@ -48,7 +48,7 @@ impl LocalPostgres {
         validate_endpoint(&config, allow_private_fixture)?;
         config.connect_timeout(Duration::from_secs(5));
         let (client, connection) = config.connect(NoTls).await.map_err(io::Error::other)?;
-        tokio::spawn(async move {
+        crawl4rs_async::spawn_detached(async move {
             if let Err(error) = connection.await {
                 tracing::warn!(%error, "local PostgreSQL connection closed");
             }
@@ -74,11 +74,16 @@ impl LocalPostgres {
             .map_err(|_| ControlError::msg("local PostgreSQL requests at capacity"))?;
         let client = Arc::clone(&self.client);
         // Keep the slot until PostgreSQL replies, even if the caller is cancelled.
-        let task = tokio::spawn(async move {
+        // Detach so a cancelled await cannot abort the in-flight query (compio
+        // JoinHandles cancel on drop; Tokio ones detach).
+        let (tx, rx) = oneshot::channel();
+        crawl4rs_async::spawn_detached(async move {
             let _permit = permit;
-            work(client).await
+            let _ = tx.send(work(client).await);
         });
-        let result = task.await.map_err(io::Error::other)?;
+        let result = rx
+            .await
+            .map_err(|_| io::Error::other("local PostgreSQL worker ended without a reply"))?;
         Ok(result.map_err(io::Error::other)?)
     }
 }
