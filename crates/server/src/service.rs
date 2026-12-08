@@ -5,6 +5,7 @@ pub(crate) mod direct_page;
 mod discovery;
 mod fenced_write;
 mod lane_assignments;
+pub(crate) mod metrics;
 mod page_bodies;
 mod page_list;
 mod result_wait;
@@ -40,6 +41,7 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 #[cfg(test)]
 use std::sync::Mutex;
+use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
 use tracing::Instrument;
@@ -104,6 +106,8 @@ pub struct CrawlService {
     board_token: Arc<std::sync::RwLock<Option<String>>>,
     /// A crawl still `running` this long after it was created is failed. Zero turns it off.
     max_age: Duration,
+    http_metrics: Arc<metrics::LaneMetrics>,
+    browser_metrics: Arc<metrics::LaneMetrics>,
 }
 
 /// How often a running page checks its crawl for cancellation and whether renewal is due.
@@ -280,6 +284,24 @@ impl CrawlService {
             board,
             board_token: Arc::new(std::sync::RwLock::new(None)),
             max_age: Duration::ZERO,
+            http_metrics: Arc::default(),
+            browser_metrics: Arc::default(),
+        }
+    }
+
+    pub(crate) fn lane_metrics(&self, lane: &str) -> &metrics::LaneMetrics {
+        if lane == "browser" {
+            &self.browser_metrics
+        } else {
+            &self.http_metrics
+        }
+    }
+
+    pub(crate) fn lane_capacity(&self, lane: &str) -> usize {
+        if self.role.lanes().contains(&lane) {
+            lane_concurrency(lane)
+        } else {
+            0
         }
     }
 
@@ -1616,6 +1638,8 @@ impl CrawlService {
     }
 
     async fn deliver_item(&self, item: &FrontierItem) {
+        let metrics = self.lane_metrics(&item.lane);
+        let _active = metrics.enter();
         let logical_page_id = if item.logical_page_id.is_empty() {
             &item.id
         } else {
@@ -1644,13 +1668,16 @@ impl CrawlService {
                     outcome = "committed",
                     "page queue lifecycle"
                 ),
-                Err(error) if lease_rejected(&error) => tracing::warn!(
-                    event = "ack_rejected",
-                    stage = "queue",
-                    reason = "lease_lost",
-                    outcome = "rejected",
-                    "page queue lifecycle"
-                ),
+                Err(error) if lease_rejected(&error) => {
+                    metrics.ack_rejected.fetch_add(1, Relaxed);
+                    tracing::warn!(
+                        event = "ack_rejected",
+                        stage = "queue",
+                        reason = "lease_lost",
+                        outcome = "rejected",
+                        "page queue lifecycle"
+                    );
+                }
                 Err(_) => tracing::warn!(
                     event = "ack_failed",
                     stage = "queue",
@@ -1738,6 +1765,11 @@ impl CrawlService {
                         .await
                         .unwrap_or_else(|_| Err(ControlError::msg("lease renewal timed out")));
                 if let Err(err) = renewal {
+                    let metrics = self.lane_metrics(&item.lane);
+                    metrics.renew_failed.fetch_add(1, Relaxed);
+                    if lease_rejected(&err) {
+                        metrics.renew_rejected.fetch_add(1, Relaxed);
+                    }
                     tracing::warn!(crawl_id = %item.crawl_id, item_id = %item.id,
                         %logical_page_id, lane = %item.lane, stage = "queue",
                         event = "renew_failed", reason = if lease_rejected(&err) { "lease_lost" } else { "lease_renew_failed" },
@@ -2480,6 +2512,9 @@ impl CrawlService {
         };
         let (page_seq, created) = match item_id {
             Some(item_id) => {
+                let started = Instant::now();
+                let metrics =
+                    crawl4rs_control::active_item_lane().map(|lane| self.lane_metrics(lane));
                 let write = retry_fenced_write("append page", || {
                     self.jobs.publish_page(
                         crawl_id,
@@ -2489,8 +2524,20 @@ impl CrawlService {
                     )
                 })
                 .await
+                .inspect_err(|err| {
+                    if lease_rejected(err)
+                        && let Some(metrics) = metrics
+                    {
+                        metrics.publish_rejected.fetch_add(1, Relaxed);
+                    }
+                })
                 .map_err(|err| format!("append page: {err}"))
                 .inspect_err(publication_failed)?;
+                if write.created
+                    && let Some(metrics) = metrics
+                {
+                    metrics.committed(started.elapsed());
+                }
                 (write.seq, write.created)
             }
             None => {

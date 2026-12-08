@@ -79,47 +79,63 @@ fn conflict_backoff(attempt: u32) -> std::time::Duration {
     std::time::Duration::from_millis(base + jitter)
 }
 
+// The SDK spawns transport work and creates Tokio timers while it is polled.
+// Enter the island only for that poll. The calling task retains its lease scope
+// and owns cancellation even when it runs on compio.
+async fn poll_tikv<F: Future>(operation: F) -> F::Output {
+    let mut operation = std::pin::pin!(operation);
+    std::future::poll_fn(|cx| crawl4rs_async::island::with_entered(|| operation.as_mut().poll(cx)))
+        .await
+}
+
 macro_rules! state_txn {
     ($self:expr, $txn:ident, $body:block) => {{ state_txn!($self, $txn, true, $body) }};
     ($self:expr, $txn:ident, $fence:literal, $body:block) => {{
-        let mut attempt = 0;
-        loop {
-            // Browser cancellation can drop this future before commit. Optimistic
-            // mutations are still buffered then, so dropping them must not panic.
-            let mut $txn = $self
-                .client
-                .begin_with_options(
-                    TransactionOptions::new_optimistic().drop_check(CheckLevel::Warn),
-                )
-                .await
-                .map_err(txn_error)?;
-            let outcome = async {
-                if $fence && let Some(item) = crate::lease::active_item() {
-                    check_item_lease(&mut $txn, &item).await?;
+        poll_tikv(async {
+            let mut attempt = 0;
+            loop {
+                // Browser cancellation can drop this future before commit. Optimistic
+                // mutations are still buffered then, so dropping them must not panic.
+                let mut $txn = $self
+                    .client
+                    .begin_with_options(
+                        TransactionOptions::new_optimistic().drop_check(CheckLevel::Warn),
+                    )
+                    .await
+                    .map_err(txn_error)?;
+                let outcome = async {
+                    if $fence && let Some(item) = crate::lease::active_item() {
+                        check_item_lease(&mut $txn, &item).await?;
+                    }
+                    $body
                 }
-                $body
+                .await;
+                let error = match outcome {
+                    Ok(value) => match $txn.commit().await {
+                        Ok(_) => break Ok(value),
+                        Err(error) => txn_commit_error(error),
+                    },
+                    Err(error) => error,
+                };
+                // A lost commit response may describe a successful transaction.
+                // Leave any locks for TiKV to resolve before the fenced retry.
+                if !matches!(error, ControlError::TiKvCommitUnknown) {
+                    let _ = $txn.rollback().await;
+                }
+                // The lease read itself can conflict. Retry with a fresh timestamp
+                // and check ownership again before writing.
+                if !matches!(error, ControlError::TiKvRetryableConflict) {
+                    break Err(error);
+                }
+                $self.transaction_conflicts.fetch_add(1, Ordering::Relaxed);
+                if attempt == 7 {
+                    break Err(error);
+                }
+                tokio::time::sleep(conflict_backoff(attempt)).await;
+                attempt += 1;
             }
-            .await;
-            let error = match outcome {
-                Ok(value) => match $txn.commit().await {
-                    Ok(_) => break Ok(value),
-                    Err(error) => txn_commit_error(error),
-                },
-                Err(error) => error,
-            };
-            // A lost commit response may describe a successful transaction.
-            // Leave any locks for TiKV to resolve before the fenced retry.
-            if !matches!(error, ControlError::TiKvCommitUnknown) {
-                let _ = $txn.rollback().await;
-            }
-            // The lease read itself can conflict. Retry with a fresh timestamp
-            // and check ownership again before writing.
-            if !matches!(error, ControlError::TiKvRetryableConflict) || attempt == 7 {
-                break Err(error);
-            }
-            tokio::time::sleep(conflict_backoff(attempt)).await;
-            attempt += 1;
-        }
+        })
+        .await
     }};
 }
 
@@ -136,6 +152,7 @@ pub struct TikvStore {
     benchmark_rate_override: Option<BenchmarkRateOverride>,
     /// Rotates where `pull` starts so a busy low partition cannot starve the rest.
     pull_cursor: AtomicUsize,
+    transaction_conflicts: AtomicU64,
     http_partition_pulls: PartitionPullCounters,
     browser_partition_pulls: PartitionPullCounters,
     http_hint_cursor: AtomicUsize,
@@ -299,6 +316,7 @@ impl TikvStore {
                 rps_milli: rps_milli_from_env(),
                 benchmark_rate_override: BenchmarkRateOverride::from_env(),
                 pull_cursor: AtomicUsize::new(0),
+                transaction_conflicts: AtomicU64::new(0),
                 http_partition_pulls: PartitionPullCounters::default(),
                 browser_partition_pulls: PartitionPullCounters::default(),
                 http_hint_cursor: AtomicUsize::new(0),
@@ -2198,6 +2216,53 @@ impl JobStore for TikvStore {
 
 #[async_trait]
 impl Frontier for TikvStore {
+    async fn oldest_pending_age_ms(&self, lane: &str) -> Result<Option<u64>, ControlError> {
+        if !matches!(lane, "http" | "browser") {
+            return Ok(None);
+        }
+        let prefix = pending_age_prefix(lane);
+        const SCAN_LIMIT: u32 = 32;
+        state_txn!(self, txn, false, {
+            let rows = scan_prefix(&mut txn, &prefix, SCAN_LIMIT).await?;
+            if rows.is_empty() {
+                return Ok(Some(0));
+            }
+            // An older worker can remove a queue row without removing its age
+            // index. Validate the index against the same TiKV snapshot.
+            let queue_keys: Vec<_> = rows
+                .iter()
+                .map(|row| Key::from(row.value().clone()))
+                .collect();
+            let queued: HashMap<_, _> = txn
+                .batch_get(queue_keys)
+                .await
+                .map_err(txn_read_error)?
+                .map(|tikv_client::KvPair(key, value)| (key, value))
+                .collect();
+            for row in &rows {
+                let Some(bytes) = queued.get(&Key::from(row.value().clone())) else {
+                    txn.delete(row.key().clone()).await.map_err(txn_error)?;
+                    continue;
+                };
+                let (item, Some(enqueued)) = decode_queued(bytes)? else {
+                    txn.delete(row.key().clone()).await.map_err(txn_error)?;
+                    continue;
+                };
+                if key_text(row.key()) == pending_age_key(&item, enqueued) {
+                    return Ok(Some(unix_ms().saturating_sub(enqueued)));
+                }
+                txn.delete(row.key().clone()).await.map_err(txn_error)?;
+            }
+            // A full window may hide valid entries behind old index rows.
+            // Commit the cleanup and expose no sample until a later scrape.
+            Ok((rows.len() < SCAN_LIMIT as usize).then_some(0))
+        })
+    }
+
+    fn transaction_conflicts(&self) -> Option<u64> {
+        Some(self.transaction_conflicts.load(Ordering::Relaxed))
+    }
+
     fn partition_pull_metrics(&self, lane: &str) -> Option<PartitionPullMetrics> {
         let counters = self.partition_pull_counters(lane)?;
         Some(PartitionPullMetrics {
@@ -2345,8 +2410,7 @@ impl Frontier for TikvStore {
             let Some(stored) = txn_get(&mut txn, &reference.key).await? else {
                 return Ok(None);
             };
-            let mut item: FrontierItem = serde_json::from_slice(&stored)
-                .map_err(|error| ControlError::msg(error.to_string()))?;
+            let (mut item, enqueued) = decode_queued(&stored)?;
             if item.id != item_id
                 || item.crawl_id != crawl_id
                 || item.lane != lane
@@ -2383,6 +2447,7 @@ impl Frontier for TikvStore {
                     .map_err(|error| ControlError::msg(error.to_string()))?;
                 txn_put(&mut txn, &key, &bytes).await?;
             }
+            remove_pending_age(&mut txn, &item, enqueued).await?;
             txn.delete(reference.key).await.map_err(txn_error)?;
             item.lease_token = uuid::Uuid::new_v4().to_string();
             put_new_lease(&mut txn, &item, now).await?;
@@ -2474,14 +2539,17 @@ impl Frontier for TikvStore {
     async fn wake_epoch(&self, lane: &str) -> Result<u64, ControlError> {
         // A scheduler probe can be dropped on timeout or shutdown without retaining
         // an active transaction. A fresh timestamp observes the latest committed wake.
-        let now = self.client.current_timestamp().await.map_err(txn_error)?;
-        let mut snapshot = self
-            .client
-            .snapshot(now, TransactionOptions::new_optimistic());
-        let bytes = snapshot.get(wake_key(lane)).await.map_err(txn_read_error)?;
-        Ok(bytes
-            .and_then(|bytes| serde_json::from_slice::<u64>(&bytes).ok())
-            .unwrap_or(0))
+        poll_tikv(async {
+            let now = self.client.current_timestamp().await.map_err(txn_error)?;
+            let mut snapshot = self
+                .client
+                .snapshot(now, TransactionOptions::new_optimistic());
+            let bytes = snapshot.get(wake_key(lane)).await.map_err(txn_read_error)?;
+            Ok(bytes
+                .and_then(|bytes| serde_json::from_slice::<u64>(&bytes).ok())
+                .unwrap_or(0))
+        })
+        .await
     }
 
     async fn ack(&self, id: &str) -> Result<(), ControlError> {
@@ -2594,9 +2662,9 @@ impl Frontier for TikvStore {
             }
             if phase == "commit" && matches!(error, ControlError::TiKvFailure("tikv_txn_not_found"))
             {
-                match tokio::time::timeout(
+                match crawl4rs_async::timeout(
                     std::time::Duration::from_secs(4),
-                    recover_stopped_header_lock(&self.client, item),
+                    poll_tikv(recover_stopped_header_lock(&self.client, item)),
                 )
                 .await
                 {
@@ -3268,8 +3336,7 @@ impl TikvStore {
                             break 'scan;
                         }
                         last = key_text(pair.key());
-                        let Ok(mut item) = serde_json::from_slice::<FrontierItem>(pair.value())
-                        else {
+                        let Ok((mut item, enqueued)) = decode_queued(pair.value()) else {
                             continue;
                         };
                         if item_lane(&item) != lane {
@@ -3295,6 +3362,7 @@ impl TikvStore {
                             start = prefix_end(&queue_host_prefix(&lane_prefix, &item.host));
                             continue 'scan;
                         }
+                        remove_pending_age(&mut txn, &item, enqueued).await?;
                         txn.delete(last.clone())
                             .await
                             .map_err(|err| ControlError::msg(err.to_string()))?;
@@ -3640,10 +3708,66 @@ async fn enqueue_candidates(
     Ok(added)
 }
 
+#[derive(Deserialize)]
+struct QueuedItem {
+    #[serde(flatten)]
+    item: FrontierItem,
+    #[serde(default)]
+    enqueued_at_ms: Option<u64>,
+}
+
+fn decode_queued(bytes: &[u8]) -> Result<(FrontierItem, Option<u64>), ControlError> {
+    let queued: QueuedItem =
+        serde_json::from_slice(bytes).map_err(|err| ControlError::msg(err.to_string()))?;
+    Ok((queued.item, queued.enqueued_at_ms))
+}
+
+fn pending_age_prefix(lane: &str) -> String {
+    format!("c4/pending-age/{lane}/")
+}
+
+fn pending_age_key(item: &FrontierItem, enqueued_at_ms: u64) -> String {
+    format!(
+        "{}{enqueued_at_ms:020}/{:010}/{}",
+        pending_age_prefix(item_lane(item)),
+        item.shard,
+        item.id,
+    )
+}
+
+async fn remove_pending_age(
+    txn: &mut Transaction,
+    item: &FrontierItem,
+    enqueued_at_ms: Option<u64>,
+) -> Result<(), ControlError> {
+    if let Some(enqueued_at_ms) = enqueued_at_ms {
+        txn.delete(pending_age_key(item, enqueued_at_ms))
+            .await
+            .map_err(txn_error)?;
+    }
+    Ok(())
+}
+
 async fn put_queued_item(txn: &mut Transaction, item: &FrontierItem) -> Result<(), ControlError> {
-    let bytes = serde_json::to_vec(item).map_err(|err| ControlError::msg(err.to_string()))?;
+    #[derive(Serialize)]
+    struct TimestampedItem<'a> {
+        #[serde(flatten)]
+        item: &'a FrontierItem,
+        enqueued_at_ms: u64,
+    }
+
     let key = queue_key(item);
+    let enqueued_at_ms = match txn_get(txn, &key).await? {
+        Some(bytes) => decode_queued(&bytes)?.1.unwrap_or_else(unix_ms),
+        None => unix_ms(),
+    };
+    let bytes = serde_json::to_vec(&TimestampedItem {
+        item,
+        enqueued_at_ms,
+    })
+    .map_err(|err| ControlError::msg(err.to_string()))?;
     txn_put(txn, &key, &bytes).await?;
+    txn_put(txn, &pending_age_key(item, enqueued_at_ms), key.as_bytes()).await?;
     let hint = match item_lane(item) {
         "http" => Some(HTTP_QUEUE_HINT_PREFIX),
         "browser" => Some(BROWSER_QUEUE_HINT_PREFIX),
@@ -4029,6 +4153,12 @@ async fn delete_frontier_index(
     let seen = pairs.len() as u32;
     for pair in pairs {
         if let Ok(refer) = serde_json::from_slice::<FrontierRef>(pair.value()) {
+            if refer.key.starts_with(QUEUE_KEYS)
+                && let Some(bytes) = txn_get(txn, &refer.key).await?
+                && let Ok((item, enqueued)) = decode_queued(&bytes)
+            {
+                remove_pending_age(txn, &item, enqueued).await?;
+            }
             txn.delete(refer.key)
                 .await
                 .map_err(|err| ControlError::msg(err.to_string()))?;
@@ -4358,6 +4488,71 @@ mod tests {
         assert!(override_.matches("httpbin.org", 999));
         assert!(!override_.matches("other.example", 999));
         assert!(!override_.matches("httpbin.org", 1_000));
+    }
+
+    #[compio::test]
+    #[ignore = "requires disposable loopback TiKV; OXCRAWL_TEST_TIKV_PD"]
+    async fn oldest_pending_age_tracks_lane_and_survives_legacy_dequeue() -> Result<(), ControlError>
+    {
+        let pd = std::env::var("OXCRAWL_TEST_TIKV_PD").expect("isolated TiKV fixture");
+        assert!(pd.starts_with("127.0.0.1:"));
+        let store = TikvStore::connect(&pd).await.unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut old = queued(&format!("{id}.example"), &id);
+        old.crawl_id.clone_from(&id);
+        let mut browser = old.clone();
+        browser.id = uuid::Uuid::new_v4().to_string();
+        browser.lane = "browser".into();
+        let old_time = unix_ms() - 10_000;
+        let old_key = queue_key(&old);
+        let index = pending_age_key(&old, old_time);
+
+        // Simulate an already persisted queue row and a later duplicate enqueue.
+        let mut row = serde_json::to_value(&old).unwrap();
+        row["enqueued_at_ms"] = serde_json::json!(old_time);
+        let bytes = serde_json::to_vec(&row).unwrap();
+        state_txn!(&store, txn, { txn_put(&mut txn, &old_key, &bytes).await }).unwrap();
+        store.enqueue(old.clone()).await.unwrap();
+        store.enqueue(browser.clone()).await.unwrap();
+        assert!(store.oldest_pending_age_ms("http").await.unwrap().unwrap() >= 10_000);
+        assert!(
+            store
+                .oldest_pending_age_ms("browser")
+                .await
+                .unwrap()
+                .unwrap()
+                < 10_000
+        );
+
+        let pulled = store.pull(&[old.shard], "http", 1).await.unwrap();
+        assert_eq!(pulled[0].id, old.id);
+        assert_eq!(store.oldest_pending_age_ms("http").await.unwrap(), Some(0));
+        store.ack_item(&pulled[0]).await.unwrap();
+
+        // Old code can leave a stale index while removing the queued delivery.
+        state_txn!(&store, txn, {
+            txn_put(&mut txn, &index, old_key.as_bytes()).await
+        })
+        .unwrap();
+        assert_eq!(store.oldest_pending_age_ms("http").await.unwrap(), Some(0));
+        assert!(
+            state_txn!(&store, txn, { txn_get(&mut txn, &index).await })
+                .unwrap()
+                .is_none()
+        );
+
+        // Legacy rows carry the original flat FrontierItem shape.
+        let bytes = serde_json::to_vec(&old).unwrap();
+        assert_eq!(decode_queued(&bytes).unwrap(), (old, None));
+        state_txn!(&store, txn, {
+            delete_frontier_index(&mut txn, &browser.crawl_id, 8).await
+        })
+        .unwrap();
+        assert_eq!(
+            store.oldest_pending_age_ms("browser").await.unwrap(),
+            Some(0)
+        );
+        Ok(())
     }
 
     #[tokio::test]

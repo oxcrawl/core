@@ -257,6 +257,17 @@ pub struct PartitionPullMetrics {
 
 #[async_trait]
 pub trait Frontier: Send + Sync {
+    /// Age of the oldest timestamped pending delivery in the lane, in milliseconds.
+    /// Zero represents an empty age index. Unsupported backends return no sample.
+    async fn oldest_pending_age_ms(&self, _lane: &str) -> Result<Option<u64>, ControlError> {
+        Ok(None)
+    }
+
+    /// Return the number of retryable state transaction conflicts observed by this process.
+    fn transaction_conflicts(&self) -> Option<u64> {
+        None
+    }
+
     /// Return the current counters if this backend tracks partition pulls.
     fn partition_pull_metrics(&self, _lane: &str) -> Option<PartitionPullMetrics> {
         None

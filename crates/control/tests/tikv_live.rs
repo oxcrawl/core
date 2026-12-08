@@ -2400,17 +2400,22 @@ async fn disrupt_tikv_fixture_if_requested(
     );
     print!("{}", String::from_utf8_lossy(&result.stdout));
 
-    // Wait for a fresh client to open the regional store.
-    tokio::time::timeout(std::time::Duration::from_secs(30), async {
-        loop {
-            match TikvStore::connect_regional(pd, contract.clone()).await {
-                Ok(store) => break store,
-                Err(_) => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
-            }
+    // A healthy fixture endpoint does not establish that Core can read the
+    // regional contract. Keep the client recovery check and its errors separate.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    let mut last_error = None;
+    loop {
+        match tokio::time::timeout_at(deadline, TikvStore::connect_regional(pd, contract.clone()))
+            .await
+        {
+            Ok(Ok(store)) => return store,
+            Ok(Err(error)) => last_error = Some(error),
+            Err(_) => panic!(
+                "TiKV fixture {mode} completed, but Core could not reopen the regional store. Last completed error: {last_error:?}"
+            ),
         }
-    })
-    .await
-    .expect("TiKV fixture recovered its regional state after the disruption")
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
 }
 
 #[tokio::test]

@@ -21,7 +21,7 @@ mod postgres_jobs;
 #[cfg(any(test, feature = "local"))]
 pub use postgres_jobs::PostgresJobs;
 mod publisher;
-pub use lease::with_item_lease;
+pub use lease::{active_item_lane, with_item_lease};
 pub use publisher::PublisherCommand;
 #[cfg(feature = "s3")]
 mod s3;

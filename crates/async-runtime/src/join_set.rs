@@ -1,15 +1,16 @@
 //! Bounded task set for orchestration drains.
 
 use std::{
-    future::{Future, poll_fn},
+    collections::HashMap,
+    future::Future,
     pin::Pin,
-    sync::{Arc, Mutex},
     task::{Context, Poll},
 };
 
+use futures_util::future::{AbortHandle as TaskAbortHandle, Abortable};
 use futures_util::stream::{FuturesUnordered, Stream, StreamExt};
 
-use crate::task::{JoinError, JoinHandle, spawn};
+use crate::task::{JoinError, spawn};
 
 type TaskFuture<T> =
     Pin<Box<dyn Future<Output = Result<(Id, T), (Id, JoinError)>> + Send + 'static>>;
@@ -40,7 +41,7 @@ impl AbortHandle {
 pub struct JoinSet<T> {
     next_id: u64,
     tasks: FuturesUnordered<TaskFuture<T>>,
-    slots: Vec<Arc<Mutex<Option<JoinHandle<T>>>>>,
+    aborts: HashMap<Id, TaskAbortHandle>,
 }
 
 impl<T: 'static> Default for JoinSet<T> {
@@ -54,7 +55,7 @@ impl<T: 'static> JoinSet<T> {
         Self {
             next_id: 1,
             tasks: FuturesUnordered::new(),
-            slots: Vec::new(),
+            aborts: HashMap::new(),
         }
     }
 
@@ -77,98 +78,79 @@ impl<T: 'static> JoinSet<T> {
     {
         let id = Id(self.next_id);
         self.next_id = self.next_id.wrapping_add(1).max(1);
-        let slot = Arc::new(Mutex::new(Some(spawn(task))));
-        self.slots.push(Arc::clone(&slot));
+        let (abort, registration) = TaskAbortHandle::new_pair();
+        let handle = spawn(Abortable::new(task, registration));
+        self.aborts.insert(id, abort);
+        // Keep the join handle until cancellation has dropped the task future.
         self.tasks.push(Box::pin(async move {
-            // Poll through the slot so abort_all can still take the handle.
-            poll_fn(|cx| {
-                let mut guard = slot.lock().expect("orchestration mutex");
-                match guard.as_mut() {
-                    None => Poll::Ready(Err((id, JoinError::Cancelled))),
-                    Some(handle) => match Pin::new(handle).poll(cx) {
-                        Poll::Ready(Ok(value)) => {
-                            *guard = None;
-                            Poll::Ready(Ok((id, value)))
-                        }
-                        Poll::Ready(Err(error)) => {
-                            *guard = None;
-                            Poll::Ready(Err((id, error)))
-                        }
-                        Poll::Pending => Poll::Pending,
-                    },
-                }
-            })
-            .await
+            match handle.await {
+                Ok(Ok(value)) => Ok((id, value)),
+                Ok(Err(_)) => Err((id, JoinError::Cancelled)),
+                Err(error) => Err((id, error)),
+            }
         }));
         AbortHandle { id }
     }
 
     pub async fn join_next(&mut self) -> Option<Result<T, JoinError>> {
-        let result = match self.tasks.next().await? {
-            Ok((_id, value)) => Some(Ok(value)),
-            Err((_id, error)) => Some(Err(error)),
-        };
-        self.prune_slots();
-        result
+        self.join_next_with_id()
+            .await
+            .map(|result| result.map(|(_, value)| value).map_err(|error| error.error))
     }
 
     pub async fn join_next_with_id(&mut self) -> Option<Result<(Id, T), JoinedError>> {
-        let result = match self.tasks.next().await? {
-            Ok(pair) => Some(Ok(pair)),
-            Err((id, error)) => Some(Err(JoinedError { id, error })),
-        };
-        self.prune_slots();
-        result
+        let result = self.tasks.next().await?;
+        Some(self.finish(result))
     }
 
     pub fn try_join_next(&mut self) -> Option<Result<T, JoinError>> {
         let mut cx = Context::from_waker(futures_util::task::noop_waker_ref());
-        let result = match Pin::new(&mut self.tasks).poll_next(&mut cx) {
-            Poll::Ready(Some(Ok((_id, value)))) => Some(Ok(value)),
-            Poll::Ready(Some(Err((_id, error)))) => Some(Err(error)),
+        match Pin::new(&mut self.tasks).poll_next(&mut cx) {
+            Poll::Ready(Some(result)) => Some(
+                self.finish(result)
+                    .map(|(_, value)| value)
+                    .map_err(|error| error.error),
+            ),
             Poll::Ready(None) | Poll::Pending => None,
-        };
-        if result.is_some() {
-            self.prune_slots();
         }
-        result
+    }
+
+    fn finish(&mut self, result: Result<(Id, T), (Id, JoinError)>) -> Result<(Id, T), JoinedError> {
+        match result {
+            Ok((id, value)) => {
+                self.aborts.remove(&id);
+                Ok((id, value))
+            }
+            Err((id, error)) => {
+                self.aborts.remove(&id);
+                Err(JoinedError { id, error })
+            }
+        }
     }
 
     pub fn abort_all(&mut self) {
-        for slot in &self.slots {
-            if let Some(handle) = slot.lock().expect("orchestration mutex").take() {
-                handle.abort();
-            }
+        for abort in self.aborts.values() {
+            abort.abort();
         }
-        self.prune_slots();
     }
 
     /// Abort pending tasks, then drain joins until the set is empty.
     pub async fn shutdown(&mut self) {
         self.abort_all();
         while self.join_next().await.is_some() {}
-        self.slots.clear();
-    }
-
-    fn prune_slots(&mut self) {
-        self.slots
-            .retain(|slot| slot.lock().expect("orchestration mutex").is_some());
     }
 
     #[cfg(test)]
     fn tracked_slots(&self) -> usize {
-        self.slots.len()
+        self.aborts.len()
     }
 }
 
 impl<T> Drop for JoinSet<T> {
     fn drop(&mut self) {
-        // Tokio join handles detach on drop; abort so cancelled adaptive/batch
-        // pages still tear down their fetch futures.
-        for slot in &self.slots {
-            if let Some(handle) = slot.lock().expect("orchestration mutex").take() {
-                handle.abort();
-            }
+        // Tokio join handles detach on drop, so signal the running futures as well.
+        for abort in self.aborts.values() {
+            abort.abort();
         }
     }
 }

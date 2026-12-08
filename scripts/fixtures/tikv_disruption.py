@@ -21,8 +21,8 @@ def pd_json(pd, api):
         return json.load(response)
 
 
-def wait_for_state(read, predicate, description):
-    deadline = time.monotonic() + 60
+def wait_for_state(read, predicate, description, *, timeout=60):
+    deadline = time.monotonic() + timeout
     last = None
     while time.monotonic() < deadline:
         try:
@@ -104,6 +104,44 @@ def disrupt_pd(runtime, addresses):
           f"to {after['leader']['name']}", flush=True)
 
 
+def restart_store(runtime, container, status_address):
+    if not LOOPBACK.fullmatch(status_address):
+        raise ValueError("Expected a disposable loopback TiKV status endpoint")
+
+    def running():
+        state = subprocess.check_output(
+            [runtime, "inspect", "--format", "{{.State.Running}}", container],
+            text=True, timeout=5,
+        ).strip()
+        return state == "true"
+
+    def status_ready():
+        if not running():
+            raise RuntimeError("TiKV exited during fixture restart before becoming ready")
+        with HTTP.open(f"http://{status_address}/status", timeout=2) as response:
+            return response.status == 200
+
+    try:
+        subprocess.run([runtime, "kill", "--signal", "KILL", container], check=True, timeout=15)
+        # Wait for the container's init and its threads to exit before restarting
+        # against the same volume. A successful signal request is not an exit barrier.
+        exit_code = subprocess.check_output(
+            [runtime, "wait", container], text=True, timeout=15,
+        ).strip()
+        if exit_code != "137":
+            raise RuntimeError(f"Expected TiKV to exit from SIGKILL, got status {exit_code!r}")
+        subprocess.run([runtime, "start", container], check=True, timeout=15)
+        wait_for_state(status_ready, bool, "the restarted TiKV status endpoint", timeout=30)
+    except (RuntimeError, subprocess.SubprocessError):
+        try:
+            subprocess.run([runtime, "logs", "--tail", "30", container], stdout=sys.stderr,
+                           check=False, timeout=5)
+        except (OSError, subprocess.SubprocessError) as error:
+            print(f"Could not read TiKV fixture logs: {error}", file=sys.stderr)
+        raise
+    print(f"TiKV fixture confirmed SIGKILL exit and status recovery at {status_address}", flush=True)
+
+
 def main(action, key=None):
     addresses = os.environ["OXCRAWL_TEST_TIKV_PD"].split(",")
     runtime = os.environ["OXCRAWL_TEST_TIKV_DISRUPTION_RUNTIME"]
@@ -117,8 +155,7 @@ def main(action, key=None):
 
     if action == "restart":
         container = next(iter(stores.values()))
-        subprocess.run([runtime, "kill", "--signal", "KILL", container], check=True, timeout=15)
-        subprocess.run([runtime, "start", container], check=True, timeout=15)
+        restart_store(runtime, container, os.environ["OXCRAWL_TEST_TIKV_STATUS"])
         return
 
     if action == "ready":

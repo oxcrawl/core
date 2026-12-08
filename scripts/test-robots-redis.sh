@@ -34,4 +34,4 @@ else
 fi
 
 python3 "$script_dir/run-selected-rust-tests.py" -p crawl4rs-schedule --lib --ignored --exact \
-  robots::tests::public_verified_policy_is_shared_with_original_expiry
+  robots::body::tests::public_verified_policy_is_shared_with_original_expiry

@@ -14,3 +14,16 @@ pub async fn with_item_lease<T>(item: FrontierItem, work: impl Future<Output = T
 pub(crate) fn active_item() -> Option<FrontierItem> {
     ACTIVE_ITEM.try_with(Clone::clone).ok()
 }
+
+/// Lane of the delivery currently owning this execution, if any.
+pub fn active_item_lane() -> Option<&'static str> {
+    ACTIVE_ITEM
+        .try_with(|item| {
+            if item.lane == "browser" {
+                "browser"
+            } else {
+                "http"
+            }
+        })
+        .ok()
+}

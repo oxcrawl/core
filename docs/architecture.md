@@ -77,4 +77,15 @@ Event polling scans up to 256 stored records per batch. If a batch contains only
 
 Fetch serves `GET /internal/metrics` with the same `x-internal-token` as other internal Fetch requests. The TiKV-backed `oxcrawl_frontier_partition_pulls_total` metric is a per-process counter labeled by `lane` (`http` or `browser`) and `outcome` (`success` or `error`). A queue scan can increment both outcomes. Success means the partition read completed, including an empty queue. Task completion is determined by the durable result. Scrape each Fetch instance to observe its errors. Counters reset on process restart.
 
+The same endpoint reports active leased deliveries, configured delivery capacity, renewal failures, and lease rejections for renew, acknowledge, and publish by lane. The page commit histogram measures successful new page writes, including fenced retries, after artifact and body preparation. Its count gives the rate of new durable page records, including pages whose fetch failed. TiKV state transaction conflicts are process-local across the operations using that store, including conflicts recovered by retry. Compare active deliveries to each lane's configured capacity and pair these series with host resource metrics during baseline runs.
+
+`oxcrawl_frontier_oldest_pending_age_seconds` reports the regional age per
+HTTP or Browser lane since the oldest timestamped delivery entered that queue.
+Claimed deliveries and their expired leases are outside the pending queue.
+Zero means the age index is empty. A scrape omits the sample during an
+unavailable or incomplete read. Queued deliveries written by older binaries
+have no recorded enqueue time and become visible as those entries drain and
+new deliveries are queued. Scrapes use a bounded index scan and can remove
+stale index entries left by older workers during a rolling update or rollback.
+
 Source entry points include the [CLI](../crates/cli/src/main.rs), [Admit and Fetch](../crates/server/src/service.rs), [internal HTTP](../crates/server/src/internal.rs), [io_uring reactor](../crates/fetch-uring/src/engine.rs), [content processing](../crates/core/src/pipeline.rs), and [regional data plane](../crates/control/src/tikv.rs). See the [contributor guide](../CONTRIBUTING.md) for local verification and the [I/O contract](io-migration.md) and [request signing guide](request-signing.md) for runtime boundaries.
