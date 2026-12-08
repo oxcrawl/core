@@ -1,0 +1,4 @@
+FROM docker.io/pingcap/pd@sha256:424e896800e42e1b7eb585b604c8daa3454110d0f0df5ab41f7c5f49164d3aef AS upstream
+FROM ubuntu:26.04
+COPY --from=upstream /pd-server /pd-server
+ENTRYPOINT ["/pd-server"]

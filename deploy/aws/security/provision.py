@@ -2,6 +2,8 @@
 """Approved additive signer infrastructure; existing services and key policy stay unchanged."""
 import base64
 import json
+import os
+import re
 import time
 import zlib
 from ops import ROOT, aws, load, role, save
@@ -11,6 +13,9 @@ import render
 def main():
     if not (ROOT/"deploy-lock.json").exists():raise RuntimeError("acquire the approved deployment lock first")
     if (ROOT/"signer-instance.json").exists():raise RuntimeError("instance already provisioned; use the journal")
+    ami = os.environ.get("OXCRAWL_SIGNER_UBUNTU_AMI", "")
+    if not re.fullmatch(r"ami-[0-9a-f]{17}", ami):
+        raise RuntimeError("Set OXCRAWL_SIGNER_UBUNTU_AMI to the verified Ubuntu 26.04 Linux 7.0 ECS AMI")
     task_trust=render.trust()
     role("oxcrawl-request-signer",task_trust,render.signer_policy())
     admin_trust=render.document([{"Effect":"Allow","Principal":{"AWS":render.ROOT},"Action":"sts:AssumeRole","Condition":{"Bool":{"aws:MultiFactorAuthPresent":"true"}}}])
@@ -46,14 +51,21 @@ def main():
     aws("ec2","revoke-security-group-egress",payload={"GroupId":sg,"IpPermissions":[{"IpProtocol":"-1","IpRanges":[{"CidrIp":"0.0.0.0/0"}]}]})
     aws("ec2","authorize-security-group-egress",payload={"GroupId":sg,"IpPermissions":[
         {"IpProtocol":"tcp","FromPort":443,"ToPort":443,"IpRanges":[{"CidrIp":"0.0.0.0/0","Description":"AWS TLS endpoints and package bootstrap"}]},
-        {"IpProtocol":"tcp","FromPort":80,"ToPort":80,"IpRanges":[{"CidrIp":"0.0.0.0/0","Description":"Initial signed Amazon Linux repository bootstrap; remove after setup"}]},
+        {"IpProtocol":"tcp","FromPort":80,"ToPort":80,"IpRanges":[{"CidrIp":"0.0.0.0/0","Description":"Initial signed Ubuntu repository bootstrap; remove after setup"}]},
         {"IpProtocol":"tcp","FromPort":9444,"ToPort":9445,"IpRanges":[{"CidrIp":"172.31.22.21/32","Description":"Mutually authenticated PD and TiKV tunnels"}]},
     ]})
-    ami=aws("ssm","get-parameter","--name","/aws/service/ecs/optimized-ami/amazon-linux-2023/recommended/image_id")["Parameter"]["Value"]
     profile=json.loads((ROOT.parent/"20261114T053919Z/local-ring-seccomp.json").read_text())
     compressed=base64.b64encode(zlib.compress(json.dumps(profile).encode())).decode()
     bootstrap="""#!/bin/bash
 set -euo pipefail
+. /etc/os-release
+test "$ID:$VERSION_ID" = ubuntu:26.04
+case "$(uname -r)" in
+  7.0.*-*) ;;
+  *) echo 'Ubuntu 26.04 hosts require Linux 7.0.' >&2; exit 1 ;;
+esac
+test "$(cat /proc/sys/kernel/io_uring_disabled)" = 0
+systemctl cat ecs.service >/dev/null
 umask 077
 mkdir -p /etc/ecs /etc/oxcrawl-security
 cat > /etc/ecs/ecs.config <<'EOF'
@@ -74,16 +86,9 @@ d=json.loads(p.read_text()) if p.exists() else {}
 d['seccomp-profile']=str(path)
 p.write_text(json.dumps(d))
 PYCODE
-dnf install -y stunnel nftables
-kernel=$(uname -r)
-case "$kernel" in 6.1.*)
- dnf install -y kernel6.18
- version=$(rpm -q --qf '%{version}-%{release}.%{arch}\\n' kernel6.18 | sort -V | tail -1)
- test -e "/boot/vmlinuz-$version"
- grubby --set-default "/boot/vmlinuz-$version"
- systemctl reboot
- exit 0
-;; esac
+export DEBIAN_FRONTEND=noninteractive
+apt-get update
+apt-get install -y --no-install-recommends stunnel4 nftables
 systemctl restart docker
 systemctl enable ecs
 systemctl start --no-block ecs

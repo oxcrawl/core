@@ -61,7 +61,11 @@ def install_script(secret_arn, config):
     encoded=base64.b64encode(config.encode()).decode()
     return """set -euo pipefail
 umask 077
-dnf install -y stunnel >/dev/null
+. /etc/os-release
+test "$ID:$VERSION_ID" = ubuntu:26.04
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -qq
+apt-get install -y --no-install-recommends stunnel4 >/dev/null
 mkdir -p /etc/oxcrawl-transport
 aws secretsmanager get-secret-value --region ap-northeast-1 --secret-id 'SECRET' --query SecretString --output text | python3 -c 'import sys,json,pathlib;d=json.load(sys.stdin);p=pathlib.Path("/etc/oxcrawl-transport");[(p/name).write_text(d[key]) for name,key in [("ca.crt","ca"),("identity.crt","certificate"),("identity.key","private_key")]];[(p/name).chmod(0o600) for name in ["ca.crt","identity.crt","identity.key"]]'
 printf '%s' 'CONFIG' | base64 -d > /etc/oxcrawl-transport/stunnel.conf
@@ -73,7 +77,7 @@ After=network-online.target
 Wants=network-online.target
 [Service]
 Type=simple
-ExecStart=/usr/bin/stunnel /etc/oxcrawl-transport/stunnel.conf
+ExecStart=/usr/bin/stunnel4 /etc/oxcrawl-transport/stunnel.conf
 Restart=on-failure
 RestartSec=3
 NoNewPrivileges=true

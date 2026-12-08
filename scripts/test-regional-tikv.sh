@@ -105,7 +105,7 @@ for (( index = 0; index < pd_members; index++ )); do
   peer="http://127.0.0.1:${ports[index * 2 + 1]}"
   fixture_start "pd-$index" --network host --memory 512m \
     -v "$fixture_dir/pd.toml:/fixture-pd.toml:ro,z" \
-    docker.io/pingcap/pd@sha256:507b401ece53aba15db9628a90a1e350c3cd1b9b39c086c708e2e88541b0e7fd \
+    "${CORE_TEST_PD_IMAGE:-docker.io/pingcap/pd@sha256:507b401ece53aba15db9628a90a1e350c3cd1b9b39c086c708e2e88541b0e7fd}" \
     --name="pd-$index" --client-urls="http://$address" --advertise-client-urls="http://$address" \
     --peer-urls="$peer" --advertise-peer-urls="$peer" --initial-cluster="$initial_cluster" \
     --config=/fixture-pd.toml
@@ -121,7 +121,7 @@ for (( index = 0; index < replicas; index++ )); do
   # TiKV checks this limit at startup independently of the test container memory.
   fixture_start "tikv-$index" --network host --memory 1536m --ulimit nofile=262144:262144 \
     "${storage[@]}" -v "$fixture_dir/tikv.toml:/fixture-config.toml:ro,z" \
-    docker.io/pingcap/tikv@sha256:cdb681d570c490424d69ecc1ecda6865999f2b86ae3b2d2cb070989bf4d2701d \
+    "${CORE_TEST_TIKV_IMAGE:-docker.io/pingcap/tikv@sha256:cdb681d570c490424d69ecc1ecda6865999f2b86ae3b2d2cb070989bf4d2701d}" \
     --data-dir=/fixture --config=/fixture-config.toml \
     --addr="127.0.0.1:$kv_port" --advertise-addr="127.0.0.1:$kv_port" \
     --status-addr="127.0.0.1:$status_port" --pd="$pd_endpoints"
