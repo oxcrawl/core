@@ -88,11 +88,22 @@ class ScopeTests(unittest.TestCase):
                 self.assertIn("raw-file-payload", output)
 
     def test_ring_lifecycle_classification_is_exact_and_count_limited(self):
-        key = next(iter(gate.RING_LIFECYCLE))
+        # Ring start/join no longer uses spawn_blocking; lifecycle map stays empty.
+        self.assertEqual(gate.RING_LIFECYCLE, {})
+        key = "crates/fetch-uring/src/engine.rs|blocking-io-adapter|spawn_blocking(move || {})"
         other_path = key.replace("crates/fetch-uring/src/engine.rs", "crates/other/src/lib.rs")
         owned, lifecycle = gate.classify_findings({key: 2, other_path: 1}, gate.RING_LIFECYCLE)
-        self.assertEqual(lifecycle, {key: 1})
-        self.assertEqual(owned, {key: 1, other_path: 1})
+        self.assertEqual(lifecycle, {})
+        self.assertEqual(owned, {key: 2, other_path: 1})
+        recorded = {
+            "crates/fetch-uring/src/engine.rs|blocking-io-adapter|legacy_lifecycle": 1,
+        }
+        owned, lifecycle = gate.classify_findings(
+            {"crates/fetch-uring/src/engine.rs|blocking-io-adapter|legacy_lifecycle": 2},
+            recorded,
+        )
+        self.assertEqual(lifecycle, {"crates/fetch-uring/src/engine.rs|blocking-io-adapter|legacy_lifecycle": 1})
+        self.assertEqual(owned, {"crates/fetch-uring/src/engine.rs|blocking-io-adapter|legacy_lifecycle": 1})
 
     def test_external_declaration_cannot_create_a_new_baseline_allowance(self):
         result, output = self.run_gate("let client = AmazonS3Builder::from_env();", {})

@@ -1,5 +1,6 @@
 //! Small bounded HTTP/1 ingress for the isolated signing broker, behind an internal TLS ALB.
 //! A ring thread owns every SQE buffer until both the operation and timeout CQEs arrive.
+use crawl4rs_async::sync::mpsc as async_mpsc;
 use io_uring::{IoUring, Probe, opcode, squeue, types};
 use socket2::SockAddr;
 use std::{
@@ -14,7 +15,6 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use crawl4rs_async::sync::mpsc as async_mpsc;
 
 const MAX_WIRE: usize = 24576;
 const MAX_HEADERS: usize = 8192;

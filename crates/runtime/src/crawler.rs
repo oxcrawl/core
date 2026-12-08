@@ -121,7 +121,7 @@ impl Crawler {
     ///     }
     /// }
     ///
-    /// # #[tokio::main]
+    /// # #[compio::main]
     /// # async fn main() {
     /// let mut pipeline = Crawler::idle().pipeline().clone();
     /// pipeline.http = Arc::new(FixtureFetch);
@@ -214,7 +214,7 @@ impl Crawler {
     /// ```no_run
     /// use crawl4rs::{Crawler, CrawlerRunConfig, Options};
     ///
-    /// # #[tokio::main]
+    /// # #[compio::main]
     /// # async fn main() -> std::io::Result<()> {
     /// let crawler = Crawler::bootstrap_async(Options {
     ///     local_browser: false,
@@ -551,7 +551,7 @@ impl Crawler {
     /// ```no_run
     /// use crawl4rs::{Crawler, CrawlerRunConfig, Options};
     ///
-    /// # #[tokio::main]
+    /// # #[compio::main]
     /// # async fn main() -> std::io::Result<()> {
     /// let crawler = Crawler::bootstrap_async(Options {
     ///     local_browser: false,
@@ -570,7 +570,7 @@ impl Crawler {
     ///
     /// # Panics
     ///
-    /// Panics if called outside a Tokio runtime.
+    /// Panics if called outside the process orchestration runtime.
     pub fn arun_many_stream(
         &self,
         urls: &[String],

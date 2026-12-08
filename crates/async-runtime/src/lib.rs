@@ -17,7 +17,7 @@ pub mod task;
 pub mod time;
 
 pub use join_set::{AbortHandle, Id, JoinSet, JoinedError};
-pub use task::{JoinError, JoinHandle, spawn, spawn_blocking, spawn_detached};
+pub use task::{JoinError, JoinHandle, spawn, spawn_detached};
 pub use time::{
     Elapsed, Instant, Interval, MissedTickBehavior, interval, interval_at, sleep, sleep_until,
     timeout, timeout_at,

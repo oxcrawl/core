@@ -97,7 +97,14 @@ where
     }
 }
 
-#[crawl4rs_async::main]
+fn join_failure(stage: &'static str, error: crawl4rs_async::JoinError) -> CommandError {
+    CommandError::Failed {
+        stage,
+        source: std::io::Error::other(error.to_string()).into(),
+    }
+}
+
+#[compio::main]
 async fn main() -> ExitCode {
     match run(Cli::parse().cmd).await {
         Ok(()) => ExitCode::SUCCESS,
@@ -559,20 +566,26 @@ async fn supervise_worker(
     let (served, background) = crawl4rs_async::select! {
         served = &mut ingress => {
             shutdown.send_replace(true);
-            let background = background.await.map_err(failure("worker background task"));
+            let background = background
+                .await
+                .map_err(|error| join_failure("worker background task", error));
             (served, background)
         }
         joined = &mut background => {
             // A worker with no frontier drain or projection expiry must not
             // continue reporting readiness after its background loop exits.
             let stopping = shutdown.send_replace(true);
-            let background = joined.map_err(failure("worker background task")).and_then(|()| {
-                if stopping {
-                    Ok(())
-                } else {
-                    Err(CommandError::Invalid("worker background task stopped before shutdown".into()))
-                }
-            });
+            let background = joined
+                .map_err(|error| join_failure("worker background task", error))
+                .and_then(|()| {
+                    if stopping {
+                        Ok(())
+                    } else {
+                        Err(CommandError::Invalid(
+                            "worker background task stopped before shutdown".into(),
+                        ))
+                    }
+                });
             (ingress.await, background)
         }
     };
@@ -727,9 +740,8 @@ async fn wait_for_activation(
 }
 
 async fn watch_shutdown(tx: crawl4rs_async::sync::watch::Sender<bool>) {
-    let term = crawl4rs_async::signal::unix::signal(
-        crawl4rs_async::signal::unix::SignalKind::terminate(),
-    );
+    let term =
+        crawl4rs_async::signal::unix::signal(crawl4rs_async::signal::unix::SignalKind::terminate());
     let ctrl_c = crawl4rs_async::signal::ctrl_c();
     crawl4rs_async::pin!(ctrl_c);
     crawl4rs_async::select! {
@@ -750,7 +762,7 @@ mod supervision_tests {
     use super::*;
     use crawl4rs_async::sync::watch;
 
-    #[crawl4rs_async::test]
+    #[compio::test]
     async fn unexpected_background_exit_drains_ingress_and_fails_worker() {
         let (shutdown, mut stopped) = watch::channel(false);
         let ingress = async {
@@ -766,7 +778,7 @@ mod supervision_tests {
         assert!(*shutdown.borrow());
     }
 
-    #[crawl4rs_async::test]
+    #[compio::test]
     async fn ingress_failure_stops_and_joins_the_background_task() {
         let (shutdown, mut stopped) = watch::channel(false);
         let background = crawl4rs_async::spawn(async move {
@@ -789,7 +801,7 @@ mod standby_tests {
     use crawl4rs_async::sync::{oneshot, watch};
     use std::future::{pending, ready};
 
-    #[crawl4rs_async::test]
+    #[compio::test]
     async fn standby_only_activates_after_signal() {
         let (_stop, mut shutdown) = watch::channel(false);
         let (activate, signal) = oneshot::channel();
@@ -810,7 +822,7 @@ mod standby_tests {
         assert!(waiting.await);
     }
 
-    #[crawl4rs_async::test]
+    #[compio::test]
     async fn shutdown_prevents_activation_even_if_signal_is_ready() {
         let (stop, mut shutdown) = watch::channel(false);
         stop.send(true).unwrap();

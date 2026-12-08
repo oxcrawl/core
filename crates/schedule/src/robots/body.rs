@@ -1630,20 +1630,21 @@ mod tests {
         assert_eq!(fetch.0.load(Ordering::SeqCst), 2);
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn robots_retry_consumes_one_total_deadline() {
         struct SlowReset(AtomicUsize);
         #[async_trait]
         impl Fetcher for SlowReset {
             async fn fetch(&self, _: FetchRequest) -> Result<FetchedPage, CrawlError> {
                 self.0.fetch_add(1, Ordering::SeqCst);
-                tokio::time::sleep(Duration::from_secs(6)).await;
+                // Use orchestration timers so the fetch shares the wall-clock budget.
+                crawl4rs_async::sleep(Duration::from_secs(6)).await;
                 Err(CrawlError::Io(std::io::ErrorKind::ConnectionReset.into()))
             }
         }
         let fetcher = Arc::new(SlowReset(AtomicUsize::new(0)));
         let r = RobotsCache::new(fetcher.clone(), "oxcrawl/1");
-        let started = tokio::time::Instant::now();
+        let started = crawl4rs_async::Instant::now();
         assert!(
             r.allowed("https://example.com/", "oxcrawl/1")
                 .await
@@ -1657,7 +1658,8 @@ mod tests {
             error.to_string().contains("retry triggered by: io:"),
             "{error}"
         );
-        assert_eq!(started.elapsed(), Duration::from_secs(10));
+        assert!(started.elapsed() >= Duration::from_secs(10));
+        assert!(started.elapsed() < Duration::from_secs(12));
         assert!(
             r.allowed("https://example.com/", "oxcrawl/1")
                 .await

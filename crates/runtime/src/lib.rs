@@ -3,8 +3,8 @@
 //! deep and adaptive crawls live in the scheduler.
 //!
 //! This module declares submodules and re-exports their public API. The crawler
-//! implementation lives in [`crawler`]. `pub use crawl4rs_core::*` is the non-leaf
-//! re-export the Google Rust style guide allows for a composition root.
+//! implementation lives in the private `crawler` module. `pub use crawl4rs_core::*`
+//! is the non-leaf re-export the Google Rust style guide allows for a composition root.
 
 mod aws_http;
 mod crawler;

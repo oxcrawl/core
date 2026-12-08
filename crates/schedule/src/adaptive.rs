@@ -1,4 +1,5 @@
 use crate::deep::{MAX_DISCOVERY_URL_BYTES, is_cdn_cgi_path};
+use crawl4rs_async::{Id, JoinSet};
 use crawl4rs_core::{AdaptiveConfig, CrawlResult, CrawlerRunConfig, FailureCode, Pipeline};
 use crawl4rs_simd::dot_f32;
 use std::{
@@ -6,7 +7,6 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::Arc,
 };
-use crawl4rs_async::{Id, JoinSet};
 
 /// Include completed pages waiting for an earlier result in the same window.
 const SCORE_WINDOW: usize = 8;

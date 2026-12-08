@@ -1,9 +1,9 @@
 //! Authenticated loopback endpoint for the S3 client's container credential provider.
 use crawl4rs::{NativeS3Credentials, UringEngine, refresh_native_s3_credentials};
+use crawl4rs_async::sync::watch;
 use crawl4rs_fetch_uring::{RingHttpIngress, RingHttpRequest, read_credential_token};
 use std::{io, net::SocketAddr, path::PathBuf, time::Duration};
 use subtle::ConstantTimeEq;
-use crawl4rs_async::sync::watch;
 
 fn authorize(wire: &[u8], token: &[u8; 64]) -> Result<(), &'static str> {
     let wire = std::str::from_utf8(wire).map_err(|_| "400 Bad Request")?;
@@ -74,9 +74,8 @@ pub async fn serve_native_s3_credentials() -> io::Result<()> {
             )
         })?;
     let token = read_credential_token(&directory.join("core-s3-token"))?;
-    let termination = crawl4rs_async::signal::unix::signal(
-        crawl4rs_async::signal::unix::SignalKind::terminate(),
-    );
+    let termination =
+        crawl4rs_async::signal::unix::signal(crawl4rs_async::signal::unix::SignalKind::terminate());
     let engine = UringEngine::start(1, false).await?;
     let mut ingress =
         match RingHttpIngress::start_credentials(SocketAddr::from(([127, 0, 0, 1], 19673))) {

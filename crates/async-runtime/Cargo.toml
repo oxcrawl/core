@@ -22,6 +22,7 @@ compio = { workspace = true, optional = true }
 futures-util = { workspace = true }
 hyper = { workspace = true }
 libc = { workspace = true }
+pin-project-lite = "0.2"
 tokio = { workspace = true, features = [
     "rt",
     "rt-multi-thread",

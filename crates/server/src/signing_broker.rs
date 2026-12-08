@@ -1,6 +1,7 @@
 //! Private signing service. Run on dedicated EC2 capacity, never beside Chromium/workers.
 use crate::service::ExecutionRequestAudit;
 use base64::{Engine, engine::general_purpose::STANDARD};
+use crawl4rs_async::{JoinSet, sync::Mutex};
 use crawl4rs_control::{BlobStore, FrontierItem, JobStore, Plane, crawl_owner, with_item_lease};
 use crawl4rs_core::request_signing::{RequestSigner, SigningLease, inspect_signature_base};
 use crawl4rs_fetch_uring::{RingHttpIngress, RingHttpRequest};
@@ -12,7 +13,6 @@ use std::{
     time::{Duration, Instant},
 };
 use subtle::ConstantTimeEq;
-use crawl4rs_async::{sync::Mutex, JoinSet};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -454,9 +454,8 @@ pub async fn serve_signing_broker(bind: SocketAddr) -> io::Result<()> {
         }
     });
     let mut handlers = JoinSet::new();
-    let termination = crawl4rs_async::signal::unix::signal(
-        crawl4rs_async::signal::unix::SignalKind::terminate(),
-    );
+    let termination =
+        crawl4rs_async::signal::unix::signal(crawl4rs_async::signal::unix::SignalKind::terminate());
     let interrupt = crawl4rs_async::signal::ctrl_c();
     crawl4rs_async::pin!(interrupt, termination);
     loop {

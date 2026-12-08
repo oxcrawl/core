@@ -4,7 +4,5 @@
   "crates/control/src/tikv/store.rs|default-http|let client = TransactionClient::new(endpoints)": 1,
   "crates/control/src/webhook.rs|default-http|let connector = hyper_rustls::HttpsConnectorBuilder::new()": 1,
   "crates/fetch-browser/src/cdp.rs|tokio-net|let (wire, _) = connect_async(&browser_ws)": 1,
-  "crates/fetch-uring/src/engine.rs|blocking-io-adapter|crawl4rs_async::spawn_blocking(move || Self::spawn(shards, sqpoll))": 1,
-  "crates/fetch-uring/src/engine.rs|blocking-io-adapter|crawl4rs_async::spawn_blocking(move || drop(shards))": 1,
   "crates/wire/src/lib.rs|default-http|let connector = hyper_rustls::HttpsConnectorBuilder::new()": 1
 }

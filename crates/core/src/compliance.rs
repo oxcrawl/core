@@ -1,6 +1,7 @@
 //! Access decisions and content-use restrictions shared by every network lane.
 use crate::{CrawlError, CrawlResult, CrawlerRunConfig, FetchMode, Pipeline};
 use async_trait::async_trait;
+use crawl4rs_async::sync::OwnedMutexGuard;
 use serde::{Deserialize, Serialize, de};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -9,7 +10,6 @@ use std::{
     sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use crawl4rs_async::sync::OwnedMutexGuard;
 use url::Url;
 
 mod tdm_document;

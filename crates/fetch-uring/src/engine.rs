@@ -667,20 +667,11 @@ impl UringEngine {
     ///
     /// Panics if polled outside the process orchestration runtime.
     pub async fn start(shards: usize, sqpoll: bool) -> io::Result<Self> {
-        crawl4rs_async::spawn_blocking(move || Self::spawn(shards, sqpoll))
-            .await
-            .map_err(|error| io::Error::other(error.to_string()))?
+        // Startup creates ring threads synchronously; do not route through a blocking pool.
+        Self::spawn(shards, sqpoll)
     }
 
     /// Closes admission, signals the shards, and waits for their teardown.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the teardown task fails to join.
-    ///
-    /// # Panics
-    ///
-    /// Panics if polled outside the process orchestration runtime.
     pub async fn shutdown(mut self) -> io::Result<()> {
         self.admission.close();
         self.signing_admission.close();
@@ -689,9 +680,9 @@ impl UringEngine {
         for shard in &mut shards {
             shard.stop();
         }
-        crawl4rs_async::spawn_blocking(move || drop(shards))
-            .await
-            .map_err(|error| io::Error::other(error.to_string()))
+        // Teardown joins ring threads on the orchestrator; lifecycle-only blocking.
+        drop(shards);
+        Ok(())
     }
 
     fn shard_for(host: &str, n: usize) -> usize {
@@ -918,10 +909,13 @@ impl UringEngine {
         // otherwise a full set of signed requests would deadlock its own signer RPCs.
         let _signing_permit = if req.signing.is_some() {
             Some(
-                crawl4rs_async::timeout_at(deadline, self.signing_admission.clone().acquire_owned())
-                    .await
-                    .map_err(|_| CrawlError::fetch("signing admission timed out"))?
-                    .map_err(|_| CrawlError::fetch("signing admission closed"))?,
+                crawl4rs_async::timeout_at(
+                    deadline,
+                    self.signing_admission.clone().acquire_owned(),
+                )
+                .await
+                .map_err(|_| CrawlError::fetch("signing admission timed out"))?
+                .map_err(|_| CrawlError::fetch("signing admission closed"))?,
             )
         } else {
             None
@@ -3747,13 +3741,8 @@ mod signer_retry_tests {
                 signer: signer.clone(),
                 audit: audit.clone(),
             };
-            let result = prepare_http_signature(
-                &context,
-                &request,
-                &url,
-                Instant::now() + timeout,
-            )
-            .await;
+            let result =
+                prepare_http_signature(&context, &request, &url, Instant::now() + timeout).await;
             assert_eq!(result.is_ok(), success);
             if let Err(error) = result {
                 assert!(matches!(error, CrawlError::SignerUnavailable));

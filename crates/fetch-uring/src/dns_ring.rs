@@ -1,5 +1,6 @@
 //! Bounded process-lifetime DNS ring workers. Jobs own buffers through all CQEs.
 use crate::ingress::{operation, timed};
+use crawl4rs_async::sync::{Semaphore, oneshot};
 use io_uring::{IoUring, Probe, opcode, types};
 use socket2::SockAddr;
 use std::{
@@ -8,7 +9,6 @@ use std::{
     sync::{Arc, Mutex, mpsc},
     time::{Duration, Instant},
 };
-use crawl4rs_async::sync::{Semaphore, oneshot};
 
 struct Job {
     host: String,

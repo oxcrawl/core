@@ -97,9 +97,12 @@ impl crawl4rs_core::NameResolver for Authority {
                     .ok_or_else(|| dns_failure(io::Error::other("DNS cache admission full")))?;
                 cache.remove(&oldest);
             }
-            let entry = cache
-                .entry(key.clone())
-                .or_insert_with(|| (Instant::now(), Arc::new(crawl4rs_async::sync::Mutex::new(None))));
+            let entry = cache.entry(key.clone()).or_insert_with(|| {
+                (
+                    Instant::now(),
+                    Arc::new(crawl4rs_async::sync::Mutex::new(None)),
+                )
+            });
             entry.0 = Instant::now();
             entry.1.clone()
         };

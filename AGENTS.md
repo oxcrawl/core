@@ -6,11 +6,17 @@ Third-party client/SDK transport internals are outside the migration scope;
 use existing upstream clients without forking them for io_uring. Approved
 integration call sites and their limits are in scripts/io-contract.json.
 
+- Process orchestration (Admit/Fetch scheduling, timers, join sets, signals) runs
+  on compio via `crawl4rs-async`. Do not reintroduce a process-wide multi-thread
+  Tokio runtime for worker orchestration.
 - Core-owned direct socket and filesystem payload I/O must use io_uring.
   Do not add Tokio/Mio sockets, synchronous file/network I/O, blocking DNS, or wrap I/O in
   spawn_blocking. Async syntax alone does not establish compliance.
+- Excluded third-party transports (TiKV, S3, Redis, CDP, hyper-rustls wire/webhooks)
+  stay on bounded Tokio islands (`crawl4rs_async::island`). Report them as excluded,
+  never as io_uring-certified.
 - CPU work belongs on a bounded CPU executor. Ring creation and thread joining
-  may use a blocking worker solely for startup/teardown synchronization; never
+  may block the orchestrator solely for startup/teardown synchronization; never
   send request payloads or file operations through that exception.
 - Bound admission, queues, connections, buffers, task fan-out and retries.
   Cancellation must not release ownership of kernel-visible memory early.

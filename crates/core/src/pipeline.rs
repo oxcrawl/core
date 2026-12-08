@@ -8,11 +8,11 @@ use crate::model::{
     header_value, html_browser_upgrade, html_redirect_location, meta_charset, response_set_cookies,
 };
 use crate::traits::{BuiltinDocumentParser, DocumentParser, HostDelay, HostPace, Pipeline};
+use crawl4rs_async::JoinSet;
+use crawl4rs_async::sync::mpsc;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use crawl4rs_async::JoinSet;
-use crawl4rs_async::sync::mpsc;
 use url::Url;
 
 const RETRY_BACKOFF: Duration = Duration::from_millis(200);
@@ -235,9 +235,12 @@ impl Pipeline {
             if remaining == 0 {
                 None
             } else {
-                crawl4rs_async::timeout(Duration::from_millis(remaining), self.arun_inner(url, &cfg))
-                    .await
-                    .ok()
+                crawl4rs_async::timeout(
+                    Duration::from_millis(remaining),
+                    self.arun_inner(url, &cfg),
+                )
+                .await
+                .ok()
             }
         };
         let mut result = attempt.unwrap_or_else(|| {
@@ -901,7 +904,8 @@ impl Pipeline {
                         && attempt < remaining_retries
                         && (limited
                             || RETRY_BACKOFF
-                                < deadline.saturating_duration_since(crawl4rs_async::Instant::now()))
+                                < deadline
+                                    .saturating_duration_since(crawl4rs_async::Instant::now()))
                     {
                         if !limited {
                             crawl4rs_async::sleep(RETRY_BACKOFF).await;
@@ -2595,7 +2599,7 @@ mod tests {
         );
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn regional_mode_removes_only_the_legacy_fixed_gap() {
         struct Budget;
         #[async_trait::async_trait]
@@ -2627,7 +2631,8 @@ mod tests {
         let before = crawl4rs_async::Instant::now();
         drop(regional.robots_slot("https://example.test/").await.unwrap());
         drop(regional.robots_slot("https://example.test/").await.unwrap());
-        assert_eq!(before.elapsed(), Duration::ZERO);
+        // Orchestration Instant is wall-clock (std); regional mode must not sleep.
+        assert!(before.elapsed() < Duration::from_millis(100));
     }
 
     #[test]
