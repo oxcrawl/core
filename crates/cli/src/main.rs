@@ -260,7 +260,8 @@ async fn check_health(url: String) -> Result<(), CommandError> {
 }
 
 async fn run_worker(bind: String) -> Result<(), CommandError> {
-    crawl4rs_async::affinity::pin_orchestrator();
+    // Bind the orchestration bridge and start the Tokio island before any
+    // OXCRAWL_PIN_CORES affinity change so worker pools inherit the full mask.
     crawl4rs_async::orchestrator::bind();
     crawl4rs_async::island::initialize();
     let token = env("INTERNAL_TOKEN").ok().filter(|value| !value.is_empty());
@@ -367,6 +368,8 @@ async fn run_worker(bind: String) -> Result<(), CommandError> {
             None,
         )
     };
+    // Pin after island/CPU/ring threads exist so they keep the full cpuset.
+    crawl4rs_async::affinity::pin_orchestrator();
     if let Some(expected) = expected_source_policy.as_deref()
         && crawler.pipeline().approved_policy_fingerprint().as_deref() != Some(expected)
     {

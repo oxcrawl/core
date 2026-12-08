@@ -4,9 +4,10 @@ use tracing::info;
 
 /// Pin the current orchestration thread when `OXCRAWL_PIN_CORES=1`.
 ///
-/// Ring shard threads already honor the same flag in `crawl4rs-fetch-uring`.
-/// Pinning the compio orchestrator as well keeps Admit/Fetch scheduling on a
-/// stable core next to those reactors.
+/// Call this only after spawning the Tokio island, CPU executor, and fetch-uring
+/// shards. Linux inherits the caller's affinity into child threads, so pinning
+/// earlier collapses those pools onto a single core. Ring shard threads set
+/// their own affinity independently.
 pub fn pin_orchestrator() {
     if std::env::var("OXCRAWL_PIN_CORES").ok().as_deref() != Some("1") {
         return;
