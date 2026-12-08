@@ -97,7 +97,7 @@ where
     }
 }
 
-#[tokio::main]
+#[crawl4rs_async::main]
 async fn main() -> ExitCode {
     match run(Cli::parse().cmd).await {
         Ok(()) => ExitCode::SUCCESS,
@@ -211,7 +211,10 @@ async fn run(command: Cmd) -> Result<(), CommandError> {
                 serde_json::json!({"mode": "approved_sources", "fingerprint": fingerprint})
             );
         }
-        Cmd::Serve { bind } => run_worker(bind).await?,
+        Cmd::Serve { bind } => {
+            crawl4rs_async::island::initialize();
+            run_worker(bind).await?;
+        }
     }
     Ok(())
 }
@@ -250,6 +253,7 @@ async fn check_health(url: String) -> Result<(), CommandError> {
 }
 
 async fn run_worker(bind: String) -> Result<(), CommandError> {
+    crawl4rs_async::island::initialize();
     let token = env("INTERNAL_TOKEN").ok().filter(|value| !value.is_empty());
     if token.is_none() && !is_loopback(&bind) {
         return Err(CommandError::Invalid(
@@ -266,10 +270,9 @@ async fn run_worker(bind: String) -> Result<(), CommandError> {
         ProcessRole::Fetch => "OXCRAWL_FETCH_STANDBY",
     };
     let activation = match std::env::var(standby_variable).as_deref() {
-        Ok("1") => Some(
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined2())
-                .map_err(failure("standby activation signal registration"))?,
-        ),
+        Ok("1") => Some(crawl4rs_async::signal::unix::signal(
+            crawl4rs_async::signal::unix::SignalKind::user_defined2(),
+        )),
         Ok("0") | Err(std::env::VarError::NotPresent) => None,
         _ => {
             return Err(CommandError::Usage(format!(
@@ -456,7 +459,7 @@ async fn run_worker(bind: String) -> Result<(), CommandError> {
     let usage = Arc::new(ForgetUsage(plane.ledger));
     service.set_max_age(crawl_max_age());
     service.set_board_token(token.clone());
-    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let (shutdown_tx, shutdown_rx) = crawl4rs_async::sync::watch::channel(false);
     let direct_offers = env("DIRECT_OFFERS").as_deref() == Ok("1");
     if direct_offers {
         service.enable_direct_offers();
@@ -497,13 +500,13 @@ async fn run_worker(bind: String) -> Result<(), CommandError> {
             .map_err(failure("direct fetch slots configuration"))?;
     }
     let service = Arc::new(service);
-    let signal_watcher = tokio::spawn(watch_shutdown(shutdown_tx.clone()));
+    let signal_watcher = crawl4rs_async::spawn(watch_shutdown(shutdown_tx.clone()));
     let background = {
         let service = Arc::clone(&service);
         let mut shutdown = shutdown_rx.clone();
-        tokio::spawn(async move {
-            if let Some(mut activation) = activation
-                && !wait_for_activation(activation.recv(), &mut shutdown).await
+        crawl4rs_async::spawn(async move {
+            if let Some(activation) = activation
+                && !wait_for_activation(activation, &mut shutdown).await
             {
                 return;
             }
@@ -541,18 +544,19 @@ async fn run_worker(bind: String) -> Result<(), CommandError> {
         }
     };
     let result = supervise_worker(ingress, background, &shutdown_tx, role).await;
-    signal_watcher.abort();
+    // Compio cancels on drop; there is no JoinHandle::abort.
+    drop(signal_watcher);
     result
 }
 
 async fn supervise_worker(
     ingress: impl std::future::Future<Output = std::io::Result<()>>,
-    mut background: tokio::task::JoinHandle<()>,
-    shutdown: &tokio::sync::watch::Sender<bool>,
+    mut background: crawl4rs_async::JoinHandle<()>,
+    shutdown: &crawl4rs_async::sync::watch::Sender<bool>,
     role: ProcessRole,
 ) -> Result<(), CommandError> {
-    tokio::pin!(ingress);
-    let (served, background) = tokio::select! {
+    crawl4rs_async::pin!(ingress);
+    let (served, background) = crawl4rs_async::select! {
         served = &mut ingress => {
             shutdown.send_replace(true);
             let background = background.await.map_err(failure("worker background task"));
@@ -701,38 +705,36 @@ fn env(suffix: &str) -> Result<String, std::env::VarError> {
 
 // A pending shutdown takes precedence over a concurrently delivered activation.
 async fn wait_for_activation(
-    activation: impl std::future::Future<Output = Option<()>>,
-    shutdown: &mut tokio::sync::watch::Receiver<bool>,
+    activation: impl std::future::Future<Output = std::io::Result<()>>,
+    shutdown: &mut crawl4rs_async::sync::watch::Receiver<bool>,
 ) -> bool {
     if *shutdown.borrow() {
         return false;
     }
-    tokio::select! {
+    crawl4rs_async::select! {
         biased;
         _ = shutdown.changed() => false,
         signal = activation => {
-            if signal.is_none() {
-                eprintln!("Standby activation signal stream closed");
+            match signal {
+                Ok(()) => true,
+                Err(error) => {
+                    eprintln!("Standby activation signal failed: {error}");
+                    false
+                }
             }
-            signal.is_some()
         }
     }
 }
 
-async fn watch_shutdown(tx: tokio::sync::watch::Sender<bool>) {
-    let term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate());
-    let ctrl_c = tokio::signal::ctrl_c();
-    tokio::pin!(ctrl_c);
-    match term {
-        Ok(mut term) => {
-            tokio::select! {
-                _ = term.recv() => {}
-                _ = &mut ctrl_c => {}
-            }
-        }
-        Err(_) => {
-            let _ = ctrl_c.await;
-        }
+async fn watch_shutdown(tx: crawl4rs_async::sync::watch::Sender<bool>) {
+    let term = crawl4rs_async::signal::unix::signal(
+        crawl4rs_async::signal::unix::SignalKind::terminate(),
+    );
+    let ctrl_c = crawl4rs_async::signal::ctrl_c();
+    crawl4rs_async::pin!(ctrl_c);
+    crawl4rs_async::select! {
+        _ = term => {}
+        _ = &mut ctrl_c => {}
     }
     let _ = tx.send(true);
 }
@@ -746,16 +748,16 @@ fn is_loopback(bind: &str) -> bool {
 #[cfg(test)]
 mod supervision_tests {
     use super::*;
-    use tokio::sync::watch;
+    use crawl4rs_async::sync::watch;
 
-    #[tokio::test]
+    #[crawl4rs_async::test]
     async fn unexpected_background_exit_drains_ingress_and_fails_worker() {
         let (shutdown, mut stopped) = watch::channel(false);
         let ingress = async {
             stopped.wait_for(|value| *value).await.unwrap();
             Ok(())
         };
-        let background = tokio::spawn(async {});
+        let background = crawl4rs_async::spawn(async {});
 
         let error = supervise_worker(ingress, background, &shutdown, ProcessRole::Fetch)
             .await
@@ -764,10 +766,10 @@ mod supervision_tests {
         assert!(*shutdown.borrow());
     }
 
-    #[tokio::test]
+    #[crawl4rs_async::test]
     async fn ingress_failure_stops_and_joins_the_background_task() {
         let (shutdown, mut stopped) = watch::channel(false);
-        let background = tokio::spawn(async move {
+        let background = crawl4rs_async::spawn(async move {
             stopped.wait_for(|value| *value).await.unwrap();
         });
         let ingress = async { Err(std::io::Error::from(std::io::ErrorKind::AddrInUse)) };
@@ -784,18 +786,22 @@ mod supervision_tests {
 #[cfg(test)]
 mod standby_tests {
     use super::wait_for_activation;
+    use crawl4rs_async::sync::{oneshot, watch};
     use std::future::{pending, ready};
-    use tokio::sync::{oneshot, watch};
 
-    #[tokio::test]
+    #[crawl4rs_async::test]
     async fn standby_only_activates_after_signal() {
         let (_stop, mut shutdown) = watch::channel(false);
         let (activate, signal) = oneshot::channel();
         let mut waiting = std::pin::pin!(wait_for_activation(
-            async { signal.await.ok() },
+            async {
+                signal
+                    .await
+                    .map_err(|_| std::io::Error::other("activation channel closed"))
+            },
             &mut shutdown,
         ));
-        tokio::select! {
+        crawl4rs_async::select! {
             biased;
             _ = &mut waiting => panic!("Worker activated without a signal"),
             _ = ready(()) => {}
@@ -804,12 +810,12 @@ mod standby_tests {
         assert!(waiting.await);
     }
 
-    #[tokio::test]
+    #[crawl4rs_async::test]
     async fn shutdown_prevents_activation_even_if_signal_is_ready() {
         let (stop, mut shutdown) = watch::channel(false);
         stop.send(true).unwrap();
-        assert!(!wait_for_activation(ready(Some(())), &mut shutdown).await);
+        assert!(!wait_for_activation(ready(Ok(())), &mut shutdown).await);
         shutdown.borrow_and_update();
-        assert!(!wait_for_activation(pending(), &mut shutdown).await);
+        assert!(!wait_for_activation(pending::<std::io::Result<()>>(), &mut shutdown).await);
     }
 }
