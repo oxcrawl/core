@@ -32,7 +32,7 @@ def contract():
 
 
 class ScopeTests(unittest.TestCase):
-    def run_gate(self, source, baseline, current=None, args=None, previous=None):
+    def run_gate(self, source, baseline, current=None, args=None, previous=None, previous_debt=None):
         with tempfile.TemporaryDirectory() as directory:
             root = pathlib.Path(directory)
             (root / "scripts").mkdir()
@@ -46,7 +46,7 @@ class ScopeTests(unittest.TestCase):
                 if previous is None:
                     result = gate.main()
                 else:
-                    responses = [subprocess.CompletedProcess([], 0, json.dumps(baseline), ""),
+                    responses = [subprocess.CompletedProcess([], 0, json.dumps(previous_debt if previous_debt is not None else baseline), ""),
                                  subprocess.CompletedProcess([], 0, json.dumps(previous), "")]
                     with patch.object(gate.subprocess, "run", side_effect=responses):
                         result = gate.main()
@@ -109,6 +109,26 @@ class ScopeTests(unittest.TestCase):
         result, output = self.run_gate("let client = AmazonS3Builder::from_env();", {})
         self.assertEqual(result, 1)
         self.assertIn("existing recorded call sites", output)
+
+    def test_relocated_call_site_keeps_the_same_allowance(self):
+        moved = SITE.replace("lib.rs", "moved.rs")
+        self.assertEqual(gate.allowance_increases({moved: 1}, {SITE: 1}), {})
+        self.assertEqual(
+            gate.allowance_increases({SITE: 1, moved: 1}, {SITE: 1}),
+            {moved: 1},
+        )
+
+    def test_net_new_allowance_is_still_refused(self):
+        extra = "crates/example/src/lib.rs|sync-fs|std::fs::read(path);"
+        result, output = self.run_gate(
+            "let client = AmazonS3Builder::from_env();",
+            {SITE: 1, extra: 1},
+            args=["--baseline-ref", "c" * 40],
+            previous=contract(),
+            previous_debt={SITE: 1},
+        )
+        self.assertEqual(result, 1)
+        self.assertIn("Refusing to increase the migration allowance", output)
 
     def test_external_source_exclusions_cannot_expand_against_previous_scope(self):
         previous = contract()
