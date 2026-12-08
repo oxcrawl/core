@@ -59,9 +59,22 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crawl4rs_async::Instant;
     use std::future::ready;
 
-    #[tokio::test(start_paused = true)]
+    fn assert_elapsed_about(elapsed: Duration, expected: Duration) {
+        let slack = Duration::from_millis(40).max(expected / 5);
+        assert!(
+            elapsed >= expected.saturating_sub(Duration::from_millis(5)),
+            "elapsed {elapsed:?} shorter than expected {expected:?}"
+        );
+        assert!(
+            elapsed <= expected + slack,
+            "elapsed {elapsed:?} longer than expected {expected:?} + {slack:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn browser_handoff_retries_an_unknown_commit_with_the_same_destination() {
         let next = FrontierItem {
             id: "browser-delivery".into(),
@@ -79,7 +92,7 @@ mod tests {
             page_execution: None,
         };
         let mut sent = Vec::new();
-        let started = tokio::time::Instant::now();
+        let started = Instant::now();
         let committed = handoff(next.clone(), |item| {
             sent.push(item);
             ready(if sent.len() == 1 {
@@ -92,12 +105,12 @@ mod tests {
         .unwrap();
         assert!(committed);
         assert_eq!(sent, [next.clone(), next]);
-        assert_eq!(started.elapsed(), Duration::from_millis(50));
+        assert_elapsed_about(started.elapsed(), Duration::from_millis(50));
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn fenced_write_retries_transient_failures_with_bounded_backoff() {
-        let start = tokio::time::Instant::now();
+        let start = Instant::now();
         let mut replies = [
             Err(ControlError::TiKvRetryableConflict),
             Err(ControlError::TiKvCommitUnknown),
@@ -109,9 +122,9 @@ mod tests {
         })
         .await;
         assert_eq!(value.unwrap(), 7);
-        assert_eq!(start.elapsed(), Duration::from_millis(150));
+        assert_elapsed_about(start.elapsed(), Duration::from_millis(150));
 
-        let start = tokio::time::Instant::now();
+        let start = Instant::now();
         let mut calls = 0;
         let failed: Result<(), ControlError> =
             retry_fenced_write("finish stopped delivery", || {
@@ -125,16 +138,16 @@ mod tests {
             })
             .await;
         assert_eq!(calls, WRITE_ATTEMPTS);
-        assert_eq!(start.elapsed(), Duration::from_millis(750));
+        assert_elapsed_about(start.elapsed(), Duration::from_millis(750));
         assert!(matches!(
             failed,
             Err(ControlError::TiKvFailure("tikv_transport_error"))
         ));
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn fenced_write_stops_on_rejection_even_after_an_unknown_commit() {
-        let start = tokio::time::Instant::now();
+        let start = Instant::now();
         let mut replies = [
             Err::<(), _>(ControlError::TiKvCommitUnknown),
             Err(ControlError::LeaseSuperseded),
@@ -145,9 +158,9 @@ mod tests {
         })
         .await;
         assert!(matches!(result, Err(ControlError::LeaseSuperseded)));
-        assert_eq!(start.elapsed(), Duration::from_millis(50));
+        assert_elapsed_about(start.elapsed(), Duration::from_millis(50));
 
-        let start = tokio::time::Instant::now();
+        let start = Instant::now();
         for error in [
             ControlError::LeaseMissing,
             ControlError::CrawlTerminal,
@@ -160,6 +173,6 @@ mod tests {
                     .is_err()
             );
         }
-        assert_eq!(start.elapsed(), Duration::ZERO);
+        assert!(start.elapsed() < Duration::from_millis(40));
     }
 }

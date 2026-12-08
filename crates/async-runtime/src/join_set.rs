@@ -8,7 +8,7 @@ use std::{
 
 use futures_util::stream::{FuturesUnordered, Stream, StreamExt};
 
-use crate::task::{JoinError, spawn};
+use crate::task::{JoinError, JoinHandle, spawn};
 
 type TaskFuture<T> =
     Pin<Box<dyn Future<Output = Result<(Id, T), (Id, JoinError)>> + Send + 'static>>;
@@ -74,9 +74,11 @@ impl<T: 'static> JoinSet<T> {
     {
         let id = Id(self.next_id);
         self.next_id = self.next_id.wrapping_add(1).max(1);
-        let handle = spawn(task);
+        // Abort on drop so clearing the set cancels Tokio-island tasks the same
+        // way dropping a Compio join handle does.
+        let tracked = CancelOnDrop(Some(spawn(task)));
         self.tasks.push(Box::pin(async move {
-            match handle.await {
+            match tracked.join().await {
                 Ok(value) => Ok((id, value)),
                 Err(error) => Err((id, error)),
             }
@@ -113,8 +115,8 @@ impl<T: 'static> JoinSet<T> {
 
     /// Drop tracked join futures and drain until the set is empty.
     ///
-    /// Spawned tasks are detached when their join futures are dropped; this
-    /// matches the batch-pipeline teardown path that stops waiting on them.
+    /// Pending tasks are aborted when their join futures are dropped so channel
+    /// teardown cancels in-flight page work on Compio and the Tokio island.
     pub async fn shutdown(&mut self) {
         self.abort_all();
         while self.join_next().await.is_some() {}
@@ -138,12 +140,24 @@ impl JoinedError {
 }
 
 fn join_error_is_panic(error: &JoinError) -> bool {
-    #[cfg(feature = "compio-runtime")]
-    {
-        matches!(error, JoinError::Panicked(_))
+    error.is_panic()
+}
+
+/// Aborts the inner join handle unless the task already completed.
+struct CancelOnDrop<T>(Option<JoinHandle<T>>);
+
+impl<T> CancelOnDrop<T> {
+    async fn join(mut self) -> Result<T, JoinError> {
+        let result = self.0.as_mut().expect("join handle present").await;
+        self.0.take();
+        result
     }
-    #[cfg(all(not(feature = "compio-runtime"), feature = "tokio-runtime"))]
-    {
-        error.is_panic()
+}
+
+impl<T> Drop for CancelOnDrop<T> {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
     }
 }

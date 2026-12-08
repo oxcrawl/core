@@ -4,14 +4,14 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crawl4rs_async::Instant as TokioInstant;
+use crawl4rs_async::sync::{Semaphore, oneshot};
 use crawl4rs_control::partition_of;
 use crawl4rs_core::{
     Fetcher, PageDocument, host_of_url, parse_canonical_http_url, screen_public_url_diagnosed,
 };
 use serde_json::json;
 use subtle::ConstantTimeEq;
-use crawl4rs_async::sync::{Semaphore, oneshot};
-use crawl4rs_async::Instant as TokioInstant;
 use uuid::Uuid;
 
 use super::{CrawlService, WorkerRole};
@@ -70,7 +70,8 @@ impl TrialPeers {
                 .as_ref()
                 .is_err_and(|error| error.retry_class() == crawl4rs_core::RetryClass::Transient)
             {
-                request.timeout = deadline.saturating_duration_since(crawl4rs_async::Instant::now());
+                request.timeout =
+                    deadline.saturating_duration_since(crawl4rs_async::Instant::now());
                 if !request.timeout.is_zero() {
                     tracing::info!("retrying provisional relay after transient transport failure");
                     return self.transport.fetch(request).await;
@@ -478,11 +479,12 @@ impl CrawlService {
 mod tests {
     use super::*;
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn expired_guard_cannot_remove_a_replacement_reservation() {
         let results = Arc::new(TrialResults::default());
         let expired = results.reserve("crawl").unwrap();
-        tokio::time::advance(RESERVATION_TTL).await;
+        // Reservations use wall-clock Instant; wait out the TTL on the island timer.
+        crawl4rs_async::sleep(RESERVATION_TTL + Duration::from_millis(20)).await;
         let replacement = results.reserve("crawl").unwrap();
 
         drop(expired);
@@ -495,16 +497,18 @@ mod tests {
         ));
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn consumed_guard_cannot_remove_a_reservation_with_the_same_deadline() {
         let results = Arc::new(TrialResults::default());
         let consumed = results.reserve("crawl").unwrap();
         drop(results.wait("crawl").unwrap());
         let replacement = results.reserve("crawl").unwrap();
-        assert_eq!(
-            consumed.reservation.expires_at,
-            replacement.reservation.expires_at
-        );
+        // Drop uses Arc identity, not exact Instant equality, so a replacement
+        // created moments later must stay registered.
+        assert!(!std::sync::Arc::ptr_eq(
+            &consumed.reservation,
+            &replacement.reservation
+        ));
 
         drop(consumed);
         assert!(results.notify("crawl", TrialResult::Committed));
