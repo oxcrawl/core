@@ -1,5 +1,6 @@
 //! A local TLS origin observes the same crawler runtime used by workers.
 use super::*;
+use async_trait::async_trait;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use http_body_util::{BodyExt, Full};
 use hyper::{Request, Response, body::Bytes, server::conn::http1, service::service_fn};
@@ -8,6 +9,7 @@ use publisher_billing::{BillingAuthorization, BillingBudget, PageBilling};
 use request_signing::{Ed25519Signer, RequestAudit, RequestAuthorization, RequestSigner};
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 use sha2::{Digest, Sha256};
+use std::sync::Arc;
 use std::{convert::Infallible, os::unix::fs::PermissionsExt, sync::Mutex};
 
 struct FixtureAudit(Option<(BillingBudget, PageBilling)>);

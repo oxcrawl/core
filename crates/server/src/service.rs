@@ -320,17 +320,14 @@ impl CrawlService {
     }
 
     pub fn set_board_token(&self, token: Option<String>) {
-        *self
-            .board_token
-            .write()
-            .unwrap_or_else(|err| err.into_inner()) = token;
+        *self.board_token.write().expect("board token lock poisoned") = token;
     }
 
     pub fn board_token_matches(&self, presented: Option<&str>) -> bool {
         match self
             .board_token
             .read()
-            .unwrap_or_else(|err| err.into_inner())
+            .expect("board token lock poisoned")
             .as_deref()
         {
             Some(expected) => presented == Some(expected),
@@ -339,10 +336,7 @@ impl CrawlService {
     }
 
     pub(crate) fn source_policy_report(&self, presented: Option<&str>) -> Option<Value> {
-        let token = self
-            .board_token
-            .read()
-            .unwrap_or_else(|err| err.into_inner());
+        let token = self.board_token.read().expect("board token lock poisoned");
         let expected = token.as_deref().filter(|expected| !expected.is_empty())?;
         let presented = presented?;
         if !bool::from(presented.as_bytes().ct_eq(expected.as_bytes())) {

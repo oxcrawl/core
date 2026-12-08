@@ -1,0 +1,6 @@
+# Vendored upstream formatting. The workspace rustfmt.toml is Google style
+# and must not rewrite this tree.
+style_edition = "2015"
+hex_literal_case = "Preserve"
+max_width = 100
+newline_style = "Auto"
