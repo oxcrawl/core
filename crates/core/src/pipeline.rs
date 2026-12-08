@@ -237,7 +237,8 @@ impl Pipeline {
             } else {
                 crawl4rs_async::timeout(
                     Duration::from_millis(remaining),
-                    self.arun_inner(url, &cfg),
+                    // Keep the acquisition future out of its callers' poll frames.
+                    Box::pin(self.arun_inner(url, &cfg)),
                 )
                 .await
                 .ok()
