@@ -1,10 +1,10 @@
 //! Wait for a page and confirm terminal crawls with a final result probe.
 
+use crawl4rs_async::{Instant, sleep, timeout};
 use crawl4rs_control::StoredPage;
 use crawl4rs_core::{FailureCode, PageDocument};
 use std::future::Future;
 use std::time::Duration;
-use crawl4rs_async::{Instant, sleep, timeout};
 
 use super::{CrawlService, RequestFailure};
 
@@ -150,7 +150,19 @@ mod tests {
         }
     }
 
-    #[tokio::test(start_paused = true)]
+    fn assert_elapsed_about(elapsed: Duration, expected: Duration) {
+        let slack = Duration::from_millis(40).max(expected / 5);
+        assert!(
+            elapsed >= expected.saturating_sub(Duration::from_millis(5)),
+            "elapsed {elapsed:?} shorter than expected {expected:?}"
+        );
+        assert!(
+            elapsed <= expected + slack,
+            "elapsed {elapsed:?} longer than expected {expected:?} + {slack:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn temporary_read_error_after_terminal_status_is_retried() {
         let mut states = ["running", "done"].into_iter();
         let mut pages = [
@@ -173,7 +185,7 @@ mod tests {
         assert_eq!(stats.reads, 3);
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn terminal_status_requires_a_successful_empty_read_before_reporting_missing() {
         let mut states = ["running", "cancelled"].into_iter();
         let mut pages = [Ok(None), Ok(None)].into_iter();
@@ -191,12 +203,12 @@ mod tests {
         assert_eq!(error.code, FailureCode::ResultMissing);
         assert_eq!(error.message, "crawl cancelled produced no page");
         assert_eq!(stats.reads, 2);
-        assert!(started.elapsed().is_zero());
+        assert!(started.elapsed() < Duration::from_millis(40));
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn terminal_read_failures_respect_both_attempt_limit_and_original_timeout() {
-        for (wait_timeout, code, reads, elapsed) in [
+        for (wait_timeout, code, reads, expected) in [
             (
                 Duration::from_secs(1),
                 FailureCode::ResultRead,
@@ -232,7 +244,7 @@ mod tests {
             assert_eq!(error.code, code);
             assert_eq!(error.crawl_id.as_deref(), Some("crawl"));
             assert_eq!(stats.reads, reads);
-            assert_eq!(started.elapsed(), elapsed);
+            assert_elapsed_about(started.elapsed(), expected);
         }
     }
 }

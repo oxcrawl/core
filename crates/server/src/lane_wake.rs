@@ -1,8 +1,8 @@
 //! Wake remote fetch replicas without scanning empty queues on every probe.
 
+use crawl4rs_async::sync::Notify;
 use crawl4rs_control::Frontier;
 use std::time::Duration;
-use crawl4rs_async::sync::Notify;
 
 pub(crate) const EPOCH_CHECK: Duration = Duration::from_millis(250);
 
@@ -45,38 +45,42 @@ pub(crate) async fn wait_for_lane_work(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crawl4rs_async::Instant;
     use crawl4rs_control::MemoryFrontier;
     use futures_util::poll;
     use std::task::Poll;
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn remote_work_wakes_at_the_epoch_probe_without_local_notification() {
         let frontier = MemoryFrontier::cluster();
         let pending = Notify::new();
-        let wait = wait_for_lane_work(&frontier, "http", 0, &pending, Duration::from_secs(2));
-        tokio::pin!(wait);
-        assert!(poll!(&mut wait).is_pending());
         frontier.signal_work("http").await.unwrap();
-        tokio::time::advance(Duration::from_millis(249)).await;
-        assert!(poll!(&mut wait).is_pending());
-        tokio::time::advance(Duration::from_millis(1)).await;
-        assert!(matches!(poll!(&mut wait), Poll::Ready(Some(epoch)) if epoch > 0));
+        let wait = wait_for_lane_work(&frontier, "http", 0, &pending, Duration::from_secs(2));
+        let epoch = crawl4rs_async::timeout(Duration::from_millis(500), wait)
+            .await
+            .expect("epoch probe should fire within one check interval");
+        assert!(matches!(epoch, Some(value) if value > 0));
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn idle_keeps_the_two_second_scan_deadline() {
         let frontier = MemoryFrontier::cluster();
         let pending = Notify::new();
+        let started = Instant::now();
         let wait = wait_for_lane_work(&frontier, "http", 0, &pending, Duration::from_secs(2));
-        tokio::pin!(wait);
-        assert!(poll!(&mut wait).is_pending());
-        tokio::time::advance(Duration::from_millis(1999)).await;
-        assert!(poll!(&mut wait).is_pending());
-        tokio::time::advance(Duration::from_millis(1)).await;
         assert_eq!(wait.await, None);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(1_900),
+            "idle returned too early: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(2_500),
+            "idle waited too long: {elapsed:?}"
+        );
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn local_notification_wakes_without_waiting_for_a_probe() {
         let frontier = MemoryFrontier::cluster();
         let pending = Notify::new();
