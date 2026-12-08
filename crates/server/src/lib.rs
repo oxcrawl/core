@@ -108,7 +108,7 @@ mod tests {
                         &origin(&req.url)?,
                         budget.min_spacing.max(Duration::from_secs(2)),
                         budget.lease,
-                        tokio::time::Instant::now() + req.timeout,
+                        Instant::now() + req.timeout,
                     )
                     .await?;
                 let mut hits = self.hits.lock().unwrap();
