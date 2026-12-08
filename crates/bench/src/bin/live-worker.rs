@@ -4,7 +4,7 @@ use crawl4rs::*;
 use crawl4rs_schedule::RobotsCache;
 use serde_json::{Value, json};
 use std::{
-    io::{self, BufRead, Write},
+    io::{self, Write},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -65,7 +65,7 @@ impl OriginLimiter for Coordinator {
             if wait == 0 {
                 return Ok(());
             }
-            tokio::time::sleep(Duration::from_millis(wait)).await;
+            crawl4rs_async::sleep(Duration::from_millis(wait)).await;
         }
     }
 }
@@ -137,6 +137,7 @@ impl PageProcessor for MeasuredProcessor {
 
 #[compio::main]
 async fn main() {
+    crawl4rs_async::orchestrator::bind();
     let coordinator = Arc::new(Coordinator(
         std::env::args().nth(1).expect("coordinator socket"),
     ));
@@ -171,12 +172,25 @@ async fn main() {
     });
 
     let admission = Arc::new(Semaphore::new(16));
+    let (job_tx, mut job_rx) = crawl4rs_async::sync::mpsc::unbounded_channel::<Value>();
+    // Keep blocking stdin off the orchestration thread so in-flight crawls keep polling.
+    std::thread::Builder::new()
+        .name("live-worker-stdin".into())
+        .spawn(move || {
+            for line in io::stdin().lines() {
+                let job: Value = serde_json::from_str(&line.expect("stdin")).expect("job json");
+                if job_tx.send(job).is_err() {
+                    break;
+                }
+            }
+        })
+        .expect("stdin reader");
+
     println!("ready");
-    for line in io::stdin().lock().lines() {
-        let job: Value = serde_json::from_str(&line.unwrap()).unwrap();
+    while let Some(job) = job_rx.recv().await {
         let mut pipeline = pipeline.clone();
         let permit = admission.clone().acquire_owned().await.unwrap();
-        crawl4rs_async::spawn(async move {
+        crawl4rs_async::spawn_detached(async move {
             let _permit = permit;
             let start = Instant::now();
             let mode = if job["mode"] == "auto" {

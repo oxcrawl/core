@@ -3,10 +3,14 @@
 use std::{
     future::Future,
     pin::Pin,
+    sync::{Arc, Mutex},
     task::{Context, Poll},
 };
 
 use pin_project_lite::pin_project;
+use tokio::sync::oneshot;
+
+use crate::orchestrator::RemoteState;
 
 /// Error from a failed orchestration task.
 #[derive(Debug)]
@@ -43,6 +47,8 @@ impl std::fmt::Display for JoinError {
 
 impl std::error::Error for JoinError {}
 
+type BridgedRemote = Arc<Mutex<RemoteState>>;
+
 pin_project! {
     /// Join handle that can come from the compio orchestrator or the Tokio island.
     pub struct JoinHandle<T> {
@@ -61,6 +67,11 @@ pin_project! {
         Tokio {
             #[pin]
             handle: tokio::task::JoinHandle<T>,
+        },
+        Bridged {
+            #[pin]
+            result: oneshot::Receiver<T>,
+            remote: BridgedRemote,
         },
     }
 }
@@ -91,15 +102,27 @@ impl<T> Future for JoinHandle<T> {
                 Poll::Ready(Err(_)) => Poll::Ready(Err(JoinError::Cancelled)),
                 Poll::Pending => Poll::Pending,
             },
+            JoinInnerProj::Bridged { result, remote: _ } => match result.poll(cx) {
+                Poll::Ready(Ok(value)) => Poll::Ready(Ok(value)),
+                Poll::Ready(Err(_)) => Poll::Ready(Err(JoinError::Cancelled)),
+                Poll::Pending => Poll::Pending,
+            },
         }
     }
 }
 
 impl<T> JoinHandle<T> {
+    pub(crate) fn from_bridge(result: oneshot::Receiver<T>, remote: BridgedRemote) -> Self {
+        Self {
+            inner: JoinInner::Bridged { result, remote },
+        }
+    }
+
     pub fn is_finished(&self) -> bool {
         match &self.inner {
             JoinInner::Compio { handle } => handle.is_finished(),
             JoinInner::Tokio { handle } => handle.is_finished(),
+            JoinInner::Bridged { result, .. } => result.is_empty(),
         }
     }
 
@@ -107,6 +130,13 @@ impl<T> JoinHandle<T> {
         match self.inner {
             JoinInner::Compio { handle } => drop(handle),
             JoinInner::Tokio { handle } => handle.abort(),
+            JoinInner::Bridged { result: _, remote } => {
+                let mut state = remote.lock().expect("orchestration mutex");
+                match std::mem::replace(&mut *state, RemoteState::Aborted) {
+                    RemoteState::Running(handle) => drop(handle),
+                    RemoteState::Pending | RemoteState::Detached | RemoteState::Aborted => {}
+                }
+            }
         }
     }
 
@@ -114,14 +144,24 @@ impl<T> JoinHandle<T> {
         match self.inner {
             JoinInner::Compio { handle } => handle.detach(),
             JoinInner::Tokio { handle } => drop(handle),
+            JoinInner::Bridged { result: _, remote } => {
+                let mut state = remote.lock().expect("orchestration mutex");
+                match std::mem::replace(&mut *state, RemoteState::Detached) {
+                    RemoteState::Running(handle) => {
+                        handle.detach();
+                    }
+                    RemoteState::Pending | RemoteState::Detached | RemoteState::Aborted => {}
+                }
+            }
         }
     }
 }
 
 /// Spawn an orchestration task on the process runtime.
 ///
-/// Prefers the current compio runtime. When called from `#[tokio::test]` or other
-/// Tokio contexts, falls back to the excluded-client island so unit tests keep working.
+/// Prefers the current compio runtime. When the process orchestration bridge is
+/// bound, call sites on the Tokio island enqueue onto that runtime. Otherwise
+/// falls back to the excluded-client island so `#[tokio::test]` keeps working.
 pub fn spawn<F>(future: F) -> JoinHandle<F::Output>
 where
     F: Future + Send + 'static,
@@ -133,6 +173,8 @@ where
                 handle: compio::runtime::spawn(future),
             },
         }
+    } else if crate::orchestrator::is_bound() {
+        crate::orchestrator::spawn_bridged(future).expect("orchestration bridge accepts jobs")
     } else {
         crate::island::initialize();
         JoinHandle {
@@ -149,5 +191,14 @@ where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
 {
-    spawn(future).detach();
+    if compio::runtime::Runtime::try_current().is_some() {
+        spawn(future).detach();
+    } else if crate::orchestrator::is_bound() {
+        assert!(
+            crate::orchestrator::spawn_detached_bridged(future),
+            "orchestration bridge accepts detached jobs"
+        );
+    } else {
+        spawn(future).detach();
+    }
 }

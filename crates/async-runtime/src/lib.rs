@@ -12,6 +12,7 @@ pub mod affinity;
 pub mod hyper_exec;
 pub mod island;
 pub mod join_set;
+pub mod orchestrator;
 pub mod signal;
 pub mod sync;
 pub mod task;

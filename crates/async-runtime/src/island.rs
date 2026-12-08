@@ -58,13 +58,40 @@ pub fn handle() -> Handle {
 }
 
 /// Spawn work onto the Tokio island and await its result from any runtime.
+///
+/// Dropping the returned future aborts the island task so cancelled pages,
+/// browser fetches, and Hyper connections do not keep running after the caller
+/// gives up.
 pub async fn spawn<F, T>(future: F) -> T
 where
     F: Future<Output = T> + Send + 'static,
     T: Send + 'static,
 {
-    let handle = handle();
-    match handle.spawn(future).await {
+    struct AbortOnDrop<T>(Option<tokio::task::JoinHandle<T>>);
+    impl<T> Drop for AbortOnDrop<T> {
+        fn drop(&mut self) {
+            if let Some(handle) = self.0.take() {
+                handle.abort();
+            }
+        }
+    }
+    impl<T> Future for AbortOnDrop<T> {
+        type Output = Result<T, tokio::task::JoinError>;
+        fn poll(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Self::Output> {
+            let handle = self.0.as_mut().expect("island join handle present");
+            let ready = std::pin::Pin::new(handle).poll(cx);
+            if ready.is_ready() {
+                self.0.take();
+            }
+            ready
+        }
+    }
+
+    let mut join = AbortOnDrop(Some(handle().spawn(future)));
+    match (&mut join).await {
         Ok(value) => value,
         Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
         Err(_) => panic!("Tokio island task cancelled"),
