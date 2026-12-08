@@ -31,6 +31,8 @@ if tool == 'cargo':
     target = args[args.index('--test') + 1] if '--test' in args else None
     if target:
         record('test', target, args)
+    elif '--lib' in args:
+        record('test', 'lib', args)
     else:
         record('test')
     if mode == 'interrupt':
@@ -111,7 +113,7 @@ class ContainerFixtures(unittest.TestCase):
                     events, _ = self.run_fixture(script, options, runtime=runtime)
                     self.assertEqual(events[-1], ["rm", DATABASE])
                     self.assertFalse(Path(events[0][2]).parent.exists())
-                    self.assertIn(["test"], events)
+                    self.assertTrue(any(event[0] == "test" for event in events))
 
     def test_tikv_start_failure_releases_both_created_containers_in_reverse_order(self):
         events, _ = self.run_fixture("test-regional-tikv.sh", ("cargo",),
@@ -137,6 +139,7 @@ class ContainerFixtures(unittest.TestCase):
             *startup, ["test", "tikv_live"], *cleanup,
             *startup, ["test", "tikv_live"], *cleanup,
             *startup, ["test", "regional_admission"], *cleanup,
+            *startup, ["test", "lib"], *cleanup,
         ])
         targets = [event[2] for event in events if event[:2] == ["test", "tikv_live"]]
         separate = "direct_admission_leases_atomically_and_recovers_after_expiry"
@@ -144,7 +147,10 @@ class ContainerFixtures(unittest.TestCase):
         self.assertIn("--exact", targets[1])
         self.assertEqual(targets[1][-1], separate)
         stores = {Path(event[2]).parent for event in events if event[:2] == ["create", PD]}
-        self.assertEqual(len(stores), 3)
+        age_args = next(event[2] for event in events if event[:2] == ["test", "lib"])
+        self.assertIn("--exact", age_args)
+        self.assertEqual(age_args[-1], "tikv::store::tests::oldest_pending_age_tracks_lane_and_survives_legacy_dequeue")
+        self.assertEqual(len(stores), 4)
         self.assertFalse(any(store.exists() for store in stores))
 
     def test_create_failure_after_recording_an_id_releases_the_container(self):
