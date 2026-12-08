@@ -8,17 +8,23 @@
 use std::{
     future::Future,
     sync::{Arc, Mutex, OnceLock},
+    task::Waker,
 };
 
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
 
 use crate::task::JoinHandle;
 
 type Job = Box<dyn FnOnce() + Send>;
 
-pub(crate) enum RemoteState {
-    Pending,
-    Running(compio::runtime::JoinHandle<()>),
+/// Remote abort/detach/join state for a bridged orchestration task.
+pub(crate) enum RemoteState<T> {
+    Pending {
+        waker: Option<Waker>,
+    },
+    Running(compio::runtime::JoinHandle<T>),
+    /// Join already observed a terminal result.
+    Done,
     Detached,
     Aborted,
 }
@@ -63,24 +69,36 @@ where
     F::Output: Send + 'static,
 {
     let bridge = BRIDGE.get()?;
-    let (result_tx, result_rx) = oneshot::channel();
-    let remote = Arc::new(Mutex::new(RemoteState::Pending));
+    let remote = Arc::new(Mutex::new(RemoteState::Pending { waker: None }));
     let remote_job = Arc::clone(&remote);
     if bridge
         .tx
         .send(Box::new(move || {
-            let handle = compio::runtime::spawn(async move {
-                let _ = result_tx.send(future.await);
-            });
+            let handle = compio::runtime::spawn(future);
             let mut state = remote_job.lock().expect("orchestration mutex");
-            match *state {
-                RemoteState::Aborted => drop(handle),
+            match std::mem::replace(&mut *state, RemoteState::Done) {
+                RemoteState::Aborted => {
+                    drop(handle);
+                    *state = RemoteState::Aborted;
+                }
                 RemoteState::Detached => {
                     handle.detach();
                     *state = RemoteState::Detached;
                 }
-                RemoteState::Pending | RemoteState::Running(_) => {
+                RemoteState::Pending { waker } => {
                     *state = RemoteState::Running(handle);
+                    if let Some(waker) = waker {
+                        waker.wake();
+                    }
+                }
+                RemoteState::Running(previous) => {
+                    // Only one installer should run per remote; keep the first task.
+                    drop(handle);
+                    *state = RemoteState::Running(previous);
+                }
+                RemoteState::Done => {
+                    drop(handle);
+                    *state = RemoteState::Done;
                 }
             }
         }))
@@ -88,7 +106,7 @@ where
     {
         return None;
     }
-    Some(JoinHandle::from_bridge(result_rx, remote))
+    Some(JoinHandle::from_bridge(remote))
 }
 
 pub(crate) fn spawn_detached_bridged<F>(future: F) -> bool
