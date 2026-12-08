@@ -98,7 +98,7 @@ fn matches_noise(markdown: &str, reference: &str) -> Option<bool> {
     Some(content.windows(noise.len()).any(|window| window == noise))
 }
 
-#[tokio::main(flavor = "multi_thread", worker_threads = 4)]
+#[compio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mode = match std::env::args().skip(1).collect::<Vec<_>>().as_slice() {
         [mode] if mode == "auto" => FetchMode::Auto,

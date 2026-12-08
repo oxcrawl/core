@@ -13,20 +13,20 @@ use std::net::TcpListener;
 use std::time::Instant;
 use tokio_baseline::TokioFetcher;
 
-fn main() {
+#[compio::main]
+async fn main() {
     println!("isa={:?}", isa());
     bench_headers();
     bench_hash();
     bench_gzip();
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    runtime.block_on(async {
+    // Localhost hyper/Tokio fixtures stay on the excluded-client island.
+    crawl4rs_async::island::initialize();
+    crawl4rs_async::island::spawn(async {
         bench_fetch().await;
         bench_window().await;
         bench_h2_mux().await;
-    });
+    })
+    .await;
 }
 
 fn bench_headers() {

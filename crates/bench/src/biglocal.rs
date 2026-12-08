@@ -21,14 +21,15 @@ const FIXTURE_ORIGINS: u16 = 16;
 const MAX_CONNECTIONS: usize = CONCURRENCY * 4;
 const MAX_REQUEST_HEADER_BYTES: usize = 16 * 1024;
 
-fn main() {
+#[compio::main]
+async fn main() {
     let mut args = std::env::args().skip(1);
     let command = args.next();
     let pages = args.next();
     match (command.as_deref(), pages.as_deref(), args.next()) {
         (Some("serve"), None, None) => serve_forever(),
         (Some("compare"), None, None) => {
-            if !runtime().block_on(compare()) {
+            if !compare().await {
                 std::process::exit(1);
             }
         }
@@ -40,7 +41,7 @@ fn main() {
                     _ => usage(),
                 },
             };
-            if !runtime().block_on(measure(count)) {
+            if !measure(count).await {
                 std::process::exit(1);
             }
         }
@@ -51,13 +52,6 @@ fn main() {
 fn usage() -> ! {
     eprintln!("usage: crawl4rs-biglocal serve | compare | measure [1..={PAGES}]");
     std::process::exit(2);
-}
-
-fn runtime() -> tokio::runtime::Runtime {
-    tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .expect("runtime")
 }
 
 fn serve_forever() {
@@ -447,21 +441,25 @@ async fn crawl4ai(ua: &str, urls: &[String]) -> std::io::Result<Value> {
         "concurrency": CONCURRENCY,
     });
     let python = std::env::var_os("CRAWL4AI_PYTHON").unwrap_or_else(|| "python3".into());
-    let mut child = tokio::process::Command::new(python)
-        .args(["-c", include_str!("../../../scripts/crawl4ai_biglocal.py")])
-        .env("CRAWL4AI_NO_CLOUD_NOTICE", "1")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()?;
-    let mut stdin = child.stdin.take().expect("stdin");
-    use tokio::io::AsyncWriteExt;
-    stdin.write_all(spec.to_string().as_bytes()).await?;
-    drop(stdin);
-    let output = tokio::time::timeout(Duration::from_secs(600), child.wait_with_output())
-        .await
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "crawl4ai timed out"))??;
+    crawl4rs_async::island::initialize();
+    let output = crawl4rs_async::island::spawn(async move {
+        use tokio::io::AsyncWriteExt;
+        let mut child = tokio::process::Command::new(python)
+            .args(["-c", include_str!("../../../scripts/crawl4ai_biglocal.py")])
+            .env("CRAWL4AI_NO_CLOUD_NOTICE", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        let mut stdin = child.stdin.take().expect("stdin");
+        stdin.write_all(spec.to_string().as_bytes()).await?;
+        drop(stdin);
+        crawl4rs_async::timeout(Duration::from_secs(600), child.wait_with_output())
+            .await
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "crawl4ai timed out"))?
+    })
+    .await?;
     let text = String::from_utf8_lossy(&output.stdout);
     let line = text.lines().find(|line| line.starts_with("CRAWL4AI_JSON "));
     let Some(line) = line else {

@@ -10,7 +10,7 @@ use std::{
     sync::Arc,
     time::{Duration, SystemTime},
 };
-use tokio::sync::Mutex;
+use crawl4rs_async::sync::Mutex;
 
 fn failure(message: &str) -> CrawlError {
     CrawlError::fetch(message)
@@ -288,10 +288,10 @@ async fn send_kms_sign(
     transport: &dyn Fetcher,
     mut request: FetchRequest,
 ) -> Result<crawl4rs_core::FetchedPage, CrawlError> {
-    let deadline = tokio::time::Instant::now() + request.timeout;
+    let deadline = crawl4rs_async::Instant::now() + request.timeout;
     match transport.fetch(request.clone()).await {
         Err(error) if error.retry_class() == crawl4rs_core::RetryClass::Transient => {
-            request.timeout = deadline.saturating_duration_since(tokio::time::Instant::now());
+            request.timeout = deadline.saturating_duration_since(crawl4rs_async::Instant::now());
             if request.timeout.is_zero() {
                 return Err(error);
             }
@@ -367,7 +367,7 @@ impl RequestSigner for KmsSigner {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[tokio::test]
+    #[compio::test]
     async fn kms_sign_retries_only_transient_transport_failures_once() {
         #[derive(Default)]
         struct Transport {

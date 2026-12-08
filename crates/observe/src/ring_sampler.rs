@@ -7,7 +7,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use tokio::sync::watch;
+use crawl4rs_async::sync::watch;
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
 const MAX_AGE: Duration = Duration::from_secs(2);
 const FILE_BOUND: usize = 32768;
@@ -201,9 +201,9 @@ pub async fn initialize() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[tokio::test]
+    #[compio::test]
     async fn actual_ring_produces_a_bounded_memory_snapshot() {
-        tokio::time::timeout(Duration::from_secs(3), initialize())
+        crawl4rs_async::timeout(Duration::from_secs(3), initialize())
             .await
             .unwrap()
             .unwrap();

@@ -19,7 +19,6 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::io::AsyncWriteExt;
 
 const LEAVES: usize = 8;
 const MARKDOWN_ITERS: usize = 30;
@@ -107,7 +106,7 @@ struct Side {
     error: String,
 }
 
-#[tokio::main]
+#[compio::main]
 async fn main() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let port = listener.local_addr().expect("addr").port();
@@ -378,7 +377,7 @@ async fn time_batch(crawler: &Crawler, urls: &[String]) -> Side {
 async fn time_live(crawler: &Crawler, item: &LiveCase) -> Side {
     let mut side = time_live_once(crawler, item).await;
     if !side.ok {
-        tokio::time::sleep(Duration::from_millis(400)).await;
+        crawl4rs_async::sleep(Duration::from_millis(400)).await;
         side = time_live_once(crawler, item).await;
     }
     side
@@ -541,32 +540,39 @@ async fn crawl4ai(
             "markdown": NEEDLE_SINGLE,
         }
     });
-    let mut child = tokio::process::Command::new(python)
-        .arg(&script)
-        .env("CRAWL4AI_NO_CLOUD_NOTICE", "1")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .kill_on_drop(true)
-        .spawn()?;
-    let mut stdin = child.stdin.take().expect("stdin");
-    stdin.write_all(spec.to_string().as_bytes()).await?;
-    drop(stdin);
-    let output = tokio::time::timeout(Duration::from_secs(360), child.wait_with_output())
-        .await
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "crawl4ai timed out"))??;
-    let text = String::from_utf8_lossy(&output.stdout);
-    let line = text
-        .lines()
-        .find(|line| line.starts_with("CRAWL4AI_JSON "))
-        .ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("no CRAWL4AI_JSON line (status {})", output.status),
-            )
-        })?;
-    serde_json::from_str(line.trim_start_matches("CRAWL4AI_JSON "))
-        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err.to_string()))
+    crawl4rs_async::island::initialize();
+    crawl4rs_async::island::spawn(async move {
+        use tokio::io::AsyncWriteExt;
+        let mut child = tokio::process::Command::new(python)
+            .arg(&script)
+            .env("CRAWL4AI_NO_CLOUD_NOTICE", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true)
+            .spawn()?;
+        let mut stdin = child.stdin.take().expect("stdin");
+        stdin.write_all(spec.to_string().as_bytes()).await?;
+        drop(stdin);
+        let output = crawl4rs_async::timeout(Duration::from_secs(360), child.wait_with_output())
+            .await
+            .map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::TimedOut, "crawl4ai timed out")
+            })??;
+        let text = String::from_utf8_lossy(&output.stdout);
+        let line = text
+            .lines()
+            .find(|line| line.starts_with("CRAWL4AI_JSON "))
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("no CRAWL4AI_JSON line (status {})", output.status),
+                )
+            })?;
+        serde_json::from_str(line.trim_start_matches("CRAWL4AI_JSON "))
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err.to_string()))
+    })
+    .await
 }
 
 fn article_html() -> String {

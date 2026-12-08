@@ -2372,7 +2372,7 @@ async fn read_cdp(socket: &mut PolicySocket) -> Result<Value, CrawlError> {
                 } else {
                     None
                 };
-                socket.tasks.push(tokio::spawn(async move {
+                socket.tasks.push(crawl4rs_async::island::handle().spawn(async move {
                     let result = async {
                         // One session may wait on the shared origin policy with
                         // only one optional request at a time. Document requests
