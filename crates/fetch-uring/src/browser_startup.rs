@@ -15,7 +15,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::sync::{Semaphore, oneshot};
+use crawl4rs_async::sync::{Semaphore, oneshot};
 
 static STARTUP_SLOTS: Semaphore = Semaphore::const_new(8);
 static STDERR_SLOTS: Semaphore = Semaphore::const_new(32);
@@ -36,7 +36,7 @@ async fn run<T: Send + 'static>(
 }
 
 pub(crate) async fn run_ring<T: Send + 'static>(
-    permit: tokio::sync::SemaphorePermit<'static>,
+    permit: crawl4rs_async::sync::SemaphorePermit<'static>,
     required: &'static [u8],
     thread_name: &str,
     work: impl FnOnce(&mut IoUring) -> io::Result<T> + Send + 'static,

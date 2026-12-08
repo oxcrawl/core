@@ -14,7 +14,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use tokio::sync::mpsc as async_mpsc;
+use crawl4rs_async::sync::mpsc as async_mpsc;
 
 const MAX_WIRE: usize = 24576;
 const MAX_HEADERS: usize = 8192;
@@ -367,7 +367,7 @@ impl RingHttpIngress {
         self.requests.close();
         for handle in self.workers.drain(..) {
             while !handle.is_finished() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                crawl4rs_async::sleep(Duration::from_millis(10)).await;
             }
             let _ = handle.join(); // Already finished; no runtime thread waits for I/O.
         }
@@ -439,7 +439,7 @@ mod tests {
                 )
                 .unwrap();
             while !client.is_finished() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                crawl4rs_async::sleep(Duration::from_millis(5)).await;
             }
             client.join().unwrap();
             ingress.shutdown().await;
@@ -487,7 +487,7 @@ mod tests {
             );
         }
         while !client.is_finished() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            crawl4rs_async::sleep(Duration::from_millis(10)).await;
         }
         client.join().unwrap();
         tokio::time::timeout(Duration::from_secs(3), ingress.shutdown())

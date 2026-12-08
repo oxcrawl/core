@@ -61,9 +61,9 @@ impl OriginLimiter for RegionalOriginLimiter {
         origin: &str,
         spacing: Duration,
         lease: Option<crawl4rs_core::request_signing::SigningLease>,
-        deadline: tokio::time::Instant,
+        deadline: crawl4rs_async::Instant,
     ) -> Result<(), CrawlError> {
-        tokio::time::timeout_at(
+        crawl4rs_async::timeout_at(
             deadline,
             self.acquire_with_deadline(origin, spacing, lease, Some(deadline)),
         )
@@ -78,7 +78,7 @@ impl RegionalOriginLimiter {
         origin: &str,
         spacing: Duration,
         lease: Option<crawl4rs_core::request_signing::SigningLease>,
-        deadline: Option<tokio::time::Instant>,
+        deadline: Option<crawl4rs_async::Instant>,
     ) -> Result<(), CrawlError> {
         let spacing = u64::try_from(spacing.as_nanos().div_ceil(1_000_000))
             .map_err(|_| CrawlError::PolicyDenied("origin spacing overflow".into()))?;
@@ -127,12 +127,12 @@ impl RegionalOriginLimiter {
             }
             let wait = Duration::from_millis(wait);
             if deadline.is_some_and(|until| {
-                wait >= until.saturating_duration_since(tokio::time::Instant::now())
+                wait >= until.saturating_duration_since(crawl4rs_async::Instant::now())
             }) {
                 return Err(crawl4rs_core::origin_budget_deadline());
             }
             // Do not retain a ring admission permit while waiting for source budget.
-            tokio::time::sleep(wait).await;
+            crawl4rs_async::sleep(wait).await;
         }
         Err(CrawlError::OriginBudgetUnavailable)
     }

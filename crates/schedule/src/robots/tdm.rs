@@ -1,4 +1,5 @@
 use super::{RobotsCache, normalize, pattern_matches};
+use crawl4rs_async::sync::Mutex;
 use crawl4rs_core::{
     CrawlError, FetchRequest, RobotsPolicy, SitePolicy, access_restriction_reason, origin,
     prefix_matches, redirect_location,
@@ -9,7 +10,6 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::sync::Mutex;
 use url::Url;
 
 const MAX_ORIGINS: usize = 2048;
@@ -80,7 +80,7 @@ impl RobotsCache {
             } else {
                 lookup.complete_as("tdm_cache_miss", true);
                 let probe = crawl4rs_core::latency::Phase::start("tdm_network_probe");
-                let result = tokio::time::timeout(
+                let result = crawl4rs_async::timeout(
                     PROBE_TIMEOUT,
                     self.fetch_tdm(&key, ua, public_only, site_policies),
                 )
@@ -161,7 +161,7 @@ impl RobotsCache {
                 if spacing >= PROBE_TIMEOUT {
                     return Err("TDM policy publisher interval exceeds probe deadline");
                 }
-                tokio::time::sleep(spacing).await;
+                crawl4rs_async::sleep(spacing).await;
                 *slot = (*slot).max(Instant::now() + spacing);
             }
             if let Some(sources) = &self.approved_sources {

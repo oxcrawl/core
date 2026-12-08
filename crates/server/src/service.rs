@@ -40,8 +40,8 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
-use tokio::task::{JoinError, JoinSet};
+use crawl4rs_async::sync::{Notify, OwnedSemaphorePermit, Semaphore};
+use crawl4rs_async::{JoinError, JoinSet};
 use tracing::Instrument;
 use uuid::Uuid;
 
@@ -734,15 +734,15 @@ impl CrawlService {
             }
         }
         prepare_public(&mut cfg, tenant);
-        let screening_deadline = tokio::time::Instant::now() + cfg.timeout();
-        let mut retry_at = tokio::time::Instant::now();
+        let screening_deadline = crawl4rs_async::Instant::now() + cfg.timeout();
+        let mut retry_at = crawl4rs_async::Instant::now();
         let mut pending = Vec::new();
         for url in &urls {
             pipeline
                 .validate_approved_source(url, cfg.content_purpose)
                 .map_err(RequestFailure::from_screen)?;
             if let Err(error) = screen_public_url_diagnosed(url).await {
-                retry_at = tokio::time::Instant::now() + DNS_FAILURE_CACHE_TTL;
+                retry_at = crawl4rs_async::Instant::now() + DNS_FAILURE_CACHE_TTL;
                 if error.failure_code() != FailureCode::Dns
                     || error.retry_class() != RetryClass::Transient
                     || retry_at >= screening_deadline
@@ -755,13 +755,13 @@ impl CrawlService {
         if !pending.is_empty() {
             // All pending seeds share one cache wait and one retry window.
             let deadline =
-                screening_deadline.min(tokio::time::Instant::now() + Duration::from_secs(5));
-            tokio::time::sleep_until(retry_at).await;
+                screening_deadline.min(crawl4rs_async::Instant::now() + Duration::from_secs(5));
+            crawl4rs_async::sleep_until(retry_at).await;
             for (url, first_error) in pending {
-                if tokio::time::Instant::now() >= deadline {
+                if crawl4rs_async::Instant::now() >= deadline {
                     return Err(RequestFailure::from_screen(first_error));
                 }
-                tokio::time::timeout_at(deadline, screen_public_url_diagnosed(url))
+                crawl4rs_async::timeout_at(deadline, screen_public_url_diagnosed(url))
                     .await
                     .map_err(|_| RequestFailure::from_screen(first_error))?
                     .map_err(RequestFailure::from_screen)?;
@@ -913,7 +913,7 @@ impl CrawlService {
                 let service = self.clone();
                 let crawl_id = id.clone();
                 let tenant = tenant.to_string();
-                tokio::spawn(async move {
+                crawl4rs_async::spawn_detached(async move {
                     service.run_local(crawl_id, tenant, urls, cfg).await;
                 });
             }
@@ -963,7 +963,7 @@ impl CrawlService {
     async fn wake_lane(&self, lane: &str) {
         // The durable queue is the source of truth. A lost wake is recovered by polling.
         let _ =
-            tokio::time::timeout(Duration::from_millis(250), self.frontier.signal_work(lane)).await;
+            crawl4rs_async::timeout(Duration::from_millis(250), self.frontier.signal_work(lane)).await;
         self.kick_frontier();
     }
 
@@ -1058,7 +1058,7 @@ impl CrawlService {
 
     /// Reads the next bounded batch of visible crawl events after the cursor.
     pub async fn events_after(&self, id: &str, after: i64) -> Result<Vec<CrawlEvent>, String> {
-        tokio::time::timeout(EVENT_POLL_TIMEOUT, async {
+        crawl4rs_async::timeout(EVENT_POLL_TIMEOUT, async {
             if self.header(id).await?.is_none() {
                 return Ok(Vec::new());
             }
@@ -1312,7 +1312,7 @@ impl CrawlService {
     pub async fn drain_frontier(
         self: Arc<Self>,
         replica: String,
-        shutdown: tokio::sync::watch::Receiver<bool>,
+        shutdown: crawl4rs_async::sync::watch::Receiver<bool>,
     ) {
         self.activate_direct_pages();
         let lanes = self.role.lanes().iter().map(|&lane| {
@@ -1325,9 +1325,9 @@ impl CrawlService {
         });
     }
 
-    pub async fn expire_projections(&self, mut shutdown: tokio::sync::watch::Receiver<bool>) {
+    pub async fn expire_projections(&self, mut shutdown: crawl4rs_async::sync::watch::Receiver<bool>) {
         while !*shutdown.borrow() {
-            let result = tokio::select! {
+            let result = crawl4rs_async::select! {
                 result = self.jobs.purge_expired_projections() => result,
                 _ = shutdown.changed() => return,
             };
@@ -1342,8 +1342,8 @@ impl CrawlService {
                     Duration::from_secs(30)
                 }
             };
-            tokio::select! {
-                _ = tokio::time::sleep(wait) => {},
+            crawl4rs_async::select! {
+                _ = crawl4rs_async::sleep(wait) => {},
                 _ = shutdown.changed() => return,
             }
         }
@@ -1357,14 +1357,14 @@ impl CrawlService {
         self: Arc<Self>,
         replica: String,
         lane: &'static str,
-        mut shutdown: tokio::sync::watch::Receiver<bool>,
+        mut shutdown: crawl4rs_async::sync::watch::Receiver<bool>,
         drain_grace: Duration,
     ) {
         let mut deliveries = JoinSet::new();
         let deadline = self
             .run_lane(&replica, lane, &mut deliveries, &mut shutdown, drain_grace)
             .await;
-        if tokio::time::timeout_at(deadline, async {
+        if crawl4rs_async::timeout_at(deadline, async {
             while let Some(result) = deliveries.join_next().await {
                 report_delivery_exit(lane, result);
             }
@@ -1375,7 +1375,7 @@ impl CrawlService {
             // Stop renewing unfinished deliveries so another replica can reclaim them.
             deliveries.shutdown().await;
         }
-        let handoff = tokio::time::timeout(
+        let handoff = crawl4rs_async::timeout(
             Duration::from_secs(1),
             self.frontier.leave_lane(&replica, lane),
         )
@@ -1391,10 +1391,10 @@ impl CrawlService {
         replica: &str,
         lane: &'static str,
         deliveries: &mut JoinSet<()>,
-        shutdown: &mut tokio::sync::watch::Receiver<bool>,
+        shutdown: &mut crawl4rs_async::sync::watch::Receiver<bool>,
         drain_grace: Duration,
-    ) -> tokio::time::Instant {
-        use tokio::time::Instant as TokioInstant;
+    ) -> crawl4rs_async::Instant {
+        use crawl4rs_async::Instant as TokioInstant;
 
         let capacity = lane_concurrency(lane) - self.direct_page_capacity(lane);
         let mut next_epoch = TokioInstant::now();
@@ -1402,7 +1402,7 @@ impl CrawlService {
         let mut wake_epoch = 0;
         let mut targeted_pulls = 0;
         loop {
-            tokio::select! {
+            crawl4rs_async::select! {
                 biased;
                 _ = shutdown.wait_for(|stopped| *stopped) => return TokioInstant::now() + drain_grace,
                 () = async {
@@ -1503,7 +1503,7 @@ impl CrawlService {
                     .deadline()
                     .saturating_duration_since(TokioInstant::now()),
             );
-            tokio::select! {
+            crawl4rs_async::select! {
                 biased;
                 _ = shutdown.wait_for(|stopped| *stopped) => return TokioInstant::now() + drain_grace,
                 Some(result) = deliveries.join_next(), if !deliveries.is_empty() => {
@@ -1533,7 +1533,7 @@ impl CrawlService {
             Ok(batch) => batch,
             Err(err) => {
                 tracing::debug!(%err, "frontier pull");
-                tokio::time::sleep(Duration::from_millis(500)).await;
+                crawl4rs_async::sleep(Duration::from_millis(500)).await;
                 return false;
             }
         };
@@ -1671,7 +1671,7 @@ impl CrawlService {
             blobs: self.request_archive.clone(),
             item: item.clone(),
             board: Some(self.board.clone()),
-            page_billing: tokio::sync::OnceCell::new(),
+            page_billing: crawl4rs_async::sync::OnceCell::new(),
         });
         crawl4rs_core::request_signing::with_request_audit(
             audit,
@@ -1699,7 +1699,7 @@ impl CrawlService {
             at_ms = unix_ms(), event = "claimed", redelivered = item.redelivered,
             "page queue lifecycle");
         // Box the execution future to keep its state off the worker's stack.
-        let stopped = tokio::select! {
+        let stopped = crawl4rs_async::select! {
             biased;
             stopped = self.watch_frontier_item(item, logical_page_id, watch_every, renew_every) => stopped?,
             outcome = Box::pin(self.run_frontier_item(item)) => return outcome,
@@ -1723,14 +1723,14 @@ impl CrawlService {
         renew_every: Duration,
     ) -> Result<Option<StopReason>, String> {
         let mut tick =
-            tokio::time::interval_at(tokio::time::Instant::now() + watch_every, watch_every);
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut renewed = tokio::time::Instant::now();
+            crawl4rs_async::interval_at(crawl4rs_async::Instant::now() + watch_every, watch_every);
+        tick.set_missed_tick_behavior(crawl4rs_async::MissedTickBehavior::Skip);
+        let mut renewed = crawl4rs_async::Instant::now();
         loop {
             tick.tick().await;
             if renewed.elapsed() >= renew_every {
                 let renewal =
-                    tokio::time::timeout(WATCH_REQUEST_TIMEOUT, self.frontier.renew(item))
+                    crawl4rs_async::timeout(WATCH_REQUEST_TIMEOUT, self.frontier.renew(item))
                         .await
                         .unwrap_or_else(|_| Err(ControlError::msg("lease renewal timed out")));
                 if let Err(err) = renewal {
@@ -1741,9 +1741,9 @@ impl CrawlService {
                         "page execution interrupted");
                     return Err(format!("lease renewal failed: {err}"));
                 }
-                renewed = tokio::time::Instant::now();
+                renewed = crawl4rs_async::Instant::now();
             }
-            let status = tokio::time::timeout(WATCH_REQUEST_TIMEOUT, self.jobs.get(&item.crawl_id));
+            let status = crawl4rs_async::timeout(WATCH_REQUEST_TIMEOUT, self.jobs.get(&item.crawl_id));
             if let Ok(Ok(header)) = status.await {
                 let Some(header) = header.filter(|header| header.status != "purging") else {
                     return Ok(None);
@@ -2039,7 +2039,7 @@ impl CrawlService {
             (Vec::new(), None)
         };
         if !delay.is_zero() && (!children.is_empty() || seed_sitemap) {
-            tokio::time::sleep(delay).await;
+            crawl4rs_async::sleep(delay).await;
         }
         if !children.is_empty() {
             let lane = lane_of(&spec.config);
@@ -2176,19 +2176,19 @@ impl CrawlService {
         watch_commit: bool,
         allow_early: bool,
     ) -> (Result<PageDocument, RequestFailure>, bool) {
-        let deadline = tokio::time::Instant::now() + timeout;
+        let deadline = crawl4rs_async::Instant::now() + timeout;
         let durable = self.wait_page(crawl_id, timeout, include_html);
-        tokio::pin!(durable);
+        crawl4rs_async::pin!(durable);
         if let Some(mut waiter) = watch_commit
             .then(|| self.wait_trial_result(crawl_id))
             .flatten()
         {
-            tokio::select! {
+            crawl4rs_async::select! {
                 outcome = &mut durable => (outcome, false),
                 signal = &mut waiter.receiver => match signal {
                     Ok(TrialResult::Early(document)) if allow_early => (Ok(*document), true),
                     Ok(TrialResult::Committed) => {
-                        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                        let remaining = deadline.saturating_duration_since(crawl4rs_async::Instant::now());
                         (self.wait_page(crawl_id, remaining, include_html).await, false)
                     }
                     _ => (durable.await, false),
@@ -2287,7 +2287,7 @@ impl CrawlService {
             skipped("body_limit");
             return;
         }
-        match tokio::time::timeout(
+        match crawl4rs_async::timeout(
             Duration::from_millis(40),
             self.frontier.verify_relay_lease(item, 40),
         )
@@ -3118,11 +3118,11 @@ impl BoundedOutput {
 /// Keep the admission slot until the transport releases its last byte slice.
 pub(crate) fn response_bytes(
     bytes: Vec<u8>,
-    permit: tokio::sync::SemaphorePermit<'static>,
+    permit: crawl4rs_async::sync::SemaphorePermit<'static>,
 ) -> axum::body::Bytes {
     struct Payload {
         bytes: Vec<u8>,
-        _permit: tokio::sync::SemaphorePermit<'static>,
+        _permit: crawl4rs_async::sync::SemaphorePermit<'static>,
     }
 
     impl AsRef<[u8]> for Payload {
@@ -3441,7 +3441,7 @@ pub(crate) struct ExecutionRequestAudit {
     pub(crate) item: FrontierItem,
     pub(crate) board: Option<Arc<crate::departure_board::DepartureBoard>>,
     pub(crate) page_billing:
-        tokio::sync::OnceCell<Option<crawl4rs_core::publisher_billing::PageBilling>>,
+        crawl4rs_async::sync::OnceCell<Option<crawl4rs_core::publisher_billing::PageBilling>>,
 }
 #[async_trait::async_trait]
 impl crawl4rs_core::request_signing::RequestAudit for ExecutionRequestAudit {
@@ -3701,19 +3701,19 @@ mod tests {
             else {
                 panic!("new crawl expected");
             };
-            let (stop, shutdown) = tokio::sync::watch::channel(false);
+            let (stop, shutdown) = crawl4rs_async::sync::watch::channel(false);
             let grace = if finishes {
                 Duration::from_secs(3)
             } else {
                 Duration::from_millis(50)
             };
-            let lane = tokio::spawn(Arc::clone(&service).drain_lane(
+            let lane = crawl4rs_async::spawn(Arc::clone(&service).drain_lane(
                 "fixture".into(),
                 "http",
                 shutdown,
                 grace,
             ));
-            tokio::time::timeout(Duration::from_secs(5), fetch.entered.notified())
+            crawl4rs_async::timeout(Duration::from_secs(5), fetch.entered.notified())
                 .await
                 .expect("delivery entered the fetcher");
             let observed_epoch = frontier.wake_epoch("http").await.unwrap();
@@ -3730,7 +3730,7 @@ mod tests {
             } else {
                 drop(stop);
             }
-            tokio::time::timeout(Duration::from_secs(5), lane)
+            crawl4rs_async::timeout(Duration::from_secs(5), lane)
                 .await
                 .expect("lane stopped by its drain deadline")
                 .unwrap();
@@ -3810,7 +3810,7 @@ mod tests {
             vec![10]
         );
         assert!(service.take_wake_partitions("http", &[10, 11]).is_empty());
-        tokio::time::timeout(Duration::from_secs(1), notified.notified())
+        crawl4rs_async::timeout(Duration::from_secs(1), notified.notified())
             .await
             .expect("wake received before subscribing must be retained");
         service.role = WorkerRole::Browser;
@@ -3990,7 +3990,7 @@ mod tests {
                 .seed_items(&id, tenant, &urls, "http", spec.max_depth)
                 .remove(0);
 
-            tokio::time::timeout(Duration::from_secs(5), service.run_frontier_item(&item))
+            crawl4rs_async::timeout(Duration::from_secs(5), service.run_frontier_item(&item))
                 .await
                 .expect("terminal delivery should settle without waiting for discovery")
                 .unwrap();
@@ -4274,7 +4274,7 @@ mod tests {
             );
             assert_eq!(service.jobs.list_pages(&id, 0, 2).await.unwrap().len(), 1);
         }
-        let snapshot = tokio::time::timeout(Duration::from_secs(2), async {
+        let snapshot = crawl4rs_async::timeout(Duration::from_secs(2), async {
             loop {
                 let snapshot = public.board.public_json();
                 if snapshot["entries"]

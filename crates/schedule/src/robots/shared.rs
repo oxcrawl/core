@@ -1,4 +1,5 @@
 use super::{Entry, RobotsTxt, VERIFIED_POLICY_TTL};
+use crawl4rs_async::sync::{Mutex, Semaphore};
 use crawl4rs_core::FetchedPage;
 use redis::aio::MultiplexedConnection;
 use serde::{Deserialize, Serialize};
@@ -6,7 +7,6 @@ use std::{
     sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::{Mutex, Semaphore};
 
 const BUDGET: Duration = Duration::from_millis(30);
 const RETRY_DELAY: Duration = Duration::from_secs(1);
@@ -183,7 +183,7 @@ impl SharedCache {
     }
 
     async fn query<T: redis::FromRedisValue>(&self, command: redis::Pipeline) -> Option<T> {
-        let deadline = tokio::time::Instant::now() + self.request_budget;
+        let deadline = crawl4rs_async::Instant::now() + self.request_budget;
         let shared = {
             let mut state = self.connection.try_lock().ok()?;
             if let Some(active) = &state.active {
@@ -195,7 +195,7 @@ impl SharedCache {
                 let config = redis::AsyncConnectionConfig::new()
                     .set_connection_timeout(Some(self.request_budget))
                     .set_response_timeout(Some(self.request_budget));
-                let result = tokio::time::timeout_at(
+                let result = crawl4rs_async::timeout_at(
                     deadline,
                     self.client
                         .get_multiplexed_async_connection_with_config(&config),
@@ -212,7 +212,7 @@ impl SharedCache {
             }
         };
         let mut connection = shared.as_ref().clone();
-        match tokio::time::timeout_at(deadline, command.query_async(&mut connection)).await {
+        match crawl4rs_async::timeout_at(deadline, command.query_async(&mut connection)).await {
             Ok(Ok(value)) => Some(value),
             _ => {
                 if let Ok(mut state) = self.connection.try_lock()

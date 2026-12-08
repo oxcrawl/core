@@ -10,6 +10,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+crawl4rs-async = { workspace = true }
 crawl4rs-control = { workspace = true }
 tokio = { workspace = true, features = ["rt", "time"] }
 tracing = { workspace = true }

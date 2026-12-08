@@ -10,6 +10,8 @@ use crate::http1::{HEAD_LIMIT, Http1, build_request};
 use crate::ktls::probe as ktls_probe;
 use async_trait::async_trait;
 use base64::Engine;
+use crawl4rs_async::sync::mpsc::{self, Receiver, Sender};
+use crawl4rs_async::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use crawl4rs_core::{CrawlError, FailureCode, FetchRequest, FetchedPage, Fetcher};
 use crawl4rs_simd::xxh3;
 use io_uring::{IoUring, cqueue, opcode, squeue, types};
@@ -22,8 +24,6 @@ use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc::{self, Receiver, Sender};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use url::Url;
 
 const OP_CONNECT: u8 = 1;
@@ -224,7 +224,7 @@ struct RingPage {
 impl RingPage {
     async fn into_page(
         self,
-        deadline: tokio::time::Instant,
+        deadline: Instant,
         replayable: bool,
     ) -> Result<FetchedPage, CrawlError> {
         let Self { mut page, decode } = self;
@@ -236,7 +236,7 @@ impl RingPage {
                     && !value.trim().eq_ignore_ascii_case("identity")
             })
         {
-            page = tokio::time::timeout_at(
+            page = crawl4rs_async::timeout_at(
                 deadline,
                 crawl4rs_core::run_cpu(move || {
                     let limit = crawl4rs_core::MAX_BODY_BYTES;
@@ -665,9 +665,9 @@ impl UringEngine {
     ///
     /// # Panics
     ///
-    /// Panics if polled outside a Tokio runtime.
+    /// Panics if polled outside the process orchestration runtime.
     pub async fn start(shards: usize, sqpoll: bool) -> io::Result<Self> {
-        tokio::task::spawn_blocking(move || Self::spawn(shards, sqpoll))
+        crawl4rs_async::spawn_blocking(move || Self::spawn(shards, sqpoll))
             .await
             .map_err(|error| io::Error::other(error.to_string()))?
     }
@@ -680,7 +680,7 @@ impl UringEngine {
     ///
     /// # Panics
     ///
-    /// Panics if polled outside a Tokio runtime.
+    /// Panics if polled outside the process orchestration runtime.
     pub async fn shutdown(mut self) -> io::Result<()> {
         self.admission.close();
         self.signing_admission.close();
@@ -689,7 +689,7 @@ impl UringEngine {
         for shard in &mut shards {
             shard.stop();
         }
-        tokio::task::spawn_blocking(move || drop(shards))
+        crawl4rs_async::spawn_blocking(move || drop(shards))
             .await
             .map_err(|error| io::Error::other(error.to_string()))
     }
@@ -766,8 +766,8 @@ impl Fetcher for UringEngine {
                 "io_uring HTTP/2 request bodies and non-GET methods are not supported",
             ));
         }
-        let deadline = tokio::time::Instant::now() + req.timeout;
-        tokio::time::timeout_at(deadline, self.fetch_inner(req, deadline))
+        let deadline = Instant::now() + req.timeout;
+        crawl4rs_async::timeout_at(deadline, self.fetch_inner(req, deadline))
             .await
             .map_err(|_| {
                 CrawlError::Transient("uring fetch timed out (deadline exceeded)".into())
@@ -779,7 +779,7 @@ impl UringEngine {
     async fn fetch_inner(
         &self,
         mut req: FetchRequest,
-        deadline: tokio::time::Instant,
+        deadline: Instant,
     ) -> Result<FetchedPage, CrawlError> {
         let mut current = req.url.clone();
         for _hop in 0..5 {
@@ -832,19 +832,19 @@ async fn prepare_http_signature(
     context: &crawl4rs_core::request_signing::SigningContext,
     request: &FetchRequest,
     url: &Url,
-    deadline: tokio::time::Instant,
+    deadline: Instant,
 ) -> Result<FetchRequest, CrawlError> {
     const RETRY_DELAY: Duration = Duration::from_millis(250);
     let mut retry = false;
     loop {
         request.approval_remaining()?;
-        match tokio::time::timeout_at(deadline, context.prepare(request.clone())).await {
+        match crawl4rs_async::timeout_at(deadline, context.prepare(request.clone())).await {
             Ok(Err(CrawlError::SignerUnavailable)) if !retry => {
-                let next = tokio::time::Instant::now() + RETRY_DELAY;
+                let next = Instant::now() + RETRY_DELAY;
                 if next >= deadline {
                     return Err(CrawlError::SignerUnavailable);
                 }
-                tokio::time::sleep_until(next).await;
+                crawl4rs_async::sleep_until(next).await;
                 // Recheck publisher pacing after waiting for the signer.
                 request.approval_remaining()?;
                 acquire_http_origin(request, url, deadline).await?;
@@ -871,7 +871,7 @@ async fn prepare_http_signature(
 async fn acquire_http_origin(
     req: &FetchRequest,
     url: &Url,
-    deadline: tokio::time::Instant,
+    deadline: Instant,
 ) -> Result<(), CrawlError> {
     if let Some(budget) = &req.origin_budget {
         budget
@@ -893,11 +893,11 @@ impl UringEngine {
         req: &FetchRequest,
         url: Url,
         addrs: Vec<SocketAddr>,
-        request_deadline: tokio::time::Instant,
+        request_deadline: Instant,
     ) -> Result<FetchedPage, CrawlError> {
         let approval_deadline = req
             .approval_remaining()?
-            .map(|remaining| tokio::time::Instant::now() + remaining);
+            .map(|remaining| Instant::now() + remaining);
         let deadline =
             approval_deadline.map_or(request_deadline, |until| until.min(request_deadline));
         let budget = crawl4rs_core::latency::Phase::start("http_origin_budget_wait");
@@ -918,7 +918,7 @@ impl UringEngine {
         // otherwise a full set of signed requests would deadlock its own signer RPCs.
         let _signing_permit = if req.signing.is_some() {
             Some(
-                tokio::time::timeout_at(deadline, self.signing_admission.clone().acquire_owned())
+                crawl4rs_async::timeout_at(deadline, self.signing_admission.clone().acquire_owned())
                     .await
                     .map_err(|_| CrawlError::fetch("signing admission timed out"))?
                     .map_err(|_| CrawlError::fetch("signing admission closed"))?,
@@ -953,7 +953,7 @@ impl UringEngine {
         };
         let permit = match handshake_permit {
             Some(permit) => permit,
-            None => tokio::time::timeout_at(deadline, self.admission.clone().acquire_owned())
+            None => crawl4rs_async::timeout_at(deadline, self.admission.clone().acquire_owned())
                 .await
                 .map_err(|_| CrawlError::fetch("uring admission timed out"))?
                 .map_err(|_| CrawlError::fetch("uring engine shutting down"))?,
@@ -972,7 +972,7 @@ impl UringEngine {
         let idx = Self::shard_for(&host, self.shards.len());
         let (tx, rx) = oneshot::channel();
         let deadline = if req.signing.is_some() {
-            deadline.min(tokio::time::Instant::now() + Duration::from_secs(30))
+            deadline.min(Instant::now() + Duration::from_secs(30))
         } else {
             deadline
         };
@@ -994,7 +994,7 @@ impl UringEngine {
             proxy: req.proxy.clone(),
             prefetch: req.prefetch,
             h2c: req.http2_prior_knowledge,
-            deadline: deadline.into_std(),
+            deadline,
             reply: Reply {
                 sender: tx,
                 _permit: permit,
@@ -3751,7 +3751,7 @@ mod signer_retry_tests {
                 &context,
                 &request,
                 &url,
-                tokio::time::Instant::now() + timeout,
+                Instant::now() + timeout,
             )
             .await;
             assert_eq!(result.is_ok(), success);

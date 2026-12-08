@@ -14,7 +14,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
 };
-use tokio::sync::{Semaphore, SemaphorePermit};
+use crawl4rs_async::sync::{Semaphore, SemaphorePermit};
 
 const CHUNK: usize = 64 * 1024;
 const OPCODES: &[u8] = &[

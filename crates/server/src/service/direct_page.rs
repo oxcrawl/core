@@ -15,7 +15,7 @@ use crawl4rs_core::{
 };
 use crawl4rs_wire::PageRequest;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Semaphore, watch};
+use crawl4rs_async::sync::{Semaphore, watch};
 
 use super::{AdmissionKind, AdmitOutcome, CrawlService, RequestFailure, WorkerRole};
 
@@ -88,7 +88,7 @@ impl CrawlService {
             return false;
         };
         let limit = Duration::from_millis(50);
-        matches!(tokio::time::timeout(limit, peer.transport.fetch(FetchRequest {
+        matches!(crawl4rs_async::timeout(limit, peer.transport.fetch(FetchRequest {
             url: format!("http://{}{DIRECT_OFFER_PATH}", peer.address),
             method: "POST".into(),
             headers: vec![
@@ -135,8 +135,8 @@ impl CrawlService {
         };
         let mut shutdown = worker.shutdown.clone();
         let lane = self.role.lanes()[0];
-        let (reply, response) = tokio::sync::oneshot::channel();
-        tokio::spawn(async move {
+        let (reply, response) = crawl4rs_async::sync::oneshot::channel();
+        crawl4rs_async::spawn_detached(async move {
             let _slot = slot;
             let item = self
                 .frontier
@@ -162,11 +162,11 @@ impl CrawlService {
             // The worker owns the lease even if the Admit RPC has timed out.
             let _ = reply.send(Ok(true));
             let work = self.deliver_item(&item);
-            tokio::pin!(work);
-            tokio::select! {
+            crawl4rs_async::pin!(work);
+            crawl4rs_async::select! {
                 _ = &mut work => {}
                 _ = async { let _ = shutdown.wait_for(|stopped| *stopped).await; } => {
-                    let _ = tokio::time::timeout(super::DRAIN_GRACE, work).await;
+                    let _ = crawl4rs_async::timeout(super::DRAIN_GRACE, work).await;
                 }
             }
         });
@@ -180,7 +180,7 @@ impl CrawlService {
 
     pub(super) async fn drain_direct_offers(&self) {
         if let Some(worker) = &self.direct_pages.worker {
-            let _ = tokio::time::timeout(
+            let _ = crawl4rs_async::timeout(
                 super::DRAIN_GRACE,
                 worker.slots.acquire_many(worker.capacity as u32),
             )
@@ -352,7 +352,7 @@ impl CrawlService {
                     .min(Duration::from_millis(100));
                 if !probe.is_zero()
                     && matches!(
-                        tokio::time::timeout(probe, self.header(&crawl_id)).await,
+                        crawl4rs_async::timeout(probe, self.header(&crawl_id)).await,
                         Ok(Ok(Some(_)))
                     )
                 {
@@ -415,7 +415,7 @@ impl CrawlService {
             .validate()
             .map_err(|error| RequestFailure::new(FailureCode::InvalidOptions, error))?;
         let timeout = Duration::from_millis(config.page_timeout_ms.saturating_add(15_000));
-        tokio::time::timeout(
+        crawl4rs_async::timeout(
             timeout,
             self.admit_operation(
                 &page.tenant,
@@ -473,7 +473,7 @@ impl CrawlService {
     ) -> Result<PageDocument, RequestFailure> {
         // The worker has finished its attempt. Read the committed page immediately.
         // Auto mode may have handed the lease off to the Browser lane.
-        tokio::time::timeout(timeout, async {
+        crawl4rs_async::timeout(timeout, async {
             let page = self.load_page_bodies(crawl_id, 0, 1, include_html).await;
             if let Ok(Some(page)) = page.map(|pages| pages.into_iter().next()) {
                 return crawl4rs_core::run_cpu(move || serde_json::from_value(page.body))

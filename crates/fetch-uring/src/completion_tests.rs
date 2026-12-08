@@ -33,7 +33,7 @@ async fn compressed_h2_completion_is_bounded_after_leaving_the_shard() {
         },
     };
     let page = response
-        .into_page(tokio::time::Instant::now() + Duration::from_secs(5), true)
+        .into_page(Instant::now() + Duration::from_secs(5), true)
         .await
         .unwrap();
     assert!(page.truncated);
@@ -57,7 +57,7 @@ async fn invalid_gzip_h2_completion_keeps_http_failure_status_and_rejects_corrup
             ..FetchedPage::default()
         },
     };
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(5);
     for (replayable, retry_class) in [(true, RetryClass::Transient), (false, RetryClass::Terminal)]
     {
         let error = response(200)
@@ -114,7 +114,7 @@ async fn h2_stream_at_wire_cap_cannot_return_compressed_bytes_as_page_content() 
         let page = held
             .result
             .unwrap()
-            .into_page(tokio::time::Instant::now() + Duration::from_secs(5), true)
+            .into_page(Instant::now() + Duration::from_secs(5), true)
             .await
             .unwrap();
         assert!(page.truncated);
@@ -568,7 +568,7 @@ mod address_fallback {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         #[derive(Default)]
-        struct Budget(std::sync::Mutex<Vec<tokio::time::Instant>>);
+        struct Budget(std::sync::Mutex<Vec<Instant>>);
         #[async_trait]
         impl OriginLimiter for Budget {
             async fn acquire(
@@ -584,7 +584,7 @@ mod address_fallback {
                 _: &str,
                 _: Duration,
                 _: Option<SigningLease>,
-                deadline: tokio::time::Instant,
+                deadline: Instant,
             ) -> Result<(), CrawlError> {
                 self.0.lock().unwrap().push(deadline);
                 Ok(())
@@ -666,7 +666,7 @@ mod address_fallback {
         };
         let engine = UringEngine::start(1, false).await.unwrap();
         let page = engine
-            .roundtrip(&req, url, addrs, tokio::time::Instant::now() + req.timeout)
+            .roundtrip(&req, url, addrs, Instant::now() + req.timeout)
             .await
             .unwrap();
         assert_eq!(page.body, b"ok");
@@ -702,7 +702,7 @@ mod address_fallback {
                 &req,
                 Url::parse(&req.url).unwrap(),
                 vec![refused, reachable],
-                tokio::time::Instant::now() + req.timeout,
+                Instant::now() + req.timeout,
             )
             .await
             .unwrap();

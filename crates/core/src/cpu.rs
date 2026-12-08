@@ -4,7 +4,7 @@ use std::{
     sync::{Arc, Mutex, OnceLock, mpsc},
     thread,
 };
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
+use crawl4rs_async::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 type Work = Box<dyn FnOnce() + Send>;
 type Outcome<T> = std::thread::Result<T>;
 struct Job {

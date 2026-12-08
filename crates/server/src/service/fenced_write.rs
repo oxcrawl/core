@@ -50,7 +50,7 @@ where
         if !will_retry {
             return Err(err);
         }
-        tokio::time::sleep(delay).await;
+        crawl4rs_async::sleep(delay).await;
         delay *= 2;
         attempt += 1;
     }

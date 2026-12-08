@@ -667,7 +667,7 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         struct Fixture {
             seed_lookups: AtomicUsize,
-            redirect_failed_at: std::sync::Mutex<Option<tokio::time::Instant>>,
+            redirect_failed_at: std::sync::Mutex<Option<std::time::Instant>>,
         }
         #[async_trait::async_trait]
         impl NameResolver for Fixture {
@@ -688,7 +688,7 @@ mod tests {
                         .redirect_failed_at
                         .lock()
                         .unwrap()
-                        .get_or_insert_with(tokio::time::Instant::now)
+                        .get_or_insert_with(std::time::Instant::now)
                         .elapsed()
                         < DNS_FAILURE_CACHE_TTL;
                 if host == "no-retry-dns.test"

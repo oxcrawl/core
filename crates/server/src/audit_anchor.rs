@@ -79,14 +79,14 @@ pub fn spawn_audit_anchor(
     jobs: Arc<dyn JobStore>,
     archive: Arc<dyn BlobStore>,
     transport: Arc<dyn Fetcher>,
-    mut shutdown: tokio::sync::watch::Receiver<bool>,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
+    mut shutdown: crawl4rs_async::sync::watch::Receiver<bool>,
+) -> crawl4rs_async::JoinHandle<()> {
+    crawl4rs_async::spawn(async move {
         let mut seed = None;
-        let mut tick = tokio::time::interval(Duration::from_secs(60));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut tick = crawl4rs_async::interval(Duration::from_secs(60));
+        tick.set_missed_tick_behavior(crawl4rs_async::MissedTickBehavior::Skip);
         loop {
-            tokio::select! { _=shutdown.changed()=>break,_=tick.tick()=>{} }
+            crawl4rs_async::select! { _=shutdown.changed()=>break,_=tick.tick()=>{} }
             // A single timeout bounds scan, network and storage work. Cancellation may leave
             // immutable orphan proofs; the next scan reconstructs links from durable records.
             if seed.is_none() {
@@ -121,7 +121,7 @@ pub fn spawn_audit_anchor(
                     continue;
                 }
             };
-            match tokio::time::timeout(
+            match crawl4rs_async::timeout(
                 Duration::from_secs(45),
                 anchor_batch(archive.as_ref(), transport.as_ref(), &claim.cursor),
             )

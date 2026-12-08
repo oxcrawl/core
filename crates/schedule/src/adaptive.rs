@@ -6,7 +6,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::Arc,
 };
-use tokio::task::{Id, JoinSet};
+use crawl4rs_async::{Id, JoinSet};
 
 /// Include completed pages waiting for an earlier result in the same window.
 const SCORE_WINDOW: usize = 8;

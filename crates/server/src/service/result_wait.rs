@@ -4,7 +4,7 @@ use crawl4rs_control::StoredPage;
 use crawl4rs_core::{FailureCode, PageDocument};
 use std::future::Future;
 use std::time::Duration;
-use tokio::time::{Instant, sleep, timeout};
+use crawl4rs_async::{Instant, sleep, timeout};
 
 use super::{CrawlService, RequestFailure};
 

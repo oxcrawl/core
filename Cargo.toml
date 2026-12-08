@@ -2,6 +2,7 @@
 exclude = ["third_party/pdftotext-rs"]
 resolver = "2"
 members = [
+    "crates/async-runtime",
     "crates/core",
     "crates/simd-scan",
     "crates/html",
@@ -47,6 +48,7 @@ unused_dependencies = "deny"
 unused_workspace_dependencies = "deny"
 
 [workspace.dependencies]
+crawl4rs-async = { path = "crates/async-runtime" }
 crawl4rs-core = { path = "crates/core" }
 crawl4rs-simd = { path = "crates/simd-scan" }
 crawl4rs-html = { path = "crates/html" }
@@ -61,6 +63,13 @@ crawl4rs-control = { path = "crates/control" }
 crawl4rs-wire = { path = "crates/wire" }
 
 tokio = "1"
+compio = { version = "0.19", default-features = false, features = [
+    "macros",
+    "runtime",
+    "time",
+    "signal",
+    "io-uring",
+] }
 async-trait = "0.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

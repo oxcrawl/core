@@ -3,7 +3,7 @@ use crawl4rs::{NativeS3Credentials, UringEngine, refresh_native_s3_credentials};
 use crawl4rs_fetch_uring::{RingHttpIngress, RingHttpRequest, read_credential_token};
 use std::{io, net::SocketAddr, path::PathBuf, time::Duration};
 use subtle::ConstantTimeEq;
-use tokio::sync::watch;
+use crawl4rs_async::sync::watch;
 
 fn authorize(wire: &[u8], token: &[u8; 64]) -> Result<(), &'static str> {
     let wire = std::str::from_utf8(wire).map_err(|_| "400 Bad Request")?;
@@ -41,7 +41,7 @@ fn response(status: &str, body: &[u8]) -> Vec<u8> {
 
 async fn refresh(engine: &UringEngine, cache: watch::Sender<Option<NativeS3Credentials>>) {
     loop {
-        let result = tokio::time::timeout(
+        let result = crawl4rs_async::timeout(
             Duration::from_secs(10),
             refresh_native_s3_credentials(engine),
         )
@@ -59,7 +59,7 @@ async fn refresh(engine: &UringEngine, cache: watch::Sender<Option<NativeS3Crede
                 Duration::from_secs(5)
             }
         };
-        tokio::time::sleep(delay).await;
+        crawl4rs_async::sleep(delay).await;
     }
 }
 
@@ -74,8 +74,9 @@ pub async fn serve_native_s3_credentials() -> io::Result<()> {
             )
         })?;
     let token = read_credential_token(&directory.join("core-s3-token"))?;
-    let mut termination =
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let termination = crawl4rs_async::signal::unix::signal(
+        crawl4rs_async::signal::unix::SignalKind::terminate(),
+    );
     let engine = UringEngine::start(1, false).await?;
     let mut ingress =
         match RingHttpIngress::start_credentials(SocketAddr::from(([127, 0, 0, 1], 19673))) {
@@ -89,13 +90,13 @@ pub async fn serve_native_s3_credentials() -> io::Result<()> {
     let (sender, cache) = watch::channel(None);
     let result = {
         let refreshing = refresh(&engine, sender);
-        let interrupt = tokio::signal::ctrl_c();
-        tokio::pin!(refreshing, interrupt);
+        let interrupt = crawl4rs_async::signal::ctrl_c();
+        crawl4rs_async::pin!(refreshing, interrupt, termination);
         loop {
-            tokio::select! {
+            crawl4rs_async::select! {
                 _ = &mut refreshing => break Err(io::Error::other("credential refresher stopped")),
                 result = &mut interrupt => break result,
-                _ = termination.recv() => break Ok(()),
+                _ = &mut termination => break Ok(()),
                 request = ingress.requests.recv() => {
                     let Some(RingHttpRequest { wire, reply }) = request else {
                         break Err(io::Error::other("credential ingress stopped"));

@@ -251,13 +251,13 @@ pub struct Pipeline {
 pub(crate) const MAX_ORIGIN_GATES: usize = 4_096;
 pub(crate) const MAX_ORIGIN_COOLDOWNS: usize = 4_096;
 pub(crate) const COOLDOWN_OVERFLOW_BUCKETS: usize = 64;
-type OriginGate = Arc<tokio::sync::Mutex<Instant>>;
+type OriginGate = Arc<crawl4rs_async::sync::Mutex<Instant>>;
 
 /// Coordinates in-flight requests and publisher pacing per HTTP origin.
 pub struct HostPace {
     pub(crate) regional: std::sync::OnceLock<Arc<dyn crate::OriginLimiter>>,
     pub(crate) robots_regional: std::sync::OnceLock<Arc<dyn crate::OriginLimiter>>,
-    gates: tokio::sync::Mutex<std::collections::HashMap<String, OriginGate>>,
+    gates: crawl4rs_async::sync::Mutex<std::collections::HashMap<String, OriginGate>>,
     pub(crate) inner: std::sync::Mutex<OriginCooldowns>,
 }
 
@@ -346,7 +346,7 @@ impl HostPace {
             };
             gates.remove(&expired);
         }
-        let gate = Arc::new(tokio::sync::Mutex::new(now));
+        let gate = Arc::new(crawl4rs_async::sync::Mutex::new(now));
         gates.insert(origin.to_owned(), Arc::clone(&gate));
         Ok(gate)
     }
@@ -451,7 +451,7 @@ impl HostPace {
         Arc::new(Self {
             regional: std::sync::OnceLock::new(),
             robots_regional: std::sync::OnceLock::new(),
-            gates: tokio::sync::Mutex::new(std::collections::HashMap::new()),
+            gates: crawl4rs_async::sync::Mutex::new(std::collections::HashMap::new()),
             inner: std::sync::Mutex::new(OriginCooldowns::default()),
         })
     }
