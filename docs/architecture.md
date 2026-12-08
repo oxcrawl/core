@@ -21,20 +21,32 @@ sequenceDiagram
     participant T as Regional TiKV
     participant F as Fetch lane
     participant O as Object storage
-    G->>A: Submit
-    A->>T: Admit task
-    A-->>G: Task identity
-    F->>T: Claim with lease
+    G->>A: Submit via private HTTP or configured same-host RPC
+    alt Queued delivery
+        A->>T: Admit task
+        opt Asynchronous submission
+            A-->>G: Task ID
+        end
+        opt Private wake endpoint configured
+            A-->>F: Wake the relevant lane
+        end
+        F->>T: Claim with lease
+    else Eligible direct single-page delivery
+        A->>F: Dispatch to the configured lane
+        F->>T: Admit task and acquire delivery lease
+    end
     F->>F: Fetch and process
-    opt Eligible fast path
+    opt Queued delivery eligible for early Markdown
         F-->>A: Early Markdown
         A-->>G: Provisional result
     end
     F->>O: Store retained artifacts
     F->>T: Fenced durable publication
-    F-->>A: Commit notification (optional)
+    opt Commit notification enabled
+        F-->>A: Notify with task ID
+    end
     G->>A: Wait or read by task ID
-    A->>T: Read committed state
+    A->>T: Read committed state by task ID
     A-->>G: Durable result
 ```
 
@@ -43,6 +55,8 @@ The diagram shows logical interactions. The order of synchronous API responses c
 ## Request and recovery paths
 
 - **Admission and execution.** Gateway submits scrape, crawl, batch, or map requests. Admit validates the source and request parameters and writes the work to regional TiKV. Fetch sends heartbeats and acquires partitions by lane, then claims work as slots become available. Partition acquisition removes expired heartbeats in batches and retains valid assignments if the scan has yet to cover every member. Pagination and SSE read durable results and events. Browser Fetch can prewarm a resident Chromium process. Sessionless crawls that reuse the process get a disposable browser context that is destroyed when the page finishes.
+- **Gateway transport.** Regional clients use private HTTP. Configured Gateway and Admit slots on the same host can use framed Unix socket RPC over io_uring for supported single-page operations and event subscriptions. Subscriptions resume from a sequence cursor backed by regional TiKV. [Same-host Gateway → Admit RPC](local-admit-rpc.md)
+- **Direct dispatch.** When a lane has a configured direct peer and reserved capacity, Admit can dispatch an eligible synchronous page request to Fetch. Fetch acquires a durable regional lease before execution. Optional direct offers can also notify Fetch of work already in the durable frontier. [Native canary configuration](../deploy/aws/fast-release/README.md)
 - **Synchronous single-page requests.** When private endpoints are configured, Admit can wake HTTP or Browser Fetch directly. Admit can reserve a slot in the bounded notification pool before queueing an eligible request. Once policy, billing, lease, and size checks pass, either lane can return early Markdown while durable publication proceeds. After a successful commit, Fetch sends a notification containing only the task ID. Admit uses it to read the committed page. Admit waits within the caller's deadline and polls by the same task ID if no notification arrives or no slot is available. Streaming callers can receive a preview first. Durable publication produces the final page. [Crawling semantics](crawling-semantics.md#synchronous-page-latency)
 - **Commit and redelivery.** Reclaiming a delivery issues a new token. Lease renewal, acknowledgement, result publication, and HTTP-to-Browser handoff require the current lease. Fetch runs the crawl alongside status checks. Each status check and lease renewal has a 10-second timeout. If renewal fails, Fetch stops that execution and lets the queue redeliver it. If a partition assignment refresh fails, the worker clears its local assignment list and waits for a successful refresh before claiming more work. Refresh retries wait five seconds, even if the queue sends a wakeup sooner. TiKV validates the worker heartbeat in the same transaction that writes a partition assignment. Once shutdown removes the heartbeat, a delayed refresh cannot recreate that assignment. TiKV also validates partition ownership in the transaction that issues a delivery lease, so a takeover invalidates conflicting claims by the previous worker. If a batch claim partly fails, deliveries whose commits were confirmed continue to execute. On shutdown, Fetch stops making new claims. Within its 30-second drain deadline, it waits up to one second for the current claim and uses the remaining time to process deliveries it has received. It then cancels unfinished work and stops renewing leases. After draining, Fetch releases partitions and wakes replicas in the same region. Assignments expire if release fails. The existing lease mechanism recovers claims with an unknown commit outcome and unfinished deliveries. Reclaiming invalidates the old token. IDs in the form `region~UUID` fix task ownership, and legacy unprefixed IDs belong to Tokyo. HTTP and Browser Fetch share a publisher request budget within each region, with explicit allocations across regions.
 - **Robots policy caching.** Fetch checks its local cache first. An eligible cold lookup checks Redis before fetching the policy from the site on a miss or when Redis is unavailable. Regional TiKV still manages publisher request budgets and cooldowns. [Robots caching semantics](crawling-semantics.md)
