@@ -62,7 +62,8 @@ fn settings(values: &[String; 4], credential_source: CredentialSource) -> io::Re
         || url::Url::parse(&values[1])
             .ok()
             .filter(|u| {
-                u.scheme() == "https" && u.origin().ascii_serialization() + "/" == values[1]
+                u.scheme() == "https"
+                    && format!("{}/", u.origin().ascii_serialization()) == values[1]
             })
             .is_none()
         || !values[3].starts_with(&format!("arn:aws:iam::{}:role/", parts[4]))

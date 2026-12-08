@@ -17,7 +17,7 @@ use std::{
 
 use crate::publisher_billing::BillingAuthorization;
 
-fn billing_version(billing: &Option<BillingAuthorization>) -> u8 {
+fn billing_version(billing: Option<&BillingAuthorization>) -> u8 {
     match billing {
         Some(b) if b.revenue.is_some() => 3,
         Some(_) => 2,
@@ -565,7 +565,7 @@ impl SigningContext {
         if !quoted_safe(&keyid)
             || !quoted_safe(&identity)
             || identity_url.scheme() != "https"
-            || identity_url.origin().ascii_serialization() + "/" != identity
+            || format!("{}/", identity_url.origin().ascii_serialization()) != identity
         {
             return Err(error("invalid signer identity"));
         }
@@ -603,7 +603,7 @@ impl SigningContext {
             ("oxcrawl-signer".into(), identity.clone()),
             (
                 "oxcrawl-signature-version".into(),
-                billing_version(&billing).to_string(),
+                billing_version(billing.as_ref()).to_string(),
             ),
         ]);
         let content_type = req
@@ -619,7 +619,7 @@ impl SigningContext {
             &nonce,
             &keyid,
             content_type,
-            billing_version(&billing),
+            billing_version(billing.as_ref()),
         );
         let bytes = base(&req.method, &req.url, &req.headers, &params, content_type)?.into_bytes();
         let bundle = self
@@ -696,7 +696,7 @@ pub fn authorization_matches_target(
         ("oxcrawl-signer".into(), record.signer.clone()),
         (
             "oxcrawl-signature-version".into(),
-            billing_version(&record.billing).to_string(),
+            billing_version(record.billing.as_ref()).to_string(),
         ),
     ];
     if let Some(billing) = &record.billing {
@@ -748,7 +748,9 @@ pub fn inspect_signature_base(
     let method = field(0, "@method")?;
     let uri = field(1, "@target-uri")?;
     let url = target(uri)?;
-    if url.as_str() != uri || url.origin().ascii_serialization() + "/" == "https://localhost/" {
+    if url.as_str() != uri
+        || format!("{}/", url.origin().ascii_serialization()) == "https://localhost/"
+    {
         return Err(error("invalid signing target"));
     }
     // Signature issuance never authorizes credentials/metadata or loopback IP targets.
@@ -809,7 +811,7 @@ pub fn inspect_signature_base(
     } else {
         None
     };
-    if version != billing_version(&billing).to_string() {
+    if version != billing_version(billing.as_ref()).to_string() {
         return Err(error("billing version mismatch"));
     }
     let offset = usize::from(billing.is_some());
@@ -870,7 +872,7 @@ pub fn inspect_signature_base(
                 nonce,
                 key_id,
                 content_type.is_some(),
-                billing_version(&billing),
+                billing_version(billing.as_ref()),
             )
     {
         return Err(error("invalid signing parameters or freshness"));
@@ -992,7 +994,9 @@ pub fn verify_request(
         }
         None
     };
-    if header(headers, "oxcrawl-signature-version")? != billing_version(&billing).to_string() {
+    if header(headers, "oxcrawl-signature-version")?
+        != billing_version(billing.as_ref()).to_string()
+    {
         return Err(error("billing version mismatch"));
     }
     let billing_fields = if billing.is_some() {
@@ -1046,7 +1050,7 @@ pub fn verify_request(
         nonce,
         trusted_key_id,
         fields.contains("\"content-type\""),
-        billing_version(&billing),
+        billing_version(billing.as_ref()),
     );
     if input != format!("crawl={params}") {
         return Err(error("unexpected signature parameters"));

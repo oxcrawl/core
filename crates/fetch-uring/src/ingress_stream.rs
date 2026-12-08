@@ -168,6 +168,13 @@ impl RingStreamIngress {
                     failure: None,
                 };
                 // Do not unwind and release any memory still visible to the kernel.
+                // Google Rust style forbids catch_unwind because those runtimes abort.
+                // This thread catches only to abort: destructors must not run while
+                // the kernel still holds the ring buffers.
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "abort instead of unwinding across kernel-visible io_uring memory"
+                )]
                 let result =
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| reactor.run()))
                         .unwrap_or_else(|_| std::process::abort());

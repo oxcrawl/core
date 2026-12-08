@@ -1,0 +1,14 @@
+# Google Rust Style Guide, stable rustfmt only.
+# https://google.github.io/styleguide/rustguide.html
+#
+# Nightly-only options from the guide are intentionally omitted because this
+# repository pins stable Rust:
+#   imports_granularity = "Module"
+#   format_macro_matchers = true
+# `style_edition` selects the public Rust style edition that matches this
+# workspace. `hex_literal_case` is the guide's lowercase hex rule.
+
+style_edition = "2024"
+max_width = 100
+hex_literal_case = "Lower"
+newline_style = "Unix"
