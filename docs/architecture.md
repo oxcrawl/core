@@ -19,35 +19,41 @@ sequenceDiagram
     participant G as Gateway
     participant A as Admit
     participant T as Regional TiKV
-    participant F as Fetch lane
-    participant O as Object storage
-    G->>A: Submit via private HTTP or configured same-host RPC
+    participant F as HTTP or Browser Fetch
+    participant S as Regional S3
+    G->>A: Submit to selected region
     alt Queued delivery
-        A->>T: Admit task
-        opt Asynchronous submission
-            A-->>G: Task ID
+        A->>T: Admit task into lane frontier
+        opt Configured wake endpoint
+            A-->>F: Wake lane
         end
-        opt Private wake endpoint configured
-            A-->>F: Wake the relevant lane
-        end
-        F->>T: Claim with lease
-    else Eligible direct single-page delivery
-        A->>F: Dispatch to the configured lane
-        F->>T: Admit task and acquire delivery lease
+        F->>T: Claim and receive a delivery token
+    else Eligible direct single-page dispatch
+        A->>F: Offer work to configured lane
+        F->>T: Admit task and acquire delivery token
     end
-    F->>F: Fetch and process
-    opt Queued delivery eligible for early Markdown
+    A-->>G: Return task ID
+    opt Synchronous result requested
+        G->>A: Wait by task ID
+    end
+    F->>T: Renew current delivery lease while executing
+    F->>F: Fetch and process page
+    opt Eligible queued single-page preview
         F-->>A: Early Markdown
         A-->>G: Provisional result
     end
-    F->>O: Store retained artifacts
-    F->>T: Fenced durable publication
-    opt Commit notification enabled
+    opt Retention policy stores objects
+        F->>S: Write retained artifacts
+    end
+    F->>T: Publish durable result with current delivery token
+    opt Configured post-commit notification
         F-->>A: Notify with task ID
     end
-    G->>A: Wait or read by task ID
-    A->>T: Read committed state by task ID
-    A-->>G: Durable result
+    opt Later result read
+        G->>A: Read by task ID
+    end
+    A->>T: Read committed state, polling if needed
+    A-->>G: Return durable result
 ```
 
 The diagram shows logical interactions. The order of synchronous API responses can vary. The durable state confirms publication, while early results and notifications help callers obtain it. See the [Gateway architecture](https://github.com/oxcrawl/gateway/blob/main/docs/architecture.md) for Gateway billing and public response contracts.

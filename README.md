@@ -51,48 +51,33 @@ See the [architecture guide](docs/architecture.md) for component responsibilitie
 The diagram shows the regional deployment paths supported by the code. Consult release records and probes to determine which components are active.
 
 ```mermaid
----
-config:
-  flowchart:
-    nodeSpacing: 32
-    rankSpacing: 36
-    wrappingWidth: 200
----
 flowchart TB
-    GW["Gateway<br/>Authentication, quotas, and regional routing"]
-    subgraph REGION["Core in the task's home region"]
-        ADMIT["Admit<br/>Validation, queueing, and result reads"]
-        FETCH["HTTP Fetch / Browser Fetch<br/>Lane-specific execution, shared content pipeline"]
-        TIKV[("TiKV / PD<br/>Queues, leases, state, and regional budgets")]
-        S3[("S3<br/>Page bodies, artifacts, and signing archives")]
-        REDIS[("Redis (optional)<br/>Shared validated robots policies")]
-        SIGN["Isolated signer"]
+    GW["Gateway<br/>Public API, billing, and regional routing"]
+    subgraph REGION["Core · task home region"]
+        ADMIT["Admit<br/>Accept tasks and serve results"]
+        TIKV[("TiKV / PD<br/>256 partitions, leases, events, metadata, and publisher budgets")]
+        HTTP["HTTP Fetch<br/>HTTP over io_uring"]
+        BROWSER["Browser Fetch<br/>Browser sessions over CDP"]
+        S3[("Regional S3<br/>Retained bodies and artifacts")]
     end
-    CHROME["Chromium"]
+    CHROME["Chromium · separate process"]
     SITE["Publisher sites"]
-    KMS["AWS KMS"]
 
-    GW <-->|"Regional private HTTP"| ADMIT
-    GW <-.->|"Same-host Unix RPC via io_uring"| ADMIT
-    ADMIT <-->|"Queue tasks and read state, results, and events"| TIKV
-    ADMIT -->|"Read artifacts on demand"| S3
-    FETCH <-->|"Claim, hand off transactionally, and publish"| TIKV
-    FETCH -->|"Write according to retention policy"| S3
-    FETCH <-->|"Read and cache robots policies"| REDIS
-    FETCH -->|"HTTP over io_uring"| SITE
-    FETCH -->|"Browser over CDP"| CHROME
-    CHROME --> SITE
-    FETCH -->|"Request signatures according to policy"| SIGN
-    SIGN -->|"Ed25519"| KMS
-    SIGN -->|"Audit signing authorization"| TIKV
-    SIGN -->|"Archive before authorizing"| S3
-    ADMIT -.->|"Queue wakeup or direct dispatch"| FETCH
-    FETCH -.->|"Early Markdown and post-commit notification"| ADMIT
+    GW <-->|"Private HTTP"| ADMIT
+    GW <-.->|"Configured same-host Unix RPC"| ADMIT
+    ADMIT <-->|"Enqueue and read"| TIKV
+    TIKV <-->|"Claim, renew, publish, or hand off"| HTTP
+    TIKV <-->|"Claim, renew, and publish"| BROWSER
+    ADMIT -->|"Read retained artifacts"| S3
+    HTTP -->|"Store retained artifacts"| S3
+    BROWSER -->|"Store retained artifacts"| S3
+    HTTP --> SITE
+    BROWSER --> CHROME --> SITE
 ```
 
 New tasks enter through the Gateway's region. Existing tasks route to their home region by ID. Every region uses exactly 256 partitions and validates the protocol version.
 
-Dashed lines show optional paths. Same-host Gateway and Admit can use Unix RPC for supported single-page and event operations. Admit can wake Fetch after queueing a task or dispatch eligible work to a configured lane. Early Markdown can arrive while durable publication proceeds. A commit notification prompts Admit to read the same task ID, and polling covers requests without a notification. See the [architecture guide](docs/architecture.md).
+The dashed line marks optional same-host Unix RPC for supported single-page and event operations. See the [architecture guide](docs/architecture.md) for direct dispatch, result notification and polling, request signing, and the runtime I/O boundary.
 
 ## License
 
