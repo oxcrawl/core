@@ -827,36 +827,71 @@ fn substantial_article(body: &[u8]) -> bool {
     text.trim().chars().count() >= ARTICLE_CHARS
 }
 
+fn challenge_patterns() -> &'static aho_corasick::AhoCorasick {
+    use std::sync::LazyLock;
+    static PATTERNS: LazyLock<aho_corasick::AhoCorasick> = LazyLock::new(|| {
+        aho_corasick::AhoCorasick::builder()
+            .ascii_case_insensitive(true)
+            .build([
+                "Pardon Our Interruption",
+                "reference #",
+                "challenge-form",
+                "__cf_chl_f_tk=",
+                "Sorry, you have been blocked",
+                "Attention Required! | Cloudflare",
+                "cf-error-code",
+                "/cdn-cgi/challenge-platform/",
+                "orchestrate",
+                "challenges.cloudflare.com/turnstile/v0/api.js",
+                "Verify to continue",
+                "Checking if the site connection is secure",
+                "window._pxAppId",
+                "captcha.px-cdn.net",
+                "captcha-delivery.com",
+                "_Incapsula_Resource",
+                "Incapsula incident ID",
+                "Sucuri WebSite Firewall",
+                "KPSDK.scriptStart",
+                "KPSDK.now()",
+                "blocked by network security",
+                "Just a moment",
+            ])
+            .expect("challenge patterns are valid")
+    });
+    &PATTERNS
+}
+
+fn challenge_hits(sample: &[u8]) -> [bool; 22] {
+    let mut hit = [false; 22];
+    for matched in challenge_patterns().find_overlapping_iter(sample) {
+        hit[matched.pattern().as_usize()] = true;
+    }
+    hit
+}
+
 fn challenge_signature(sample: &[u8]) -> Option<&'static str> {
-    if find_ci(sample, b"Pardon Our Interruption").is_some() {
+    let hit = challenge_hits(sample);
+    if hit[0] {
         return Some("Akamai challenge (Pardon Our Interruption)");
     }
-    if akamai_reference(sample) {
+    if hit[1] && akamai_reference(sample) {
         return Some("Akamai block (Reference #)");
     }
-    if find_ci(sample, b"challenge-form").is_some() && find_ci(sample, b"__cf_chl_f_tk=").is_some()
-    {
+    if hit[2] && hit[3] {
         return Some("Cloudflare challenge form");
     }
-    if find_ci(sample, b"Sorry, you have been blocked").is_some()
-        || find_ci(sample, b"Attention Required! | Cloudflare").is_some()
-    {
+    if hit[4] || hit[5] {
         return Some("Cloudflare firewall block");
     }
-    if cf_error_code(sample) {
+    if hit[6] && cf_error_code(sample) {
         return Some("Cloudflare firewall block");
     }
-    if find_ci(sample, b"/cdn-cgi/challenge-platform/").is_some()
-        && find_ci(sample, b"orchestrate").is_some()
-    {
+    if hit[7] && hit[8] {
         return Some("Cloudflare JS challenge");
     }
     // Turnstile also appears in legitimate forms. Require the interstitial's
     // verification copy and progress heading in the document markup.
-    if find_ci(sample, b"challenges.cloudflare.com/turnstile/v0/api.js").is_some()
-        && find_ci(sample, b"Verify to continue").is_some()
-        && find_ci(sample, b"Checking if the site connection is secure").is_some()
-    {
+    if hit[9] && hit[10] && hit[11] {
         let markup = strip_embedded(sample);
         if find_ci(&markup, b"Verify to continue").is_some()
             && find_ci(&markup, b"confirm that you're a human").is_some()
@@ -867,32 +902,31 @@ fn challenge_signature(sample: &[u8]) -> Option<&'static str> {
             return Some("Cloudflare human verification interstitial");
         }
     }
-    if find_ci(sample, b"window._pxAppId").is_some() {
+    if hit[12] {
         return Some("PerimeterX block");
     }
-    if find_ci(sample, b"captcha.px-cdn.net").is_some() {
+    if hit[13] {
         return Some("PerimeterX captcha");
     }
-    if find_ci(sample, b"captcha-delivery.com").is_some() {
+    if hit[14] {
         return Some("DataDome captcha");
     }
-    if find_ci(sample, b"_Incapsula_Resource").is_some() {
+    if hit[15] {
         return Some("Imperva/Incapsula block");
     }
-    if find_ci(sample, b"Incapsula incident ID").is_some() {
+    if hit[16] {
         return Some("Imperva/Incapsula incident");
     }
-    if find_ci(sample, b"Sucuri WebSite Firewall").is_some() {
+    if hit[17] {
         return Some("Sucuri firewall block");
     }
-    if find_ci(sample, b"KPSDK.scriptStart").is_some() && find_ci(sample, b"KPSDK.now()").is_some()
-    {
+    if hit[18] && hit[19] {
         return Some("Kasada challenge");
     }
-    if find_ci(sample, b"blocked by network security").is_some() {
+    if hit[20] {
         return Some("Network security block");
     }
-    if find_ci(sample, b"Just a moment").is_some() {
+    if hit[21] {
         return Some("Cloudflare interstitial (Just a moment)");
     }
     None
@@ -1638,8 +1672,8 @@ pub struct BodyPrefix {
 #[cfg(test)]
 mod tests {
     use super::{
-        find_ci, has_content_tag, html_redirect_location, remove_ci, strip_block_phrases,
-        strip_embedded, visible_text, visible_trimmed_exceeds,
+        challenge_signature, find_ci, has_content_tag, html_redirect_location, remove_ci,
+        strip_block_phrases, strip_embedded, visible_text, visible_trimmed_exceeds,
     };
 
     fn find_ci_scalar(hay: &[u8], needle: &[u8]) -> Option<usize> {
@@ -1730,6 +1764,12 @@ mod tests {
             html_redirect_location(200, &script, "https://example.com/").as_deref(),
             Some("https://example.com/next")
         );
+        assert!(
+            challenge_signature(b"<h1>JUST A MOMENT</h1>")
+                .unwrap()
+                .contains("Just a moment")
+        );
+        assert!(challenge_signature(b"challenge-form only").is_none());
 
         let needles: &[&[u8]] = &[
             b"Access Denied",
@@ -1805,6 +1845,45 @@ mod tests {
                 std::hint::black_box(visible_trimmed_exceeds(&wide, 160));
             }
             eprintln!("redirect guard full {full:?} early {:?}", started.elapsed());
+            let phrases: &[&[u8]] = &[
+                b"Pardon Our Interruption",
+                b"reference #",
+                b"challenge-form",
+                b"__cf_chl_f_tk=",
+                b"Sorry, you have been blocked",
+                b"Attention Required! | Cloudflare",
+                b"cf-error-code",
+                b"/cdn-cgi/challenge-platform/",
+                b"orchestrate",
+                b"challenges.cloudflare.com/turnstile/v0/api.js",
+                b"Verify to continue",
+                b"Checking if the site connection is secure",
+                b"window._pxAppId",
+                b"captcha.px-cdn.net",
+                b"captcha-delivery.com",
+                b"_Incapsula_Resource",
+                b"Incapsula incident ID",
+                b"Sucuri WebSite Firewall",
+                b"KPSDK.scriptStart",
+                b"KPSDK.now()",
+                b"blocked by network security",
+                b"Just a moment",
+            ];
+            let started = std::time::Instant::now();
+            for _ in 0..8 {
+                for phrase in phrases {
+                    std::hint::black_box(find_ci(&wide, phrase));
+                }
+            }
+            let separate = started.elapsed();
+            let started = std::time::Instant::now();
+            for _ in 0..8 {
+                std::hint::black_box(challenge_signature(&wide));
+            }
+            eprintln!(
+                "challenge separate {separate:?} combined {:?}",
+                started.elapsed()
+            );
         }
     }
 }
