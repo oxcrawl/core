@@ -3,9 +3,14 @@ use std::time::Duration;
 use crawl4rs_async::{JoinError, sleep, spawn};
 
 #[crawl4rs_async::test]
-async fn bridged_tasks_report_panic_and_finished() {
+async fn bridged_tasks_report_panic_and_running_state() {
+    // The bridge is process-wide. Keep both cases on the same live runtime.
     crawl4rs_async::orchestrator::bind();
+    assert_bridged_panic().await;
+    assert_bridged_running_state().await;
+}
 
+async fn assert_bridged_panic() {
     let (tx, rx) = crawl4rs_async::sync::oneshot::channel();
     std::thread::spawn(move || {
         // No current compio runtime: spawn must cross the process bridge.
@@ -32,25 +37,22 @@ async fn bridged_tasks_report_panic_and_finished() {
     }
 }
 
-#[crawl4rs_async::test]
-async fn bridged_is_finished_stays_false_while_running() {
-    crawl4rs_async::orchestrator::bind();
-
+async fn assert_bridged_running_state() {
     let (tx, rx) = crawl4rs_async::sync::oneshot::channel();
+    let (started_tx, started_rx) = crawl4rs_async::sync::oneshot::channel();
     std::thread::spawn(move || {
         let handle = spawn(async {
-            sleep(Duration::from_secs(60)).await;
-            1u8
+            let _ = started_tx.send(());
+            std::future::pending::<()>().await;
         });
         let _ = tx.send(handle);
     });
 
     let handle = rx.await.expect("bridge thread installs a join handle");
-    // Allow the bridge drain to install Running before asserting.
-    sleep(Duration::from_millis(5)).await;
-    assert!(
-        !handle.is_finished(),
-        "bridged join handle must report not finished while the remote task is still sleeping"
-    );
+    crawl4rs_async::timeout(Duration::from_secs(2), started_rx)
+        .await
+        .expect("bridged task must start")
+        .expect("bridged task must report it started");
+    assert!(!handle.is_finished(), "the bridged task is still pending");
     handle.abort();
 }
