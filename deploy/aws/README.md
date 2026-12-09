@@ -16,3 +16,17 @@ regional contract and distributed frontier within two seconds, and rejects a
 configured fetch engine whose shard receiver has stopped. It still does not
 prove partition ownership, gateway routing, ring progress or end-to-end request
 handling; complete the canary checks in the regional migration runbook.
+
+## Ubuntu PD and TiKV images
+
+Build the candidates with [the PD and TiKV Dockerfiles](../tikv). They copy
+the pinned upstream 8.5.8 executables into Ubuntu 26.04 and preserve the
+entrypoints used by the Tokyo ECS task. Core CI runs the regional admission
+tests against the resulting images.
+
+After rehearsal, supply the verified Tokyo ECR digests to
+`python3 deploy/tikv/render-ecs-images.py --pd-image "$PD_IMAGE_BY_DIGEST" --tikv-image "$TIKV_IMAGE_BY_DIGEST"`
+and pass an ECS describe-task-definition response for the active data task on
+stdin. The generated candidate preserves the PostgreSQL container and the
+existing storage configuration. Capture the prior revision and verify backups
+and rollback before any production service update.

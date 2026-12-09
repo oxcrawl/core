@@ -250,12 +250,12 @@ resource "aws_iam_role_policy_attachment" "execution" {
   policy_arn = "arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy"
 }
 
-data "aws_ami" "ecs" {
-  most_recent = true
-  owners      = ["amazon"]
-  filter {
-    name   = "name"
-    values = ["al2023-ami-ecs-hvm-*-x86_64"]
+variable "ubuntu_ecs_ami_id" {
+  description = "Pinned Ubuntu 26.04 x86_64 Linux 7.0 AMI with Docker and a configured ECS agent service. Enable the agent through user data."
+  type        = string
+  validation {
+    condition     = can(regex("^ami-[0-9a-f]{17}$", var.ubuntu_ecs_ami_id))
+    error_message = "Supply the ID of the verified Ubuntu 26.04 ECS AMI."
   }
 }
 
@@ -287,14 +287,12 @@ resource "aws_iam_instance_profile" "ecs" {
 
 resource "aws_launch_template" "api" {
   name_prefix   = "crawl4rs-api-"
-  image_id      = data.aws_ami.ecs.id
+  image_id      = var.ubuntu_ecs_ami_id
   instance_type = "c7i.large"
   iam_instance_profile {
     name = aws_iam_instance_profile.ecs.name
   }
   vpc_security_group_ids = [aws_security_group.api.id]
-  # Official ECS AMI is still kernel 6.1; ecs-host.sh upgrades to 6.18 and
-  # loads BBR/tls + busy-poll so fetch-uring NAPI/SQPOLL/KTLS survive replace.
   user_data = base64encode(templatefile("${path.module}/ecs-host.sh", {
     ecs_cluster = aws_ecs_cluster.main.name
   }))
@@ -389,18 +387,18 @@ locals {
   pd_ips = [for i in range(3) : cidrhost(cidrsubnet(aws_vpc.main.cidr_block, 8, i + 10), 10)]
 }
 
-data "aws_ami" "al2023" {
+data "aws_ami" "ubuntu" {
   most_recent = true
-  owners      = ["amazon"]
+  owners      = ["099720109477"]
   filter {
     name   = "name"
-    values = ["al2023-ami-2023*-x86_64"]
+    values = ["ubuntu/images/hvm-ssd-gp3/ubuntu-resolute-26.04-amd64-server-*"]
   }
 }
 
 resource "aws_instance" "pd" {
   count                  = 3
-  ami                    = data.aws_ami.al2023.id
+  ami                    = data.aws_ami.ubuntu.id
   instance_type          = "c7i.large"
   subnet_id              = aws_subnet.private[count.index].id
   private_ip             = local.pd_ips[count.index]
@@ -417,7 +415,7 @@ resource "aws_instance" "pd" {
 
 resource "aws_instance" "tikv" {
   count                  = 3
-  ami                    = data.aws_ami.al2023.id
+  ami                    = data.aws_ami.ubuntu.id
   instance_type          = "i3.large"
   subnet_id              = aws_subnet.private[count.index].id
   vpc_security_group_ids = [aws_security_group.tikv.id]

@@ -1,0 +1,4 @@
+FROM docker.io/pingcap/tikv@sha256:ab84580b6795868940231aa778a34b082d19e4417e6d66f755c609bebdbbfd69 AS upstream
+FROM ubuntu:26.04
+COPY --from=upstream /tikv-server /tikv-server
+ENTRYPOINT ["/tikv-server"]
