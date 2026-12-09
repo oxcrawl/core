@@ -9,7 +9,8 @@ use crawl4rs_core::{
 use crawl4rs_html::{Tok, tokenize};
 use scraper::{Html, Selector};
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, LazyLock, Mutex};
 
 pub struct StrategyExtractor {
     pub llm: Arc<dyn LlmClient>,
@@ -244,7 +245,7 @@ fn apply_pattern(text: &str, pattern: Option<&str>) -> String {
     let Some(pattern) = pattern else {
         return text.to_string();
     };
-    let Ok(re) = regex::Regex::new(pattern) else {
+    let Some(re) = compile_pattern(pattern) else {
         return String::new();
     };
     re.find(text)
@@ -568,7 +569,7 @@ fn chunk_source(
             if pattern.is_empty() {
                 return vec![text.to_string()];
             }
-            let Ok(re) = regex::Regex::new(pattern) else {
+            let Some(re) = compile_pattern(pattern) else {
                 return vec![text.to_string()];
             };
             let parts: Vec<String> = re
@@ -633,8 +634,8 @@ fn extract_regex(
 ) -> Value {
     let mut found = serde_json::Map::new();
     for name in patterns {
-        if let Some(pattern) = builtin_pattern(name) {
-            found.insert(name.clone(), Value::Array(find_all(text, pattern)));
+        if let Some(re) = builtin_regex(name) {
+            found.insert(name.clone(), Value::Array(pattern_matches(text, &re)));
         }
     }
     for (name, pattern) in custom {
@@ -644,27 +645,89 @@ fn extract_regex(
 }
 
 fn find_all(text: &str, pattern: &str) -> Vec<Value> {
-    let Ok(re) = regex::Regex::new(pattern) else {
+    let Some(re) = compile_pattern(pattern) else {
         return Vec::new();
     };
+    pattern_matches(text, &re)
+}
+
+fn pattern_matches(text: &str, re: &regex::Regex) -> Vec<Value> {
     re.find_iter(text)
         .map(|m| Value::String(m.as_str().to_string()))
         .collect()
 }
 
-fn builtin_pattern(name: &str) -> Option<&'static str> {
-    Some(match name.to_ascii_lowercase().as_str() {
-        "email" => r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}",
-        "phone_intl" => r"\+[1-9][0-9]{6,14}",
-        "phone_us" => r"\(?[0-9]{3}\)?[-.\s][0-9]{3}[-.\s][0-9]{4}",
-        "url" => r"https?://[^\s<>]+",
-        "ipv4" => r"\b(?:[0-9]{1,3}\.){3}[0-9]{1,3}\b",
-        "date_iso" => r"\b[0-9]{4}-[0-9]{2}-[0-9]{2}\b",
-        "currency" => r"[$€£]\s?[0-9]{1,3}(?:,[0-9]{3})*(?:\.[0-9]{2})?",
-        "uuid" => {
-            r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
+/// User patterns share a cache of this many entries. Longer patterns are compiled per call.
+const USER_PATTERN_LIMIT: usize = 64;
+const USER_PATTERN_BYTES: usize = 512;
+
+struct UserPatterns {
+    compiled: HashMap<String, regex::Regex>,
+    recent: VecDeque<String>,
+}
+
+static USER_PATTERNS: LazyLock<Mutex<UserPatterns>> = LazyLock::new(|| {
+    Mutex::new(UserPatterns {
+        compiled: HashMap::new(),
+        recent: VecDeque::new(),
+    })
+});
+
+fn user_patterns() -> std::sync::MutexGuard<'static, UserPatterns> {
+    USER_PATTERNS
+        .lock()
+        .expect("extraction pattern cache lock poisoned")
+}
+
+fn compile_pattern(pattern: &str) -> Option<regex::Regex> {
+    if pattern.len() > USER_PATTERN_BYTES {
+        return regex::Regex::new(pattern).ok();
+    }
+    let mut cache = user_patterns();
+    if let Some(re) = cache.compiled.get(pattern) {
+        let re = re.clone();
+        if let Some(pos) = cache.recent.iter().position(|key| key == pattern)
+            && let Some(key) = cache.recent.remove(pos)
+        {
+            cache.recent.push_back(key);
         }
-        "hashtag" => r"#[A-Za-z0-9_]+",
+        return Some(re);
+    }
+    let re = regex::Regex::new(pattern).ok()?;
+    while cache.compiled.len() >= USER_PATTERN_LIMIT {
+        let Some(old) = cache.recent.pop_front() else {
+            cache.compiled.clear();
+            break;
+        };
+        cache.compiled.remove(&old);
+    }
+    cache.recent.push_back(pattern.to_string());
+    cache.compiled.insert(pattern.to_string(), re.clone());
+    Some(re)
+}
+
+/// Built-in patterns are compiled once per process.
+fn builtin_regex(name: &str) -> Option<regex::Regex> {
+    macro_rules! compiled {
+        ($pattern:literal) => {{
+            static RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+                regex::Regex::new($pattern).expect("builtin extraction pattern is valid")
+            });
+            RE.clone()
+        }};
+    }
+    Some(match name.to_ascii_lowercase().as_str() {
+        "email" => compiled!(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}"),
+        "phone_intl" => compiled!(r"\+[1-9][0-9]{6,14}"),
+        "phone_us" => compiled!(r"\(?[0-9]{3}\)?[-.\s][0-9]{3}[-.\s][0-9]{4}"),
+        "url" => compiled!(r"https?://[^\s<>]+"),
+        "ipv4" => compiled!(r"\b(?:[0-9]{1,3}\.){3}[0-9]{1,3}\b"),
+        "date_iso" => compiled!(r"\b[0-9]{4}-[0-9]{2}-[0-9]{2}\b"),
+        "currency" => compiled!(r"[$€£]\s?[0-9]{1,3}(?:,[0-9]{3})*(?:\.[0-9]{2})?"),
+        "uuid" => compiled!(
+            r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
+        ),
+        "hashtag" => compiled!(r"#[A-Za-z0-9_]+"),
         _ => return None,
     })
 }
@@ -834,5 +897,60 @@ mod tests {
         cfg.content_purpose = crawl4rs_core::ContentPurpose::AiInput;
         let value = extractor.extract(&page, "", &cfg).await.unwrap().unwrap();
         assert_eq!(value.as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn user_patterns_are_reused_and_bounded() {
+        let pattern = r"cache-token-[0-9]+";
+        assert_eq!(find_all("cache-token-7", pattern)[0], "cache-token-7");
+        let len = {
+            let cache = user_patterns();
+            assert!(cache.compiled.contains_key(pattern));
+            cache.compiled.len()
+        };
+        assert_eq!(find_all("cache-token-8", pattern)[0], "cache-token-8");
+        {
+            let cache = user_patterns();
+            assert_eq!(cache.compiled.len(), len);
+        }
+
+        assert!(find_all("x", "(unclosed").is_empty());
+        let long = "a".repeat(USER_PATTERN_BYTES + 1);
+        assert_eq!(find_all(&long, &long).len(), 1);
+        {
+            let cache = user_patterns();
+            assert!(!cache.compiled.contains_key("(unclosed"));
+            assert!(!cache.compiled.contains_key(&long));
+        }
+
+        for i in 0..USER_PATTERN_LIMIT + 16 {
+            let pattern = format!("bound{i}");
+            assert!(find_all("zz", &pattern).is_empty());
+        }
+        let cache = user_patterns();
+        assert!(cache.compiled.len() <= USER_PATTERN_LIMIT);
+        assert_eq!(cache.compiled.len(), cache.recent.len());
+    }
+
+    #[test]
+    fn builtin_names_stay_out_of_the_user_cache() {
+        let found = extract_regex(
+            "write ada@example.com",
+            &["EMAIL".into()],
+            &std::collections::BTreeMap::new(),
+        );
+        assert_eq!(found["EMAIL"][0], "ada@example.com");
+        let cache = user_patterns();
+        assert!(!cache.compiled.keys().any(|key| key.contains("A-Za-z")));
+    }
+
+    #[test]
+    fn regex_chunks_keep_an_invalid_pattern_as_one_piece() {
+        let whole = chunk_source("a,b", 1, 0, &crawl4rs_core::ChunkKind::Regex, "(unclosed");
+        assert_eq!(whole, vec!["a,b".to_string()]);
+        let parts = chunk_source("a,b", 1, 0, &crawl4rs_core::ChunkKind::Regex, ",");
+        assert_eq!(parts, vec!["a".to_string(), "b".to_string()]);
+        assert_eq!(apply_pattern("id 42", Some(r"\d+")), "42");
+        assert_eq!(apply_pattern("id 42", Some("(unclosed")), "");
     }
 }
