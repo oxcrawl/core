@@ -25,6 +25,23 @@ def render(task, images):
         if containers[name].get("entryPoint") != [f"/{name}-server"]:
             raise ValueError(f"Unexpected {name} entrypoint")
         containers[name]["image"] = image
+    pd_health = (
+        "exec 3<>/dev/tcp/127.0.0.1/2379; "
+        "printf 'GET /health HTTP/1.0\\r\\nHost: localhost\\r\\n\\r\\n' >&3; "
+        "grep -Eq '"health"[[:space:]]*:[[:space:]]*true' <&3"
+    )
+    containers["pd"]["healthCheck"] = {
+        "command": ["CMD", "bash", "-ec", pd_health],
+        "interval": 5,
+        "timeout": 3,
+        "retries": 3,
+        "startPeriod": 30,
+    }
+    dependencies = containers["tikv"].get("dependsOn", [])
+    pd_dependency = {"containerName": "pd", "condition": "HEALTHY"}
+    containers["tikv"]["dependsOn"] = [
+        dependency for dependency in dependencies if dependency["containerName"] != "pd"
+    ] + [pd_dependency]
     return {key: value for key, value in task.items() if key not in DESCRIBE_ONLY}
 
 
