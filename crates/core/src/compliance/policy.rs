@@ -1,4 +1,4 @@
-//! Access decisions and content-use restrictions shared by every network lane.
+//! Site approval, network leases, and content-use decisions.
 use crate::{CrawlError, CrawlResult, CrawlerRunConfig, FetchMode, Pipeline};
 use async_trait::async_trait;
 use crawl4rs_async::sync::OwnedMutexGuard;
@@ -11,8 +11,6 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use url::Url;
-
-mod tdm_document;
 
 pub(crate) const APPROVED_JSON_BODY_LIMIT: usize = 1024 * 1024;
 
@@ -88,9 +86,9 @@ impl ContentPurpose {
         crate::run_cpu(move || {
             if format != "HTML" {
                 let reserved = if format == "PDF" {
-                    tdm_document::pdf_reserved(&page.body)
+                    super::tdm_document::pdf_reserved(&page.body)
                 } else {
-                    tdm_document::epub_reserved(&page.body)
+                    super::tdm_document::epub_reserved(&page.body)
                 }
                 .map_err(|()| {
                     CrawlError::PolicyDenied(format!("cannot verify {format} TDM metadata"))

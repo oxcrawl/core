@@ -8,7 +8,7 @@ use std::{borrow::Cow, io::Read};
 const XML_LIMIT: usize = 256 * 1024;
 const XML_DEPTH: usize = 128;
 
-pub(super) fn pdf_reserved(bytes: &[u8]) -> Result<bool, ()> {
+pub(in crate::compliance) fn pdf_reserved(bytes: &[u8]) -> Result<bool, ()> {
     let document = lopdf::Document::load_mem_with_options(
         bytes,
         lopdf::LoadOptions {
@@ -41,7 +41,7 @@ pub(super) fn pdf_reserved(bytes: &[u8]) -> Result<bool, ()> {
     xmp_reserved(&bytes)
 }
 
-pub(super) fn epub_reserved(bytes: &[u8]) -> Result<bool, ()> {
+pub(in crate::compliance) fn epub_reserved(bytes: &[u8]) -> Result<bool, ()> {
     let mut archive = crate::content::checked_archive(bytes).map_err(|_| ())?;
     let container = read_metadata(archive.by_name("META-INF/container.xml").map_err(|_| ())?)?;
     let container = xml_text(&container)?;
