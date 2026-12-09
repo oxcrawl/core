@@ -1685,11 +1685,12 @@ enum ResourcePriority {
     Normal,
     High,
     Urgent,
+    VeryHigh,
 }
 
 struct ResourceGate {
     permit: Semaphore,
-    waiting: [AtomicUsize; 3],
+    waiting: [AtomicUsize; ResourcePriority::VeryHigh as usize + 1],
     changed: Notify,
 }
 
@@ -2716,7 +2717,7 @@ fn content_resource_priority(
     initial_priority: Option<&str>,
 ) -> ResourcePriority {
     match initial_priority {
-        Some("VeryHigh") => ResourcePriority::Urgent,
+        Some("VeryHigh") => ResourcePriority::VeryHigh,
         Some("Low" | "VeryLow") => ResourcePriority::Normal,
         _ if matches!(kind, Some("XHR" | "Fetch")) => ResourcePriority::Urgent,
         Some("High") => ResourcePriority::High,
