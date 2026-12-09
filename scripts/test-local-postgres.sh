@@ -14,15 +14,15 @@ if [[ ${1:-} == --ci ]]; then
     exit 2
   fi
   set -- python3 "$script_dir/run-selected-rust-tests.py" -p crawl4rs-server --lib --exact \
-    service::tests::frontier_shutdown_joins_finished_and_cancelled_deliveries \
-    service::tests::page_read_requires_full_markdown_and_can_omit_html_objects \
-    service::tests::queued_publication_waits_for_all_bodies_and_can_retry \
-    service::tests::result_reads_are_scoped_to_the_active_source_policy \
-    service::tests::queued_policy_binding_is_checked_before_operation_execution \
-    service::tests::synchronous_result_read_recovers_from_a_temporary_missing_body \
-    service::tests::synchronous_result_timeout_keeps_the_id_for_a_later_committed_page \
-    service::tests::trial_relay_is_single_delivery_and_removes_disconnected_waiters \
-    service::tests::trial_wake_requires_fetch_role_and_keeps_a_notify_permit \
+    service::crawl::tests::frontier_shutdown_joins_finished_and_cancelled_deliveries \
+    service::crawl::tests::page_read_requires_full_markdown_and_can_omit_html_objects \
+    service::crawl::tests::queued_publication_waits_for_all_bodies_and_can_retry \
+    service::crawl::tests::result_reads_are_scoped_to_the_active_source_policy \
+    service::crawl::tests::queued_policy_binding_is_checked_before_operation_execution \
+    service::crawl::tests::synchronous_result_read_recovers_from_a_temporary_missing_body \
+    service::crawl::tests::synchronous_result_timeout_keeps_the_id_for_a_later_committed_page \
+    service::crawl::tests::trial_relay_is_single_delivery_and_removes_disconnected_waiters \
+    service::crawl::tests::trial_wake_requires_fetch_role_and_keeps_a_notify_permit \
     tests::failed_claim_stops_pulling_until_a_bounded_retry_succeeds \
     tests::pending_pull_keeps_heartbeat_and_claim_refresh_running \
     tests::shutdown_collects_an_in_flight_pull_before_releasing_claims \
