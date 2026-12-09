@@ -3,7 +3,7 @@
 //! HTML tokenization stays scalar. These routines only find special bytes and
 //! run wide arithmetic. Each routine has a scalar twin so tests can prove they match.
 //!
-//! The scans live in [`scan`]. This module only declares the pieces and re-exports them.
+//! The scans live in `scan`. This module only declares the pieces and re-exports them.
 
 mod arch;
 mod scan;
