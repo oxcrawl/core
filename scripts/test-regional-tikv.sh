@@ -17,6 +17,9 @@ if [[ $# == 0 || ${1:-} == --state-only ]]; then
   # from the integration tests that also exercise unregistered clusters.
   bash "$0" "${selected_tests[@]}" -p crawl4rs-control --test tikv_live \
     --ignored --test-threads 1 --skip "$direct_admission"
+  bash "$0" env OXCRAWL_TIKV_SHARD_PAGE_USAGE=1 \
+    "${selected_tests[@]}" -p crawl4rs-control --test tikv_live --ignored --exact \
+    atomic_admission_and_publication_survive_replica_replacement
   bash "$0" "${selected_tests[@]}" -p crawl4rs-control --test tikv_live --ignored --exact "$direct_admission"
   bash "$0" env OXCRAWL_CLUSTER_REGION=ap-northeast-1 OXCRAWL_PARTITIONS=256 \
     "${selected_tests[@]}" -p crawl4rs-server --test regional_admission --ignored
@@ -81,6 +84,13 @@ source "$script_dir/fixtures/container.sh"
 fixture_init TiKV
 # Keep this disposable fixture independent of the runner's free disk space.
 printf '[storage]\nreserve-space = "0MB"\n' > "$fixture_dir/tikv.toml"
+if [[ -n ${CORE_TEST_TIKV_BLOCK_CACHE:-} ]]; then
+  [[ $CORE_TEST_TIKV_BLOCK_CACHE =~ ^[1-9][0-9]*MiB$ ]] || {
+    echo "CORE_TEST_TIKV_BLOCK_CACHE must be a positive MiB value" >&2
+    exit 2
+  }
+  printf '\n[storage.block-cache]\ncapacity = "%s"\n' "$CORE_TEST_TIKV_BLOCK_CACHE" >> "$fixture_dir/tikv.toml"
+fi
 read -r -a ports < <(python3 - "$((2 * (pd_members + replicas)))" <<'PYTHON'
 import socket
 import sys
@@ -121,7 +131,7 @@ for (( index = 0; index < replicas; index++ )); do
   kv_port=${ports[offset]}
   status_port=${ports[offset + 1]}
   # TiKV checks this limit at startup independently of the test container memory.
-  fixture_start "tikv-$index" --network host --memory 1536m --ulimit nofile=262144:262144 \
+  fixture_start "tikv-$index" --network host --memory "${CORE_TEST_TIKV_MEMORY:-1536m}" --ulimit nofile=262144:262144 \
     "${storage[@]}" -v "$fixture_dir/tikv.toml:/fixture-config.toml:ro,z" \
     "${CORE_TEST_TIKV_IMAGE:-docker.io/pingcap/tikv@sha256:cdb681d570c490424d69ecc1ecda6865999f2b86ae3b2d2cb070989bf4d2701d}" \
     --data-dir=/fixture --config=/fixture-config.toml \

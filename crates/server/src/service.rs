@@ -874,24 +874,9 @@ impl CrawlService {
             let items = self.seed_items(&id, tenant, &urls, lane_of(&cfg), 0);
             return self.execute_direct_page(&header, &items[0]).await;
         }
-        #[cfg(not(test))]
-        {
-            let items = self.seed_items(&id, tenant, &urls, lane_of(&cfg), 0);
-            let wake = trial.is_some() && !self.approved_source_mode() && items.len() == 1;
-            let registration = spec
-                .as_ref()
-                .filter(|spec| spec.trial_early_result)
-                .and_then(|_| self.trial.results.reserve(&id));
-            let outcome = self.admit_items(&header, page_limit, &items, wake).await;
-            if let (Some(registration), Ok(AdmitOutcome::Created { .. })) = (registration, &outcome)
-            {
-                registration.retain_until_wait();
-            }
-            outcome
-        }
-
+        // Direct-offer fixtures exercise the same atomic admission as production.
         #[cfg(test)]
-        {
+        if !self.direct_offers_enabled() {
             self.jobs.insert(&header).await.map_err(admission)?;
             let after_insert = |error: ControlError| {
                 RequestFailure::for_crawl(FailureCode::Admission, error.to_string(), &id)
@@ -939,11 +924,23 @@ impl CrawlService {
                     service.run_local(crawl_id, tenant, urls, cfg).await;
                 });
             }
-            Ok(AdmitOutcome::Created { crawl_id: id })
+            return Ok(AdmitOutcome::Created { crawl_id: id });
         }
+
+        let items = self.seed_items(&id, tenant, &urls, lane_of(&cfg), 0);
+        let wake = trial.is_some() && !self.approved_source_mode() && items.len() == 1;
+        let registration = spec
+            .as_ref()
+            .filter(|spec| spec.trial_early_result)
+            .and_then(|_| self.trial.results.reserve(&id));
+        let outcome = self.admit_items(&header, page_limit, &items, wake).await;
+        if let (Some(registration), Ok(AdmitOutcome::Created { .. })) = (registration, &outcome)
+        {
+            registration.retain_until_wait();
+        }
+        outcome
     }
 
-    #[cfg(not(test))]
     async fn admit_items(
         &self,
         header: &CrawlHeader,
