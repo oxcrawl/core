@@ -444,10 +444,12 @@ pub fn html_redirect_location(status: u16, body: &[u8], base: &str) -> Option<St
     if !(200..300).contains(&status) {
         return None;
     }
-    let cleaned = strip_embedded(body);
-    if visible_text(&cleaned).trim().chars().count() > 160 {
+    // A normal article passes 160 visible characters immediately. Stop there
+    // instead of copying the whole document to count them.
+    if visible_trimmed_exceeds(body, 160) {
         return None;
     }
+    let cleaned = strip_embedded(body);
     if let Some(next) = meta_refresh_url(&cleaned, base) {
         return Some(next);
     }
@@ -969,6 +971,67 @@ fn has_content_tag(html: &[u8]) -> bool {
         rest = &rest[pos + 1..];
     }
     false
+}
+
+/// True when visible text, after dropping script and style, trims to more
+/// than `limit` characters. Counting stops at `limit + 1`.
+fn visible_trimmed_exceeds(html: &[u8], limit: usize) -> bool {
+    let mut count = 0usize;
+    let mut pending_ws = 0usize;
+    let mut started = false;
+    let mut bump = |byte: u8| -> bool {
+        if char::from(byte).is_whitespace() {
+            if started {
+                pending_ws += 1;
+            }
+        } else {
+            count += pending_ws + 1;
+            pending_ws = 0;
+            started = true;
+            if count > limit {
+                return true;
+            }
+        }
+        false
+    };
+    let mut i = 0;
+    while i < html.len() {
+        let Some(rel) = memchr::memchr(b'<', &html[i..]) else {
+            for &byte in &html[i..] {
+                if bump(byte) {
+                    return true;
+                }
+            }
+            break;
+        };
+        let at = i + rel;
+        for &byte in &html[i..at] {
+            if bump(byte) {
+                return true;
+            }
+        }
+        if starts_ci(&html[at..], b"<script") {
+            i = skip_until(&html[at..], b"</script>")
+                .map(|n| at + n)
+                .unwrap_or(html.len());
+            continue;
+        }
+        if starts_ci(&html[at..], b"<style") {
+            i = skip_until(&html[at..], b"</style>")
+                .map(|n| at + n)
+                .unwrap_or(html.len());
+            continue;
+        }
+        if let Some(end) = memchr::memchr(b'>', &html[at + 1..]) {
+            i = at + end + 2;
+            continue;
+        }
+        if bump(b'<') {
+            return true;
+        }
+        i = at + 1;
+    }
+    count > limit
 }
 
 fn visible_text(html: &[u8]) -> String {
@@ -1575,7 +1638,8 @@ pub struct BodyPrefix {
 #[cfg(test)]
 mod tests {
     use super::{
-        find_ci, has_content_tag, remove_ci, strip_block_phrases, strip_embedded, visible_text,
+        find_ci, has_content_tag, html_redirect_location, remove_ci, strip_block_phrases,
+        strip_embedded, visible_text, visible_trimmed_exceeds,
     };
 
     fn find_ci_scalar(hay: &[u8], needle: &[u8]) -> Option<usize> {
@@ -1628,6 +1692,43 @@ mod tests {
         assert_eq!(
             strip_block_phrases("article text".into(), &["Just a moment"]),
             "article text"
+        );
+        let samples: &[&[u8]] = &[
+            b"  hello <b>there</b> ",
+            b"<script>SECRET SECRET</script><p>ok</p>",
+            b"<style>body{}</style>x",
+            b"no tag",
+            &[0xff, b' ', b'z'],
+            b"<div",
+            b"<\n>",
+        ];
+        for sample in samples {
+            let old = visible_text(&strip_embedded(sample)).trim().chars().count();
+            assert_eq!(
+                visible_trimmed_exceeds(sample, old),
+                false,
+                "{}",
+                String::from_utf8_lossy(sample)
+            );
+            if old > 0 {
+                assert!(visible_trimmed_exceeds(sample, old - 1));
+            }
+        }
+        let mut boundary = Vec::new();
+        boundary.extend(std::iter::repeat(b'a').take(150));
+        boundary.extend(br#"<a href="https://example.com/next">Click here</a>"#);
+        assert_eq!(
+            html_redirect_location(200, &boundary, "https://example.com/").as_deref(),
+            Some("https://example.com/next")
+        );
+        boundary.splice(150..150, std::iter::once(b'a'));
+        assert!(html_redirect_location(200, &boundary, "https://example.com/").is_none());
+        let mut script = b"<script>".to_vec();
+        script.extend(std::iter::repeat(b'x').take(50_000));
+        script.extend(br#"</script><a href="https://example.com/next">Click here</a>"#);
+        assert_eq!(
+            html_redirect_location(200, &script, "https://example.com/").as_deref(),
+            Some("https://example.com/next")
         );
 
         let needles: &[&[u8]] = &[
@@ -1693,6 +1794,17 @@ mod tests {
                 std::hint::black_box(text);
             }
             eprintln!("article text {:?}", started.elapsed());
+            let started = std::time::Instant::now();
+            for _ in 0..8 {
+                let cleaned = strip_embedded(&wide);
+                std::hint::black_box(visible_text(&cleaned).trim().chars().count() > 160);
+            }
+            let full = started.elapsed();
+            let started = std::time::Instant::now();
+            for _ in 0..8 {
+                std::hint::black_box(visible_trimmed_exceeds(&wide, 160));
+            }
+            eprintln!("redirect guard full {full:?} early {:?}", started.elapsed());
         }
     }
 }
