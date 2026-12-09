@@ -1,0 +1,117 @@
+name: Verify native bundle
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - .github/workflows/verify-native-bundle.yml
+      - .gitea/workflows/verify-native-bundle.yml
+      - .dockerignore
+      - Dockerfile
+      - Dockerfile.browser
+      - Cargo.lock
+      - Cargo.toml
+      - crates/**
+      - third_party/**
+      - LICENSE
+      - THIRD_PARTY_NOTICES.md
+      - NATIVE_CRYPTO_LICENSES.txt
+      - SUPPLEMENTAL_DEPENDENCY_LICENSES.txt
+      - rust-toolchain.toml
+      - docs/native-source.md
+      - scripts/build-native-from-source.sh
+      - scripts/package-native-source.sh
+      - scripts/native-bundle.py
+      - scripts/check-native-abi.py
+      - scripts/check-production-deps.py
+      - scripts/crawl4ai_biglocal.py
+      - scripts/install-sccache.sh
+      - scripts/io-contract.json
+      - scripts/install-ubuntu-toolchain.sh
+      - scripts/install-ubuntu-chromium.sh
+      - scripts/list-ubuntu-packages.sh
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  verify:
+    name: Rebuild Worker and verify runtime images
+    runs-on: core-linux-x64
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Package the pinned source
+        run: |
+          rustup show
+          bash scripts/package-native-source.sh "$GITHUB_SHA" "$RUNNER_TEMP/core-source.tar.gz"
+
+      - name: Prepare the Ubuntu 26.04 toolchain
+        run: podman build --platform linux/amd64 --target toolchain -t core-native-toolchain .
+
+      - name: Build offline and verify the resulting bundle
+        env:
+          CORE_TEST_CONTAINER_RUNTIME: podman
+        run: |
+          bash scripts/build-native-from-source.sh \
+            "$RUNNER_TEMP/core-source.tar.gz" "$RUNNER_TEMP/core-native" core-native-toolchain
+          cmp Cargo.lock "$RUNNER_TEMP/core-native/Cargo.lock"
+          python3 scripts/native-bundle.py verify "$RUNNER_TEMP/core-native" "$GITHUB_SHA"
+
+      - name: Verify the Worker and Browser images
+        shell: bash
+        run: |
+          binary="$RUNNER_TEMP/core-native/oxcrawl-worker"
+          build_input="$RUNNER_TEMP/core-image-input"
+          install -Dm755 "$binary" "$build_input/out/oxcrawl-worker"
+          expected_digest=$(sha256sum "$binary" | cut -d' ' -f1)
+          inventory=/usr/share/doc/oxcrawl-worker/ubuntu-packages.tsv
+
+          verify_image() {
+            local dockerfile=$1 image=$2 actual_digest
+            docker buildx build --platform linux/amd64 --load \
+              --build-context "core-native-binary=$build_input" \
+              --build-arg WORKER_BUILD_IMAGE=core-native-binary \
+              -f "$dockerfile" -t "$image" .
+            actual_digest=$(docker run --rm --network none --entrypoint sha256sum \
+              "$image" /usr/local/bin/oxcrawl-worker | cut -d' ' -f1)
+            if [[ "$actual_digest" != "$expected_digest" ]]; then
+              printf '%s: expected Worker checksum %s, got %s\n' \
+                "$image" "$expected_digest" "$actual_digest" >&2
+              return 1
+            fi
+            docker run --rm --network none --entrypoint /usr/local/bin/oxcrawl-worker \
+              "$image" --help >/dev/null
+            docker run --rm --network none --entrypoint cat "$image" "$inventory" \
+              > "$RUNNER_TEMP/$image.inventory.tsv"
+            docker run --rm -i --network none --entrypoint /bin/sh "$image" -s \
+              < scripts/list-ubuntu-packages.sh > "$RUNNER_TEMP/$image.installed.tsv"
+            cmp "$RUNNER_TEMP/$image.inventory.tsv" "$RUNNER_TEMP/$image.installed.tsv"
+          }
+
+          verify_image Dockerfile core-worker-check
+          verify_image Dockerfile.browser core-browser-check
+          docker run --rm --network none --entrypoint /usr/local/bin/chromium \
+            core-browser-check --version
+      - name: Export the verified native release candidate
+        if: github.event_name == 'pull_request' && github.head_ref == 'codex/ubuntu-26.04'
+        shell: bash
+        run: |
+          tar -C "$RUNNER_TEMP/core-native" -czf "$RUNNER_TEMP/ubuntu-core-native.tar.gz" .
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: github.event_name == 'pull_request' && github.head_ref == 'codex/ubuntu-26.04'
+        with:
+          name: ubuntu-core-native
+          path: ${{ runner.temp }}/ubuntu-core-native.tar.gz
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 3

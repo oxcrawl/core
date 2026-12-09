@@ -1,0 +1,309 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  # Each main update has its own before SHA and must retain its check.
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_PROFILE_TEST_DEBUG: line-tables-only
+
+jobs:
+  ubuntu-baseline:
+    name: Ubuntu 26.04 baseline
+    runs-on: core-linux-x64
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: bash scripts/check-ubuntu-baseline.sh
+      - run: python3 scripts/check-ubuntu-images.py
+  ubuntu-data:
+    name: Ubuntu PD and TiKV
+    runs-on: core-linux-x64
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: bash scripts/check-ubuntu-baseline.sh
+      - name: Verify regional state and worker admission on Ubuntu PD and TiKV
+        env:
+          CORE_TEST_CONTAINER_RUNTIME: docker
+          CORE_TEST_PD_IMAGE: localhost/oxcrawl-pd:ubuntu26.04
+          CORE_TEST_TIKV_IMAGE: localhost/oxcrawl-tikv:ubuntu26.04
+        run: |
+          set -euo pipefail
+          for component in pd tikv; do
+            image="localhost/oxcrawl-$component:ubuntu26.04"
+            docker build -f "deploy/tikv/Dockerfile.$component" -t "$image" deploy/tikv
+            docker run --rm --network none --entrypoint sh "$image" -ec '. /etc/os-release; test "$ID:$VERSION_ID" = ubuntu:26.04'
+            docker run --rm --network none "$image" --version
+          done
+          bash scripts/test-regional-tikv.sh --state-only
+      - name: Export deployment candidate
+        shell: bash
+        if: github.event_name == 'pull_request' && github.head_ref == 'codex/ubuntu-26.04'
+        run: docker save localhost/oxcrawl-pd:ubuntu26.04 localhost/oxcrawl-tikv:ubuntu26.04 | gzip -1 > "$RUNNER_TEMP/ubuntu-candidate.tar.gz"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: github.event_name == 'pull_request' && github.head_ref == 'codex/ubuntu-26.04'
+        with:
+          name: ubuntu-pd-tikv-images
+          path: ${{ runner.temp }}/ubuntu-candidate.tar.gz
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 3
+
+  rust-quality:
+    name: Rust quality
+    runs-on: core-linux-x64
+    timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          # A push can contain multiple commits. Its previous main tip may be
+          # older than HEAD's immediate parent.
+          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 0 }}
+          persist-credentials: false
+      - name: Activate the pinned Rust toolchain
+        run: rustup show
+      - name: Run the contributor checks
+        env:
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          baseline=HEAD^1
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            if [[ ! "$PUSH_BEFORE" =~ ^[0-9a-f]{40}$ ]]; then
+              echo 'Push event did not provide a valid previous commit.' >&2
+              exit 1
+            fi
+            baseline=$PUSH_BEFORE
+            if [[ "$baseline" == 0000000000000000000000000000000000000000 ]]; then
+              baseline=HEAD
+            fi
+          fi
+          bash scripts/check-core.sh "$baseline"
+      - name: Check the minimum supported Rust version
+        run: |
+          set -euo pipefail
+          minimum=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["rust-version"])')
+          if [[ $minimum =~ ^[0-9]+\.[0-9]+$ ]]; then
+            minimum+=.0
+          fi
+          rustup toolchain install "$minimum" --profile minimal --no-self-update
+          CARGO_TARGET_DIR="$RUNNER_TEMP/core-msrv-target" \
+            cargo "+$minimum" check --locked --workspace --all-targets --all-features
+      - name: Check rollout shutdown configuration
+        if: github.event.repository.private == true
+        run: |
+          python3 .github/scripts/test-rollout-optimization.py
+          python3 .github/scripts/test-independent-rollout.py
+          python3 deploy/aws/fast-release/test_fast_release.py
+          python3 deploy/aws/independent/test_topology.py
+          python3 deploy/aws/independent/test_web_assets.py
+          python3 -m unittest discover -s deploy/aws/security -p 'test_*.py'
+      - name: Inventory production Cargo license declarations
+        run: python3 scripts/check-production-deps.py --license-inventory > "$RUNNER_TEMP/production-licenses.json"
+      - name: Attach Cargo license declarations
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: production-rust-licenses
+          path: ${{ runner.temp }}/production-licenses.json
+          if-no-files-found: error
+          retention-days: 7
+      - name: Inventory workspace Cargo license declarations
+        run: |
+          python3 scripts/check-production-deps.py --workspace-license-inventory > "$RUNNER_TEMP/workspace-licenses.json"
+      - name: Attach workspace Cargo license declarations
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: workspace-rust-licenses
+          path: ${{ runner.temp }}/workspace-licenses.json
+          if-no-files-found: error
+          retention-days: 7
+      - name: Test PostgreSQL transactions, worker shutdown, and result reads
+        env:
+          CORE_TEST_CONTAINER_RUNTIME: docker
+        run: bash scripts/test-local-postgres.sh --ci
+      - name: Verify robots policies are shared across workers
+        env:
+          CORE_TEST_CONTAINER_RUNTIME: docker
+        run: bash scripts/test-robots-redis.sh
+      - name: Verify quality benchmark accounting
+        run: python3 -m unittest discover -s crates/bench/quality -p 'test_*.py'
+
+  ci:
+    name: ci
+    needs: rust-quality
+    # The shared runner pool provides real rings, local databases and syscall tracing.
+    if: github.event.repository.private == true && (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: core-linux-x64
+    timeout-minutes: 90
+    env:
+      # Keep the release comparison build fast on the runtime runner.
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      RUSTFLAGS: -C link-arg=-fuse-ld=mold
+      CRAWL4AI_NO_CLOUD_NOTICE: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Use the local toolchain and caches
+        run: |
+          set -euo pipefail
+          bash scripts/check-core-runner.sh
+          command -v gcc >/dev/null
+          command -v cmake >/dev/null
+          command -v ccache >/dev/null
+          command -v mold >/dev/null
+          if ! command -v sccache >/dev/null 2>&1; then
+            sccache_bin="$(find "$RUNNER_TOOL_CACHE/sccache" -type f -name sccache -perm -111 | head -1)"
+            test -n "$sccache_bin"
+            echo "$(dirname "$sccache_bin")" >> "$GITHUB_PATH"
+          fi
+          echo "CARGO_HOME=${HOME}/.cargo" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_DIR=${RUNNER_TOOL_CACHE}/ci-cache/cargo-target" >> "$GITHUB_ENV"
+          echo "SCCACHE_DIR=${RUNNER_TOOL_CACHE}/ci-cache/sccache" >> "$GITHUB_ENV"
+          echo "SCCACHE_CACHE_SIZE=10G" >> "$GITHUB_ENV"
+          echo "CCACHE_DIR=${RUNNER_TOOL_CACHE}/ci-cache/ccache" >> "$GITHUB_ENV"
+          echo "CCACHE_MAXSIZE=500M" >> "$GITHUB_ENV"
+          echo "CCACHE_COMPRESS=true" >> "$GITHUB_ENV"
+          echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
+          echo "CC=ccache gcc" >> "$GITHUB_ENV"
+          echo "CXX=ccache g++" >> "$GITHUB_ENV"
+          echo "CMAKE_C_COMPILER_LAUNCHER=ccache" >> "$GITHUB_ENV"
+          echo "CMAKE_CXX_COMPILER_LAUNCHER=ccache" >> "$GITHUB_ENV"
+          echo "CRAWL4AI_PYTHON_BIN=$(command -v python3.14)" >> "$GITHUB_ENV"
+      - name: Fetch locked dependencies missing from the local cache
+        run: |
+          cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')"
+      - name: Build the workspace
+        run: cargo build --workspace --locked --all-targets
+      - name: Run unit tests
+        run: bash scripts/test-local-postgres.sh cargo test --workspace --locked --lib --bins
+      - name: Verify regional contract and stale-delivery fencing on isolated TiKV
+        run: bash scripts/test-regional-tikv.sh
+      - name: Trace io_uring memory sampling syscalls
+        run: bash scripts/trace-memory-io.sh
+      - name: Trace io_uring DNS payload syscalls
+        run: bash scripts/trace-dns-io.sh
+      - name: Trace io_uring fetch payload syscalls
+        run: bash scripts/trace-fetch-io.sh
+      - name: Trace worker HTTP ingress payload syscalls
+        run: bash scripts/trace-worker-ingress-io.sh
+      - name: Trace isolated signer ingress payload syscalls
+        run: bash scripts/trace-signing-io.sh
+      - name: Run integration tests
+        run: cargo test --workspace --locked --test '*'
+      - name: Verify Chromium rendering and request policy on loopback
+        timeout-minutes: 10
+        env:
+          OXCRAWL_ROBOTS_REDIS_URL: ""
+        run: |
+          cargo test --locked -p crawl4rs \
+            --test http_crawl --test compliance --test child_frame --test rendered_text \
+            -- --ignored --skip crawl_latency_fixtures --test-threads=1
+      - name: Verify signed HTTP and Chromium requests at a local TLS origin
+        run: |
+          python3 scripts/run-selected-rust-tests.py -p crawl4rs --lib --ignored --exact \
+            signed_wire_tests::worker_web_bot_auth_on_robots_documents_redirects_and_browser_resources
+      - name: Verify crawls against public HTTPS endpoints
+        run: cargo test --locked -p crawl4rs --test https_live -- --ignored --skip authorized_9to5linux_feed_over_https
+      - name: Build the compare binaries
+        run: cargo build -p crawl4rs-bench --release --locked --bin crawl4rs-compare --bin crawl4rs-site
+      - name: Use the cached crawl4ai environment
+        run: |
+          set -euo pipefail
+          venv="${RUNNER_TOOL_CACHE}/ci-cache/c4ai-venv"
+          requirements_hash="$(sha256sum scripts/requirements-compare.txt | cut -d ' ' -f 1)"
+          if [ -x "$venv/bin/python" ] \
+            && [ "$(cat "$venv/requirements.sha256" 2>/dev/null || true)" = "$requirements_hash" ] \
+            && "$venv/bin/python" -c 'import crawl4ai' >/dev/null 2>&1; then
+            exit 0
+          fi
+          py="$(readlink -f "$CRAWL4AI_PYTHON_BIN")"
+          "$py" -m venv "$venv"
+          "$venv/bin/pip" install --cache-dir "${RUNNER_TOOL_CACHE}/ci-cache/pip" -r scripts/requirements-compare.txt
+          printf '%s\n' "$requirements_hash" > "$venv/requirements.sha256"
+      - name: Compare crawl4rs with crawl4ai
+        env:
+          CRAWL4AI_PYTHON: ${{ runner.tool_cache }}/ci-cache/c4ai-venv/bin/python
+        run: |
+          set -o pipefail
+          "$CARGO_TARGET_DIR/release/crawl4rs-compare" | tee "$RUNNER_TEMP/compare.txt"
+          {
+            echo '```'
+            cat "$RUNNER_TEMP/compare.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Compare full site blog.ffgan.com
+        env:
+          CRAWL4AI_PYTHON: ${{ runner.tool_cache }}/ci-cache/c4ai-venv/bin/python
+        run: |
+          set -o pipefail
+          set +e
+          "$CARGO_TARGET_DIR/release/crawl4rs-site" | tee "$RUNNER_TEMP/site.txt"
+          statuses=("${PIPESTATUS[@]}")
+          set -e
+          {
+            echo '```'
+            cat "$RUNNER_TEMP/site.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [[ "${statuses[1]}" != 0 ]]; then exit "${statuses[1]}"; fi
+          if [[ "${statuses[0]}" == 78 ]]; then
+            echo '::notice::Full-site comparison unavailable: publisher retention rules prohibit full-body comparison. This is not a benchmark pass.'
+            exit 0
+          fi
+          exit "${statuses[0]}"
+      - name: Show compiler cache stats
+        if: always()
+        run: |
+          sccache --show-stats
+          ccache --show-stats
+
+  regional-infrastructure:
+    name: regional infrastructure
+    if: github.event.repository.private == true
+    runs-on: core-linux-x64
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e
+        with:
+          terraform_version: 1.13.5
+          terraform_wrapper: false
+      - name: Validate regional service and routing plans with mocked AWS
+        run: |
+          export TF_PLUGIN_CACHE_DIR="$RUNNER_TEMP/terraform-provider-cache"
+          export TMPDIR="$RUNNER_TEMP/terraform-provider-temp"
+          mkdir -p "$TF_PLUGIN_CACHE_DIR" "$TMPDIR"
+          terraform -chdir=deploy/aws/regional init -backend=false -lockfile=readonly
+          terraform -chdir=deploy/aws/regional validate
+          terraform -chdir=deploy/aws/regional test
+          terraform -chdir=deploy/aws/global-routing init -backend=false -lockfile=readonly
+          terraform -chdir=deploy/aws/global-routing validate
+          terraform -chdir=deploy/aws/global-routing test
+          terraform -chdir=deploy/aws/peer-network init -backend=false -lockfile=readonly
+          terraform -chdir=deploy/aws/peer-network validate
+          terraform -chdir=deploy/aws/peer-network test
