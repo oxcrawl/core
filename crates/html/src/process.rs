@@ -460,7 +460,7 @@ fn walk<'a>(
     let mut links = LinkSet::default();
     let mut media = MediaSet::default();
     let mut tables = Vec::new();
-    let mut skip: Vec<String> = Vec::new();
+    let mut skip: Vec<&str> = Vec::new();
     let mut current_link: Option<String> = None;
     let mut link_text = String::new();
     let mut link_title = String::new();
@@ -482,15 +482,17 @@ fn walk<'a>(
                 attrs,
                 self_closing,
             } => {
-                let lname = name.to_ascii_lowercase();
+                // html5ever already lowercases HTML tag names. Borrow the name
+                // instead of allocating a lowercased copy for every tag.
+                let lname = *name;
                 if !skip.is_empty() {
-                    if !*self_closing && !is_void(&lname) {
+                    if !*self_closing && !is_void(lname) {
                         skip.push(lname);
                     }
                     continue;
                 }
-                if drop_element(&lname, attrs, cfg) {
-                    if !*self_closing && !is_void(&lname) {
+                if drop_element(lname, attrs, cfg) {
+                    if !*self_closing && !is_void(lname) {
                         skip.push(lname);
                     }
                     continue;
@@ -519,7 +521,7 @@ fn walk<'a>(
                         }
                     }
                 }
-                if matches!(lname.as_str(), "img" | "video" | "audio") {
+                if matches!(lname, "img" | "video" | "audio") {
                     let alt = attr(attrs, "alt").unwrap_or("");
                     if let Some(src) = attr(attrs, "src")
                         .filter(|src| lname != "img" || !loading_image(src, alt))
@@ -549,7 +551,7 @@ fn walk<'a>(
                             srcset,
                             score,
                         };
-                        match lname.as_str() {
+                        match lname {
                             "img" => media.images.push(item),
                             "video" => media.videos.push(item),
                             "audio" => media.audios.push(item),
@@ -576,7 +578,7 @@ fn walk<'a>(
                 });
             }
             Tok::End { name } => {
-                let lname = name.to_ascii_lowercase();
+                let lname = *name;
                 if !skip.is_empty() {
                     // Unclosed children inside a skipped region must not keep
                     // the rest of the page hidden. `</nav>` closes the nav
@@ -706,7 +708,13 @@ fn social_or_blocked(host: Option<&str>, cfg: &CrawlerRunConfig) -> bool {
 }
 
 fn host_matches(host: &str, domain: &str) -> bool {
-    host.eq_ignore_ascii_case(domain) || host.to_ascii_lowercase().ends_with(&format!(".{domain}"))
+    if host.eq_ignore_ascii_case(domain) {
+        return true;
+    }
+    let Some(suffix) = host.get(host.len().saturating_sub(domain.len().saturating_add(1))..) else {
+        return false;
+    };
+    suffix.as_bytes().first() == Some(&b'.') && suffix[1..].eq_ignore_ascii_case(domain)
 }
 
 const SOCIAL_HOSTS: &[&str] = &[
@@ -800,7 +808,7 @@ pub(crate) fn is_infrastructure_url(url: &str) -> bool {
         return false;
     };
     let path = parsed.path();
-    path.eq_ignore_ascii_case("/cdn-cgi") || path.to_ascii_lowercase().starts_with("/cdn-cgi/")
+    path.eq_ignore_ascii_case("/cdn-cgi") || has_ascii_prefix(path, "/cdn-cgi/")
 }
 
 fn collapse_ws(text: &str) -> String {
@@ -815,15 +823,14 @@ fn image_score(src: &str, alt: &str, desc: &str) -> i32 {
     if !desc.is_empty() {
         score += 2;
     }
-    let lower = src.to_ascii_lowercase();
-    if lower.contains("pixel")
-        || lower.contains("1x1")
-        || lower.contains("spacer")
-        || lower.contains("sprite")
+    if contains_ascii_ci(src, "pixel")
+        || contains_ascii_ci(src, "1x1")
+        || contains_ascii_ci(src, "spacer")
+        || contains_ascii_ci(src, "sprite")
     {
         score -= 2;
     }
-    if lower.contains("icon") || lower.contains("logo") {
+    if contains_ascii_ci(src, "icon") || contains_ascii_ci(src, "logo") {
         score -= 1;
     }
     score
@@ -861,7 +868,7 @@ fn serialize<'a, 'source: 'a>(
                 out.push('<');
                 out.push_str(name);
                 for (k, v) in attrs {
-                    if k.to_ascii_lowercase().starts_with("on") {
+                    if has_ascii_prefix(k, "on") {
                         continue;
                     }
                     if matches!(*k, "href" | "src" | "action" | "formaction")
@@ -871,13 +878,13 @@ fn serialize<'a, 'source: 'a>(
                     {
                         continue;
                     }
-                    if !keep_data && k.to_ascii_lowercase().starts_with("data-") {
+                    if !keep_data && has_ascii_prefix(k, "data-") {
                         continue;
                     }
                     out.push(' ');
                     out.push_str(k);
                     out.push_str("=\"");
-                    out.push_str(&escape_text(v).replace('"', "&quot;"));
+                    out.push_str(&escape_attr(v));
                     out.push('"');
                 }
                 if *self_closing {
@@ -1024,11 +1031,7 @@ fn duplicate_header_outlines(
 fn is_pagination(attrs: &[(&str, &str)]) -> bool {
     fn marked(value: &str) -> bool {
         value.split_whitespace().any(|token| {
-            let token = token.to_ascii_lowercase();
-            token == "pagination"
-                || token == "pager"
-                || token.contains("pagination")
-                || token.contains("pager")
+            contains_ascii_ci(token, "pagination") || contains_ascii_ci(token, "pager")
         })
     }
     attr(attrs, "class").is_some_and(marked)
@@ -1137,9 +1140,55 @@ pub(crate) fn unwrap_citation(text: &str) -> &str {
 }
 
 fn escape_text(text: &str) -> String {
-    text.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
+    escape_html(text, false)
+}
+
+fn escape_attr(text: &str) -> String {
+    escape_html(text, true)
+}
+
+fn escape_html(text: &str, quotes: bool) -> String {
+    let dirty = text
+        .bytes()
+        .any(|byte| matches!(byte, b'&' | b'<' | b'>') || (quotes && byte == b'"'));
+    if !dirty {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' if quotes => out.push_str("&quot;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn pre_formatting_tag(tag: &str) -> bool {
+    const TAGS: &[&str] = &[
+        "code", "span", "div", "br", "font", "mark", "small", "nobr", "wbr", "em", "strong", "b",
+        "i", "a", "p", "tt", "kbd", "samp", "var", "sub", "sup",
+    ];
+    TAGS.iter().any(|name| tag.eq_ignore_ascii_case(name))
+}
+
+fn has_ascii_prefix(value: &str, prefix: &str) -> bool {
+    let bytes = value.as_bytes();
+    let prefix = prefix.as_bytes();
+    bytes.len() >= prefix.len() && bytes[..prefix.len()].eq_ignore_ascii_case(prefix)
+}
+
+fn contains_ascii_ci(hay: &str, needle: &str) -> bool {
+    let hay = hay.as_bytes();
+    let needle = needle.as_bytes();
+    !needle.is_empty()
+        && hay.len() >= needle.len()
+        && hay
+            .windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle))
 }
 
 /// Borrow tokens directly from the HTML5 DOM, including its repaired structure.
@@ -1232,25 +1281,42 @@ fn capture_document_meta(
     base: &str,
     meta: &mut BTreeMap<String, String>,
 ) {
-    let selector = scraper::Selector::parse("meta[content]").unwrap();
-    for el in doc.select(&selector) {
+    use std::sync::LazyLock;
+    static META: LazyLock<scraper::Selector> =
+        LazyLock::new(|| scraper::Selector::parse("meta[content]").expect("static selector"));
+    static TITLE: LazyLock<scraper::Selector> =
+        LazyLock::new(|| scraper::Selector::parse("title").expect("static selector"));
+    static LANG: LazyLock<scraper::Selector> = LazyLock::new(|| {
+        scraper::Selector::parse("html[lang], body[lang]").expect("static selector")
+    });
+    static DIR: LazyLock<scraper::Selector> = LazyLock::new(|| {
+        scraper::Selector::parse("html[dir], body[dir]").expect("static selector")
+    });
+    static CANONICAL: LazyLock<scraper::Selector> = LazyLock::new(|| {
+        scraper::Selector::parse("link[rel~=canonical]").expect("static selector")
+    });
+    static HREFLANG: LazyLock<scraper::Selector> = LazyLock::new(|| {
+        scraper::Selector::parse("link[hreflang][href]").expect("static selector")
+    });
+    static JSON_LD: LazyLock<scraper::Selector> = LazyLock::new(|| {
+        scraper::Selector::parse("script[type='application/ld+json']").expect("static selector")
+    });
+    for el in doc.select(&META) {
         capture_meta(&el.value().attrs().collect::<Vec<_>>(), meta);
     }
-    let selector = scraper::Selector::parse("title").unwrap();
-    if let Some(title) = doc.select(&selector).next() {
+    if let Some(title) = doc.select(&TITLE).next() {
         meta.insert(
             "title".into(),
             collapse_ws(&title.text().collect::<String>()),
         );
     }
     for (selector, attribute, key) in [
-        ("html[lang], body[lang]", "lang", "lang"),
-        ("html[dir], body[dir]", "dir", "dir"),
-        ("link[rel~=canonical]", "href", "canonical"),
+        (&*LANG, "lang", "lang"),
+        (&*DIR, "dir", "dir"),
+        (&*CANONICAL, "href", "canonical"),
     ] {
-        let selector = scraper::Selector::parse(selector).expect("static selector");
         if let Some(value) = doc
-            .select(&selector)
+            .select(selector)
             .next()
             .and_then(|el| el.value().attr(attribute))
         {
@@ -1265,17 +1331,15 @@ fn capture_document_meta(
     if let Some(language) = page.header("content-language") {
         meta.insert("content-language".into(), language.into());
     }
-    let selector = scraper::Selector::parse("link[hreflang][href]").unwrap();
-    let alternates: Vec<_> = doc.select(&selector).filter_map(|el| Some(serde_json::json!({"lang":el.value().attr("hreflang")?,"href":absolute(base,el.value().attr("href")?)?}))).collect();
+    let alternates: Vec<_> = doc.select(&HREFLANG).filter_map(|el| Some(serde_json::json!({"lang":el.value().attr("hreflang")?,"href":absolute(base,el.value().attr("href")?)?}))).collect();
     if !alternates.is_empty() {
         meta.insert(
             "hreflang".into(),
             serde_json::to_string(&alternates).unwrap(),
         );
     }
-    let selector = scraper::Selector::parse("script[type='application/ld+json']").unwrap();
     let mut data = Vec::new();
-    for el in doc.select(&selector) {
+    for el in doc.select(&JSON_LD) {
         match serde_json::from_str::<serde_json::Value>(&el.text().collect::<String>()) {
             Ok(value) => data.push(value),
             Err(_) => {
@@ -1302,14 +1366,17 @@ fn collect_next_links(
         return;
     };
     page.set_fragment(None);
-    let selected =
-        scraper::Selector::parse("head link[rel~='next' i][href]").expect("static selector");
+    use std::sync::LazyLock;
+    static SELECTED: LazyLock<scraper::Selector> = LazyLock::new(|| {
+        scraper::Selector::parse("head link[rel~='next' i][href]").expect("static selector")
+    });
+    let selected = &*SELECTED;
     let excluded = cfg
         .excluded_selector
         .as_deref()
         .and_then(|selector| scraper::Selector::parse(selector).ok());
     let (mut internal_next, mut external_next) = (0, 0);
-    for el in doc.select(&selected).take(16) {
+    for el in doc.select(selected).take(16) {
         if excluded.as_ref().is_some_and(|selector| {
             selector.matches(&el)
                 || el
@@ -1410,32 +1477,7 @@ fn protect_pre_literals(html: String) -> String {
                         .split(|c: char| !c.is_ascii_alphanumeric())
                         .next()
                         .unwrap_or("");
-                    if !tag.is_empty()
-                        && !matches!(
-                            tag.to_ascii_lowercase().as_str(),
-                            "code"
-                                | "span"
-                                | "div"
-                                | "br"
-                                | "font"
-                                | "mark"
-                                | "small"
-                                | "nobr"
-                                | "wbr"
-                                | "em"
-                                | "strong"
-                                | "b"
-                                | "i"
-                                | "a"
-                                | "p"
-                                | "tt"
-                                | "kbd"
-                                | "samp"
-                                | "var"
-                                | "sub"
-                                | "sup"
-                        )
-                    {
+                    if !tag.is_empty() && !pre_formatting_tag(tag) {
                         body.push_str("&lt;");
                     } else {
                         body.push('<');
@@ -1561,8 +1603,12 @@ fn enrich_media(
     cfg: &CrawlerRunConfig,
     media: &mut MediaSet,
 ) {
-    let selector =
-        scraper::Selector::parse("img, picture source, video source, audio source").unwrap();
+    use std::sync::LazyLock;
+    static MEDIA: LazyLock<scraper::Selector> = LazyLock::new(|| {
+        scraper::Selector::parse("img, picture source, video source, audio source")
+            .expect("static selector")
+    });
+    let selector = &*MEDIA;
     // Match the first existing item, including when the initial walk kept duplicates.
     let index = |items: &[MediaItem]| {
         let mut positions = std::collections::HashMap::new();
@@ -1574,7 +1620,7 @@ fn enrich_media(
     let mut images = index(&media.images);
     let mut videos = index(&media.videos);
     let mut audios = index(&media.audios);
-    for el in doc.select(&selector) {
+    for el in doc.select(selector) {
         if el
             .ancestors()
             .filter_map(scraper::ElementRef::wrap)
@@ -2048,6 +2094,68 @@ mod tests {
         let md = &processed.markdown.raw;
         assert!(md.contains("Penang"), "{md}");
         assert!(md.contains("Langkawi"), "{md}");
+    }
+
+    #[test]
+    fn uppercase_markup_still_drops_scripts_handlers_and_decoy_links() {
+        let page = page_of(
+            r#"<html><body><SCRIPT>secret()</SCRIPT><p>kept</p><a href="/CDN-CGI/trace" OnClick="bad()">decoy</a><a href="https://News.Facebook.com/story">social</a><img src="/Logo.PNG" alt="Logo"></body></html>"#,
+        );
+        let cfg = CrawlerRunConfig {
+            word_count_threshold: 0,
+            exclude_social_media_links: true,
+            ..Default::default()
+        };
+        let processed = HtmlProcessor.process(&page, &cfg);
+        assert!(!processed.cleaned_html.contains("secret"));
+        assert!(
+            !processed
+                .cleaned_html
+                .to_ascii_lowercase()
+                .contains("onclick")
+        );
+        assert!(processed.cleaned_html.contains("kept"));
+        assert!(
+            processed
+                .links
+                .internal
+                .iter()
+                .all(|link| !link.href.to_ascii_lowercase().contains("cdn-cgi"))
+        );
+        assert!(
+            processed.links.external.is_empty(),
+            "{:?}",
+            processed.links.external
+        );
+        assert_eq!(image_score("/Logo.PNG", "Logo", ""), 1);
+        assert!(host_matches("News.Facebook.com", "facebook.com"));
+        assert!(!host_matches("notfacebook.com", "facebook.com"));
+        assert_eq!(escape_attr("a&b<c>\""), "a&amp;b&lt;c&gt;&quot;");
+        assert_eq!(escape_text("plain"), "plain");
+    }
+
+    #[test]
+    fn html_process_bench() {
+        if std::env::var_os("CRAWL4RS_HTML_BENCH").is_none() {
+            return;
+        }
+        let mut html = String::from("<html><body>");
+        for i in 0..5_000 {
+            html.push_str(&format!(
+                "<p class='c{i}'>word <a href='/p{i}' onclick='x'>link</a> &amp; more</p>"
+            ));
+        }
+        html.push_str("</body></html>");
+        let page = page_of(&html);
+        let cfg = CrawlerRunConfig {
+            word_count_threshold: 0,
+            ..Default::default()
+        };
+        let started = std::time::Instant::now();
+        for _ in 0..8 {
+            std::hint::black_box(HtmlProcessor.process(&page, &cfg));
+        }
+        eprintln!("html process {:?}", started.elapsed());
     }
 
     #[test]

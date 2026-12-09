@@ -1203,6 +1203,7 @@ dependencies = [
 name = "crawl4rs-core"
 version = "0.1.0"
 dependencies = [
+ "aho-corasick",
  "ammonia",
  "async-trait",
  "aws-lc-rs",
