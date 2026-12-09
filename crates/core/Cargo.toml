@@ -46,7 +46,7 @@ unicode-normalization = "0.1"
 ammonia = "4"
 
 pdftotext = { package = "pdftotext-rs", path = "../../third_party/pdftotext-rs" }
-lopdf = { version = "0.47", default-features = false }
+lopdf = { version = "0.48", default-features = false }
 zip = { version = "9.5.1", default-features = false, features = ["deflate"] }
 calamine = "0.39.0"
 csv = "1"
