@@ -10,7 +10,7 @@ fn hash(bytes: &[u8]) -> [u8; 32] {
     digest::digest(&digest::SHA256, bytes)
         .as_ref()
         .try_into()
-        .unwrap()
+        .expect("SHA-256 digest is 32 bytes")
 }
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
