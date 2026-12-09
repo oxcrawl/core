@@ -169,65 +169,102 @@ pub fn extract_css(html: &str, schema: &CssSchema) -> Value {
     let Ok(base) = Selector::parse(selector) else {
         return json!({"error": "bad base selector", "name": schema.name});
     };
+    let base_fields = compile_css(&schema.base_fields);
+    let fields = compile_css(&schema.fields);
     let mut rows = Vec::new();
     for node in doc.select(&base) {
-        let mut row = read_css_fields(node, &schema.base_fields);
-        row.extend(read_css_fields(node, &schema.fields));
+        let mut row = read_css_fields(node, &base_fields);
+        row.extend(read_css_fields(node, &fields));
         rows.push(Value::Object(row));
     }
     json!({"name": schema.name, "items": rows})
 }
 
+enum CssSelector {
+    SelfNode,
+    Parsed(Selector),
+    Invalid,
+}
+
+struct CompiledCss<'a> {
+    field: &'a crawl4rs_core::CssField,
+    selector: CssSelector,
+    nested: Vec<CompiledCss<'a>>,
+}
+
+fn compile_css(fields: &[crawl4rs_core::CssField]) -> Vec<CompiledCss<'_>> {
+    fields
+        .iter()
+        .map(|field| CompiledCss {
+            selector: if field.selector.is_empty() {
+                CssSelector::SelfNode
+            } else {
+                match Selector::parse(&field.selector) {
+                    Ok(selector) => CssSelector::Parsed(selector),
+                    Err(_) => CssSelector::Invalid,
+                }
+            },
+            nested: compile_css(&field.fields),
+            field,
+        })
+        .collect()
+}
+
 fn read_css_fields(
     node: scraper::ElementRef<'_>,
-    fields: &[crawl4rs_core::CssField],
+    fields: &[CompiledCss<'_>],
 ) -> serde_json::Map<String, Value> {
     let mut row = serde_json::Map::new();
     for field in fields {
-        row.insert(field.name.clone(), css_value(node, field));
+        row.insert(field.field.name.clone(), css_value(node, field));
     }
     row
 }
 
-fn css_value(node: scraper::ElementRef<'_>, field: &crawl4rs_core::CssField) -> Value {
+fn selected_nodes<'a>(
+    node: scraper::ElementRef<'a>,
+    selector: &CssSelector,
+) -> Vec<scraper::ElementRef<'a>> {
+    match selector {
+        CssSelector::SelfNode => vec![node],
+        CssSelector::Invalid => Vec::new(),
+        CssSelector::Parsed(selector) => node.select(selector).collect(),
+    }
+}
+
+fn css_value(node: scraper::ElementRef<'_>, field: &CompiledCss<'_>) -> Value {
     use crawl4rs_core::FieldType;
-    let selected: Vec<scraper::ElementRef<'_>> = if field.selector.is_empty() {
-        vec![node]
-    } else {
-        match Selector::parse(&field.selector) {
-            Ok(sel) => node.select(&sel).collect(),
-            _ => Vec::new(),
-        }
-    };
-    match field.kind {
+    let selected = selected_nodes(node, &field.selector);
+    let spec = field.field;
+    match spec.kind {
         FieldType::List => Value::Array(
             selected
                 .iter()
-                .map(|el| Value::String(field_text(*el, field.attr.as_deref())))
+                .map(|el| Value::String(field_text(*el, spec.attr.as_deref())))
                 .collect(),
         ),
         FieldType::Nested => selected
             .first()
-            .map(|el| Value::Object(read_css_fields(*el, &field.fields)))
+            .map(|el| Value::Object(read_css_fields(*el, &field.nested)))
             .unwrap_or(Value::Null),
         FieldType::NestedList => Value::Array(
             selected
                 .iter()
-                .map(|el| Value::Object(read_css_fields(*el, &field.fields)))
+                .map(|el| Value::Object(read_css_fields(*el, &field.nested)))
                 .collect(),
         ),
         FieldType::Html => Value::String(selected.first().map(|el| el.html()).unwrap_or_default()),
         FieldType::Regex => {
             let text = selected
                 .first()
-                .map(|el| field_text(*el, field.attr.as_deref()))
+                .map(|el| field_text(*el, spec.attr.as_deref()))
                 .unwrap_or_default();
-            Value::String(apply_pattern(&text, field.pattern.as_deref()))
+            Value::String(apply_pattern(&text, spec.pattern.as_deref()))
         }
         FieldType::Attribute | FieldType::Text => Value::String(
             selected
                 .first()
-                .map(|el| field_text(*el, field.attr.as_deref()))
+                .map(|el| field_text(*el, spec.attr.as_deref()))
                 .unwrap_or_default(),
         ),
     }
@@ -263,34 +300,115 @@ pub fn extract_xpath(html: &str, schema: &XPathSchema) -> Value {
             Err(err) => return json!({"error": err, "name": schema.name}),
         }
     };
+    let base_fields = bind_xpath(&schema.base_fields);
+    let fields = bind_xpath(&schema.fields);
     let mut rows = Vec::new();
     for node in bases {
         let mut row = serde_json::Map::new();
-        for field in schema.base_fields.iter().chain(schema.fields.iter()) {
-            row.insert(field.name.clone(), xpath_value(&dom, node, field));
+        for field in base_fields.iter().chain(fields.iter()) {
+            row.insert(field.field.name.clone(), xpath_value(&dom, node, field));
         }
         rows.push(Value::Object(row));
     }
     json!({"name": schema.name, "items": rows})
 }
 
-fn xpath_value(dom: &Dom, node: &Node, field: &crawl4rs_core::XPathField) -> Value {
-    use crawl4rs_core::FieldType;
-    let expr = field.query();
-    let attr_from_expr = expr.rsplit_once("/@").map(|(_, name)| name.to_string());
-    let nodes = if expr.is_empty() {
-        vec![node]
+enum XQuery {
+    Node,
+    Path(CompiledXPath),
+    Invalid,
+}
+
+struct BoundXPath<'a> {
+    field: &'a crawl4rs_core::XPathField,
+    query: XQuery,
+    attr_from_expr: Option<String>,
+    nested: Vec<BoundXPath<'a>>,
+}
+
+struct CompiledXPath {
+    descend: bool,
+    steps: Vec<XStep>,
+    attr: Option<String>,
+    identity: bool,
+}
+
+struct XStep {
+    tag: String,
+    key: Option<String>,
+    val: Option<String>,
+}
+
+fn bind_xpath(fields: &[crawl4rs_core::XPathField]) -> Vec<BoundXPath<'_>> {
+    fields
+        .iter()
+        .map(|field| {
+            let expr = field.query();
+            BoundXPath {
+                query: if expr.is_empty() {
+                    XQuery::Node
+                } else {
+                    match compile_xpath(expr) {
+                        Ok(query) => XQuery::Path(query),
+                        Err(_) => XQuery::Invalid,
+                    }
+                },
+                attr_from_expr: expr.rsplit_once("/@").map(|(_, name)| name.to_string()),
+                nested: bind_xpath(&field.fields),
+                field,
+            }
+        })
+        .collect()
+}
+
+fn compile_xpath(expr: &str) -> Result<CompiledXPath, String> {
+    let expr = expr.trim().trim_end_matches("/text()");
+    let (path, attr) = if let Some((path, attr)) = expr.rsplit_once("/@") {
+        (path, Some(attr.to_string()))
     } else {
-        dom.query_from(node, expr).unwrap_or_default()
+        (expr, None)
     };
-    match field.kind {
+    if path.is_empty() && attr.is_some() {
+        return Ok(CompiledXPath {
+            descend: false,
+            steps: Vec::new(),
+            attr,
+            identity: true,
+        });
+    }
+    let descend = path.contains("//");
+    let mut steps = Vec::new();
+    for step in split_steps(path.trim_start_matches('.')) {
+        if step.is_empty() {
+            continue;
+        }
+        let (tag, key, val) = parse_step(&step)?;
+        steps.push(XStep { tag, key, val });
+    }
+    Ok(CompiledXPath {
+        descend,
+        steps,
+        attr,
+        identity: false,
+    })
+}
+
+fn xpath_value(dom: &Dom, node: &Node, field: &BoundXPath<'_>) -> Value {
+    use crawl4rs_core::FieldType;
+    let nodes = match &field.query {
+        XQuery::Node => vec![node],
+        XQuery::Invalid => Vec::new(),
+        XQuery::Path(query) => dom.eval(node, query),
+    };
+    let spec = field.field;
+    match spec.kind {
         FieldType::NestedList => Value::Array(
             nodes
                 .iter()
                 .map(|child| {
                     let mut row = serde_json::Map::new();
-                    for nested in &field.fields {
-                        row.insert(nested.name.clone(), xpath_value(dom, child, nested));
+                    for nested in &field.nested {
+                        row.insert(nested.field.name.clone(), xpath_value(dom, child, nested));
                     }
                     Value::Object(row)
                 })
@@ -300,8 +418,8 @@ fn xpath_value(dom: &Dom, node: &Node, field: &crawl4rs_core::XPathField) -> Val
             .first()
             .map(|child| {
                 let mut row = serde_json::Map::new();
-                for nested in &field.fields {
-                    row.insert(nested.name.clone(), xpath_value(dom, child, nested));
+                for nested in &field.nested {
+                    row.insert(nested.field.name.clone(), xpath_value(dom, child, nested));
                 }
                 Value::Object(row)
             })
@@ -314,28 +432,29 @@ fn xpath_value(dom: &Dom, node: &Node, field: &crawl4rs_core::XPathField) -> Val
             let values: Vec<Value> = nodes
                 .iter()
                 .map(|child| {
-                    let text = if field.kind == FieldType::Html {
+                    let text = if spec.kind == FieldType::Html {
                         node_html(child)
-                    } else if let Some(attr) = field.attr.as_ref().or(attr_from_expr.as_ref()) {
+                    } else if let Some(attr) = spec.attr.as_ref().or(field.attr_from_expr.as_ref())
+                    {
                         child
                             .attrs
                             .iter()
-                            .find(|(k, _)| k == attr)
-                            .map(|(_, v)| v.clone())
+                            .find(|(key, _)| key == attr)
+                            .map(|(_, value)| value.clone())
                             .unwrap_or_default()
                     } else {
                         let mut text = String::new();
                         collect_text(child, &mut text);
                         text.trim().to_string()
                     };
-                    Value::String(if field.kind == FieldType::Regex {
-                        apply_pattern(&text, field.pattern.as_deref())
+                    Value::String(if spec.kind == FieldType::Regex {
+                        apply_pattern(&text, spec.pattern.as_deref())
                     } else {
                         text
                     })
                 })
                 .collect();
-            if matches!(field.kind, FieldType::List) || values.len() != 1 {
+            if matches!(spec.kind, FieldType::List) || values.len() != 1 {
                 Value::Array(values)
             } else {
                 values
@@ -410,41 +529,35 @@ impl Dom {
     }
 
     fn query_nodes(&self, expr: &str) -> Result<Vec<&Node>, String> {
+        let query = compile_xpath(expr)?;
         let mut hits = Vec::new();
         for root in &self.roots {
-            hits.extend(self.query_from(root, expr)?);
+            hits.extend(self.eval(root, &query));
         }
         Ok(hits)
     }
 
-    fn query_from<'a>(&'a self, node: &'a Node, expr: &str) -> Result<Vec<&'a Node>, String> {
-        let expr = expr.trim().trim_end_matches("/text()");
-        let (path, want_attr) = if let Some((path, attr)) = expr.rsplit_once("/@") {
-            (path, Some(attr.to_string()))
-        } else {
-            (expr, None)
-        };
-        if path.is_empty() && want_attr.is_some() {
-            return Ok(vec![node]);
-        }
-        let descend = path.contains("//");
-        let steps = split_steps(path.trim_start_matches('.'));
-        if steps.is_empty() {
-            return Ok(vec![node]);
+    fn eval<'a>(&'a self, node: &'a Node, query: &CompiledXPath) -> Vec<&'a Node> {
+        if query.identity || query.steps.is_empty() {
+            return vec![node];
         }
         let mut current = vec![node];
-        for step in steps {
-            if step.is_empty() {
-                continue;
-            }
-            let (tag, key, val) = parse_step(&step)?;
+        for step in &query.steps {
             let mut next = Vec::new();
             for start in current {
-                if descend {
-                    collect_descendants(start, &tag, key.as_deref(), val.as_deref(), &mut next);
+                if query.descend {
+                    collect_descendants(
+                        start,
+                        &step.tag,
+                        step.key.as_deref(),
+                        step.val.as_deref(),
+                        &mut next,
+                    );
                 } else {
                     for child in &start.children {
-                        if child.tag == tag && pred_ok(child, key.as_deref(), val.as_deref()) {
+                        if child.tag == step.tag
+                            && pred_ok(child, step.key.as_deref(), step.val.as_deref())
+                        {
                             next.push(child);
                         }
                     }
@@ -452,16 +565,10 @@ impl Dom {
             }
             current = next;
         }
-        if let Some(attr) = want_attr {
-            let mut tagged = Vec::new();
-            for node in current {
-                if node.attrs.iter().any(|(k, _)| k == &attr) {
-                    tagged.push(node);
-                }
-            }
-            return Ok(tagged);
+        if let Some(attr) = &query.attr {
+            current.retain(|node| node.attrs.iter().any(|(key, _)| key == attr));
         }
-        Ok(current)
+        current
     }
 }
 
@@ -952,5 +1059,68 @@ mod tests {
         assert_eq!(parts, vec!["a".to_string(), "b".to_string()]);
         assert_eq!(apply_pattern("id 42", Some(r"\d+")), "42");
         assert_eq!(apply_pattern("id 42", Some("(unclosed")), "");
+    }
+
+    #[test]
+    fn extraction_query_bench() {
+        if std::env::var_os("CRAWL4RS_SCAN_BENCH").is_none() {
+            return;
+        }
+        let mut html = String::from("<ul>");
+        for i in 0..2_000 {
+            html.push_str(&format!(
+                "<li class=\"item\"><a href=\"/p{i}\">Name {i}</a><span class=\"price\">$1</span></li>"
+            ));
+        }
+        html.push_str("</ul>");
+        let css = CssSchema {
+            name: "items".into(),
+            base_selector: "li.item".into(),
+            fields: vec![
+                CssField {
+                    name: "href".into(),
+                    selector: "a".into(),
+                    attr: Some("href".into()),
+                    ..CssField::default()
+                },
+                CssField {
+                    name: "price".into(),
+                    selector: "span.price".into(),
+                    ..CssField::default()
+                },
+            ],
+            ..CssSchema::default()
+        };
+        let value = extract_css(&html, &css);
+        assert_eq!(value["items"].as_array().unwrap().len(), 2_000);
+        let started = std::time::Instant::now();
+        for _ in 0..8 {
+            std::hint::black_box(extract_css(&html, &css));
+        }
+        eprintln!("css extract {:?} bytes={}", started.elapsed(), html.len());
+        let xpath = XPathSchema {
+            name: "items".into(),
+            base_selector: "//li".into(),
+            fields: vec![
+                XPathField {
+                    name: "href".into(),
+                    expression: ".//a/@href".into(),
+                    ..XPathField::default()
+                },
+                XPathField {
+                    name: "price".into(),
+                    expression: ".//span".into(),
+                    ..XPathField::default()
+                },
+            ],
+            ..XPathSchema::default()
+        };
+        let value = extract_xpath(&html, &xpath);
+        assert_eq!(value["items"].as_array().unwrap().len(), 2_000);
+        let started = std::time::Instant::now();
+        for _ in 0..8 {
+            std::hint::black_box(extract_xpath(&html, &xpath));
+        }
+        eprintln!("xpath extract {:?}", started.elapsed());
     }
 }
