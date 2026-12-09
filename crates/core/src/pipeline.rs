@@ -1633,6 +1633,8 @@ impl Pipeline {
         }
         parsing_phase.complete(!invalid_json);
         let has_pdf = page.pdf.as_ref().is_some_and(|bytes| !bytes.is_empty());
+        let rendered_html = document_kind == "html"
+            && (cfg.effective_fetch_mode() == FetchMode::Browser || upgrade.is_some());
         let blocked = if has_pdf {
             None
         } else {
@@ -1647,6 +1649,8 @@ impl Pipeline {
                     response_block_reason(&page)
                 } else if loading_content {
                     Some("content region was still loading after browser rendering")
+                } else if rendered_html && browser_compatibility_notice(&processed.plain_text) {
+                    Some("browser compatibility notice remained after rendering")
                 } else {
                     block_reason(page.status, html.as_bytes()).filter(|reason| match *reason {
                         crate::model::STRUCTURAL_NO_BODY => {
@@ -1677,22 +1681,18 @@ impl Pipeline {
         {
             quality.input_format = format.clone();
         }
-        let requested_region_missing = match upgrade {
-            Some(BrowserUpgrade::EmbeddedDocument) => missing_frame_content,
-            Some(BrowserUpgrade::MissingContentSelector) => {
-                quality
-                    .warnings
-                    .iter()
-                    .any(|warning| warning == crate::ContentQuality::CSS_SELECTOR_NO_MATCH)
-                    || (processed.markdown.raw.trim().is_empty()
-                        && processed.plain_text.trim().is_empty())
-            }
-            Some(BrowserUpgrade::MissingTargetElements) => quality.warnings.iter().any(|warning| {
-                warning == crate::ContentQuality::TARGET_ELEMENTS_NO_MATCH
-                    || warning == crate::ContentQuality::TARGET_ELEMENTS_EMPTY
-            }),
-            _ => false,
-        };
+        let requested_region_missing = missing_frame_content
+            || (rendered_html
+                && (cfg.css_selector.is_some()
+                    && quality
+                        .warnings
+                        .iter()
+                        .any(|warning| warning == crate::ContentQuality::CSS_SELECTOR_NO_MATCH)
+                    || !cfg.target_elements.is_empty()
+                        && quality.warnings.iter().any(|warning| {
+                            warning == crate::ContentQuality::TARGET_ELEMENTS_NO_MATCH
+                                || warning == crate::ContentQuality::TARGET_ELEMENTS_EMPTY
+                        })));
         if requested_region_missing
             && (missing_frame_content || decision.saving_mode == crate::SavingMode::Full)
             && (200..300).contains(&page.status)
@@ -1745,8 +1745,8 @@ impl Pipeline {
             }
         };
         extraction_phase.complete(extraction_error.is_none());
-        let empty_browser_recovery = (200..300).contains(&page.status)
-            && blocked.is_none()
+        let empty_rendered_content = rendered_html
+            && (200..300).contains(&page.status)
             && decision.saving_mode == crate::SavingMode::Full
             && processed.markdown.raw.trim().is_empty()
             && extracted.is_none()
@@ -1754,18 +1754,26 @@ impl Pipeline {
             && !has_pdf
             && page.mhtml.is_none()
             && page.js_result.is_none()
-            && cfg.actions.is_empty()
-            && recorded_browser_upgrade(cfg).is_some();
+            && cfg.actions.is_empty();
         let process_us = process_started.elapsed().as_micros();
         let etag = page.header("etag").map(|s| s.to_string());
         let last_modified = page.header("last-modified").map(|s| s.to_string());
         let fingerprint = header_fingerprint(html.as_bytes());
         if !(200..300).contains(&page.status) {
             record_failure(cfg, FailureCode::HttpStatus);
-        } else if blocked.is_some() || empty_browser_recovery {
+        } else if blocked.is_some() || empty_rendered_content {
             record_failure(cfg, FailureCode::ContentRejected);
         }
-        let content_error = if let Some(reason) = blocked {
+        let content_error = if empty_rendered_content
+            && matches!(
+                blocked,
+                None | Some("Near-empty content" | crate::model::STRUCTURAL_NO_BODY)
+            ) {
+            format!(
+                "browser rendering produced no usable content; HTTP {}; final URL {}",
+                page.status, page.final_url
+            )
+        } else if let Some(reason) = blocked {
             format!(
                 "response content rejected: {reason}; HTTP {}; final URL {}; decoded response bytes={}",
                 page.status,
@@ -1780,8 +1788,6 @@ impl Pipeline {
                 html.len(),
                 page.truncated
             )
-        } else if empty_browser_recovery {
-            "automatic browser rendering produced no extracted content".into()
         } else {
             String::new()
         };
@@ -1802,7 +1808,7 @@ impl Pipeline {
             extracted,
             success: (200..300).contains(&page.status)
                 && (has_pdf || blocked.is_none())
-                && !empty_browser_recovery,
+                && !empty_rendered_content,
             status_code: Some(page.status),
             error_message: content_error,
             response_headers: page.headers,
@@ -2787,6 +2793,21 @@ mod quality_tests {
             "UTF-8"
         );
     }
+}
+
+// A short compatibility notice needs both a leading diagnosis and an
+// instruction to switch browsers. Avoid rejecting articles quoting the notice.
+fn browser_compatibility_notice(text: &str) -> bool {
+    let text = text.trim();
+    if text.len() > 1024 {
+        return false;
+    }
+    let text = text.to_ascii_lowercase().replace('’', "'");
+    (text.starts_with("your browser is not supported")
+        || text.starts_with("your browser isn't supported")
+        || text.starts_with("your current browser isn't compatible")
+        || text.starts_with("your current browser is not compatible"))
+        && (text.contains("download") || text.contains("switch to") || text.contains("upgrade"))
 }
 
 /// Text documents have no HTML shell; explicit restrictions still take precedence.

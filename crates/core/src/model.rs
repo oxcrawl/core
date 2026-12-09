@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct MarkdownBody {
@@ -1081,6 +1081,7 @@ pub(crate) fn html_browser_upgrade(
     let check_loading_mount = selector.is_none()
         && targets.is_empty()
         && memchr::memmem::find(body, b"ajax-loader.").is_some();
+    let check_styles = hidden_display().is_match(&html);
     let requested = match selector {
         Some(value) => scraper::Selector::parse(value)
             .ok()
@@ -1108,7 +1109,8 @@ pub(crate) fn html_browser_upgrade(
         ));
         let doc = parser.tokenizer.sink.sink.0.borrow();
         if !check_loading_mount
-            && shell_signals(&doc, false).0
+            && !check_styles
+            && shell_signals(&doc, false, &HashSet::new()).0
             && requested
                 .as_ref()
                 .is_none_or(|(selector, _)| selector_has_content(&doc, selector))
@@ -1119,8 +1121,13 @@ pub(crate) fn html_browser_upgrade(
         checkpoint = checkpoint.saturating_mul(4);
     }
     let doc = parser.finish();
+    let hidden = if check_styles {
+        stylesheet_hidden_elements(&doc)
+    } else {
+        HashSet::new()
+    };
     if let Some((selector, upgrade)) = requested
-        && !selector_has_content(&doc, &selector)
+        && !selector_has_visible_content(&doc, &selector, &hidden)
         && has_executable_script(&doc)
     {
         return Some(upgrade);
@@ -1128,7 +1135,7 @@ pub(crate) fn html_browser_upgrade(
     if check_loading_mount && loading_content_pending(&doc) && has_executable_script(&doc) {
         return Some(BrowserUpgrade::LoadingContent);
     }
-    let (readable, scripts) = shell_signals(&doc, true);
+    let (readable, scripts) = shell_signals(&doc, true, &hidden);
     if !readable
         && selector.is_none()
         && targets.is_empty()
@@ -1261,6 +1268,14 @@ pub(crate) fn projected_main_frame_has_content(html: &str) -> bool {
 }
 
 fn selector_has_content(doc: &scraper::Html, selector: &scraper::Selector) -> bool {
+    selector_has_visible_content(doc, selector, &HashSet::new())
+}
+
+fn selector_has_visible_content(
+    doc: &scraper::Html,
+    selector: &scraper::Selector,
+    hidden: &HashSet<ego_tree::NodeId>,
+) -> bool {
     let mut pending = vec![(doc.tree.root(), false)];
     while let Some((node, selected_ancestor)) = pending.pop() {
         if let Some(sibling) = node.next_sibling() {
@@ -1269,7 +1284,7 @@ fn selector_has_content(doc: &scraper::Html, selector: &scraper::Selector) -> bo
         let mut selected = selected_ancestor;
         if let Some(element) = scraper::ElementRef::wrap(node) {
             let value = element.value();
-            if hidden_element(value) {
+            if hidden_element(value) || hidden.contains(&node.id()) {
                 continue;
             }
             selected = selected || selector.matches(&element);
@@ -1312,18 +1327,65 @@ fn selector_has_content(doc: &scraper::Html, selector: &scraper::Selector) -> bo
     false
 }
 
+fn hidden_display() -> &'static regex::Regex {
+    static DECLARATION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)(?:^|[;{])\s*display\s*:\s*none\s*(?:!\s*important\s*)?(?:[;}]|$)")
+            .expect("static CSS declaration")
+    });
+    &DECLARATION
+}
+
+// Use only simple, unconditional inline stylesheet rules as recovery hints.
+// Chromium decides actual visibility after applying the cascade and running scripts.
+fn stylesheet_hidden_elements(doc: &scraper::Html) -> HashSet<ego_tree::NodeId> {
+    use std::sync::LazyLock;
+    static STYLE: LazyLock<scraper::Selector> =
+        LazyLock::new(|| scraper::Selector::parse("style:not([media])").expect("static selector"));
+    static RULE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?:^|[}])\s*([.#][a-zA-Z_][a-zA-Z0-9_-]*)\s*\{([^{}]*)")
+            .expect("static CSS rule")
+    });
+    let mut hidden = HashSet::new();
+    let mut remaining = 16;
+    for style in doc.select(&STYLE).take(32) {
+        let css: String = style.text().collect();
+        if css.contains('@') || css.contains("/*") {
+            continue;
+        }
+        for rule in RULE.captures_iter(&css) {
+            if hidden_display().is_match(&rule[2])
+                && let Ok(selector) = scraper::Selector::parse(&rule[1])
+            {
+                hidden.extend(doc.select(&selector).map(|element| element.id()));
+                remaining -= 1;
+                if remaining == 0 {
+                    return hidden;
+                }
+            }
+        }
+    }
+    hidden
+}
+
 fn hidden_element(element: &scraper::node::Element) -> bool {
     matches!(
         element.name(),
         "head" | "script" | "style" | "template" | "noscript"
     ) || element.attr("hidden").is_some()
         || element
+            .attr("style")
+            .is_some_and(|style| hidden_display().is_match(style))
+        || element
             .attr("aria-hidden")
             .is_some_and(|value| value.eq_ignore_ascii_case("true"))
 }
 
 /// (Enough visible text, executable-script evidence). No script text counts.
-fn shell_signals(doc: &scraper::Html, complete: bool) -> (bool, bool) {
+fn shell_signals(
+    doc: &scraper::Html,
+    complete: bool,
+    hidden_elements: &HashSet<ego_tree::NodeId>,
+) -> (bool, bool) {
     let mut scripts = 0;
     let mut script_content = false;
     let mut external = false;
@@ -1405,7 +1467,7 @@ fn shell_signals(doc: &scraper::Html, complete: bool) -> (bool, bool) {
                         || role.eq_ignore_ascii_case("button");
                     linked |= element.name() == "a" || role.eq_ignore_ascii_case("link");
                 }
-                hidden_element(element)
+                hidden_element(element) || hidden_elements.contains(&el.id())
             });
         if hidden {
             continue;

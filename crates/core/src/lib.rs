@@ -2904,6 +2904,18 @@ mod tests {
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
+    #[test]
+    fn stylesheet_hidden_notice_does_not_make_an_http_shell_readable() {
+        let prose = "This section contains a browser compatibility notice and enough readable text to be mistaken for the primary content. ".repeat(6);
+        let fixture = |display| {
+            format!(
+                "<html><head><style>#notice {{ display: {display} }}</style></head><body><div id=app></div><main id=notice><p>{prose}</p></main><script src=/app.js></script></body></html>"
+            )
+        };
+        assert!(looks_like_shell(fixture("none").as_bytes()));
+        assert!(!looks_like_shell(fixture("block").as_bytes()));
+    }
+
     #[tokio::test]
     async fn browser_shell_without_extracted_content_is_not_successful() {
         struct EmptyProcess;
@@ -2931,7 +2943,7 @@ mod tests {
         assert_eq!(result.status_code, Some(200));
         assert_eq!(
             result.error_message,
-            "automatic browser rendering produced no extracted content"
+            "browser rendering produced no usable content; HTTP 200; final URL https://example.com/shell"
         );
         let execution = result.execution.unwrap();
         assert_eq!(

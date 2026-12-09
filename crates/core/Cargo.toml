@@ -26,6 +26,7 @@ flate2 = { workspace = true }
 brotli = { workspace = true }
 ruzstd = { workspace = true }
 regex = "1"
+ego-tree = "0.11"
 scraper = { workspace = true }
 html5ever = "0.40.1"
 chardetng = { workspace = true }

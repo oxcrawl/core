@@ -426,23 +426,20 @@ impl Drop for ClosingSession {
 const CAPTURE_PROJECTED_DOM: &str = r#"((flattenShadow, inlineFrames) => {
     const root = document.documentElement;
     if (!root) return '';
-    let projectShadow = false;
-    if (flattenShadow) {
-        const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
-        let element = root;
-        for (let i = 0; element && !element.shadowRoot && i < 8192; i++) {
-            element = walker.nextNode();
-        }
-        projectShadow = Boolean(element?.shadowRoot);
-    }
-    if (!projectShadow && !(inlineFrames && root.querySelector('iframe'))) return root.outerHTML;
     // Import into an inert document so custom elements and resources cannot run again.
     const output = document.implementation.createHTMLDocument();
     let visited = 0;
     const project = (source, depth, base) => {
         if (++visited > 50000 || depth > 128) throw new Error('DOM snapshot capacity');
         if (source.nodeType !== Node.ELEMENT_NODE) return output.importNode(source, false);
-        if (inlineFrames && source.localName === 'iframe') {
+        // Keep document metadata even though the head itself is not displayed.
+        if (source.localName === 'head') return output.importNode(source, true);
+        const style = source.ownerDocument.defaultView.getComputedStyle(source);
+        if (style.display === 'none' || style.contentVisibility === 'hidden') {
+            return output.createDocumentFragment();
+        }
+        const textVisible = style.visibility !== 'hidden' && style.visibility !== 'collapse';
+        if (textVisible && inlineFrames && source.localName === 'iframe') {
             const frame = source.contentDocument;
             if (frame?.body && (frame.URL !== 'about:blank' || !source.hasAttribute('src')
                 || frame.body.firstChild)) {
@@ -451,9 +448,8 @@ const CAPTURE_PROJECTED_DOM: &str = r#"((flattenShadow, inlineFrames) => {
                 for (const attr of ['id', 'class', 'title', 'role', 'hidden', 'aria-hidden']) {
                     if (source.hasAttribute(attr)) wrapper.setAttribute(attr, source.getAttribute(attr));
                 }
-                for (const child of frame.body.childNodes) {
-                    wrapper.appendChild(project(child, depth + 1, frame.baseURI));
-                }
+                const body = project(frame.body, depth + 1, frame.baseURI);
+                while (body.firstChild) wrapper.appendChild(body.firstChild);
                 return wrapper;
             }
         }
@@ -462,7 +458,9 @@ const CAPTURE_PROJECTED_DOM: &str = r#"((flattenShadow, inlineFrames) => {
             const fragment = output.createDocumentFragment();
             const assigned = source.assignedNodes({flatten: true});
             for (const child of assigned.length ? assigned : source.childNodes) {
-                fragment.appendChild(project(child, depth + 1, base));
+                if (textVisible || child.nodeType !== Node.TEXT_NODE) {
+                    fragment.appendChild(project(child, depth + 1, base));
+                }
             }
             return fragment;
         }
@@ -479,12 +477,6 @@ const CAPTURE_PROJECTED_DOM: &str = r#"((flattenShadow, inlineFrames) => {
                 } catch (_) {}
             }
         }
-        if (source.localName === 'template' && source.content) {
-            for (const child of source.content.childNodes) {
-                clone.content.appendChild(project(child, depth + 1, base));
-            }
-            return clone;
-        }
         const shadow = flattenShadow ? source.shadowRoot : null;
         let container = clone;
         if (shadow) {
@@ -493,11 +485,20 @@ const CAPTURE_PROJECTED_DOM: &str = r#"((flattenShadow, inlineFrames) => {
             clone.appendChild(container);
         }
         for (const child of (shadow || source).childNodes) {
-            container.appendChild(project(child, depth + 1, base));
+            if (textVisible || child.nodeType !== Node.TEXT_NODE) {
+                container.appendChild(project(child, depth + 1, base));
+            }
+        }
+        // A descendant can override inherited visibility. Keep such descendants,
+        // but drop the hidden element's own attributes, links and media.
+        if (!textVisible) {
+            const fragment = output.createDocumentFragment();
+            while (container.firstChild) fragment.appendChild(container.firstChild);
+            return fragment;
         }
         return clone;
     };
-    try { return project(root, 0, null).outerHTML; } catch (_) { return root.outerHTML; }
+    return project(root, 0, null).outerHTML || '';
 })"#;
 
 const REMOVE_OVERLAYS: &str = r#"(() => {
@@ -813,14 +814,10 @@ impl CdpSession {
         let mut js_result = self.last_js.clone();
         self.run_hook(req, "retrieve").await?;
         let flatten_shadow = req.flatten_shadow_dom || req.recovery_wait_for_text;
-        let capture = if flatten_shadow || req.process_iframes {
-            format!(
-                "{CAPTURE_PROJECTED_DOM}({flatten_shadow}, {})",
-                req.process_iframes
-            )
-        } else {
-            "document.documentElement ? document.documentElement.outerHTML : ''".to_owned()
-        };
+        let capture = format!(
+            "{CAPTURE_PROJECTED_DOM}({flatten_shadow}, {})",
+            req.process_iframes
+        );
         let serialization = Phase::start("browser_dom_serialization");
         let eval = self
             .call(
@@ -830,8 +827,10 @@ impl CdpSession {
             .await?;
         let mut html = eval["result"]["result"]["value"]
             .as_str()
-            .unwrap_or("")
-            .to_string();
+            .ok_or_else(|| {
+                CrawlError::fetch("could not capture rendered document within DOM limits")
+            })?
+            .to_owned();
         serialization.complete(true);
         if let Some(hooks) = &req.hooks {
             html = hooks.0.before_return_html(&req.url, &html).await;

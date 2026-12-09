@@ -24,9 +24,18 @@ async fn browser_and_auto_include_external_script_text_by_default() {
                                 "document.body.insertAdjacentHTML('beforeend','<p lang=zh>动态加载的完整中文文本。</p><a href=/more>Learn more</a>')",
                             )
                         }
+                        "/hidden-only" => (
+                            "text/html; charset=utf-8",
+                            "<!doctype html><html><head><title>Fixture</title><style>#notice { display: none }</style></head><body><div id=app></div><section id=notice><h1>Browser compatibility notice</h1><p>Download a supported browser to continue. This notice is part of the error template and must never be returned as the page content. It contains enough text to look like a complete server-rendered document to the HTTP classifier.</p><p>The browser can load the page while this entire section remains hidden from the reader.</p></section><script async src=/noop.js></script></body></html>",
+                        ),
+                        "/visible-error" => (
+                            "text/html; charset=utf-8",
+                            "<!doctype html><html><body><main><p>Your browser is not supported.</p><p>Please download a supported browser to continue.</p></main></body></html>",
+                        ),
+                        "/noop.js" => ("application/javascript", "void 0"),
                         _ => (
                             "text/html; charset=utf-8",
-                            "<!doctype html><html><body><p>Initial English description.</p><script async src=/s.js></script></body></html>",
+                            "<!doctype html><html><body><p>Initial English description.</p><style>.hidden-notice { display: none }</style><section class=hidden-notice><p>Hidden compatibility notice.</p></section><p style='visibility:hidden'>Hidden parent <span style='visibility:visible'>Visible override.</span></p><script async src=/s.js></script></body></html>",
                         ),
                     };
                     Ok::<_, Infallible>(
@@ -69,7 +78,47 @@ async fn browser_and_auto_include_external_script_text_by_default() {
                 result.markdown.raw
             );
             assert!(result.markdown.raw.contains("Learn more"));
+            assert!(result.markdown.raw.contains("Visible override."));
+            assert!(!result.markdown.raw.contains("Hidden compatibility notice."));
+            assert!(!result.markdown.raw.contains("Hidden parent"));
         }
     }
+    for mode in [FetchMode::Browser, FetchMode::Auto] {
+        let cfg = CrawlerRunConfig {
+            fetch_mode: mode,
+            ..Default::default()
+        };
+        let result = crawler
+            .arun(&format!("{url}hidden-only"), cfg)
+            .await
+            .remove(0);
+        assert!(!result.success, "{mode:?}");
+        assert_eq!(result.status_code, Some(200));
+        assert!(
+            result
+                .error_message
+                .contains("browser rendering produced no usable content"),
+            "{mode:?}: {}",
+            result.error_message
+        );
+        assert!(!result.markdown.raw.contains("Browser compatibility notice"));
+    }
+    let cfg = CrawlerRunConfig {
+        fetch_mode: FetchMode::Browser,
+        ..Default::default()
+    };
+    let result = crawler
+        .arun(&format!("{url}visible-error"), cfg)
+        .await
+        .remove(0);
+    assert!(!result.success);
+    assert_eq!(result.status_code, Some(200));
+    assert!(
+        result
+            .error_message
+            .contains("browser compatibility notice remained after rendering"),
+        "{}",
+        result.error_message
+    );
     server.abort();
 }

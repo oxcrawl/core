@@ -1220,6 +1220,7 @@ dependencies = [
  "crawl4rs-async",
  "csv",
  "der",
+ "ego-tree",
  "encoding_rs",
  "flate2",
  "html5ever",
