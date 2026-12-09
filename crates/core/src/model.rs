@@ -723,15 +723,15 @@ fn structural_shell(body: &[u8]) -> bool {
 /// Visible text long enough to keep, or a content tag that actually has text.
 pub fn usable_content(body: &[u8]) -> bool {
     let cleaned = strip_embedded(body);
-    let mut text = visible_text(&cleaned);
-    for phrase in [
-        "Pardon Our Interruption",
-        "blocked by network security",
-        "Sucuri WebSite Firewall",
-        "Incapsula incident ID",
-    ] {
-        text = remove_ci(&text, phrase);
-    }
+    let text = strip_block_phrases(
+        visible_text(&cleaned),
+        &[
+            "Pardon Our Interruption",
+            "blocked by network security",
+            "Sucuri WebSite Firewall",
+            "Incapsula incident ID",
+        ],
+    );
     let trimmed = text.trim();
     if trimmed.chars().count() >= 50 {
         return true;
@@ -745,23 +745,39 @@ fn remove_ci(hay: &str, needle: &str) -> String {
     }
     let needle_bytes = needle.as_bytes();
     let bytes = hay.as_bytes();
+    // These phrases are ASCII, so a match starts on a character boundary.
+    // Copy the gaps instead of pushing one character at a time.
+    let Some(mut next) = find_ci(bytes, needle_bytes) else {
+        return hay.to_string();
+    };
     let mut out = String::with_capacity(hay.len());
     let mut i = 0;
-    while i < bytes.len() {
-        if bytes.len() - i >= needle_bytes.len()
-            && bytes[i..i + needle_bytes.len()].eq_ignore_ascii_case(needle_bytes)
-        {
-            i += needle_bytes.len();
-            continue;
+    loop {
+        out.push_str(&hay[i..next]);
+        i = next + needle_bytes.len();
+        match find_ci(&bytes[i..], needle_bytes) {
+            Some(pos) => next = i + pos,
+            None => {
+                out.push_str(&hay[i..]);
+                break;
+            }
         }
-        let ch = hay[i..]
-            .chars()
-            .next()
-            .expect("ASCII phrase removal stays on a character boundary");
-        out.push(ch);
-        i += ch.len_utf8();
     }
     out
+}
+
+/// Drop known block phrases. When none are present, keep the original string
+/// instead of copying it once per phrase.
+fn strip_block_phrases(mut text: String, phrases: &[&str]) -> String {
+    if phrases
+        .iter()
+        .any(|phrase| find_ci(text.as_bytes(), phrase.as_bytes()).is_some())
+    {
+        for phrase in phrases {
+            text = remove_ci(&text, phrase);
+        }
+    }
+    text
 }
 
 fn looks_like_data(body: &[u8]) -> bool {
@@ -794,18 +810,18 @@ fn challenge_reason(body: &[u8]) -> Option<&'static str> {
 
 fn substantial_article(body: &[u8]) -> bool {
     let cleaned = strip_embedded(body);
-    let mut text = visible_text(&cleaned);
-    for phrase in [
-        "Pardon Our Interruption",
-        "Sorry, you have been blocked",
-        "Attention Required! | Cloudflare",
-        "blocked by network security",
-        "Sucuri WebSite Firewall",
-        "Incapsula incident ID",
-        "Just a moment",
-    ] {
-        text = remove_ci(&text, phrase);
-    }
+    let text = strip_block_phrases(
+        visible_text(&cleaned),
+        &[
+            "Pardon Our Interruption",
+            "Sorry, you have been blocked",
+            "Attention Required! | Cloudflare",
+            "blocked by network security",
+            "Sucuri WebSite Firewall",
+            "Incapsula incident ID",
+            "Just a moment",
+        ],
+    );
     text.trim().chars().count() >= ARTICLE_CHARS
 }
 
@@ -965,7 +981,7 @@ fn visible_text(html: &[u8]) -> String {
         };
         let at = i + rel;
         out.extend(html[i..at].iter().map(|byte| *byte as char));
-        if let Some(end) = html[at + 1..].iter().position(|byte| *byte == b'>') {
+        if let Some(end) = memchr::memchr(b'>', &html[at + 1..]) {
             i = at + end + 2;
             continue;
         }
@@ -1558,7 +1574,9 @@ pub struct BodyPrefix {
 
 #[cfg(test)]
 mod tests {
-    use super::{find_ci, has_content_tag, remove_ci, strip_embedded, visible_text};
+    use super::{
+        find_ci, has_content_tag, remove_ci, strip_block_phrases, strip_embedded, visible_text,
+    };
 
     fn find_ci_scalar(hay: &[u8], needle: &[u8]) -> Option<usize> {
         if needle.is_empty() || hay.len() < needle.len() {
@@ -1599,6 +1617,17 @@ mod tests {
         assert_eq!(
             remove_ci("café Pardon Our Interruption!", "pardon our interruption"),
             "café !"
+        );
+        assert_eq!(
+            strip_block_phrases(
+                "Just Pardon Our Interruptiona moment".into(),
+                &["Pardon Our Interruption", "Just a moment"],
+            ),
+            ""
+        );
+        assert_eq!(
+            strip_block_phrases("article text".into(), &["Just a moment"]),
+            "article text"
         );
 
         let needles: &[&[u8]] = &[
@@ -1641,6 +1670,29 @@ mod tests {
                 "page_scan fast={fast:?} scalar={slow:?} bytes={} repeats=8",
                 wide.len()
             );
+            let started = std::time::Instant::now();
+            for _ in 0..8 {
+                std::hint::black_box(visible_text(&wide));
+            }
+            eprintln!("visible_text {:?}", started.elapsed());
+            let started = std::time::Instant::now();
+            for _ in 0..8 {
+                let cleaned = strip_embedded(&wide);
+                let text = strip_block_phrases(
+                    visible_text(&cleaned),
+                    &[
+                        "Pardon Our Interruption",
+                        "Sorry, you have been blocked",
+                        "Attention Required! | Cloudflare",
+                        "blocked by network security",
+                        "Sucuri WebSite Firewall",
+                        "Incapsula incident ID",
+                        "Just a moment",
+                    ],
+                );
+                std::hint::black_box(text);
+            }
+            eprintln!("article text {:?}", started.elapsed());
         }
     }
 }
