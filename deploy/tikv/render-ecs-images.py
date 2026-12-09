@@ -28,7 +28,7 @@ def render(task, images):
     pd_health = (
         "exec 3<>/dev/tcp/127.0.0.1/2379; "
         "printf 'GET /health HTTP/1.0\\r\\nHost: localhost\\r\\n\\r\\n' >&3; "
-        """grep -Eq '"health"[[:space:]]*:[[:space:]]*true' <&3"""
+        """grep -Eq '"health"[[:space:]]*:[[:space:]]*(true|"true")[[:space:]]*[,}]' <&3"""
     )
     containers["pd"]["healthCheck"] = {
         "command": ["CMD", "bash", "-ec", pd_health],
