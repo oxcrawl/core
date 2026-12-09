@@ -32,7 +32,8 @@ pub use ktls::probe as ktls_probe;
 mod pdf_gate;
 pub(crate) use pdf_gate::permits_large_pdf;
 
-const MAX_INFORMATIONAL_RESPONSES: u8 = 16;
+mod limits;
+pub(crate) use limits::MAX_INFORMATIONAL_RESPONSES;
 
 #[cfg(test)]
 mod tests {
