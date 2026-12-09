@@ -166,11 +166,11 @@ jobs:
           role-to-assume: arn:aws:iam::723743794130:role/oxcrawl-core-native-stage
           aws-region: ap-northeast-1
           retry-max-attempts: 3
-      - name: Stage one Core artifact across both Tokyo hosts
+      - name: Stage and verify Core on the Tokyo application host
         shell: bash
         run: |
           set -euo pipefail
-          hosts=(i-0b3003927d50ebe23 i-01263fd58d651d1c8)
+          hosts=(i-0b3003927d50ebe23)
           [[ $GITHUB_SHA =~ ^[0-9a-f]{40}$ && $DIGEST =~ ^[0-9a-f]{64}$ ]]
           [[ $VERSION =~ ^[A-Za-z0-9._+/-]{1,256}$ ]]
           command=$(aws ssm send-command --document-name oxcrawl-stage-native-core \

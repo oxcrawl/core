@@ -33,7 +33,7 @@ pub struct RingHttpIngress {
 }
 
 pub(crate) fn create_ring(entries: u32, extra: &[u8]) -> io::Result<IoUring> {
-    let ring = IoUring::new(entries)?;
+    let ring = IoUring::builder().setup_no_sqarray().build(entries)?;
     let mut probe = Probe::new();
     ring.submitter().register_probe(&mut probe)?;
     let required = [
@@ -70,7 +70,9 @@ fn complete(ring: &mut IoUring, entries: &[squeue::Entry]) -> i32 {
     let mut remaining = entries.len();
     let mut result = -libc::EIO;
     while remaining > 0 {
-        match ring.submit_and_wait(1) {
+        // Both the operation and its linked timeout must complete before
+        // returning, so wait for the full batch in one enter when possible.
+        match ring.submit_and_wait(remaining) {
             Ok(_) => {}
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) => std::process::abort(),

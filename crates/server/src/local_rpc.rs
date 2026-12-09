@@ -9,7 +9,7 @@ use crawl4rs_async::{
 use crawl4rs_fetch_uring::{RingStreamConnection, RingStreamIngress};
 use crawl4rs_wire::{AdmitRequest, EventPoll, PageRequest, PageResponse};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::{io, path::Path, sync::Arc, time::Duration};
+use std::{io, io::Write, path::Path, sync::Arc, time::Duration};
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, WriteHalf};
 
@@ -149,23 +149,19 @@ async fn frame<T: Serialize + Send + 'static>(
     kind: u8,
     value: T,
 ) -> io::Result<()> {
-    let bytes = crawl4rs_core::run_cpu(move || {
-        let mut output = BoundedOutput::new(RESPONSE_MAX);
-        serde_json::to_writer(&mut output, &value)?;
-        Ok::<_, serde_json::Error>(output.into_bytes())
+    let wire = crawl4rs_core::run_cpu(move || {
+        let mut output = BoundedOutput::new(RESPONSE_MAX + 10);
+        let mut header = *b"OXRP\x01\x00\x00\x00\x00\x00";
+        header[5] = kind;
+        output.write_all(&header)?;
+        serde_json::to_writer(&mut output, &value).map_err(io::Error::other)?;
+        let mut wire = output.into_bytes();
+        let size = (wire.len() - header.len()) as u32;
+        wire[6..10].copy_from_slice(&size.to_be_bytes());
+        Ok::<_, io::Error>(wire)
     })
-    .await
-    .map_err(io::Error::other)?;
-    let mut header = [0; 10];
-    header[..4].copy_from_slice(&MAGIC);
-    header[4] = 1;
-    header[5] = kind;
-    header[6..].copy_from_slice(&(bytes.len() as u32).to_be_bytes());
-    timeout(Duration::from_secs(10), async {
-        writer.write_all(&header).await?;
-        writer.write_all(&bytes).await
-    })
-    .await?
+    .await?;
+    timeout(Duration::from_secs(10), writer.write_all(&wire)).await?
 }
 
 async fn failure(writer: &mut Writer, error: RequestFailure) -> io::Result<()> {

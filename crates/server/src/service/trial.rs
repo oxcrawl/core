@@ -103,7 +103,6 @@ impl TrialPeers {
         accepted
     }
 
-    #[cfg(not(test))]
     pub(super) async fn notify(&self, crawl_id: &str, item: &crawl4rs_control::FrontierItem) {
         let started = Instant::now();
         let path = format!(

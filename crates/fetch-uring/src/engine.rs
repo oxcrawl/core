@@ -1139,21 +1139,13 @@ fn shard_main(
         "uring shard ready"
     );
     arm_wake(&mut shard);
-    arm_timeout(&mut shard);
     if ready.send(Ok(report)).is_err() {
         return;
     }
     let mut cqes = Vec::with_capacity(shard.ring.params().cq_entries() as usize);
+    let timed_wait = shard.ring.params().is_feature_ext_arg();
     loop {
-        if shard.shutting_down
-            && shard.conns.iter().all(|c| c.is_none())
-            && shard.pending.is_empty()
-        {
-            if shard.zc_pending.is_empty() || shard.shutdown_spins > 20 {
-                break;
-            }
-            shard.shutdown_spins += 1;
-        }
+        let mut pool_deadline = None;
         loop {
             match shard.rx.try_recv() {
                 Ok(job) => shard.pending.push_back(job),
@@ -1183,16 +1175,55 @@ fn shard_main(
             for slot in slots {
                 fail(&mut shard, slot, io::Error::other("shutdown"));
             }
-            if shard.conns.iter().any(|conn| conn.is_some()) {
-                arm_timeout(&mut shard);
+            // A disconnect on an idle shard may have consumed its only wake.
+            // Check for completed shutdown before entering a wait again.
+            if shard.conns.iter().all(Option::is_none) {
+                if shard.zc_pending.is_empty() || shard.shutdown_spins > 20 {
+                    break;
+                }
+                shard.shutdown_spins += 1;
             }
+            arm_timeout(&mut shard);
         } else {
             pump_pending(&mut shard);
             resume_signed_connections(&mut shard);
             nudge_second_dial(&mut shard);
             reap_timeouts(&mut shard);
+            // Active operations still need regular deadline checks. A pool
+            // with no active work only needs a wake at its next expiry.
+            if !shard.pending.is_empty()
+                || !shard.zc_pending.is_empty()
+                || shard.conns.iter().any(Option::is_some)
+            {
+                arm_timeout(&mut shard);
+            } else if !shard.pool.is_empty() {
+                if timed_wait {
+                    evict_idle(&mut shard);
+                    pool_deadline = shard
+                        .pool
+                        .values()
+                        .flatten()
+                        .map(|item| item.idle_since + IDLE_TTL)
+                        .min();
+                } else {
+                    arm_timeout(&mut shard);
+                }
+            }
         }
-        if shard.ring.submit_and_wait(1).is_err() {
+        let wait = if let Some(deadline) = pool_deadline {
+            let remaining =
+                types::Timespec::from(deadline.saturating_duration_since(Instant::now()));
+            let args = types::SubmitArgs::new().timespec(&remaining);
+            shard.ring.submitter().submit_with_args(1, &args)
+        } else {
+            shard.ring.submit_and_wait(1)
+        };
+        if wait
+            .as_ref()
+            .is_err_and(|error| error.raw_os_error() == Some(libc::ETIME))
+        {
+            evict_idle(&mut shard);
+        } else if wait.is_err() {
             let _ = shard.ring.submit();
         }
         cqes.extend(shard.ring.completion());
@@ -1207,9 +1238,6 @@ fn shard_main(
         }
         if !shard.shutting_down {
             arm_wake(&mut shard);
-            arm_timeout(&mut shard);
-        } else if !shard.zc_pending.is_empty() {
-            arm_timeout(&mut shard);
         }
     }
     if !shard.zc_pending.is_empty() {
@@ -1265,19 +1293,23 @@ fn open_ring(entries: u32, sqpoll: bool) -> io::Result<IoUring> {
     if sqpoll {
         let mut builder = IoUring::builder();
         // DEFER_TASKRUN and COOP_TASKRUN cannot be combined with SQPOLL.
-        builder.setup_sqpoll(2_000).setup_single_issuer();
+        builder
+            .setup_no_sqarray()
+            .setup_sqpoll(2_000)
+            .setup_single_issuer();
         if let Ok(ring) = builder.build(entries) {
             return Ok(ring);
         }
     }
     let mut builder = IoUring::builder();
     builder
+        .setup_no_sqarray()
         .setup_single_issuer()
         .setup_coop_taskrun()
         .setup_defer_taskrun();
     match builder.build(entries) {
         Ok(ring) => Ok(ring),
-        Err(_) => IoUring::new(entries),
+        Err(_) => IoUring::builder().setup_no_sqarray().build(entries),
     }
 }
 
@@ -2996,7 +3028,7 @@ fn evict_idle(shard: &mut Shard) {
             unsafe { libc::close(item.fd) };
         }
         pooled.retain(|item| {
-            if now.duration_since(item.idle_since) > IDLE_TTL || remaining == 0 {
+            if now.duration_since(item.idle_since) >= IDLE_TTL || remaining == 0 {
                 // SAFETY: The pool owns this descriptor and retain removes it.
                 unsafe { libc::close(item.fd) };
                 false
