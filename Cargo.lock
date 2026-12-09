@@ -1218,7 +1218,7 @@ dependencies = [
  "flate2",
  "html5ever",
  "libc",
- "lopdf 0.48.0",
+ "lopdf",
  "memchr",
  "pdftotext-rs",
  "pulldown-cmark",
@@ -2710,33 +2710,6 @@ dependencies = [
 
 [[package]]
 name = "lopdf"
-version = "0.47.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c6ad532ff9262dd4bfd6e085400cbb39959d48cb8d08518b01b68f77bdf6feca"
-dependencies = [
- "aes",
- "bitflags 2.13.2",
- "brotli-decompressor 5.0.3",
- "cbc",
- "ecb",
- "encoding_rs",
- "flate2",
- "getrandom 0.4.3",
- "indexmap 2.14.2",
- "itoa",
- "log 0.4.35",
- "md-5",
- "nom 8.0.0",
- "rand 0.10.4",
- "rangemap",
- "sha2",
- "stringprep",
- "thiserror 2.0.21",
- "weezl",
-]
-
-[[package]]
-name = "lopdf"
 version = "0.48.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e32d92ba4102ffe82657c3a174078dac23c6ba3190357ff0dd4e8c10585a3328"
@@ -3110,7 +3083,7 @@ name = "pdftotext-rs"
 version = "0.1.0"
 dependencies = [
  "flate2",
- "lopdf 0.47.0",
+ "lopdf",
 ]
 
 [[package]]
