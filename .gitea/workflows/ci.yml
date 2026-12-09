@@ -44,22 +44,22 @@ jobs:
       - run: bash scripts/check-ubuntu-baseline.sh
       - name: Verify regional state and worker admission on Ubuntu PD and TiKV
         env:
-          CORE_TEST_CONTAINER_RUNTIME: docker
+          CORE_TEST_CONTAINER_RUNTIME: podman
           CORE_TEST_PD_IMAGE: localhost/oxcrawl-pd:ubuntu26.04
           CORE_TEST_TIKV_IMAGE: localhost/oxcrawl-tikv:ubuntu26.04
         run: |
           set -euo pipefail
           for component in pd tikv; do
             image="localhost/oxcrawl-$component:ubuntu26.04"
-            docker build -f "deploy/tikv/Dockerfile.$component" -t "$image" deploy/tikv
-            docker run --rm --network none --entrypoint sh "$image" -ec '. /etc/os-release; test "$ID:$VERSION_ID" = ubuntu:26.04'
-            docker run --rm --network none "$image" --version
+            podman build -f "deploy/tikv/Dockerfile.$component" -t "$image" deploy/tikv
+            podman run --rm --network none --entrypoint sh "$image" -ec '. /etc/os-release; test "$ID:$VERSION_ID" = ubuntu:26.04'
+            podman run --rm --network none "$image" --version
           done
           bash scripts/test-regional-tikv.sh --state-only
       - name: Export deployment candidate
         shell: bash
         if: github.event_name == 'pull_request' && github.head_ref == 'codex/ubuntu-26.04'
-        run: docker save localhost/oxcrawl-pd:ubuntu26.04 localhost/oxcrawl-tikv:ubuntu26.04 | gzip -1 > "$RUNNER_TEMP/ubuntu-candidate.tar.gz"
+        run: podman save localhost/oxcrawl-pd:ubuntu26.04 localhost/oxcrawl-tikv:ubuntu26.04 | gzip -1 > "$RUNNER_TEMP/ubuntu-candidate.tar.gz"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: github.event_name == 'pull_request' && github.head_ref == 'codex/ubuntu-26.04'
         with:
