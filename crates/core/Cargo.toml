@@ -20,6 +20,7 @@ webpki = { package = "rustls-webpki", version = "0.103", default-features = fals
 rustls-pki-types = "1"
 aws-lc-rs = { version = "1", default-features = false, features = ["non-fips", "alloc"] }
 base64 = { workspace = true }
+aho-corasick = { workspace = true }
 async-trait = { workspace = true }
 encoding_rs = { workspace = true }
 flate2 = { workspace = true }
