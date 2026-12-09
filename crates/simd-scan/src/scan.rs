@@ -155,23 +155,24 @@ pub fn harvest_urls(chunk: &[u8], carry: &mut Vec<u8>) -> Vec<String> {
     let data = carry.as_slice();
     let mut i = 0;
     while i < data.len() {
-        let rest = &data[i..];
-        let href = memchr::memmem::find(rest, b"href");
-        let src = memchr::memmem::find(rest, b"src");
-        let next = match (href, src) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
+        // One scan for the first letter of either attribute. A later full
+        // search for both names repeats the same bytes.
+        let Some(rel) = memchr::memchr2(b'h', b's', &data[i..]) else {
+            break;
         };
-        let Some(rel) = next else { break };
         let abs = i + rel;
-        if let Some((value, consumed)) = read_attr_value(&data[abs..]) {
+        let window = &data[abs..];
+        if !window.starts_with(b"href") && !window.starts_with(b"src") {
+            i = abs + 1;
+            continue;
+        }
+        if let Some((value, consumed)) = read_attr_value(window) {
             if !value.is_empty() && !value.starts_with('#') {
                 found.push(value);
             }
             i = abs + consumed;
         } else {
+            // A name with no value ends the harvest, matching the previous scan.
             break;
         }
     }
@@ -282,6 +283,90 @@ mod tests {
         assert!(harvest_urls(b"<a hr", &mut carry).is_empty());
         let found = harvest_urls(b"ef=\"/next\">", &mut carry);
         assert_eq!(found, vec!["/next".to_string()]);
+    }
+
+    fn harvest_urls_rescan(chunk: &[u8], carry: &mut Vec<u8>) -> Vec<String> {
+        carry.extend_from_slice(chunk);
+        let mut found = Vec::new();
+        let data = carry.as_slice();
+        let mut i = 0;
+        while i < data.len() {
+            let rest = &data[i..];
+            let href = memchr::memmem::find(rest, b"href");
+            let src = memchr::memmem::find(rest, b"src");
+            let next = match (href, src) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+            let Some(rel) = next else { break };
+            let abs = i + rel;
+            if let Some((value, consumed)) = read_attr_value(&data[abs..]) {
+                if !value.is_empty() && !value.starts_with('#') {
+                    found.push(value);
+                }
+                i = abs + consumed;
+            } else {
+                break;
+            }
+        }
+        let keep = carry.len().saturating_sub(16);
+        carry.drain(..keep);
+        found
+    }
+
+    #[test]
+    fn harvest_matches_the_double_name_scan() {
+        let samples: &[&[u8]] = &[
+            b"hello href=\"/a\" src='/b' href=#skip",
+            b"href <a href=\"/ok\">",
+            b"shref=\"/c\"",
+            b"srcset=\"/d 1x\"",
+            b"no attributes here",
+            b"<a hr",
+        ];
+        for sample in samples {
+            let mut once = Vec::new();
+            let mut twice = Vec::new();
+            assert_eq!(
+                harvest_urls(sample, &mut once),
+                harvest_urls_rescan(sample, &mut twice),
+                "{}",
+                String::from_utf8_lossy(sample)
+            );
+            assert_eq!(once, twice);
+        }
+        let mut page = Vec::new();
+        for i in 0..2_000 {
+            page.extend(
+                format!("<p>text {i} <a href=\"/p{i}\">x</a> <img src='/i{i}.png'>").into_bytes(),
+            );
+        }
+        let mut once = Vec::new();
+        let mut twice = Vec::new();
+        assert_eq!(
+            harvest_urls(&page, &mut once),
+            harvest_urls_rescan(&page, &mut twice)
+        );
+        if std::env::var_os("CRAWL4RS_URL_BENCH").is_some() {
+            let started = std::time::Instant::now();
+            for _ in 0..8 {
+                let mut carry = Vec::new();
+                std::hint::black_box(harvest_urls(&page, &mut carry));
+            }
+            let single = started.elapsed();
+            let started = std::time::Instant::now();
+            for _ in 0..8 {
+                let mut carry = Vec::new();
+                std::hint::black_box(harvest_urls_rescan(&page, &mut carry));
+            }
+            let double = started.elapsed();
+            eprintln!(
+                "url harvest bytes {} single {single:?} double {double:?}",
+                page.len()
+            );
+        }
     }
 
     #[test]
