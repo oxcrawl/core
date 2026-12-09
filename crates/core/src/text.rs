@@ -20,6 +20,13 @@ fn continuous(c: char) -> bool {
 
 /// Byte ranges preserve original spacing and never split a grapheme cluster.
 pub fn text_units(text: &str) -> Vec<std::ops::Range<usize>> {
+    // ASCII word bounds in `unicode-segmentation` match UAX #29 without the category tables.
+    if text.is_ascii() {
+        return text
+            .unicode_word_indices()
+            .map(|(offset, word)| offset..offset + word.len())
+            .collect();
+    }
     let mut out = Vec::new();
     for (offset, word) in text.split_word_bound_indices() {
         if !word.chars().any(char::is_alphanumeric) {
@@ -41,6 +48,13 @@ pub fn text_word_count(text: &str) -> usize {
     text_units(text).len()
 }
 pub fn search_terms(text: &str) -> Vec<String> {
+    if text.is_ascii() {
+        let normalized = text.to_ascii_lowercase();
+        return text_units(&normalized)
+            .into_iter()
+            .map(|range| normalized[range].to_owned())
+            .collect();
+    }
     let normalized: String = text.nfkc().flat_map(char::to_lowercase).collect();
     let units = text_units(&normalized);
     let mut terms: Vec<String> = units
@@ -171,6 +185,77 @@ pub fn markdown_citations(markdown: &str) -> (String, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ascii_units_match_unicode_word_bounds() {
+        fn slow(text: &str) -> Vec<std::ops::Range<usize>> {
+            let mut out = Vec::new();
+            for (offset, word) in text.split_word_bound_indices() {
+                if !word.chars().any(char::is_alphanumeric) {
+                    continue;
+                }
+                out.push(offset..offset + word.len());
+            }
+            out
+        }
+        let samples = [
+            "don't",
+            "well-known",
+            "a.b",
+            "1.2",
+            "foo_bar",
+            "end.",
+            "hello, world",
+            "C++",
+            "100%",
+            "foo's",
+            "a:b",
+            "123abc",
+            "3.14",
+            "1,000",
+            "http://example.com",
+            "e.g.",
+            "rock'n'roll",
+            "a..b",
+            "word-",
+            "-word",
+            "it's",
+            "___",
+            "a_b",
+            "1.2.3",
+            "foo  bar",
+            "",
+            "Sentence 12 describes the product price and the public archive.",
+        ];
+        for sample in samples {
+            assert_eq!(text_units(sample), slow(sample), "{sample}");
+            let lowered = sample.to_ascii_lowercase();
+            let nfkc: String = sample.nfkc().flat_map(char::to_lowercase).collect();
+            assert_eq!(lowered, nfkc, "{sample}");
+            assert_eq!(
+                search_terms(sample),
+                slow(&nfkc)
+                    .into_iter()
+                    .map(|range| nfkc[range].to_owned())
+                    .collect::<Vec<_>>()
+            );
+        }
+        let mut state = 0x1234_5678_u64;
+        for _ in 0..2_000 {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            let len = (state % 48) as usize;
+            let mut bytes = Vec::with_capacity(len);
+            for _ in 0..len {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1);
+                bytes.push((state % 128) as u8);
+            }
+            let sample = String::from_utf8(bytes).unwrap();
+            assert_eq!(text_units(&sample), slow(&sample));
+        }
+    }
     #[test]
     fn multilingual() {
         assert_eq!(text_word_count("中文测试"), 4);
