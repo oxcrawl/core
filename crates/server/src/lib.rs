@@ -1658,7 +1658,6 @@ mod tests {
             ..Default::default()
         });
         let service = http_worker_for_frontier(frontier.clone()).await;
-        tokio::time::pause();
         let (stop, shutdown) = tokio::sync::watch::channel(false);
         let worker = tokio::spawn(service.drain_frontier("original".into(), shutdown));
         let deadline = Duration::from_secs(1);
@@ -1702,10 +1701,9 @@ mod tests {
             ..Default::default()
         });
         let service = http_worker_for_frontier(frontier.clone()).await;
-        tokio::time::pause();
         let (stop, shutdown) = tokio::sync::watch::channel(false);
         let worker = tokio::spawn(service.drain_frontier("fixture".into(), shutdown));
-        let retry = Duration::from_millis(CLAIM_REFRESH_MS);
+        let retry = Duration::from_millis(CLAIM_REFRESH_MS) + Duration::from_secs(2);
         tokio::time::timeout(retry, frontier.pulled.notified())
             .await
             .unwrap();
@@ -1720,8 +1718,7 @@ mod tests {
 
         // A new wake and a regular idle poll must both respect the failed claim's retry delay.
         frontier.signal_work("http").await.unwrap();
-        tokio::time::advance(Duration::from_secs(3)).await;
-        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
         assert_eq!(frontier.claims.load(Ordering::Relaxed), 2);
         assert_eq!(frontier.pulls.load(Ordering::Relaxed), 1);
 
@@ -1768,7 +1765,6 @@ mod tests {
             })
             .await
             .unwrap();
-        tokio::time::pause();
         let (stop, shutdown) = tokio::sync::watch::channel(false);
         let worker = tokio::spawn(service.drain_frontier("fixture".into(), shutdown));
         let deadline = Duration::from_secs(3);
@@ -1777,12 +1773,17 @@ mod tests {
             .unwrap();
         frontier.pulled.notified().await;
 
-        tokio::time::sleep(Duration::from_millis(CLAIM_REFRESH_MS + 1)).await;
+        tokio::time::timeout(Duration::from_millis(CLAIM_REFRESH_MS) + deadline, async {
+            while frontier.heartbeats.load(Ordering::Relaxed) < 2
+                || frontier.claims.load(Ordering::Relaxed) < 2
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("heartbeat and claims refresh while the pull is pending");
         assert_eq!(frontier.pulls.load(Ordering::Relaxed), 1);
-        assert!(frontier.heartbeats.load(Ordering::Relaxed) >= 2);
-        assert!(frontier.claims.load(Ordering::Relaxed) >= 2);
 
-        tokio::time::resume();
         resume.notify_one();
         tokio::time::timeout(deadline, frontier.acked.notified())
             .await

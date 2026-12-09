@@ -4,7 +4,11 @@ from ops import load,ssm_start,ssm_wait
 
 SCRIPT=r'''set -eu
 umask 077
-dnf install -y nftables >/dev/null
+. /etc/os-release
+test "$ID:$VERSION_ID" = ubuntu:26.04
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -qq
+apt-get install -y --no-install-recommends nftables >/dev/null
 install -d -m 0700 /etc/oxcrawl-security
 cat > /etc/oxcrawl-security/metadata.nft <<'NFT'
 table inet oxcrawl_signer_metadata {

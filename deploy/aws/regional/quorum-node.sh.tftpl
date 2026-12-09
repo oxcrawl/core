@@ -1,5 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
+. /etc/os-release
+test "$ID:$VERSION_ID" = ubuntu:26.04
+case "$(uname -r)" in
+  7.0.*-*) ;;
+  *) echo 'Ubuntu 26.04 hosts require Linux 7.0.' >&2; exit 1 ;;
+esac
 role='${role}'
 getent passwd tikv-service >/dev/null || useradd --system --no-create-home --shell /sbin/nologin tikv-service
 install -d -o tikv-service -g tikv-service -m 0700 /var/lib/oxcrawl-cluster
