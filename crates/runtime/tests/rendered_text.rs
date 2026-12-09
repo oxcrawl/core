@@ -97,7 +97,7 @@ async fn browser_and_auto_include_external_script_text_by_default() {
         assert!(
             result
                 .error_message
-                .contains("browser rendering produced no usable content"),
+                .contains("browser rendering produced no extracted content"),
             "{mode:?}: {}",
             result.error_message
         );
@@ -120,5 +120,6 @@ async fn browser_and_auto_include_external_script_text_by_default() {
         "{}",
         result.error_message
     );
+    assert!(result.markdown.raw.trim().is_empty());
     server.abort();
 }

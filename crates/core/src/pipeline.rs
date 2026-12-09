@@ -1635,6 +1635,8 @@ impl Pipeline {
         let has_pdf = page.pdf.as_ref().is_some_and(|bytes| !bytes.is_empty());
         let rendered_html = document_kind == "html"
             && (cfg.effective_fetch_mode() == FetchMode::Browser || upgrade.is_some());
+        let compatibility_notice =
+            rendered_html && browser_compatibility_notice(&processed.plain_text);
         let blocked = if has_pdf {
             None
         } else {
@@ -1649,7 +1651,7 @@ impl Pipeline {
                     response_block_reason(&page)
                 } else if loading_content {
                     Some("content region was still loading after browser rendering")
-                } else if rendered_html && browser_compatibility_notice(&processed.plain_text) {
+                } else if compatibility_notice {
                     Some("browser compatibility notice remained after rendering")
                 } else {
                     block_reason(page.status, html.as_bytes()).filter(|reason| match *reason {
@@ -1769,10 +1771,9 @@ impl Pipeline {
                 blocked,
                 None | Some("Near-empty content" | crate::model::STRUCTURAL_NO_BODY)
             ) {
-            format!(
-                "browser rendering produced no usable content; HTTP {}; final URL {}",
-                page.status, page.final_url
-            )
+            // The public Gateway recognizes this reason and gives callers a
+            // specific message while preserving the origin status on the page.
+            "automatic browser rendering produced no extracted content".into()
         } else if let Some(reason) = blocked {
             format!(
                 "response content rejected: {reason}; HTTP {}; final URL {}; decoded response bytes={}",
@@ -1800,7 +1801,11 @@ impl Pipeline {
             html,
             cleaned_html: processed.cleaned_html,
             fit_html: processed.fit_html,
-            markdown: processed.markdown,
+            markdown: if compatibility_notice && blocked.is_some() {
+                crate::MarkdownBody::default()
+            } else {
+                processed.markdown
+            },
             links: processed.links,
             media: processed.media,
             metadata: processed.metadata,
