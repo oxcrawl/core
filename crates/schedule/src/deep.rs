@@ -280,7 +280,10 @@ impl Discovery {
         let keywords = if config.keywords.is_empty() {
             None
         } else {
-            AhoCorasick::new(config.keywords.iter().map(|word| word.to_ascii_lowercase())).ok()
+            AhoCorasick::builder()
+                .ascii_case_insensitive(true)
+                .build(config.keywords.iter().map(String::as_str))
+                .ok()
         };
         let mut frontier = Frontier::new(config.strategy);
         let seen = HashSet::from([discovery_key(&seed, &config)]);
@@ -401,10 +404,13 @@ fn discovery_key(url: &str, deep: &DeepCrawlConfig) -> String {
 }
 
 fn domain_matches(host: &str, domain: &str) -> bool {
-    host.eq_ignore_ascii_case(domain)
-        || host
-            .to_ascii_lowercase()
-            .ends_with(&format!(".{}", domain.to_ascii_lowercase()))
+    if host.eq_ignore_ascii_case(domain) {
+        return true;
+    }
+    let Some(suffix) = host.get(host.len().saturating_sub(domain.len().saturating_add(1))..) else {
+        return false;
+    };
+    suffix.as_bytes().first() == Some(&b'.') && suffix[1..].eq_ignore_ascii_case(domain)
 }
 
 fn score_link(link: &Link, path: &str, matcher: Option<&AhoCorasick>) -> f64 {
@@ -412,7 +418,10 @@ fn score_link(link: &Link, path: &str, matcher: Option<&AhoCorasick>) -> f64 {
     let Some(matcher) = matcher else {
         return intrinsic;
     };
-    let hay = format!("{} {}", link.href, link.text).to_ascii_lowercase();
+    let mut hay = String::with_capacity(link.href.len() + link.text.len() + 1);
+    hay.push_str(&link.href);
+    hay.push(' ');
+    hay.push_str(&link.text);
     let hits = matcher.find_iter(&hay).count() as f64;
     let contextual = (hits / matcher.patterns_len().max(1) as f64).min(1.0);
     intrinsic * 0.3 + contextual * 0.7
@@ -422,10 +431,9 @@ fn intrinsic_score(text: &str, path: &str) -> f64 {
     let mut score: f64 = 0.2;
     let text = text.trim();
     if !text.is_empty()
-        && !matches!(
-            text.to_ascii_lowercase().as_str(),
-            "click here" | "here" | "read more"
-        )
+        && !text.eq_ignore_ascii_case("click here")
+        && !text.eq_ignore_ascii_case("here")
+        && !text.eq_ignore_ascii_case("read more")
     {
         score += 0.3;
     }
@@ -457,7 +465,8 @@ pub(crate) fn strip_fragment(url: &str) -> String {
 }
 
 pub(crate) fn is_cdn_cgi_path(path: &str) -> bool {
-    path.eq_ignore_ascii_case("/cdn-cgi") || path.to_ascii_lowercase().starts_with("/cdn-cgi/")
+    path.eq_ignore_ascii_case("/cdn-cgi")
+        || (path.len() >= 9 && path.as_bytes()[..9].eq_ignore_ascii_case(b"/cdn-cgi/"))
 }
 
 #[cfg(test)]
@@ -865,5 +874,152 @@ mod tests {
         assert_eq!(pages.len(), 3);
         assert!(pages[0].url.contains("/start"));
         assert_eq!(peak.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn link_checks_match_the_copying_scans() {
+        let hosts = [
+            ("WWW.Example.COM", "example.com", true),
+            ("cdn.example.com", "example.com", true),
+            ("example.com.evil", "example.com", false),
+            ("example.com", "example.com", true),
+            ("bücher.example", "example", true),
+            ("short", "example.com", false),
+            ("example.com.", "", true),
+            ("example.com", "", false),
+        ];
+        for (host, domain, expected) in hosts {
+            assert_eq!(
+                domain_matches(host, domain),
+                domain_matches_copy(host, domain),
+                "{host} {domain}"
+            );
+            assert_eq!(domain_matches(host, domain), expected, "{host} {domain}");
+        }
+        let paths = [
+            "/cdn-cgi",
+            "/CDN-CGI/trace",
+            "/cdn-cgi",
+            "/blog",
+            "/cdn-cgix",
+        ];
+        for path in paths {
+            assert_eq!(is_cdn_cgi_path(path), cdn_path_copy(path), "{path}");
+        }
+        let link = Link {
+            href: "https://Example.com/Docs".into(),
+            text: "Read More".into(),
+            ..Link::default()
+        };
+        let patterns = AhoCorasick::builder()
+            .ascii_case_insensitive(true)
+            .build(["docs", "machine learning"])
+            .unwrap();
+        let folded = AhoCorasick::new(["docs", "machine learning"]).unwrap();
+        assert_eq!(
+            score_link(&link, "/docs", Some(&patterns)),
+            score_link_copy(&link, "/docs", &folded)
+        );
+        let spanning = Link {
+            href: "machine".into(),
+            text: "learning".into(),
+            ..Link::default()
+        };
+        assert_eq!(
+            score_link(&spanning, "/", Some(&patterns)),
+            score_link_copy(&spanning, "/", &folded)
+        );
+        assert!(intrinsic_score("CLICK HERE", "/docs") < intrinsic_score("Docs", "/docs"));
+
+        if std::env::var_os("CRAWL4RS_SCAN_BENCH").is_some() {
+            let started = std::time::Instant::now();
+            for _ in 0..8 {
+                for (host, domain, _) in hosts {
+                    for _ in 0..20_000 {
+                        std::hint::black_box(domain_matches_copy(host, domain));
+                    }
+                }
+            }
+            let copied = started.elapsed();
+            let started = std::time::Instant::now();
+            for _ in 0..8 {
+                for (host, domain, _) in hosts {
+                    for _ in 0..20_000 {
+                        std::hint::black_box(domain_matches(host, domain));
+                    }
+                }
+            }
+            eprintln!("domain copy {copied:?} scan {:?}", started.elapsed());
+            let started = std::time::Instant::now();
+            for _ in 0..8 {
+                for path in paths {
+                    for _ in 0..20_000 {
+                        std::hint::black_box(cdn_path_copy(path));
+                    }
+                }
+            }
+            let copied = started.elapsed();
+            let started = std::time::Instant::now();
+            for _ in 0..8 {
+                for path in paths {
+                    for _ in 0..20_000 {
+                        std::hint::black_box(is_cdn_cgi_path(path));
+                    }
+                }
+            }
+            eprintln!("cdn copy {copied:?} scan {:?}", started.elapsed());
+            let started = std::time::Instant::now();
+            for _ in 0..8 {
+                for _ in 0..20_000 {
+                    std::hint::black_box(score_link_copy(&link, "/docs", &folded));
+                }
+            }
+            let copy_score = started.elapsed();
+            let started = std::time::Instant::now();
+            for _ in 0..8 {
+                for _ in 0..20_000 {
+                    std::hint::black_box(score_link(&link, "/docs", Some(&patterns)));
+                }
+            }
+            eprintln!("score copy {copy_score:?} scan {:?}", started.elapsed());
+        }
+    }
+
+    fn domain_matches_copy(host: &str, domain: &str) -> bool {
+        host.eq_ignore_ascii_case(domain)
+            || host
+                .to_ascii_lowercase()
+                .ends_with(&format!(".{}", domain.to_ascii_lowercase()))
+    }
+
+    fn cdn_path_copy(path: &str) -> bool {
+        path.eq_ignore_ascii_case("/cdn-cgi") || path.to_ascii_lowercase().starts_with("/cdn-cgi/")
+    }
+
+    fn score_link_copy(link: &Link, path: &str, matcher: &AhoCorasick) -> f64 {
+        let intrinsic = {
+            let mut score: f64 = 0.2;
+            let text = link.text.trim();
+            if !text.is_empty()
+                && !matches!(
+                    text.to_ascii_lowercase().as_str(),
+                    "click here" | "here" | "read more"
+                )
+            {
+                score += 0.3;
+            }
+            let segments = path.split('/').filter(|part| !part.is_empty()).count();
+            if segments > 0 && segments <= 4 && !path.contains('?') {
+                score += 0.3;
+            }
+            if path.chars().any(|ch| ch.is_ascii_alphabetic()) {
+                score += 0.2;
+            }
+            score.min(1.0)
+        };
+        let hay = format!("{} {}", link.href, link.text).to_ascii_lowercase();
+        let hits = matcher.find_iter(&hay).count() as f64;
+        let contextual = (hits / matcher.patterns_len().max(1) as f64).min(1.0);
+        intrinsic * 0.3 + contextual * 0.7
     }
 }
