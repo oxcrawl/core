@@ -1010,15 +1010,19 @@ mod tests {
     fn user_patterns_are_reused_and_bounded() {
         let pattern = r"cache-token-[0-9]+";
         assert_eq!(find_all("cache-token-7", pattern)[0], "cache-token-7");
-        let len = {
-            let cache = user_patterns();
-            assert!(cache.compiled.contains_key(pattern));
-            cache.compiled.len()
-        };
+        assert!(user_patterns().compiled.contains_key(pattern));
         assert_eq!(find_all("cache-token-8", pattern)[0], "cache-token-8");
         {
             let cache = user_patterns();
-            assert_eq!(cache.compiled.len(), len);
+            assert!(cache.compiled.contains_key(pattern));
+            assert_eq!(
+                cache
+                    .recent
+                    .iter()
+                    .filter(|key| key.as_str() == pattern)
+                    .count(),
+                1
+            );
         }
 
         assert!(find_all("x", "(unclosed").is_empty());
