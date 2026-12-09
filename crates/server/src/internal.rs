@@ -2293,7 +2293,12 @@ mod readiness_tests {
                     .as_ref()
                     .map_or(address, |socket| socket.local_addr().unwrap());
                 admit
-                    .set_trial_peers(&wake_address.to_string(), "fixture-token", engine.clone(), false)
+                    .set_trial_peers(
+                        &wake_address.to_string(),
+                        "fixture-token",
+                        engine.clone(),
+                        false,
+                    )
                     .unwrap();
             }
             let tenant = uuid::Uuid::new_v4().to_string();

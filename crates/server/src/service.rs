@@ -934,8 +934,7 @@ impl CrawlService {
             .filter(|spec| spec.trial_early_result)
             .and_then(|_| self.trial.results.reserve(&id));
         let outcome = self.admit_items(&header, page_limit, &items, wake).await;
-        if let (Some(registration), Ok(AdmitOutcome::Created { .. })) = (registration, &outcome)
-        {
+        if let (Some(registration), Ok(AdmitOutcome::Created { .. })) = (registration, &outcome) {
             registration.retain_until_wait();
         }
         outcome
