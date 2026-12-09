@@ -541,7 +541,7 @@ fn deref<'a>(doc: &'a LoDoc, obj: &'a Object) -> &'a Object {
 fn number(doc: &LoDoc, obj: &Object) -> Option<f32> {
     match deref(doc, obj) {
         Object::Integer(i) => Some(*i as f32),
-        Object::Real(r) => Some(*r),
+        Object::Real(r) => Some(*r as f32),
         _ => None,
     }
     .filter(|v| v.is_finite())
