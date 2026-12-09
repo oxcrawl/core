@@ -1,7 +1,7 @@
 use crate::MAX_INFORMATIONAL_RESPONSES;
 use crawl4rs_core::MAX_BODY_BYTES;
 use crawl4rs_html::{BodyOutput, BrotliDecoder, ZstdDecoder};
-use crawl4rs_simd::{HttpVersion, harvest_urls, parse_response_head};
+use crawl4rs_simd::{HttpVersion, find_header_end, harvest_urls, parse_response_head};
 use flate2::write::{DeflateDecoder, MultiGzDecoder};
 
 pub(crate) const HEAD_LIMIT: usize = 64 * 1024;
@@ -100,7 +100,22 @@ impl Http1 {
         }
         while !self.parsed {
             let take = data.len().min(HEAD_LIMIT - self.raw.len());
+            // `\r\n\r\n` is four bytes, so a new delimiter can start at most
+            // three bytes before the bytes just appended. An empty read still
+            // scans the whole buffer, which is how a finished block is parsed
+            // after an informational response is drained from the same chunk.
+            let scan_from = if take == 0 {
+                0
+            } else {
+                self.raw.len().saturating_sub(3)
+            };
             self.raw.extend_from_slice(&data[..take]);
+            if find_header_end(&self.raw[scan_from..]).is_none() {
+                if self.raw.len() == HEAD_LIMIT {
+                    self.reject_body();
+                }
+                return;
+            }
             let Some(head) = parse_response_head(&self.raw) else {
                 if self.raw.len() == HEAD_LIMIT {
                     self.reject_body();
@@ -653,6 +668,92 @@ mod tests {
         assert_eq!(http.headers, vec![("content-length".into(), "2".into())]);
         assert_eq!(http.decoded, b"ok");
         assert!(http.done && http.reusable());
+    }
+
+    #[test]
+    fn one_byte_reads_match_a_single_push() {
+        let response = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nX-Trace: abc\r\n\r\nhello";
+        let once = push(response);
+        let mut slow = Http1::new(false);
+        for byte in response {
+            slow.push(std::slice::from_ref(byte));
+        }
+        assert_eq!(slow.status, once.status);
+        assert_eq!(slow.headers, once.headers);
+        assert_eq!(slow.decoded, once.decoded);
+        assert!(slow.done && slow.reusable());
+    }
+
+    #[test]
+    fn header_delimiter_split_on_the_overlap_still_parses() {
+        let mut http = Http1::new(false);
+        http.push(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r");
+        assert!(!http.parsed);
+        http.push(b"\nX");
+        assert_eq!(http.status, 200);
+        assert_eq!(http.decoded, b"X");
+        assert!(http.done);
+
+        let mut early = Http1::new(false);
+        let response = b"HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+        for byte in response {
+            early.push(std::slice::from_ref(byte));
+        }
+        assert_eq!(early.status, 200);
+        assert_eq!(early.decoded, b"ok");
+        assert!(early.done && early.reusable());
+    }
+
+    #[test]
+    fn invalid_header_block_stays_malformed_when_later_bytes_arrive() {
+        let mut http = Http1::new(false);
+        http.push(b"HTTP/1.1 200 OK\r\nNot-A-Header\r\n\r\n");
+        assert!(http.malformed_head());
+        assert!(!http.parsed);
+        http.push(b"body-bytes");
+        assert!(http.malformed_head() && !http.parsed);
+        assert!(http.decoded.is_empty());
+    }
+
+    #[test]
+    fn unfinished_header_still_stops_at_the_limit_when_reads_are_short() {
+        let mut http = Http1::new(false);
+        let block = [b'a'; 100];
+        for _ in 0..(HEAD_LIMIT / block.len() + 2) {
+            if http.done {
+                break;
+            }
+            http.push(&block);
+        }
+        assert!(http.done && http.truncated && !http.reusable());
+    }
+
+    #[test]
+    fn header_byte_scan_bench() {
+        if std::env::var_os("CRAWL4RS_HEADER_BENCH").is_none() {
+            return;
+        }
+        let mut head = b"HTTP/1.1 200 OK\r\n".to_vec();
+        for i in 0..1500 {
+            head.extend(format!("X-{i}: value\r\n").into_bytes());
+        }
+        head.extend(b"Content-Length: 0\r\n\r\n");
+        let started = std::time::Instant::now();
+        for end in 1..=head.len() {
+            let _ = find_header_end(&head[..end]);
+        }
+        let full = started.elapsed();
+        let started = std::time::Instant::now();
+        let mut http = Http1::new(false);
+        for byte in &head {
+            http.push(std::slice::from_ref(byte));
+        }
+        let incremental = started.elapsed();
+        assert_eq!(http.status, 200);
+        eprintln!(
+            "header bytes {} full-rescan {full:?} incremental-push {incremental:?}",
+            head.len()
+        );
     }
 
     #[test]
