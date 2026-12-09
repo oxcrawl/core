@@ -1517,6 +1517,25 @@ mod contract_tests {
     use std::time::Duration;
 
     #[test]
+    fn shutdown_joins_idle_shards_after_the_last_wake() {
+        let (done, result) = std::sync::mpsc::sync_channel(1);
+        let worker = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let engine = UringEngine::spawn(4, false).unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+            done.send(runtime.block_on(engine.shutdown())).unwrap();
+        });
+        result
+            .recv_timeout(Duration::from_secs(3))
+            .expect("idle shards must exit without another timer wake")
+            .unwrap();
+        worker.join().unwrap();
+    }
+
+    #[test]
     fn refuses_invalid_shard_count() {
         assert!(UringEngine::spawn(0, false).is_err());
         assert!(UringEngine::spawn(65, false).is_err());

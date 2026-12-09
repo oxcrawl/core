@@ -51,6 +51,7 @@ async fn main() {
 
 fn usage() -> ! {
     eprintln!("usage: crawl4rs-biglocal serve | compare | measure [1..={PAGES}]");
+    eprintln!("set CRAWL4RS_SQPOLL=1 to request SQPOLL for the Core measurement");
     std::process::exit(2);
 }
 
@@ -306,9 +307,10 @@ fn document_urls(origins: &[String], count: usize) -> Vec<String> {
 }
 
 async fn measure_core(urls: &[String], ua: &str) -> Option<(Duration, Summary)> {
+    let sqpoll = std::env::var("CRAWL4RS_SQPOLL").as_deref() == Ok("1");
     let crawler = Crawler::bootstrap_async(Options {
         shards: 1,
-        sqpoll: false,
+        sqpoll,
         per_host_rps: 10_000.0,
         max_in_flight: CONCURRENCY,
         local_browser: false,
@@ -316,6 +318,13 @@ async fn measure_core(urls: &[String], ua: &str) -> Option<(Duration, Summary)> 
     })
     .await
     .expect("probe io_uring and start the HTTP crawler");
+    let ring_report = crawler.io_report();
+    let active = ring_report["capabilities"][0]["sqpoll"].as_bool();
+    if active != Some(sqpoll) {
+        eprintln!("SQPOLL benchmark mode unavailable: requested={sqpoll}, actual={active:?}");
+        return None;
+    }
+    eprintln!("Core benchmark SQPOLL active: {sqpoll}");
     let cfg = run_cfg(ua);
     let warmup_urls = &urls[..urls.len().min(CONCURRENCY)];
     let (elapsed, warmup) = measure_pages(&crawler, warmup_urls, cfg.clone()).await;

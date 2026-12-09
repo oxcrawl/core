@@ -5,9 +5,17 @@ set -euo pipefail
 command -v strace >/dev/null
 trace_dir=$(mktemp -d)
 trap 'rm -rf "$trace_dir"' EXIT
+if (( $# == 1 )); then
+  probe=("$1" dns_ring::tests)
+elif (( $# == 0 )); then
+  probe=(cargo test --locked -p crawl4rs-fetch-uring --lib dns_ring::tests)
+else
+  echo "Usage: $0 [FETCH_URING_TEST_BINARY]" >&2
+  exit 2
+fi
 strace -ff -yy -o "$trace_dir/trace" \
   -e trace=prctl,io_uring_setup,io_uring_enter,connect,accept,accept4,read,readv,write,writev,sendto,sendmsg,sendmmsg,recvfrom,recvmsg,recvmmsg,pread64,pwrite64 \
-  cargo test --locked -p crawl4rs-fetch-uring --lib dns_ring::tests
+  "${probe[@]}"
 python3 - "$trace_dir" <<'PY'
 import pathlib, re, sys
 files = [p for p in pathlib.Path(sys.argv[1]).glob('trace.*') if any(name in p.read_text() for name in ['PR_SET_NAME, "crawl4rs-dns-'])]
