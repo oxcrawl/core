@@ -37,6 +37,9 @@ jobs:
     name: Ubuntu PD and TiKV
     runs-on: core-linux-x64
     timeout-minutes: 30
+    env:
+      CORE_TEST_PD_IMAGE: localhost/oxcrawl-pd:ubuntu26.04-${{ github.run_id }}-${{ github.run_attempt }}
+      CORE_TEST_TIKV_IMAGE: localhost/oxcrawl-tikv:ubuntu26.04-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -45,12 +48,11 @@ jobs:
       - name: Verify regional state and worker admission on Ubuntu PD and TiKV
         env:
           CORE_TEST_CONTAINER_RUNTIME: podman
-          CORE_TEST_PD_IMAGE: localhost/oxcrawl-pd:ubuntu26.04
-          CORE_TEST_TIKV_IMAGE: localhost/oxcrawl-tikv:ubuntu26.04
         run: |
           set -euo pipefail
           for component in pd tikv; do
-            image="localhost/oxcrawl-$component:ubuntu26.04"
+            image_var="CORE_TEST_${component^^}_IMAGE"
+            image="${!image_var}"
             podman build -f "deploy/tikv/Dockerfile.$component" -t "$image" deploy/tikv
             podman run --rm --network none --entrypoint sh "$image" -ec '. /etc/os-release; test "$ID:$VERSION_ID" = ubuntu:26.04'
             podman run --rm --network none "$image" --version
@@ -59,7 +61,14 @@ jobs:
       - name: Export deployment candidate
         shell: bash
         if: github.event_name == 'pull_request' && github.head_ref == 'codex/ubuntu-26.04'
-        run: podman save localhost/oxcrawl-pd:ubuntu26.04 localhost/oxcrawl-tikv:ubuntu26.04 | gzip -1 > "$RUNNER_TEMP/ubuntu-candidate.tar.gz"
+        run: |
+          set -euo pipefail
+          # Preserve the deployment archive's canonical names across concurrent runs.
+          exec 9>"$RUNNER_TOOL_CACHE/oxcrawl-ubuntu-data-export.lock"
+          flock 9
+          podman tag "$CORE_TEST_PD_IMAGE" localhost/oxcrawl-pd:ubuntu26.04
+          podman tag "$CORE_TEST_TIKV_IMAGE" localhost/oxcrawl-tikv:ubuntu26.04
+          podman save localhost/oxcrawl-pd:ubuntu26.04 localhost/oxcrawl-tikv:ubuntu26.04 | gzip -1 > "$RUNNER_TEMP/ubuntu-candidate.tar.gz"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: github.event_name == 'pull_request' && github.head_ref == 'codex/ubuntu-26.04'
         with:
@@ -68,6 +77,10 @@ jobs:
           compression-level: 0
           if-no-files-found: error
           retention-days: 3
+
+      - name: Remove the run-local fixture images
+        if: always()
+        run: podman image rm --no-prune "$CORE_TEST_PD_IMAGE" "$CORE_TEST_TIKV_IMAGE" >/dev/null 2>&1 || true
 
   rust-quality:
     name: Rust quality

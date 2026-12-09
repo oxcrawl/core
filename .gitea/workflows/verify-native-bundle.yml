@@ -56,14 +56,14 @@ jobs:
           bash scripts/package-native-source.sh "$GITHUB_SHA" "$RUNNER_TEMP/core-source.tar.gz"
 
       - name: Prepare the Ubuntu 26.04 toolchain
-        run: podman build --platform linux/amd64 --target toolchain -t core-native-toolchain .
+        run: podman build --platform linux/amd64 --target toolchain -t "core-native-toolchain-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" .
 
       - name: Build offline and verify the resulting bundle
         env:
           CORE_TEST_CONTAINER_RUNTIME: podman
         run: |
           bash scripts/build-native-from-source.sh \
-            "$RUNNER_TEMP/core-source.tar.gz" "$RUNNER_TEMP/core-native" core-native-toolchain
+            "$RUNNER_TEMP/core-source.tar.gz" "$RUNNER_TEMP/core-native" "core-native-toolchain-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           cmp Cargo.lock "$RUNNER_TEMP/core-native/Cargo.lock"
           python3 scripts/native-bundle.py verify "$RUNNER_TEMP/core-native" "$GITHUB_SHA"
 
@@ -98,10 +98,13 @@ jobs:
             cmp "$RUNNER_TEMP/$image.inventory.tsv" "$RUNNER_TEMP/$image.installed.tsv"
           }
 
-          verify_image Dockerfile core-worker-check
-          verify_image Dockerfile.browser core-browser-check
+          worker_image="core-worker-check-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          browser_image="core-browser-check-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          trap 'docker image rm "$worker_image" "$browser_image" >/dev/null 2>&1 || true' EXIT
+          verify_image Dockerfile "$worker_image"
+          verify_image Dockerfile.browser "$browser_image"
           docker run --rm --network none --entrypoint /usr/local/bin/chromium \
-            core-browser-check --version
+            "$browser_image" --version
       - name: Export the verified native release candidate
         if: github.event_name == 'pull_request' && github.head_ref == 'codex/ubuntu-26.04'
         shell: bash
@@ -115,3 +118,6 @@ jobs:
           compression-level: 0
           if-no-files-found: error
           retention-days: 3
+      - name: Remove the run-local toolchain image
+        if: always()
+        run: podman image rm --no-prune "core-native-toolchain-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >/dev/null 2>&1 || true
