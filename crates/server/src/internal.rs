@@ -1977,6 +1977,14 @@ mod readiness_tests {
         use crawl4rs_core::{CrawlError, CrawlerRunConfig, FetchRequest, FetchedPage, Fetcher};
         use std::sync::atomic::{AtomicBool, Ordering};
 
+        if let Ok(filter) = std::env::var("OXCRAWL_TEST_PAGE_TRACE") {
+            tracing_subscriber::fmt()
+                .with_env_filter(filter)
+                .with_ansi(false)
+                .try_init()
+                .expect("page fixture tracing");
+        }
+
         struct DirectTransport {
             engine: Arc<crawl4rs_fetch_uring::UringEngine>,
             completed: AtomicBool,
@@ -2032,15 +2040,15 @@ mod readiness_tests {
             fn after(&self, _: &str, _: u16, _: &[(String, String)], _: &[u8]) {}
         }
 
-        struct FixtureBrowser {
+        struct FixtureOrigin {
             inner: Arc<dyn Fetcher>,
             address: std::net::SocketAddr,
         }
         #[async_trait]
-        impl Fetcher for FixtureBrowser {
+        impl Fetcher for FixtureOrigin {
             async fn fetch(&self, mut request: FetchRequest) -> Result<FetchedPage, CrawlError> {
                 // The production pipeline screens the public seed first. Only
-                // the test renderer redirects it to a disposable fixture.
+                // the test transport redirects it to a disposable fixture.
                 request.url = format!("http://{}/", self.address);
                 request.public_only = false;
                 request.network_policy = Some(crawl4rs_core::SharedNetworkPolicy(Arc::new(
@@ -2051,7 +2059,7 @@ mod readiness_tests {
                 )));
                 request.origin_budget = None;
                 self.inner.fetch(request).await.inspect_err(|error| {
-                    eprintln!("disposable Chromium fixture: {error}");
+                    eprintln!("disposable origin fixture: {error}");
                 })
             }
         }
@@ -2073,7 +2081,7 @@ mod readiness_tests {
             }));
             let http =
                 crawl4rs_async::spawn(async move { axum::serve(listener, fixture).await.unwrap() });
-            pipeline.browser = Arc::new(FixtureBrowser {
+            pipeline.browser = Arc::new(FixtureOrigin {
                 inner: chromium.pipeline().browser.clone(),
                 address,
             });
@@ -2081,9 +2089,38 @@ mod readiness_tests {
         } else {
             None
         };
+        let http_origin = if role == WorkerRole::Http {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let fixture = Router::new().route(
+                "/",
+                get(|| async {
+                    axum::response::Html("<html><body><main><h1>Direct HTTP fixture</h1><p>The loopback origin was fetched by the Core io_uring transport.</p></main></body></html>")
+                }),
+            );
+            let server =
+                crawl4rs_async::spawn(async move { axum::serve(listener, fixture).await.unwrap() });
+            pipeline.http = Arc::new(FixtureOrigin {
+                inner: Arc::new(
+                    crawl4rs_fetch_uring::UringEngine::start(1, false)
+                        .await
+                        .unwrap(),
+                ),
+                address,
+            });
+            Some(server)
+        } else {
+            None
+        };
         let mut worker = service(Crawler::from_pipeline(pipeline));
         worker.set_board_token(Some("fixture-token".into()));
-        worker.set_direct_fetch_slots(1, shutdown.clone()).unwrap();
+        let lanes = std::env::var("OXCRAWL_TEST_PAGE_LANES")
+            .map(|value| value.parse::<usize>().expect("positive lane count"))
+            .unwrap_or(1);
+        assert!((1..=16).contains(&lanes));
+        worker
+            .set_direct_fetch_slots(lanes.min(4), shutdown.clone())
+            .unwrap();
         worker.enable_direct_offers();
         let worker = Arc::new(worker);
         let (address, stop_ingress, ingress) =
@@ -2099,6 +2136,7 @@ mod readiness_tests {
             drop_reply: AtomicBool::new(false),
         });
         let mut admit = service(Crawler::idle());
+        admit.enable_direct_offers();
         let setup = match role {
             WorkerRole::Http => CrawlService::set_direct_fetch_peer,
             WorkerRole::Browser => CrawlService::set_direct_browser_peer,
@@ -2233,10 +2271,116 @@ mod readiness_tests {
         assert!(page.card.success, "{:?}", page.failure);
         if browser_fixture.is_some() {
             assert!(page.markdown.contains("Chromium rendered the direct page"));
+        } else {
+            assert!(page.markdown.contains("The loopback origin was fetched"));
         }
         assert_eq!(store.list_pages(&header.id, 0, 2).await.unwrap().len(), 1);
         store.delete_crawl(&header.id).await.unwrap();
 
+        if role == WorkerRole::Http
+            && let Some(gateway) = std::env::var_os("OXCRAWL_TEST_RPC_GATEWAY_BIN")
+        {
+            let wake_mode = std::env::var("OXCRAWL_TEST_PAGE_QUEUE_WAKE");
+            let unavailable_wake = if wake_mode.as_deref() == Ok("unavailable") {
+                let socket = tokio::net::TcpSocket::new_v4().unwrap();
+                socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+                Some(socket)
+            } else {
+                None
+            };
+            if matches!(wake_mode.as_deref(), Ok("1" | "unavailable")) {
+                let wake_address = unavailable_wake
+                    .as_ref()
+                    .map_or(address, |socket| socket.local_addr().unwrap());
+                admit
+                    .set_trial_peers(
+                        &wake_address.to_string(),
+                        "fixture-token",
+                        engine.clone(),
+                        false,
+                    )
+                    .unwrap();
+            }
+            let tenant = uuid::Uuid::new_v4().to_string();
+            let dir = directory.path().to_path_buf();
+            std::fs::write(dir.join("admit-slot"), "blue\n").unwrap();
+            let socket = dir.join("admit-blue.sock");
+            let state = Arc::new(WorkerState {
+                service: Arc::new(admit),
+                llm: Arc::new(crawl4rs_core::DisabledLlm),
+                token: Some("fixture-token".into()),
+                audit_read_token: None,
+                usage: None,
+            });
+            let (stop, shutdown) = crawl4rs_async::sync::watch::channel(false);
+            let rpc = tokio::spawn({
+                let socket = socket.clone();
+                async move { crate::local_rpc::serve(&socket, state, shutdown).await }
+            });
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while !socket.exists() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+            transport.drop_reply.store(false, Ordering::Relaxed);
+            let status = tokio::task::spawn_blocking({
+                let tenant = tenant.clone();
+                move || std::process::Command::new(gateway)
+                    .args(["--ignored", "--exact", "worker::local_rpc::admit_fixture::gateway_fetches_real_origin_through_local_admit"])
+                    .env("OXCRAWL_TEST_RPC_DIRECTORY", dir)
+                    .env("OXCRAWL_TEST_RPC_TENANT", tenant)
+                    .status()
+            }).await.unwrap().unwrap();
+            stop.send(true).unwrap();
+            rpc.await.unwrap().unwrap();
+            let tenant_count = std::env::var("OXCRAWL_TEST_PAGE_TENANTS")
+                .map(|value| value.parse::<usize>().expect("positive tenant count"))
+                .unwrap_or(1);
+            assert!((1..=lanes).contains(&tenant_count));
+            let mut crawls = Vec::with_capacity(tenant_count);
+            for index in 0..tenant_count {
+                let tenant = format!("{tenant}-{index}");
+                crawls.push(store.tenant_crawl_ids(&tenant).await.unwrap());
+            }
+            if !status.success() {
+                let ids: Vec<_> = crawls.iter().flatten().collect();
+                let mut states = std::collections::BTreeMap::new();
+                let mut pages = 0;
+                for &id in &ids {
+                    if let Some(header) = store.get(id).await.unwrap() {
+                        *states.entry(header.status).or_insert(0) += 1;
+                    }
+                    pages += store.list_pages(id, 0, 2).await.unwrap().len();
+                }
+                panic!(
+                    "Gateway fixture failed: {} admitted crawls, {pages} pages, states={states:?}",
+                    ids.len()
+                );
+            }
+            let samples = std::env::var("OXCRAWL_TEST_PAGE_SAMPLES")
+                .map(|value| value.parse::<usize>().expect("positive sample count"))
+                .unwrap_or(1);
+            assert!((1..=128).contains(&samples));
+            let warmup = std::env::var("OXCRAWL_TEST_PAGE_WARMUP")
+                .map(|value| value.parse::<usize>().expect("warmup sample count"))
+                .unwrap_or(0);
+            assert!(warmup <= 16);
+            let total = warmup + samples;
+            for (index, ids) in crawls.into_iter().enumerate() {
+                assert_eq!(
+                    ids.len(),
+                    total / tenant_count + usize::from(index < total % tenant_count)
+                );
+                for id in ids {
+                    assert_eq!(store.list_pages(&id, 0, 2).await.unwrap().len(), 1);
+                    store.delete_crawl(&id).await.unwrap();
+                }
+            }
+        } else {
+            drop(admit);
+        }
         stop_worker.send_replace(true);
         stop_ingress.send_replace(true);
         drain.await.unwrap();
@@ -2245,7 +2389,7 @@ mod readiness_tests {
             // Compio cancels on JoinHandle drop; there is no abort().
             drop(http);
         }
-        drop(admit);
+        drop(http_origin);
         drop(transport);
         Arc::try_unwrap(engine)
             .ok()

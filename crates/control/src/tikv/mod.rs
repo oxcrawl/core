@@ -16,7 +16,7 @@ mod public_archive;
 mod publisher;
 mod store;
 
-pub use store::TikvStore;
+pub use store::{DailyUsage, TikvStore};
 
 // Child modules already name these through the parent. Visibility stays inside
 // the control crate; the functions themselves remain in the store leaf.

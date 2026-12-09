@@ -1288,6 +1288,7 @@ mod tests {
         resume_pull: Option<Arc<tokio::sync::Notify>>,
         stall_after_pull: bool,
         heartbeats: AtomicU64,
+        assignment_changed: tokio::sync::Notify,
         stalled_epoch_reads: AtomicU64,
         epoch_stalled: tokio::sync::Notify,
         fail_claim: std::sync::atomic::AtomicBool,
@@ -1357,6 +1358,7 @@ mod tests {
             lane: &str,
         ) -> Result<(), crawl4rs_control::ControlError> {
             self.heartbeats.fetch_add(1, Ordering::Relaxed);
+            self.assignment_changed.notify_one();
             self.inner.heartbeat(replica, lane).await
         }
         async fn claim(
@@ -1365,6 +1367,7 @@ mod tests {
             lane: &str,
         ) -> Result<Vec<u32>, crawl4rs_control::ControlError> {
             self.claims.fetch_add(1, Ordering::Relaxed);
+            self.assignment_changed.notify_one();
             if self.fail_claim.load(Ordering::Relaxed) {
                 self.claim_rejected.notify_one();
                 return Err(crawl4rs_control::ControlError::msg(
@@ -1718,7 +1721,11 @@ mod tests {
 
         // A new wake and a regular idle poll must both respect the failed claim's retry delay.
         frontier.signal_work("http").await.unwrap();
-        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(
+            tokio::time::timeout(Duration::from_secs(3), frontier.claim_rejected.notified())
+                .await
+                .is_err()
+        );
         assert_eq!(frontier.claims.load(Ordering::Relaxed), 2);
         assert_eq!(frontier.pulls.load(Ordering::Relaxed), 1);
 
@@ -1777,11 +1784,11 @@ mod tests {
             while frontier.heartbeats.load(Ordering::Relaxed) < 2
                 || frontier.claims.load(Ordering::Relaxed) < 2
             {
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                frontier.assignment_changed.notified().await;
             }
         })
         .await
-        .expect("heartbeat and claims refresh while the pull is pending");
+        .expect("the active heartbeat and claim refresh must run while a pull is held");
         assert_eq!(frontier.pulls.load(Ordering::Relaxed), 1);
 
         resume.notify_one();

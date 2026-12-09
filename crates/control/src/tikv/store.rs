@@ -149,6 +149,7 @@ pub struct TikvStore {
     client: TransactionClient,
     contract: Option<crate::ClusterContract>,
     rps_milli: i64,
+    shard_page_usage: bool,
     benchmark_rate_override: Option<BenchmarkRateOverride>,
     /// Rotates where `pull` starts so a busy low partition cannot starve the rest.
     pull_cursor: AtomicUsize,
@@ -314,6 +315,8 @@ impl TikvStore {
                 client,
                 contract,
                 rps_milli: rps_milli_from_env(),
+                shard_page_usage: std::env::var("OXCRAWL_TIKV_SHARD_PAGE_USAGE").as_deref()
+                    == Ok("1"),
                 benchmark_rate_override: BenchmarkRateOverride::from_env(),
                 pull_cursor: AtomicUsize::new(0),
                 transaction_conflicts: AtomicU64::new(0),
@@ -3103,7 +3106,8 @@ impl TikvStore {
                 add_usage(
                     &mut txn,
                     &row.tenant,
-                    UsageRow {
+                    self.shard_page_usage.then_some(crawl_id.as_str()),
+                    DailyUsage {
                         pages: 1,
                         browser_pages: i64::from(usage.browser),
                         llm_calls: i64::from(usage.llm),
@@ -3473,7 +3477,8 @@ impl UsageLedger for TikvStore {
             add_usage(
                 &mut txn,
                 &tenant,
-                UsageRow {
+                None,
+                DailyUsage {
                     pages,
                     browser_pages,
                     artifact_bytes,
@@ -3493,18 +3498,18 @@ impl UsageLedger for TikvStore {
 async fn add_usage(
     txn: &mut Transaction,
     tenant: &str,
-    delta: UsageRow,
+    crawl_id: Option<&str>,
+    delta: DailyUsage,
 ) -> Result<(), ControlError> {
-    let key = usage_key(tenant, &today());
-    let mut row = match txn_get(txn, &key).await? {
-        Some(bytes) => serde_json::from_slice::<UsageRow>(&bytes)
-            .map_err(|err| ControlError::msg(err.to_string()))?,
-        None => UsageRow::default(),
+    let daily_key = usage_key(tenant, &today());
+    let key = match crawl_id {
+        Some(crawl_id) => usage_shard_key(&daily_key, xxh3_64(crawl_id.as_bytes()) % USAGE_SHARDS),
+        None => daily_key,
     };
-    row.pages = row.pages.saturating_add(delta.pages);
-    row.browser_pages = row.browser_pages.saturating_add(delta.browser_pages);
-    row.artifact_bytes = row.artifact_bytes.saturating_add(delta.artifact_bytes);
-    row.llm_calls = row.llm_calls.saturating_add(delta.llm_calls);
+    let mut row = txn_get(txn, &key)
+        .await?
+        .map_or_else(|| Ok(DailyUsage::default()), |bytes| decode_usage(&bytes))?;
+    row.accumulate(delta);
     let bytes = serde_json::to_vec(&row).map_err(|err| ControlError::msg(err.to_string()))?;
     txn_put(txn, &key, &bytes).await
 }
@@ -4100,12 +4105,59 @@ fn usage_key(tenant: &str, day: &str) -> String {
     format!("c4/u/{:016x}/{day}", xxh3_64(tenant.as_bytes()))
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-struct UsageRow {
-    pages: i64,
-    browser_pages: i64,
-    artifact_bytes: i64,
-    llm_calls: i64,
+const USAGE_SHARDS: u64 = 64;
+
+fn usage_shard_key(daily_key: &str, shard: u64) -> String {
+    format!("{daily_key}/s{shard:02x}")
+}
+
+fn decode_usage(bytes: &[u8]) -> Result<DailyUsage, ControlError> {
+    serde_json::from_slice(bytes).map_err(|err| ControlError::msg(err.to_string()))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct DailyUsage {
+    pub pages: i64,
+    pub browser_pages: i64,
+    pub artifact_bytes: i64,
+    pub llm_calls: i64,
+}
+
+impl DailyUsage {
+    fn accumulate(&mut self, delta: Self) {
+        self.pages = self.pages.saturating_add(delta.pages);
+        self.browser_pages = self.browser_pages.saturating_add(delta.browser_pages);
+        self.artifact_bytes = self.artifact_bytes.saturating_add(delta.artifact_bytes);
+        self.llm_calls = self.llm_calls.saturating_add(delta.llm_calls);
+    }
+}
+
+impl TikvStore {
+    /// Read both daily usage layouts from a single regional TiKV snapshot.
+    pub async fn daily_usage(&self, tenant: &str, day: &str) -> Result<DailyUsage, ControlError> {
+        if day.len() != 10
+            || !day.bytes().enumerate().all(|(index, byte)| match index {
+                4 | 7 => byte == b'-',
+                _ => byte.is_ascii_digit(),
+            })
+        {
+            return Err(ControlError::msg("usage day must use YYYY-MM-DD"));
+        }
+        let key = usage_key(tenant, day);
+        state_txn!(self, txn, false, {
+            let mut total = txn_get(&mut txn, &key)
+                .await?
+                .map_or_else(|| Ok(DailyUsage::default()), |bytes| decode_usage(&bytes))?;
+            let shards = txn
+                .batch_get((0..USAGE_SHARDS).map(|shard| usage_shard_key(&key, shard)))
+                .await
+                .map_err(txn_read_error)?;
+            for pair in shards {
+                total.accumulate(decode_usage(pair.value())?);
+            }
+            Ok(total)
+        })
+    }
 }
 
 pub(in crate::tikv) fn prefix_end(prefix: &str) -> String {
