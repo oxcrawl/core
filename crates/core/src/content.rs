@@ -240,18 +240,23 @@ pub fn passages(text: &str, query: &str, limit: usize) -> Vec<String> {
     let mut scored = Vec::new();
     for sentence in text.split(['.', '!', '?', '\n', '。', '！', '？', '۔']) {
         let sentence = sentence.trim();
-        if crate::text_word_count(sentence) == 0 {
+        // A sentence with no alphanumeric scalar has no Unicode words.
+        if !sentence.chars().any(char::is_alphanumeric) {
             continue;
         }
-        let lower = crate::search_terms(sentence).join(" ");
-        let score = if terms.is_empty() {
-            1
-        } else {
-            terms
-                .iter()
-                .filter(|term| lower.contains(term.as_str()))
-                .count()
-        };
+        if terms.is_empty() {
+            scored.push((1, sentence.to_string()));
+            continue;
+        }
+        let sentence_terms = crate::search_terms(sentence);
+        let score = terms
+            .iter()
+            .filter(|term| {
+                sentence_terms
+                    .iter()
+                    .any(|word| word.contains(term.as_str()))
+            })
+            .count();
         if score > 0 {
             scored.push((score, sentence.to_string()));
         }
@@ -1270,6 +1275,72 @@ mod tests {
             }
             eprintln!("branding copy {copied:?} scan {:?}", started.elapsed());
         }
+    }
+
+    #[test]
+    fn passage_scores_match_the_joined_term_scan() {
+        fn legacy(text: &str, query: &str, limit: usize) -> Vec<String> {
+            let terms = crate::search_terms(query);
+            let mut scored = Vec::new();
+            for sentence in text.split(['.', '!', '?', '\n', '。', '！', '？', '۔']) {
+                let sentence = sentence.trim();
+                if crate::text_word_count(sentence) == 0 {
+                    continue;
+                }
+                let lower = crate::search_terms(sentence).join(" ");
+                let score = if terms.is_empty() {
+                    1
+                } else {
+                    terms
+                        .iter()
+                        .filter(|term| lower.contains(term.as_str()))
+                        .count()
+                };
+                if score > 0 {
+                    scored.push((score, sentence.to_string()));
+                }
+            }
+            scored.sort_by_key(|entry| std::cmp::Reverse(entry.0));
+            scored
+                .into_iter()
+                .take(limit)
+                .map(|(_, text)| text)
+                .collect()
+        }
+        let samples = [
+            "The product archive is public. A second sentence follows!",
+            "中文测试。产品 archive.",
+            "cafe\u{301} price. Don't stop.",
+            "category catalog. The cat sat.",
+            "㎏ only. !!!",
+            "",
+        ];
+        for sample in samples {
+            for query in ["", "product", "中文", "archive", "cat", "price"] {
+                assert_eq!(
+                    passages(sample, query, 5),
+                    legacy(sample, query, 5),
+                    "{sample:?} {query:?}"
+                );
+            }
+        }
+    }
+    #[test]
+    fn passage_scan_bench() {
+        if std::env::var_os("CRAWL4RS_SCAN_BENCH").is_none() {
+            return;
+        }
+        let mut text = String::new();
+        for i in 0..4_000 {
+            text.push_str(&format!(
+                "Sentence {i} describes the product price and the public archive. "
+            ));
+        }
+        let started = std::time::Instant::now();
+        for _ in 0..8 {
+            std::hint::black_box(passages(&text, "product archive", 5));
+        }
+        eprintln!("passages {:?} bytes={}", started.elapsed(), text.len());
     }
 
     fn branding_lower_copy(html: &str) -> serde_json::Value {
