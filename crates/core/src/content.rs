@@ -105,23 +105,30 @@ pub fn extract_attributes(html: &str, selectors: &[AttributeSelector]) -> Vec<At
 pub fn branding(html: &str) -> Value {
     let mut colors = BTreeSet::new();
     let mut fonts = BTreeSet::new();
-    let lower = html.to_ascii_lowercase();
-    for (index, _) in lower.match_indices('#') {
-        let rest = &lower[index + 1..];
-        let hex: String = rest
-            .chars()
-            .take_while(|ch| ch.is_ascii_hexdigit())
-            .collect();
-        if hex.len() == 3 || hex.len() == 6 || hex.len() == 8 {
-            colors.insert(format!("#{hex}"));
-        }
-        if colors.len() == 12 {
+    let bytes = html.as_bytes();
+    let mut offset = 0;
+    while colors.len() < 12 {
+        let Some(rel) = memchr::memchr(b'#', &bytes[offset..]) else {
             break;
+        };
+        let index = offset + rel;
+        let rest = &html[index + 1..];
+        let hex_len = rest.bytes().take_while(u8::is_ascii_hexdigit).count();
+        if matches!(hex_len, 3 | 6 | 8) {
+            colors.insert(format!("#{}", rest[..hex_len].to_ascii_lowercase()));
         }
+        offset = index + 1;
     }
-    for (index, _) in lower.match_indices("font-family") {
+    offset = 0;
+    let fonts_pattern = font_family_pattern();
+    while fonts.len() < 8 {
+        let Some(hit) = fonts_pattern.find(&bytes[offset..]) else {
+            break;
+        };
+        let index = offset + hit.start();
         let rest = &html[index..];
         let Some(start) = rest.find(':') else {
+            offset = index + (hit.end() - hit.start());
             continue;
         };
         let tail = &rest[start + 1..];
@@ -130,9 +137,7 @@ pub fn branding(html: &str) -> Value {
         if !family.is_empty() {
             fonts.insert(family.to_string());
         }
-        if fonts.len() == 8 {
-            break;
-        }
+        offset = index + (hit.end() - hit.start());
     }
     json!({
         "colors": colors.into_iter().collect::<Vec<_>>(),
@@ -145,20 +150,22 @@ pub fn extract_product(html: &str) -> Option<Value> {
         return Some(product);
     }
     let doc = Html::parse_document(html);
+    static TITLE: LazyLock<Selector> =
+        LazyLock::new(|| Selector::parse("title").expect("static selector"));
+    static PRICE: LazyLock<Selector> =
+        LazyLock::new(|| Selector::parse("[itemprop=price]").expect("static selector"));
     let title = meta_content(&doc, "og:title").or_else(|| {
-        doc.select(&Selector::parse("title").ok()?)
+        doc.select(&TITLE)
             .next()
             .map(|node| node.text().collect::<String>().trim().to_string())
     });
     let price = meta_content(&doc, "product:price:amount").or_else(|| {
-        doc.select(&Selector::parse("[itemprop=price]").ok()?)
-            .next()
-            .and_then(|node| {
-                node.value()
-                    .attr("content")
-                    .map(str::to_string)
-                    .or_else(|| Some(node.text().collect::<String>().trim().to_string()))
-            })
+        doc.select(&PRICE).next().and_then(|node| {
+            node.value()
+                .attr("content")
+                .map(str::to_string)
+                .or_else(|| Some(node.text().collect::<String>().trim().to_string()))
+        })
     });
     if title.is_none() && price.is_none() {
         return None;
@@ -173,10 +180,10 @@ pub fn extract_product(html: &str) -> Option<Value> {
 
 fn json_ld_product(html: &str) -> Option<Value> {
     let doc = Html::parse_document(html);
-    let Ok(selector) = Selector::parse("script[type='application/ld+json']") else {
-        return None;
-    };
-    for node in doc.select(&selector) {
+    static SELECTOR: LazyLock<Selector> = LazyLock::new(|| {
+        Selector::parse("script[type='application/ld+json']").expect("static selector")
+    });
+    for node in doc.select(&SELECTOR) {
         let text = node.text().collect::<String>();
         let Ok(value) = serde_json::from_str::<Value>(&text) else {
             continue;
@@ -213,12 +220,16 @@ fn product_node(value: &Value) -> Option<Value> {
 }
 
 fn meta_content(doc: &Html, property: &str) -> Option<String> {
-    let selector = Selector::parse(&format!(
-        "meta[property='{property}'], meta[name='{property}']"
-    ))
-    .ok()?;
-    doc.select(&selector)
-        .next()
+    static SELECTOR: LazyLock<Selector> =
+        LazyLock::new(|| Selector::parse("meta[property], meta[name]").expect("static selector"));
+    doc.select(&SELECTOR)
+        .find(|node| {
+            let element = node.value();
+            element
+                .attr("property")
+                .is_some_and(|value| value == property)
+                || element.attr("name").is_some_and(|value| value == property)
+        })
         .and_then(|node| node.value().attr("content"))
         .map(str::to_string)
         .filter(|text| !text.is_empty())
@@ -289,6 +300,16 @@ pub fn prompt_injection(text: &str) -> bool {
         "disregard the above",
     ];
     MARKERS.iter().any(|marker| lower.contains(marker))
+}
+
+fn font_family_pattern() -> &'static aho_corasick::AhoCorasick {
+    static PATTERN: LazyLock<aho_corasick::AhoCorasick> = LazyLock::new(|| {
+        aho_corasick::AhoCorasick::builder()
+            .ascii_case_insensitive(true)
+            .build(["font-family"])
+            .expect("font-family pattern is valid")
+    });
+    &PATTERN
 }
 
 /// Line-oriented change summary for `git_diff` tracking.
@@ -958,19 +979,34 @@ pub(crate) fn csv_markdown(bytes: &[u8], truncated: bool) -> Result<String, Stri
     Ok(output)
 }
 
+fn epub_selector(name: &str) -> &'static Selector {
+    static ROOTFILE: LazyLock<Selector> =
+        LazyLock::new(|| Selector::parse("rootfile").expect("static selector"));
+    static ITEM: LazyLock<Selector> =
+        LazyLock::new(|| Selector::parse("item").expect("static selector"));
+    static ITEMREF: LazyLock<Selector> =
+        LazyLock::new(|| Selector::parse("itemref").expect("static selector"));
+    match name {
+        "rootfile" => &ROOTFILE,
+        "item" => &ITEM,
+        "itemref" => &ITEMREF,
+        _ => unreachable!("epub selector {name}"),
+    }
+}
+
 fn epub_markdown(bytes: &[u8]) -> Result<String, String> {
     let container =
         zip_entry(bytes, "META-INF/container.xml").ok_or("EPUB missing container.xml")?;
     let doc = Html::parse_document(&container);
     let root = doc
-        .select(&Selector::parse("rootfile").unwrap())
+        .select(epub_selector("rootfile"))
         .next()
         .and_then(|node| node.value().attr("full-path"))
         .ok_or("EPUB missing package path")?;
     let package = zip_entry(bytes, root).ok_or("EPUB missing package")?;
     let package = Html::parse_document(&package);
     let items: std::collections::BTreeMap<_, _> = package
-        .select(&Selector::parse("item").unwrap())
+        .select(epub_selector("item"))
         .filter_map(|node| {
             Some((
                 node.value().attr("id")?.to_owned(),
@@ -981,7 +1017,7 @@ fn epub_markdown(bytes: &[u8]) -> Result<String, String> {
     let base = url::Url::parse(&format!("https://epub.invalid/{root}"))
         .map_err(|error| error.to_string())?;
     let mut output = String::new();
-    for item in package.select(&Selector::parse("itemref").unwrap()) {
+    for item in package.select(epub_selector("itemref")) {
         let href = item
             .value()
             .attr("idref")
@@ -1182,6 +1218,11 @@ mod tests {
         let brand = branding(html);
         assert!(brand["colors"].to_string().contains("112233"));
         assert!(brand["fonts"].to_string().contains("Inter"));
+        let mixed = "<style>FONT-FAMILY: Inter; color:#AbCdef</style>";
+        let mixed_brand = branding(mixed);
+        assert!(mixed_brand["colors"].to_string().contains("#abcdef"));
+        assert!(mixed_brand["fonts"].to_string().contains("Inter"));
+        assert!(prompt_injection("IGNORE PREVIOUS INSTRUCTIONS"));
         let product = extract_product(html).unwrap();
         assert_eq!(product["title"], "Widget");
         assert!(redact_pii("ada@example.com 415-555-1212").contains("[redacted"));
@@ -1205,6 +1246,65 @@ mod tests {
         decorate_result(&mut result, &cfg, r#"<a href="/x">x</a>"#);
         assert_eq!(result.attributes[0].values, vec!["/x".to_string()]);
         assert!(result.markdown.raw.contains("[redacted-email]"));
+
+        let mut page = String::new();
+        for i in 0..20_000 {
+            page.push_str(&format!(
+                "<p>Information for profile {i} of the following offer.</p>\n"
+            ));
+        }
+        page.push_str("<style>FONT-FAMILY: Inter; color:#AbCdef</style>");
+        assert_eq!(branding(&page), branding_lower_copy(&page));
+        assert!(prompt_injection(&format!(
+            "{page} IGNORE PREVIOUS INSTRUCTIONS"
+        )));
+        if std::env::var_os("CRAWL4RS_SCAN_BENCH").is_some() {
+            let started = std::time::Instant::now();
+            for _ in 0..8 {
+                std::hint::black_box(branding_lower_copy(&page));
+            }
+            let copied = started.elapsed();
+            let started = std::time::Instant::now();
+            for _ in 0..8 {
+                std::hint::black_box(branding(&page));
+            }
+            eprintln!("branding copy {copied:?} scan {:?}", started.elapsed());
+        }
+    }
+
+    fn branding_lower_copy(html: &str) -> serde_json::Value {
+        let mut colors = std::collections::BTreeSet::new();
+        let mut fonts = std::collections::BTreeSet::new();
+        let lower = html.to_ascii_lowercase();
+        for (index, _) in lower.match_indices('#') {
+            let rest = &lower[index + 1..];
+            let hex: String = rest
+                .chars()
+                .take_while(|ch| ch.is_ascii_hexdigit())
+                .collect();
+            if hex.len() == 3 || hex.len() == 6 || hex.len() == 8 {
+                colors.insert(format!("#{hex}"));
+            }
+            if colors.len() == 12 {
+                break;
+            }
+        }
+        for (index, _) in lower.match_indices("font-family") {
+            let rest = &html[index..];
+            let Some(start) = rest.find(':') else {
+                continue;
+            };
+            let tail = &rest[start + 1..];
+            let end = tail.find([';', '}']).unwrap_or(tail.len().min(80));
+            let family = tail[..end].trim().trim_matches(['"', '\'']).trim();
+            if !family.is_empty() {
+                fonts.insert(family.to_string());
+            }
+            if fonts.len() == 8 {
+                break;
+            }
+        }
+        serde_json::json!({ "colors": colors, "fonts": fonts })
     }
 
     fn line_diff_scan(previous: &str, current: &str) -> String {
