@@ -6,7 +6,7 @@ use crawl4rs_core::{
 };
 use std::{
     collections::HashMap,
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 use url::Url;
@@ -26,6 +26,144 @@ struct Group {
     rules: Vec<Rule>,
     delay: f64,
     signals: ContentSignals,
+    /// Longest-match index. Rebuilt after a Redis round-trip; not part of the policy document.
+    #[serde(skip)]
+    index: OnceLock<RuleIndex>,
+}
+/// Byte trie of `*` free rules. The node reached by the longest matching prefix wins.
+#[derive(Debug, Clone)]
+struct PrefixTrie {
+    allow: Vec<Option<bool>>,
+    head: Vec<u32>,
+    edge_byte: Vec<u8>,
+    edge_child: Vec<u32>,
+    edge_next: Vec<u32>,
+}
+#[derive(Debug, Clone, Default)]
+struct RuleIndex {
+    prefixes: Option<PrefixTrie>,
+    exact: HashMap<String, bool>,
+    globs: Vec<Rule>,
+}
+impl RuleIndex {
+    fn build(rules: &[Rule]) -> Self {
+        let mut prefix_allow = HashMap::<String, bool>::new();
+        let mut exact = HashMap::<String, bool>::new();
+        let mut globs = Vec::new();
+        let prefer_allow = |slot: &mut bool, allow: bool| {
+            if allow {
+                *slot = true;
+            }
+        };
+        for rule in rules {
+            if rule.path.is_empty() {
+                continue;
+            }
+            let allow = rule.allow;
+            if rule.path.as_bytes().contains(&b'*') {
+                globs.push(rule.clone());
+                continue;
+            }
+            if let Some(path) = rule.path.strip_suffix('$') {
+                exact
+                    .entry(path.to_owned())
+                    .and_modify(|slot| prefer_allow(slot, allow))
+                    .or_insert(allow);
+            } else {
+                prefix_allow
+                    .entry(rule.path.clone())
+                    .and_modify(|slot| prefer_allow(slot, allow))
+                    .or_insert(allow);
+            }
+        }
+        let prefixes = if prefix_allow.is_empty() {
+            None
+        } else {
+            Some(PrefixTrie::from_rules(prefix_allow))
+        };
+        Self {
+            prefixes,
+            exact,
+            globs,
+        }
+    }
+}
+impl PrefixTrie {
+    fn from_rules(rules: HashMap<String, bool>) -> Self {
+        let mut trie = Self {
+            allow: vec![None],
+            head: vec![u32::MAX],
+            edge_byte: Vec::new(),
+            edge_child: Vec::new(),
+            edge_next: Vec::new(),
+        };
+        for (pattern, allow) in rules {
+            trie.insert(&pattern, allow);
+        }
+        trie
+    }
+    fn insert(&mut self, pattern: &str, allow: bool) {
+        let mut node = 0u32;
+        for byte in pattern.bytes() {
+            node = self.child(node, byte);
+        }
+        let slot = &mut self.allow[node as usize];
+        *slot = Some(slot.unwrap_or(false) || allow);
+    }
+    fn child(&mut self, node: u32, byte: u8) -> u32 {
+        let mut edge = self.head[node as usize];
+        while edge != u32::MAX {
+            if self.edge_byte[edge as usize] == byte {
+                return self.edge_child[edge as usize];
+            }
+            edge = self.edge_next[edge as usize];
+        }
+        let child = self.allow.len() as u32;
+        self.allow.push(None);
+        self.head.push(u32::MAX);
+        let edge = self.edge_byte.len() as u32;
+        self.edge_byte.push(byte);
+        self.edge_child.push(child);
+        self.edge_next.push(self.head[node as usize]);
+        self.head[node as usize] = edge;
+        child
+    }
+    fn longest(&self, path: &str) -> Option<(usize, bool)> {
+        let mut node = 0u32;
+        let mut found = None;
+        if let Some(allow) = self.allow[0] {
+            found = Some((0, allow));
+        }
+        for (len, byte) in path.bytes().enumerate() {
+            let mut edge = self.head[node as usize];
+            let mut next = None;
+            while edge != u32::MAX {
+                if self.edge_byte[edge as usize] == byte {
+                    next = Some(self.edge_child[edge as usize]);
+                    break;
+                }
+                edge = self.edge_next[edge as usize];
+            }
+            let Some(child) = next else {
+                break;
+            };
+            node = child;
+            if let Some(allow) = self.allow[node as usize] {
+                found = Some((len + 1, allow));
+            }
+        }
+        found
+    }
+}
+impl Group {
+    fn rule_index(&self) -> &RuleIndex {
+        if let Some(index) = self.index.get() {
+            return index;
+        }
+        let built = RuleIndex::build(&self.rules);
+        let _ = self.index.set(built);
+        self.index.get().expect("robots rule index")
+    }
 }
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct RobotsTxt {
@@ -154,24 +292,36 @@ impl RobotsTxt {
         }
     }
     pub fn allowed(&self, ua: &str, path: &str) -> bool {
+        fn prefer(winner: &mut Option<(usize, bool)>, len: usize, allow: bool) {
+            if winner.is_none_or(|(n, prev)| len > n || (len == n && allow && !prev)) {
+                *winner = Some((len, allow));
+            }
+        }
         let path = normalize(path);
         let mut winner: Option<(usize, bool)> = None;
-        for g in self.selected(ua) {
-            for rule in &g.rules {
-                if rule.path.is_empty() || !pattern_matches(&rule.path, &path) {
+        for group in self.selected(ua) {
+            let index = group.rule_index();
+            if let Some(prefixes) = &index.prefixes
+                && let Some((len, allow)) = prefixes.longest(&path)
+            {
+                prefer(&mut winner, len, allow);
+            }
+            if let Some(allow) = index.exact.get(&path) {
+                prefer(&mut winner, path.len(), *allow);
+            }
+            for rule in &index.globs {
+                if !pattern_matches(&rule.path, &path) {
                     continue;
                 }
                 let len = rule
                     .path
                     .bytes()
-                    .filter(|b| *b != b'*' && *b != b'$')
+                    .filter(|byte| *byte != b'*' && *byte != b'$')
                     .count();
-                if winner.is_none_or(|(n, allow)| len > n || (len == n && rule.allow && !allow)) {
-                    winner = Some((len, rule.allow));
-                }
+                prefer(&mut winner, len, rule.allow);
             }
         }
-        winner.map(|(_, a)| a).unwrap_or(true)
+        winner.map(|(_, allow)| allow).unwrap_or(true)
     }
     pub fn delay_secs(&self, ua: &str) -> f64 {
         self.selected(ua)
@@ -224,7 +374,16 @@ pub(in crate::robots) fn normalize(value: &str) -> String {
 }
 pub(in crate::robots) fn pattern_matches(pattern: &str, text: &str) -> bool {
     let anchored = pattern.ends_with('$');
-    let p = pattern.strip_suffix('$').unwrap_or(pattern).as_bytes();
+    let pattern = pattern.strip_suffix('$').unwrap_or(pattern);
+    // A rule without `*` is a prefix, or an exact path when it ends in `$`.
+    if !pattern.as_bytes().contains(&b'*') {
+        return if anchored {
+            text == pattern
+        } else {
+            text.starts_with(pattern)
+        };
+    }
+    let p = pattern.as_bytes();
     let t = text.as_bytes();
     let (mut i, mut j, mut star, mut mark) = (0, 0, None, 0);
     loop {
@@ -1065,6 +1224,38 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
+    fn robots_match_bench() {
+        if std::env::var_os("CRAWL4RS_SCAN_BENCH").is_none() {
+            return;
+        }
+        let mut body = String::from("User-agent: *\n");
+        for i in 0..4_000 {
+            body.push_str(&format!(
+                "Disallow: /dir{i}/private\nAllow: /dir{i}/private/public\n"
+            ));
+        }
+        let robots = parse_robots(&body);
+        let paths: Vec<String> = (0..500)
+            .map(|i| format!("/dir{}/private/page", i * 8))
+            .collect();
+        let index_started = std::time::Instant::now();
+        std::hint::black_box(robots.allowed("oxcrawl/1", &paths[0]));
+        let indexed = index_started.elapsed();
+        let started = std::time::Instant::now();
+        for _ in 0..8 {
+            for path in &paths {
+                std::hint::black_box(robots.allowed("oxcrawl/1", path));
+            }
+        }
+        eprintln!(
+            "robots index {indexed:?} checks {:?} rules={} paths={}",
+            started.elapsed(),
+            8_000,
+            paths.len()
+        );
+    }
+
+    #[test]
     fn full_robots_cache_preserves_fresh_in_use_and_paced_entries() {
         let mut cache = OriginCache::default();
         let now = Instant::now();
@@ -1177,6 +1368,69 @@ mod tests {
             r.signals("otherbot/1").saving,
             Some(crawl4rs_core::SavingMode::Reference)
         );
+    }
+    #[test]
+    fn longest_prefix_survives_a_policy_round_trip() {
+        let robots = parse_robots(
+            "User-agent: *\nDisallow: /\nAllow: /public\nDisallow: /public/secret\nAllow: /public$\n",
+        );
+        assert!(!robots.allowed("bot", "/"));
+        assert!(robots.allowed("bot", "/public"));
+        assert!(!robots.allowed("bot", "/public/secret"));
+        assert!(robots.allowed("bot", "/public/other"));
+        let encoded = serde_json::to_string(&robots).unwrap();
+        let restored: RobotsTxt = serde_json::from_str(&encoded).unwrap();
+        assert!(restored.allowed("bot", "/public"));
+        assert!(!restored.allowed("bot", "/public/secret"));
+        assert!(!restored.allowed("bot", "/secret"));
+    }
+    #[test]
+    fn indexed_allowed_matches_a_linear_scan() {
+        fn linear(rules: &[&Rule], path: &str) -> bool {
+            let mut winner: Option<(usize, bool)> = None;
+            for rule in rules {
+                if rule.path.is_empty() || !pattern_matches(&rule.path, path) {
+                    continue;
+                }
+                let len = rule
+                    .path
+                    .bytes()
+                    .filter(|byte| *byte != b'*' && *byte != b'$')
+                    .count();
+                if winner.is_none_or(|(n, allow)| len > n || (len == n && rule.allow && !allow)) {
+                    winner = Some((len, rule.allow));
+                }
+            }
+            winner.map(|(_, allow)| allow).unwrap_or(true)
+        }
+        let mut body = String::from("User-agent: *\n");
+        for i in 0..200 {
+            body.push_str(&format!(
+                "Disallow: /dir{i}/private\nAllow: /dir{i}/private/public$\n"
+            ));
+            if i % 17 == 0 {
+                body.push_str(&format!("Disallow: /dir{i}/*.pdf$\n"));
+            }
+        }
+        let robots = parse_robots(&body);
+        let rules: Vec<&Rule> = robots
+            .groups
+            .iter()
+            .flat_map(|group| &group.rules)
+            .collect();
+        for i in 0..80 {
+            for path in [
+                format!("/dir{i}/private/page"),
+                format!("/dir{i}/private/public"),
+                format!("/dir{i}/private/public/more"),
+                format!("/dir{i}/notes.pdf"),
+                format!("/dir{i}/notes.pdf?x=1"),
+                format!("/other{i}"),
+            ] {
+                let expected = linear(&rules, &normalize(&path));
+                assert_eq!(robots.allowed("*", &path), expected, "{path}");
+            }
+        }
     }
     #[test]
     fn patterns_encoding_query_and_longest_allow() {
