@@ -740,17 +740,24 @@ pub fn usable_content(body: &[u8]) -> bool {
 }
 
 fn remove_ci(hay: &str, needle: &str) -> String {
-    let lower = hay.to_ascii_lowercase();
-    let target = needle.to_ascii_lowercase();
-    let mut out = String::new();
-    let mut i = 0;
+    if needle.is_empty() {
+        return hay.to_string();
+    }
+    let needle_bytes = needle.as_bytes();
     let bytes = hay.as_bytes();
+    let mut out = String::with_capacity(hay.len());
+    let mut i = 0;
     while i < bytes.len() {
-        if lower[i..].starts_with(&target) {
-            i += needle.len();
+        if bytes.len() - i >= needle_bytes.len()
+            && bytes[i..i + needle_bytes.len()].eq_ignore_ascii_case(needle_bytes)
+        {
+            i += needle_bytes.len();
             continue;
         }
-        let ch = hay[i..].chars().next().unwrap();
+        let ch = hay[i..]
+            .chars()
+            .next()
+            .expect("ASCII phrase removal stays on a character boundary");
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -932,36 +939,38 @@ fn has_content_tag(html: &[u8]) -> bool {
         b"article", b"section", b"pre", b"td", b"li", b"h1", b"h2", b"h3", b"h4", b"h5", b"h6",
         b"p", b"a",
     ];
-    let mut i = 0;
-    while i < html.len() {
-        if html[i] == b'<' {
-            let rest = &html[i + 1..];
-            for tag in TAGS {
-                if rest.len() >= tag.len() && rest[..tag.len()].eq_ignore_ascii_case(tag) {
-                    let boundary = rest.get(tag.len()).copied().unwrap_or(b' ');
-                    if !boundary.is_ascii_alphanumeric() {
-                        return true;
-                    }
+    let mut rest = html;
+    while let Some(pos) = memchr::memchr(b'<', rest) {
+        let after = &rest[pos + 1..];
+        for tag in TAGS {
+            if after.len() >= tag.len() && after[..tag.len()].eq_ignore_ascii_case(tag) {
+                let boundary = after.get(tag.len()).copied().unwrap_or(b' ');
+                if !boundary.is_ascii_alphanumeric() {
+                    return true;
                 }
             }
         }
-        i += 1;
+        rest = &rest[pos + 1..];
     }
     false
 }
 
 fn visible_text(html: &[u8]) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(html.len());
     let mut i = 0;
     while i < html.len() {
-        if html[i] == b'<'
-            && let Some(end) = html[i + 1..].iter().position(|b| *b == b'>')
-        {
-            i += end + 2;
+        let Some(rel) = memchr::memchr(b'<', &html[i..]) else {
+            out.extend(html[i..].iter().map(|byte| *byte as char));
+            break;
+        };
+        let at = i + rel;
+        out.extend(html[i..at].iter().map(|byte| *byte as char));
+        if let Some(end) = html[at + 1..].iter().position(|byte| *byte == b'>') {
+            i = at + end + 2;
             continue;
         }
-        out.push(html[i] as char);
-        i += 1;
+        out.push('<');
+        i = at + 1;
     }
     out
 }
@@ -970,20 +979,26 @@ fn strip_embedded(html: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(html.len());
     let mut i = 0;
     while i < html.len() {
-        if starts_ci(&html[i..], b"<script") {
-            i = skip_until(&html[i..], b"</script>")
-                .map(|n| i + n)
+        let Some(rel) = memchr::memchr(b'<', &html[i..]) else {
+            out.extend_from_slice(&html[i..]);
+            break;
+        };
+        let at = i + rel;
+        out.extend_from_slice(&html[i..at]);
+        if starts_ci(&html[at..], b"<script") {
+            i = skip_until(&html[at..], b"</script>")
+                .map(|n| at + n)
                 .unwrap_or(html.len());
             continue;
         }
-        if starts_ci(&html[i..], b"<style") {
-            i = skip_until(&html[i..], b"</style>")
-                .map(|n| i + n)
+        if starts_ci(&html[at..], b"<style") {
+            i = skip_until(&html[at..], b"</style>")
+                .map(|n| at + n)
                 .unwrap_or(html.len());
             continue;
         }
-        out.push(html[i]);
-        i += 1;
+        out.push(b'<');
+        i = at + 1;
     }
     out
 }
@@ -996,18 +1011,33 @@ fn starts_ci(hay: &[u8], needle: &[u8]) -> bool {
     hay.len() >= needle.len() && hay[..needle.len()].eq_ignore_ascii_case(needle)
 }
 
+/// First case-insensitive ASCII match.
+///
+/// Block classification scans every response body for many phrases. `memchr`
+/// finds the next candidate for the first byte; the tail is compared with
+/// `eq_ignore_ascii_case`.
 fn find_ci(hay: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || hay.len() < needle.len() {
         return None;
     }
-    let first = needle[0].to_ascii_lowercase();
-    for i in 0..=hay.len() - needle.len() {
-        if hay[i].to_ascii_lowercase() != first {
-            continue;
+    let first = needle[0];
+    let lower = first.to_ascii_lowercase();
+    let upper = first.to_ascii_uppercase();
+    let mut offset = 0;
+    while offset + needle.len() <= hay.len() {
+        let found = if lower == upper {
+            memchr::memchr(first, &hay[offset..])?
+        } else {
+            memchr::memchr2(lower, upper, &hay[offset..])?
+        };
+        let at = offset + found;
+        if at + needle.len() > hay.len() {
+            return None;
         }
-        if hay[i..i + needle.len()].eq_ignore_ascii_case(needle) {
-            return Some(i);
+        if hay[at..at + needle.len()].eq_ignore_ascii_case(needle) {
+            return Some(at);
         }
+        offset = at + 1;
     }
     None
 }
@@ -1524,4 +1554,93 @@ pub fn meta_charset(body: &[u8]) -> Option<String> {
 pub struct BodyPrefix {
     pub page: FetchedPage,
     pub encoded: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{find_ci, has_content_tag, remove_ci, strip_embedded, visible_text};
+
+    fn find_ci_scalar(hay: &[u8], needle: &[u8]) -> Option<usize> {
+        if needle.is_empty() || hay.len() < needle.len() {
+            return None;
+        }
+        let first = needle[0].to_ascii_lowercase();
+        for i in 0..=hay.len() - needle.len() {
+            if hay[i].to_ascii_lowercase() != first {
+                continue;
+            }
+            if hay[i..i + needle.len()].eq_ignore_ascii_case(needle) {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn page_scans_match_the_byte_loop() {
+        assert_eq!(find_ci(b"xxAbCyy", b"abc"), Some(2));
+        assert_eq!(find_ci(b"aaaa", b"aa"), Some(0));
+        assert_eq!(find_ci(b"a", b"ab"), None);
+        assert_eq!(find_ci(b"", b"a"), None);
+        assert_eq!(find_ci(b"zz", b""), None);
+        assert_eq!(visible_text(b"a<b>c</b>d<"), "acd<");
+        assert_eq!(
+            visible_text(&[0xff, b'z']),
+            format!("{}z", char::from(0xff))
+        );
+        assert_eq!(
+            strip_embedded(b"a<script>SECRET</script>b<style>x</style>c"),
+            b"abc"
+        );
+        assert_eq!(strip_embedded(b"a<SCRIPT>x</ScRiPt>b"), b"ab");
+        assert_eq!(strip_embedded(b"keep <notscript>"), b"keep <notscript>");
+        assert!(has_content_tag(b"<div><P>x</p>"));
+        assert!(!has_content_tag(b"<preface>"));
+        assert_eq!(
+            remove_ci("café Pardon Our Interruption!", "pardon our interruption"),
+            "café !"
+        );
+
+        let needles: &[&[u8]] = &[
+            b"Access Denied",
+            b"<script",
+            b"</script>",
+            b"Just a moment",
+            b"p",
+        ];
+        let mut hay = Vec::new();
+        for i in 0..4_000 {
+            hay.extend(format!("<div class='x{i}'>text </div>\n").into_bytes());
+        }
+        hay.extend(b"<p>Access Denied tail</p>");
+        for needle in needles {
+            assert_eq!(find_ci(&hay, needle), find_ci_scalar(&hay, needle));
+        }
+
+        if std::env::var_os("CRAWL4RS_SCAN_BENCH").is_some() {
+            let mut wide = Vec::new();
+            for i in 0..40_000 {
+                wide.extend(format!("<div class='x{i}'>text </div>\n").into_bytes());
+            }
+            wide.extend(b"<p>Access Denied tail</p>");
+            let started = std::time::Instant::now();
+            for _ in 0..8 {
+                for needle in needles {
+                    std::hint::black_box(find_ci(&wide, needle));
+                }
+            }
+            let fast = started.elapsed();
+            let started = std::time::Instant::now();
+            for _ in 0..8 {
+                for needle in needles {
+                    std::hint::black_box(find_ci_scalar(&wide, needle));
+                }
+            }
+            let slow = started.elapsed();
+            eprintln!(
+                "page_scan fast={fast:?} scalar={slow:?} bytes={} repeats=8",
+                wide.len()
+            );
+        }
+    }
 }
