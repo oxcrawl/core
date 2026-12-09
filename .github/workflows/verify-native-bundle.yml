@@ -95,3 +95,16 @@ jobs:
           verify_image Dockerfile.browser core-browser-check
           docker run --rm --network none --entrypoint /usr/local/bin/chromium \
             core-browser-check --version
+      - name: Export the verified native release candidate
+        if: github.event_name == 'pull_request' && github.head_ref == 'codex/ubuntu-26.04'
+        shell: bash
+        run: |
+          tar -C "$RUNNER_TEMP/core-native" -czf "$RUNNER_TEMP/ubuntu-core-native.tar.gz" .
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: github.event_name == 'pull_request' && github.head_ref == 'codex/ubuntu-26.04'
+        with:
+          name: ubuntu-core-native
+          path: ${{ runner.temp }}/ubuntu-core-native.tar.gz
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 3
