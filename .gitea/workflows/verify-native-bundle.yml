@@ -7,6 +7,7 @@ on:
   pull_request:
     paths:
       - .github/workflows/verify-native-bundle.yml
+      - .gitea/workflows/ci.yml
       - .gitea/workflows/verify-native-bundle.yml
       - .dockerignore
       - Dockerfile

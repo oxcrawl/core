@@ -211,6 +211,9 @@ jobs:
       - name: Build the workspace
         run: cargo build --workspace --locked --all-targets
       - name: Run unit tests
+        env:
+          # Debug PostgreSQL tests exercise deeply nested async delivery futures.
+          RUST_MIN_STACK: "8388608"
         run: bash scripts/test-local-postgres.sh cargo test --workspace --locked --lib --bins
       - name: Verify regional contract and stale-delivery fencing on isolated TiKV
         run: bash scripts/test-regional-tikv.sh
