@@ -20,7 +20,20 @@ class RolloutTest(unittest.TestCase):
   self.assertEqual(result['containerDefinitions'][4:],task['containerDefinitions'][4:])
   self.assertEqual(self.migrate(result),result)
  def test_term_reaches_worker_and_waits_for_drain(self):
-  code="import signal,time,sys; signal.signal(signal.SIGTERM,lambda *args:(time.sleep(0.2),print('DRAINED',flush=True),sys.exit(0))); print('READY',flush=True); signal.pause()"
+  code="""import signal
+import time
+
+def drain(*_):
+    time.sleep(0.2)
+    print('DRAINED', flush=True)
+    raise SystemExit(0)
+
+signal.signal(signal.SIGTERM, drain)
+print('READY', flush=True)
+# Avoid blocking indefinitely if a signal arrives just before the wait.
+while True:
+    time.sleep(0.01)
+"""
   proc=subprocess.Popen(['/bin/sh',str(SCRIPTS/'worker-supervisor.sh'),'python3','-u','-c',code],stdout=subprocess.PIPE,text=True,start_new_session=True)
   try:
    self.assertEqual(proc.stdout.readline().strip(),'READY')

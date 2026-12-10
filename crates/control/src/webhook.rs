@@ -56,7 +56,8 @@ async fn deliver_before_deadline(
     body: &[u8],
     screen: impl Future<Output = Result<(), String>>,
 ) -> Result<u16, ControlError> {
-    crawl4rs_async::timeout(DELIVERY_TIMEOUT, async {
+    // The deadline runs on the same Tokio island as the excluded HTTP transport.
+    tokio::time::timeout(DELIVERY_TIMEOUT, async {
         screen.await.map_err(ControlError::msg)?;
         post_event(url, secret, body).await
     })
