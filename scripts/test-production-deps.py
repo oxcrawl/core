@@ -156,7 +156,7 @@ build-lib = { path = "../build-lib" }
     def test_captured_native_crypto_version_requires_matching_notices(self):
         captured = self.root / "production-dependencies.tsv"
         captured.write_text(
-            "crawl4rs-cli v0.1.0 (/src)\tAGPL-3.0-only\nring v0.17.14\tISC\n",
+            "crawl4rs-cli v0.1.0 (/src)\tApache-2.0\nring v0.17.14\tISC\n",
             encoding="utf-8",
         )
         notices = self.root / "NATIVE_CRYPTO_LICENSES.txt"
@@ -174,7 +174,7 @@ build-lib = { path = "../build-lib" }
     def test_captured_dependency_versions_require_each_supplemental_notice(self):
         captured = self.root / "production-dependencies.tsv"
         captured.write_text(
-            "crawl4rs-cli v0.1.0 (/src)\tAGPL-3.0-only\n"
+            "crawl4rs-cli v0.1.0 (/src)\tApache-2.0\n"
             "alloc-stdlib v0.2.4\tBSD-3-Clause\nalloc-stdlib v0.3.0\tBSD-3-Clause\n"
             "pdftotext-rs v0.1.0 (/src/third_party/pdftotext-rs)\tApache-2.0\n",
             encoding="utf-8",

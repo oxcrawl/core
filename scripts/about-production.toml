@@ -1,4 +1,6 @@
-# License review for the shipped Linux x86_64 worker, including build dependencies.
+# Dependency allow-list for the shipped Linux x86_64 worker, including build
+# dependencies. The oxcrawl project license is Apache-2.0. AGPL-3.0-only remains
+# accepted here only so an existing third-party component is not newly banned.
 targets = ["x86_64-unknown-linux-gnu"]
 ignore-dev-dependencies = true
 accepted = [

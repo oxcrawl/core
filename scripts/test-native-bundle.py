@@ -15,7 +15,7 @@ COMMIT = "a" * 40
 SOURCE_MEMBERS = {
     "Cargo.lock": b"version = 4\n",
     "commit": f"{COMMIT}\n".encode("ascii"),
-    "LICENSE": b"AGPL license text fixture\n",
+    "LICENSE": b"Apache-2.0 license text fixture\n",
     "THIRD_PARTY_NOTICES.md": b"# Fixture notices\n",
     "NATIVE_CRYPTO_LICENSES.txt": b"Native crypto license fixture\n",
     "SUPPLEMENTAL_DEPENDENCY_LICENSES.txt": b"Supplemental license fixture\n",

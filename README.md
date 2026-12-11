@@ -23,6 +23,144 @@ disables the robots cache backed by Redis for this run. Expect `1 passed`.
 When running inside a container, run the probe there to check its access to
 the required io_uring operations.
 
+## Local oxcrawl
+
+One install path puts `oxcrawl-local` on this machine and registers it with
+each MCP stdio client it can detect: dsh, Claude Code, Claude Desktop, Cursor,
+Codex, Gemini CLI, and VS Code / GitHub Copilot. No account, API key, or login
+is required. The hosted API remains the Gateway: identity, quotas, and billing
+stay there.
+
+Linux uses the in-process io_uring crawler. macOS and Windows use the portable
+fetcher in `oxcrawl-local`: HTTP GET, robots.txt Allow/Disallow, and HTML to
+Markdown through `crawl4rs-html`. The portable fetcher is not the io_uring
+engine. `fetch_mode=browser` stays on the Linux engine when Chromium is
+installed. The regional worker remains Linux and io_uring.
+
+```bash
+curl -fsSL https://oxcrawl.com/local/install | sh -s -- https://example.com
+```
+
+```powershell
+irm https://oxcrawl.com/local/install.ps1 | iex
+```
+
+The POSIX installer is [scripts/install-local.sh](scripts/install-local.sh).
+The Windows installer is [scripts/install-local.ps1](scripts/install-local.ps1).
+Archives are built by [scripts/package-oxcrawl-local.sh](scripts/package-oxcrawl-local.sh)
+and named `oxcrawl-local-<version>-<os>-<arch>.tar.gz`, for example
+`oxcrawl-local-0.1.0-linux-x86_64.tar.gz` or
+`oxcrawl-local-0.1.0-darwin-aarch64.tar.gz`.
+`oxcrawl-local fetch URL` prints Markdown. With no arguments the same binary
+speaks MCP on stdio. `oxcrawl-local --listen 127.0.0.1:8765` serves Streamable
+HTTP on `/mcp` with no token. A non-loopback address requires
+`--token` or `OXCRAWL_LOCAL_TOKEN`, which is a local shared secret, not an
+account.
+
+The installer writes the absolute path it installed. The snippets below use
+`~/.local/bin/oxcrawl-local` (`oxcrawl-local.exe` on Windows).
+
+dsh, `~/.dsh/cordis.patch.yml` (only when that file is a list or empty; an
+existing `mcp-oxcrawl` entry is left in place):
+
+```yaml
+- id: mcp-oxcrawl
+  name: '@deepseek-ai/dsh-mcp-client'
+  config:
+    serverName: oxcrawl
+    transport: stdio
+    command: '/home/you/.local/bin/oxcrawl-local'
+    toolCallTimeoutMs: 120000
+```
+
+Claude Code, `~/.claude.json`:
+
+```json
+{
+  "mcpServers": {
+    "oxcrawl": {
+      "command": "/home/you/.local/bin/oxcrawl-local",
+      "args": []
+    }
+  }
+}
+```
+
+Claude Desktop, `claude_desktop_config.json` under `~/Library/Application Support/Claude` (macOS), `%APPDATA%\Claude` (Windows), or `~/.config/Claude` (Linux):
+
+```json
+{
+  "mcpServers": {
+    "oxcrawl": {
+      "command": "/home/you/.local/bin/oxcrawl-local",
+      "args": []
+    }
+  }
+}
+```
+
+Cursor, `~/.cursor/mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "oxcrawl": {
+      "command": "/home/you/.local/bin/oxcrawl-local",
+      "args": []
+    }
+  }
+}
+```
+
+Codex, `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.oxcrawl]
+command = "/home/you/.local/bin/oxcrawl-local"
+args = []
+```
+
+Gemini CLI, `~/.gemini/settings.json`:
+
+```json
+{
+  "mcpServers": {
+    "oxcrawl": {
+      "command": "/home/you/.local/bin/oxcrawl-local",
+      "args": []
+    }
+  }
+}
+```
+
+VS Code, user `mcp.json` (`~/.config/Code/User/mcp.json` on Linux, `~/Library/Application Support/Code/User/mcp.json` on macOS, `%APPDATA%\Code\User\mcp.json` on Windows):
+
+```json
+{
+  "servers": {
+    "oxcrawl": {
+      "type": "stdio",
+      "command": "/home/you/.local/bin/oxcrawl-local",
+      "args": []
+    }
+  }
+}
+```
+
+GitHub Copilot CLI, `~/.copilot/mcp-config.json`:
+
+```json
+{
+  "mcpServers": {
+    "oxcrawl": {
+      "type": "stdio",
+      "command": "/home/you/.local/bin/oxcrawl-local",
+      "args": []
+    }
+  }
+}
+```
+
 To adapt the [example test](crates/runtime/tests/http_crawl.rs#L1037) for your
 own Rust program, initialize a `Crawler` with `Crawler::bootstrap_async` and
 set `Options::local_browser` to `false`. Pass a URL and an HTTP
@@ -81,6 +219,8 @@ The dashed line marks optional same-host Unix RPC for supported single-page and 
 
 ## License
 
-Core’s original code is licensed under the [GNU Affero General Public License
-version 3](LICENSE) (`AGPL-3.0-only`). Third-party components retain their
-respective licenses. See the [notices for bundled files](THIRD_PARTY_NOTICES.md).
+Core’s original code is licensed under the [Apache License 2.0](LICENSE)
+(`Apache-2.0`). Third-party components retain their respective licenses. See
+the [notices for bundled files](THIRD_PARTY_NOTICES.md). The vendored
+`third_party/pdftotext-rs` tree keeps its own Apache-2.0 license and upstream
+notices.

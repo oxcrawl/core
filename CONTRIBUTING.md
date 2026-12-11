@@ -204,6 +204,17 @@ Before making the repository public, restrict persistent runtime and release run
 
 Keep changes focused and document protocol, persistence, and configuration changes alongside their implementation. Explain ownership and cancellation invariants where they are enforced, especially around ring submissions and lease-protected state changes. See the [execution contract](AGENTS.md) and [architecture guide](docs/architecture.md) for the production boundaries.
 
+## Developer Certificate of Origin
+
+Contributions use the [Developer Certificate of Origin](https://developercertificate.org/), version 1.1.
+Add a `Signed-off-by` trailer to each commit. `git commit -s` writes it:
+
+```
+Signed-off-by: Your Name <your.email@example.com>
+```
+
+The trailer certifies that you can submit the change under the project license, Apache-2.0.
+
 ## Dependency license inventory
 
 The Rust quality job attaches two inventories of Cargo license declarations.
