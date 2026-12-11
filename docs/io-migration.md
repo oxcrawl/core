@@ -52,6 +52,12 @@ The same distinction applies to direct DNS and URL safety checks around SDKs.
 
 ## Gates and startup
 
+Fetch shards, DNS workers and ingress rings require `IORING_SETUP_NO_SQARRAY` on the
+Ubuntu 26.04 baseline. Ring creation checks support directly in the running
+process. The submission queue uses its entries in order without an index
+array. Owned ingress operations with a linked timeout wait for both
+completions before reusing any buffers.
+
 - `python3 scripts/check-io-contract.py`: prevents new source findings or
   increases to the existing debt baseline, including dependency call sites.
 - `python3 scripts/check-io-contract.py --strict`: also rejects outstanding
@@ -142,3 +148,19 @@ thread during the probe. Fetch-ring tracing covers the outbound fetch shards.
 External
 I/O is excluded from the migration audit, never described as io_uring-certified.
 No 128-replica capacity claim follows from compilation or a small benchmark.
+
+Core can enable `OXCRAWL_TIKV_SHARD_PAGE_USAGE=1` on canary writers to spread
+page usage updates across 64 crawl-based shards per tenant and UTC day. The
+fenced page transaction still commits the usage update, page, and event together.
+Before enabling writers, verify that any reporting consumer totals the legacy
+daily row and the shard rows from one snapshot. `TikvStore::daily_usage` reads
+both layouts regardless of the writer setting. Turning the flag off sends new
+writes to the legacy row. Keep reading both layouts for already-sharded days.
+
+For a controlled SQPOLL comparison, run the same release build of
+`crawl4rs-biglocal measure 256` with `CRAWL4RS_SQPOLL=0` and
+`CRAWL4RS_SQPOLL=1` in alternating order on an isolated host. The benchmark
+checks that its fetch ring actually uses the requested mode. It verifies each
+page's Markdown and reports throughput plus fetch and processing percentiles
+under the existing origin policy. Record host CPU usage alongside latency to
+include the kernel's polling thread.

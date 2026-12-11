@@ -444,10 +444,12 @@ pub fn html_redirect_location(status: u16, body: &[u8], base: &str) -> Option<St
     if !(200..300).contains(&status) {
         return None;
     }
-    let cleaned = strip_embedded(body);
-    if visible_text(&cleaned).trim().chars().count() > 160 {
+    // A normal article passes 160 visible characters immediately. Stop there
+    // instead of copying the whole document to count them.
+    if visible_trimmed_exceeds(body, 160) {
         return None;
     }
+    let cleaned = strip_embedded(body);
     if let Some(next) = meta_refresh_url(&cleaned, base) {
         return Some(next);
     }
@@ -723,15 +725,15 @@ fn structural_shell(body: &[u8]) -> bool {
 /// Visible text long enough to keep, or a content tag that actually has text.
 pub fn usable_content(body: &[u8]) -> bool {
     let cleaned = strip_embedded(body);
-    let mut text = visible_text(&cleaned);
-    for phrase in [
-        "Pardon Our Interruption",
-        "blocked by network security",
-        "Sucuri WebSite Firewall",
-        "Incapsula incident ID",
-    ] {
-        text = remove_ci(&text, phrase);
-    }
+    let text = strip_block_phrases(
+        visible_text(&cleaned),
+        &[
+            "Pardon Our Interruption",
+            "blocked by network security",
+            "Sucuri WebSite Firewall",
+            "Incapsula incident ID",
+        ],
+    );
     let trimmed = text.trim();
     if trimmed.chars().count() >= 50 {
         return true;
@@ -740,21 +742,44 @@ pub fn usable_content(body: &[u8]) -> bool {
 }
 
 fn remove_ci(hay: &str, needle: &str) -> String {
-    let lower = hay.to_ascii_lowercase();
-    let target = needle.to_ascii_lowercase();
-    let mut out = String::new();
-    let mut i = 0;
+    if needle.is_empty() {
+        return hay.to_string();
+    }
+    let needle_bytes = needle.as_bytes();
     let bytes = hay.as_bytes();
-    while i < bytes.len() {
-        if lower[i..].starts_with(&target) {
-            i += needle.len();
-            continue;
+    // These phrases are ASCII, so a match starts on a character boundary.
+    // Copy the gaps instead of pushing one character at a time.
+    let Some(mut next) = find_ci(bytes, needle_bytes) else {
+        return hay.to_string();
+    };
+    let mut out = String::with_capacity(hay.len());
+    let mut i = 0;
+    loop {
+        out.push_str(&hay[i..next]);
+        i = next + needle_bytes.len();
+        match find_ci(&bytes[i..], needle_bytes) {
+            Some(pos) => next = i + pos,
+            None => {
+                out.push_str(&hay[i..]);
+                break;
+            }
         }
-        let ch = hay[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
     }
     out
+}
+
+/// Drop known block phrases. When none are present, keep the original string
+/// instead of copying it once per phrase.
+fn strip_block_phrases(mut text: String, phrases: &[&str]) -> String {
+    if phrases
+        .iter()
+        .any(|phrase| find_ci(text.as_bytes(), phrase.as_bytes()).is_some())
+    {
+        for phrase in phrases {
+            text = remove_ci(&text, phrase);
+        }
+    }
+    text
 }
 
 fn looks_like_data(body: &[u8]) -> bool {
@@ -787,51 +812,86 @@ fn challenge_reason(body: &[u8]) -> Option<&'static str> {
 
 fn substantial_article(body: &[u8]) -> bool {
     let cleaned = strip_embedded(body);
-    let mut text = visible_text(&cleaned);
-    for phrase in [
-        "Pardon Our Interruption",
-        "Sorry, you have been blocked",
-        "Attention Required! | Cloudflare",
-        "blocked by network security",
-        "Sucuri WebSite Firewall",
-        "Incapsula incident ID",
-        "Just a moment",
-    ] {
-        text = remove_ci(&text, phrase);
-    }
+    let text = strip_block_phrases(
+        visible_text(&cleaned),
+        &[
+            "Pardon Our Interruption",
+            "Sorry, you have been blocked",
+            "Attention Required! | Cloudflare",
+            "blocked by network security",
+            "Sucuri WebSite Firewall",
+            "Incapsula incident ID",
+            "Just a moment",
+        ],
+    );
     text.trim().chars().count() >= ARTICLE_CHARS
 }
 
+fn challenge_patterns() -> &'static aho_corasick::AhoCorasick {
+    use std::sync::LazyLock;
+    static PATTERNS: LazyLock<aho_corasick::AhoCorasick> = LazyLock::new(|| {
+        aho_corasick::AhoCorasick::builder()
+            .ascii_case_insensitive(true)
+            .build([
+                "Pardon Our Interruption",
+                "reference #",
+                "challenge-form",
+                "__cf_chl_f_tk=",
+                "Sorry, you have been blocked",
+                "Attention Required! | Cloudflare",
+                "cf-error-code",
+                "/cdn-cgi/challenge-platform/",
+                "orchestrate",
+                "challenges.cloudflare.com/turnstile/v0/api.js",
+                "Verify to continue",
+                "Checking if the site connection is secure",
+                "window._pxAppId",
+                "captcha.px-cdn.net",
+                "captcha-delivery.com",
+                "_Incapsula_Resource",
+                "Incapsula incident ID",
+                "Sucuri WebSite Firewall",
+                "KPSDK.scriptStart",
+                "KPSDK.now()",
+                "blocked by network security",
+                "Just a moment",
+            ])
+            .expect("challenge patterns are valid")
+    });
+    &PATTERNS
+}
+
+fn challenge_hits(sample: &[u8]) -> [bool; 22] {
+    let mut hit = [false; 22];
+    for matched in challenge_patterns().find_overlapping_iter(sample) {
+        hit[matched.pattern().as_usize()] = true;
+    }
+    hit
+}
+
 fn challenge_signature(sample: &[u8]) -> Option<&'static str> {
-    if find_ci(sample, b"Pardon Our Interruption").is_some() {
+    let hit = challenge_hits(sample);
+    if hit[0] {
         return Some("Akamai challenge (Pardon Our Interruption)");
     }
-    if akamai_reference(sample) {
+    if hit[1] && akamai_reference(sample) {
         return Some("Akamai block (Reference #)");
     }
-    if find_ci(sample, b"challenge-form").is_some() && find_ci(sample, b"__cf_chl_f_tk=").is_some()
-    {
+    if hit[2] && hit[3] {
         return Some("Cloudflare challenge form");
     }
-    if find_ci(sample, b"Sorry, you have been blocked").is_some()
-        || find_ci(sample, b"Attention Required! | Cloudflare").is_some()
-    {
+    if hit[4] || hit[5] {
         return Some("Cloudflare firewall block");
     }
-    if cf_error_code(sample) {
+    if hit[6] && cf_error_code(sample) {
         return Some("Cloudflare firewall block");
     }
-    if find_ci(sample, b"/cdn-cgi/challenge-platform/").is_some()
-        && find_ci(sample, b"orchestrate").is_some()
-    {
+    if hit[7] && hit[8] {
         return Some("Cloudflare JS challenge");
     }
     // Turnstile also appears in legitimate forms. Require the interstitial's
     // verification copy and progress heading in the document markup.
-    if find_ci(sample, b"challenges.cloudflare.com/turnstile/v0/api.js").is_some()
-        && find_ci(sample, b"Verify to continue").is_some()
-        && find_ci(sample, b"Checking if the site connection is secure").is_some()
-    {
+    if hit[9] && hit[10] && hit[11] {
         let markup = strip_embedded(sample);
         if find_ci(&markup, b"Verify to continue").is_some()
             && find_ci(&markup, b"confirm that you're a human").is_some()
@@ -842,32 +902,31 @@ fn challenge_signature(sample: &[u8]) -> Option<&'static str> {
             return Some("Cloudflare human verification interstitial");
         }
     }
-    if find_ci(sample, b"window._pxAppId").is_some() {
+    if hit[12] {
         return Some("PerimeterX block");
     }
-    if find_ci(sample, b"captcha.px-cdn.net").is_some() {
+    if hit[13] {
         return Some("PerimeterX captcha");
     }
-    if find_ci(sample, b"captcha-delivery.com").is_some() {
+    if hit[14] {
         return Some("DataDome captcha");
     }
-    if find_ci(sample, b"_Incapsula_Resource").is_some() {
+    if hit[15] {
         return Some("Imperva/Incapsula block");
     }
-    if find_ci(sample, b"Incapsula incident ID").is_some() {
+    if hit[16] {
         return Some("Imperva/Incapsula incident");
     }
-    if find_ci(sample, b"Sucuri WebSite Firewall").is_some() {
+    if hit[17] {
         return Some("Sucuri firewall block");
     }
-    if find_ci(sample, b"KPSDK.scriptStart").is_some() && find_ci(sample, b"KPSDK.now()").is_some()
-    {
+    if hit[18] && hit[19] {
         return Some("Kasada challenge");
     }
-    if find_ci(sample, b"blocked by network security").is_some() {
+    if hit[20] {
         return Some("Network security block");
     }
-    if find_ci(sample, b"Just a moment").is_some() {
+    if hit[21] {
         return Some("Cloudflare interstitial (Just a moment)");
     }
     None
@@ -932,36 +991,99 @@ fn has_content_tag(html: &[u8]) -> bool {
         b"article", b"section", b"pre", b"td", b"li", b"h1", b"h2", b"h3", b"h4", b"h5", b"h6",
         b"p", b"a",
     ];
-    let mut i = 0;
-    while i < html.len() {
-        if html[i] == b'<' {
-            let rest = &html[i + 1..];
-            for tag in TAGS {
-                if rest.len() >= tag.len() && rest[..tag.len()].eq_ignore_ascii_case(tag) {
-                    let boundary = rest.get(tag.len()).copied().unwrap_or(b' ');
-                    if !boundary.is_ascii_alphanumeric() {
-                        return true;
-                    }
+    let mut rest = html;
+    while let Some(pos) = memchr::memchr(b'<', rest) {
+        let after = &rest[pos + 1..];
+        for tag in TAGS {
+            if after.len() >= tag.len() && after[..tag.len()].eq_ignore_ascii_case(tag) {
+                let boundary = after.get(tag.len()).copied().unwrap_or(b' ');
+                if !boundary.is_ascii_alphanumeric() {
+                    return true;
                 }
             }
         }
-        i += 1;
+        rest = &rest[pos + 1..];
     }
     false
 }
 
-fn visible_text(html: &[u8]) -> String {
-    let mut out = String::new();
+/// True when visible text, after dropping script and style, trims to more
+/// than `limit` characters. Counting stops at `limit + 1`.
+fn visible_trimmed_exceeds(html: &[u8], limit: usize) -> bool {
+    let mut count = 0usize;
+    let mut pending_ws = 0usize;
+    let mut started = false;
+    let mut bump = |byte: u8| -> bool {
+        if char::from(byte).is_whitespace() {
+            if started {
+                pending_ws += 1;
+            }
+        } else {
+            count += pending_ws + 1;
+            pending_ws = 0;
+            started = true;
+            if count > limit {
+                return true;
+            }
+        }
+        false
+    };
     let mut i = 0;
     while i < html.len() {
-        if html[i] == b'<'
-            && let Some(end) = html[i + 1..].iter().position(|b| *b == b'>')
-        {
-            i += end + 2;
+        let Some(rel) = memchr::memchr(b'<', &html[i..]) else {
+            for &byte in &html[i..] {
+                if bump(byte) {
+                    return true;
+                }
+            }
+            break;
+        };
+        let at = i + rel;
+        for &byte in &html[i..at] {
+            if bump(byte) {
+                return true;
+            }
+        }
+        if starts_ci(&html[at..], b"<script") {
+            i = skip_until(&html[at..], b"</script>")
+                .map(|n| at + n)
+                .unwrap_or(html.len());
             continue;
         }
-        out.push(html[i] as char);
-        i += 1;
+        if starts_ci(&html[at..], b"<style") {
+            i = skip_until(&html[at..], b"</style>")
+                .map(|n| at + n)
+                .unwrap_or(html.len());
+            continue;
+        }
+        if let Some(end) = memchr::memchr(b'>', &html[at + 1..]) {
+            i = at + end + 2;
+            continue;
+        }
+        if bump(b'<') {
+            return true;
+        }
+        i = at + 1;
+    }
+    count > limit
+}
+
+fn visible_text(html: &[u8]) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut i = 0;
+    while i < html.len() {
+        let Some(rel) = memchr::memchr(b'<', &html[i..]) else {
+            out.extend(html[i..].iter().map(|byte| *byte as char));
+            break;
+        };
+        let at = i + rel;
+        out.extend(html[i..at].iter().map(|byte| *byte as char));
+        if let Some(end) = memchr::memchr(b'>', &html[at + 1..]) {
+            i = at + end + 2;
+            continue;
+        }
+        out.push('<');
+        i = at + 1;
     }
     out
 }
@@ -970,20 +1092,26 @@ fn strip_embedded(html: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(html.len());
     let mut i = 0;
     while i < html.len() {
-        if starts_ci(&html[i..], b"<script") {
-            i = skip_until(&html[i..], b"</script>")
-                .map(|n| i + n)
+        let Some(rel) = memchr::memchr(b'<', &html[i..]) else {
+            out.extend_from_slice(&html[i..]);
+            break;
+        };
+        let at = i + rel;
+        out.extend_from_slice(&html[i..at]);
+        if starts_ci(&html[at..], b"<script") {
+            i = skip_until(&html[at..], b"</script>")
+                .map(|n| at + n)
                 .unwrap_or(html.len());
             continue;
         }
-        if starts_ci(&html[i..], b"<style") {
-            i = skip_until(&html[i..], b"</style>")
-                .map(|n| i + n)
+        if starts_ci(&html[at..], b"<style") {
+            i = skip_until(&html[at..], b"</style>")
+                .map(|n| at + n)
                 .unwrap_or(html.len());
             continue;
         }
-        out.push(html[i]);
-        i += 1;
+        out.push(b'<');
+        i = at + 1;
     }
     out
 }
@@ -996,18 +1124,33 @@ fn starts_ci(hay: &[u8], needle: &[u8]) -> bool {
     hay.len() >= needle.len() && hay[..needle.len()].eq_ignore_ascii_case(needle)
 }
 
+/// First case-insensitive ASCII match.
+///
+/// Block classification scans every response body for many phrases. `memchr`
+/// finds the next candidate for the first byte; the tail is compared with
+/// `eq_ignore_ascii_case`.
 fn find_ci(hay: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || hay.len() < needle.len() {
         return None;
     }
-    let first = needle[0].to_ascii_lowercase();
-    for i in 0..=hay.len() - needle.len() {
-        if hay[i].to_ascii_lowercase() != first {
-            continue;
+    let first = needle[0];
+    let lower = first.to_ascii_lowercase();
+    let upper = first.to_ascii_uppercase();
+    let mut offset = 0;
+    while offset + needle.len() <= hay.len() {
+        let found = if lower == upper {
+            memchr::memchr(first, &hay[offset..])?
+        } else {
+            memchr::memchr2(lower, upper, &hay[offset..])?
+        };
+        let at = offset + found;
+        if at + needle.len() > hay.len() {
+            return None;
         }
-        if hay[i..i + needle.len()].eq_ignore_ascii_case(needle) {
-            return Some(i);
+        if hay[at..at + needle.len()].eq_ignore_ascii_case(needle) {
+            return Some(at);
         }
+        offset = at + 1;
     }
     None
 }
@@ -1524,4 +1667,223 @@ pub fn meta_charset(body: &[u8]) -> Option<String> {
 pub struct BodyPrefix {
     pub page: FetchedPage,
     pub encoded: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        challenge_signature, find_ci, has_content_tag, html_redirect_location, remove_ci,
+        strip_block_phrases, strip_embedded, visible_text, visible_trimmed_exceeds,
+    };
+
+    fn find_ci_scalar(hay: &[u8], needle: &[u8]) -> Option<usize> {
+        if needle.is_empty() || hay.len() < needle.len() {
+            return None;
+        }
+        let first = needle[0].to_ascii_lowercase();
+        for i in 0..=hay.len() - needle.len() {
+            if hay[i].to_ascii_lowercase() != first {
+                continue;
+            }
+            if hay[i..i + needle.len()].eq_ignore_ascii_case(needle) {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn page_scans_match_the_byte_loop() {
+        assert_eq!(find_ci(b"xxAbCyy", b"abc"), Some(2));
+        assert_eq!(find_ci(b"aaaa", b"aa"), Some(0));
+        assert_eq!(find_ci(b"a", b"ab"), None);
+        assert_eq!(find_ci(b"", b"a"), None);
+        assert_eq!(find_ci(b"zz", b""), None);
+        assert_eq!(visible_text(b"a<b>c</b>d<"), "acd<");
+        assert_eq!(
+            visible_text(&[0xff, b'z']),
+            format!("{}z", char::from(0xff))
+        );
+        assert_eq!(
+            strip_embedded(b"a<script>SECRET</script>b<style>x</style>c"),
+            b"abc"
+        );
+        assert_eq!(strip_embedded(b"a<SCRIPT>x</ScRiPt>b"), b"ab");
+        assert_eq!(strip_embedded(b"keep <notscript>"), b"keep <notscript>");
+        assert!(has_content_tag(b"<div><P>x</p>"));
+        assert!(!has_content_tag(b"<preface>"));
+        assert_eq!(
+            remove_ci("café Pardon Our Interruption!", "pardon our interruption"),
+            "café !"
+        );
+        assert_eq!(
+            strip_block_phrases(
+                "Just Pardon Our Interruptiona moment".into(),
+                &["Pardon Our Interruption", "Just a moment"],
+            ),
+            ""
+        );
+        assert_eq!(
+            strip_block_phrases("article text".into(), &["Just a moment"]),
+            "article text"
+        );
+        let samples: &[&[u8]] = &[
+            b"  hello <b>there</b> ",
+            b"<script>SECRET SECRET</script><p>ok</p>",
+            b"<style>body{}</style>x",
+            b"no tag",
+            &[0xff, b' ', b'z'],
+            b"<div",
+            b"<\n>",
+        ];
+        for sample in samples {
+            let old = visible_text(&strip_embedded(sample)).trim().chars().count();
+            assert_eq!(
+                visible_trimmed_exceeds(sample, old),
+                false,
+                "{}",
+                String::from_utf8_lossy(sample)
+            );
+            if old > 0 {
+                assert!(visible_trimmed_exceeds(sample, old - 1));
+            }
+        }
+        let mut boundary = Vec::new();
+        boundary.extend(std::iter::repeat(b'a').take(150));
+        boundary.extend(br#"<a href="https://example.com/next">Click here</a>"#);
+        assert_eq!(
+            html_redirect_location(200, &boundary, "https://example.com/").as_deref(),
+            Some("https://example.com/next")
+        );
+        boundary.splice(150..150, std::iter::once(b'a'));
+        assert!(html_redirect_location(200, &boundary, "https://example.com/").is_none());
+        let mut script = b"<script>".to_vec();
+        script.extend(std::iter::repeat(b'x').take(50_000));
+        script.extend(br#"</script><a href="https://example.com/next">Click here</a>"#);
+        assert_eq!(
+            html_redirect_location(200, &script, "https://example.com/").as_deref(),
+            Some("https://example.com/next")
+        );
+        assert!(
+            challenge_signature(b"<h1>JUST A MOMENT</h1>")
+                .unwrap()
+                .contains("Just a moment")
+        );
+        assert!(challenge_signature(b"challenge-form only").is_none());
+
+        let needles: &[&[u8]] = &[
+            b"Access Denied",
+            b"<script",
+            b"</script>",
+            b"Just a moment",
+            b"p",
+        ];
+        let mut hay = Vec::new();
+        for i in 0..4_000 {
+            hay.extend(format!("<div class='x{i}'>text </div>\n").into_bytes());
+        }
+        hay.extend(b"<p>Access Denied tail</p>");
+        for needle in needles {
+            assert_eq!(find_ci(&hay, needle), find_ci_scalar(&hay, needle));
+        }
+
+        if std::env::var_os("CRAWL4RS_SCAN_BENCH").is_some() {
+            let mut wide = Vec::new();
+            for i in 0..40_000 {
+                wide.extend(format!("<div class='x{i}'>text </div>\n").into_bytes());
+            }
+            wide.extend(b"<p>Access Denied tail</p>");
+            let started = std::time::Instant::now();
+            for _ in 0..8 {
+                for needle in needles {
+                    std::hint::black_box(find_ci(&wide, needle));
+                }
+            }
+            let fast = started.elapsed();
+            let started = std::time::Instant::now();
+            for _ in 0..8 {
+                for needle in needles {
+                    std::hint::black_box(find_ci_scalar(&wide, needle));
+                }
+            }
+            let slow = started.elapsed();
+            eprintln!(
+                "page_scan fast={fast:?} scalar={slow:?} bytes={} repeats=8",
+                wide.len()
+            );
+            let started = std::time::Instant::now();
+            for _ in 0..8 {
+                std::hint::black_box(visible_text(&wide));
+            }
+            eprintln!("visible_text {:?}", started.elapsed());
+            let started = std::time::Instant::now();
+            for _ in 0..8 {
+                let cleaned = strip_embedded(&wide);
+                let text = strip_block_phrases(
+                    visible_text(&cleaned),
+                    &[
+                        "Pardon Our Interruption",
+                        "Sorry, you have been blocked",
+                        "Attention Required! | Cloudflare",
+                        "blocked by network security",
+                        "Sucuri WebSite Firewall",
+                        "Incapsula incident ID",
+                        "Just a moment",
+                    ],
+                );
+                std::hint::black_box(text);
+            }
+            eprintln!("article text {:?}", started.elapsed());
+            let started = std::time::Instant::now();
+            for _ in 0..8 {
+                let cleaned = strip_embedded(&wide);
+                std::hint::black_box(visible_text(&cleaned).trim().chars().count() > 160);
+            }
+            let full = started.elapsed();
+            let started = std::time::Instant::now();
+            for _ in 0..8 {
+                std::hint::black_box(visible_trimmed_exceeds(&wide, 160));
+            }
+            eprintln!("redirect guard full {full:?} early {:?}", started.elapsed());
+            let phrases: &[&[u8]] = &[
+                b"Pardon Our Interruption",
+                b"reference #",
+                b"challenge-form",
+                b"__cf_chl_f_tk=",
+                b"Sorry, you have been blocked",
+                b"Attention Required! | Cloudflare",
+                b"cf-error-code",
+                b"/cdn-cgi/challenge-platform/",
+                b"orchestrate",
+                b"challenges.cloudflare.com/turnstile/v0/api.js",
+                b"Verify to continue",
+                b"Checking if the site connection is secure",
+                b"window._pxAppId",
+                b"captcha.px-cdn.net",
+                b"captcha-delivery.com",
+                b"_Incapsula_Resource",
+                b"Incapsula incident ID",
+                b"Sucuri WebSite Firewall",
+                b"KPSDK.scriptStart",
+                b"KPSDK.now()",
+                b"blocked by network security",
+                b"Just a moment",
+            ];
+            let started = std::time::Instant::now();
+            for _ in 0..8 {
+                for phrase in phrases {
+                    std::hint::black_box(find_ci(&wide, phrase));
+                }
+            }
+            let separate = started.elapsed();
+            let started = std::time::Instant::now();
+            for _ in 0..8 {
+                std::hint::black_box(challenge_signature(&wide));
+            }
+            eprintln!(
+                "challenge separate {separate:?} combined {:?}",
+                started.elapsed()
+            );
+        }
+    }
 }

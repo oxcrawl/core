@@ -10,7 +10,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
     task::{Context, Poll, Wake, Waker},
     thread,
@@ -39,6 +39,7 @@ const CANCEL_SEND: u64 = 4;
 struct Control {
     event: OwnedFd,
     mode: AtomicU8,
+    notified: AtomicBool,
 }
 
 impl Control {
@@ -60,6 +61,9 @@ impl Wake for Control {
 
 impl Control {
     fn notify(&self) {
+        if self.notified.swap(true, Ordering::AcqRel) {
+            return;
+        }
         // Eventfd carries only a scheduler notification. It never carries payload.
         let signal = 1u64.to_ne_bytes();
         loop {
@@ -145,6 +149,7 @@ impl RingStreamIngress {
             // SAFETY: On success eventfd returned a new, unowned descriptor.
             event: unsafe { OwnedFd::from_raw_fd(event) },
             mode: AtomicU8::new(OPEN),
+            notified: AtomicBool::new(false),
         });
         let (accepted, incoming) = mpsc::channel(CONNECTIONS);
         let (finished, done) = oneshot::channel();
@@ -339,6 +344,9 @@ impl Reactor {
                         self.wake_pending = false;
                         if result >= 0 {
                             self.clear_notification();
+                            // The next loop polls every connection. Wakes racing
+                            // with the drain either join that pass or signal again.
+                            self.control.notified.swap(false, Ordering::AcqRel);
                         } else if result != -libc::ECANCELED {
                             std::process::abort();
                         }

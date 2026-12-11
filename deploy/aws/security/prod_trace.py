@@ -4,7 +4,11 @@ from ops import load,ssm_start,ssm_wait
 
 SCRIPT=r'''set -euo pipefail
 umask 077
-dnf install -y strace >/dev/null
+. /etc/os-release
+test "$ID:$VERSION_ID" = ubuntu:26.04
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -qq
+apt-get install -y --no-install-recommends strace >/dev/null
 python3 - <<'PYHOST'
 import base64,json,pathlib,re,secrets,subprocess,time,urllib.request
 ids=subprocess.check_output(['docker','ps','-q','--filter','label=com.amazonaws.ecs.container-name=signer'],text=True).split();assert len(ids)==1

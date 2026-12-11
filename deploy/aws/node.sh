@@ -1,6 +1,14 @@
 #!/bin/bash
 set -euo pipefail
-dnf install -y docker
+. /etc/os-release
+test "$ID:$VERSION_ID" = ubuntu:26.04
+case "$(uname -r)" in
+  7.0.*-*) ;;
+  *) echo 'Ubuntu 26.04 hosts require Linux 7.0.' >&2; exit 1 ;;
+esac
+export DEBIAN_FRONTEND=noninteractive
+apt-get update
+apt-get install -y --no-install-recommends docker.io xfsprogs
 systemctl enable --now docker
 mkdir -p /data
 if [ -b /dev/nvme1n1 ]; then

@@ -1288,6 +1288,7 @@ mod tests {
         resume_pull: Option<Arc<tokio::sync::Notify>>,
         stall_after_pull: bool,
         heartbeats: AtomicU64,
+        assignment_changed: tokio::sync::Notify,
         stalled_epoch_reads: AtomicU64,
         epoch_stalled: tokio::sync::Notify,
         fail_claim: std::sync::atomic::AtomicBool,
@@ -1357,6 +1358,7 @@ mod tests {
             lane: &str,
         ) -> Result<(), crawl4rs_control::ControlError> {
             self.heartbeats.fetch_add(1, Ordering::Relaxed);
+            self.assignment_changed.notify_one();
             self.inner.heartbeat(replica, lane).await
         }
         async fn claim(
@@ -1365,6 +1367,7 @@ mod tests {
             lane: &str,
         ) -> Result<Vec<u32>, crawl4rs_control::ControlError> {
             self.claims.fetch_add(1, Ordering::Relaxed);
+            self.assignment_changed.notify_one();
             if self.fail_claim.load(Ordering::Relaxed) {
                 self.claim_rejected.notify_one();
                 return Err(crawl4rs_control::ControlError::msg(
@@ -1658,7 +1661,6 @@ mod tests {
             ..Default::default()
         });
         let service = http_worker_for_frontier(frontier.clone()).await;
-        tokio::time::pause();
         let (stop, shutdown) = tokio::sync::watch::channel(false);
         let worker = tokio::spawn(service.drain_frontier("original".into(), shutdown));
         let deadline = Duration::from_secs(1);
@@ -1702,10 +1704,9 @@ mod tests {
             ..Default::default()
         });
         let service = http_worker_for_frontier(frontier.clone()).await;
-        tokio::time::pause();
         let (stop, shutdown) = tokio::sync::watch::channel(false);
         let worker = tokio::spawn(service.drain_frontier("fixture".into(), shutdown));
-        let retry = Duration::from_millis(CLAIM_REFRESH_MS);
+        let retry = Duration::from_millis(CLAIM_REFRESH_MS) + Duration::from_secs(2);
         tokio::time::timeout(retry, frontier.pulled.notified())
             .await
             .unwrap();
@@ -1720,8 +1721,11 @@ mod tests {
 
         // A new wake and a regular idle poll must both respect the failed claim's retry delay.
         frontier.signal_work("http").await.unwrap();
-        tokio::time::advance(Duration::from_secs(3)).await;
-        tokio::task::yield_now().await;
+        assert!(
+            tokio::time::timeout(Duration::from_secs(3), frontier.claim_rejected.notified())
+                .await
+                .is_err()
+        );
         assert_eq!(frontier.claims.load(Ordering::Relaxed), 2);
         assert_eq!(frontier.pulls.load(Ordering::Relaxed), 1);
 
@@ -1768,7 +1772,6 @@ mod tests {
             })
             .await
             .unwrap();
-        tokio::time::pause();
         let (stop, shutdown) = tokio::sync::watch::channel(false);
         let worker = tokio::spawn(service.drain_frontier("fixture".into(), shutdown));
         let deadline = Duration::from_secs(3);
@@ -1777,12 +1780,17 @@ mod tests {
             .unwrap();
         frontier.pulled.notified().await;
 
-        tokio::time::sleep(Duration::from_millis(CLAIM_REFRESH_MS + 1)).await;
+        tokio::time::timeout(Duration::from_millis(CLAIM_REFRESH_MS) + deadline, async {
+            while frontier.heartbeats.load(Ordering::Relaxed) < 2
+                || frontier.claims.load(Ordering::Relaxed) < 2
+            {
+                frontier.assignment_changed.notified().await;
+            }
+        })
+        .await
+        .expect("the active heartbeat and claim refresh must run while a pull is held");
         assert_eq!(frontier.pulls.load(Ordering::Relaxed), 1);
-        assert!(frontier.heartbeats.load(Ordering::Relaxed) >= 2);
-        assert!(frontier.claims.load(Ordering::Relaxed) >= 2);
 
-        tokio::time::resume();
         resume.notify_one();
         tokio::time::timeout(deadline, frontier.acked.notified())
             .await

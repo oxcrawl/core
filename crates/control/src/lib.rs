@@ -52,7 +52,7 @@ pub use ledger::UsageLedger;
 #[cfg(feature = "s3")]
 pub use s3::S3Blob;
 #[cfg(feature = "tikv")]
-pub use tikv::TikvStore;
+pub use tikv::{DailyUsage, TikvStore};
 pub use webhook::{deliver, sign};
 
 mod plane;

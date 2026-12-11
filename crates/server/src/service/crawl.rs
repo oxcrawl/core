@@ -1,29 +1,15 @@
-//! Admit writes the frontier. Fetch replicas claim partitions and run one page
-//! at a time. Quotas stay on the gateway. This service only reports a finished page.
-
-pub(crate) mod direct_page;
-mod discovery;
-mod fenced_write;
-mod lane_assignments;
-pub(crate) mod metrics;
-mod page_bodies;
-mod page_list;
-mod result_wait;
+//! Admit and fetch worker.
+use super::discovery::DiscoveryFilter;
+use super::fenced_write::retry_fenced_write;
+use super::lane_assignments::{LaneAssignments, LanePull};
 #[cfg(test)]
-mod test_support;
-mod trial;
-
-use self::discovery::DiscoveryFilter;
-use self::fenced_write::retry_fenced_write;
-use self::lane_assignments::{LaneAssignments, LanePull};
-#[cfg(test)]
-pub(crate) use self::test_support::DelayedBlobs;
-pub(crate) use self::trial::{TRIAL_RESULT_BYTES, TrialResult};
-use self::trial::{Trial, TrialPeers};
+pub(crate) use super::test_support::DelayedBlobs;
+pub(crate) use super::trial::{TRIAL_RESULT_BYTES, TrialResult};
+use super::trial::{Trial, TrialPeers};
 use crawl4rs::Crawler;
 use crawl4rs_async::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use crawl4rs_async::{JoinError, JoinSet};
-use crawl4rs_control::{
+pub(in crate::service) use crawl4rs_control::{
     BlobStore, ControlError, CrawlEvent, CrawlHeader, CrawlListingScope, CrawlProgress,
     CrawlSummary, Frontier, FrontierItem, JobStore, LEASE_RENEW_MS, MAX_REDELIVERIES, PageUsage,
     StoppedDelivery, StoredPage, partition_of, unix_ms,
@@ -67,7 +53,7 @@ pub trait PageObserver: Send + Sync {
     fn on_page(&self, tenant: &str, browser: bool, llm: bool, artifact_bytes: u64);
 }
 
-enum AdmissionKind {
+pub(in crate::service) enum AdmissionKind {
     Standard,
     Direct(String),
     Special(CrawlOperation),
@@ -95,19 +81,19 @@ pub struct CrawlService {
     pub webhook_secret: Option<String>,
     observer: Arc<dyn PageObserver>,
     /// Same-process admit→fetch wake. Cross-replica uses TiKV `c4/wake/{lane}`.
-    frontier_notify: Arc<Notify>,
-    trial: Trial,
-    direct_pages: direct_page::DirectPages,
+    pub(in crate::service) frontier_notify: Arc<Notify>,
+    pub(in crate::service) trial: Trial,
+    pub(in crate::service) direct_pages: super::direct_page::DirectPages,
     sitemap_filter_slots: Arc<Semaphore>,
     /// Display queue. Crawl tasks only enqueue; they do not read or wait on it.
     pub board: Arc<crate::departure_board::DepartureBoard>,
     /// Shared with the fetch listener so a signed-in board read can reach the
     /// process that actually crawled. Empty on a loopback worker with no token.
-    board_token: Arc<std::sync::RwLock<Option<String>>>,
+    pub(in crate::service) board_token: Arc<std::sync::RwLock<Option<String>>>,
     /// A crawl still `running` this long after it was created is failed. Zero turns it off.
     max_age: Duration,
-    http_metrics: Arc<metrics::LaneMetrics>,
-    browser_metrics: Arc<metrics::LaneMetrics>,
+    http_metrics: Arc<super::metrics::LaneMetrics>,
+    browser_metrics: Arc<super::metrics::LaneMetrics>,
 }
 
 /// How often a running page checks its crawl for cancellation and whether renewal is due.
@@ -145,10 +131,10 @@ pub(crate) const MAX_CRAWL_PAGES: usize = 100;
 const EVENT_WINDOW_ROWS: u32 = 256;
 const EVENT_POLL_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long shutdown waits for in-flight pages before leaving them to lease expiry.
-const DRAIN_GRACE: Duration = Duration::from_secs(30);
+pub(in crate::service) const DRAIN_GRACE: Duration = Duration::from_secs(30);
 
 /// Pages one lane runs at once. Overrides are capped at 128 per replica.
-fn lane_concurrency(lane: &str) -> usize {
+pub(in crate::service) fn lane_concurrency(lane: &str) -> usize {
     env("DRAIN_CONCURRENCY")
         .ok()
         .and_then(|value| value.parse().ok())
@@ -184,7 +170,7 @@ pub(crate) struct RequestFailure {
 }
 
 impl RequestFailure {
-    fn new(code: FailureCode, message: impl Into<String>) -> Self {
+    pub(in crate::service) fn new(code: FailureCode, message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
             code,
@@ -192,7 +178,11 @@ impl RequestFailure {
         }
     }
 
-    fn for_crawl(code: FailureCode, message: impl Into<String>, crawl_id: &str) -> Self {
+    pub(in crate::service) fn for_crawl(
+        code: FailureCode,
+        message: impl Into<String>,
+        crawl_id: &str,
+    ) -> Self {
         Self {
             crawl_id: Some(crawl_id.to_owned()),
             ..Self::new(code, message)
@@ -222,7 +212,7 @@ fn failed_item_result(
     result
 }
 
-fn lease_rejected(error: &ControlError) -> bool {
+pub(in crate::service) fn lease_rejected(error: &ControlError) -> bool {
     matches!(
         error,
         ControlError::LeaseMissing | ControlError::LeaseSuperseded
@@ -279,7 +269,7 @@ impl CrawlService {
             observer: Arc::new(NopObserver),
             frontier_notify: Arc::new(Notify::new()),
             trial: Trial::default(),
-            direct_pages: direct_page::DirectPages::default(),
+            direct_pages: super::direct_page::DirectPages::default(),
             sitemap_filter_slots: Arc::new(Semaphore::new(SITEMAP_FILTER_SLOTS)),
             board,
             board_token: Arc::new(std::sync::RwLock::new(None)),
@@ -289,7 +279,7 @@ impl CrawlService {
         }
     }
 
-    pub(crate) fn lane_metrics(&self, lane: &str) -> &metrics::LaneMetrics {
+    pub(crate) fn lane_metrics(&self, lane: &str) -> &super::metrics::LaneMetrics {
         if lane == "browser" {
             &self.browser_metrics
         } else {
@@ -676,7 +666,7 @@ impl CrawlService {
         .await
     }
 
-    async fn admit_operation(
+    pub(in crate::service) async fn admit_operation(
         &self,
         tenant: &str,
         urls: Vec<String>,
@@ -874,24 +864,9 @@ impl CrawlService {
             let items = self.seed_items(&id, tenant, &urls, lane_of(&cfg), 0);
             return self.execute_direct_page(&header, &items[0]).await;
         }
-        #[cfg(not(test))]
-        {
-            let items = self.seed_items(&id, tenant, &urls, lane_of(&cfg), 0);
-            let wake = trial.is_some() && !self.approved_source_mode() && items.len() == 1;
-            let registration = spec
-                .as_ref()
-                .filter(|spec| spec.trial_early_result)
-                .and_then(|_| self.trial.results.reserve(&id));
-            let outcome = self.admit_items(&header, page_limit, &items, wake).await;
-            if let (Some(registration), Ok(AdmitOutcome::Created { .. })) = (registration, &outcome)
-            {
-                registration.retain_until_wait();
-            }
-            outcome
-        }
-
+        // Direct-offer fixtures exercise the same atomic admission as production.
         #[cfg(test)]
-        {
+        if !self.direct_offers_enabled() {
             self.jobs.insert(&header).await.map_err(admission)?;
             let after_insert = |error: ControlError| {
                 RequestFailure::for_crawl(FailureCode::Admission, error.to_string(), &id)
@@ -939,11 +914,22 @@ impl CrawlService {
                     service.run_local(crawl_id, tenant, urls, cfg).await;
                 });
             }
-            Ok(AdmitOutcome::Created { crawl_id: id })
+            return Ok(AdmitOutcome::Created { crawl_id: id });
         }
+
+        let items = self.seed_items(&id, tenant, &urls, lane_of(&cfg), 0);
+        let wake = trial.is_some() && !self.approved_source_mode() && items.len() == 1;
+        let registration = spec
+            .as_ref()
+            .filter(|spec| spec.trial_early_result)
+            .and_then(|_| self.trial.results.reserve(&id));
+        let outcome = self.admit_items(&header, page_limit, &items, wake).await;
+        if let (Some(registration), Ok(AdmitOutcome::Created { .. })) = (registration, &outcome) {
+            registration.retain_until_wait();
+        }
+        outcome
     }
 
-    #[cfg(not(test))]
     async fn admit_items(
         &self,
         header: &CrawlHeader,
@@ -1021,7 +1007,7 @@ impl CrawlService {
         Ok(pages)
     }
 
-    async fn read_page_rows(
+    pub(in crate::service) async fn read_page_rows(
         &self,
         id: &str,
         after: i64,
@@ -1042,16 +1028,16 @@ impl CrawlService {
             .map_err(|err| err.to_string())
     }
 
-    async fn hydrate_listed_page(
+    pub(in crate::service) async fn hydrate_listed_page(
         &self,
         id: &str,
         page: &mut StoredPage,
         include_html: bool,
     ) -> Result<(), String> {
-        page_bodies::hydrate(self.blobs.as_ref(), &mut page.body, include_html).await;
+        super::page_bodies::hydrate(self.blobs.as_ref(), &mut page.body, include_html).await;
         // A published reference is not a completed response until its body
         // can be read. Never silently serve a truncated card as the full page.
-        if page_bodies::missing(&page.body, "markdown", "markdown") {
+        if super::page_bodies::missing(&page.body, "markdown", "markdown") {
             tracing::warn!(
                 crawl_id = log_crawl_id(id),
                 page_seq = page.seq,
@@ -1063,7 +1049,7 @@ impl CrawlService {
         }
         if include_html {
             for (field, kind) in [("html", "cleaned"), ("raw_html", "html")] {
-                if page_bodies::missing(&page.body, field, kind) {
+                if super::page_bodies::missing(&page.body, field, kind) {
                     tracing::warn!(
                         crawl_id = log_crawl_id(id),
                         page_seq = page.seq,
@@ -1637,7 +1623,7 @@ impl CrawlService {
         self.emit(&crawl_id, status, json!({})).await;
     }
 
-    async fn deliver_item(&self, item: &FrontierItem) {
+    pub(in crate::service) async fn deliver_item(&self, item: &FrontierItem) {
         let metrics = self.lane_metrics(&item.lane);
         let _active = metrics.enter();
         let logical_page_id = if item.logical_page_id.is_empty() {
@@ -2128,7 +2114,7 @@ impl CrawlService {
         tracing::info!(crawl_id = %item.crawl_id, item_id = %next_id,
             from_item_id = %item.id, logical_page_id = %next.logical_page_id, lane = "browser", at_ms = unix_ms(),
             event = "enqueue_started", "page queue lifecycle");
-        match fenced_write::handoff(next, |next| self.frontier.handoff(item, next)).await {
+        match super::fenced_write::handoff(next, |next| self.frontier.handoff(item, next)).await {
             Ok(committed_atomically) => {
                 tracing::info!(crawl_id = %item.crawl_id, item_id = %next_id,
                     from_item_id = %item.id, lane = "browser", at_ms = unix_ms(),
@@ -2257,7 +2243,8 @@ impl CrawlService {
             }
         };
         let artifact =
-            page_bodies::put_artifact(self.blobs.as_ref(), &item.tenant, kind, &bytes).await?;
+            super::page_bodies::put_artifact(self.blobs.as_ref(), &item.tenant, kind, &bytes)
+                .await?;
         let document = PageDocument::from_result(result, vec![artifact]);
         self.persist_page(
             &item.crawl_id,
@@ -2607,7 +2594,7 @@ impl CrawlService {
         item_id: Option<&str>,
         document: &mut PageDocument,
     ) -> Result<(), String> {
-        page_bodies::offload(self.blobs.as_ref(), tenant, document).await.inspect_err(|_| {
+        super::page_bodies::offload(self.blobs.as_ref(), tenant, document).await.inspect_err(|_| {
             tracing::warn!(%crawl_id, item_id, event = "body_write_failed",
                 stage = "persistence", reason = "artifact_write_failed", outcome = "unknown", "page delivery failed");
         })
@@ -2808,7 +2795,7 @@ impl CrawlService {
         if let Some(mhtml) = &result.mhtml {
             objects.push(("mhtml", mhtml.as_bytes()));
         }
-        page_bodies::store_artifact_set(self.blobs.as_ref(), tenant, objects).await
+        super::page_bodies::store_artifact_set(self.blobs.as_ref(), tenant, objects).await
     }
 
     async fn decorate(
@@ -3226,7 +3213,7 @@ struct MapOptions<'a> {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-enum CrawlOperation {
+pub(in crate::service) enum CrawlOperation {
     Map {
         search: Option<String>,
         limit: usize,
@@ -3242,43 +3229,43 @@ enum CrawlOperation {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct CrawlSpec {
+pub(in crate::service) struct CrawlSpec {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    direct_offers: bool,
+    pub(in crate::service) direct_offers: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    operation: Option<CrawlOperation>,
+    pub(in crate::service) operation: Option<CrawlOperation>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    trial_early_result: bool,
+    pub(in crate::service) trial_early_result: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    trial_probe_id: Option<Uuid>,
+    pub(in crate::service) trial_probe_id: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    approved_policy_fingerprint: Option<String>,
-    config: CrawlerRunConfig,
-    max_depth: u32,
-    include_external: bool,
-    allow_domains: Vec<String>,
-    block_domains: Vec<String>,
-    include_paths: Vec<String>,
-    exclude_paths: Vec<String>,
-    regex_on_full_url: bool,
-    allow_subdomains: bool,
-    sitemap: SitemapMode,
-    deduplicate_similar: bool,
-    ignore_query: bool,
-    delay_ms: u64,
-    batch: bool,
+    pub(in crate::service) approved_policy_fingerprint: Option<String>,
+    pub(in crate::service) config: CrawlerRunConfig,
+    pub(in crate::service) max_depth: u32,
+    pub(in crate::service) include_external: bool,
+    pub(in crate::service) allow_domains: Vec<String>,
+    pub(in crate::service) block_domains: Vec<String>,
+    pub(in crate::service) include_paths: Vec<String>,
+    pub(in crate::service) exclude_paths: Vec<String>,
+    pub(in crate::service) regex_on_full_url: bool,
+    pub(in crate::service) allow_subdomains: bool,
+    pub(in crate::service) sitemap: SitemapMode,
+    pub(in crate::service) deduplicate_similar: bool,
+    pub(in crate::service) ignore_query: bool,
+    pub(in crate::service) delay_ms: u64,
+    pub(in crate::service) batch: bool,
 }
 
 impl CrawlSpec {
-    fn seeds_sitemap(&self, depth: u32) -> bool {
+    pub(in crate::service) fn seeds_sitemap(&self, depth: u32) -> bool {
         depth == 0 && !self.batch && self.max_depth > 0 && self.sitemap != SitemapMode::Skip
     }
 
-    fn follows_links(&self, depth: u32) -> bool {
+    pub(in crate::service) fn follows_links(&self, depth: u32) -> bool {
         !self.batch && self.sitemap != SitemapMode::Only && depth < self.max_depth
     }
 
-    fn operation(&self) -> Result<Option<&CrawlOperation>, String> {
+    pub(in crate::service) fn operation(&self) -> Result<Option<&CrawlOperation>, String> {
         match (&self.operation, &self.approved_policy_fingerprint) {
             (Some(CrawlOperation::PolicyBound { operation }), Some(_))
                 if !matches!(
@@ -3297,7 +3284,7 @@ impl CrawlSpec {
 }
 
 // A scrape may return links as output, but must never schedule those links.
-fn single_page_config(cfg: &mut CrawlerRunConfig) {
+pub(in crate::service) fn single_page_config(cfg: &mut CrawlerRunConfig) {
     cfg.batch = true;
     cfg.deep = None;
     cfg.adaptive = None;
@@ -3332,7 +3319,7 @@ async fn validate_regional_traversal(deep: DeepCrawlConfig) -> Result<DeepCrawlC
     .await
 }
 
-fn spec_from(cfg: &mut CrawlerRunConfig) -> (CrawlSpec, i64) {
+pub(in crate::service) fn spec_from(cfg: &mut CrawlerRunConfig) -> (CrawlSpec, i64) {
     let deep = cfg.deep.take();
     let batch = cfg.batch;
     cfg.adaptive = None;
@@ -3457,7 +3444,7 @@ fn env(suffix: &str) -> Result<String, std::env::VarError> {
     }
 }
 
-fn lane_of(cfg: &CrawlerRunConfig) -> &'static str {
+pub(in crate::service) fn lane_of(cfg: &CrawlerRunConfig) -> &'static str {
     if wants_browser(cfg) {
         "browser"
     } else {
@@ -3466,7 +3453,7 @@ fn lane_of(cfg: &CrawlerRunConfig) -> &'static str {
 }
 
 impl WorkerRole {
-    fn lanes(self) -> &'static [&'static str] {
+    pub(in crate::service) fn lanes(self) -> &'static [&'static str] {
         match self {
             WorkerRole::Http => &["http"],
             WorkerRole::Browser => &["browser"],
@@ -4938,7 +4925,7 @@ mod tests {
             .encode_page_list(&header.id, 0, 1, true, 24, permit())
             .await
             .unwrap_err();
-        assert_eq!(error, page_list::PAGE_LIST_TOO_LARGE);
+        assert_eq!(error, super::super::page_list::PAGE_LIST_TOO_LARGE);
         assert_eq!(blobs.reads.load(Ordering::Relaxed), 3);
 
         let expected = serde_json::to_vec(&crawl4rs_wire::PageList { pages }).unwrap();
@@ -4952,7 +4939,7 @@ mod tests {
             .encode_page_list(&header.id, 0, 1, true, expected.len() - 1, permit())
             .await
             .unwrap_err();
-        assert_eq!(error, page_list::PAGE_LIST_TOO_LARGE);
+        assert_eq!(error, super::super::page_list::PAGE_LIST_TOO_LARGE);
         let past_end = service
             .encode_page_list(&header.id, 1, 1, true, 12, permit())
             .await

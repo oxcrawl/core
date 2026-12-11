@@ -99,8 +99,13 @@ fn run_with_rate(test_name: &str, rps: &str) -> bool {
     if std::env::var(CHILD).as_deref() == Ok(test_name) {
         return true;
     }
-    let status = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--include-ignored", "--exact", test_name])
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command.args(["--include-ignored", "--exact", test_name]);
+    // Keep the observed leader transition or restart visible in CI logs.
+    if std::env::var_os("OXCRAWL_TEST_TIKV_DISRUPTION").is_some() {
+        command.arg("--nocapture");
+    }
+    let status = command
         .env(CHILD, test_name)
         .env("OXCRAWL_RPS", rps)
         .status()
@@ -1848,8 +1853,34 @@ async fn atomic_admission_and_publication_survive_replica_replacement() {
     let stored_usage: serde_json::Value = serde_json::from_slice(usage_rows[0].value()).unwrap();
     assert_eq!(stored_usage["pages"], 1);
     assert_eq!(stored_usage["artifact_bytes"], 13);
+    let usage_key: Vec<u8> = usage_rows[0].key().clone().into();
+    let usage_key = std::str::from_utf8(&usage_key).unwrap();
+    let day = usage_key
+        .strip_prefix(&usage_prefix)
+        .unwrap()
+        .split('/')
+        .next()
+        .unwrap();
+    let usage_day_key = format!("{usage_prefix}{day}");
+    let expected_key = if std::env::var("OXCRAWL_TIKV_SHARD_PAGE_USAGE").as_deref() == Ok("1") {
+        let shard = xxhash_rust::xxh3::xxh3_64(winner.as_bytes()) % 64;
+        format!("{usage_day_key}/s{shard:02x}")
+    } else {
+        usage_day_key
+    };
+    assert_eq!(usage_key, expected_key);
     txn.rollback().await.unwrap();
-
+    use crawl4rs_control::UsageLedger;
+    second.add(&tenant, 2, 1, 7, 1).await.unwrap();
+    assert_eq!(
+        second.daily_usage(&tenant, day).await.unwrap(),
+        crawl4rs_control::DailyUsage {
+            pages: 3,
+            browser_pages: 1,
+            artifact_bytes: 20,
+            llm_calls: 1,
+        }
+    );
     let pending = second
         .pull(&[child.shard], "http", 1)
         .await
@@ -1966,8 +1997,11 @@ async fn atomic_admission_and_publication_survive_replica_replacement() {
     second.delete_crawl(&source.crawl_id).await.unwrap();
 
     second.delete_crawl(winner).await.unwrap();
-    use crawl4rs_control::UsageLedger;
     second.delete_tenant(&tenant).await.unwrap();
+    assert_eq!(
+        second.daily_usage(&tenant, day).await.unwrap(),
+        crawl4rs_control::DailyUsage::default()
+    );
     let mut txn = client.begin_optimistic().await.unwrap();
     txn.delete("c4/config/cluster".to_string()).await.unwrap();
     txn.commit().await.unwrap();

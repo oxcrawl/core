@@ -1,5 +1,5 @@
 variable "quorum" {
-  description = "Fresh three-AZ PD/TiKV deployment. AMI contains pinned upstream binaries in /usr/local/bin."
+  description = "Fresh three-AZ PD/TiKV deployment. Ubuntu 26.04 Linux 7.0 AMI contains pinned upstream binaries in /usr/local/bin."
   type = object({
     subnet_ids       = set(string)
     ami_id           = string

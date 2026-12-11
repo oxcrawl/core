@@ -85,3 +85,44 @@ Compile the Gateway library tests and supply the test binary's absolute path as
 `local_rpc::tests::reads_durable_page_and_replays_events_over_uds` test with a
 disposable PostgreSQL fixture. This exercises the actual Gateway client against the
 Admit RPC handlers with a stored page and a resumed event cursor, selecting blue, then green, then blue again.
+
+Set `OXCRAWL_TEST_RPC_SAMPLES=500` and `RUST_TEST_NOCAPTURE=1` for an
+isolated latency comparison. Each slot leg reports p50, p95 and p99 in
+microseconds for the durable page read and the complete resumed event stream.
+Run the baseline and candidate in alternating order against the same disposable
+PostgreSQL configuration. Add `OXCRAWL_TEST_RPC_LANES=4` to run up to four
+page reads and four event replays concurrently. The sample count is the total
+per operation and per slot leg. With one lane, reads and replays run sequentially.
+
+The same Gateway test binary can be passed to the Core
+`synchronous_page_executes_over_loopback_and_persists_once` fixture with
+disposable TiKV. The fixture sends an authenticated TCP request to Gateway's
+`/v1/pages` endpoint on a loopback Compio listener. The Gateway goes through
+local OXRP to Admit and its direct HTTP worker. The fixture verifies Markdown
+from a loopback origin and exactly one persisted page per request.
+Set `OXCRAWL_TEST_PAGE_SAMPLES=8`, `OXCRAWL_TEST_PAGE_LANES=4` and
+`RUST_TEST_NOCAPTURE=1` to report request throughput and p50, p95 and p99
+latency. Client concurrency ranges from 1 to 16. The worker uses up to four
+direct fetch slots. Set `OXCRAWL_TEST_PAGE_REUSE=1` to reuse Gateway HTTP
+connections. Each sample uses a distinct logical origin mapped to the same
+loopback server by the test transport. Set `OXCRAWL_TEST_PAGE_TENANTS` to
+spread requests among up to one tenant per client lane. Use a fresh
+disposable TiKV cluster for each run so persisted origin budgets and other
+test state do not leak between runs.
+The eight-request run is a smoke test. Longer runs must complete without
+timeouts before their tail percentiles can be used for a capacity comparison.
+For 120-request runs in the four-vCPU Ubuntu fixture, set
+`CORE_TEST_TIKV_MEMORY=2560m` and `CORE_TEST_TIKV_BLOCK_CACHE=128MiB`
+when invoking `scripts/test-regional-tikv.sh`. A lower TiKV container
+memory limit produced transport failures during this test.
+
+For an A/B run, use the same fixture and lockfiles in both builds. Save
+each test executable immediately after its build and verify that the baseline
+and candidate checksums differ before running the trials.
+Set `OXCRAWL_TEST_PAGE_WARMUP=8` in both runs to record the slowest of
+eight warmup requests separately from the measured sample window. Both
+windows must return valid Markdown and persist one page per request.
+Set `OXCRAWL_TEST_PAGE_REUSE=1` to allow Gateway HTTP connection reuse.
+The fixture counts distinct TCP peers during the measured window and checks
+that at least one connection was reused when the sample count exceeds the
+concurrency. The default mode checks for one connection per sample.

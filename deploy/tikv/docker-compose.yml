@@ -7,7 +7,10 @@ name: crawl4rs-tikv
 
 services:
   pd0:
-    image: pingcap/pd:v8.5.8
+    image: localhost/oxcrawl-pd:ubuntu26.04
+    build:
+      context: .
+      dockerfile: Dockerfile.pd
     command:
       - --name=pd0
       - --client-urls=http://0.0.0.0:2379
@@ -19,7 +22,10 @@ services:
     volumes: [pd0:/data]
     networks: [data]
   pd1:
-    image: pingcap/pd:v8.5.8
+    image: localhost/oxcrawl-pd:ubuntu26.04
+    build:
+      context: .
+      dockerfile: Dockerfile.pd
     command:
       - --name=pd1
       - --client-urls=http://0.0.0.0:2379
@@ -31,7 +37,10 @@ services:
     volumes: [pd1:/data]
     networks: [data]
   pd2:
-    image: pingcap/pd:v8.5.8
+    image: localhost/oxcrawl-pd:ubuntu26.04
+    build:
+      context: .
+      dockerfile: Dockerfile.pd
     command:
       - --name=pd2
       - --client-urls=http://0.0.0.0:2379
@@ -43,7 +52,10 @@ services:
     volumes: [pd2:/data]
     networks: [data]
   tikv0:
-    image: pingcap/tikv:v8.5.8
+    image: localhost/oxcrawl-tikv:ubuntu26.04
+    build:
+      context: .
+      dockerfile: Dockerfile.tikv
     command:
       - --addr=0.0.0.0:20160
       - --advertise-addr=tikv0:20160
@@ -54,7 +66,10 @@ services:
     depends_on: [pd0, pd1, pd2]
     networks: [data]
   tikv1:
-    image: pingcap/tikv:v8.5.8
+    image: localhost/oxcrawl-tikv:ubuntu26.04
+    build:
+      context: .
+      dockerfile: Dockerfile.tikv
     command:
       - --addr=0.0.0.0:20160
       - --advertise-addr=tikv1:20160
@@ -65,7 +80,10 @@ services:
     depends_on: [pd0, pd1, pd2]
     networks: [data]
   tikv2:
-    image: pingcap/tikv:v8.5.8
+    image: localhost/oxcrawl-tikv:ubuntu26.04
+    build:
+      context: .
+      dockerfile: Dockerfile.tikv
     command:
       - --addr=0.0.0.0:20160
       - --advertise-addr=tikv2:20160

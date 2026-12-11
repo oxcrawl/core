@@ -514,7 +514,7 @@ impl<'a> Sink for Walker<'a> {
         })?;
         let num = |k: &[u8]| match gs.get(k).ok().map(|o| deref_object(doc, o)) {
             Some(Object::Integer(i)) => Some(*i as f32),
-            Some(Object::Real(r)) => Some(*r),
+            Some(Object::Real(r)) => Some(*r as f32),
             _ => None,
         };
         let blend = match gs.get(b"BM").ok().map(|o| deref_object(doc, o)) {
@@ -1202,7 +1202,7 @@ fn page_box(doc: &LoDoc, page_id: ObjectId) -> Option<[f32; 4]> {
                     .iter()
                     .filter_map(|o| match deref_object(doc, o) {
                         Object::Integer(i) => Some(*i as f32),
-                        Object::Real(r) => Some(*r),
+                        Object::Real(r) => Some(*r as f32),
                         _ => None,
                     })
                     .filter(|v| v.is_finite())
@@ -1292,7 +1292,7 @@ fn form_matrix(doc: &LoDoc, form: &Stream) -> Option<Matrix> {
     for (slot, o) in m.iter_mut().zip(arr) {
         *slot = match deref_object(doc, o) {
             Object::Integer(i) => *i as f32,
-            Object::Real(r) => *r,
+            Object::Real(r) => *r as f32,
             _ => return None,
         };
     }

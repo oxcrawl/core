@@ -21,7 +21,7 @@ pub(crate) struct Resolver {
     slots: Arc<Semaphore>,
 }
 fn ring() -> io::Result<IoUring> {
-    let r = IoUring::new(16)?;
+    let r = IoUring::builder().setup_no_sqarray().build(16)?;
     let mut p = Probe::new();
     r.submitter().register_probe(&mut p)?;
     for op in [
@@ -293,14 +293,19 @@ fn query_until(
                     attempt,
                 )?;
             }
+            // timed drains both CQEs, so the next receive can reuse this buffer.
+            let mut datagram = [0u8; 4096];
             for _ in 0..8 {
-                let mut bytes = vec![0u8; 4096];
                 let receive_deadline = retry_at.unwrap_or(attempt);
                 let received_bytes = remaining(receive_deadline).and_then(|wait| {
                     timed(
                         r,
-                        opcode::Recv::new(types::Fd(fd), bytes.as_mut_ptr(), bytes.len() as u32)
-                            .build(),
+                        opcode::Recv::new(
+                            types::Fd(fd),
+                            datagram.as_mut_ptr(),
+                            datagram.len() as u32,
+                        )
+                        .build(),
                         wait,
                     )
                 });
@@ -348,10 +353,10 @@ fn query_until(
                         ));
                     }
                 };
-                bytes.truncate(n);
                 if n < 12 {
                     continue;
                 }
+                let mut bytes = &datagram[..n];
                 let received = u16::from_be_bytes([bytes[0], bytes[1]]);
                 let index = if received == id {
                     0
@@ -364,8 +369,10 @@ fn query_until(
                     continue;
                 }
                 let packet = packets[index].as_ref().unwrap();
+                let tcp_bytes;
                 if bytes[2] & 2 != 0 {
-                    bytes = tcp(r, *ns, packet, attempt)?;
+                    tcp_bytes = tcp(r, *ns, packet, attempt)?;
+                    bytes = &tcp_bytes;
                 }
                 if bytes.len() < packet.len()
                     || bytes[..2] != packet[..2]
@@ -395,7 +402,7 @@ fn query_until(
                         ),
                     ));
                 }
-                if let Some((ips, seconds)) = crate::dns::answers_with_ttl(&bytes, &[received]) {
+                if let Some((ips, seconds)) = crate::dns::answers_with_ttl(bytes, &[received]) {
                     for ip in ips {
                         if !addresses.contains(&ip) {
                             addresses.push(ip);
