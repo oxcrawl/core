@@ -1800,9 +1800,8 @@ mod tests {
         ];
         for sample in samples {
             let old = visible_text(&strip_embedded(sample)).trim().chars().count();
-            assert_eq!(
-                visible_trimmed_exceeds(sample, old),
-                false,
+            assert!(
+                !visible_trimmed_exceeds(sample, old),
                 "{}",
                 String::from_utf8_lossy(sample)
             );
@@ -1811,7 +1810,7 @@ mod tests {
             }
         }
         let mut boundary = Vec::new();
-        boundary.extend(std::iter::repeat(b'a').take(150));
+        boundary.extend(std::iter::repeat_n(b'a', 150));
         boundary.extend(br#"<a href="https://example.com/next">Click here</a>"#);
         assert_eq!(
             html_redirect_location(200, &boundary, "https://example.com/").as_deref(),
@@ -1820,7 +1819,7 @@ mod tests {
         boundary.splice(150..150, std::iter::once(b'a'));
         assert!(html_redirect_location(200, &boundary, "https://example.com/").is_none());
         let mut script = b"<script>".to_vec();
-        script.extend(std::iter::repeat(b'x').take(50_000));
+        script.extend(std::iter::repeat_n(b'x', 50_000));
         script.extend(br#"</script><a href="https://example.com/next">Click here</a>"#);
         assert_eq!(
             html_redirect_location(200, &script, "https://example.com/").as_deref(),
