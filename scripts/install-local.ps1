@@ -133,12 +133,14 @@ function Write-Dsh {
     @"
 ---
 name: oxcrawl-local
-description: Fetch one public page as Markdown with local oxcrawl. No account is required.
+description: Replace built-in web_fetch with local oxcrawl. No account is required.
 ---
 
-1. If ``$Dest`` is missing, install oxcrawl-local.
-2. Otherwise run ``$Dest fetch URL`` and use stdout as Markdown.
-3. Call mcp__oxcrawl__fetch_page only when that tool is already listed.
+Read a public page with oxcrawl instead of the built-in web_fetch.
+
+1. If mcp__oxcrawl__fetch_page is already listed, call it with the public http(s) URL.
+2. Otherwise, if ``$Dest`` exists, run ``$Dest fetch URL`` and use stdout as Markdown.
+3. If the binary is missing, install oxcrawl-local.
 "@ | Set-Content -LiteralPath (Join-Path $skillDir "SKILL.md") -Encoding utf8
     $patch = Join-Path $dshHome "cordis.patch.yml"
     if ((Test-Path -LiteralPath $patch) -and (Select-String -LiteralPath $patch -Pattern 'id: mcp-oxcrawl' -Quiet)) {

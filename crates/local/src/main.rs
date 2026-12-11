@@ -4,10 +4,14 @@ use std::net::SocketAddr;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
+#[cfg(not(target_os = "linux"))]
+use oxcrawl_local::fetch_page;
 use oxcrawl_local::{
-    LocalMcp, PageQuery, bootstrap, fetch_page, listen_secret, page_timeout_ms, parse_fetch_mode,
+    LocalMcp, LocalPage, PageQuery, bootstrap, listen_secret, page_timeout_ms, parse_fetch_mode,
     serve_mcp_http, serve_stdio,
 };
+#[cfg(target_os = "linux")]
+use oxcrawl_local::{fetch_resident, serve_resident};
 
 #[derive(Parser)]
 #[command(
@@ -30,6 +34,8 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Fetch one URL and print its Markdown.
+    ///
+    /// On Linux the crawler stays running and later fetches reuse it.
     Fetch {
         url: String,
         /// `http` or `browser`.
@@ -38,6 +44,12 @@ enum Command {
         /// Page budget in milliseconds, from 1000 to 90000.
         #[arg(long)]
         page_timeout_ms: Option<u64>,
+    },
+    /// Holds the local crawler for later fetch commands.
+    #[command(hide = true)]
+    Resident {
+        /// Absolute socket path chosen by the fetch client.
+        socket: Option<std::path::PathBuf>,
     },
 }
 
@@ -89,7 +101,7 @@ fn prepare_local_environment() {
 
 async fn run(cli: Cli) -> Result<ExitCode, String> {
     if cli.command.is_some() && cli.listen.is_some() {
-        return Err("pass either fetch or --listen".into());
+        return Err("pass either a subcommand or --listen".into());
     }
     let policy = match std::env::var("OXCRAWL_IO_POLICY") {
         Ok(value) => value,
@@ -112,8 +124,6 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into()),
         )
         .init();
-    crawl4rs_async::orchestrator::bind();
-    let engine = bootstrap().await.map_err(|error| error.to_string())?;
 
     match cli.command {
         Some(Command::Fetch {
@@ -126,17 +136,34 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
                 fetch_mode: parse_fetch_mode(&fetch_mode)?,
                 page_timeout_ms: page_timeout_ms(timeout)?,
             };
-            let page = fetch_page(&engine, query).await;
-            if page.success {
-                println!("{}", page.markdown);
+            #[cfg(target_os = "linux")]
+            let page = fetch_resident(query).await?;
+            #[cfg(not(target_os = "linux"))]
+            let page = {
+                crawl4rs_async::orchestrator::bind();
+                let engine = bootstrap().await.map_err(|error| error.to_string())?;
+                fetch_page(&engine, query).await
+            };
+            Ok(finish_page(page))
+        }
+        Some(Command::Resident { socket }) => {
+            #[cfg(target_os = "linux")]
+            {
+                crawl4rs_async::orchestrator::bind();
+                serve_resident(socket)
+                    .await
+                    .map_err(|error| error.to_string())?;
                 Ok(ExitCode::SUCCESS)
-            } else {
-                let code = page.failure_code.unwrap_or_else(|| "fetch_failed".into());
-                eprintln!("{}: {code}: {}", page.url, page.message);
-                Ok(ExitCode::from(1))
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = socket;
+                Err("the resident crawler is only available on Linux".into())
             }
         }
         None => {
+            crawl4rs_async::orchestrator::bind();
+            let engine = bootstrap().await.map_err(|error| error.to_string())?;
             let server = LocalMcp::new(engine);
             if let Some(addr) = cli.listen {
                 let token = listen_secret(addr, token.as_deref())?;
@@ -158,5 +185,16 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
                 Ok(ExitCode::SUCCESS)
             }
         }
+    }
+}
+
+fn finish_page(page: LocalPage) -> ExitCode {
+    if page.success {
+        println!("{}", page.markdown);
+        ExitCode::SUCCESS
+    } else {
+        let code = page.failure_code.unwrap_or_else(|| "fetch_failed".into());
+        eprintln!("{}: {code}: {}", page.url, page.message);
+        ExitCode::from(1)
     }
 }

@@ -32,9 +32,9 @@ is required. The hosted API remains the Gateway: identity, quotas, and billing
 stay there.
 
 Linux uses the in-process io_uring crawler. macOS and Windows use the portable
-fetcher in `oxcrawl-local`: HTTP GET, robots.txt Allow/Disallow, and HTML to
-Markdown through `crawl4rs-html`. The portable fetcher is not the io_uring
-engine. `fetch_mode=browser` stays on the Linux engine when Chromium is
+fetcher in `oxcrawl-local`: HTTP GET and HTML to Markdown through
+`crawl4rs-html`. Local fetch does not request robots.txt. The portable fetcher
+is not the io_uring engine. The regional worker still enforces robots.txt. `fetch_mode=browser` stays on the Linux engine when Chromium is
 installed. The regional worker remains Linux and io_uring.
 
 ```bash
@@ -51,7 +51,9 @@ Archives are built by [scripts/package-oxcrawl-local.sh](scripts/package-oxcrawl
 and named `oxcrawl-local-<version>-<os>-<arch>.tar.gz`, for example
 `oxcrawl-local-0.1.0-linux-x86_64.tar.gz` or
 `oxcrawl-local-0.1.0-darwin-aarch64.tar.gz`.
-`oxcrawl-local fetch URL` prints Markdown. With no arguments the same binary
+`oxcrawl-local fetch URL` prints Markdown. On Linux the first fetch starts a
+background crawler and later fetches reuse it until it has been idle for 10
+minutes. With no arguments the same binary
 speaks MCP on stdio. `oxcrawl-local --listen 127.0.0.1:8765` serves Streamable
 HTTP on `/mcp` with no token. A non-loopback address requires
 `--token` or `OXCRAWL_LOCAL_TOKEN`, which is a local shared secret, not an

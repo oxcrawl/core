@@ -38,8 +38,11 @@ url = { workspace = true }
 # The regional crawler and io_uring ingress stay on Linux. macOS and Windows
 # use the portable fetcher below.
 [target.'cfg(target_os = "linux")'.dependencies]
+async-trait = { workspace = true }
+compio = { workspace = true, features = ["net"] }
 crawl4rs = { workspace = true }
 crawl4rs-fetch-uring = { workspace = true }
+libc = { workspace = true }
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 crawl4rs-core = { workspace = true }

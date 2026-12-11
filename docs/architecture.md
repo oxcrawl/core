@@ -1,8 +1,12 @@
 # Core Architecture
 
-The diagrams reflect the repository's code and deployment configuration. The regional topology shows supported deployments. Release records and probes confirm which components are active in production.
+Two products share the crawler and stay independent.
 
-See the [architecture overview in the README](../README.md#architecture).
+Local fetch is `oxcrawl-local`. On Linux, `fetch` talks to a resident crawler: the first command starts it, and later commands reuse it. The crawler calls `Crawler::arun` and returns Markdown. MCP keeps the crawler in the MCP process. That path has no tenant, no ledger, and no queue. It does not open TiKV, S3, Admit, or Fetch. Linux runs the crawl on compio with io_uring. macOS and Windows use the portable fetcher in the same binary.
+
+The cloud API stays on the Gateway. A caller sends `POST /api/v1/pages` with a bearer key and does not run TiKV. The regional topology below is the execution path behind that API. Release records and probes confirm which of those components are active in production.
+
+See [Local fetch](../README.md#local-fetch) and [Cloud execution](../README.md#cloud-execution).
 
 ## Component responsibilities and cross-repository contracts
 

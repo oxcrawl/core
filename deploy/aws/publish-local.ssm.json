@@ -1,0 +1,36 @@
+{
+  "schemaVersion": "2.2",
+  "description": "Install the public oxcrawl-local files outside the web release tree",
+  "parameters": {},
+  "mainSteps": [
+    {
+      "action": "aws:runShellScript",
+      "name": "publishLocal",
+      "inputs": {
+        "timeoutSeconds": "60",
+        "runCommand": [
+          "set -eu",
+          "token=$(curl -fsS --max-time 3 -X PUT -H 'X-aws-ec2-metadata-token-ttl-seconds: 60' http://169.254.169.254/latest/api/token)",
+          "instance=$(curl -fsS --max-time 3 -H \"X-aws-ec2-metadata-token: $token\" http://169.254.169.254/latest/meta-data/instance-id)",
+          "test \"$instance\" = i-0123456789abcdef0",
+          "umask 022",
+          "root=/var/lib/oxcrawl-local",
+          "install -d -m 0755 \"$root/releases\" \"$root/.incoming\"",
+          "bucket=oxcrawl-native-release-123456789012-tokyo",
+          "prefix=local/0.1.0",
+          "aws s3api get-object --region ap-northeast-1 --bucket \"$bucket\" --key \"$prefix/install\" \"$root/.incoming/install\" >/dev/null",
+          "aws s3api get-object --region ap-northeast-1 --bucket \"$bucket\" --key \"$prefix/install.ps1\" \"$root/.incoming/install.ps1\" >/dev/null",
+          "aws s3api get-object --region ap-northeast-1 --bucket \"$bucket\" --key \"$prefix/oxcrawl-local-0.1.0-linux-x86_64.tar.gz\" \"$root/.incoming/oxcrawl-local-0.1.0-linux-x86_64.tar.gz\" >/dev/null",
+          "aws s3api get-object --region ap-northeast-1 --bucket \"$bucket\" --key \"$prefix/oxcrawl-local-0.1.0-linux-x86_64.tar.gz.sha256\" \"$root/.incoming/oxcrawl-local-0.1.0-linux-x86_64.tar.gz.sha256\" >/dev/null",
+          "chmod 0644 \"$root/.incoming/\"*",
+          "install -m 0644 \"$root/.incoming/install\" \"$root/install\"",
+          "install -m 0644 \"$root/.incoming/install.ps1\" \"$root/install.ps1\"",
+          "install -m 0644 \"$root/.incoming/oxcrawl-local-0.1.0-linux-x86_64.tar.gz\" \"$root/releases/oxcrawl-local-0.1.0-linux-x86_64.tar.gz\"",
+          "install -m 0644 \"$root/.incoming/oxcrawl-local-0.1.0-linux-x86_64.tar.gz.sha256\" \"$root/releases/oxcrawl-local-0.1.0-linux-x86_64.tar.gz.sha256\"",
+          "rm -r \"$root/.incoming\"",
+          "printf 'Installed oxcrawl-local files\\n'"
+        ]
+      }
+    }
+  ]
+}

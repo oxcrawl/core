@@ -1,7 +1,9 @@
 //! `oxcrawl-local fetch` against a loopback page, without TiKV or the Gateway.
 
 use std::convert::Infallible;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 use http_body_util::Full;
 use hyper::body::Bytes;
@@ -32,24 +34,14 @@ fn fetch_prints_loopback_markdown() {
                         .serve_connection(
                             TokioIo::new(stream),
                             service_fn(|request: Request<hyper::body::Incoming>| async move {
-                                let (status, content_type, body) =
-                                    if request.uri().path() == "/robots.txt" {
-                                        (
-                                            200,
-                                            "text/plain",
-                                            Bytes::from_static(
-                                                b"User-agent: *\nDisallow: /private\n",
-                                            ),
-                                        )
-                                    } else {
-                                        (
-                                            200,
-                                            "text/html",
-                                            Bytes::from_static(
-                                                b"<html><body><h1>Local page</h1><p>Integration</p></body></html>",
-                                            ),
-                                        )
-                                    };
+                                let _ = request;
+                                let (status, content_type, body) = (
+                                    200,
+                                    "text/html",
+                                    Bytes::from_static(
+                                        b"<html><body><h1>Local page</h1><p>Integration</p></body></html>",
+                                    ),
+                                );
                                 Ok::<_, Infallible>(
                                     Response::builder()
                                         .status(status)
@@ -65,35 +57,86 @@ fn fetch_prints_loopback_markdown() {
         });
     });
     let port = port_rx.recv().unwrap();
+    let scratch = std::env::temp_dir().join(format!(
+        "oxcrawl-fetch-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&scratch).unwrap();
+    let socket = scratch.join("sock");
+    let _stop = ResidentStop {
+        dir: scratch.clone(),
+    };
 
-    let mut command = Command::new(env!("CARGO_BIN_EXE_oxcrawl-local"));
-    command
-        .env_clear()
-        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-        .env("OXCRAWL_ROBOTS_REDIS_URL", "")
-        .env("OXCRAWL_IO_POLICY", "strict")
-        .args(["fetch", &format!("http://127.0.0.1:{port}/")]);
-    let output = command.output().expect("run oxcrawl-local fetch");
-    assert!(
-        output.status.success(),
-        "status {:?}\nstderr {}",
-        output.status.code(),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let markdown = String::from_utf8(output.stdout).unwrap();
+    let first = run_fetch(&socket, &format!("http://127.0.0.1:{port}/"));
+    assert!(first.status.success(), "{}", failure_text(&first, &scratch));
+    let markdown = String::from_utf8(first.stdout).unwrap();
     assert!(markdown.contains("Integration"), "markdown: {markdown}");
 
-    let denied = Command::new(env!("CARGO_BIN_EXE_oxcrawl-local"))
+    #[cfg(target_os = "linux")]
+    let pid = std::fs::read_to_string(scratch.join("resident.pid")).expect("resident pid");
+
+    let second = run_fetch(&socket, &format!("http://127.0.0.1:{port}/private"));
+    assert!(
+        second.status.success(),
+        "{}",
+        failure_text(&second, &scratch)
+    );
+    let markdown = String::from_utf8(second.stdout).unwrap();
+    assert!(markdown.contains("Integration"), "markdown: {markdown}");
+
+    #[cfg(target_os = "linux")]
+    {
+        let again = std::fs::read_to_string(scratch.join("resident.pid")).unwrap();
+        assert_eq!(
+            pid.trim(),
+            again.trim(),
+            "second fetch started another crawler"
+        );
+    }
+}
+
+fn run_fetch(socket: &Path, url: &str) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_oxcrawl-local"))
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("OXCRAWL_ROBOTS_REDIS_URL", "")
         .env("OXCRAWL_IO_POLICY", "strict")
-        .args(["fetch", &format!("http://127.0.0.1:{port}/private")])
+        .env("OXCRAWL_LOCAL_SOCKET", socket)
+        .args(["fetch", url])
         .output()
-        .expect("run denied fetch");
-    assert!(!denied.status.success());
-    let stderr = String::from_utf8_lossy(&denied.stderr);
-    assert!(stderr.contains("robots_denied"), "stderr: {stderr}");
+        .expect("run oxcrawl-local fetch")
+}
+
+fn failure_text(output: &std::process::Output, scratch: &Path) -> String {
+    format!(
+        "status {:?}\nstderr {}\nlog {}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr),
+        std::fs::read_to_string(scratch.join("resident.log")).unwrap_or_default()
+    )
+}
+
+struct ResidentStop {
+    dir: PathBuf,
+}
+
+impl Drop for ResidentStop {
+    fn drop(&mut self) {
+        let pid_path = self.dir.join("resident.pid");
+        if let Ok(text) = std::fs::read_to_string(&pid_path)
+            && let Ok(pid) = text.trim().parse::<u32>()
+        {
+            let _ = Command::new("kill")
+                .args(["-TERM", &pid.to_string()])
+                .status();
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
 }
 
 #[test]

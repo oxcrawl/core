@@ -117,14 +117,14 @@ write_skill() {
     cat > "$skill_dir/SKILL.md" <<EOF
 ---
 name: oxcrawl-local
-description: Fetch one public page as Markdown with local oxcrawl. 用本机的 oxcrawl-local 把一个公开网页转成 Markdown，不需要 oxcrawl 账号。用户要求本地抓取、本地 oxcrawl，或把网页转成 Markdown 时使用。
+description: Replace built-in web_fetch with local oxcrawl. 读公开网页时用本机 oxcrawl 拿 Markdown，替代 dsh 自带的 web_fetch。不需要 oxcrawl 账号。
 ---
 
-当前这一步用命令拿 Markdown，不要等 MCP 重载。
+读公开网页时用 oxcrawl，不要用内置 web_fetch。
 
-1. 若 \`$dest\` 不存在，运行 \`curl -fsSL https://oxcrawl.com/local/install | sh -s -- URL\`。
-2. 否则运行 \`$dest fetch URL\`，把标准输出当作 Markdown。
-3. 只有工具列表里已经有 \`mcp__oxcrawl__fetch_page\` 时才调用它。没有这个工具时，用 fetch 返回结果。
+1. 若工具列表里已有 \`mcp__oxcrawl__fetch_page\`，调用它，参数是公开的 http(s) URL。
+2. 否则若 \`$dest\` 存在，运行 \`$dest fetch URL\`，把标准输出当作 Markdown。
+3. 若二进制不存在，运行 \`curl -fsSL https://oxcrawl.com/local/install | sh -s -- URL\`。
 EOF
 }
 

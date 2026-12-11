@@ -1,8 +1,8 @@
 //! Local page fetch for `oxcrawl-local`.
 //!
-//! Linux runs the in-process io_uring crawler. macOS and Windows use the
-//! portable fetcher in this crate. Neither path opens TiKV, S3, or the public
-//! Gateway, and neither returns billing fields.
+//! Linux `fetch` reuses one resident io_uring crawler. macOS and Windows fetch
+//! in the calling process. Neither path opens TiKV, S3, or the public Gateway,
+//! and neither returns billing fields.
 
 mod app;
 #[cfg(target_os = "linux")]
@@ -12,6 +12,8 @@ mod mcp;
 mod portable;
 #[cfg(any(test, not(target_os = "linux")))]
 mod portable_http;
+#[cfg(target_os = "linux")]
+mod resident;
 
 use std::net::SocketAddr;
 
@@ -26,6 +28,8 @@ pub use http::serve_mcp_http;
 pub use mcp::{LocalMcp, serve_stdio};
 #[cfg(not(target_os = "linux"))]
 pub use portable_http::serve_mcp_http;
+#[cfg(target_os = "linux")]
+pub use resident::{fetch_resident, serve_resident};
 
 /// Markdown result for one local fetch. The shape has no tenant or billing fields.
 #[derive(
@@ -35,14 +39,14 @@ pub struct LocalPage {
     pub url: String,
     pub final_url: String,
     pub success: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_code: Option<u16>,
     pub markdown: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_code: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_stage: Option<String>,
-    #[serde(skip_serializing_if = "String::is_empty")]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub message: String,
 }
 
@@ -158,14 +162,19 @@ pub async fn bootstrap() -> std::io::Result<LocalEngine> {
             .flatten()
             .is_some();
         match start_crawler(chromium).await {
-            Ok(crawler) => Ok(LocalEngine {
-                crawler: Arc::new(crawler),
-                browser_ready: chromium,
-            }),
+            Ok(crawler) => {
+                install_local_pace(&crawler)?;
+                Ok(LocalEngine {
+                    crawler: Arc::new(crawler),
+                    browser_ready: chromium,
+                })
+            }
             Err(error) if chromium => {
                 tracing::warn!(%error, "Chromium startup probe failed; HTTP fetch remains available");
+                let crawler = start_crawler(false).await?;
+                install_local_pace(&crawler)?;
                 Ok(LocalEngine {
-                    crawler: Arc::new(start_crawler(false).await?),
+                    crawler: Arc::new(crawler),
                     browser_ready: false,
                 })
             }
@@ -180,11 +189,48 @@ pub async fn bootstrap() -> std::io::Result<LocalEngine> {
 
 #[cfg(target_os = "linux")]
 fn start_crawler(browser: bool) -> impl std::future::Future<Output = std::io::Result<Crawler>> {
-    Crawler::bootstrap_async(Options {
+    Crawler::bootstrap_async_without_robots(Options {
         local_browser: browser,
         require_request_signing: false,
         ..Options::default()
     })
+}
+
+/// The shared crawler reserves a one-second origin slot when no regional
+/// budget is installed. A local fetch is one page for the person at this
+/// machine, so later fetches of the same site should not wait out that slot.
+#[cfg(target_os = "linux")]
+fn install_local_pace(crawler: &Crawler) -> std::io::Result<()> {
+    crawler
+        .pipeline()
+        .host_pace
+        .set_regional_limiter(Arc::new(LocalOriginPace))
+        .map_err(std::io::Error::other)
+}
+
+#[cfg(target_os = "linux")]
+struct LocalOriginPace;
+
+#[cfg(target_os = "linux")]
+#[async_trait::async_trait]
+impl crawl4rs::OriginLimiter for LocalOriginPace {
+    async fn defer(
+        &self,
+        _origin: &str,
+        _duration: std::time::Duration,
+        _lease: Option<crawl4rs::request_signing::SigningLease>,
+    ) -> Result<(), crawl4rs::CrawlError> {
+        Ok(())
+    }
+
+    async fn acquire(
+        &self,
+        _origin: &str,
+        _min_spacing: std::time::Duration,
+        _lease: Option<crawl4rs::request_signing::SigningLease>,
+    ) -> Result<(), crawl4rs::CrawlError> {
+        Ok(())
+    }
 }
 
 /// Fetches one page. Linux uses the io_uring crawler. Other systems use the
@@ -358,5 +404,8 @@ mod tests {
         assert!(!encoded.contains("billing"));
         assert!(!encoded.contains("tenant"));
         assert!(!encoded.contains("reservation"));
+        assert!(!encoded.contains("message"));
+        let decoded: LocalPage = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, page);
     }
 }

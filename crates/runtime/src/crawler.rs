@@ -201,7 +201,7 @@ impl Crawler {
         let approved_sources = approved_sources_from_env()?;
         let mut engine = UringEngine::spawn(opts.shards, opts.sqpoll)?;
         engine.set_capacity(opts.max_in_flight)?;
-        Self::compose(opts, Arc::new(engine), approved_sources, false)
+        Self::compose(opts, Arc::new(engine), approved_sources, false, false)
     }
 
     /// Starts the fetch engine and composes the pipeline in an async runtime.
@@ -231,6 +231,18 @@ impl Crawler {
         Self::bootstrap_async_with_unsigned_robots(opts, false).await
     }
 
+    /// Starts the local engine without fetching `robots.txt`.
+    ///
+    /// Regional workers keep using [`Self::bootstrap_async`], which still
+    /// enforces publisher robots policy.
+    pub async fn bootstrap_async_without_robots(opts: Options) -> std::io::Result<Self> {
+        let approved_sources = approved_sources_from_env()?;
+        initialize_memory_monitor().await?;
+        let mut engine = UringEngine::start(opts.shards, opts.sqpoll).await?;
+        engine.set_capacity(opts.max_in_flight)?;
+        Self::compose(opts, Arc::new(engine), approved_sources, false, true)
+    }
+
     /// Starts a worker with optional unsigned public robots transport. Callers
     /// enabling it must install the regional robots limiter before serving.
     ///
@@ -244,7 +256,13 @@ impl Crawler {
         initialize_memory_monitor().await?;
         let mut engine = UringEngine::start(opts.shards, opts.sqpoll).await?;
         engine.set_capacity(opts.max_in_flight)?;
-        Self::compose(opts, Arc::new(engine), approved_sources, unsigned_robots)
+        Self::compose(
+            opts,
+            Arc::new(engine),
+            approved_sources,
+            unsigned_robots,
+            false,
+        )
     }
 
     pub(crate) fn compose(
@@ -252,6 +270,7 @@ impl Crawler {
         engine: Arc<UringEngine>,
         approved_sources: Option<Arc<ApprovedSources>>,
         unsigned_robots: bool,
+        skip_robots: bool,
     ) -> std::io::Result<Self> {
         crawl4rs_core::initialize_cpu()?;
         crawl4rs_observe::start_memory_monitor()?;
@@ -320,35 +339,41 @@ impl Crawler {
             }
         }
         let site_policies = site_policies_from_env()?;
-        let robots_http: Arc<dyn Fetcher> = if unsigned_robots && approved_sources.is_none() {
-            Arc::new(RobotsProbeFetch {
-                direct: internal_http.clone(),
-                signed: http.clone(),
-            })
+        let robots: Arc<dyn crawl4rs_core::RobotsPolicy> = if skip_robots {
+            Arc::new(AllowAllRobots)
         } else {
-            http.clone()
+            let robots_http: Arc<dyn Fetcher> = if unsigned_robots && approved_sources.is_none() {
+                Arc::new(RobotsProbeFetch {
+                    direct: internal_http.clone(),
+                    signed: http.clone(),
+                })
+            } else {
+                http.clone()
+            };
+            let mut robots = RobotsCache::new(robots_http, opts.browser.user_agent.clone())
+                .with_coordinator(host_pace.clone())
+                .with_approved_sources(approved_sources.clone());
+            let redis_url = std::env::var_os("OXCRAWL_ROBOTS_REDIS_URL")
+                .or_else(|| std::env::var_os("OXCRAWL_REDIS_URL"))
+                .unwrap_or_else(|| "redis://127.0.0.1:6379/0".into());
+            if !redis_url.is_empty() {
+                let invalid =
+                    |message| std::io::Error::new(std::io::ErrorKind::InvalidInput, message);
+                let url = redis_url
+                    .to_str()
+                    .ok_or_else(|| invalid("invalid robots Redis URL"))?;
+                let namespace = std::env::var_os("OXCRAWL_ROBOTS_REDIS_NAMESPACE")
+                    .or_else(|| std::env::var_os("OXCRAWL_REDIS_NAMESPACE"))
+                    .unwrap_or_else(|| "core-local".into());
+                let namespace = namespace
+                    .to_str()
+                    .ok_or_else(|| invalid("invalid robots Redis namespace"))?;
+                robots = robots
+                    .with_shared_public_cache(url, namespace, unsigned_robots)
+                    .map_err(invalid)?;
+            }
+            Arc::new(robots)
         };
-        let mut robots = RobotsCache::new(robots_http, opts.browser.user_agent.clone())
-            .with_coordinator(host_pace.clone())
-            .with_approved_sources(approved_sources.clone());
-        let redis_url = std::env::var_os("OXCRAWL_ROBOTS_REDIS_URL")
-            .or_else(|| std::env::var_os("OXCRAWL_REDIS_URL"))
-            .unwrap_or_else(|| "redis://127.0.0.1:6379/0".into());
-        if !redis_url.is_empty() {
-            let invalid = |message| std::io::Error::new(std::io::ErrorKind::InvalidInput, message);
-            let url = redis_url
-                .to_str()
-                .ok_or_else(|| invalid("invalid robots Redis URL"))?;
-            let namespace = std::env::var_os("OXCRAWL_ROBOTS_REDIS_NAMESPACE")
-                .or_else(|| std::env::var_os("OXCRAWL_REDIS_NAMESPACE"))
-                .unwrap_or_else(|| "core-local".into());
-            let namespace = namespace
-                .to_str()
-                .ok_or_else(|| invalid("invalid robots Redis namespace"))?;
-            robots = robots
-                .with_shared_public_cache(url, namespace, unsigned_robots)
-                .map_err(invalid)?;
-        }
         let extract = if approved_sources.is_some() {
             StrategyExtractor::new(Arc::new(DisabledLlm))
         } else {
@@ -362,7 +387,7 @@ impl Crawler {
             http,
             browser,
             cache: Arc::new(cache),
-            robots: Arc::new(robots),
+            robots,
             process: Arc::new(HtmlProcessor),
             extract: Arc::new(extract),
             limiter: Arc::new(TokenLimiter::new(

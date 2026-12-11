@@ -3,7 +3,8 @@
 //! Not part of CI. Needs `DEEPSEEK_API_KEY`. DeepSeek Fetch is billed per
 //! successful request (5 CNY / 1k). Same public HTTPS URLs on both sides,
 //! serial timing, cache bypass. Pass only when crawl4rs is faster and keeps
-//! at least 90% of DeepSeek's markdown volume.
+//! at least 90% of DeepSeek's markdown volume. `--report` prints that table
+//! and exits 0 either way.
 
 use bytes::Bytes;
 use crawl4rs::{CacheMode, Crawler, CrawlerRunConfig, FetchMode, Options, default_user_agent};
@@ -42,12 +43,26 @@ struct DeepSeek {
     >,
 }
 
+fn report_only() -> bool {
+    let mut report = false;
+    for arg in std::env::args().skip(1) {
+        if arg == "--report" {
+            report = true;
+        } else {
+            eprintln!("usage: DEEPSEEK_API_KEY=... crawl4rs-deepseek [--report]");
+            std::process::exit(1);
+        }
+    }
+    report
+}
+
 #[compio::main]
 async fn main() {
+    let report = report_only();
     let api_key = match std::env::var("DEEPSEEK_API_KEY") {
         Ok(key) if !key.trim().is_empty() => key,
         _ => {
-            eprintln!("usage: DEEPSEEK_API_KEY=... crawl4rs-deepseek");
+            eprintln!("usage: DEEPSEEK_API_KEY=... crawl4rs-deepseek [--report]");
             eprintln!("DeepSeek Fetch is billed per successful request; not part of CI.");
             std::process::exit(1);
         }
@@ -191,6 +206,10 @@ async fn main() {
     }
 
     println!();
+    if report {
+        println!("result: report");
+        return;
+    }
     if failed {
         println!("result: fail");
         std::process::exit(1);

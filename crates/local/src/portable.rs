@@ -1,10 +1,9 @@
 //! Portable fetch for macOS and Windows.
 //!
 //! HTTP GET goes through the ureq client. Socket and DNS work stay inside that
-//! library. robots.txt Allow and Disallow are enforced here, and HTML becomes
-//! Markdown through `crawl4rs-html`. This is not the Linux io_uring engine.
+//! library. HTML becomes Markdown through `crawl4rs-html`. This path does not
+//! fetch robots.txt. It is not the Linux io_uring engine.
 
-use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::time::{Duration, Instant};
 
@@ -14,24 +13,7 @@ use url::Url;
 
 use crate::{LocalFetchMode, LocalPage, PageQuery};
 
-const MAX_ROBOTS_BYTES: usize = 1024 * 1024;
 const MAX_REDIRECTS: u32 = 5;
-
-struct Rule {
-    allow: bool,
-    path: String,
-}
-
-#[derive(Default)]
-struct Group {
-    agents: Vec<String>,
-    rules: Vec<Rule>,
-}
-
-enum RobotsDecision {
-    Denied,
-    Unavailable(String),
-}
 
 struct Got {
     status: u16,
@@ -67,10 +49,6 @@ pub(crate) fn fetch(query: &PageQuery) -> LocalPage {
     };
     let deadline = Instant::now() + Duration::from_millis(query.page_timeout_ms);
     let ua = crawl4rs_core::default_user_agent();
-    let mut robots = HashMap::new();
-    if let Err(decision) = check_robots(&page_url, &ua, deadline, &mut robots) {
-        return robots_failure(&query.url, decision);
-    }
     let response = match get(&page_url, &ua, deadline, MAX_BODY_BYTES) {
         Ok(response) => response,
         Err(GetError::TooLarge) => {
@@ -85,12 +63,6 @@ pub(crate) fn fetch(query: &PageQuery) -> LocalPage {
             return LocalPage::failed(&query.url, "fetch_failed", "acquisition", error);
         }
     };
-    let final_parsed = Url::parse(&response.final_url).unwrap_or_else(|_| page_url.clone());
-    if robot_path(&final_parsed) != robot_path(&page_url)
-        && let Err(decision) = check_robots(&final_parsed, &ua, deadline, &mut robots)
-    {
-        return robots_failure(&query.url, decision);
-    }
     let markdown = html_to_markdown(
         &query.url,
         &response.final_url,
@@ -112,63 +84,6 @@ pub(crate) fn fetch(query: &PageQuery) -> LocalPage {
         } else {
             format!("HTTP {}", response.status)
         },
-    }
-}
-
-fn robots_failure(url: &str, decision: RobotsDecision) -> LocalPage {
-    match decision {
-        RobotsDecision::Denied => LocalPage::failed(
-            url,
-            "robots_denied",
-            "robots",
-            "Access denied by robots.txt",
-        ),
-        RobotsDecision::Unavailable(message) => {
-            LocalPage::failed(url, "robots_unavailable", "robots", message)
-        }
-    }
-}
-
-fn check_robots(
-    page: &Url,
-    ua: &str,
-    deadline: Instant,
-    cache: &mut HashMap<String, Vec<Group>>,
-) -> Result<(), RobotsDecision> {
-    let origin = page.origin().ascii_serialization();
-    if !cache.contains_key(&origin) {
-        let rules = load_robots(page, ua, deadline)?;
-        cache.insert(origin.clone(), rules);
-    }
-    let rules = cache.get(&origin).map(Vec::as_slice).unwrap_or(&[]);
-    if allowed(rules, ua, &robot_path(page)) {
-        Ok(())
-    } else {
-        Err(RobotsDecision::Denied)
-    }
-}
-
-fn load_robots(page: &Url, ua: &str, deadline: Instant) -> Result<Vec<Group>, RobotsDecision> {
-    let mut robots_url = page.clone();
-    robots_url.set_path("/robots.txt");
-    robots_url.set_query(None);
-    robots_url.set_fragment(None);
-    match get(&robots_url, ua, deadline, MAX_ROBOTS_BYTES) {
-        Ok(response) if (200..300).contains(&response.status) => {
-            let text = String::from_utf8_lossy(&response.body);
-            Ok(parse_robots(&text))
-        }
-        Ok(response) if matches!(response.status, 404 | 410) => Ok(Vec::new()),
-        Ok(response) => Err(RobotsDecision::Unavailable(format!(
-            "robots.txt verification unavailable: HTTP {}",
-            response.status
-        ))),
-        Err(GetError::TooLarge) => Err(RobotsDecision::Unavailable(
-            "robots.txt verification unavailable: policy exceeds parsing limit".into(),
-        )),
-        Err(GetError::Transport(error)) => Err(RobotsDecision::Unavailable(format!(
-            "robots.txt verification unavailable: {error}"
-        ))),
     }
 }
 
@@ -253,174 +168,9 @@ fn html_to_markdown(
         .raw
 }
 
-fn robot_path(url: &Url) -> String {
-    let mut path = url.path().to_owned();
-    if let Some(query) = url.query() {
-        path.push('?');
-        path.push_str(query);
-    }
-    path
-}
-
-fn parse_robots(body: &str) -> Vec<Group> {
-    let mut groups = Vec::new();
-    let mut group = Group::default();
-    let mut records = false;
-    for line in body.trim_start_matches('\u{feff}').lines() {
-        let line = line.split('#').next().unwrap_or("").trim();
-        let Some((key, value)) = line.split_once(':') else {
-            continue;
-        };
-        let value = value.trim();
-        if key.trim().eq_ignore_ascii_case("user-agent") {
-            if records {
-                groups.push(std::mem::take(&mut group));
-                records = false;
-            }
-            group.agents.push(value.to_ascii_lowercase());
-        } else if !group.agents.is_empty()
-            && (key.trim().eq_ignore_ascii_case("allow")
-                || key.trim().eq_ignore_ascii_case("disallow"))
-        {
-            records = true;
-            group.rules.push(Rule {
-                allow: key.trim().eq_ignore_ascii_case("allow"),
-                path: normalize(value),
-            });
-        }
-    }
-    if !group.agents.is_empty() {
-        groups.push(group);
-    }
-    groups
-}
-
-fn product(ua: &str) -> String {
-    ua.split('/')
-        .next()
-        .unwrap_or(ua)
-        .trim()
-        .to_ascii_lowercase()
-}
-
-fn allowed(groups: &[Group], ua: &str, path: &str) -> bool {
-    let path = normalize(path);
-    let token = product(ua);
-    let specific: Vec<&Group> = groups
-        .iter()
-        .filter(|group| group.agents.iter().any(|agent| agent == &token))
-        .collect();
-    let selected: Vec<&Group> = if specific.is_empty() {
-        groups
-            .iter()
-            .filter(|group| group.agents.iter().any(|agent| agent == "*"))
-            .collect()
-    } else {
-        specific
-    };
-    let mut winner: Option<(usize, bool)> = None;
-    for group in selected {
-        for rule in &group.rules {
-            if rule.path.is_empty() || !pattern_matches(&rule.path, &path) {
-                continue;
-            }
-            let len = rule
-                .path
-                .bytes()
-                .filter(|byte| *byte != b'*' && *byte != b'$')
-                .count();
-            if winner
-                .is_none_or(|(best, allow)| len > best || (len == best && rule.allow && !allow))
-            {
-                winner = Some((len, rule.allow));
-            }
-        }
-    }
-    winner.map(|(_, allow)| allow).unwrap_or(true)
-}
-
-fn normalize(value: &str) -> String {
-    let bytes = value.as_bytes();
-    let mut out = String::new();
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'%' && index + 2 < bytes.len() {
-            let encoded = std::str::from_utf8(&bytes[index + 1..index + 3]).ok();
-            if let Some(byte) = encoded.and_then(|text| u8::from_str_radix(text, 16).ok()) {
-                if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
-                    out.push(byte as char);
-                } else {
-                    out.push_str(&format!("%{byte:02X}"));
-                }
-                index += 3;
-                continue;
-            }
-        }
-        if bytes[index].is_ascii() {
-            out.push(bytes[index] as char);
-        } else {
-            out.push_str(&format!("%{:02X}", bytes[index]));
-        }
-        index += 1;
-    }
-    out
-}
-
-fn pattern_matches(pattern: &str, text: &str) -> bool {
-    let anchored = pattern.ends_with('$');
-    let pattern = pattern.strip_suffix('$').unwrap_or(pattern).as_bytes();
-    let text = text.as_bytes();
-    let (mut pattern_index, mut text_index, mut star, mut mark) = (0, 0, None, 0);
-    loop {
-        if pattern_index == pattern.len() {
-            if !anchored || text_index == text.len() {
-                return true;
-            }
-        } else if pattern[pattern_index] == b'*' {
-            star = Some(pattern_index);
-            pattern_index += 1;
-            mark = text_index;
-            continue;
-        } else if text_index < text.len() && pattern[pattern_index] == text[text_index] {
-            pattern_index += 1;
-            text_index += 1;
-            continue;
-        }
-        if let Some(star_index) = star
-            && mark < text.len()
-        {
-            mark += 1;
-            text_index = mark;
-            pattern_index = star_index + 1;
-            continue;
-        }
-        return false;
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn robots_rules_use_the_longest_match() {
-        let groups = parse_robots(
-            "User-agent: *\nDisallow: /private\nAllow: /private/ok\nDisallow: /exact$\n",
-        );
-        assert!(!allowed(&groups, "oxcrawl/0.1.0", "/private"));
-        assert!(!allowed(&groups, "oxcrawl/0.1.0", "/private/x"));
-        assert!(allowed(&groups, "oxcrawl/0.1.0", "/private/ok"));
-        assert!(!allowed(&groups, "oxcrawl/0.1.0", "/exact"));
-        assert!(allowed(&groups, "oxcrawl/0.1.0", "/exact/more"));
-        assert!(allowed(&groups, "oxcrawl/0.1.0", "/"));
-    }
-
-    #[test]
-    fn a_specific_agent_group_overrides_star() {
-        let groups = parse_robots("User-agent: *\nDisallow: /\nUser-agent: other\nAllow: /\n");
-        assert!(!allowed(&groups, "oxcrawl/1", "/"));
-        assert!(allowed(&groups, "other/1", "/"));
-    }
 
     #[test]
     fn browser_mode_is_not_portable() {
@@ -433,7 +183,7 @@ mod tests {
     }
 
     #[test]
-    fn portable_fetch_honors_robots_and_returns_markdown() {
+    fn portable_fetch_returns_markdown_without_robots() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         std::thread::spawn(move || {
@@ -453,19 +203,10 @@ mod tests {
                         break;
                     }
                 }
-                let text = String::from_utf8_lossy(&request);
-                let (content_type, body) = if text.contains("GET /robots.txt") {
-                    (
-                        "text/plain",
-                        "User-agent: *\nDisallow: /private\n".as_bytes(),
-                    )
-                } else {
-                    (
-                        "text/html",
-                        b"<html><body><h1>Local page</h1><p>Integration</p></body></html>"
-                            .as_slice(),
-                    )
-                };
+                let _ = String::from_utf8_lossy(&request);
+                let content_type = "text/html";
+                let body =
+                    b"<html><body><h1>Local page</h1><p>Integration</p></body></html>".as_slice();
                 let header = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     body.len()
@@ -485,12 +226,12 @@ mod tests {
             "markdown: {}",
             page.markdown
         );
-        let denied = fetch(&PageQuery {
+        let blocked_path = fetch(&PageQuery {
             url: format!("http://127.0.0.1:{port}/private"),
             fetch_mode: LocalFetchMode::Http,
             page_timeout_ms: 5_000,
         });
-        assert!(!denied.success);
-        assert_eq!(denied.failure_code.as_deref(), Some("robots_denied"));
+        assert!(blocked_path.success, "{blocked_path:?}");
+        assert!(blocked_path.markdown.contains("Integration"));
     }
 }

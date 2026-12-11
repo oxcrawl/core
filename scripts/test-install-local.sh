@@ -35,6 +35,7 @@ printf '%s\n' "$out" | grep -qx 'markdown:https://example.com/page'
 test -x "$home/.local/bin/oxcrawl-local"
 test -f "$home/.dsh/skills/oxcrawl-local/SKILL.md"
 grep -q 'oxcrawl-local' "$home/.dsh/skills/oxcrawl-local/SKILL.md"
+grep -q 'web_fetch' "$home/.dsh/skills/oxcrawl-local/SKILL.md"
 grep -q 'id: mcp-oxcrawl' "$home/.dsh/cordis.patch.yml"
 grep -q "command: '$home/.local/bin/oxcrawl-local'" "$home/.dsh/cordis.patch.yml"
 

@@ -854,8 +854,10 @@ checksum = "c19d81c636b0f47aa50041d25b02d9d8289a3319727a8051209f71bea10e89d6"
 dependencies = [
  "compio-buf",
  "compio-driver",
+ "compio-io",
  "compio-log",
  "compio-macros",
+ "compio-net",
  "compio-runtime",
  "compio-signal",
 ]
@@ -921,9 +923,12 @@ checksum = "c3a354e085c4046dd8d2d9d514cf8c15c615eb8adf6c5f41dbf7899420457e9b"
 dependencies = [
  "compio-buf",
  "futures-util",
+ "libc",
  "pastey",
  "pin-project-lite",
+ "rustix",
  "synchrony",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -946,6 +951,27 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "compio-net"
+version = "0.12.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "31737ec57865d2b46284def673cd21fe478c592ca05c1e040e10d457aac6c2a8"
+dependencies = [
+ "compio-buf",
+ "compio-driver",
+ "compio-io",
+ "compio-runtime",
+ "either",
+ "futures-util",
+ "libc",
+ "once_cell",
+ "pin-project-lite",
+ "socket2 0.6.5",
+ "synchrony",
+ "widestring",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1221,6 +1247,7 @@ dependencies = [
  "crawl4rs-async",
  "csv",
  "der",
+ "ego-tree",
  "encoding_rs",
  "flate2",
  "html5ever",
@@ -3060,6 +3087,7 @@ checksum = "1a80800c0488c3a21695ea981a54918fbb37abf04f4d0720c453632255e2ff0e"
 name = "oxcrawl-local"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "axum 0.8.9",
  "clap",
  "compio",
@@ -3072,6 +3100,7 @@ dependencies = [
  "http-body-util",
  "hyper 1.13.1",
  "hyper-util",
+ "libc",
  "rmcp",
  "schemars",
  "serde",
@@ -5379,6 +5408,12 @@ dependencies = [
  "wasite",
  "web-sys",
 ]
+
+[[package]]
+name = "widestring"
+version = "1.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "72069c3113ab32ab29e5584db3c6ec55d416895e60715417b5b883a357c3e471"
 
 [[package]]
 name = "winapi"
