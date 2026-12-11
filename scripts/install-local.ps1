@@ -71,6 +71,27 @@ function Install-Binary {
     }
 }
 
+function ConvertTo-Ordered($Value) {
+    if ($null -eq $Value) { return $null }
+    if ($Value -is [string] -or $Value -is [ValueType]) { return $Value }
+    if ($Value -is [pscustomobject]) {
+        $map = [ordered]@{}
+        foreach ($prop in $Value.PSObject.Properties) { $map[$prop.Name] = ConvertTo-Ordered $prop.Value }
+        return $map
+    }
+    if ($Value -is [System.Collections.IDictionary]) {
+        $map = [ordered]@{}
+        foreach ($key in @($Value.Keys)) { $map[$key] = ConvertTo-Ordered $Value[$key] }
+        return $map
+    }
+    if ($Value -is [System.Collections.IEnumerable]) {
+        $items = New-Object System.Collections.Generic.List[object]
+        foreach ($item in @($Value)) { $items.Add((ConvertTo-Ordered $item)) }
+        return $items
+    }
+    return $Value
+}
+
 function Write-JsonConfig([string]$Path, [string]$Kind) {
     $dir = Split-Path -Parent $Path
     if ($dir) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
@@ -78,31 +99,121 @@ function Write-JsonConfig([string]$Path, [string]$Kind) {
         return
     }
     $entry = [ordered]@{ command = $Dest; args = @() }
-    if ($Kind -eq "vscode" -or $Kind -eq "copilot") { $entry["type"] = "stdio" }
-    $key = if ($Kind -eq "vscode") { "servers" } else { "mcpServers" }
+    $keys = @("mcpServers")
+    switch ($Kind) {
+        "vscode" { $entry["type"] = "stdio"; $keys = @("servers") }
+        "copilot" { $entry["type"] = "stdio" }
+        "zed" {
+            $entry = [ordered]@{ source = "custom"; command = $Dest; args = @(); env = [ordered]@{} }
+            $keys = @("context_servers")
+        }
+        "opencode" {
+            $entry = [ordered]@{ type = "local"; command = @($Dest) }
+            $keys = @("mcp", "servers")
+        }
+    }
     $data = [ordered]@{}
     if (Test-Path -LiteralPath $Path) {
-        try {
-            $parsed = Get-Content -Raw -LiteralPath $Path | ConvertFrom-Json
-        } catch {
+        $raw = Get-Content -Raw -LiteralPath $Path
+        if ($raw -and ($raw -match '(^|[^:])//' -or $raw.Contains('/*'))) {
+            [Console]::Error.WriteLine("oxcrawl-local: leaving $Path unchanged; add the oxcrawl server from the README")
+            [Console]::Error.WriteLine(($entry | ConvertTo-Json -Compress -Depth 6))
+            return
+        }
+        if ($raw -and $raw.Trim()) {
+            try {
+                $parsed = $raw | ConvertFrom-Json
+            } catch {
+                [Console]::Error.WriteLine("oxcrawl-local: leaving $Path unchanged; add the oxcrawl server from the README")
+                [Console]::Error.WriteLine(($entry | ConvertTo-Json -Compress -Depth 6))
+                return
+            }
+            if ($parsed -isnot [pscustomobject]) {
+                [Console]::Error.WriteLine("oxcrawl-local: leaving $Path unchanged; add the oxcrawl server from the README")
+                return
+            }
+            $data = ConvertTo-Ordered $parsed
+        }
+    }
+    $node = $data
+    for ($i = 0; $i -lt ($keys.Count - 1); $i++) {
+        $key = $keys[$i]
+        if (-not $node.Contains($key) -or $null -eq $node[$key]) { $node[$key] = [ordered]@{} }
+        if ($node[$key] -isnot [System.Collections.IDictionary]) {
             [Console]::Error.WriteLine("oxcrawl-local: leaving $Path unchanged; add the oxcrawl server from the README")
             return
         }
-        foreach ($prop in $parsed.PSObject.Properties) {
-            $data[$prop.Name] = $prop.Value
+        $node = $node[$key]
+    }
+    $last = $keys[$keys.Count - 1]
+    if (-not $node.Contains($last) -or $null -eq $node[$last]) { $node[$last] = [ordered]@{} }
+    if ($node[$last] -isnot [System.Collections.IDictionary]) {
+        [Console]::Error.WriteLine("oxcrawl-local: leaving $Path unchanged; add the oxcrawl server from the README")
+        return
+    }
+    if (-not $node[$last].Contains("oxcrawl")) {
+        $node[$last]["oxcrawl"] = [pscustomobject]$entry
+    }
+    $json = $data | ConvertTo-Json -Depth 8
+    if ($Kind -eq "opencode" -and $PSVersionTable.PSVersion.Major -lt 6) {
+        $encoded = $Dest | ConvertTo-Json -Compress
+        $json = $json.Replace("`"command`": $encoded", "`"command`": [$encoded]")
+    }
+    $json + "`n" | Set-Content -LiteralPath $Path -Encoding utf8
+}
+
+function Get-ConfigHome {
+    if ($env:XDG_CONFIG_HOME) { return $env:XDG_CONFIG_HOME }
+    return (Join-Path $HomeDir ".config")
+}
+
+function Test-MacOS {
+    return ((Test-Path variable:IsMacOS) -and $IsMacOS)
+}
+
+function Write-Goose([string]$Path) {
+    $dir = Split-Path -Parent $Path
+    if ($dir) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+    if ((Test-Path -LiteralPath $Path) -and (Select-String -LiteralPath $Path -Pattern '# oxcrawl-local' -Quiet)) {
+        return
+    }
+    $escaped = $Dest.Replace('\', '\\').Replace('"', '\"')
+    $child = @"
+  # oxcrawl-local
+  oxcrawl:
+    enabled: true
+    type: stdio
+    name: oxcrawl
+    cmd: "$escaped"
+    args: []
+    timeout: 120
+"@
+    if (-not (Test-Path -LiteralPath $Path) -or -not (Get-Content -Raw -LiteralPath $Path).Trim()) {
+        Set-Content -LiteralPath $Path -Value ("extensions:`n" + $child) -Encoding utf8
+        return
+    }
+    $lines = [System.Collections.Generic.List[string]]::new()
+    $inserted = $false
+    foreach ($line in (Get-Content -LiteralPath $Path)) {
+        $lines.Add($line)
+        if (-not $inserted -and $line -match '^extensions:\s*$') {
+            foreach ($part in ($child -split "`n")) { $lines.Add($part.TrimEnd("`r")) }
+            $inserted = $true
         }
     }
-    $bucket = [ordered]@{}
-    if ($data.Contains($key) -and $data[$key]) {
-        foreach ($prop in $data[$key].PSObject.Properties) {
-            $bucket[$prop.Name] = $prop.Value
-        }
+    if (-not $inserted) {
+        $lines.Add("")
+        $lines.Add("# oxcrawl-local")
+        $lines.Add("extensions:")
+        foreach ($part in ($child -split "`n")) { $lines.Add($part.TrimEnd("`r")) }
     }
-    if (-not $bucket.Contains("oxcrawl")) {
-        $bucket["oxcrawl"] = [pscustomobject]$entry
+    ($lines -join "`n") + "`n" | Set-Content -LiteralPath $Path -Encoding utf8
+}
+
+function Register-ExtensionDir([string]$Dir) {
+    if (Test-Path -LiteralPath $Dir -PathType Container) {
+        Write-JsonConfig (Join-Path $Dir "settings/cline_mcp_settings.json") "mcp"
     }
-    $data[$key] = [pscustomobject]$bucket
-    ($data | ConvertTo-Json -Depth 8) + "`n" | Set-Content -LiteralPath $Path -Encoding utf8
 }
 
 function Write-Codex([string]$Path) {
@@ -177,12 +288,27 @@ if ((Test-Tool "claude" (Join-Path $HomeDir ".claude")) -or (Test-Path -LiteralP
 if ($OnWindows) {
     $desktop = Join-Path $env:APPDATA "Claude"
     $vscode = Join-Path $env:APPDATA "Code\User"
-} elseif ((Test-Path variable:IsMacOS) -and $IsMacOS) {
+    $insiders = Join-Path $env:APPDATA "Code - Insiders\User"
+    $zed = Join-Path $env:APPDATA "Zed\settings.json"
+    $devin = Join-Path $env:APPDATA "devin\mcp_config.json"
+    $trae = Join-Path $env:APPDATA "Trae\User\mcp.json"
+    $gooseDir = Join-Path $env:APPDATA "Block\goose"
+} elseif (Test-MacOS) {
     $desktop = Join-Path $HomeDir "Library/Application Support/Claude"
     $vscode = Join-Path $HomeDir "Library/Application Support/Code/User"
+    $insiders = Join-Path $HomeDir "Library/Application Support/Code - Insiders/User"
+    $zed = Join-Path $HomeDir "Library/Application Support/Zed/settings.json"
+    $devin = Join-Path (Get-ConfigHome) "devin/mcp_config.json"
+    $trae = Join-Path $HomeDir "Library/Application Support/Trae/User/mcp.json"
+    $gooseDir = Join-Path (Get-ConfigHome) "goose"
 } else {
     $desktop = Join-Path $HomeDir ".config/Claude"
-    $vscode = Join-Path $HomeDir ".config/Code/User"
+    $vscode = Join-Path (Get-ConfigHome) "Code/User"
+    $insiders = Join-Path (Get-ConfigHome) "Code - Insiders/User"
+    $zed = Join-Path (Get-ConfigHome) "zed/settings.json"
+    $devin = Join-Path (Get-ConfigHome) "devin/mcp_config.json"
+    $trae = Join-Path (Get-ConfigHome) "Trae/User/mcp.json"
+    $gooseDir = Join-Path (Get-ConfigHome) "goose"
 }
 if (Test-Path -LiteralPath $desktop -PathType Container) {
     Write-JsonConfig (Join-Path $desktop "claude_desktop_config.json") "mcp"
@@ -199,8 +325,58 @@ if (Test-Tool "gemini" (Join-Path $HomeDir ".gemini")) {
 if (Test-Tool "code" $vscode) {
     Write-JsonConfig (Join-Path $vscode "mcp.json") "vscode"
 }
+if (Test-Tool "code-insiders" $insiders) {
+    Write-JsonConfig (Join-Path $insiders "mcp.json") "vscode"
+}
 if (Test-Tool "copilot" (Join-Path $HomeDir ".copilot")) {
     Write-JsonConfig (Join-Path $HomeDir ".copilot/mcp-config.json") "copilot"
+}
+if (Test-Tool "windsurf" (Join-Path $HomeDir ".codeium/windsurf")) {
+    Write-JsonConfig (Join-Path $HomeDir ".codeium/windsurf/mcp_config.json") "mcp"
+}
+if (Test-Tool "devin" (Split-Path -Parent $devin)) {
+    Write-JsonConfig $devin "mcp"
+}
+if (Test-Tool "cline" (Join-Path $HomeDir ".cline")) {
+    Write-JsonConfig (Join-Path $HomeDir ".cline/data/settings/cline_mcp_settings.json") "mcp"
+}
+foreach ($root in @($vscode, $insiders)) {
+    Register-ExtensionDir (Join-Path $root "globalStorage/saoudrizwan.claude-dev")
+    Register-ExtensionDir (Join-Path $root "globalStorage/rooveterinaryinc.roo-cline")
+}
+if (Test-Path -LiteralPath (Join-Path $HomeDir ".continue") -PathType Container) {
+    Write-JsonConfig (Join-Path $HomeDir ".continue/mcpServers/oxcrawl.json") "mcp"
+}
+if (Test-Tool "zed" (Split-Path -Parent $zed)) {
+    Write-JsonConfig $zed "zed"
+}
+if (Test-Tool "junie" (Join-Path $HomeDir ".junie")) {
+    Write-JsonConfig (Join-Path $HomeDir ".junie/mcp/mcp.json") "mcp"
+}
+if (Test-Tool "kiro" (Join-Path $HomeDir ".kiro")) {
+    Write-JsonConfig (Join-Path $HomeDir ".kiro/settings/mcp.json") "mcp"
+}
+if (Test-Tool "qwen" (Join-Path $HomeDir ".qwen")) {
+    Write-JsonConfig (Join-Path $HomeDir ".qwen/settings.json") "mcp"
+}
+$opencodeDir = Join-Path (Get-ConfigHome) "opencode"
+if (Test-Tool "opencode" $opencodeDir) {
+    $opencodeJson = Join-Path $opencodeDir "opencode.json"
+    $opencodeJsonc = Join-Path $opencodeDir "opencode.jsonc"
+    if (-not (Test-Path -LiteralPath $opencodeJson) -and (Test-Path -LiteralPath $opencodeJsonc)) {
+        Write-JsonConfig $opencodeJsonc "opencode"
+    } else {
+        Write-JsonConfig $opencodeJson "opencode"
+    }
+}
+if (Test-Path -LiteralPath $gooseDir -PathType Container) {
+    Write-Goose (Join-Path $gooseDir "config.yaml")
+}
+if ((Test-Path -LiteralPath (Join-Path $HomeDir ".aws/amazonq") -PathType Container) -or (Get-Command amazon-q -ErrorAction SilentlyContinue)) {
+    Write-JsonConfig (Join-Path $HomeDir ".aws/amazonq/mcp.json") "mcp"
+}
+if ((Test-Path -LiteralPath (Join-Path $HomeDir ".trae") -PathType Container) -or (Test-Path -LiteralPath (Split-Path -Parent $trae) -PathType Container)) {
+    Write-JsonConfig $trae "mcp"
 }
 if ($Url) {
     & $Dest fetch $Url

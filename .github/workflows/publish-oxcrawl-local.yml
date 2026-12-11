@@ -9,7 +9,21 @@ permissions:
 jobs:
   publish:
     if: github.event.repository.private == true && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-26.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-26.04
+            upload_installers: true
+          - runner: ubuntu-24.04-arm
+            upload_installers: false
+          - runner: macos-15
+            upload_installers: false
+          - runner: windows-2025
+            upload_installers: false
+          - runner: windows-11-arm
+            upload_installers: false
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     permissions:
       contents: read
@@ -24,12 +38,27 @@ jobs:
         run: |
           set -euo pipefail
           curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          if command -v cygpath >/dev/null 2>&1; then
+            cygpath -w "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          else
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
           rustup show
 
-      - name: Package the public local binary
+      - name: Package the public local binaries
         shell: bash
-        run: bash scripts/package-oxcrawl-local.sh 0.1.0
+        run: |
+          set -euo pipefail
+          case "${{ matrix.runner }}" in
+            macos-15)
+              rustup target add aarch64-apple-darwin x86_64-apple-darwin
+              bash scripts/package-oxcrawl-local.sh 0.1.0 aarch64-apple-darwin
+              bash scripts/package-oxcrawl-local.sh 0.1.0 x86_64-apple-darwin
+              ;;
+            *)
+              bash scripts/package-oxcrawl-local.sh 0.1.0
+              ;;
+          esac
 
       - uses: aws-actions/configure-aws-credentials@8d5ef864865e3413d35dfb24a39631c6d584c1b3 # v6
         with:
@@ -37,24 +66,31 @@ jobs:
           aws-region: ap-northeast-1
           retry-max-attempts: 3
 
-      - name: Publish installers to versioned S3 storage
-        id: publish
+      - name: Publish this runner's archives to versioned S3 storage
         shell: bash
         run: |
           set -euo pipefail
           bucket=oxcrawl-native-release-123456789012-tokyo
           prefix=local/0.1.0
-          archive=dist/oxcrawl-local-0.1.0-linux-x86_64.tar.gz
-          version=$(aws s3api put-object --bucket "$bucket" --key "$prefix/oxcrawl-local-0.1.0-linux-x86_64.tar.gz" \
-            --body "$archive" --server-side-encryption AES256 --query VersionId --output text)
-          [[ $version =~ ^[A-Za-z0-9._+/-]{1,256}$ && $version != None && $version != null ]]
-          aws s3api put-object --bucket "$bucket" --key "$prefix/oxcrawl-local-0.1.0-linux-x86_64.tar.gz.sha256" \
-            --body "$archive.sha256" --server-side-encryption AES256 >/dev/null
-          aws s3api put-object --bucket "$bucket" --key "$prefix/install" \
-            --body scripts/install-local.sh --content-type text/plain --server-side-encryption AES256 >/dev/null
-          aws s3api put-object --bucket "$bucket" --key "$prefix/install.ps1" \
-            --body scripts/install-local.ps1 --content-type text/plain --server-side-encryption AES256 >/dev/null
-          printf 'archive_version=%s\n' "$version" >> "$GITHUB_STEP_SUMMARY"
+          found=0
+          for archive in dist/oxcrawl-local-0.1.0-*.tar.gz; do
+            [ -f "$archive" ] || continue
+            found=1
+            name=$(basename "$archive")
+            version=$(aws s3api put-object --bucket "$bucket" --key "$prefix/$name" \
+              --body "$archive" --server-side-encryption AES256 --query VersionId --output text)
+            [[ $version =~ ^[A-Za-z0-9._+/-]{1,256}$ && $version != None && $version != null ]]
+            aws s3api put-object --bucket "$bucket" --key "$prefix/$name.sha256" \
+              --body "$archive.sha256" --server-side-encryption AES256 >/dev/null
+            printf '%s %s\n' "$name" "$version" >> "$GITHUB_STEP_SUMMARY"
+          done
+          [ "$found" -eq 1 ]
+          if [ "${{ matrix.upload_installers }}" = "true" ]; then
+            aws s3api put-object --bucket "$bucket" --key "$prefix/install" \
+              --body scripts/install-local.sh --content-type text/plain --server-side-encryption AES256 >/dev/null
+            aws s3api put-object --bucket "$bucket" --key "$prefix/install.ps1" \
+              --body scripts/install-local.ps1 --content-type text/plain --server-side-encryption AES256 >/dev/null
+          fi
 
   install:
     if: github.event.repository.private == true && github.ref == 'refs/heads/main'
@@ -70,6 +106,8 @@ jobs:
           role-to-assume: arn:aws:iam::123456789012:role/oxcrawl-core-native-stage
           aws-region: ap-northeast-1
           retry-max-attempts: 3
+      # document-version 1 stays pinned. It copies only the Linux x86_64 archive
+      # until a newer document version is published on purpose.
       - name: Install the public files on the Tokyo host
         shell: bash
         run: |

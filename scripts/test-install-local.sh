@@ -5,6 +5,7 @@ set -eu
 root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
+unset XDG_CONFIG_HOME
 
 stub="$work/stub"
 cat > "$stub" <<'EOF'
@@ -71,11 +72,34 @@ fi
 clients="$work/clients"
 mkdir -p "$clients/.cursor" "$clients/.claude" "$clients/.codex" "$clients/.gemini" \
     "$clients/.config/Claude" "$clients/.config/Code/User" "$clients/.copilot" \
-    "$clients/.dsh"
+    "$clients/.dsh" \
+    "$clients/.codeium/windsurf" \
+    "$clients/.config/devin" \
+    "$clients/.cline" \
+    "$clients/.config/Code/User/globalStorage/saoudrizwan.claude-dev" \
+    "$clients/.config/Code/User/globalStorage/rooveterinaryinc.roo-cline" \
+    "$clients/.config/Code - Insiders/User/globalStorage/saoudrizwan.claude-dev" \
+    "$clients/.continue" \
+    "$clients/.config/zed" \
+    "$clients/.junie" \
+    "$clients/.kiro" \
+    "$clients/.qwen" \
+    "$clients/.config/opencode" \
+    "$clients/.config/goose" \
+    "$clients/.aws/amazonq" \
+    "$clients/.trae"
 printf '%s\n' '{"mcpServers":{"other":{"command":"keep"}}}' > "$clients/.cursor/mcp.json"
+printf '%s\n' '{"theme":"one"}' > "$clients/.config/zed/settings.json"
+printf '%s\n' '{"mcp":{"servers":{"other":{"type":"local","command":["keep"]}}}}' > "$clients/.config/opencode/opencode.json"
+cat > "$clients/.config/goose/config.yaml" <<'EOF'
+extensions:
+  other:
+    type: stdio
+    cmd: keep
+EOF
 bindir="$work/path"
 mkdir -p "$bindir"
-for cmd in uname mkdir cp chmod grep sed cat mktemp python3 dirname install sha256sum tar rm tail; do
+for cmd in uname mkdir cp chmod grep sed cat mktemp python3 dirname install sha256sum tar rm tail mv tr; do
     command -v "$cmd" >/dev/null 2>&1 || continue
     ln -s "$(command -v "$cmd")" "$bindir/$cmd"
 done
@@ -95,6 +119,32 @@ grep -q '"oxcrawl"' "$clients/.config/Claude/claude_desktop_config.json"
 grep -q '"servers"' "$clients/.config/Code/User/mcp.json"
 grep -q '"type": "stdio"' "$clients/.copilot/mcp-config.json"
 test "$(grep -c 'id: mcp-oxcrawl' "$clients/.dsh/cordis.patch.yml")" = "1"
+grep -q '"oxcrawl"' "$clients/.codeium/windsurf/mcp_config.json"
+grep -q '"oxcrawl"' "$clients/.config/devin/mcp_config.json"
+grep -q '"oxcrawl"' "$clients/.cline/data/settings/cline_mcp_settings.json"
+grep -q "$clients/.local/bin/oxcrawl-local" "$clients/.config/Code/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json"
+grep -q '"oxcrawl"' "$clients/.config/Code/User/globalStorage/rooveterinaryinc.roo-cline/settings/cline_mcp_settings.json"
+grep -q '"servers"' "$clients/.config/Code - Insiders/User/mcp.json"
+grep -q '"oxcrawl"' "$clients/.config/Code - Insiders/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json"
+grep -q '"oxcrawl"' "$clients/.continue/mcpServers/oxcrawl.json"
+grep -q '"context_servers"' "$clients/.config/zed/settings.json"
+grep -q '"source": "custom"' "$clients/.config/zed/settings.json"
+grep -q '"theme": "one"' "$clients/.config/zed/settings.json"
+grep -q '"oxcrawl"' "$clients/.junie/mcp/mcp.json"
+grep -q '"oxcrawl"' "$clients/.kiro/settings/mcp.json"
+grep -q '"oxcrawl"' "$clients/.qwen/settings.json"
+grep -q '"type": "local"' "$clients/.config/opencode/opencode.json"
+grep -q '"other"' "$clients/.config/opencode/opencode.json"
+grep -q '# oxcrawl-local' "$clients/.config/goose/config.yaml"
+grep -q 'cmd: keep' "$clients/.config/goose/config.yaml"
+grep -q "cmd: \"$clients/.local/bin/oxcrawl-local\"" "$clients/.config/goose/config.yaml"
+grep -q '"oxcrawl"' "$clients/.aws/amazonq/mcp.json"
+grep -q '"oxcrawl"' "$clients/.config/Trae/User/mcp.json"
+grep -q '"command"' "$clients/.config/Trae/User/mcp.json"
+if grep -q '"type"' "$clients/.config/Trae/User/mcp.json"; then
+    echo "Trae config includes a type field" >&2
+    exit 1
+fi
 # A second run does not duplicate the Cursor server.
 PATH="$bindir" \
     HOME="$clients" \
@@ -102,6 +152,8 @@ PATH="$bindir" \
     DSH_HOME="$clients/.dsh" \
     /bin/sh "$root/scripts/install-local.sh" >/dev/null
 test "$(grep -c '"oxcrawl"' "$clients/.cursor/mcp.json")" = "1"
+test "$(grep -c '# oxcrawl-local' "$clients/.config/goose/config.yaml")" = "1"
+test "$(grep -c '"oxcrawl"' "$clients/.codeium/windsurf/mcp_config.json")" = "1"
 
 absent="$work/absent"
 mkdir -p "$absent"
@@ -114,9 +166,47 @@ PATH="$bindir" \
 test ! -e "$absent/.dsh/cordis.patch.yml"
 test ! -e "$absent/.claude.json"
 test ! -e "$absent/.cursor/mcp.json"
+test ! -e "$absent/.codeium/windsurf/mcp_config.json"
+test ! -e "$absent/.continue/mcpServers/oxcrawl.json"
+test ! -e "$absent/.config/goose/config.yaml"
+test ! -e "$absent/.config/Trae/User/mcp.json"
+test ! -e "$absent/.config/zed/settings.json"
 test -x "$absent/.local/bin/oxcrawl-local"
+
+# A commented Zed settings file is left untouched.
+jsonc="$work/jsonc"
+mkdir -p "$jsonc/.config/zed"
+printf '%s\n' '{ // keep' '  "theme": "one"' '}' > "$jsonc/.config/zed/settings.json"
+PATH="$bindir" \
+    HOME="$jsonc" \
+    OXCRAWL_LOCAL_BIN="$stub" \
+    OXCRAWL_LOCAL_PREFIX="$jsonc/.local" \
+    DSH_HOME="" \
+    /bin/sh "$root/scripts/install-local.sh" >/dev/null
+grep -q '// keep' "$jsonc/.config/zed/settings.json"
+if grep -q 'context_servers' "$jsonc/.config/zed/settings.json"; then
+    echo "commented Zed settings were rewritten" >&2
+    exit 1
+fi
+
 grep -q 'oxcrawl-local.exe' "$root/scripts/install-local.ps1"
 grep -q 'mcpServers' "$root/scripts/install-local.ps1"
 grep -q 'fetch' "$root/scripts/install-local.ps1"
+grep -q 'context_servers' "$root/scripts/install-local.ps1"
+grep -q 'saoudrizwan.claude-dev' "$root/scripts/install-local.ps1"
+grep -q 'Code - Insiders' "$root/scripts/install-local.sh"
+grep -q 'Library/Application Support/Trae/User' "$root/scripts/install-local.sh"
+grep -q 'oxcrawl-local.exe' "$root/scripts/package-oxcrawl-local.sh"
+grep -q 'aarch64-pc-windows-msvc' "$root/scripts/package-oxcrawl-local.sh"
+grep -q 'windows-11-arm' "$root/.github/workflows/publish-oxcrawl-local.yml"
+grep -q 'document-version 1' "$root/.github/workflows/publish-oxcrawl-local.yml"
+grep -q 'oxcrawl-local-0.1.0-windows-aarch64.tar.gz' "$root/deploy/aws/publish-local.ssm.json"
+grep -q 'oxcrawl-local-0.1.0-darwin-x86_64.tar.gz' "$root/deploy/aws/publish-local.ssm.json"
+
+if ! command -v pwsh >/dev/null 2>&1; then
+    echo "pwsh is required to test install-local.ps1" >&2
+    exit 1
+fi
+pwsh -NoProfile -File "$root/scripts/test-install-local.ps1"
 
 echo "install-local ok"

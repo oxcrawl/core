@@ -27,9 +27,13 @@ the required io_uring operations.
 
 One install path puts `oxcrawl-local` on this machine and registers it with
 each MCP stdio client it can detect: dsh, Claude Code, Claude Desktop, Cursor,
-Codex, Gemini CLI, and VS Code / GitHub Copilot. No account, API key, or login
+Codex, Gemini CLI, VS Code, VS Code Insiders, GitHub Copilot CLI, Windsurf,
+Devin Desktop, Cline, Roo Code, Continue, Zed, Junie, Kiro, Qwen Code,
+OpenCode, Goose, Amazon Q Developer, and Trae. Registration is user-level.
+A client that is not installed is left untouched. No account, API key, or login
 is required. The hosted API remains the Gateway: identity, quotas, and billing
-stay there.
+stay there. The snippets below are the manual entries for the original clients
+when automatic registration cannot merge an existing file.
 
 Linux uses the in-process io_uring crawler. macOS and Windows use the portable
 fetcher in `oxcrawl-local`: HTTP GET and HTML to Markdown through
@@ -48,9 +52,13 @@ irm https://oxcrawl.com/local/install.ps1 | iex
 The POSIX installer is [scripts/install-local.sh](scripts/install-local.sh).
 The Windows installer is [scripts/install-local.ps1](scripts/install-local.ps1).
 Archives are built by [scripts/package-oxcrawl-local.sh](scripts/package-oxcrawl-local.sh)
-and named `oxcrawl-local-<version>-<os>-<arch>.tar.gz`, for example
-`oxcrawl-local-0.1.0-linux-x86_64.tar.gz` or
-`oxcrawl-local-0.1.0-darwin-aarch64.tar.gz`.
+and named `oxcrawl-local-<version>-<os>-<arch>.tar.gz`. The published set is
+`linux-x86_64`, `linux-aarch64`, `darwin-x86_64`, `darwin-aarch64`,
+`windows-x86_64`, and `windows-aarch64`, for example
+`oxcrawl-local-0.1.0-linux-x86_64.tar.gz`,
+`oxcrawl-local-0.1.0-darwin-aarch64.tar.gz`, or
+`oxcrawl-local-0.1.0-windows-x86_64.tar.gz`. Windows archives contain
+`oxcrawl-local.exe`.
 `oxcrawl-local fetch URL` prints Markdown. On Linux the first fetch starts a
 background crawler and later fetches reuse it until it has been idle for 10
 minutes. With no arguments the same binary

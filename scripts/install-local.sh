@@ -172,30 +172,68 @@ write_json_config() {
     if command -v python3 >/dev/null 2>&1; then
         if python3 - "$file" "$dest" "$kind" <<'PY'
 import json
+import re
 import sys
 
 path, command, kind = sys.argv[1:]
-entry = {"command": command, "args": []}
-if kind in ("vscode", "copilot"):
-    entry["type"] = "stdio"
-key = "servers" if kind == "vscode" else "mcpServers"
+
+def entry_for(kind, command):
+    if kind == "zed":
+        return {"source": "custom", "command": command, "args": [], "env": {}}
+    if kind == "opencode":
+        return {"type": "local", "command": [command]}
+    entry = {"command": command, "args": []}
+    if kind in ("vscode", "copilot"):
+        entry["type"] = "stdio"
+    return entry
+
+def keys_for(kind):
+    if kind == "vscode":
+        return ["servers"]
+    if kind == "zed":
+        return ["context_servers"]
+    if kind == "opencode":
+        return ["mcp", "servers"]
+    return ["mcpServers"]
+
+entry = entry_for(kind, command)
+keys = keys_for(kind)
 data = {}
 try:
     with open(path, encoding="utf-8") as handle:
         raw = handle.read().strip()
+    if raw and (re.search(r"(^|[^:])//", raw) or "/*" in raw):
+        sys.stderr.write(json.dumps(entry) + "\n")
+        sys.exit(2)
     if raw:
         data = json.loads(raw)
 except FileNotFoundError:
     data = {}
 except json.JSONDecodeError:
+    sys.stderr.write(json.dumps(entry) + "\n")
     sys.exit(2)
 if not isinstance(data, dict):
+    sys.stderr.write(json.dumps(entry) + "\n")
     sys.exit(2)
-bucket = data.get(key)
-if not isinstance(bucket, dict):
+node = data
+for key in keys[:-1]:
+    child = node.get(key)
+    if child is None:
+        child = {}
+        node[key] = child
+    elif not isinstance(child, dict):
+        sys.stderr.write(json.dumps(entry) + "\n")
+        sys.exit(2)
+    node = child
+last = keys[-1]
+bucket = node.get(last)
+if bucket is None:
     bucket = {}
+elif not isinstance(bucket, dict):
+    sys.stderr.write(json.dumps(entry) + "\n")
+    sys.exit(2)
 bucket.setdefault("oxcrawl", entry)
-data[key] = bucket
+node[last] = bucket
 with open(path, "w", encoding="utf-8") as handle:
     json.dump(data, handle, indent=2)
     handle.write("\n")
@@ -238,6 +276,34 @@ EOF
 }
 EOF
             ;;
+        zed)
+            cat > "$file" <<EOF
+{
+  "context_servers": {
+    "oxcrawl": {
+      "source": "custom",
+      "command": "$command_json",
+      "args": [],
+      "env": {}
+    }
+  }
+}
+EOF
+            ;;
+        opencode)
+            cat > "$file" <<EOF
+{
+  "mcp": {
+    "servers": {
+      "oxcrawl": {
+        "type": "local",
+        "command": ["$command_json"]
+      }
+    }
+  }
+}
+EOF
+            ;;
         *)
             cat > "$file" <<EOF
 {
@@ -251,6 +317,85 @@ EOF
 EOF
             ;;
     esac
+}
+
+config_home() {
+    printf '%s\n' "${XDG_CONFIG_HOME:-$HOME/.config}"
+}
+
+write_goose() {
+    file=$1
+    mkdir -p "$(dirname "$file")"
+    if [ -f "$file" ] && grep -q '# oxcrawl-local' "$file"; then
+        return 0
+    fi
+    command_yaml=$(printf '%s' "$dest" | sed 's/\\/\\\\/g; s/"/\\"/g')
+    if [ ! -s "$file" ]; then
+        cat > "$file" <<EOF
+extensions:
+  # oxcrawl-local
+  oxcrawl:
+    enabled: true
+    type: stdio
+    name: oxcrawl
+    cmd: "$command_yaml"
+    args: []
+    timeout: 120
+EOF
+        return 0
+    fi
+    tmp=$(mktemp)
+    inserted=0
+    while IFS= read -r line || [ -n "$line" ]; do
+        printf '%s\n' "$line" >> "$tmp"
+        if [ "$inserted" -eq 0 ]; then
+            case "$line" in
+                " "*) ;;
+                "	"*) ;;
+                *)
+                    token=$(printf '%s' "$line" | tr -d ' \t\r')
+                    if [ "$token" = "extensions:" ]; then
+                        cat >> "$tmp" <<EOF
+  # oxcrawl-local
+  oxcrawl:
+    enabled: true
+    type: stdio
+    name: oxcrawl
+    cmd: "$command_yaml"
+    args: []
+    timeout: 120
+EOF
+                        inserted=1
+                    fi
+                    ;;
+            esac
+        fi
+    done < "$file"
+    if [ "$inserted" -eq 0 ]; then
+        if [ -n "$(tail -c 1 "$file")" ]; then
+            printf '\n' >> "$tmp"
+        fi
+        cat >> "$tmp" <<EOF
+
+# oxcrawl-local
+extensions:
+  oxcrawl:
+    enabled: true
+    type: stdio
+    name: oxcrawl
+    cmd: "$command_yaml"
+    args: []
+    timeout: 120
+EOF
+    fi
+    mv "$tmp" "$file"
+}
+
+register_extension_dir() {
+    dir=$1
+    if [ -d "$dir" ]; then
+        write_json_config "$dir/settings/cline_mcp_settings.json" mcp
+    fi
 }
 
 write_codex() {
@@ -300,13 +445,75 @@ register_clients() {
     fi
     case "$OS_SLUG" in
         darwin) vscode_user="$HOME/Library/Application Support/Code/User" ;;
-        *) vscode_user="${XDG_CONFIG_HOME:-$HOME/.config}/Code/User" ;;
+        *) vscode_user="$(config_home)/Code/User" ;;
     esac
     if tool_present code "$vscode_user"; then
         write_json_config "$vscode_user/mcp.json" vscode
     fi
+    case "$OS_SLUG" in
+        darwin) insiders_user="$HOME/Library/Application Support/Code - Insiders/User" ;;
+        *) insiders_user="$(config_home)/Code - Insiders/User" ;;
+    esac
+    if tool_present code-insiders "$insiders_user"; then
+        write_json_config "$insiders_user/mcp.json" vscode
+    fi
     if tool_present copilot "$HOME/.copilot"; then
         write_json_config "$HOME/.copilot/mcp-config.json" copilot
+    fi
+    if tool_present windsurf "$HOME/.codeium/windsurf"; then
+        write_json_config "$HOME/.codeium/windsurf/mcp_config.json" mcp
+    fi
+    devin_dir="$(config_home)/devin"
+    if tool_present devin "$devin_dir"; then
+        write_json_config "$devin_dir/mcp_config.json" mcp
+    fi
+    if tool_present cline "$HOME/.cline"; then
+        write_json_config "$HOME/.cline/data/settings/cline_mcp_settings.json" mcp
+    fi
+    register_extension_dir "$vscode_user/globalStorage/saoudrizwan.claude-dev"
+    register_extension_dir "$insiders_user/globalStorage/saoudrizwan.claude-dev"
+    register_extension_dir "$vscode_user/globalStorage/rooveterinaryinc.roo-cline"
+    register_extension_dir "$insiders_user/globalStorage/rooveterinaryinc.roo-cline"
+    if [ -d "$HOME/.continue" ]; then
+        write_json_config "$HOME/.continue/mcpServers/oxcrawl.json" mcp
+    fi
+    case "$OS_SLUG" in
+        darwin) zed_file="$HOME/Library/Application Support/Zed/settings.json" ;;
+        *) zed_file="$(config_home)/zed/settings.json" ;;
+    esac
+    if tool_present zed "$(dirname "$zed_file")"; then
+        write_json_config "$zed_file" zed
+    fi
+    if tool_present junie "$HOME/.junie"; then
+        write_json_config "$HOME/.junie/mcp/mcp.json" mcp
+    fi
+    if tool_present kiro "$HOME/.kiro"; then
+        write_json_config "$HOME/.kiro/settings/mcp.json" mcp
+    fi
+    if tool_present qwen "$HOME/.qwen"; then
+        write_json_config "$HOME/.qwen/settings.json" mcp
+    fi
+    opencode_dir="$(config_home)/opencode"
+    if tool_present opencode "$opencode_dir"; then
+        if [ ! -f "$opencode_dir/opencode.json" ] && [ -f "$opencode_dir/opencode.jsonc" ]; then
+            write_json_config "$opencode_dir/opencode.jsonc" opencode
+        else
+            write_json_config "$opencode_dir/opencode.json" opencode
+        fi
+    fi
+    goose_dir="$(config_home)/goose"
+    if [ -d "$goose_dir" ]; then
+        write_goose "$goose_dir/config.yaml"
+    fi
+    if [ -d "$HOME/.aws/amazonq" ] || command -v amazon-q >/dev/null 2>&1; then
+        write_json_config "$HOME/.aws/amazonq/mcp.json" mcp
+    fi
+    case "$OS_SLUG" in
+        darwin) trae_file="$HOME/Library/Application Support/Trae/User/mcp.json" ;;
+        *) trae_file="$(config_home)/Trae/User/mcp.json" ;;
+    esac
+    if [ -d "$HOME/.trae" ] || [ -d "$(dirname "$trae_file")" ]; then
+        write_json_config "$trae_file" mcp
     fi
 }
 
