@@ -3,30 +3,30 @@
 `oxcrawl-local` turns public web pages into Markdown on one machine, or on a Linux host on the LAN.
 
 <p align="center">
-  <i>Five live homepages, 2026-12-11, Linux x86_64, AMD Ryzen 9 7940HX. One warmup fetch, then two timed fetches. The latency is the slower of the two.</i>
+  <i>Five live homepages, 2026-12-12, Linux x86_64, AMD Ryzen 9 7940HX. One warmup fetch, then two timed fetches. The latency is the slower of the two.</i>
 </p>
 
 oxcrawl-local is the release CLI talking to a resident crawler. dsh `web_fetch` is the local HTTP provider in dsh 0.2.2-rc.5 plus that tool's HTML-to-Markdown conversion, timed after the provider is already loaded. That call stays on this machine.
 
 | Tool | Median latency | Markdown characters | Non-empty pages | Time / oxcrawl-local |
 | --- | ---: | ---: | ---: | ---: |
-| oxcrawl-local | 73.1 ms | 457,841 | 5/5 | 1.00x |
-| dsh web_fetch | 71.3 ms | 92,518 | 5/5 | 0.93x |
-| Crawl4AI | 121.7 ms | 218,057 | 4/5 | 1.37x |
+| oxcrawl-local | 2075.4 ms | 74,733 | 4/5 | 1.00x |
+| dsh web_fetch | 411.0 ms | 49,668 | 4/5 | 0.19x |
+| Crawl4AI | 509.4 ms | 132,435 | 4/5 | 0.29x |
 
 | Page | oxcrawl-local | dsh web_fetch | Crawl4AI |
 | --- | --- | --- | --- |
-| <https://www.baidu.com/> | 73.1 ms, 262,520 chars | 40.5 ms, 120 chars | 20.7 ms, 1 char, no text |
-| <https://news.sina.com.cn/> | 45.3 ms, 76,603 chars | 28.6 ms, 12,848 chars | 122.2 ms, 95,750 chars |
-| <https://www.163.com/> | 95.1 ms, 58,316 chars | 71.3 ms, 22,257 chars | 120.9 ms, 60,191 chars |
-| <https://www.ithome.com/> | 49.1 ms, 60,342 chars | 87.0 ms, 56,132 chars | 126.1 ms, 62,034 chars |
-| <https://36kr.com/> | 111.2 ms, 60 chars | 118.4 ms, 1,161 chars | 121.7 ms, 81 chars |
+| <https://news.ycombinator.com/> | 1940.7 ms, 13,105 chars | 330.4 ms, 11,169 chars | 340.1 ms, 15,364 chars |
+| <https://github.com/> | 2201.6 ms, 10,714 chars | 441.9 ms, 5,350 chars | 509.4 ms, 18,225 chars |
+| <https://en.wikipedia.org/wiki/Main_Page> | 2075.4 ms, 27,798 chars | 411.0 ms, 32,623 chars | 561.8 ms, 75,049 chars |
+| <https://stackoverflow.com/> | 2110.4 ms, HTTP 403 | 480.8 ms, 149 chars, HTTP 403 | 1240.5 ms, HTTP 403 |
+| <https://www.bbc.com/news> | 1854.5 ms, 23,116 chars | 272.5 ms, 377 chars | 323.2 ms, 23,797 chars |
 
-A page counts as non-empty when the HTTP status is 2xx and the Markdown is not blank. On 36kr, oxcrawl-local returned 60 characters and still counts. On Baidu, dsh returned 120 characters and still counts. Crawl4AI's Baidu fetch was blocked and returned one character.
+A page counts as non-empty when the HTTP status is 2xx and the Markdown is not blank. Stack Overflow returned HTTP 403 for all three tools. dsh still wrote 149 characters on that response, and it does not count.
 
-dsh cuts the HTML at 100,000 characters before conversion and caps the Markdown at 200,000 characters. Character totals are the length of that output. The closest pair is IT Home: 60,342 characters for oxcrawl-local and 56,132 for dsh.
+dsh cuts the HTML at 100,000 characters before conversion and caps the Markdown at 200,000 characters. Character totals are the length of that output. The closest pair is Hacker News: 13,105 characters for oxcrawl-local and 11,169 for dsh.
 
-On latency, dsh's total time was 0.93× oxcrawl-local. The oxcrawl-local number includes starting a CLI process that talks to the resident crawler. The dsh number is inside the process that already loaded the provider.
+On latency, dsh's total time was 0.19× oxcrawl-local. The oxcrawl-local number includes starting a CLI process that talks to the resident crawler. The dsh number is inside the process that already loaded the provider.
 
 ## Highlights
 

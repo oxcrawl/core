@@ -23,11 +23,11 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
 URLS = (
-    "https://www.baidu.com/",
-    "https://news.sina.com.cn/",
-    "https://www.163.com/",
-    "https://www.ithome.com/",
-    "https://36kr.com/",
+    "https://news.ycombinator.com/",
+    "https://github.com/",
+    "https://en.wikipedia.org/wiki/Main_Page",
+    "https://stackoverflow.com/",
+    "https://www.bbc.com/news",
 )
 PAGE_TIMEOUT_S = 90
 

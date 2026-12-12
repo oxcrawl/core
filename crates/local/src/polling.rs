@@ -42,6 +42,11 @@ enum Link {
     Tls {
         stream: Box<compio::net::TcpStream>,
         conn: Box<ClientConnection>,
+        // Ciphertext `complete_io` has not pulled yet. rustls reads one record
+        // at a time; the rest of a socket read stays here.
+        pending: Vec<u8>,
+        pending_pos: usize,
+        eof: bool,
     },
 }
 
@@ -375,6 +380,16 @@ pub fn strip_tags(body: &[u8]) -> String {
 }
 
 async fn get(url: &Url, redirects_left: u32, user_agent: &str) -> Result<Got, GetError> {
+    let tls = tls_config();
+    get_with(url, redirects_left, user_agent, &tls).await
+}
+
+async fn get_with(
+    url: &Url,
+    redirects_left: u32,
+    user_agent: &str,
+    tls: &Arc<rustls::ClientConfig>,
+) -> Result<Got, GetError> {
     let host = url
         .host_str()
         .ok_or_else(|| GetError::Transport("url has no host".into()))?;
@@ -387,14 +402,26 @@ async fn get(url: &Url, redirects_left: u32, user_agent: &str) -> Result<Got, Ge
     let mut link = if url.scheme() == "https" {
         let server_name = rustls::pki_types::ServerName::try_from(host.to_owned())
             .map_err(|_| GetError::Transport(format!("invalid TLS server name {host}")))?;
-        let mut conn = ClientConnection::new(tls_config(), server_name)
+        let mut conn = ClientConnection::new(Arc::clone(tls), server_name)
             .map_err(|error| GetError::Transport(error.to_string()))?;
-        handshake(&mut stream, &mut conn)
-            .await
-            .map_err(|error| GetError::Transport(error.to_string()))?;
+        let mut pending = Vec::new();
+        let mut pending_pos = 0;
+        let mut eof = false;
+        handshake(
+            &mut stream,
+            &mut conn,
+            &mut pending,
+            &mut pending_pos,
+            &mut eof,
+        )
+        .await
+        .map_err(|error| GetError::Transport(error.to_string()))?;
         Link::Tls {
             stream: Box::new(stream),
             conn: Box::new(conn),
+            pending,
+            pending_pos,
+            eof,
         }
     } else {
         Link::Plain(stream)
@@ -414,7 +441,7 @@ async fn get(url: &Url, redirects_left: u32, user_agent: &str) -> Result<Got, Ge
         if next.scheme() != "http" && next.scheme() != "https" {
             return Err(GetError::Transport("redirect left http".into()));
         }
-        return Box::pin(get(&next, redirects_left - 1, user_agent)).await;
+        return Box::pin(get_with(&next, redirects_left - 1, user_agent, tls)).await;
     }
     let content_type = header_value(&headers, "content-type")
         .unwrap_or("")
@@ -655,7 +682,13 @@ impl Link {
                 let written = stream.write_all(data.to_vec()).await;
                 written.0
             }
-            Self::Tls { stream, conn } => write_plain(stream, conn, data).await,
+            Self::Tls {
+                stream,
+                conn,
+                pending,
+                pending_pos,
+                eof,
+            } => write_plain(stream, conn, pending, pending_pos, eof, data).await,
         }
     }
 
@@ -673,7 +706,13 @@ impl Link {
                 out.extend_from_slice(&buf[..read]);
                 Ok(read)
             }
-            Self::Tls { stream, conn } => read_plain(stream, conn, out, limit).await,
+            Self::Tls {
+                stream,
+                conn,
+                pending,
+                pending_pos,
+                eof,
+            } => read_plain(stream, conn, pending, pending_pos, eof, out, limit).await,
         }
     }
 }
@@ -681,31 +720,22 @@ impl Link {
 async fn handshake(
     stream: &mut compio::net::TcpStream,
     conn: &mut ClientConnection,
+    pending: &mut Vec<u8>,
+    pending_pos: &mut usize,
+    eof: &mut bool,
 ) -> std::io::Result<()> {
     while conn.is_handshaking() {
-        flush_tls(stream, conn).await?;
-        if !conn.is_handshaking() {
-            break;
-        }
-        let buf = vec![0u8; 16 * 1024];
-        let read = stream.read(buf).await;
-        let buf = read.1;
-        let read = read.0?;
-        if read == 0 {
-            return Err(std::io::Error::new(
-                ErrorKind::UnexpectedEof,
-                "tls handshake closed",
-            ));
-        }
-        feed_tls(conn, &buf[..read])?;
-        drain_plain(conn)?;
+        drive(stream, conn, pending, pending_pos, eof).await?;
     }
-    flush_tls(stream, conn).await
+    Ok(())
 }
 
 async fn write_plain(
     stream: &mut compio::net::TcpStream,
     conn: &mut ClientConnection,
+    pending: &mut Vec<u8>,
+    pending_pos: &mut usize,
+    eof: &mut bool,
     mut data: &[u8],
 ) -> std::io::Result<()> {
     while !data.is_empty() {
@@ -717,72 +747,141 @@ async fn write_plain(
                 ));
             }
             Ok(written) => data = &data[written..],
-            Err(error) if error.kind() == ErrorKind::WouldBlock => {
-                flush_tls(stream, conn).await?;
-            }
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {}
             Err(error) => return Err(error),
         }
+        drive(stream, conn, pending, pending_pos, eof).await?;
     }
-    flush_tls(stream, conn).await
+    while conn.wants_write() {
+        drive(stream, conn, pending, pending_pos, eof).await?;
+    }
+    Ok(())
 }
 
 async fn read_plain(
     stream: &mut compio::net::TcpStream,
     conn: &mut ClientConnection,
+    pending: &mut Vec<u8>,
+    pending_pos: &mut usize,
+    eof: &mut bool,
     out: &mut Vec<u8>,
     limit: usize,
 ) -> std::io::Result<usize> {
     let before = out.len();
-    drain_plain_into(conn, out, limit)?;
-    if out.len() > before || out.len() >= limit {
-        return Ok(out.len() - before);
+    loop {
+        drain_plain_into(conn, out, limit)?;
+        if out.len() > before || out.len() >= limit {
+            return Ok(out.len() - before);
+        }
+        if *eof && !conn.wants_read() {
+            return Ok(out.len() - before);
+        }
+        drive(stream, conn, pending, pending_pos, eof).await?;
     }
-    flush_tls(stream, conn).await?;
-    let room = (limit - out.len()).clamp(1, 16 * 1024);
-    let buf = vec![0u8; room];
+}
+
+/// One step of [`ClientConnection::complete_io`]. Socket reads and writes stay
+/// on compio; rustls decides how much ciphertext belongs in one record.
+async fn drive(
+    stream: &mut compio::net::TcpStream,
+    conn: &mut ClientConnection,
+    pending: &mut Vec<u8>,
+    pending_pos: &mut usize,
+    eof: &mut bool,
+) -> std::io::Result<()> {
+    loop {
+        let mut outbound = Vec::new();
+        let stepped = {
+            let mut io = TlsIo {
+                inbound: pending,
+                inbound_pos: pending_pos,
+                eof: *eof,
+                outbound: &mut outbound,
+            };
+            conn.complete_io(&mut io)
+        };
+        if !outbound.is_empty() {
+            let written = stream.write_all(outbound).await;
+            written.0?;
+        }
+        match stepped {
+            Ok(_) => return Ok(()),
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                if *eof && *pending_pos >= pending.len() {
+                    return Err(std::io::Error::new(
+                        ErrorKind::UnexpectedEof,
+                        "tls connection closed",
+                    ));
+                }
+                pull(stream, pending, pending_pos, eof).await?;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+async fn pull(
+    stream: &mut compio::net::TcpStream,
+    pending: &mut Vec<u8>,
+    pending_pos: &mut usize,
+    eof: &mut bool,
+) -> std::io::Result<()> {
+    if *pending_pos < pending.len() {
+        return Ok(());
+    }
+    if *eof {
+        return Err(std::io::Error::new(
+            ErrorKind::UnexpectedEof,
+            "tls connection closed",
+        ));
+    }
+    let buf = vec![0u8; 16 * 1024];
     let read = stream.read(buf).await;
     let buf = read.1;
     let read = read.0?;
+    pending.clear();
+    *pending_pos = 0;
     if read == 0 {
-        drain_plain_into(conn, out, limit)?;
-        return Ok(out.len() - before);
+        *eof = true;
+        return Ok(());
     }
-    feed_tls(conn, &buf[..read])?;
-    drain_plain_into(conn, out, limit)?;
-    Ok(out.len() - before)
-}
-
-async fn flush_tls(
-    stream: &mut compio::net::TcpStream,
-    conn: &mut ClientConnection,
-) -> std::io::Result<()> {
-    while conn.wants_write() {
-        let mut bytes = Vec::new();
-        let written = conn.write_tls(&mut VecWrite(&mut bytes))?;
-        if written == 0 {
-            break;
-        }
-        let written = stream.write_all(bytes).await;
-        written.0?;
-    }
+    pending.extend_from_slice(&buf[..read]);
     Ok(())
 }
 
-fn feed_tls(conn: &mut ClientConnection, bytes: &[u8]) -> std::io::Result<()> {
-    let mut reader = SliceRead { bytes, at: 0 };
-    while reader.at < reader.bytes.len() {
-        let taken = conn.read_tls(&mut reader)?;
-        if taken == 0 {
-            break;
-        }
-    }
-    conn.process_new_packets().map_err(std::io::Error::other)?;
-    Ok(())
+struct TlsIo<'a> {
+    inbound: &'a [u8],
+    inbound_pos: &'a mut usize,
+    eof: bool,
+    outbound: &'a mut Vec<u8>,
 }
 
-fn drain_plain(conn: &mut ClientConnection) -> std::io::Result<()> {
-    let mut ignored = Vec::new();
-    drain_plain_into(conn, &mut ignored, usize::MAX)
+impl Read for TlsIo<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let rest = self.inbound.len().saturating_sub(*self.inbound_pos);
+        if rest == 0 {
+            if self.eof {
+                return Ok(0);
+            }
+            return Err(ErrorKind::WouldBlock.into());
+        }
+        let read = buf.len().min(rest);
+        let start = *self.inbound_pos;
+        buf[..read].copy_from_slice(&self.inbound[start..start + read]);
+        *self.inbound_pos += read;
+        Ok(read)
+    }
+}
+
+impl Write for TlsIo<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.outbound.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 fn drain_plain_into(
@@ -802,33 +901,6 @@ fn drain_plain_into(
             Err(error) if error.kind() == ErrorKind::WouldBlock => return Ok(()),
             Err(error) => return Err(error),
         }
-    }
-}
-
-struct VecWrite<'a>(&'a mut Vec<u8>);
-
-impl Write for VecWrite<'_> {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-struct SliceRead<'a> {
-    bytes: &'a [u8],
-    at: usize,
-}
-
-impl Read for SliceRead<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let read = buf.len().min(self.bytes.len().saturating_sub(self.at));
-        buf[..read].copy_from_slice(&self.bytes[self.at..self.at + read]);
-        self.at += read;
-        Ok(read)
     }
 }
 
@@ -933,6 +1005,112 @@ mod tests {
             pages
                 .iter()
                 .all(|page| page.markdown.contains("Integration"))
+        );
+    }
+
+    #[test]
+    fn tls_fetch_reads_a_record_split_across_socket_reads() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let key = rcgen::KeyPair::generate().expect("key");
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).expect("params");
+        params
+            .subject_alt_names
+            .push(rcgen::SanType::IpAddress(std::net::IpAddr::V4(
+                std::net::Ipv4Addr::LOCALHOST,
+            )));
+        let cert = params.self_signed(&key).expect("cert");
+        let cert_der = cert.der().clone();
+        let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
+            rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der()),
+        );
+        let mut server_config = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der.clone()], key_der)
+            .expect("server config");
+        server_config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let server_config = Arc::new(server_config);
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert_der).expect("root");
+        let mut client_config = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        client_config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let client_config = Arc::new(client_config);
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            stream.set_nodelay(true).expect("nodelay");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .expect("read timeout");
+            stream
+                .set_write_timeout(Some(Duration::from_secs(3)))
+                .expect("write timeout");
+            let mut conn = rustls::ServerConnection::new(server_config).expect("server conn");
+            let mut plain = Vec::new();
+            while !plain.windows(4).any(|window| window == b"\r\n\r\n") {
+                while conn.wants_write() {
+                    let mut cipher = Vec::new();
+                    conn.write_tls(&mut cipher).expect("server write_tls");
+                    std::io::Write::write_all(&mut stream, &cipher).expect("server write");
+                }
+                let mut buf = [0u8; 4096];
+                let read = std::io::Read::read(&mut stream, &mut buf).expect("server read");
+                assert!(read > 0, "client closed during handshake");
+                let mut incoming = &buf[..read];
+                conn.read_tls(&mut incoming).expect("server read_tls");
+                conn.process_new_packets().expect("server packets");
+                let mut tmp = [0u8; 4096];
+                loop {
+                    match std::io::Read::read(&mut conn.reader(), &mut tmp) {
+                        Ok(0) => break,
+                        Ok(n) => plain.extend_from_slice(&tmp[..n]),
+                        Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                        Err(error) => panic!("server plaintext: {error}"),
+                    }
+                }
+            }
+            let mut body = b"<html><body><p>Split record</p>".to_vec();
+            body.extend(std::iter::repeat(b'x').take(48 * 1024));
+            body.extend_from_slice(b"</body></html>");
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            std::io::Write::write_all(&mut conn.writer(), header.as_bytes()).expect("header");
+            std::io::Write::write_all(&mut conn.writer(), &body).expect("body");
+            let mut cipher = Vec::new();
+            while conn.wants_write() {
+                conn.write_tls(&mut cipher).expect("response tls");
+            }
+            assert!(cipher.len() > 8, "response record is too small");
+            std::io::Write::write_all(&mut stream, &cipher[..8]).expect("partial record");
+            std::io::Write::flush(&mut stream).expect("flush");
+            std::thread::sleep(Duration::from_millis(200));
+            std::io::Write::write_all(&mut stream, &cipher[8..]).expect("rest of record");
+        });
+
+        let url = Url::parse(&format!("https://127.0.0.1:{port}/")).expect("url");
+        let got = runtime().block_on(get_with(
+            &url,
+            MAX_REDIRECTS,
+            "oxcrawl_local",
+            &client_config,
+        ));
+        let got = match got {
+            Ok(got) => got,
+            Err(GetError::Transport(error)) => panic!("{error}"),
+            Err(GetError::TooLarge) => panic!("body too large"),
+        };
+        assert_eq!(got.status, 200);
+        assert!(
+            got.body
+                .windows(b"Split record".len())
+                .any(|window| window == b"Split record"),
+            "body {:?}",
+            String::from_utf8_lossy(&got.body)
         );
     }
 
