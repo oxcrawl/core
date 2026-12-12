@@ -1,6 +1,6 @@
 apiVersion: v2
 name: oxcrawl-local
-description: LAN oxcrawl for AI tools. MCP on /mcp, with Chromium. No accounts, Pingora, or regional data plane.
+description: LAN oxcrawl for AI tools. MCP on /mcp, with Chromium. State stays on a local volume. No accounts or object storage.
 type: application
-version: 0.1.0
-appVersion: "0.1.0"
+version: 0.0.1
+appVersion: "0.0.1"

@@ -340,9 +340,4 @@ the configured cluster region or supported container `AWS_REGION` for owning IDs
 this does not rewrite the existing TiKV cluster contract. Drain existing legacy
 work before enabling v2; never relabel or replay it across regions.
 
-## Credit-based revenue profile (v3)
-
-New credit-mode behavior, exact fractional shares,
-manual publisher reconciliation and coordinated rollout are specified in
-[credit-revenue-v3.md](credit-revenue-v3.md). V2 above remains a historical
-fixed-publisher-price contract; v3 does not change its amount units.
+Credit billing and publisher settlement stay outside this repository.

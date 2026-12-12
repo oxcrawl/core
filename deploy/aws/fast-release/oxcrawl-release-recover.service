@@ -1,7 +1,0 @@
-[Unit]
-Description=Recover an interrupted Oxcrawl application release
-After=network-online.target
-
-[Service]
-Type=oneshot
-ExecStart=/usr/bin/python3 /usr/local/libexec/oxcrawl/host_release.py recover

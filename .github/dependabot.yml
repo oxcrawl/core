@@ -40,38 +40,8 @@ updates:
     schedule:
       interval: weekly
 
-  - package-ecosystem: terraform
-    directory: /deploy/aws
-    schedule:
-      interval: weekly
-
-  - package-ecosystem: terraform
-    directory: /deploy/aws/global-routing
-    schedule:
-      interval: weekly
-
-  - package-ecosystem: terraform
-    directory: /deploy/aws/peer-network
-    schedule:
-      interval: weekly
-
-  - package-ecosystem: terraform
-    directory: /deploy/aws/regional
-    schedule:
-      interval: weekly
-
   - package-ecosystem: docker
     directory: /
-    schedule:
-      interval: weekly
-
-  - package-ecosystem: docker
-    directory: /deploy/aws/security
-    schedule:
-      interval: weekly
-
-  - package-ecosystem: docker
-    directory: /deploy/aws/signing
     schedule:
       interval: weekly
 

@@ -112,8 +112,7 @@ restricted review record.
   when approval changes.
 
 Use `{}` for a closed rehearsal while any first-release source lacks evidence.
-The [regional rollout guide](aws/regional/README.md#approved-source-rollout)
-describes the per-replica and result-ingress checks.
+Hosted rollout checks stay with that service and are outside the local and LAN install.
 
 ### Content use and storage signals
 

@@ -11,7 +11,7 @@ set -eu
 
 root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 cd "$root"
-version="${1:-0.1.0}"
+version="${1:-0.0.1}"
 cargo_target="${2:-}"
 target_dir="${CARGO_TARGET_DIR:-$root/target}"
 

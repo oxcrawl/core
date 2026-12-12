@@ -8,8 +8,8 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$Version = "0.1.0"
-$Base = if ($env:OXCRAWL_LOCAL_BASE) { $env:OXCRAWL_LOCAL_BASE } else { "https://oxcrawl.com/local/releases" }
+$Version = "0.0.1"
+$Base = if ($env:OXCRAWL_LOCAL_BASE) { $env:OXCRAWL_LOCAL_BASE } else { "https://github.com/oxcrawl/core/releases/download/v0.0.1" }
 $OnWindows = ($env:OS -eq "Windows_NT")
 $HomeDir = if ($env:HOME) { $env:HOME } elseif ($env:USERPROFILE) { $env:USERPROFILE } else { throw "HOME is required" }
 $Prefix = if ($env:OXCRAWL_LOCAL_PREFIX) { $env:OXCRAWL_LOCAL_PREFIX } else { Join-Path $HomeDir ".local" }

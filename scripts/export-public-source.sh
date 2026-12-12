@@ -19,16 +19,18 @@ staging=$(mktemp -d -- "$(dirname -- "$output")/.core-public-source.XXXXXXXX")
 trap 'if [[ -d "$staging" ]]; then rm -r -- "$staging"; fi' EXIT
 git -C "$root" archive "$revision" -- \
   .dockerignore .gitignore AGENTS.md CONTRIBUTING.md README.md \
-  Cargo.lock Cargo.toml rust-toolchain.toml Dockerfile Dockerfile.browser \
+  Cargo.lock Cargo.toml rust-toolchain.toml Dockerfile Dockerfile.browser Dockerfile.local \
   LICENSE NOTICE THIRD_PARTY_NOTICES.md NATIVE_CRYPTO_LICENSES.txt SUPPLEMENTAL_DEPENDENCY_LICENSES.txt \
   GOVERNANCE.md SECURITY.md CODE_OF_CONDUCT.md MAINTAINERS.md ADOPTERS.md ROADMAP.md \
   crates scripts third_party \
+  deploy/local deploy/charts/oxcrawl-local \
   docs/architecture.md docs/content-quality.md docs/crawling-semantics.md \
-  docs/credit-revenue-v3.md docs/io-migration.md docs/local-admit-rpc.md \
+  docs/io-migration.md docs/lan.md docs/local-admit-rpc.md docs/mcp-clients.md \
   docs/native-source.md docs/rendered-text.md docs/request-signing.md \
   docs/cncf/sandbox-proposal.md \
   .github/dependabot.yml .github/pull_request_template.md .github/public/ci.yml \
-  .github/ISSUE_TEMPLATE .github/workflows/dco.yml .github/workflows/verify-native-bundle.yml |
+  .github/ISSUE_TEMPLATE .github/workflows/ci.yml .github/workflows/dco.yml \
+  .github/workflows/release-oxcrawl-local.yml |
   tar -xf - -C "$staging"
 
 cp "$staging/.github/public/ci.yml" "$staging/.github/workflows/ci.yml"

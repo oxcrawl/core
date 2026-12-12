@@ -24,7 +24,7 @@ use oxcrawl_local::{
 #[command(
     name = "oxcrawl-local",
     version,
-    about = "Turn public pages into Markdown on this machine. Cloud API access stays on the Gateway."
+    about = "Turn public pages into Markdown on this machine. No account is required."
 )]
 struct Cli {
     /// Streamable HTTP MCP address. A loopback address does not require a token.

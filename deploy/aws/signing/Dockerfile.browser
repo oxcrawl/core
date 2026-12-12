@@ -1,8 +1,0 @@
-# Supply reviewed Ubuntu 26.04 Worker and Browser image digests.
-ARG WORKER_IMAGE
-ARG BROWSER_IMAGE
-FROM ${WORKER_IMAGE} AS worker
-RUN . /etc/os-release && test "$ID:$VERSION_ID" = ubuntu:26.04
-FROM ${BROWSER_IMAGE}
-RUN . /etc/os-release && test "$ID:$VERSION_ID" = ubuntu:26.04
-COPY --from=worker /usr/local/bin/oxcrawl-worker /usr/local/bin/oxcrawl-worker

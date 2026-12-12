@@ -9,7 +9,7 @@ function New-Stub([string]$Path) {
     @'
 #!/bin/sh
 if [ "$1" = "--version" ]; then
-    echo "oxcrawl-local 0.1.0"
+    echo "oxcrawl-local 0.0.1"
     exit 0
 fi
 exit 0

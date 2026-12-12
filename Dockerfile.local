@@ -40,12 +40,17 @@ RUN --mount=type=bind,source=scripts/install-ubuntu-chromium.sh,target=/tmp/inst
     && sh /tmp/install-ubuntu-chromium.sh \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /out/oxcrawl-local /usr/local/bin/oxcrawl-local
+COPY scripts/oxcrawl-local-entrypoint.sh /usr/local/bin/oxcrawl-local-entrypoint
 COPY LICENSE THIRD_PARTY_NOTICES.md NATIVE_CRYPTO_LICENSES.txt SUPPLEMENTAL_DEPENDENCY_LICENSES.txt /usr/share/doc/oxcrawl-local/
 RUN --mount=type=bind,source=scripts/list-ubuntu-packages.sh,target=/tmp/list-ubuntu-packages.sh \
-    sh /tmp/list-ubuntu-packages.sh > /usr/share/doc/oxcrawl-local/ubuntu-packages.tsv
-ENV PATH="/usr/local/bin:${PATH}"
+    sh /tmp/list-ubuntu-packages.sh > /usr/share/doc/oxcrawl-local/ubuntu-packages.tsv \
+    && chmod 0755 /usr/local/bin/oxcrawl-local-entrypoint
+ENV PATH="/usr/local/bin:${PATH}" \
+    XDG_RUNTIME_DIR=/var/lib/oxcrawl/runtime \
+    TMPDIR=/var/lib/oxcrawl/tmp \
+    HOME=/var/lib/oxcrawl
 EXPOSE 8765
-ENTRYPOINT ["oxcrawl-local"]
+ENTRYPOINT ["oxcrawl-local-entrypoint"]
 CMD ["--listen", "0.0.0.0:8765"]
 LABEL org.opencontainers.image.source="https://github.com/oxcrawl/core" \
-      org.opencontainers.image.licenses="AGPL-3.0-only"
+      org.opencontainers.image.licenses="Apache-2.0"

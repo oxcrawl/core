@@ -2714,7 +2714,7 @@ checksum = "1a80800c0488c3a21695ea981a54918fbb37abf04f4d0720c453632255e2ff0e"
 
 [[package]]
 name = "oxcrawl"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "async-trait",
  "aws-credential-types",
@@ -2750,7 +2750,7 @@ dependencies = [
 
 [[package]]
 name = "oxcrawl-async"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "compio",
  "core_affinity",
@@ -2764,7 +2764,7 @@ dependencies = [
 
 [[package]]
 name = "oxcrawl-bench"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -2796,7 +2796,7 @@ dependencies = [
 
 [[package]]
 name = "oxcrawl-billing"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "async-trait",
  "compio",
@@ -2807,7 +2807,7 @@ dependencies = [
 
 [[package]]
 name = "oxcrawl-cli"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "async-trait",
  "clap",
@@ -2824,7 +2824,7 @@ dependencies = [
 
 [[package]]
 name = "oxcrawl-control"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2856,7 +2856,7 @@ dependencies = [
 
 [[package]]
 name = "oxcrawl-core"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "aho-corasick",
  "ammonia",
@@ -2902,7 +2902,7 @@ dependencies = [
 
 [[package]]
 name = "oxcrawl-extract"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "async-trait",
  "oxcrawl-core",
@@ -2916,7 +2916,7 @@ dependencies = [
 
 [[package]]
 name = "oxcrawl-fetch-browser"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -2941,7 +2941,7 @@ dependencies = [
 
 [[package]]
 name = "oxcrawl-fetch-uring"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -2972,7 +2972,7 @@ dependencies = [
 
 [[package]]
 name = "oxcrawl-html"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "brotli",
  "ego-tree",
@@ -2989,7 +2989,7 @@ dependencies = [
 
 [[package]]
 name = "oxcrawl-local"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "axum 0.8.9",
  "clap",
@@ -3019,7 +3019,7 @@ dependencies = [
 
 [[package]]
 name = "oxcrawl-observe"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "async-trait",
  "compio",
@@ -3033,7 +3033,7 @@ dependencies = [
 
 [[package]]
 name = "oxcrawl-schedule"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "aho-corasick",
  "async-trait",
@@ -3053,7 +3053,7 @@ dependencies = [
 
 [[package]]
 name = "oxcrawl-server"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "async-trait",
  "axum 0.8.9",
@@ -3081,7 +3081,7 @@ dependencies = [
 
 [[package]]
 name = "oxcrawl-simd"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "memchr",
  "oxcrawl-simd",
@@ -3090,7 +3090,7 @@ dependencies = [
 
 [[package]]
 name = "oxcrawl-wire"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "bytes",
  "http 1.6.0",

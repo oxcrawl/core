@@ -54,4 +54,4 @@ RUN ln -s oxcrawl-worker /usr/local/bin/oxcrawl-worker
 EXPOSE 8080
 ENTRYPOINT ["oxcrawl-worker", "serve", "--bind", "0.0.0.0:8080"]
 LABEL org.opencontainers.image.source="https://github.com/oxcrawl/core" \
-      org.opencontainers.image.licenses="AGPL-3.0-only"
+      org.opencontainers.image.licenses="Apache-2.0"

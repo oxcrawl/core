@@ -290,28 +290,21 @@ path. [Ubuntu `dpkg-query` fields](https://manpages.ubuntu.com/manpages/resolute
 
 ## Preparing a public repository
 
-The public tree is this repository, including `deploy/aws` and the existing
-history, after the checks below pass. `scripts/export-public-source.sh` still
+The public project is `oxcrawl-local` and the LAN image. Releases are GitHub
+Release archives and `ghcr.io/oxcrawl/oxcrawl-local`. `scripts/export-public-source.sh`
 builds an optional source snapshot. It is not the publication path.
 
 Before the first public push:
 
-- Run `python3 scripts/check-public-identifiers.py`. Committed files keep the
-  example account and resource ids from `deploy/aws/production.example.env`.
-  Live values stay in the gitignored `deploy/aws/production.local.env`.
-- Rewriting history is required before that push. The current history still
-  contains the live identifiers. Build a replacement list from
-  `production.local.env` on the operator machine, keep that list untracked,
-  and rewrite only after the maintainers agree. Do not force-push the private
-  remote as part of ordinary review.
-- Scan the tree and the history selected for publication with
-  `gitleaks dir --redact=100`. Review each match in context.
+- Run `python3 scripts/check-public-identifiers.py`.
+- Leave `deploy/aws/production.local.env` and `deploy/aws/local/` untracked.
+  Both are gitignored and hold live operator values.
+- Scan the tree selected for publication with `gitleaks dir --redact=100`.
+  Review each match in context.
 - Confirm `LICENSE`, `NOTICE`, and `THIRD_PARTY_NOTICES.md`.
 - On GitHub, enable private vulnerability reporting, secret scanning, and
   push protection. Require pull requests and the project checks on `main`.
-  Restrict self-hosted runners to workflows from this repository. Set
-  `OXCRAWL_AWS_ACCOUNT`, `OXCRAWL_AWS_REGION`, and `OXCRAWL_PUBLISH_INSTANCE`
-  as repository variables before running a publish workflow.
+  Restrict self-hosted runners to workflows from this repository.
   [GitHub private vulnerability reporting](https://docs.github.com/en/code-security/how-tos/report-and-fix-vulnerabilities/configure-vulnerability-reporting/configure-for-a-repository)
 
 The optional snapshot records its origin in `SOURCE_REVISION`. Give the
@@ -340,7 +333,7 @@ series. Run the existing I/O capability probes inside the deployed runtime
 with its actual seccomp and service settings. Use measurements to qualify
 optional SQPOLL, NAPI busy polling and kTLS before enabling them.
 
-Require the `Ubuntu 26.04 baseline`, `Ubuntu PD and TiKV`, and existing CI checks through the GitHub
+Require the `Rust quality` and `oxcrawl-local` CI checks through the GitHub
 `main` branch ruleset. Require pull requests, require checks on the current
 merge candidate, and configure an empty bypass list. GitHub must enforce
 these settings to block direct pushes and merges on failed or missing checks.

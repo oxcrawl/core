@@ -15,7 +15,7 @@ use std::sync::Arc;
 #[derive(Parser)]
 #[command(
     name = "oxcrawl-worker",
-    about = "Crawl worker for local and LAN deployment."
+    about = "Regional crawl worker. Local and LAN installs use oxcrawl-local."
 )]
 struct Cli {
     #[command(subcommand)]

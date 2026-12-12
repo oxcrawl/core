@@ -2,6 +2,7 @@ name: CI
 
 on:
   pull_request:
+  merge_group:
   push:
     branches: [main]
 
@@ -27,6 +28,8 @@ jobs:
         with:
           fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 0 }}
           persist-credentials: false
+      - name: Check Dockerfile stages
+        run: python3 scripts/check-ubuntu-images.py
       - name: Check documentation links and anchors
         shell: bash
         run: |
@@ -96,3 +99,50 @@ jobs:
         run: bash scripts/test-regional-tikv.sh --state-only
       - name: Verify quality benchmark accounting
         run: python3 -m unittest discover -s crates/bench/quality -p 'test_*.py'
+
+  local:
+    name: oxcrawl-local
+    needs: quality
+    # The shared runner keeps the Cargo and sccache caches on disk.
+    # Fork pull requests must not schedule this runner.
+    if: github.event_name == 'merge_group' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: [self-hosted, linux, x64, core-linux-x64]
+    timeout-minutes: 90
+    env:
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      RUSTFLAGS: -C link-arg=-fuse-ld=mold
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Use the local toolchain and caches
+        run: |
+          set -euo pipefail
+          bash scripts/check-core-runner.sh
+          command -v gcc >/dev/null
+          command -v cmake >/dev/null
+          command -v ccache >/dev/null
+          command -v mold >/dev/null
+          if ! command -v sccache >/dev/null 2>&1; then
+            sccache_bin="$(find "$RUNNER_TOOL_CACHE/sccache" -type f -name sccache -perm -111 | head -1)"
+            test -n "$sccache_bin"
+            echo "$(dirname "$sccache_bin")" >> "$GITHUB_PATH"
+          fi
+          echo "CARGO_HOME=${HOME}/.cargo" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_DIR=${RUNNER_TOOL_CACHE}/ci-cache/cargo-target" >> "$GITHUB_ENV"
+          echo "SCCACHE_DIR=${RUNNER_TOOL_CACHE}/ci-cache/sccache" >> "$GITHUB_ENV"
+          echo "SCCACHE_CACHE_SIZE=10G" >> "$GITHUB_ENV"
+          echo "CCACHE_DIR=${RUNNER_TOOL_CACHE}/ci-cache/ccache" >> "$GITHUB_ENV"
+          echo "CCACHE_MAXSIZE=500M" >> "$GITHUB_ENV"
+          echo "CCACHE_COMPRESS=true" >> "$GITHUB_ENV"
+          echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
+          echo "CC=ccache gcc" >> "$GITHUB_ENV"
+          echo "CXX=ccache g++" >> "$GITHUB_ENV"
+          echo "CMAKE_C_COMPILER_LAUNCHER=ccache" >> "$GITHUB_ENV"
+          echo "CMAKE_CXX_COMPILER_LAUNCHER=ccache" >> "$GITHUB_ENV"
+      - name: Fetch locked dependencies missing from the local cache
+        run: cargo fetch --locked
+      - name: Test oxcrawl-local
+        run: cargo test --locked -p oxcrawl-local
+      - name: Build the release binary
+        run: cargo build --locked --release -p oxcrawl-local --bin oxcrawl-local

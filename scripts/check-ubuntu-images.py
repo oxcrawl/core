@@ -10,8 +10,7 @@ STAGES = {
     "deploy/tikv/Dockerfile.tikv": ['docker.io/pingcap/tikv@sha256:ab84580b6795868940231aa778a34b082d19e4417e6d66f755c609bebdbbfd69 AS upstream', 'ubuntu:26.04'],
     "Dockerfile": ['${CORE_BUILD_IMAGE} AS toolchain', 'toolchain AS build', '${WORKER_BUILD_IMAGE} AS release-binary', '${CORE_BUILD_IMAGE}'],
     "Dockerfile.browser": ['${CORE_BUILD_IMAGE} AS build', '${WORKER_BUILD_IMAGE} AS release-binary', '${CORE_BUILD_IMAGE}'],
-    "deploy/aws/security/Dockerfile.overlay": ['${BASE_IMAGE}'],
-    "deploy/aws/signing/Dockerfile.browser": ['${WORKER_IMAGE} AS worker', '${BROWSER_IMAGE}'],
+    "Dockerfile.local": ['${CORE_BUILD_IMAGE} AS toolchain', 'toolchain AS build', '${CORE_BUILD_IMAGE}'],
 }
 
 def main():

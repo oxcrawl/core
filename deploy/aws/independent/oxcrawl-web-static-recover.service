@@ -1,6 +1,0 @@
-[Unit]
-Description=Restore an interrupted Oxcrawl Web static publication
-
-[Service]
-Type=oneshot
-ExecStart=/usr/bin/python3 /usr/local/libexec/oxcrawl/publish_web_assets.py --recover

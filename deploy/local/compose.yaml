@@ -1,16 +1,18 @@
-# LAN oxcrawl. One MCP listener with Chromium. Not the regional worker.
+# LAN oxcrawl. One MCP listener with Chromium. Pulls the published image.
 
 name: oxcrawl-local
 
 services:
   oxcrawl-local:
-    image: oxcrawl-local:0.1.0
-    build:
-      context: ../..
-      dockerfile: Dockerfile.local
+    image: ghcr.io/oxcrawl/oxcrawl-local:0.0.1
     ports:
       - "8765:8765"
     environment:
       OXCRAWL_LOCAL_TOKEN: ${OXCRAWL_LOCAL_TOKEN:?set OXCRAWL_LOCAL_TOKEN}
+    volumes:
+      - oxcrawl-local:/var/lib/oxcrawl
     shm_size: 1gb
     mem_limit: 3g
+
+volumes:
+  oxcrawl-local:

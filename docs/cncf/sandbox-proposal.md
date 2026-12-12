@@ -2,12 +2,12 @@
 
 This draft is for the maintainers. It is not an application, and oxcrawl is
 not a CNCF project. Submit it only after the GitHub repository is public and
-the maintainers agree. Replace the repository URL below with the public URL.
+the maintainers agree.
 
 ## Project
 
 - Name: oxcrawl
-- Repository: `https://github.com/oxcrawl/core` (placeholder until the public repository exists)
+- Repository: `https://github.com/oxcrawl/core`
 - License: Apache License 2.0
 - Code of conduct: [CODE_OF_CONDUCT.md](../../CODE_OF_CONDUCT.md)
 - Security: [SECURITY.md](../../SECURITY.md)
@@ -17,24 +17,24 @@ the maintainers agree. Replace the repository URL below with the public URL.
 
 ## What it does
 
-oxcrawl is a cloud-native crawl data plane. A regional Admit service accepts
-work. Fetch workers execute it under leases stored in TiKV. Payload I/O uses
-io_uring. Page bodies and artifacts can be retained in regional object storage.
-A local `oxcrawl-local` binary exposes the same fetch tools over MCP without
-an account.
+oxcrawl is an open-source crawler for one machine and for a Linux host on a
+LAN. The `oxcrawl-local` binary fetches public pages and returns Markdown over
+MCP. Runtime files stay on the local disk. The same binary is published as a
+container image and a Helm chart. A local or LAN install has no account, no
+object storage, and no control-plane database.
 
-The hosted Gateway, identity, quotas, and billing stay outside this repository.
+A hosted API, identity, quotas, and billing stay outside this repository.
 
 ## Why it belongs in the CNCF
 
-The execution path is a regional, disposable worker fleet with a shared
-control-plane store, explicit leases, and no local disk as distributed task
-truth. That is the same shape as other cloud-native data planes: Kubernetes
-hosts the workers, TiKV holds the leases, and object storage holds the bytes.
+The public install is a single process with a local filesystem and an optional
+Kubernetes chart for a LAN listener. The project is Apache-2.0, developed in
+public, and aimed at sandbox once the repository and the `0.0.1` release are
+available to other contributors.
 
 ## Adopters
 
-The project operates oxcrawl.com. See [ADOPTERS.md](../../ADOPTERS.md).
+No external production adopters are listed yet. See [ADOPTERS.md](../../ADOPTERS.md).
 
 ## Status
 

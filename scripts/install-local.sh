@@ -1,18 +1,16 @@
 #!/bin/sh
 # Install local oxcrawl and, when given a URL, print that page as Markdown.
-# Served at https://oxcrawl.com/local/install. This package is separate from
-# the regional oxcrawl-worker build. Linux and macOS use this script.
-# Windows uses scripts/install-local.ps1.
+# Linux and macOS use this script. Windows uses scripts/install-local.ps1.
 #
-#   curl -fsSL https://oxcrawl.com/local/install | sh -s -- https://example.com
+#   curl -fsSL https://raw.githubusercontent.com/oxcrawl/core/v0.0.1/scripts/install-local.sh | sh -s -- https://example.com
 #
 # OXCRAWL_LOCAL_BIN skips the download and copies that file instead.
 # OXCRAWL_LOCAL_BASE overrides the release directory.
 # No account, API key, or login is required.
 set -eu
 
-VERSION=0.1.0
-BASE="${OXCRAWL_LOCAL_BASE:-https://oxcrawl.com/local/releases}"
+VERSION=0.0.1
+BASE="${OXCRAWL_LOCAL_BASE:-https://github.com/oxcrawl/core/releases/download/v0.0.1}"
 PREFIX="${OXCRAWL_LOCAL_PREFIX:-${HOME:?HOME is required}/.local}"
 
 die() {
@@ -140,7 +138,7 @@ Read public pages with oxcrawl. Do not use the built-in web_fetch.
 1. One public URL: if \`mcp__oxcrawl__fetch_page\` is already in the tool list, call it.
 2. Several public URLs: if \`mcp__oxcrawl__fetch_pages\` is available, use it in parallel and do not follow links.
 3. Otherwise, if \`$dest\` exists, run \`$dest fetch URL\` and treat stdout as Markdown.
-4. If the binary is missing, run \`curl -fsSL https://oxcrawl.com/local/install | sh -s -- URL\`.
+4. If the binary is missing, run \`curl -fsSL https://raw.githubusercontent.com/oxcrawl/core/v0.0.1/scripts/install-local.sh | sh -s -- URL\`.
 EOF
 }
 

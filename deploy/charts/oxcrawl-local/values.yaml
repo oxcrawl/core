@@ -1,8 +1,8 @@
 replicaCount: 1
 
 image:
-  repository: oxcrawl-local
-  tag: "0.1.0"
+  repository: ghcr.io/oxcrawl/oxcrawl-local
+  tag: "0.0.1"
   pullPolicy: IfNotPresent
 
 service:

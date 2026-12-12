@@ -1,0 +1,174 @@
+name: Release oxcrawl-local
+
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+"
+
+permissions:
+  contents: write
+  packages: write
+
+concurrency:
+  group: release-oxcrawl-local-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  linux:
+    name: Linux x86_64 and image
+    runs-on: [self-hosted, linux, x64, core-linux-x64]
+    timeout-minutes: 90
+    env:
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      RUSTFLAGS: -C link-arg=-fuse-ld=mold
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Use the local toolchain and caches
+        run: |
+          set -euo pipefail
+          bash scripts/check-core-runner.sh
+          command -v gcc >/dev/null
+          command -v cmake >/dev/null
+          command -v ccache >/dev/null
+          command -v mold >/dev/null
+          if ! command -v sccache >/dev/null 2>&1; then
+            sccache_bin="$(find "$RUNNER_TOOL_CACHE/sccache" -type f -name sccache -perm -111 | head -1)"
+            test -n "$sccache_bin"
+            echo "$(dirname "$sccache_bin")" >> "$GITHUB_PATH"
+          fi
+          echo "CARGO_HOME=${HOME}/.cargo" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_DIR=${RUNNER_TOOL_CACHE}/ci-cache/cargo-target" >> "$GITHUB_ENV"
+          echo "SCCACHE_DIR=${RUNNER_TOOL_CACHE}/ci-cache/sccache" >> "$GITHUB_ENV"
+          echo "SCCACHE_CACHE_SIZE=10G" >> "$GITHUB_ENV"
+          echo "CCACHE_DIR=${RUNNER_TOOL_CACHE}/ci-cache/ccache" >> "$GITHUB_ENV"
+          echo "CCACHE_MAXSIZE=500M" >> "$GITHUB_ENV"
+          echo "CCACHE_COMPRESS=true" >> "$GITHUB_ENV"
+          echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
+          echo "CC=ccache gcc" >> "$GITHUB_ENV"
+          echo "CXX=ccache g++" >> "$GITHUB_ENV"
+          echo "CMAKE_C_COMPILER_LAUNCHER=ccache" >> "$GITHUB_ENV"
+          echo "CMAKE_CXX_COMPILER_LAUNCHER=ccache" >> "$GITHUB_ENV"
+      - name: Package the Linux archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          bash scripts/package-oxcrawl-local.sh "$version"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: archives-linux
+          path: |
+            dist/*.tar.gz
+            dist/*.sha256
+          if-no-files-found: error
+      - name: Publish the container image
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          image="ghcr.io/oxcrawl/oxcrawl-local:${version}"
+          if command -v docker >/dev/null 2>&1; then
+            builder=docker
+          elif command -v podman >/dev/null 2>&1; then
+            builder=podman
+          else
+            echo "docker or podman is required" >&2
+            exit 1
+          fi
+          printf '%s' "$GITHUB_TOKEN" | "$builder" login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          DOCKER_BUILDKIT=1 "$builder" build -f Dockerfile.local -t "$image" .
+          "$builder" push "$image"
+
+  macos:
+    name: macOS
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          rustup show
+      - name: Package the macOS archives
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          bash scripts/package-oxcrawl-local.sh "$version" aarch64-apple-darwin
+          bash scripts/package-oxcrawl-local.sh "$version" x86_64-apple-darwin
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: archives-macos
+          path: |
+            dist/*.tar.gz
+            dist/*.sha256
+          if-no-files-found: error
+
+  windows:
+    name: Windows ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2025
+          - runner: windows-11-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+          cygpath -w "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          rustup show
+      - name: Package the Windows archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          bash scripts/package-oxcrawl-local.sh "$version"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: archives-${{ matrix.runner }}
+          path: |
+            dist/*.tar.gz
+            dist/*.sha256
+          if-no-files-found: error
+
+  release:
+    name: GitHub Release
+    needs: [linux, macos, windows]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          mkdir -p release-files
+          find dist -type f \( -name '*.tar.gz' -o -name '*.sha256' \) -exec cp {} release-files/ \;
+          find release-files -type f -print
+          test -n "$(find release-files -name '*.tar.gz' -print -quit)"
+          gh release create "$GITHUB_REF_NAME" release-files/* \
+            --title "oxcrawl-local ${version}" \
+            --notes "Local and LAN binaries for oxcrawl-local ${version}. The Linux image is ghcr.io/oxcrawl/oxcrawl-local:${version}."
