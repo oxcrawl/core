@@ -2,7 +2,7 @@
 
 Open-source crawler for one machine or a Linux host on the LAN. `oxcrawl-local` fetches public pages and returns Markdown. It does not need an account, an API key, TiKV, or object storage. Runtime files stay on the local disk.
 
-Source and releases are published from [github.com/oxcrawl/core](https://github.com/oxcrawl/core). The hosted site at oxcrawl.com is a separate product and is not these docs.
+Documentation is published at [oxcrawl.github.io](https://oxcrawl.github.io/). Source and releases are published from [github.com/oxcrawl/core](https://github.com/oxcrawl/core). The hosted site at oxcrawl.com is a separate product and is not these docs.
 
 ## Install
 
