@@ -1,0 +1,51 @@
+# LAN oxcrawl. This image is oxcrawl-local plus Chromium.
+# It is not the regional worker image in Dockerfile.
+ARG CORE_BUILD_IMAGE=ubuntu:26.04
+FROM ${CORE_BUILD_IMAGE} AS toolchain
+WORKDIR /src
+ENV CARGO_HOME=/usr/local/cargo RUSTUP_HOME=/usr/local/rustup PATH="/usr/local/cargo/bin:${PATH}"
+RUN --mount=type=bind,source=rust-toolchain.toml,target=/tmp/core-rust-toolchain.toml \
+    --mount=type=bind,source=scripts/install-ubuntu-toolchain.sh,target=/tmp/install-ubuntu-toolchain.sh \
+    sh /tmp/install-ubuntu-toolchain.sh /tmp/core-rust-toolchain.toml
+
+FROM toolchain AS build
+ARG CARGO_BUILD_JOBS=4
+ENV CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ccache \
+    && rm -rf /var/lib/apt/lists/*
+COPY scripts/install-sccache.sh /tmp/install-sccache.sh
+RUN sh /tmp/install-sccache.sh
+ENV RUSTC_WRAPPER=sccache SCCACHE_DIR=/cache/sccache SCCACHE_CACHE_SIZE=8G \
+    CCACHE_DIR=/cache/ccache CCACHE_MAXSIZE=750M \
+    CC="ccache gcc" CXX="ccache g++" \
+    CMAKE_C_COMPILER_LAUNCHER=ccache CMAKE_CXX_COMPILER_LAUNCHER=ccache
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+COPY third_party ./third_party
+COPY scripts/io-contract.json ./scripts/io-contract.json
+RUN --mount=type=cache,id=oxcrawl-core-sccache,target=/cache/sccache,sharing=locked \
+    --mount=type=cache,id=oxcrawl-core-ccache,target=/cache/ccache,sharing=locked \
+    --mount=type=cache,id=oxcrawl-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=oxcrawl-cargo-git,target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=cache,id=oxcrawl-cargo-target,target=/src/target,sharing=locked \
+    cargo build --release --locked -p oxcrawl-local \
+    && install -D target/release/oxcrawl-local /out/oxcrawl-local \
+    && sccache --show-stats && ccache --show-stats
+
+FROM ${CORE_BUILD_IMAGE}
+RUN --mount=type=bind,source=scripts/install-ubuntu-chromium.sh,target=/tmp/install-ubuntu-chromium.sh \
+    apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl fonts-liberation \
+    && sh /tmp/install-ubuntu-chromium.sh \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=build /out/oxcrawl-local /usr/local/bin/oxcrawl-local
+COPY LICENSE THIRD_PARTY_NOTICES.md NATIVE_CRYPTO_LICENSES.txt SUPPLEMENTAL_DEPENDENCY_LICENSES.txt /usr/share/doc/oxcrawl-local/
+RUN --mount=type=bind,source=scripts/list-ubuntu-packages.sh,target=/tmp/list-ubuntu-packages.sh \
+    sh /tmp/list-ubuntu-packages.sh > /usr/share/doc/oxcrawl-local/ubuntu-packages.tsv
+ENV PATH="/usr/local/bin:${PATH}"
+EXPOSE 8765
+ENTRYPOINT ["oxcrawl-local"]
+CMD ["--listen", "0.0.0.0:8765"]
+LABEL org.opencontainers.image.source="https://github.com/oxcrawl/core" \
+      org.opencontainers.image.licenses="AGPL-3.0-only"

@@ -1,0 +1,16 @@
+# LAN oxcrawl. One MCP listener with Chromium. Not the regional worker.
+
+name: oxcrawl-local
+
+services:
+  oxcrawl-local:
+    image: oxcrawl-local:0.1.0
+    build:
+      context: ../..
+      dockerfile: Dockerfile.local
+    ports:
+      - "8765:8765"
+    environment:
+      OXCRAWL_LOCAL_TOKEN: ${OXCRAWL_LOCAL_TOKEN:?set OXCRAWL_LOCAL_TOKEN}
+    shm_size: 1gb
+    mem_limit: 3g

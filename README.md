@@ -41,8 +41,10 @@ Linux. `oxcrawl-local status` reports `io: io_uring` or `io: polling`. The
 regional worker still requires io_uring and does not use this fallback.
 `fetch_mode=browser` needs the io_uring crawler and Chromium. macOS and Windows
 use the portable fetcher in `oxcrawl-local`: HTTP GET and HTML to Markdown
-through `oxcrawl-html`. Local fetch on the polling and portable paths does not
-request robots.txt. The regional worker still enforces robots.txt.
+through `oxcrawl-html`. Local and LAN fetches do not check robots.txt, do not
+apply a per-host rate, and are not signed. The regional worker still enforces
+robots.txt. A Linux LAN host runs the same image with `docker run`, Docker
+Compose, or Helm. See [LAN deployment](docs/lan.md).
 
 ```bash
 curl -fsSL https://oxcrawl.com/local/install | sh -s -- https://example.com

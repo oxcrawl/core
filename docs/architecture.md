@@ -1,10 +1,14 @@
 # Core Architecture
 
-Two products share the crawler and stay independent.
+Personal use, LAN use, and the cloud API stay independent. The name Gateway means only the cloud API.
 
-Local fetch is `oxcrawl-local`. On Linux, `fetch` talks to a resident crawler: the first command starts it, and later commands reuse it. The crawler calls `Crawler::arun` and returns Markdown. MCP keeps the crawler in the MCP process. That path has no tenant, no ledger, and no queue. It does not open TiKV, S3, Admit, or Fetch. Linux runs the crawl on compio with io_uring. macOS and Windows use the portable fetcher in the same binary.
+Personal use is `oxcrawl-local` on one machine: stdio MCP, or `--listen` on a loopback address. The process fetches pages itself. It has no tenant, no ledger, and no queue. It does not open TiKV, S3, Admit, or Fetch.
 
-The cloud API stays on the Gateway. A caller sends `POST /api/v1/pages` with a bearer key and does not run TiKV. The regional topology below is the execution path behind that API. Release records and probes confirm which of those components are active in production.
+LAN use is the same binary. `--listen` on a non-loopback address requires `--token` or `OXCRAWL_LOCAL_TOKEN`. That value is a shared secret for the process, not an account. AI tools call MCP `fetch_page` and `fetch_pages` on `/mcp`. The Linux image `Dockerfile.local` installs Chromium so `fetch_mode=browser` works on a LAN host. Start it with `docker run`, [deploy/local/compose.yaml](../deploy/local/compose.yaml), or the Helm chart at `deploy/charts/oxcrawl-local/`. See [LAN deployment](lan.md). That deployment does not run Pingora, a user system, TiKV, Admit, or the public Gateway.
+
+On Unix, `fetch` talks to a resident process: the first command starts it, and later commands reuse it over a compio Unix socket. Windows fetches in the calling process. MCP keeps the fetcher in the MCP process. Sockets run on compio: io_uring on Linux when the kernel allows it, otherwise compio's polling driver, kqueue on macOS, and IOCP on Windows. The regional worker stays on fetch-uring. Personal and LAN fetches do not sign requests, do not apply a per-host rate, and do not fetch robots.txt.
+
+The cloud API stays on the Gateway, in its own repository. A caller sends `POST /api/v1/pages` with a bearer key and does not run TiKV. Pingora, tenants, quotas, and billing stay in that repository. This repository does not add a container or Helm chart for the Gateway. The regional topology below is the execution path behind that API. Release records and probes confirm which of those components are active in production. A cloud agent is outside this process.
 
 See [Local fetch](../README.md#local-fetch) and [Cloud execution](../README.md#cloud-execution).
 
@@ -16,7 +20,7 @@ See [Local fetch](../README.md#local-fetch) and [Cloud execution](../README.md#c
 | HTTP / Browser Fetch | Claim partitions, renew leases, fetch pages, and process content | Public authentication and quota settlement |
 | Regional TiKV | Store tasks, partitions, leases, events, and result metadata | User account ledger |
 | Object storage | Store page bodies, artifacts, and archives according to policy | Task scheduling |
-| Gateway (separate repository) | Serve the public API, authenticate tenants, enforce quotas, and handle billing | Fetching sites directly |
+| Gateway (separate repository) | Serve the public API, authenticate tenants, enforce quotas, and handle billing. Pingora and the user system stay here | Fetching sites directly, and LAN `oxcrawl-local` |
 
 ```mermaid
 sequenceDiagram

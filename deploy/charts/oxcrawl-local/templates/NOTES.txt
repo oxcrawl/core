@@ -1,0 +1,3 @@
+MCP is served at http://{{ include "oxcrawl-local.fullname" . }}:{{ .Values.service.port }}/mcp
+Send the shared secret as Authorization: Bearer or x-oxcrawl-local-token.
+The secret is not an account. This chart does not install Pingora, TiKV, or a user system.
