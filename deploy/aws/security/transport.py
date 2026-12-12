@@ -106,8 +106,9 @@ def main():
     for role_name,secret_arn in [(source_role,materials["source"]["ARN"]),("oxcrawl-signing-instance",materials["signer"]["ARN"])]:
         aws("iam","put-role-policy","--role-name",role_name,"--policy-name","SigningTransportReadV1","--policy-document",json.dumps(render.document([{"Effect":"Allow","Action":"secretsmanager:GetSecretValue","Resource":secret_arn}])))
     sg=load("signer-sg.json")["GroupId"]
-    save("source-sg-before.json",aws("ec2","describe-security-groups","--group-ids","sg-0123456789abcdef0"))
-    save("source-tls-ingress.json",aws("ec2","authorize-security-group-ingress",payload={"GroupId":"sg-0123456789abcdef0","IpPermissions":[{"IpProtocol":"tcp","FromPort":9444,"ToPort":9445,"UserIdGroupPairs":[{"GroupId":sg,"Description":"Approved signing host mTLS data tunnels only"}]}]}))
+    capacity=render.config.capacity_security_group
+    save("source-sg-before.json",aws("ec2","describe-security-groups","--group-ids",capacity))
+    save("source-tls-ingress.json",aws("ec2","authorize-security-group-ingress",payload={"GroupId":capacity,"IpPermissions":[{"IpProtocol":"tcp","FromPort":9444,"ToPort":9445,"UserIdGroupPairs":[{"GroupId":sg,"Description":"Approved signing host mTLS data tunnels only"}]}]}))
     source,signer=configs(signer_ip)
     save("transport-config-public.json",{"source":source,"signer":signer})
     source_command=ssm_start(SOURCE_INSTANCE,install_script(materials["source"]["ARN"],source),"install-source-transport")

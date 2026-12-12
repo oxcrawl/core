@@ -44,15 +44,15 @@ def main():
         aws("logs","create-log-group","--log-group-name",group)
         aws("logs","put-retention-policy","--log-group-name",group,"--retention-in-days","90")
     save("signing-cluster.json",aws("ecs","create-cluster","--cluster-name","oxcrawl-signing"))
-    sg=aws("ec2","create-security-group",payload={"GroupName":"oxcrawl-signing-isolated","Description":"Dedicated signing host: private TLS only","VpcId":"vpc-0123456789abcdef0"})["GroupId"]
+    sg=aws("ec2","create-security-group",payload={"GroupName":"oxcrawl-signing-isolated","Description":"Dedicated signing host: private TLS only","VpcId":render.config.vpc_id})["GroupId"]
     save("signer-sg.json",{"GroupId":sg})
-    aws("ec2","authorize-security-group-ingress",payload={"GroupId":sg,"IpPermissions":[{"IpProtocol":"tcp","FromPort":443,"ToPort":443,"UserIdGroupPairs":[{"GroupId":"sg-0123456789abcdef0","Description":"Existing crawl capacity only"}]}]})
+    aws("ec2","authorize-security-group-ingress",payload={"GroupId":sg,"IpPermissions":[{"IpProtocol":"tcp","FromPort":443,"ToPort":443,"UserIdGroupPairs":[{"GroupId":render.config.capacity_security_group,"Description":"Existing crawl capacity only"}]}]})
     # Replace broad default egress with HTTPS plus the two mTLS data endpoints.
     aws("ec2","revoke-security-group-egress",payload={"GroupId":sg,"IpPermissions":[{"IpProtocol":"-1","IpRanges":[{"CidrIp":"0.0.0.0/0"}]}]})
     aws("ec2","authorize-security-group-egress",payload={"GroupId":sg,"IpPermissions":[
         {"IpProtocol":"tcp","FromPort":443,"ToPort":443,"IpRanges":[{"CidrIp":"0.0.0.0/0","Description":"AWS TLS endpoints and package bootstrap"}]},
         {"IpProtocol":"tcp","FromPort":80,"ToPort":80,"IpRanges":[{"CidrIp":"0.0.0.0/0","Description":"Initial signed Ubuntu repository bootstrap; remove after setup"}]},
-        {"IpProtocol":"tcp","FromPort":9444,"ToPort":9445,"IpRanges":[{"CidrIp":"192.0.2.1/32","Description":"Mutually authenticated PD and TiKV tunnels"}]},
+        {"IpProtocol":"tcp","FromPort":9444,"ToPort":9445,"IpRanges":[{"CidrIp":render.config.data_tunnel_cidr,"Description":"Mutually authenticated PD and TiKV tunnels"}]},
     ]})
     profile=json.loads((ROOT.parent/"20261114T053919Z/local-ring-seccomp.json").read_text())
     compressed=base64.b64encode(zlib.compress(json.dumps(profile).encode())).decode()

@@ -118,7 +118,7 @@ and encrypted signer-root snapshot `snap-005a8e3c8401341f3` completed before liv
 configuration enforcement. This is a configuration rollout, not a data migration.
 
 Private, checksummed deployment evidence and rollback configuration references:
-`/home/operator/.local/state/core-mtls/approved-20261114`. The completion record binds
+the private operator journal `core-mtls/approved-20261114`. The completion record binds
 service/task revisions, immutable image digests, source/binary hashes, actual
 probe results, restored admission configuration and final network comparisons.
 
@@ -127,10 +127,10 @@ probe results, restored admission configuration and final network comparisons.
 Status: approved deployment on 2026-11-14, using the dedicated-host TLS variant.
 The operator journal, configuration backups, four initial completed crash-consistent EBS
 snapshots plus four completed snapshots of stopped EBS volumes and captured verification results are private at
-`/home/operator/.local/state/core-security/approved-20261114` (0700/0600).
+the private operator journal `core-security/approved-20261114` (0700/0600).
 This is preventive hardening; the existing KMS key and public identity are retained.
 
-The deployed topology uses signer instance `i-0fedcba9876543210`
+The deployed topology uses the signer instance recorded as `OXCRAWL_SIGNER_INSTANCE`
 (`c7i-flex.large`, Tokyo), ECS cluster `oxcrawl-signing`, signer task `:3`,
 worker `:11` and browser `:10`. Gateway `:6`, web `:8` and data `:1` retain their
 captured definitions. The signer uses fixed AWS egress `192.0.2.11`; crawl egress
@@ -144,14 +144,14 @@ not idempotent infrastructure reconcilers; do not rerun them on existing resourc
 
 ## Verified baseline, 2026-11-14 Asia/Singapore
 
-Read-only capture: `/home/operator/.local/state/core-security/20261114T053919Z`, directory
+Read-only capture: the private operator journal `core-security/20261114T053919Z`, directory
 mode 0700 and files 0600, with a SHA-256 manifest. It contains configuration and
 secret references, never private signing material or retrieved secret values.
 This is a configuration backup, not a recoverable database snapshot.
 
-- Account `123456789012`, Tokyo cluster `oxcrawl`; worker `:9`, browser `:8`,
+- The account in `deploy/aws/production.local.env`, Tokyo cluster `oxcrawl`; worker `:9`, browser `:8`,
   gateway `:6`, web `:8`, data `:1`; ECS Exec is disabled on these services.
-- Actual key `01234567-0123-0123-0123-0123456789ab` is an enabled, AWS-generated,
+- The KMS key id in that file is an enabled, AWS-generated,
   single-region `ECC_NIST_EDWARDS25519` `SIGN_VERIFY` KMS key, with no grants.
   Its private material is not exported. The captured baseline key policy delegated through
   the account principal; the shared worker/browser task role has narrowly scoped
@@ -336,7 +336,7 @@ fixed egress IP, regardless of other IAM grants. The shared crawler role has no
 Sign permission; the record bucket allows broker-only create operations. Ordinary
 CI is denied access to signer PassRole/service/SSM administration. CloudTrail is
 retained in a separate encrypted/versioned bucket with validation enabled and
-CloudWatch logs/alarms. SNS targets the user-supplied `security@example.com`; email
+CloudWatch logs/alarms. SNS targets the address in `OXCRAWL_SECURITY_EMAIL`; email
 subscription delivery requires the recipient to confirm the SNS email. Check
 actual subscription state rather than assuming delivery is active.
 
@@ -427,7 +427,7 @@ and [CloudTrail recording of KMS calls](https://docs.aws.amazon.com/kms/latest/d
 
 ## Signer right-sizing (2026-11-14)
 
-The approved cost adjustment changes signer instance `i-0fedcba9876543210`
+The approved cost adjustment changes the signer instance named by `OXCRAWL_SIGNER_INSTANCE`
 from `c7i-flex.large` to `t3.small` (2 vCPU, 2 GiB). Signer task revision
 `oxcrawl-request-signer:4` changes only its container memory reservation/hard
 limit from 2048 to 1024 MiB; its immutable image, roles, environment, secrets,
@@ -451,7 +451,7 @@ The production listener rejected missing, unrelated-CA and wrong-identity client
 certificates. Nine owned signer/KMS ring threads showed io_uring entry calls
 and no non-ring payload calls in the bounded syscall fixture; third-party I/O
 remains excluded. The private operator journal
-is `/home/operator/.local/state/core-signer-resize/approved-20261114`; its completion
+is the private operator journal `core-signer-resize/approved-20261114`; its completion
 record and signed-crawl receipts determine whether admission was restored.
 These bounded checks do not establish peak-load or 128-replica capacity.
 

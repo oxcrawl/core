@@ -48,7 +48,7 @@ class SecurityRenderTests(unittest.TestCase):
             self.values[n+"-task"]={"taskDefinition":{"taskDefinitionArn":n+":8"}}
         self.save()
         self.params={"endpoint":"https://signer.example.com/v1/sign", "token_secret_arn":f"arn:aws:secretsmanager:{render.REGION}:{render.ACCOUNT}:secret:signer-fixture-abcdef",
-            "signer_instance_id":"i-0123456789abcdef0", "pd_endpoints":"private-fixture:2379",
+            "signer_instance_id":"i-0fedcba9876543210", "pd_endpoints":"private-fixture:2379",
             "worker_image":f"{render.ACCOUNT}.dkr.ecr.{render.REGION}.amazonaws.com/oxcrawl@sha256:"+"a"*64,
             "browser_image":f"{render.ACCOUNT}.dkr.ecr.{render.REGION}.amazonaws.com/oxcrawl-browser@sha256:"+"b"*64}
 
@@ -120,7 +120,7 @@ class SecurityRenderTests(unittest.TestCase):
         self.assertNotIn(b'\\n',result)
 
     def test_rejects_shared_hosts_tokens_aliases_and_unpinned_images(self):
-        for key,value in [("signer_instance_id","i-0123456789abcdef0"),("worker_image","image:latest"),
+        for key,value in [("signer_instance_id",render.SOURCE_INSTANCE),("worker_image","image:latest"),
                           ("endpoint","http://signer.example.com/v1/sign"),("endpoint","https://signer.example.com/sign?token=x"),
                           ("token_secret_arn","plaintext-secret"),("token","should-not-be-here")]:
             params={**self.params,key:value}

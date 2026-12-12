@@ -1,0 +1,24 @@
+name: Bug
+description: A defect in the crawler, worker, or local tool
+title: "[bug] "
+labels: []
+body:
+  - type: textarea
+    id: behavior
+    attributes:
+      label: What happened
+      description: What you ran, what you expected, and what you observed.
+    validations:
+      required: true
+  - type: textarea
+    id: version
+    attributes:
+      label: Version and platform
+      description: Commit, OS, and whether this was oxcrawl-local or a regional worker.
+    validations:
+      required: true
+  - type: markdown
+    attributes:
+      value: |
+        Do not include credentials, tokens, or unpublished vulnerability details.
+        Security reports belong in private vulnerability reporting. See SECURITY.md.

@@ -15,8 +15,14 @@ import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from production import config
+
 ROOT = Path('/var/lib/oxcrawl-web')
-IMAGE_PATTERN = r'123456789012[.]dkr[.]ecr[.]ap-northeast-1[.]amazonaws[.]com/oxcrawl-web@sha256:[a-f0-9]{64}'
+IMAGE_PREFIX = f"{config.registry}/oxcrawl-web@sha256:"
+IMAGE_PATTERN = re.escape(config.registry) + r"/oxcrawl-web@sha256:[a-f0-9]{64}"
 MAX_BYTES = 64 * 1024 * 1024
 MAX_TAR_BYTES = MAX_BYTES + 4096 * 1024 + 10240
 BUNDLE_CONFIG = Path('/etc/oxcrawl/web-static-bucket')

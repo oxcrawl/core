@@ -1,0 +1,35 @@
+name: DCO
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  dco:
+    name: Signed-off-by
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha }}
+      - name: Require a Developer Certificate of Origin trailer
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          [[ $BASE =~ ^[0-9a-f]{40}$ && $HEAD =~ ^[0-9a-f]{40}$ ]]
+          git cat-file -e "$BASE^{commit}" 2>/dev/null || git fetch --no-tags origin "$BASE"
+          missing=0
+          while IFS= read -r commit; do
+            message=$(git log -1 --format=%B "$commit")
+            if ! grep -q '^Signed-off-by: [^<[:space:]][^<]* <[^<>@ ]\+@[^<>@ ]\+>$' <<< "$message"; then
+              printf 'Commit %s is missing a Signed-off-by trailer. Use git commit -s.\n' "$commit" >&2
+              missing=1
+            fi
+          done < <(git rev-list --no-merges "$BASE..$HEAD")
+          exit "$missing"

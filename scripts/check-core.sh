@@ -16,6 +16,10 @@ elif (( $# != 0 )); then
   exit 2
 fi
 
+printf '\nChecking published identifiers\n'
+python3 scripts/test-public-identifiers.py
+python3 scripts/check-public-identifiers.py
+
 printf '\nChecking container build toolchains\n'
 rust_channel=$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)"[[:space:]]*(#.*)?$/\1/p' rust-toolchain.toml)
 if [[ ! $rust_channel =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then

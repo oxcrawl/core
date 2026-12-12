@@ -8,11 +8,16 @@ import json
 import os
 from pathlib import Path
 import re
+import sys
 from urllib.parse import urlsplit
 
-ACCOUNT = "123456789012"
-REGION = "ap-northeast-1"
-KEY = f"arn:aws:kms:{REGION}:{ACCOUNT}:key/01234567-0123-0123-0123-0123456789ab"
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from production import config
+
+ACCOUNT = config.account
+REGION = config.region
+KEY = config.kms_key_arn
+SOURCE_INSTANCE = config.source_instance
 WORKER = f"arn:aws:iam::{ACCOUNT}:role/oxcrawl-worker-regional-s3"
 SIGNER = f"arn:aws:iam::{ACCOUNT}:role/oxcrawl-request-signer"
 EXECUTION = f"arn:aws:iam::{ACCOUNT}:role/oxcrawl-request-signer-execution"
@@ -197,7 +202,7 @@ def render(capture, parameters):
     if not re.fullmatch(rf"arn:aws:secretsmanager:{REGION}:{ACCOUNT}:secret:[A-Za-z0-9/_+=.@-]+", secret):
         raise ValueError("token must be an exact regional Secrets Manager reference")
     instance = params["signer_instance_id"]
-    if not re.fullmatch(r"i-[0-9a-f]{17}", instance) or instance == "i-0123456789abcdef0":
+    if not re.fullmatch(r"i-[0-9a-f]{17}", instance) or instance == SOURCE_INSTANCE:
         raise ValueError("signer must use a different dedicated EC2 host")
     metadata = load("key")["KeyMetadata"]
     if any(metadata.get(k) != v for k,v in {"Arn":KEY, "Origin":"AWS_KMS", "KeySpec":"ECC_NIST_EDWARDS25519", "KeyUsage":"SIGN_VERIFY", "KeyState":"Enabled", "MultiRegion":False}.items()):

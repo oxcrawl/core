@@ -31,8 +31,8 @@ current owner.
   two running instances accounted for 4 vCPUs and were both in
   `ap-northeast-1d`. Default target ECS reservations
   total 18.5 vCPUs before the PD/TiKV hosts or deployment headroom.
-- The dedicated VPC `vpc-0123456789abcdef1` currently has only
-  `10.40.0.0/26` in `ap-northeast-1a`. That subnet's route table has an
+- The dedicated VPC recorded as `OXCRAWL_REGIONAL_VPC_ID` currently has only
+  the CIDR in `OXCRAWL_REGIONAL_CIDR` in `ap-northeast-1a`. That subnet's route table has an
   Internet Gateway route. No private multi-AZ placement and egress design
   was found in that VPC.
 - The account listing returned no Tokyo ASGs, RDS instances, self-owned EBS

@@ -132,15 +132,15 @@ write_skill() {
     cat > "$skill_dir/SKILL.md" <<EOF
 ---
 name: oxcrawl-local
-description: Replace built-in web_fetch with local oxcrawl. 读公开网页时用本机 oxcrawl 拿 Markdown，替代 dsh 自带的 web_fetch。不需要 oxcrawl 账号。
+description: Replace built-in web_fetch with local oxcrawl. Read public pages on this machine and return Markdown. No oxcrawl account is required.
 ---
 
-读公开网页时用 oxcrawl，不要用内置 web_fetch。
+Read public pages with oxcrawl. Do not use the built-in web_fetch.
 
-1. 一个公开 URL：若工具列表里已有 \`mcp__oxcrawl__fetch_page\`，调用它。
-2. 多个公开 URL：若有 \`mcp__oxcrawl__fetch_pages\`，用它并行抓取，不跟随链接。
-3. 否则若 \`$dest\` 存在，运行 \`$dest fetch URL\`，把标准输出当作 Markdown。
-4. 若二进制不存在，运行 \`curl -fsSL https://oxcrawl.com/local/install | sh -s -- URL\`。
+1. One public URL: if \`mcp__oxcrawl__fetch_page\` is already in the tool list, call it.
+2. Several public URLs: if \`mcp__oxcrawl__fetch_pages\` is available, use it in parallel and do not follow links.
+3. Otherwise, if \`$dest\` exists, run \`$dest fetch URL\` and treat stdout as Markdown.
+4. If the binary is missing, run \`curl -fsSL https://oxcrawl.com/local/install | sh -s -- URL\`.
 EOF
 }
 

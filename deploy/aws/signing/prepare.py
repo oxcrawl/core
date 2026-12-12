@@ -6,9 +6,13 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 
-REGION = "ap-northeast-1"
-ACCOUNT = "123456789012"
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from production import config
+
+REGION = config.region
+ACCOUNT = config.account
 CLUSTER = "oxcrawl"
 SERVICES = ["oxcrawl-worker", "oxcrawl-browser", "oxcrawl-gateway", "oxcrawl-web", "oxcrawl-data"]
 
@@ -47,9 +51,9 @@ def capture(directory):
         manifest["services"].append({"name": service["serviceName"], "task": service["taskDefinition"], "desired": service["desiredCount"], "running": service["runningCount"], "images": {c["name"]: c["image"] for c in task["taskDefinition"]["containerDefinitions"]}})
     save("worker-role-before.json", aws("iam", "get-role", "--role-name", "oxcrawl-worker-regional-s3"))
     save("worker-policy-before.json", aws("iam", "get-role-policy", "--role-name", "oxcrawl-worker-regional-s3", "--policy-name", "RegionalResultObjects"))
-    save("bucket-versioning-before.json", aws("s3api", "get-bucket-versioning", "--bucket", "oxcrawl-ap-northeast-1-123456789012"))
-    save("instance-before.json", aws("ec2", "describe-instances", "--instance-ids", "i-0123456789abcdef0"))
-    save("snapshots-before.json", aws("ec2", "describe-snapshots", "--owner-ids", ACCOUNT, "--filters", "Name=volume-id,Values=vol-0123456789abcdef0,vol-0123456789abcdef1,vol-0123456789abcdef2,vol-0123456789abcdef3"))
+    save("bucket-versioning-before.json", aws("s3api", "get-bucket-versioning", "--bucket", config.results_bucket))
+    save("instance-before.json", aws("ec2", "describe-instances", "--instance-ids", config.source_instance))
+    save("snapshots-before.json", aws("ec2", "describe-snapshots", "--owner-ids", ACCOUNT, "--filters", "Name=volume-id,Values=" + ",".join(config.snapshot_volumes)))
     path = directory / "manifest.json"
     descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(descriptor, "w") as output:

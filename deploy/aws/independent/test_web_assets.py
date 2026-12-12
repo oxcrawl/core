@@ -10,7 +10,7 @@ from unittest.mock import patch
 import publish_web_assets as web
 from configure_static_routes import update
 
-IMAGE = '123456789012.dkr.ecr.ap-northeast-1.amazonaws.com/oxcrawl-web@sha256:'
+IMAGE = web.IMAGE_PREFIX
 KEY = 'f' * 64
 
 class StaticPublicationTest(unittest.TestCase):

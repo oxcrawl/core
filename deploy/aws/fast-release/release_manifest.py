@@ -2,12 +2,17 @@
 import hashlib
 import json
 import re
+import sys
+from pathlib import Path
 
-REGISTRY = '123456789012.dkr.ecr.ap-northeast-1.amazonaws.com'
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from production import config
+
+REGISTRY = config.registry
 DIGEST = re.compile(r'[0-9a-f]{64}')
 SHA = re.compile(r'[0-9a-f]{40}')
 S3_VERSION = re.compile(r'[A-Za-z0-9._+/-]{1,256}')
-NATIVE_BUCKET = 'oxcrawl-native-release-123456789012-tokyo'
+NATIVE_BUCKET = config.native_bucket
 NATIVE_PREFIX = {'signer': 'core', 'browser': 'core', 'worker': 'core',
                  'admit': 'core', 'gateway': 'gateway', 'edge': 'pingora'}
 # This order is also the activation order. Independent starts happen in parallel.

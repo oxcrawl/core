@@ -5,8 +5,12 @@ import argparse
 import json
 import re
 import sys
+from pathlib import Path
 
-REGISTRY = r"123456789012\.dkr\.ecr\.ap-northeast-1\.amazonaws\.com/"
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "aws"))
+from production import config
+
+REGISTRY = re.escape(config.registry + "/")
 DESCRIBE_ONLY = {
     "taskDefinitionArn", "revision", "status", "requiresAttributes",
     "compatibilities", "registeredAt", "registeredBy", "deregisteredAt",

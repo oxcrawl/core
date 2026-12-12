@@ -290,22 +290,36 @@ path. [Ubuntu `dpkg-query` fields](https://manpages.ubuntu.com/manpages/resolute
 
 ## Preparing a public repository
 
-Prepare a reviewable source tree from one committed revision with the public
-GitHub workflows. Give the command a directory that does not yet exist.
+The public tree is this repository, including `deploy/aws` and the existing
+history, after the checks below pass. `scripts/export-public-source.sh` still
+builds an optional source snapshot. It is not the publication path.
+
+Before the first public push:
+
+- Run `python3 scripts/check-public-identifiers.py`. Committed files keep the
+  example account and resource ids from `deploy/aws/production.example.env`.
+  Live values stay in the gitignored `deploy/aws/production.local.env`.
+- Rewriting history is required before that push. The current history still
+  contains the live identifiers. Build a replacement list from
+  `production.local.env` on the operator machine, keep that list untracked,
+  and rewrite only after the maintainers agree. Do not force-push the private
+  remote as part of ordinary review.
+- Scan the tree and the history selected for publication with
+  `gitleaks dir --redact=100`. Review each match in context.
+- Confirm `LICENSE`, `NOTICE`, and `THIRD_PARTY_NOTICES.md`.
+- On GitHub, enable private vulnerability reporting, secret scanning, and
+  push protection. Require pull requests and the project checks on `main`.
+  Restrict self-hosted runners to workflows from this repository. Set
+  `OXCRAWL_AWS_ACCOUNT`, `OXCRAWL_AWS_REGION`, and `OXCRAWL_PUBLISH_INSTANCE`
+  as repository variables before running a publish workflow.
+  [GitHub private vulnerability reporting](https://docs.github.com/en/code-security/how-tos/report-and-fix-vulnerabilities/configure-vulnerability-reporting/configure-for-a-repository)
+
+The optional snapshot records its origin in `SOURCE_REVISION`. Give the
+command a directory that does not yet exist.
 
 ```bash
 bash scripts/export-public-source.sh "$(git rev-parse HEAD)" ../core-public-preview
 ```
-
-The snapshot records its origin in `SOURCE_REVISION` and contains the source,
-contributor checks, and protocol documentation. Review it before initializing
-a new Git repository. The command leaves the private repository and Git
-history in place. The source snapshot references the locked Rust dependencies;
-the vendored archive is created separately for native binaries.
-
-- Confirm the project license and required third-party notices before distributing source or binaries.
-- Decide which history and deployment files to publish. Review the selected Git history and current tree for credentials and private operational details, including values embedded in workflows. Scan the exported tree with `gitleaks dir --redact=100 ../core-public-preview` and review each match in context. Scan any history selected for publication separately.
-- Verify GitHub runner access and deployment credential trust in the private release repository before enabling public contributions. Enable and test the public repository's private reporting channel before documenting it in `SECURITY.md`. [GitHub private vulnerability reporting](https://docs.github.com/en/code-security/how-tos/report-and-fix-vulnerabilities/configure-vulnerability-reporting/configure-for-a-repository)
 
 ## Rust conventions
 

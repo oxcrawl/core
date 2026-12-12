@@ -6,7 +6,8 @@ for a possible CNCF sandbox application. oxcrawl is not a CNCF project.
 ## Maintainers
 
 Maintainers are the people who can merge changes to the main branch. The live
-list is the repository's maintainer set. This file does not name individuals.
+list is the repository's maintainer set. Names, GitHub accounts, and duties are
+recorded in [MAINTAINERS.md](MAINTAINERS.md). This file does not name individuals.
 
 ## Decisions
 

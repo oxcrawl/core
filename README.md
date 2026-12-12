@@ -246,7 +246,7 @@ The dashed line marks optional same-host Unix RPC for supported single-page and 
 ## License
 
 Core’s original code is licensed under the [Apache License 2.0](LICENSE)
-(`Apache-2.0`). Third-party components retain their respective licenses. See
+(`Apache-2.0`). See [NOTICE](NOTICE). Third-party components retain their respective licenses. See
 the [notices for bundled files](THIRD_PARTY_NOTICES.md). The vendored
 `third_party/pdftotext-rs` tree keeps its own Apache-2.0 license and upstream
 notices.

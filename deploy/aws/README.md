@@ -1,5 +1,15 @@
 # AWS deployment
 
+Live account, instance, VPC, KMS, and bucket identifiers stay in the gitignored
+file `production.local.env`. Copy [`production.example.env`](production.example.env)
+and fill it in. A checkout uses that file. Release hooks installed on a host
+read `/etc/oxcrawl/production.env` instead. Copy the same assignments there
+before installing a hook from this revision.
+GitHub Actions publish workflows read `OXCRAWL_AWS_ACCOUNT`, `OXCRAWL_AWS_REGION`,
+and `OXCRAWL_PUBLISH_INSTANCE` from repository variables. Committed JSON under
+this directory is an example. The matching live documents, when you keep them,
+belong in the gitignored `local/` directory.
+
 Tokyo runs native Core services. Use **Build native Core** on `main` to build,
 publish, and stage a pinned binary on both Tokyo hosts. The workflow checks
 mandatory I/O capabilities and probes Chromium inside the live native Browser

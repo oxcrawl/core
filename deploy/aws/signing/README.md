@@ -7,7 +7,7 @@ regression gate still reports 60 owned findings; strict mode must remain failing
 
 ## Scope and baseline
 
-Account `123456789012`, region `ap-northeast-1`, cluster `oxcrawl`.
+Account, region, and cluster come from `deploy/aws/production.local.env`. The reviewed cluster name is `oxcrawl`.
 Current baseline: worker `oxcrawl-worker:7`, browser `oxcrawl-browser:7`, web
 `oxcrawl-web:7`. Gateway `:6` and data `:1` are outside the change.
 Only one EC2 host is available; host-network replacements require a brief outage.
@@ -59,7 +59,7 @@ the reviewed nginx template and public identity files.
    Automatic rotation is not assumed for asymmetric keys. Never schedule deletion
    during rollback: historic proofs require stable key identity/history.
 4. Create dedicated bucket
-   `oxcrawl-request-audit-ap-northeast-1-123456789012` with Object Lock enabled,
+   `oxcrawl-request-audit-<region>-<account>` with Object Lock enabled,
    versioning, Block Public Access, BucketOwnerEnforced ownership and explicit
    default encryption. Apply the reviewed 90-day governance retention, 91-day
    lifecycle and restrictive bucket policy. Do not alter the existing results
@@ -137,7 +137,7 @@ pending; it must not be misreported as a delivered or independently timed crawl.
 ## Prepared local evidence (2026-11-13)
 
 Private review directory:
-`/home/operator/.local/state/core-signing/2026-11-13/preflight-1`.
+the private operator journal `core-signing/2026-11-13/preflight-1`.
 `release-review.json` binds exact local-built worker/browser manifest digests,
 service baselines and nginx checksums. `release-evidence-sha256.json` hashes the
 captured configuration and validation logs. At that pre-approval checkpoint, images had not been pushed and no
@@ -193,7 +193,7 @@ was checked byte-for-byte against the KMS public key. Normal admission is restor
 (an unauthenticated POST returns the ordinary 401, not the temporary 503).
 
 Private completion record and checksummed evidence:
-`/home/operator/.local/state/core-signing/2026-11-13/approved-apply/deployment-complete.json`
+the private operator journal `core-signing/2026-11-13/approved-apply/deployment-complete.json`
 and `deployment-evidence-sha256.json`. This record supersedes the pre-approval
 local-image manifest; the registry re-encoded compressed layers, so deployed
 manifest digests differ while config digests and uncompressed filesystem layers

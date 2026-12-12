@@ -20,6 +20,9 @@ htmlcov/
 .env
 .env.*
 !.env.example
+dist/
+deploy/aws/production.local.env
+deploy/aws/local/
 
 # IDE / OS
 .idea/

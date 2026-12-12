@@ -5,12 +5,13 @@ unfixed security problem.
 
 ## Contact
 
-**Placeholder:** `MAINTAINERS: replace this line with a private security contact before public release.`
+Report a vulnerability through GitHub private vulnerability reporting on this
+repository. Until that channel is enabled, email `support@oxcrawl.com` and start
+the subject with `security:`.
 
-That placeholder is not a working address. Do not send vulnerability details to
-a public list until the maintainers have acknowledged the report. Once the
-repository enables GitHub private vulnerability reporting, that channel is also
-in scope. See [CONTRIBUTING.md](CONTRIBUTING.md).
+`support@oxcrawl.com` is the public product contact. Do not send vulnerability
+details to a public issue or list until the maintainers have acknowledged the
+report. See [CONTRIBUTING.md](CONTRIBUTING.md) and [MAINTAINERS.md](MAINTAINERS.md).
 
 ## Scope
 

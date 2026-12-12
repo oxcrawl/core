@@ -54,7 +54,7 @@ def main():
  report['completed_ebs_snapshots']=8
  trail=aws('cloudtrail','get-trail-status','--name','oxcrawl-security');assert trail['IsLogging'] and not trail.get('LatestDeliveryError');save('final-trail-status.json',trail)
  subscription=aws('sns','get-subscription-attributes','--subscription-arn',load('security-alert-subscription.json')['SubscriptionArn'])['Attributes']
- assert subscription.get('PendingConfirmation')=='false' and subscription['Endpoint']=='security@example.com'
+ assert subscription.get('PendingConfirmation')=='false' and subscription['Endpoint']==render.config.security_email
  report['email_confirmed']=True
  for n in ['worker','browser']:
   task=load('candidate-'+n+'-task.json')

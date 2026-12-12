@@ -157,7 +157,7 @@
       "secrets": [
         {
           "name": "POSTGRES_PASSWORD",
-          "valueFrom": "arn:aws:ssm:ap-northeast-1:123456789012:parameter/oxcrawl/postgres-password"
+          "valueFrom": "arn:aws:ssm:ap-northeast-1:123456789012:parameter/oxcrawl-example/postgres-password"
         }
       ],
       "logConfiguration": {
@@ -182,7 +182,7 @@
     },
     {
       "name": "admit",
-      "image": "123456789012.dkr.ecr.ap-northeast-1.amazonaws.com/oxcrawl@sha256:b5130aeb104c784cce7a494719ff90d0444bc3d536d970e9448f0a24ace294ae",
+      "image": "123456789012.dkr.ecr.ap-northeast-1.amazonaws.com/oxcrawl@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       "cpu": 0,
       "memoryReservation": 192,
       "portMappings": [],
@@ -227,7 +227,7 @@
       "secrets": [
         {
           "name": "OXCRAWL_INTERNAL_TOKEN",
-          "valueFrom": "arn:aws:ssm:ap-northeast-1:123456789012:parameter/oxcrawl/internal-token"
+          "valueFrom": "arn:aws:ssm:ap-northeast-1:123456789012:parameter/oxcrawl-example/internal-token"
         }
       ],
       "dependsOn": [
@@ -266,7 +266,7 @@
     },
     {
       "name": "fetch-0",
-      "image": "123456789012.dkr.ecr.ap-northeast-1.amazonaws.com/oxcrawl@sha256:b5130aeb104c784cce7a494719ff90d0444bc3d536d970e9448f0a24ace294ae",
+      "image": "123456789012.dkr.ecr.ap-northeast-1.amazonaws.com/oxcrawl@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       "cpu": 0,
       "memoryReservation": 192,
       "portMappings": [],
@@ -331,7 +331,7 @@
       "secrets": [
         {
           "name": "OXCRAWL_INTERNAL_TOKEN",
-          "valueFrom": "arn:aws:ssm:ap-northeast-1:123456789012:parameter/oxcrawl/internal-token"
+          "valueFrom": "arn:aws:ssm:ap-northeast-1:123456789012:parameter/oxcrawl-example/internal-token"
         }
       ],
       "dependsOn": [
@@ -383,7 +383,7 @@
     },
     {
       "name": "fetch-1",
-      "image": "123456789012.dkr.ecr.ap-northeast-1.amazonaws.com/oxcrawl@sha256:b5130aeb104c784cce7a494719ff90d0444bc3d536d970e9448f0a24ace294ae",
+      "image": "123456789012.dkr.ecr.ap-northeast-1.amazonaws.com/oxcrawl@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       "cpu": 0,
       "memoryReservation": 192,
       "portMappings": [],
@@ -448,7 +448,7 @@
       "secrets": [
         {
           "name": "OXCRAWL_INTERNAL_TOKEN",
-          "valueFrom": "arn:aws:ssm:ap-northeast-1:123456789012:parameter/oxcrawl/internal-token"
+          "valueFrom": "arn:aws:ssm:ap-northeast-1:123456789012:parameter/oxcrawl-example/internal-token"
         }
       ],
       "dependsOn": [
@@ -500,7 +500,7 @@
     },
     {
       "name": "browser",
-      "image": "123456789012.dkr.ecr.ap-northeast-1.amazonaws.com/oxcrawl-browser@sha256:9d863b046a7a3aa08125eb0103cea884f9863332fbe030c24014db45a3907919",
+      "image": "123456789012.dkr.ecr.ap-northeast-1.amazonaws.com/oxcrawl-browser@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       "cpu": 0,
       "memoryReservation": 512,
       "portMappings": [],
@@ -561,7 +561,7 @@
       "secrets": [
         {
           "name": "OXCRAWL_INTERNAL_TOKEN",
-          "valueFrom": "arn:aws:ssm:ap-northeast-1:123456789012:parameter/oxcrawl/internal-token"
+          "valueFrom": "arn:aws:ssm:ap-northeast-1:123456789012:parameter/oxcrawl-example/internal-token"
         }
       ],
       "dependsOn": [
@@ -600,7 +600,7 @@
     },
     {
       "name": "gateway",
-      "image": "123456789012.dkr.ecr.ap-northeast-1.amazonaws.com/oxcrawl-gateway@sha256:00b97554b6e2dd8c62aea4ec579e7cd5be028d48b58bebd64696b4d74a9c18a4",
+      "image": "123456789012.dkr.ecr.ap-northeast-1.amazonaws.com/oxcrawl-gateway@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       "cpu": 0,
       "memoryReservation": 64,
       "portMappings": [],
@@ -638,19 +638,19 @@
       "secrets": [
         {
           "name": "OXCRAWL_INTERNAL_TOKEN",
-          "valueFrom": "arn:aws:ssm:ap-northeast-1:123456789012:parameter/oxcrawl/internal-token"
+          "valueFrom": "arn:aws:ssm:ap-northeast-1:123456789012:parameter/oxcrawl-example/internal-token"
         },
         {
           "name": "OXCRAWL_API_TOKEN",
-          "valueFrom": "arn:aws:ssm:ap-northeast-1:123456789012:parameter/oxcrawl/api-token"
+          "valueFrom": "arn:aws:ssm:ap-northeast-1:123456789012:parameter/oxcrawl-example/api-token"
         },
         {
           "name": "OXCRAWL_DATABASE_URL",
-          "valueFrom": "arn:aws:ssm:ap-northeast-1:123456789012:parameter/oxcrawl/database-url"
+          "valueFrom": "arn:aws:ssm:ap-northeast-1:123456789012:parameter/oxcrawl-example/database-url"
         },
         {
           "name": "OXCRAWL_ADMIN_PASSWORD",
-          "valueFrom": "arn:aws:ssm:ap-northeast-1:123456789012:parameter/oxcrawl/admin-password"
+          "valueFrom": "arn:aws:ssm:ap-northeast-1:123456789012:parameter/oxcrawl-example/admin-password"
         }
       ],
       "dependsOn": [
@@ -675,7 +675,7 @@
     },
     {
       "name": "web",
-      "image": "123456789012.dkr.ecr.ap-northeast-1.amazonaws.com/oxcrawl-web@sha256:772f844906f7818bc2a0b6d638f7674e24e66f1cc4e3b7b27124cffc37b49781",
+      "image": "123456789012.dkr.ecr.ap-northeast-1.amazonaws.com/oxcrawl-web@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       "cpu": 0,
       "memoryReservation": 64,
       "portMappings": [],

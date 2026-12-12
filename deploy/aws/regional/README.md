@@ -18,7 +18,7 @@ It runs one task each for `oxcrawl-data` and `oxcrawl-redis`. The Gateway
 service has zero desired and running tasks. Tokyo's Core application
 services run as native units. See the [current deployment guide](../README.md).
 
-The 2026-11-11 inspection of `i-0123456789abcdef0` captured the previous
+The 2026-11-11 inspection of the source instance in `OXCRAWL_SOURCE_INSTANCE` captured the previous
 Amazon Linux kernel `6.18.56-125.164.amzn2023.x86_64` with
 `io_uring_disabled=0`, `CONFIG_IO_URING=y`, `CONFIG_TLS=m`, and
 `CONFIG_NET_RX_BUSY_POLL=y`. Recheck mandatory capabilities inside the
@@ -446,8 +446,8 @@ Singapore traffic.
 
 The current `oxcrawl-data:1` task binds PD and TiKV under
 `/mnt/oxcrawl`. The attached volumes tagged `oxcrawl-pd` and
-`oxcrawl-tikv` are `vol-0123456789abcdef1` and `vol-0123456789abcdef2`,
-respectively, as of 2026-11-19. Recheck the mappings at the window.
+`oxcrawl-tikv` are the PD and TiKV entries in `OXCRAWL_SNAPSHOT_VOLUMES`,
+as of 2026-11-19. Recheck the mappings at the window.
 PostgreSQL uses a separate volume in the same ECS task, so stopping the
 entire data task would also interrupt its clients.
 

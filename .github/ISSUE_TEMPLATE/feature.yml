@@ -1,0 +1,19 @@
+name: Feature
+description: A change to crawling behavior, the local tool, or the worker protocol
+title: "[feature] "
+labels: []
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: Who needs this, and what they cannot do today.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposal
+      description: The behavior you want. Note any effect on leases, partitions, or the public API.
+    validations:
+      required: true

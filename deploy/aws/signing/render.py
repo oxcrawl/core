@@ -9,9 +9,13 @@ import json
 import os
 from pathlib import Path
 import re
+import sys
 
-ACCOUNT="123456789012"
-REGION="ap-northeast-1"
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from production import config
+
+ACCOUNT = config.account
+REGION = config.region
 ROLE=f"arn:aws:iam::{ACCOUNT}:role/oxcrawl-worker-regional-s3"
 BUCKET=f"oxcrawl-request-audit-{REGION}-{ACCOUNT}"
 READ_ONLY={"taskDefinitionArn","revision","status","requiresAttributes","compatibilities","registeredAt","registeredBy","deregisteredAt"}

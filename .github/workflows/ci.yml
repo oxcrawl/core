@@ -109,7 +109,6 @@ jobs:
           CARGO_TARGET_DIR="$RUNNER_TEMP/core-msrv-target" \
             cargo "+$minimum" check --locked --workspace --all-targets --all-features
       - name: Check rollout shutdown configuration
-        if: github.event.repository.private == true
         run: |
           python3 .github/scripts/test-rollout-optimization.py
           python3 .github/scripts/test-independent-rollout.py
@@ -151,7 +150,8 @@ jobs:
     name: ci
     needs: rust-quality
     # The shared runner pool provides real rings, local databases and syscall tracing.
-    if: github.event.repository.private == true && (github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))
+    # Fork pull requests must not schedule this runner.
+    if: github.event_name == 'merge_group' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: [self-hosted, linux, x64, core-linux-x64]
     timeout-minutes: 90
     env:
@@ -282,7 +282,6 @@ jobs:
 
   regional-infrastructure:
     name: regional infrastructure
-    if: github.event.repository.private == true
     runs-on: ubuntu-26.04
     timeout-minutes: 20
     steps:

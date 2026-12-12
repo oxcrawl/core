@@ -10,11 +10,17 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import time
 
-REGION = "ap-northeast-1"
-ACCOUNT = "123456789012"
-SOURCE_INSTANCE = "i-0123456789abcdef0"
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from production import config
+
+REGION = config.region
+ACCOUNT = config.account
+SOURCE_INSTANCE = config.source_instance
+KEY_ARN = config.kms_key_arn
+AUDIT_BUCKET = config.audit_bucket
 ROOT = Path(os.environ.get("CORE_SECURITY_DEPLOY", str(Path.home()/".local/state/core-security/approved-20261114")))
 
 
@@ -143,9 +149,9 @@ def initialize():
     save("deploy-lock.json",{"owner":owner,"keys":keys})
     save("snapshots.json",aws("ec2","create-snapshots",payload={"InstanceSpecification":{"InstanceId":SOURCE_INSTANCE,"ExcludeBootVolume":False},"Description":"Approved signing isolation rollback backup 2026-11-14"}))
     for name,args in {
-        "key-policy-before":["kms","get-key-policy","--key-id","arn:aws:kms:ap-northeast-1:123456789012:key/01234567-0123-0123-0123-0123456789ab","--policy-name","default"],
+        "key-policy-before":["kms","get-key-policy","--key-id",KEY_ARN,"--policy-name","default"],
         "worker-sign-policy-before":["iam","get-role-policy","--role-name","oxcrawl-worker-regional-s3","--policy-name","SignedRequestEvidenceV1"],
-        "bucket-policy-before":["s3api","get-bucket-policy","--bucket","oxcrawl-request-audit-ap-northeast-1-123456789012"],
+        "bucket-policy-before":["s3api","get-bucket-policy","--bucket",AUDIT_BUCKET],
         "source-profile-before":["iam","get-instance-profile","--instance-profile-name","oxcrawl-ecs-instance"],
     }.items():save(name+".json",aws(*args))
     command=ssm_start(SOURCE_INSTANCE,"""set -eu

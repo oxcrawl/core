@@ -13,7 +13,7 @@ permissions:
 
 jobs:
   build:
-    if: github.event.repository.private == true && github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main'
     runs-on: [self-hosted, linux, x64, core-linux-x64]
     timeout-minutes: 45
     outputs:
@@ -95,7 +95,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    if: github.event.repository.private == true && github.ref == 'refs/heads/main' && !inputs.incremental_trial
+    if: github.ref == 'refs/heads/main' && !inputs.incremental_trial
     needs: build
     runs-on: ubuntu-26.04
     timeout-minutes: 5
@@ -126,8 +126,8 @@ jobs:
 
       - uses: aws-actions/configure-aws-credentials@8d5ef864865e3413d35dfb24a39631c6d584c1b3 # v6
         with:
-          role-to-assume: arn:aws:iam::123456789012:role/oxcrawl-core-native-publisher
-          aws-region: ap-northeast-1
+          role-to-assume: arn:aws:iam::${{ vars.OXCRAWL_AWS_ACCOUNT }}:role/oxcrawl-core-native-publisher
+          aws-region: ${{ vars.OXCRAWL_AWS_REGION }}
           retry-max-attempts: 3
 
       - name: Publish the shared binary to versioned S3 storage
@@ -139,7 +139,8 @@ jobs:
           set -euo pipefail
           bundle="$RUNNER_TEMP/core-native"
           [[ $DIGEST =~ ^[0-9a-f]{64}$ ]]
-          bucket=oxcrawl-native-release-123456789012-tokyo
+          bucket=oxcrawl-native-release-${{ vars.OXCRAWL_AWS_ACCOUNT }}-tokyo
+          [[ ${{ vars.OXCRAWL_AWS_ACCOUNT }} =~ ^[0-9]{12}$ ]]
           key="core/$GITHUB_SHA/$DIGEST"
           version=$(aws s3api put-object --bucket "$bucket" --key "$key" --body "$bundle/oxcrawl-worker" \
             --server-side-encryption AES256 --query VersionId --output text)
@@ -150,7 +151,7 @@ jobs:
           printf 'digest=%s\nversion=%s\n' "$DIGEST" "$version" >> "$GITHUB_OUTPUT"
 
   stage:
-    if: github.event.repository.private == true && github.ref == 'refs/heads/main' && !inputs.incremental_trial
+    if: github.ref == 'refs/heads/main' && !inputs.incremental_trial
     needs: publish
     environment: native-core-stage
     runs-on: ubuntu-26.04
@@ -163,14 +164,15 @@ jobs:
     steps:
       - uses: aws-actions/configure-aws-credentials@8d5ef864865e3413d35dfb24a39631c6d584c1b3 # v6
         with:
-          role-to-assume: arn:aws:iam::123456789012:role/oxcrawl-core-native-stage
-          aws-region: ap-northeast-1
+          role-to-assume: arn:aws:iam::${{ vars.OXCRAWL_AWS_ACCOUNT }}:role/oxcrawl-core-native-stage
+          aws-region: ${{ vars.OXCRAWL_AWS_REGION }}
           retry-max-attempts: 3
       - name: Stage and verify Core on the Tokyo application host
         shell: bash
         run: |
           set -euo pipefail
-          hosts=(i-0123456789abcdef0)
+          hosts=(${{ vars.OXCRAWL_PUBLISH_INSTANCE }})
+          [[ ${hosts[0]} =~ ^i-[0-9a-f]{17}$ ]]
           [[ $GITHUB_SHA =~ ^[0-9a-f]{40}$ && $DIGEST =~ ^[0-9a-f]{64}$ ]]
           [[ $VERSION =~ ^[A-Za-z0-9._+/-]{1,256}$ ]]
           command=$(aws ssm send-command --document-name oxcrawl-stage-native-core \

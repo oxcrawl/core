@@ -20,7 +20,7 @@ def main():
     for alarm in artifacts["security-alarm-definitions.json"]:
         aws("cloudwatch","put-metric-alarm",payload=alarm)
     save("trail-status.json",aws("cloudtrail","get-trail-status","--name",render.TRAIL))
-    print(json.dumps({"trail":"oxcrawl-security","retained_kms_events":True,"log_validation":True,"notification":"security@example.com"}))
+    print(json.dumps({"trail":"oxcrawl-security","retained_kms_events":True,"log_validation":True,"notification":render.config.security_email}))
 
 
 if __name__=="__main__":main()
