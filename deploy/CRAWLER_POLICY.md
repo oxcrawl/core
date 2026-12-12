@@ -76,7 +76,7 @@ For a deployment limited to approved public sources, set
 `OXCRAWL_APPROVED_SOURCES_REQUIRED=1` and install the same reviewed
 `OXCRAWL_APPROVED_SOURCES` manifest on every admission and fetch process. A
 missing or malformed manifest prevents startup. Use `{}` to deny all sources
-while validating a new pool. See [approved public sources](../docs/crawling-semantics.md#approved-public-sources).
+while validating a new pool. See [approved public sources](https://oxcrawl.github.io/crawling-semantics/#approved-public-sources).
 
 ### Evidence for an approved public source
 

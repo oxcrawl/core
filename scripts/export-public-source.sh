@@ -24,14 +24,9 @@ git -C "$root" archive "$revision" -- \
   GOVERNANCE.md SECURITY.md CODE_OF_CONDUCT.md MAINTAINERS.md ADOPTERS.md ROADMAP.md \
   crates scripts third_party \
   deploy/local deploy/charts/oxcrawl-local \
-  docs/architecture.md docs/content-quality.md docs/crawling-semantics.md \
-  docs/io-migration.md docs/lan.md docs/local-admit-rpc.md docs/mcp-clients.md \
-  docs/native-source.md docs/rendered-text.md docs/request-signing.md \
-  docs/cncf/sandbox-proposal.md \
-  docs-site \
   .github/dependabot.yml .github/pull_request_template.md .github/public/ci.yml \
   .github/ISSUE_TEMPLATE .github/workflows/ci.yml .github/workflows/dco.yml \
-  .github/workflows/release-oxcrawl-local.yml .github/workflows/docs-site.yml |
+  .github/workflows/release-oxcrawl-local.yml |
   tar -xf - -C "$staging"
 
 cp "$staging/.github/public/ci.yml" "$staging/.github/workflows/ci.yml"

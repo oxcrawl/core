@@ -202,7 +202,7 @@ requires a private repository.
 
 Before making the repository public, restrict persistent runtime and release runners to private repositories in GitHub settings. Job conditions control routing. Repository and runner group settings control access. [GitHub runner guidance](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/manage-access)
 
-Keep changes focused and document protocol, persistence, and configuration changes alongside their implementation. Explain ownership and cancellation invariants where they are enforced, especially around ring submissions and lease-protected state changes. See the [execution contract](AGENTS.md) and [architecture guide](docs/architecture.md) for the production boundaries.
+Keep changes focused and document protocol, persistence, and configuration changes alongside their implementation. Explain ownership and cancellation invariants where they are enforced, especially around ring submissions and lease-protected state changes. See the [execution contract](AGENTS.md) and [architecture guide](https://oxcrawl.github.io/architecture/) for the production boundaries.
 
 ## Developer Certificate of Origin
 
