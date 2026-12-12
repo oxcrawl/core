@@ -1,4 +1,4 @@
-//! Local oxcrawl. `fetch` prints Markdown. Several URLs print JSON and run together.
+//! Local oxcrawl. `fetch` prints Markdown. `fetch --json` and several URLs print JSON.
 //! No arguments serve MCP on stdio.
 
 use std::net::SocketAddr;
@@ -12,7 +12,9 @@ use oxcrawl_local::{
 #[cfg(not(target_os = "linux"))]
 use oxcrawl_local::{fetch_page, fetch_pages};
 #[cfg(target_os = "linux")]
-use oxcrawl_local::{fetch_resident, fetch_resident_many, serve_resident};
+use oxcrawl_local::{
+    fetch_resident, fetch_resident_many, resident_status, serve_resident, stop_resident,
+};
 
 #[derive(Parser)]
 #[command(
@@ -48,7 +50,14 @@ enum Command {
         /// Page budget in milliseconds, from 1000 to 90000.
         #[arg(long)]
         page_timeout_ms: Option<u64>,
+        /// Print a JSON array of page results, including a single URL.
+        #[arg(long)]
+        json: bool,
     },
+    /// Show whether the local crawler is running.
+    Status,
+    /// Stop the local crawler.
+    Stop,
     /// Holds the local crawler for later fetch commands.
     #[command(hide = true)]
     Resident {
@@ -134,6 +143,7 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
             urls,
             fetch_mode,
             page_timeout_ms: timeout,
+            json,
         }) => {
             let fetch_mode = parse_fetch_mode(&fetch_mode)?;
             let page_timeout_ms = page_timeout_ms(timeout)?;
@@ -155,6 +165,9 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
                     let engine = bootstrap().await.map_err(|error| error.to_string())?;
                     fetch_page(&engine, query).await
                 };
+                if json {
+                    return Ok(finish_pages(vec![page]));
+                }
                 return Ok(finish_page(page));
             }
             #[cfg(target_os = "linux")]
@@ -167,6 +180,8 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
             };
             Ok(finish_pages(pages))
         }
+        Some(Command::Status) => Ok(print_status()),
+        Some(Command::Stop) => stop_local().await,
         Some(Command::Resident { socket }) => {
             #[cfg(target_os = "linux")]
             {
@@ -221,6 +236,53 @@ fn finish_pages(pages: Vec<LocalPage>) -> ExitCode {
         ExitCode::SUCCESS
     } else {
         ExitCode::from(1)
+    }
+}
+
+fn print_status() -> ExitCode {
+    println!("version: {}", env!("CARGO_PKG_VERSION"));
+    #[cfg(target_os = "linux")]
+    {
+        match resident_status() {
+            Ok(status) => {
+                println!("socket: {}", status.socket.display());
+                if status.running {
+                    println!("resident: running");
+                    if let Some(pid) = status.pid {
+                        println!("pid: {pid}");
+                    }
+                } else {
+                    println!("resident: stopped");
+                }
+                println!("io: {}", status.backend);
+                println!("chromium: {}", if status.chromium { "yes" } else { "no" });
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("oxcrawl-local: {error}");
+                ExitCode::FAILURE
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        println!("resident: unavailable");
+        println!("io: portable");
+        println!("the resident crawler is only available on Linux");
+        ExitCode::SUCCESS
+    }
+}
+
+async fn stop_local() -> Result<ExitCode, String> {
+    #[cfg(target_os = "linux")]
+    {
+        stop_resident().await.map_err(|error| error.to_string())?;
+        println!("resident: stopped");
+        Ok(ExitCode::SUCCESS)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err("the resident crawler is only available on Linux".into())
     }
 }
 

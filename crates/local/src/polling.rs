@@ -1,0 +1,807 @@
+//! Local HTTP fetch on compio's polling driver.
+//!
+//! Linux uses this when io_uring cannot start, or when `OXCRAWL_LOCAL_IO=polling`.
+//! The socket and the TLS handshake run on compio. HTML still goes through
+//! `oxcrawl-html`. This path does not fetch robots.txt, and it is not an
+//! io_uring engine. The regional worker does not call it.
+
+use std::io::{ErrorKind, prelude::*};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use compio::io::{AsyncRead, AsyncWriteExt};
+use oxcrawl_core::MAX_BODY_BYTES;
+use rustls::ClientConnection;
+use url::Url;
+
+use crate::render::html_markdown;
+use crate::{LOCAL_IN_FLIGHT, LocalFetchMode, LocalPage, PageQuery};
+
+const MAX_REDIRECTS: u32 = 5;
+const HEADER_LIMIT: usize = 64 * 1024;
+
+struct Got {
+    status: u16,
+    final_url: String,
+    content_type: String,
+    body: Vec<u8>,
+}
+
+enum GetError {
+    Transport(String),
+    TooLarge,
+}
+
+enum Link {
+    Plain(compio::net::TcpStream),
+    Tls {
+        stream: compio::net::TcpStream,
+        conn: ClientConnection,
+    },
+}
+
+pub(crate) async fn fetch_one(query: &PageQuery) -> LocalPage {
+    if query.fetch_mode == LocalFetchMode::Browser {
+        return LocalPage::failed(
+            &query.url,
+            "browser_unavailable",
+            "browser",
+            "fetch_mode=browser needs the io_uring crawler and Chromium",
+        );
+    }
+    let page_url = match Url::parse(&query.url) {
+        Ok(url) if url.scheme() == "http" || url.scheme() == "https" => url,
+        _ => {
+            return LocalPage::failed(
+                &query.url,
+                "invalid_url",
+                "validation",
+                "url must be an http or https URL",
+            );
+        }
+    };
+    let budget = Duration::from_millis(query.page_timeout_ms);
+    let response = match oxcrawl_async::timeout(budget, get(&page_url, MAX_REDIRECTS)).await {
+        Ok(Ok(response)) => response,
+        Ok(Err(GetError::TooLarge)) => {
+            return LocalPage::failed(
+                &query.url,
+                "incomplete_body",
+                "http",
+                "response exceeds the body limit",
+            );
+        }
+        Ok(Err(GetError::Transport(error))) => {
+            return LocalPage::failed(&query.url, "fetch_failed", "acquisition", error);
+        }
+        Err(_) => {
+            return LocalPage::failed(
+                &query.url,
+                "fetch_failed",
+                "acquisition",
+                "page fetch timed out",
+            );
+        }
+    };
+    let markdown = html_markdown(
+        &query.url,
+        &response.final_url,
+        response.status,
+        &response.content_type,
+        &response.body,
+    );
+    let success = (200..300).contains(&response.status);
+    LocalPage {
+        url: query.url.clone(),
+        final_url: response.final_url,
+        success,
+        status_code: Some(response.status),
+        markdown,
+        failure_code: (!success).then(|| "http_status".to_owned()),
+        failure_stage: (!success).then(|| "http".to_owned()),
+        message: if success {
+            String::new()
+        } else {
+            format!("HTTP {}", response.status)
+        },
+    }
+}
+
+pub(crate) async fn fetch_many(queries: &[PageQuery]) -> Vec<LocalPage> {
+    if queries.is_empty() {
+        return Vec::new();
+    }
+    let workers = queries.len().min(LOCAL_IN_FLIGHT).max(1);
+    let owned: Vec<_> = queries.iter().cloned().enumerate().collect();
+    let queue = Arc::new(std::sync::Mutex::new(owned.into_iter()));
+    let mut handles = Vec::with_capacity(workers);
+    for _ in 0..workers {
+        let queue = Arc::clone(&queue);
+        handles.push(compio::runtime::spawn(async move {
+            let mut done = Vec::new();
+            loop {
+                let next = queue.lock().expect("polling fetch queue").next();
+                let Some((index, query)) = next else {
+                    break;
+                };
+                done.push((index, fetch_one(&query).await));
+            }
+            done
+        }));
+    }
+    let mut slots = vec![None; queries.len()];
+    for handle in handles {
+        if let Ok(done) = handle.await {
+            for (index, page) in done {
+                slots[index] = Some(page);
+            }
+        }
+    }
+    slots
+        .into_iter()
+        .map(|page| {
+            page.unwrap_or_else(|| LocalPage::failed("", "fetch_failed", "acquisition", "no page"))
+        })
+        .collect()
+}
+
+enum Job {
+    One {
+        query: PageQuery,
+        reply: tokio::sync::oneshot::Sender<LocalPage>,
+    },
+    Many {
+        queries: Vec<PageQuery>,
+        reply: tokio::sync::oneshot::Sender<Vec<LocalPage>>,
+    },
+}
+
+/// Queue of polling fetches. The sockets stay on the compio thread.
+/// Callers on the Tokio island only send this handle across threads.
+#[derive(Clone)]
+pub(crate) struct PollingJobs {
+    tx: tokio::sync::mpsc::Sender<Job>,
+}
+
+pub(crate) fn start_jobs() -> PollingJobs {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+    compio::runtime::spawn(async move {
+        while let Some(job) = rx.recv().await {
+            match job {
+                Job::One { query, reply } => {
+                    compio::runtime::spawn(async move {
+                        let _ = reply.send(fetch_one(&query).await);
+                    })
+                    .detach();
+                }
+                Job::Many { queries, reply } => {
+                    compio::runtime::spawn(async move {
+                        let _ = reply.send(fetch_many(&queries).await);
+                    })
+                    .detach();
+                }
+            }
+        }
+    })
+    .detach();
+    PollingJobs { tx }
+}
+
+impl PollingJobs {
+    pub(crate) async fn one(&self, query: PageQuery) -> LocalPage {
+        let url = query.url.clone();
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        if self
+            .tx
+            .send(Job::One {
+                query,
+                reply: reply_tx,
+            })
+            .await
+            .is_err()
+        {
+            return LocalPage::failed(&url, "fetch_failed", "acquisition", "polling fetch stopped");
+        }
+        reply_rx.await.unwrap_or_else(|_| {
+            LocalPage::failed(&url, "fetch_failed", "acquisition", "polling fetch stopped")
+        })
+    }
+
+    pub(crate) async fn many(&self, queries: Vec<PageQuery>) -> Vec<LocalPage> {
+        let label = queries
+            .first()
+            .map(|query| query.url.clone())
+            .unwrap_or_default();
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        if self
+            .tx
+            .send(Job::Many {
+                queries,
+                reply: reply_tx,
+            })
+            .await
+            .is_err()
+        {
+            return vec![LocalPage::failed(
+                &label,
+                "fetch_failed",
+                "acquisition",
+                "polling fetch stopped",
+            )];
+        }
+        reply_rx.await.unwrap_or_else(|_| {
+            vec![LocalPage::failed(
+                &label,
+                "fetch_failed",
+                "acquisition",
+                "polling fetch stopped",
+            )]
+        })
+    }
+}
+
+async fn get(url: &Url, redirects_left: u32) -> Result<Got, GetError> {
+    let host = url
+        .host_str()
+        .ok_or_else(|| GetError::Transport("url has no host".into()))?;
+    let port = url
+        .port_or_known_default()
+        .ok_or_else(|| GetError::Transport("url has no port".into()))?;
+    let mut stream = compio::net::TcpStream::connect((host.to_owned(), port))
+        .await
+        .map_err(|error| GetError::Transport(error.to_string()))?;
+    let mut link = if url.scheme() == "https" {
+        let server_name = rustls::pki_types::ServerName::try_from(host.to_owned())
+            .map_err(|_| GetError::Transport(format!("invalid TLS server name {host}")))?;
+        let mut conn = ClientConnection::new(tls_config(), server_name)
+            .map_err(|error| GetError::Transport(error.to_string()))?;
+        handshake(&mut stream, &mut conn)
+            .await
+            .map_err(|error| GetError::Transport(error.to_string()))?;
+        Link::Tls { stream, conn }
+    } else {
+        Link::Plain(stream)
+    };
+    let request = request_bytes(url);
+    link.write_all(&request)
+        .await
+        .map_err(|error| GetError::Transport(error.to_string()))?;
+    let (status, headers, body) = read_response(&mut link).await?;
+    if matches!(status, 301 | 302 | 303 | 307 | 308) {
+        if redirects_left == 0 {
+            return Err(GetError::Transport("too many redirects".into()));
+        }
+        let location = header_value(&headers, "location")
+            .ok_or_else(|| GetError::Transport("redirect has no location".into()))?;
+        let next = resolve_location(url, location)?;
+        if next.scheme() != "http" && next.scheme() != "https" {
+            return Err(GetError::Transport("redirect left http".into()));
+        }
+        return Box::pin(get(&next, redirects_left - 1)).await;
+    }
+    let content_type = header_value(&headers, "content-type")
+        .unwrap_or("")
+        .to_owned();
+    Ok(Got {
+        status,
+        final_url: url.to_string(),
+        content_type,
+        body,
+    })
+}
+
+fn tls_config() -> Arc<rustls::ClientConfig> {
+    static CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    CONFIG
+        .get_or_init(|| {
+            let mut config = (*oxcrawl_fetch_uring::default_tls_config()).clone();
+            config.alpn_protocols = vec![b"http/1.1".to_vec()];
+            Arc::new(config)
+        })
+        .clone()
+}
+
+fn request_bytes(url: &Url) -> Vec<u8> {
+    let target = match url.query() {
+        Some(query) if !url.path().is_empty() => format!("{}?{query}", url.path()),
+        Some(query) => format!("/?{query}"),
+        None if url.path().is_empty() => "/".to_owned(),
+        None => url.path().to_owned(),
+    };
+    let agent = oxcrawl_core::default_user_agent();
+    format!(
+        "GET {target} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {agent}\r\nAccept: text/html,application/xhtml+xml,text/plain;q=0.8,*/*;q=0.5\r\nConnection: close\r\n\r\n",
+        host_header(url)
+    )
+    .into_bytes()
+}
+
+fn host_header(url: &Url) -> String {
+    let host = url.host_str().unwrap_or("");
+    let port = url.port_or_known_default().unwrap_or(80);
+    let default_port =
+        (url.scheme() == "https" && port == 443) || (url.scheme() == "http" && port == 80);
+    let bracketed = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.to_owned()
+    };
+    if default_port {
+        bracketed
+    } else {
+        format!("{bracketed}:{port}")
+    }
+}
+
+fn resolve_location(current: &Url, location: &str) -> Result<Url, GetError> {
+    if let Ok(url) = Url::parse(location) {
+        return Ok(url);
+    }
+    current
+        .join(location)
+        .map_err(|error| GetError::Transport(error.to_string()))
+}
+
+async fn read_response(link: &mut Link) -> Result<(u16, Vec<(String, String)>, Vec<u8>), GetError> {
+    let mut raw = Vec::new();
+    let header_end = loop {
+        if let Some(end) = header_split(&raw) {
+            break end;
+        }
+        if raw.len() >= HEADER_LIMIT {
+            return Err(GetError::Transport("response headers are too large".into()));
+        }
+        let read = link
+            .read_some(&mut raw, HEADER_LIMIT)
+            .await
+            .map_err(|error| GetError::Transport(error.to_string()))?;
+        if read == 0 {
+            return Err(GetError::Transport(
+                "connection closed before the response headers".into(),
+            ));
+        }
+    };
+    let head = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+    let mut lines = head.split("\r\n");
+    let status = lines
+        .next()
+        .and_then(parse_status)
+        .ok_or_else(|| GetError::Transport("response status line is invalid".into()))?;
+    let mut headers = Vec::new();
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        headers.push((name.trim().to_ascii_lowercase(), value.trim().to_owned()));
+    }
+    raw.drain(..header_end + 4);
+    let body = if header_is(&headers, "transfer-encoding", "chunked") {
+        read_chunks(link, raw).await?
+    } else if let Some(length) = content_length(&headers)? {
+        read_length(link, raw, length).await?
+    } else {
+        read_until_close(link, raw).await?
+    };
+    Ok((status, headers, body))
+}
+
+fn header_split(raw: &[u8]) -> Option<usize> {
+    raw.windows(4).position(|window| window == b"\r\n\r\n")
+}
+
+fn parse_status(line: &str) -> Option<u16> {
+    let mut parts = line.split_whitespace();
+    let version = parts.next()?;
+    if !version.starts_with("HTTP/") {
+        return None;
+    }
+    parts.next()?.parse().ok()
+}
+
+fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(header, _)| header == name)
+        .map(|(_, value)| value.as_str())
+}
+
+fn header_is(headers: &[(String, String)], name: &str, needle: &str) -> bool {
+    header_value(headers, name)
+        .map(|value| {
+            value
+                .split(',')
+                .any(|part| part.trim().eq_ignore_ascii_case(needle))
+        })
+        .unwrap_or(false)
+}
+
+fn content_length(headers: &[(String, String)]) -> Result<Option<usize>, GetError> {
+    let Some(value) = header_value(headers, "content-length") else {
+        return Ok(None);
+    };
+    let length = value
+        .parse::<usize>()
+        .map_err(|_| GetError::Transport("content-length is invalid".into()))?;
+    if length > MAX_BODY_BYTES {
+        return Err(GetError::TooLarge);
+    }
+    Ok(Some(length))
+}
+
+async fn read_length(
+    link: &mut Link,
+    mut body: Vec<u8>,
+    length: usize,
+) -> Result<Vec<u8>, GetError> {
+    while body.len() < length {
+        let read = link
+            .read_some(&mut body, length)
+            .await
+            .map_err(|error| GetError::Transport(error.to_string()))?;
+        if read == 0 {
+            return Err(GetError::Transport(
+                "connection closed before the response body".into(),
+            ));
+        }
+    }
+    body.truncate(length);
+    Ok(body)
+}
+
+async fn read_until_close(link: &mut Link, mut body: Vec<u8>) -> Result<Vec<u8>, GetError> {
+    loop {
+        if body.len() > MAX_BODY_BYTES {
+            return Err(GetError::TooLarge);
+        }
+        let read = link
+            .read_some(&mut body, MAX_BODY_BYTES + 1)
+            .await
+            .map_err(|error| GetError::Transport(error.to_string()))?;
+        if read == 0 {
+            return Ok(body);
+        }
+    }
+}
+
+async fn read_chunks(link: &mut Link, mut raw: Vec<u8>) -> Result<Vec<u8>, GetError> {
+    let mut decoded = Vec::new();
+    loop {
+        let Some(line_end) = raw.windows(2).position(|window| window == b"\r\n") else {
+            if raw.len() > HEADER_LIMIT {
+                return Err(GetError::Transport("chunk size is too large".into()));
+            }
+            let read = link
+                .read_some(&mut raw, MAX_BODY_BYTES + 1)
+                .await
+                .map_err(|error| GetError::Transport(error.to_string()))?;
+            if read == 0 {
+                return Err(GetError::Transport("chunked body ended early".into()));
+            }
+            continue;
+        };
+        let size_text = std::str::from_utf8(&raw[..line_end]).unwrap_or("");
+        let size_text = size_text.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(size_text, 16)
+            .map_err(|_| GetError::Transport("chunk size is invalid".into()))?;
+        raw.drain(..line_end + 2);
+        if size == 0 {
+            return Ok(decoded);
+        }
+        if decoded.len().saturating_add(size) > MAX_BODY_BYTES {
+            return Err(GetError::TooLarge);
+        }
+        while raw.len() < size + 2 {
+            let read = link
+                .read_some(&mut raw, MAX_BODY_BYTES + 1)
+                .await
+                .map_err(|error| GetError::Transport(error.to_string()))?;
+            if read == 0 {
+                return Err(GetError::Transport("chunked body ended early".into()));
+            }
+        }
+        decoded.extend_from_slice(&raw[..size]);
+        raw.drain(..size + 2);
+    }
+}
+
+impl Link {
+    async fn write_all(&mut self, data: &[u8]) -> std::io::Result<()> {
+        match self {
+            Self::Plain(stream) => {
+                let written = stream.write_all(data.to_vec()).await;
+                written.0
+            }
+            Self::Tls { stream, conn } => write_plain(stream, conn, data).await,
+        }
+    }
+
+    async fn read_some(&mut self, out: &mut Vec<u8>, limit: usize) -> std::io::Result<usize> {
+        if out.len() >= limit {
+            return Ok(0);
+        }
+        match self {
+            Self::Plain(stream) => {
+                let room = (limit - out.len()).min(16 * 1024);
+                let buf = vec![0u8; room];
+                let read = stream.read(buf).await;
+                let buf = read.1;
+                let read = read.0?;
+                out.extend_from_slice(&buf[..read]);
+                Ok(read)
+            }
+            Self::Tls { stream, conn } => read_plain(stream, conn, out, limit).await,
+        }
+    }
+}
+
+async fn handshake(
+    stream: &mut compio::net::TcpStream,
+    conn: &mut ClientConnection,
+) -> std::io::Result<()> {
+    while conn.is_handshaking() {
+        flush_tls(stream, conn).await?;
+        if !conn.is_handshaking() {
+            break;
+        }
+        let buf = vec![0u8; 16 * 1024];
+        let read = stream.read(buf).await;
+        let buf = read.1;
+        let read = read.0?;
+        if read == 0 {
+            return Err(std::io::Error::new(
+                ErrorKind::UnexpectedEof,
+                "tls handshake closed",
+            ));
+        }
+        feed_tls(conn, &buf[..read])?;
+        drain_plain(conn)?;
+    }
+    flush_tls(stream, conn).await
+}
+
+async fn write_plain(
+    stream: &mut compio::net::TcpStream,
+    conn: &mut ClientConnection,
+    mut data: &[u8],
+) -> std::io::Result<()> {
+    while !data.is_empty() {
+        match Write::write(&mut conn.writer(), data) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    ErrorKind::WriteZero,
+                    "tls writer closed",
+                ));
+            }
+            Ok(written) => data = &data[written..],
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                flush_tls(stream, conn).await?;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    flush_tls(stream, conn).await
+}
+
+async fn read_plain(
+    stream: &mut compio::net::TcpStream,
+    conn: &mut ClientConnection,
+    out: &mut Vec<u8>,
+    limit: usize,
+) -> std::io::Result<usize> {
+    let before = out.len();
+    drain_plain_into(conn, out, limit)?;
+    if out.len() > before || out.len() >= limit {
+        return Ok(out.len() - before);
+    }
+    flush_tls(stream, conn).await?;
+    let room = (limit - out.len()).min(16 * 1024).max(1);
+    let buf = vec![0u8; room];
+    let read = stream.read(buf).await;
+    let buf = read.1;
+    let read = read.0?;
+    if read == 0 {
+        drain_plain_into(conn, out, limit)?;
+        return Ok(out.len() - before);
+    }
+    feed_tls(conn, &buf[..read])?;
+    drain_plain_into(conn, out, limit)?;
+    Ok(out.len() - before)
+}
+
+async fn flush_tls(
+    stream: &mut compio::net::TcpStream,
+    conn: &mut ClientConnection,
+) -> std::io::Result<()> {
+    while conn.wants_write() {
+        let mut bytes = Vec::new();
+        let written = conn.write_tls(&mut VecWrite(&mut bytes))?;
+        if written == 0 {
+            break;
+        }
+        let written = stream.write_all(bytes).await;
+        written.0?;
+    }
+    Ok(())
+}
+
+fn feed_tls(conn: &mut ClientConnection, bytes: &[u8]) -> std::io::Result<()> {
+    let mut reader = SliceRead { bytes, at: 0 };
+    while reader.at < reader.bytes.len() {
+        let taken = conn.read_tls(&mut reader)?;
+        if taken == 0 {
+            break;
+        }
+    }
+    conn.process_new_packets().map_err(std::io::Error::other)?;
+    Ok(())
+}
+
+fn drain_plain(conn: &mut ClientConnection) -> std::io::Result<()> {
+    let mut ignored = Vec::new();
+    drain_plain_into(conn, &mut ignored, usize::MAX)
+}
+
+fn drain_plain_into(
+    conn: &mut ClientConnection,
+    out: &mut Vec<u8>,
+    limit: usize,
+) -> std::io::Result<()> {
+    let mut buf = [0u8; 8192];
+    loop {
+        if out.len() >= limit {
+            return Ok(());
+        }
+        let room = (limit - out.len()).min(buf.len());
+        match Read::read(&mut conn.reader(), &mut buf[..room]) {
+            Ok(0) => return Ok(()),
+            Ok(read) => out.extend_from_slice(&buf[..read]),
+            Err(error) if error.kind() == ErrorKind::WouldBlock => return Ok(()),
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+struct VecWrite<'a>(&'a mut Vec<u8>);
+
+impl Write for VecWrite<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+struct SliceRead<'a> {
+    bytes: &'a [u8],
+    at: usize,
+}
+
+impl Read for SliceRead<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let read = buf.len().min(self.bytes.len().saturating_sub(self.at));
+        buf[..read].copy_from_slice(&self.bytes[self.at..self.at + read]);
+        self.at += read;
+        Ok(read)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    fn runtime() -> compio::runtime::Runtime {
+        compio::runtime::Runtime::new().expect("compio runtime")
+    }
+
+    fn serve_html(port_slot: std::sync::mpsc::Sender<u16>, hold: bool) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        port_slot
+            .send(listener.local_addr().unwrap().port())
+            .unwrap();
+        let state = Arc::new((std::sync::Mutex::new(0usize), std::sync::Condvar::new()));
+        for _ in 0..4 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let state = Arc::clone(&state);
+            std::thread::spawn(move || {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut request = Vec::new();
+                let mut byte = [0u8; 1];
+                while request.len() < 8192 {
+                    if std::io::Read::read(&mut stream, &mut byte).ok() != Some(1) {
+                        break;
+                    }
+                    request.push(byte[0]);
+                    if request.ends_with(b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                if hold {
+                    let (lock, cvar) = &*state;
+                    let mut arrived = lock.lock().expect("arrival lock");
+                    *arrived += 1;
+                    if *arrived >= 2 {
+                        cvar.notify_all();
+                    } else {
+                        let (guard, _) = cvar
+                            .wait_timeout(arrived, Duration::from_secs(3))
+                            .expect("arrival wait");
+                        drop(guard);
+                    }
+                }
+                let body =
+                    b"<html><body><h1>Local page</h1><p>Integration</p></body></html>".as_slice();
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = std::io::Write::write_all(&mut stream, header.as_bytes());
+                let _ = std::io::Write::write_all(&mut stream, body);
+            });
+        }
+    }
+
+    #[test]
+    fn polling_fetch_returns_markdown() {
+        let (port_tx, port_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || serve_html(port_tx, false));
+        let port = port_rx.recv().unwrap();
+        let page = runtime().block_on(fetch_one(&PageQuery {
+            url: format!("http://127.0.0.1:{port}/"),
+            fetch_mode: LocalFetchMode::Http,
+            page_timeout_ms: 5_000,
+        }));
+        assert!(page.success, "{page:?}");
+        assert!(page.markdown.contains("Integration"), "{}", page.markdown);
+    }
+
+    #[test]
+    fn polling_batch_overlaps_one_host() {
+        let (port_tx, port_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || serve_html(port_tx, true));
+        let port = port_rx.recv().unwrap();
+        let started = Instant::now();
+        let pages = runtime().block_on(fetch_many(&[
+            PageQuery {
+                url: format!("http://127.0.0.1:{port}/one"),
+                fetch_mode: LocalFetchMode::Http,
+                page_timeout_ms: 5_000,
+            },
+            PageQuery {
+                url: format!("http://127.0.0.1:{port}/two"),
+                fetch_mode: LocalFetchMode::Http,
+                page_timeout_ms: 5_000,
+            },
+        ]));
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "elapsed {:?}",
+            started.elapsed()
+        );
+        assert_eq!(pages.len(), 2);
+        assert!(pages.iter().all(|page| page.success), "{pages:?}");
+        assert!(
+            pages
+                .iter()
+                .all(|page| page.markdown.contains("Integration"))
+        );
+    }
+
+    #[test]
+    fn browser_mode_stays_on_the_ring() {
+        let page = runtime().block_on(fetch_one(&PageQuery {
+            url: "https://example.com".into(),
+            fetch_mode: LocalFetchMode::Browser,
+            page_timeout_ms: 1_000,
+        }));
+        assert_eq!(page.failure_code.as_deref(), Some("browser_unavailable"));
+    }
+}

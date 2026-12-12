@@ -72,10 +72,29 @@ fn fetch_prints_loopback_markdown() {
         dir: scratch.clone(),
     };
 
-    let first = run_fetch(&socket, &format!("http://127.0.0.1:{port}/"));
+    let page_url = format!("http://127.0.0.1:{port}/");
+    let first = run_fetch(&socket, &page_url);
     assert!(first.status.success(), "{}", failure_text(&first, &scratch));
     let markdown = String::from_utf8(first.stdout).unwrap();
     assert!(markdown.contains("Integration"), "markdown: {markdown}");
+
+    let json_out = run_args(&socket, &["fetch", "--json", &page_url]);
+    assert!(
+        json_out.status.success(),
+        "{}",
+        failure_text(&json_out, &scratch)
+    );
+    let pages: Vec<serde_json::Value> =
+        serde_json::from_str(std::str::from_utf8(&json_out.stdout).unwrap().trim())
+            .expect("json page array");
+    assert_eq!(pages.len(), 1, "{pages:?}");
+    assert!(
+        pages[0]["markdown"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Integration"),
+        "{pages:?}"
+    );
 
     #[cfg(target_os = "linux")]
     let pid = std::fs::read_to_string(scratch.join("resident.pid")).expect("resident pid");
@@ -97,19 +116,169 @@ fn fetch_prints_loopback_markdown() {
             again.trim(),
             "second fetch started another crawler"
         );
+        let status = run_args(&socket, &["status"]);
+        assert!(
+            status.status.success(),
+            "{}",
+            failure_text(&status, &scratch)
+        );
+        let text = String::from_utf8(status.stdout).unwrap();
+        assert!(text.contains("resident: running"), "{text}");
+        assert!(text.contains(&format!("pid: {}", pid.trim())), "{text}");
+        let backend = std::fs::read_to_string(scratch.join("resident.backend")).unwrap();
+        assert!(
+            text.contains(&format!("io: {}", backend.trim())),
+            "{text} backend {backend}"
+        );
+        let stopped = run_args(&socket, &["stop"]);
+        assert!(
+            stopped.status.success(),
+            "{}",
+            failure_text(&stopped, &scratch)
+        );
+        let stopped_text = String::from_utf8(stopped.stdout).unwrap();
+        assert!(stopped_text.contains("resident: stopped"), "{stopped_text}");
+        assert!(
+            !process_alive(pid.trim().parse().unwrap()),
+            "resident still running"
+        );
+        let after = run_args(&socket, &["status"]);
+        let after_text = String::from_utf8(after.stdout).unwrap();
+        assert!(after_text.contains("resident: stopped"), "{after_text}");
+        assert!(!after_text.contains("pid:"), "{after_text}");
     }
 }
 
+#[cfg(target_os = "linux")]
+fn process_alive(pid: u32) -> bool {
+    let status = Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stderr(std::process::Stdio::null())
+        .status();
+    status.is_ok_and(|status| status.success())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn polling_fetch_overlaps_one_host() {
+    use std::sync::{Condvar, Mutex};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let state = Arc::new((Mutex::new(0usize), Condvar::new()));
+    std::thread::spawn(move || {
+        for _ in 0..2 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let state = Arc::clone(&state);
+            std::thread::spawn(move || {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut request = Vec::new();
+                let mut byte = [0u8; 1];
+                while request.len() < 8192 {
+                    if std::io::Read::read(&mut stream, &mut byte).ok() != Some(1) {
+                        break;
+                    }
+                    request.push(byte[0]);
+                    if request.ends_with(b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                {
+                    let (lock, cvar) = &*state;
+                    let mut arrived = lock.lock().expect("arrival lock");
+                    *arrived += 1;
+                    if *arrived >= 2 {
+                        cvar.notify_all();
+                    } else {
+                        let (guard, _) = cvar
+                            .wait_timeout(arrived, Duration::from_secs(3))
+                            .expect("arrival wait");
+                        drop(guard);
+                    }
+                }
+                let body =
+                    b"<html><body><h1>Local page</h1><p>Integration</p></body></html>".as_slice();
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = std::io::Write::write_all(&mut stream, header.as_bytes());
+                let _ = std::io::Write::write_all(&mut stream, body);
+            });
+        }
+    });
+    let scratch = std::env::temp_dir().join(format!(
+        "oxcrawl-polling-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&scratch).unwrap();
+    let socket = scratch.join("sock");
+    let _stop = ResidentStop {
+        dir: scratch.clone(),
+    };
+    let one = format!("http://127.0.0.1:{port}/one");
+    let two = format!("http://127.0.0.1:{port}/two");
+    let started = Instant::now();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_oxcrawl-local"));
+    command
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("OXCRAWL_ROBOTS_REDIS_URL", "")
+        .env("OXCRAWL_IO_POLICY", "strict")
+        .env("OXCRAWL_LOCAL_SOCKET", &socket)
+        .env("OXCRAWL_LOCAL_IO", "polling")
+        .args(["fetch", &one, &two]);
+    let burst = command.output().expect("run polling fetch");
+    let elapsed = started.elapsed();
+    assert!(
+        burst.status.success(),
+        "{} elapsed {elapsed:?}",
+        failure_text(&burst, &scratch)
+    );
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "burst took {elapsed:?}; polling pages were not fetched together"
+    );
+    let stdout = String::from_utf8(burst.stdout).unwrap();
+    let pages: Vec<serde_json::Value> = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(pages.len(), 2, "{pages:?}");
+    assert!(
+        pages.iter().all(|page| page["success"] == true),
+        "{pages:?}"
+    );
+    assert!(pages.iter().all(|page| {
+        page["markdown"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Integration")
+    }));
+    let log = std::fs::read_to_string(scratch.join("resident.log")).unwrap_or_default();
+    assert!(log.contains("polling"), "resident log: {log}");
+    let status = run_args(&socket, &["status"]);
+    let text = String::from_utf8(status.stdout).unwrap();
+    assert!(text.contains("io: polling"), "{text}");
+    let _ = run_args(&socket, &["stop"]);
+}
+
 fn run_fetch(socket: &Path, url: &str) -> std::process::Output {
+    run_args(socket, &["fetch", url])
+}
+
+fn run_args(socket: &Path, args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_oxcrawl-local"))
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("OXCRAWL_ROBOTS_REDIS_URL", "")
         .env("OXCRAWL_IO_POLICY", "strict")
         .env("OXCRAWL_LOCAL_SOCKET", socket)
-        .args(["fetch", url])
+        .args(args)
         .output()
-        .expect("run oxcrawl-local fetch")
+        .expect("run oxcrawl-local")
 }
 
 fn failure_text(output: &std::process::Output, scratch: &Path) -> String {

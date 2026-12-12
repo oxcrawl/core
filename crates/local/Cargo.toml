@@ -41,8 +41,11 @@ url = { workspace = true }
 async-trait = { workspace = true }
 compio = { workspace = true, features = ["net"] }
 oxcrawl = { workspace = true }
+oxcrawl-core = { workspace = true }
 oxcrawl-fetch-uring = { workspace = true }
+oxcrawl-html = { workspace = true }
 libc = { workspace = true }
+rustls = { workspace = true }
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 oxcrawl-core = { workspace = true }

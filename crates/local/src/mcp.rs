@@ -24,6 +24,11 @@ impl LocalMcp {
             tool_router: Self::tool_router(),
         }
     }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn polling_accept(&self) -> bool {
+        self.engine.is_polling()
+    }
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]

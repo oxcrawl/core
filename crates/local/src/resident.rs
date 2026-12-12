@@ -190,6 +190,59 @@ async fn open_resident() -> Result<compio::net::UnixStream, String> {
     }
 }
 
+/// Running or stopped resident, as seen from another process.
+pub struct ResidentStatus {
+    pub socket: PathBuf,
+    pub running: bool,
+    pub pid: Option<u32>,
+    pub backend: String,
+    pub chromium: bool,
+}
+
+/// Reports the resident pid, socket, and the I/O backend it is using.
+pub fn resident_status() -> io::Result<ResidentStatus> {
+    let socket = socket_path()?;
+    let chromium = chromium_on_path();
+    if let Some(pid) = live_pid(&socket) {
+        let backend = read_text(&backend_file(&socket))
+            .unwrap_or_else(|| crate::local_io_label().unwrap_or("io_uring").to_owned());
+        return Ok(ResidentStatus {
+            socket,
+            running: true,
+            pid: Some(pid),
+            backend,
+            chromium,
+        });
+    }
+    Ok(ResidentStatus {
+        socket,
+        running: false,
+        pid: None,
+        backend: crate::local_io_label()?.to_owned(),
+        chromium,
+    })
+}
+
+/// Asks the resident to exit and removes its socket.
+pub async fn stop_resident() -> io::Result<()> {
+    let socket = socket_path()?;
+    if let Some(pid) = live_pid(&socket) {
+        // SAFETY: SIGTERM asks the resident recorded in the pid file to exit.
+        unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+        let started = Instant::now();
+        while process_alive(pid) && started.elapsed() < Duration::from_secs(5) {
+            oxcrawl_async::time::sleep(Duration::from_millis(50)).await;
+        }
+        if process_alive(pid) {
+            return Err(io::Error::other(format!("resident pid {pid} did not exit")));
+        }
+    }
+    let _ = remove_file(&socket);
+    let _ = remove_file(&pid_file(&socket));
+    let _ = remove_file(&backend_file(&socket));
+    Ok(())
+}
+
 /// Runs the resident crawler until it is idle or signaled.
 pub async fn serve_resident(socket: Option<PathBuf>) -> io::Result<()> {
     let socket = match socket {
@@ -198,15 +251,33 @@ pub async fn serve_resident(socket: Option<PathBuf>) -> io::Result<()> {
     };
     prepare_socket(&socket)?;
     let engine = bootstrap().await?;
-    let mut ingress = oxcrawl_fetch_uring::RingStreamIngress::start_unix(&socket)?;
     let _cleanup = Removed {
-        paths: vec![socket.clone(), pid_file(&socket)],
+        paths: vec![socket.clone(), pid_file(&socket), backend_file(&socket)],
     };
-    chmod(&socket, 0o600)?;
-    write_pid(&pid_file(&socket))?;
-    eprintln!("oxcrawl-local resident ready");
+    if engine.is_polling() {
+        let listener = compio::net::UnixListener::bind(&socket).await?;
+        mark_ready(&socket, &engine)?;
+        run_polling(listener, engine).await
+    } else {
+        let ingress = oxcrawl_fetch_uring::RingStreamIngress::start_unix(&socket)?;
+        mark_ready(&socket, &engine)?;
+        run_ring(ingress, engine).await
+    }
+}
 
-    let (shutdown_tx, mut shutdown) = oxcrawl_async::sync::watch::channel(false);
+fn mark_ready(socket: &Path, engine: &LocalEngine) -> io::Result<()> {
+    chmod(socket, 0o600)?;
+    write_pid(&pid_file(socket))?;
+    write_text(
+        &backend_file(socket),
+        &format!("{}\n", engine.backend_name()),
+    )?;
+    eprintln!("oxcrawl-local resident ready");
+    Ok(())
+}
+
+fn watch_stop() -> oxcrawl_async::sync::watch::Receiver<bool> {
+    let (shutdown_tx, shutdown) = oxcrawl_async::sync::watch::channel(false);
     // Detach so dropping the join handle cannot cancel the watcher and close
     // the channel. A closed channel would look like a shutdown request.
     oxcrawl_async::spawn_detached(async move {
@@ -224,7 +295,14 @@ pub async fn serve_resident(socket: Option<PathBuf>) -> io::Result<()> {
         }
         std::future::pending::<()>().await
     });
+    shutdown
+}
 
+async fn run_ring(
+    mut ingress: oxcrawl_fetch_uring::RingStreamIngress,
+    engine: LocalEngine,
+) -> io::Result<()> {
+    let mut shutdown = watch_stop();
     oxcrawl_async::island::initialize();
     let mut connections = oxcrawl_async::JoinSet::new();
     while !*shutdown.borrow() {
@@ -274,6 +352,122 @@ pub async fn serve_resident(socket: Option<PathBuf>) -> io::Result<()> {
             ingress.join().await
         }
     }
+}
+
+async fn run_polling(listener: compio::net::UnixListener, engine: LocalEngine) -> io::Result<()> {
+    let mut shutdown = watch_stop();
+    oxcrawl_async::island::initialize();
+    let (done_tx, mut done_rx) =
+        tokio::sync::mpsc::channel::<()>(oxcrawl_fetch_uring::STREAM_INGRESS_CONNECTIONS);
+    let mut active = 0usize;
+    while !*shutdown.borrow() {
+        let idle = oxcrawl_async::time::sleep(IDLE);
+        oxcrawl_async::select! {
+            biased;
+            result = shutdown.changed() => {
+                if result.is_ok() && *shutdown.borrow() {
+                    break;
+                }
+            }
+            Some(()) = done_rx.recv() => {
+                active = active.saturating_sub(1);
+            }
+            accepted = listener.accept(), if active < oxcrawl_fetch_uring::STREAM_INGRESS_CONNECTIONS => {
+                let Ok((stream, _)) = accepted else {
+                    break;
+                };
+                active += 1;
+                let engine = engine.clone();
+                let done_tx = done_tx.clone();
+                // The compio socket is not Send. This task stays on the runtime thread.
+                compio::runtime::spawn(async move {
+                    if let Err(error) = conversation_polling(stream, engine).await {
+                        tracing::debug!(%error, "resident connection closed");
+                    }
+                    let _ = done_tx.send(()).await;
+                })
+                .detach();
+            }
+            _ = idle, if active == 0 => break,
+        }
+    }
+    let drain = Instant::now() + Duration::from_secs(5);
+    while active > 0 && Instant::now() < drain {
+        oxcrawl_async::select! {
+            Some(()) = done_rx.recv() => active = active.saturating_sub(1),
+            _ = oxcrawl_async::time::sleep(Duration::from_millis(50)) => {}
+        }
+    }
+    Ok(())
+}
+
+async fn conversation_polling(
+    mut stream: compio::net::UnixStream,
+    engine: LocalEngine,
+) -> io::Result<()> {
+    let request = match read_compio_request(&mut stream).await {
+        Ok(request) => request,
+        Err(error) => {
+            let page = LocalPage::failed("", "bad_request", "validation", error.to_string());
+            return write_compio_json(&mut stream, &page).await;
+        }
+    };
+    let batch = request.is_batch();
+    let queries = match request.into_queries() {
+        Ok(queries) => queries,
+        Err(page) => {
+            if batch {
+                return write_compio_json(&mut stream, &vec![*page]).await;
+            }
+            return write_compio_json(&mut stream, &*page).await;
+        }
+    };
+    if batch {
+        let pages = fetch_pages_bridged(engine, queries).await;
+        return write_compio_json(&mut stream, &pages).await;
+    }
+    let query = queries
+        .into_iter()
+        .next()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing url"))?;
+    let page = fetch_page_bridged(engine, query).await;
+    write_compio_json(&mut stream, &page).await
+}
+
+async fn read_compio_request(stream: &mut compio::net::UnixStream) -> io::Result<ResidentRequest> {
+    let payload = match oxcrawl_async::timeout(REQUEST_TIMEOUT, read_compio_payload(stream)).await {
+        Ok(payload) => payload?,
+        Err(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "resident request timed out",
+            ));
+        }
+    };
+    serde_json::from_slice(&payload)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+async fn read_compio_payload(stream: &mut compio::net::UnixStream) -> io::Result<Vec<u8>> {
+    use compio::io::AsyncReadExt;
+    let header = stream.read_exact(vec![0u8; 4]).await;
+    header.0?;
+    let len = frame_len(&header.1)?;
+    let body = stream.read_exact(vec![0u8; len]).await;
+    body.0?;
+    Ok(body.1)
+}
+
+async fn write_compio_json(
+    stream: &mut compio::net::UnixStream,
+    value: &impl serde::Serialize,
+) -> io::Result<()> {
+    use compio::io::AsyncWriteExt;
+    let payload = serde_json::to_vec(value).map_err(io::Error::other)?;
+    let frame = encode_frame(&payload)?;
+    let written = stream.write_all(frame).await;
+    written.0?;
+    Ok(())
 }
 
 async fn conversation(mut io: DuplexStream, engine: LocalEngine) -> io::Result<()> {
@@ -563,15 +757,75 @@ fn pid_file(socket: &Path) -> PathBuf {
         .join("resident.pid")
 }
 
+fn backend_file(socket: &Path) -> PathBuf {
+    socket
+        .parent()
+        .unwrap_or(Path::new("."))
+        .join("resident.backend")
+}
+
 fn write_pid(path: &Path) -> io::Result<()> {
+    write_text(path, &format!("{}\n", std::process::id()))
+}
+
+fn write_text(path: &Path, text: &str) -> io::Result<()> {
     let fd = open_fd(path, libc::O_CREAT | libc::O_TRUNC | libc::O_WRONLY, 0o600)?;
-    let text = format!("{}\n", std::process::id());
     // SAFETY: `fd` owns a writable file and `text` stays alive through the call.
     let wrote = unsafe { libc::write(fd.as_raw_fd(), text.as_ptr().cast(), text.len()) };
     if wrote < 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+fn read_text(path: &Path) -> Option<String> {
+    let fd = open_fd(path, libc::O_RDONLY, 0).ok()?;
+    let mut buf = [0u8; 64];
+    // SAFETY: `buf` is writable for 64 bytes and `fd` owns a readable file.
+    let n = unsafe { libc::read(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+    if n <= 0 {
+        return None;
+    }
+    let text = std::str::from_utf8(&buf[..n as usize]).ok()?.trim();
+    if text.is_empty() {
+        None
+    } else {
+        Some(text.to_owned())
+    }
+}
+
+fn chromium_on_path() -> bool {
+    let Some(path) = std::env::var_os("PATH") else {
+        return false;
+    };
+    const NAMES: &[&str] = &[
+        "chromium",
+        "chromium-browser",
+        "google-chrome",
+        "google-chrome-stable",
+    ];
+    for directory in std::env::split_paths(&path) {
+        for name in NAMES {
+            if is_executable(&directory.join(name)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_executable(path: &Path) -> bool {
+    let Ok(path) = path_cstr(path) else {
+        return false;
+    };
+    let mut info = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `path` is nul-terminated and `info` is written by stat before it is read.
+    if unsafe { libc::stat(path.as_ptr(), info.as_mut_ptr()) } != 0 {
+        return false;
+    }
+    // SAFETY: stat returned success, so `info` is initialized.
+    let info = unsafe { info.assume_init() };
+    info.st_mode & libc::S_IFMT == libc::S_IFREG && info.st_mode & 0o111 != 0
 }
 
 fn read_pid(path: &Path) -> Option<u32> {

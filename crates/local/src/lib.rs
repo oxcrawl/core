@@ -1,18 +1,24 @@
 //! Local page fetch for `oxcrawl-local`.
 //!
-//! Linux `fetch` reuses one resident io_uring crawler. macOS and Windows fetch
-//! in the calling process. Neither path opens TiKV, S3, or the public Gateway,
-//! and neither returns billing fields. Local fetches are unsigned and are not
+//! Linux `fetch` reuses one resident crawler. That crawler uses io_uring, and
+//! falls back to compio's polling driver when the ring cannot start. macOS and
+//! Windows fetch in the calling process. Neither path opens TiKV, S3, or the
+//! public Gateway, and neither returns billing fields. Local fetches are unsigned and are not
 //! rate limited. One call can fetch many pages at once.
 
 mod app;
 #[cfg(target_os = "linux")]
+mod bridge;
+#[cfg(target_os = "linux")]
 mod http;
 mod mcp;
+#[cfg(target_os = "linux")]
+mod polling;
 #[cfg(any(test, not(target_os = "linux")))]
 mod portable;
 #[cfg(any(test, not(target_os = "linux")))]
 mod portable_http;
+mod render;
 #[cfg(target_os = "linux")]
 mod resident;
 
@@ -30,7 +36,10 @@ pub use mcp::{LocalMcp, serve_stdio};
 #[cfg(not(target_os = "linux"))]
 pub use portable_http::serve_mcp_http;
 #[cfg(target_os = "linux")]
-pub use resident::{fetch_resident, fetch_resident_many, serve_resident};
+pub use resident::{
+    ResidentStatus, fetch_resident, fetch_resident_many, resident_status, serve_resident,
+    stop_resident,
+};
 
 /// Pages one local process may fetch at the same time.
 pub const LOCAL_IN_FLIGHT: usize = 256;
@@ -160,14 +169,40 @@ pub fn tokens_match(expected: &str, provided: &str) -> bool {
     mismatch == 0
 }
 
-/// Fetch engine. Linux holds the in-process crawler. Other operating systems
-/// use the portable fetcher in this crate.
+/// Which local backend is serving pages.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LocalBackend {
+    IoUring,
+    Polling,
+}
+
+/// Fetch engine. Linux holds the in-process crawler, or the polling fetcher
+/// when io_uring cannot start. Other operating systems use the portable fetcher.
 #[derive(Clone)]
 pub struct LocalEngine {
     #[cfg(target_os = "linux")]
-    crawler: Arc<Crawler>,
+    backend: LocalBackend,
+    #[cfg(target_os = "linux")]
+    crawler: Option<Arc<Crawler>>,
     #[cfg(target_os = "linux")]
     browser_ready: bool,
+    #[cfg(target_os = "linux")]
+    polling: Option<polling::PollingJobs>,
+}
+
+#[cfg(target_os = "linux")]
+impl LocalEngine {
+    pub(crate) fn is_polling(&self) -> bool {
+        self.backend == LocalBackend::Polling
+    }
+
+    pub(crate) fn backend_name(&self) -> &'static str {
+        match self.backend {
+            LocalBackend::IoUring => "io_uring",
+            LocalBackend::Polling => "polling",
+        }
+    }
 }
 
 /// Starts the local engine. On Linux, Redis is left unused unless the caller
@@ -175,34 +210,110 @@ pub struct LocalEngine {
 pub async fn bootstrap() -> std::io::Result<LocalEngine> {
     #[cfg(target_os = "linux")]
     {
-        let chromium = oxcrawl_fetch_uring::find_chromium_on_path()
-            .ok()
-            .flatten()
-            .is_some();
-        match start_crawler(chromium).await {
-            Ok(crawler) => {
-                install_local_pace(&crawler)?;
-                Ok(LocalEngine {
-                    crawler: Arc::new(crawler),
-                    browser_ready: chromium,
-                })
+        match io_choice()? {
+            IoChoice::Polling => {
+                eprintln!("oxcrawl-local io: polling");
+                Ok(polling_engine())
             }
-            Err(error) if chromium => {
-                tracing::warn!(%error, "Chromium startup probe failed; HTTP fetch remains available");
-                let crawler = start_crawler(false).await?;
-                install_local_pace(&crawler)?;
-                Ok(LocalEngine {
-                    crawler: Arc::new(crawler),
-                    browser_ready: false,
-                })
-            }
-            Err(error) => Err(error),
+            IoChoice::RequireRing => start_uring_engine().await,
+            IoChoice::PreferRing => match oxcrawl_fetch_uring::ring_available() {
+                Ok(()) => match start_uring_engine().await {
+                    Ok(engine) => Ok(engine),
+                    Err(error) => {
+                        eprintln!(
+                            "oxcrawl-local io_uring unavailable ({error}); using the polling driver"
+                        );
+                        Ok(polling_engine())
+                    }
+                },
+                Err(error) => {
+                    eprintln!(
+                        "oxcrawl-local io_uring unavailable ({error}); using the polling driver"
+                    );
+                    Ok(polling_engine())
+                }
+            },
         }
     }
     #[cfg(not(target_os = "linux"))]
     {
         Ok(LocalEngine {})
     }
+}
+
+#[cfg(target_os = "linux")]
+enum IoChoice {
+    PreferRing,
+    RequireRing,
+    Polling,
+}
+
+/// Backend a new local process would use. A running resident reports its own.
+#[cfg(target_os = "linux")]
+pub(crate) fn local_io_label() -> std::io::Result<&'static str> {
+    match io_choice()? {
+        IoChoice::Polling => Ok("polling"),
+        IoChoice::RequireRing => Ok("io_uring"),
+        IoChoice::PreferRing => {
+            if oxcrawl_fetch_uring::ring_available().is_ok() {
+                Ok("io_uring")
+            } else {
+                Ok("polling")
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn io_choice() -> std::io::Result<IoChoice> {
+    match std::env::var("OXCRAWL_LOCAL_IO") {
+        Ok(value) if value == "polling" => Ok(IoChoice::Polling),
+        Ok(value) if value == "io_uring" => Ok(IoChoice::RequireRing),
+        Err(std::env::VarError::NotPresent) => Ok(IoChoice::PreferRing),
+        _ => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "OXCRAWL_LOCAL_IO must be io_uring or polling",
+        )),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn polling_engine() -> LocalEngine {
+    LocalEngine {
+        backend: LocalBackend::Polling,
+        crawler: None,
+        browser_ready: false,
+        polling: Some(polling::start_jobs()),
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn start_uring_engine() -> std::io::Result<LocalEngine> {
+    let chromium = oxcrawl_fetch_uring::find_chromium_on_path()
+        .ok()
+        .flatten()
+        .is_some();
+    match start_crawler(chromium).await {
+        Ok(crawler) => finish_uring(crawler, chromium),
+        Err(error) if chromium => {
+            tracing::warn!(%error, "Chromium startup probe failed; HTTP fetch remains available");
+            let crawler = start_crawler(false).await?;
+            finish_uring(crawler, false)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn finish_uring(crawler: Crawler, browser_ready: bool) -> std::io::Result<LocalEngine> {
+    install_local_pace(&crawler)?;
+    eprintln!("oxcrawl-local io: io_uring");
+    Ok(LocalEngine {
+        backend: LocalBackend::IoUring,
+        crawler: Some(Arc::new(crawler)),
+        browser_ready,
+        polling: None,
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -302,6 +413,9 @@ pub async fn fetch_pages(engine: &LocalEngine, queries: Vec<PageQuery>) -> Vec<L
 
 #[cfg(target_os = "linux")]
 async fn linux_fetch(engine: &LocalEngine, query: PageQuery) -> LocalPage {
+    if let Some(jobs) = &engine.polling {
+        return jobs.one(query).await;
+    }
     if query.fetch_mode == LocalFetchMode::Browser && !engine.browser_ready {
         return LocalPage::failed(
             &query.url,
@@ -324,6 +438,8 @@ async fn linux_fetch(engine: &LocalEngine, query: PageQuery) -> LocalPage {
     let url = query.url.clone();
     let result = engine
         .crawler
+        .as_ref()
+        .expect("io_uring crawler")
         .arun(&url, config)
         .await
         .into_iter()
@@ -336,6 +452,9 @@ async fn linux_fetch(engine: &LocalEngine, query: PageQuery) -> LocalPage {
 
 #[cfg(target_os = "linux")]
 async fn linux_fetch_many(engine: &LocalEngine, queries: Vec<PageQuery>) -> Vec<LocalPage> {
+    if let Some(jobs) = &engine.polling {
+        return jobs.many(queries).await;
+    }
     let mut slots = Vec::with_capacity(queries.len());
     let mut runnable = Vec::new();
     for (index, query) in queries.into_iter().enumerate() {
@@ -365,7 +484,12 @@ async fn linux_fetch_many(engine: &LocalEngine, queries: Vec<PageQuery>) -> Vec<
         .iter()
         .map(|(_, query)| query.url.clone())
         .collect();
-    let results = engine.crawler.arun_many(&urls, config).await;
+    let results = engine
+        .crawler
+        .as_ref()
+        .expect("io_uring crawler")
+        .arun_many(&urls, config)
+        .await;
     for ((index, query), result) in runnable.into_iter().zip(results) {
         slots[index] = Some(page_from_result(query.url, result));
     }
@@ -464,8 +588,7 @@ pub async fn fetch_pages_bridged(engine: LocalEngine, queries: Vec<PageQuery>) -
             .first()
             .map(|query| query.url.clone())
             .unwrap_or_default();
-        let joined =
-            oxcrawl_async::spawn(async move { fetch_pages(&engine, queries).await }).await;
+        let joined = oxcrawl_async::spawn(async move { fetch_pages(&engine, queries).await }).await;
         match joined {
             Ok(pages) => pages,
             Err(error) => vec![LocalPage::failed(

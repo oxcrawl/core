@@ -3102,6 +3102,7 @@ dependencies = [
  "hyper-util",
  "libc",
  "rmcp",
+ "rustls 0.23.48",
  "schemars",
  "serde",
  "serde_json",

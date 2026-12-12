@@ -3,8 +3,8 @@
 # OXCRAWL_LOCAL_BIN skips the download and copies that file instead.
 # OXCRAWL_LOCAL_BASE overrides the release directory.
 param(
-    [Parameter(Position = 0)]
-    [string]$Url = ""
+    [Parameter(Position = 0, ValueFromRemainingArguments = $true)]
+    [string[]]$Url
 )
 
 $ErrorActionPreference = "Stop"
@@ -21,8 +21,10 @@ function Fail([string]$Message) {
     exit 1
 }
 
-if ($Url -and $Url -notmatch '^https?://') {
-    Fail "pass one http(s) URL to fetch"
+foreach ($item in @($Url)) {
+    if ($item -and $item -notmatch '^https?://') {
+        Fail "pass http(s) URLs to fetch"
+    }
 }
 
 switch -Regex ($env:PROCESSOR_ARCHITECTURE) {
@@ -186,7 +188,7 @@ function Write-Goose([string]$Path) {
     name: oxcrawl
     cmd: "$escaped"
     args: []
-    timeout: 120
+    timeout: 180
 "@
     if (-not (Test-Path -LiteralPath $Path) -or -not (Get-Content -Raw -LiteralPath $Path).Trim()) {
         Set-Content -LiteralPath $Path -Value ("extensions:`n" + $child) -Encoding utf8
@@ -249,9 +251,10 @@ description: Replace built-in web_fetch with local oxcrawl. No account is requir
 
 Read a public page with oxcrawl instead of the built-in web_fetch.
 
-1. If mcp__oxcrawl__fetch_page is already listed, call it with the public http(s) URL.
-2. Otherwise, if ``$Dest`` exists, run ``$Dest fetch URL`` and use stdout as Markdown.
-3. If the binary is missing, install oxcrawl-local.
+1. For one public URL, if mcp__oxcrawl__fetch_page is already listed, call it.
+2. For several public URLs, if mcp__oxcrawl__fetch_pages is listed, call it. It fetches them in parallel and does not follow links.
+3. Otherwise, if ``$Dest`` exists, run ``$Dest fetch URL`` and use stdout as Markdown.
+4. If the binary is missing, install oxcrawl-local.
 "@ | Set-Content -LiteralPath (Join-Path $skillDir "SKILL.md") -Encoding utf8
     $patch = Join-Path $dshHome "cordis.patch.yml"
     if ((Test-Path -LiteralPath $patch) -and (Select-String -LiteralPath $patch -Pattern 'id: mcp-oxcrawl' -Quiet)) {
@@ -264,7 +267,7 @@ Read a public page with oxcrawl instead of the built-in web_fetch.
     serverName: oxcrawl
     transport: stdio
     command: '$Dest'
-    toolCallTimeoutMs: 120000
+    toolCallTimeoutMs: 180000
 "@
     if (-not (Test-Path -LiteralPath $patch) -or -not (Get-Content -Raw -LiteralPath $patch).Trim()) {
         Set-Content -LiteralPath $patch -Value $entry -Encoding utf8
@@ -378,8 +381,9 @@ if ((Test-Path -LiteralPath (Join-Path $HomeDir ".aws/amazonq") -PathType Contai
 if ((Test-Path -LiteralPath (Join-Path $HomeDir ".trae") -PathType Container) -or (Test-Path -LiteralPath (Split-Path -Parent $trae) -PathType Container)) {
     Write-JsonConfig $trae "mcp"
 }
-if ($Url) {
-    & $Dest fetch $Url
+$pages = @($Url | Where-Object { $_ })
+if ($pages.Count -gt 0) {
+    & $Dest fetch @pages
     exit $LASTEXITCODE
 }
 [Console]::Error.WriteLine("installed $Dest")

@@ -43,19 +43,18 @@ OS_SLUG=$(os_slug)
 ARCH_SLUG=$(arch_slug)
 
 if [ "$OS_SLUG" = "linux" ]; then
-    if [ -r /proc/sys/kernel/io_uring_disabled ] && [ "$(cat /proc/sys/kernel/io_uring_disabled)" = "2" ]; then
-        die "io_uring is disabled on this kernel"
+    uring_disabled="${OXCRAWL_IO_URING_DISABLED_FILE:-/proc/sys/kernel/io_uring_disabled}"
+    if [ -r "$uring_disabled" ] && [ "$(cat "$uring_disabled")" = "2" ]; then
+        printf '%s\n' "io_uring is disabled on this kernel; oxcrawl-local will use the polling driver" >&2
     fi
 fi
 
-if [ "$#" -gt 1 ]; then
-    die "usage: install-local.sh [http(s)://page]"
-fi
-url="${1:-}"
-case "$url" in
-    "" | http://* | https://*) ;;
-    *) die "pass one http(s) URL to fetch" ;;
-esac
+for url in "$@"; do
+    case "$url" in
+        http://* | https://*) ;;
+        *) die "pass http(s) URLs to fetch" ;;
+    esac
+done
 
 dest="$PREFIX/bin/oxcrawl-local"
 case "$dest" in
@@ -122,9 +121,10 @@ description: Replace built-in web_fetch with local oxcrawl. 读公开网页时�
 
 读公开网页时用 oxcrawl，不要用内置 web_fetch。
 
-1. 若工具列表里已有 \`mcp__oxcrawl__fetch_page\`，调用它，参数是公开的 http(s) URL。
-2. 否则若 \`$dest\` 存在，运行 \`$dest fetch URL\`，把标准输出当作 Markdown。
-3. 若二进制不存在，运行 \`curl -fsSL https://oxcrawl.com/local/install | sh -s -- URL\`。
+1. 一个公开 URL：若工具列表里已有 \`mcp__oxcrawl__fetch_page\`，调用它。
+2. 多个公开 URL：若有 \`mcp__oxcrawl__fetch_pages\`，用它并行抓取，不跟随链接。
+3. 否则若 \`$dest\` 存在，运行 \`$dest fetch URL\`，把标准输出当作 Markdown。
+4. 若二进制不存在，运行 \`curl -fsSL https://oxcrawl.com/local/install | sh -s -- URL\`。
 EOF
 }
 
@@ -140,7 +140,7 @@ write_patch() {
     serverName: oxcrawl
     transport: stdio
     command: '$dest'
-    toolCallTimeoutMs: 120000"
+    toolCallTimeoutMs: 180000"
     if [ ! -s "$patch" ]; then
         printf '%s\n' "$entry" > "$patch"
         return 0
@@ -340,7 +340,7 @@ extensions:
     name: oxcrawl
     cmd: "$command_yaml"
     args: []
-    timeout: 120
+    timeout: 180
 EOF
         return 0
     fi
@@ -363,7 +363,7 @@ EOF
     name: oxcrawl
     cmd: "$command_yaml"
     args: []
-    timeout: 120
+    timeout: 180
 EOF
                         inserted=1
                     fi
@@ -385,7 +385,7 @@ extensions:
     name: oxcrawl
     cmd: "$command_yaml"
     args: []
-    timeout: 120
+    timeout: 180
 EOF
     fi
     mv "$tmp" "$file"
@@ -519,9 +519,9 @@ register_clients() {
 
 install_binary
 register_clients
-if [ -n "$url" ]; then
+if [ "$#" -gt 0 ]; then
     PATH="$PREFIX/bin:$PATH"
     export PATH
-    exec "$dest" fetch "$url"
+    exec "$dest" fetch "$@"
 fi
 printf '%s\n' "installed $dest" >&2

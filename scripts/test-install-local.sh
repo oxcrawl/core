@@ -15,7 +15,8 @@ if [ "$1" = "--version" ]; then
     exit 0
 fi
 if [ "$1" = "fetch" ]; then
-    printf 'markdown:%s\n' "$2"
+    shift
+    printf 'markdown:%s\n' "$*"
     exit 0
 fi
 echo "unexpected: $*" >&2
@@ -37,7 +38,9 @@ test -x "$home/.local/bin/oxcrawl-local"
 test -f "$home/.dsh/skills/oxcrawl-local/SKILL.md"
 grep -q 'oxcrawl-local' "$home/.dsh/skills/oxcrawl-local/SKILL.md"
 grep -q 'web_fetch' "$home/.dsh/skills/oxcrawl-local/SKILL.md"
+grep -q 'fetch_pages' "$home/.dsh/skills/oxcrawl-local/SKILL.md"
 grep -q 'id: mcp-oxcrawl' "$home/.dsh/cordis.patch.yml"
+grep -q '180000' "$home/.dsh/cordis.patch.yml"
 grep -q "command: '$home/.local/bin/oxcrawl-local'" "$home/.dsh/cordis.patch.yml"
 
 # A second run keeps one MCP entry and does not download.
@@ -66,6 +69,28 @@ if HOME="$home" \
     >/dev/null 2>&1; then
     echo "non-http URL was accepted" >&2
     exit 1
+fi
+
+many=$(
+    HOME="$home" \
+        OXCRAWL_LOCAL_BIN="$stub" \
+        OXCRAWL_LOCAL_PREFIX="$home/.local" \
+        DSH_HOME="$home/.dsh" \
+        sh "$root/scripts/install-local.sh" "https://example.com/a" "https://example.com/b"
+)
+printf '%s\n' "$many" | grep -qx 'markdown:https://example.com/a https://example.com/b'
+
+if [ "$(uname -s)" = "Linux" ]; then
+    printf '2\n' > "$work/uring-disabled"
+    uring_err="$work/uring-err"
+    HOME="$home" \
+        OXCRAWL_LOCAL_BIN="$stub" \
+        OXCRAWL_LOCAL_PREFIX="$home/.local" \
+        DSH_HOME="$home/.dsh" \
+        OXCRAWL_IO_URING_DISABLED_FILE="$work/uring-disabled" \
+        sh "$root/scripts/install-local.sh" >/dev/null 2>"$uring_err"
+    grep -q 'polling' "$uring_err"
+    test -x "$home/.local/bin/oxcrawl-local"
 fi
 
 # Register every detected client, and leave undetected clients untouched.
@@ -138,6 +163,7 @@ grep -q '"other"' "$clients/.config/opencode/opencode.json"
 grep -q '# oxcrawl-local' "$clients/.config/goose/config.yaml"
 grep -q 'cmd: keep' "$clients/.config/goose/config.yaml"
 grep -q "cmd: \"$clients/.local/bin/oxcrawl-local\"" "$clients/.config/goose/config.yaml"
+grep -q 'timeout: 180' "$clients/.config/goose/config.yaml"
 grep -q '"oxcrawl"' "$clients/.aws/amazonq/mcp.json"
 grep -q '"oxcrawl"' "$clients/.config/Trae/User/mcp.json"
 grep -q '"command"' "$clients/.config/Trae/User/mcp.json"
@@ -191,7 +217,8 @@ fi
 
 grep -q 'oxcrawl-local.exe' "$root/scripts/install-local.ps1"
 grep -q 'mcpServers' "$root/scripts/install-local.ps1"
-grep -q 'fetch' "$root/scripts/install-local.ps1"
+grep -q 'fetch_pages' "$root/scripts/install-local.ps1"
+grep -q '180000' "$root/scripts/install-local.ps1"
 grep -q 'context_servers' "$root/scripts/install-local.ps1"
 grep -q 'saoudrizwan.claude-dev' "$root/scripts/install-local.ps1"
 grep -q 'Code - Insiders' "$root/scripts/install-local.sh"

@@ -4,7 +4,7 @@
 //! trait. Inside each shard, connections are completion-driven state machines.
 
 mod capabilities;
-pub use capabilities::RingCapabilities;
+pub use capabilities::{RingCapabilities, ring_available};
 mod dns;
 mod dns_ring;
 mod engine;

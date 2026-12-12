@@ -35,11 +35,14 @@ is required. The hosted API remains the Gateway: identity, quotas, and billing
 stay there. The snippets below are the manual entries for the original clients
 when automatic registration cannot merge an existing file.
 
-Linux uses the in-process io_uring crawler. macOS and Windows use the portable
-fetcher in `oxcrawl-local`: HTTP GET and HTML to Markdown through
-`oxcrawl-html`. Local fetch does not request robots.txt. The portable fetcher
-is not the io_uring engine. The regional worker still enforces robots.txt. `fetch_mode=browser` stays on the Linux engine when Chromium is
-installed. The regional worker remains Linux and io_uring.
+Linux uses the in-process io_uring crawler. When that ring cannot start, local
+fetch and `--listen` continue on compio's polling driver, which is epoll on
+Linux. `oxcrawl-local status` reports `io: io_uring` or `io: polling`. The
+regional worker still requires io_uring and does not use this fallback.
+`fetch_mode=browser` needs the io_uring crawler and Chromium. macOS and Windows
+use the portable fetcher in `oxcrawl-local`: HTTP GET and HTML to Markdown
+through `oxcrawl-html`. Local fetch on the polling and portable paths does not
+request robots.txt. The regional worker still enforces robots.txt.
 
 ```bash
 curl -fsSL https://oxcrawl.com/local/install | sh -s -- https://example.com
@@ -59,12 +62,16 @@ and named `oxcrawl-local-<version>-<os>-<arch>.tar.gz`. The published set is
 `oxcrawl-local-0.1.0-darwin-aarch64.tar.gz`, or
 `oxcrawl-local-0.1.0-windows-x86_64.tar.gz`. Windows archives contain
 `oxcrawl-local.exe`.
-`oxcrawl-local fetch URL` prints Markdown. Several URLs in one command run at
-the same time and print a JSON array of page results. Local fetches are not
+`oxcrawl-local fetch URL` prints Markdown. `oxcrawl-local fetch --json URL`
+prints a JSON array of one page. Several URLs in one command run at
+the same time and print a JSON array of page results. The installer accepts
+the same list and passes it to `fetch`. Local fetches are not
 signed and are not rate limited: `OXCRAWL_REQUEST_SIGNING_REQUIRED` and
 `OXCRAWL_RPS` do not apply. A publisher 429 or 503 still applies its cooldown.
 On Linux the first fetch starts a background crawler and later fetches reuse
-it until it has been idle for 10 minutes. With no arguments the same binary
+it until it has been idle for 10 minutes. `oxcrawl-local status` prints the
+version, socket, resident pid, I/O backend, and whether Chromium is on `PATH`.
+`oxcrawl-local stop` stops that crawler. With no arguments the same binary
 speaks MCP on stdio. `fetch_page` fetches one URL. `fetch_pages` fetches many
 URLs in parallel and does not follow links. `oxcrawl-local --listen 127.0.0.1:8765`
 serves Streamable HTTP on `/mcp` with no token. A non-loopback address requires

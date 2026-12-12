@@ -48,3 +48,13 @@ impl RingCapabilities {
         Ok(report)
     }
 }
+
+/// Opens a throwaway ring and checks the opcodes a local crawler needs.
+///
+/// `oxcrawl-local` uses this before it starts the fetch engine. A failure here
+/// is a ring problem. The regional worker does not treat it as a reason to
+/// change backends.
+pub fn ring_available() -> io::Result<()> {
+    let ring = IoUring::builder().setup_no_sqarray().build(32)?;
+    RingCapabilities::probe(&ring).map(|_| ())
+}
