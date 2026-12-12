@@ -14,15 +14,13 @@ SHA = re.compile(r'[0-9a-f]{40}')
 S3_VERSION = re.compile(r'[A-Za-z0-9._+/-]{1,256}')
 NATIVE_BUCKET = config.native_bucket
 NATIVE_PREFIX = {'signer': 'core', 'browser': 'core', 'worker': 'core',
-                 'admit': 'core', 'gateway': 'gateway', 'edge': 'pingora'}
+                 'admit': 'core'}
 # This order is also the activation order. Independent starts happen in parallel.
 COMPONENTS = {
     'signer': ('core', 'oxcrawl'),
     'browser': ('core', 'oxcrawl-browser'),
     'worker': ('core', 'oxcrawl'),
     'admit': ('core', 'oxcrawl'),
-    'gateway': ('oxcrawl-gateway', 'oxcrawl-gateway'),
-    'edge': ('oxcrawl-gateway', 'oxcrawl-gateway'),
     'web': ('oxcrawl-web', None),
 }
 
@@ -71,8 +69,7 @@ def parse(data):
                     or artifact['version_id'] == 'null'):
                 raise ValueError(f'Invalid {component} native artifact version')
             location = f"s3://{NATIVE_BUCKET}/{prefix}/{artifact['commit']}/"
-            suffix = '.tar.gz' if component == 'gateway' else ''
-            if not re.fullmatch(re.escape(location) + DIGEST.pattern + re.escape(suffix), value):
+            if not re.fullmatch(re.escape(location) + DIGEST.pattern, value):
                 raise ValueError(f'Unexpected native artifact location for {component}')
             if component == 'browser' and not DIGEST.fullmatch(artifact['runtime_digest']):
                 raise ValueError('Native Browser requires a pinned runtime digest')

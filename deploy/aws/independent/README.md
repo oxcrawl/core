@@ -4,11 +4,12 @@ This runbook describes the historical Tokyo split of application releases on
 one host. For multi-AZ or dual-region deployment, use the
 [regional ECS migration package](../regional/README.md).
 
+Identity, quotas, and billing are outside this repository.
+
 Service ownership:
 - `oxcrawl-data`: PD, TiKV and PostgreSQL; never updated by application CI.
 - `oxcrawl-worker`: admit and the two HTTP fetch replicas.
 - `oxcrawl-browser`: the browser fetch replica.
-- `oxcrawl-gateway`: public API.
 - `oxcrawl-web`: public site and reverse proxy.
 
 Tasks use host networking and are explicitly pinned to the existing EC2
@@ -43,7 +44,7 @@ python3 migrate.py apply --directory /private/path/plan
 ```
 
 Prepare curl-enabled application images and a digest-pinned image map keyed
-by `worker`, `browser` and `gateway`, then use the `images` action before apply. The
+by `worker` and `browser`, then use the `images` action before apply. The
 stored original task and rollback files must remain untouched. Do not reuse
 mutable image tags in task definitions.
 
@@ -92,8 +93,8 @@ IAM permissions have been restored. Empty split services remain for inspection.
 
 Run `python3 test_topology.py` and each repository's
 `python3 .github/scripts/test-independent-rollout.py` before migration. Afterwards
-check all five service tasks are HEALTHY, all worker `/ready` endpoints return
-200, gateway `/health` returns 200, and public site/API checks succeed. Confirm
+check the service tasks are HEALTHY, all worker `/ready` endpoints return
+200, and public site checks succeed. Confirm
 containers have their expected images and original mounts. Record data task
 ARN, deploy one app and verify the data task ARN does not change. Repeat an
 identical release and verify no revision is registered and no task restarts.
@@ -102,8 +103,8 @@ identical release and verify no revision is registered and no task restarts.
 
 CI uses the AWS CLI `services-stable` count/cardinality condition plus exact
 revision, RUNNING desired status and task HEALTHY checks. The same task must
-pass two observations separated by five seconds. Gateway and web additionally
-verify their public HTTPS health endpoints. This reports when the application
+pass two observations separated by five seconds. Web additionally
+verifies its public HTTPS health endpoint. This reports when the application
 is serving healthily, not when the ECS control-plane `rolloutState` text finally
 changes to COMPLETED. ECS circuit-breaker rollback remains enabled. The final
 ECS rollout state is printed explicitly, so pending finalization is visible.

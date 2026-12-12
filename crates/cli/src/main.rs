@@ -15,7 +15,7 @@ use std::sync::Arc;
 #[derive(Parser)]
 #[command(
     name = "oxcrawl-worker",
-    about = "Crawl worker. Public calls go to oxcrawl-gateway."
+    about = "Crawl worker for local and LAN deployment."
 )]
 struct Cli {
     #[command(subcommand)]

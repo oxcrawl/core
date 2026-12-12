@@ -114,7 +114,6 @@ class Config:
         self.security_bucket = f"oxcrawl-security-audit-{region}-{account}"
         self.results_bucket = values.get("OXCRAWL_RESULTS_BUCKET") or f"oxcrawl-{region}-{account}"
         self.oidc_subject_core = values.get("OXCRAWL_OIDC_SUBJECT_CORE", "")
-        self.oidc_subject_gateway = values.get("OXCRAWL_OIDC_SUBJECT_GATEWAY", "")
         self.oidc_subject_web = values.get("OXCRAWL_OIDC_SUBJECT_WEB", "")
 
 

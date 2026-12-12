@@ -110,8 +110,8 @@ A manifest uses the digest of the host's current release as `base` and an
 an `artifact` reference pinned by SHA-256. Version 2 supports native binaries
 from the Tokyo release bucket and pins the S3 `version_id`. Native Browser
 also requires a `runtime_digest` for Chromium. Native Worker, Admit, Browser
-and signer entries in a manifest share one Core executable. Gateway and
-Pingora entries share a repository commit. Manifests containing only legacy
+and signer entries in a manifest share one Core executable. Identity, quotas,
+and billing are outside this repository. Manifests containing only legacy
 artifact references can continue using version 1.
 
 The controller consumes one manifest per host. Use the seeded `last_release`
@@ -181,17 +181,17 @@ Admit and HTTP Fetch probes in transient systemd units and an ingress syscall
 trace. Then start the actual staging slots using the release controller and
 disposable TiKV/PD and S3 resources. Record the effective unit settings and
 drop-in digests without printing the contents of credential files.
-Rehearse blue → green → blue through Gateway, submitting and reading a page
+Rehearse blue → green → blue from a local or LAN caller, submitting and reading a page
 and resuming subscriptions from the last delivered sequence. Stop the
 selected Admit and verify the transport error. Restart it and verify socket
-cleanup and recovery using Gateway's actual service identity.
+cleanup and recovery using the Admit service identity.
 Run the Browser smoke and record the pinned runtime digest separately.
 Exercise worker restarts and temporary TiKV/PD and S3 loss with an active
 delivery and verify that reissued leases reject old tokens.
 
 Confirm only after the component and public probes pass. An unconfirmed
-activation is reverted by the recovery timer. Component adapters, source
-routing and the Gateway state transfer must pass the production-equivalent
+activation is reverted by the recovery timer. Component adapters and source
+routing must pass the production-equivalent
 rehearsal before wiring this controller into production tag jobs. The
 independent signer keeps its own roles, probes and deployment boundary.
 

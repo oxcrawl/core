@@ -31,9 +31,9 @@ One install path puts `oxcrawl-local` on this machine. Pass `--client` to
 register exactly one tool: `cursor`, `claude`, `claude-desktop`, `codex`,
 `vscode`, `windsurf`, `gemini`, `cline`, or `dsh`. Other tools are left
 untouched. Without `--client` the script only installs the binary. No account,
-API key, or login is required. The hosted API remains the Gateway: identity,
-quotas, and billing stay there. The snippets below are the manual entries when
-you would rather edit a config file yourself.
+API key, or login is required. Identity, quotas, and billing are outside this
+repository. The snippets below are the manual entries when you would rather
+edit a config file yourself.
 
 Local fetch, `--listen`, and browser debugging sockets use compio on every
 system. Linux uses compio's io_uring driver when the kernel allows a ring, and
@@ -46,8 +46,7 @@ Chromium and leaves Firefox and Safari unused. The default User-Agent is
 apply a per-host rate, and are not signed. The regional worker still enforces
 robots.txt, a stable crawler identity, and request signing. A Linux LAN host
 runs the same image with `docker run`, Docker Compose, or Helm. See
-[LAN deployment](docs/lan.md). That image includes Chromium. The hosted API
-remains the only Gateway.
+[LAN deployment](docs/lan.md). That image includes Chromium.
 
 ```bash
 curl -fsSL https://oxcrawl.com/local/install | sh -s -- --client cursor
@@ -210,7 +209,7 @@ to measure throughput and latency against a fixed loopback corpus.
 
 ## Architecture
 
-Core is the regional execution data plane. Admit accepts tasks, Fetch holds execution leases, and TiKV stores authoritative task state. Gateway manages public identity, quotas, and billing. Early Markdown is provisional until durable publication.
+Core runs local installs and LAN hosts. Admit accepts tasks, Fetch holds execution leases, and TiKV stores authoritative task state. Identity, quotas, and billing are outside this repository. Early Markdown is provisional until durable publication.
 
 See the [architecture guide](docs/architecture.md) for component responsibilities and request flow.
 
@@ -218,7 +217,7 @@ The diagram shows the regional deployment paths supported by the code. Consult r
 
 ```mermaid
 flowchart TB
-    GW["Gateway<br/>Public API, billing, and regional routing"]
+    CALLER["Local or LAN caller"]
     subgraph REGION["Core · task home region"]
         ADMIT["Admit<br/>Accept tasks and serve results"]
         TIKV[("TiKV / PD<br/>256 partitions, leases, events, metadata, and publisher budgets")]
@@ -229,8 +228,8 @@ flowchart TB
     CHROME["Chromium · separate process"]
     SITE["Publisher sites"]
 
-    GW <-->|"Private HTTP"| ADMIT
-    GW <-.->|"Configured same-host Unix RPC"| ADMIT
+    CALLER <-->|"Private HTTP"| ADMIT
+    CALLER <-.->|"Configured same-host Unix RPC"| ADMIT
     ADMIT <-->|"Enqueue and read"| TIKV
     TIKV <-->|"Claim, renew, publish, or hand off"| HTTP
     TIKV <-->|"Claim, renew, and publish"| BROWSER
@@ -241,7 +240,7 @@ flowchart TB
     BROWSER --> CHROME --> SITE
 ```
 
-New tasks enter through the Gateway's region. Existing tasks route to their home region by ID. Every region uses exactly 256 partitions and validates the protocol version.
+New tasks enter from the caller on that host or LAN. Existing tasks route to their home region by ID. Every region uses exactly 256 partitions and validates the protocol version.
 
 The dashed line marks optional same-host Unix RPC for supported single-page and event operations. See the [architecture guide](docs/architecture.md) for direct dispatch, result notification and polling, request signing, and the runtime I/O boundary.
 

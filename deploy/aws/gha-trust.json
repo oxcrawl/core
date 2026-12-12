@@ -14,7 +14,6 @@
         "StringLike": {
           "token.actions.githubusercontent.com:sub": [
             "repo:example/core:ref:refs/tags/*",
-            "repo:example/gateway:ref:refs/tags/*",
             "repo:example/web:ref:refs/tags/*"
           ]
         }

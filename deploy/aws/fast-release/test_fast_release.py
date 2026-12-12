@@ -54,36 +54,6 @@ class HostReleaseTest(unittest.TestCase):
         self.host.perform('recover')
         self.assertEqual(self.events, before)
 
-    def test_confirmed_gateway_retirement_is_persistent_and_retries(self):
-        def gateway(sha, digest):
-            commit = sha * 40
-            return {
-                'commit': commit,
-                'artifact': f"s3://{NATIVE_BUCKET}/gateway/{commit}/{digest * 64}.tar.gz",
-                'version_id': f"version-{sha}",
-            }
-
-        state = self.state()
-        previous = {'slot': 'blue', 'artifact': gateway('1', '2')}
-        state['active']['gateway'] = previous
-        self.host.save(state)
-        self.host.perform('prepare', RELEASE, BASE, {'gateway': gateway('3', '4')})
-        self.host.perform('activate', RELEASE)
-        self.assertNotIn(('gateway', 'discard', 'blue'), self.events)
-        self.host.perform('confirm', RELEASE)
-        self.assertEqual(self.state()['retiring_gateway'], previous)
-
-        recovered = HostRelease(self.host.root, self.hook, clock=lambda: self.now)
-        self.bad_switch = ('gateway', 'discard', 'blue')
-        with self.assertRaises(RuntimeError):
-            recovered.perform('recover')
-        self.assertEqual(self.state()['retiring_gateway'], previous)
-        self.bad_switch = None
-        recovered.perform('recover')
-        self.assertNotIn('retiring_gateway', self.state())
-        self.assertEqual(self.state()['active']['gateway']['slot'], 'green')
-        self.assertEqual(self.state()['previous']['gateway'], previous)
-
     def test_switch_order_and_idempotent_confirmation(self):
         self.host.perform('prepare', RELEASE, BASE, self.new)
         self.assertEqual(self.state()['active'], self.old)
@@ -173,16 +143,13 @@ class HostReleaseTest(unittest.TestCase):
             'version_id': 'release-A+/2',
         }
         browser = dict(core, runtime_digest='4' * 64)
-        gateway = {'commit': '7' * 40,
-                   'artifact': f"s3://{NATIVE_BUCKET}/gateway/{'7' * 40}/{'8' * 64}.tar.gz",
-                   'version_id': 'release-G'}
-        artifacts = {'signer': core, 'browser': browser, 'worker': core, 'admit': core, 'gateway': gateway,
+        artifacts = {'signer': core, 'browser': browser, 'worker': core, 'admit': core,
                      'web': {'commit': '5' * 40, 'artifact': 'sha256:' + '6' * 64}}
         digest, payload = encode(BASE, artifacts)
         self.assertEqual(len(digest), 64)
         self.assertEqual(json.loads(payload)['version'], 2)
         self.assertEqual(parse(payload), (BASE, artifacts))
-        self.assertEqual(list(parse(payload)[1]), ['signer', 'browser', 'worker', 'admit', 'gateway', 'web'])
+        self.assertEqual(list(parse(payload)[1]), ['signer', 'browser', 'worker', 'admit', 'web'])
         with self.assertRaisesRegex(ValueError, 'same executable'):
             encode(BASE, dict(artifacts, worker=dict(core, version_id='release-B')))
         with self.assertRaisesRegex(ValueError, 'runtime digest'):

@@ -599,93 +599,12 @@
       "systemControls": []
     },
     {
-      "name": "gateway",
-      "image": "123456789012.dkr.ecr.ap-northeast-1.amazonaws.com/oxcrawl-gateway@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      "cpu": 0,
-      "memoryReservation": 64,
-      "portMappings": [],
-      "essential": true,
-      "entryPoint": [
-        "oxcrawl-gateway",
-        "serve",
-        "--bind",
-        "127.0.0.1:8080"
-      ],
-      "environment": [
-        {
-          "name": "OXCRAWL_WEB_ORIGIN",
-          "value": "https://oxcrawl.com"
-        },
-        {
-          "name": "OXCRAWL_WORKER_URL",
-          "value": "http://127.0.0.1:8081"
-        },
-        {
-          "name": "OXCRAWL_MCP_ALLOWED_HOSTS",
-          "value": "oxcrawl.com"
-        },
-        {
-          "name": "OXCRAWL_ADMIN_EMAIL",
-          "value": "admin@oxcrawl.local"
-        },
-        {
-          "name": "OXCRAWL_PUBLIC",
-          "value": "1"
-        }
-      ],
-      "mountPoints": [],
-      "volumesFrom": [],
-      "secrets": [
-        {
-          "name": "OXCRAWL_INTERNAL_TOKEN",
-          "valueFrom": "arn:aws:ssm:ap-northeast-1:123456789012:parameter/oxcrawl-example/internal-token"
-        },
-        {
-          "name": "OXCRAWL_API_TOKEN",
-          "valueFrom": "arn:aws:ssm:ap-northeast-1:123456789012:parameter/oxcrawl-example/api-token"
-        },
-        {
-          "name": "OXCRAWL_DATABASE_URL",
-          "valueFrom": "arn:aws:ssm:ap-northeast-1:123456789012:parameter/oxcrawl-example/database-url"
-        },
-        {
-          "name": "OXCRAWL_ADMIN_PASSWORD",
-          "valueFrom": "arn:aws:ssm:ap-northeast-1:123456789012:parameter/oxcrawl-example/admin-password"
-        }
-      ],
-      "dependsOn": [
-        {
-          "containerName": "admit",
-          "condition": "START"
-        },
-        {
-          "containerName": "postgres",
-          "condition": "HEALTHY"
-        }
-      ],
-      "logConfiguration": {
-        "logDriver": "awslogs",
-        "options": {
-          "awslogs-group": "/ecs/oxcrawl",
-          "awslogs-region": "ap-northeast-1",
-          "awslogs-stream-prefix": "oxcrawl"
-        }
-      },
-      "systemControls": []
-    },
-    {
       "name": "web",
       "image": "123456789012.dkr.ecr.ap-northeast-1.amazonaws.com/oxcrawl-web@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       "cpu": 0,
       "memoryReservation": 64,
       "portMappings": [],
       "essential": true,
-      "environment": [
-        {
-          "name": "GATEWAY_URL",
-          "value": "http://127.0.0.1:8080"
-        }
-      ],
       "mountPoints": [
         {
           "sourceVolume": "nginx-template",
@@ -699,12 +618,6 @@
         }
       ],
       "volumesFrom": [],
-      "dependsOn": [
-        {
-          "containerName": "gateway",
-          "condition": "START"
-        }
-      ],
       "logConfiguration": {
         "logDriver": "awslogs",
         "options": {

@@ -1,4 +1,4 @@
-//! Worker HTTP. The public entry is the separate oxcrawl-gateway repository.
+//! Worker HTTP. Callers on the host or LAN use this API.
 
 use crate::service::{
     AdmitOutcome, BoundedOutput, CrawlService, FetchOutcome, LEGACY_OUTPUT_BYTES, response_bytes,

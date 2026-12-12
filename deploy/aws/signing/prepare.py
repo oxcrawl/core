@@ -14,7 +14,7 @@ from production import config
 REGION = config.region
 ACCOUNT = config.account
 CLUSTER = "oxcrawl"
-SERVICES = ["oxcrawl-worker", "oxcrawl-browser", "oxcrawl-gateway", "oxcrawl-web", "oxcrawl-data"]
+SERVICES = ["oxcrawl-worker", "oxcrawl-browser", "oxcrawl-web", "oxcrawl-data"]
 
 
 def aws(*args):

@@ -24,7 +24,7 @@ migration instructions remain in [regional](regional/README.md) and
 Workers expose `/health` for liveness. `/ready` reads the job store, blob store,
 regional contract and distributed frontier within two seconds, and rejects a
 configured fetch engine whose shard receiver has stopped. It still does not
-prove partition ownership, gateway routing, ring progress or end-to-end request
+prove partition ownership, ring progress or end-to-end request
 handling; complete the canary checks in the regional migration runbook.
 
 ## Ubuntu PD and TiKV images

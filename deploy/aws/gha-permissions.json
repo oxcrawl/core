@@ -24,7 +24,6 @@
       "Resource": [
         "arn:aws:ecr:ap-northeast-1:123456789012:repository/oxcrawl",
         "arn:aws:ecr:ap-northeast-1:123456789012:repository/oxcrawl-browser",
-        "arn:aws:ecr:ap-northeast-1:123456789012:repository/oxcrawl-gateway",
         "arn:aws:ecr:ap-northeast-1:123456789012:repository/oxcrawl-web"
       ]
     },
@@ -47,7 +46,6 @@
       "Resource": [
         "arn:aws:ecs:ap-northeast-1:123456789012:service/oxcrawl/oxcrawl-worker",
         "arn:aws:ecs:ap-northeast-1:123456789012:service/oxcrawl/oxcrawl-browser",
-        "arn:aws:ecs:ap-northeast-1:123456789012:service/oxcrawl/oxcrawl-gateway",
         "arn:aws:ecs:ap-northeast-1:123456789012:service/oxcrawl/oxcrawl-web"
       ]
     },

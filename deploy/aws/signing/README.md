@@ -1,7 +1,7 @@
 # Signed-crawl production rollout review
 
 Status: **deployed and active**, 2026-11-13 23:36:44 Asia/Singapore.
-Worker `:9`, browser `:8`, web `:8`; gateway `:6` and data `:1`.
+Worker `:9`, browser `:8`, web `:8`; data `:1`.
 This is a migration-mode release, not full io_uring certification. The source
 regression gate still reports 60 owned findings; strict mode must remain failing.
 
@@ -9,7 +9,7 @@ regression gate still reports 60 owned findings; strict mode must remain failing
 
 Account, region, and cluster come from `deploy/aws/production.local.env`. The reviewed cluster name is `oxcrawl`.
 Current baseline: worker `oxcrawl-worker:7`, browser `oxcrawl-browser:7`, web
-`oxcrawl-web:7`. Gateway `:6` and data `:1` are outside the change.
+`oxcrawl-web:7`. Data `:1` is outside the change. Identity, quotas, and billing are outside this repository.
 Only one EC2 host is available; host-network replacements require a brief outage.
 The reserved crawl egress address is `OXCRAWL_CRAWL_EGRESS`; do not change DNS, EIP, host, kernel or data tasks.
 There is no Singapore ECS cluster to roll out.
@@ -97,8 +97,8 @@ the reviewed nginx template and public identity files.
    counts and existing deployment configuration. Poll until each new deployment
    is completed and all running tasks use the exact new revision/digest. An old
    unsigned task must not remain when the public promise becomes active.
-4. Update web only after host files/config are staged and tested. Gateway and
-   data revisions must remain unchanged. Verify ordinary API/web health.
+4. Update web only after host files/config are staged and tested. Data
+   revisions must remain unchanged. Verify ordinary web health.
 5. Send only an owned controlled-fixture crawl. Verify wire signature, fixed
    egress, fresh identities across redirects/revisits, safe archived metadata,
    stale lease denial and public proof lookup. Wait through minute closure and

@@ -106,7 +106,7 @@ def render(args):
     keys={"profile":"oxcrawl-request-v1","identity":"https://oxcrawl.com/","state":"preparing","http_signature_algorithm":"ed25519","keys":[{"kid":key_arn,"kty":"OKP","crv":"Ed25519","use":"sig","x":base64.urlsafe_b64encode(raw).decode().rstrip("="),"status":"active","valid_from":now}]}
     write(output,"keys.json",keys)
     write(output,"egress.json",{"profile":"oxcrawl-egress-v1","region":REGION,"addresses":[f"{config.crawl_egress}/32"],"verified_at":now})
-    write(output,"review.json",{"account":ACCOUNT,"region":REGION,"cluster":"oxcrawl","migration_mode_approval_required":True,"task_digests":digests,"baseline":str(capture.resolve()),"data_service_unchanged":"oxcrawl-data:1","gateway_unchanged":"oxcrawl-gateway:6","key_arn":key_arn,"audit_bucket":BUCKET,"public_state":"preparing"})
+    write(output,"review.json",{"account":ACCOUNT,"region":REGION,"cluster":"oxcrawl","migration_mode_approval_required":True,"task_digests":digests,"baseline":str(capture.resolve()),"data_service_unchanged":"oxcrawl-data:1","key_arn":key_arn,"audit_bucket":BUCKET,"public_state":"preparing"})
     print(json.dumps({"directory":str(output.resolve()),"tasks":list(digests),"key_id":key_arn,"production_mutations":False}))
 
 

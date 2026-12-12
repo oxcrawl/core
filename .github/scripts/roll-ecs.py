@@ -15,30 +15,17 @@ import urllib.request
 TARGETS = {
     'oxcrawl-worker': {'admit', 'fetch-0', 'fetch-1'},
     'oxcrawl-browser': {'browser'},
-    'oxcrawl-gateway': {'gateway'},
     'oxcrawl-web': {'web'},
 }
 READ_ONLY = {'taskDefinitionArn', 'revision', 'status', 'requiresAttributes',
              'compatibilities', 'registeredAt', 'registeredBy', 'deregisteredAt'}
 CORE_SERVICES = {'oxcrawl-worker', 'oxcrawl-browser'}
-GATEWAY_SERVICE = 'oxcrawl-gateway'
 MANIFEST = 'OXCRAWL_APPROVED_SOURCES'
 MANIFEST_REQUIRED = 'OXCRAWL_APPROVED_SOURCES_REQUIRED'
 FINGERPRINT = 'OXCRAWL_APPROVED_SOURCE_POLICY_FINGERPRINT'
-GATEWAY_FINGERPRINT = 'OXCRAWL_GATEWAY_SOURCE_POLICY_FINGERPRINT'
-GATEWAY_COMPACTION = 'OXCRAWL_COMPACT_BILLING_SUBMISSIONS'
-GATEWAY_REGION = 'OXCRAWL_GATEWAY_REGION'
 SOURCE_SETTINGS = {
     MANIFEST, MANIFEST_REQUIRED, FINGERPRINT, 'OXCRAWL_CLUSTER_REGION',
     'OXCRAWL_ROLE', 'OXCRAWL_ROLE', 'OXCRAWL_WORKER_ROLE', 'OXCRAWL_WORKER_ROLE',
-}
-GATEWAY_DEPENDENCIES = {
-    'OXCRAWL_WORKER_URL', 'OXCRAWL_INTERNAL_TOKEN',
-    'OXCRAWL_DATABASE_URL', 'OXCRAWL_DATABASE_WRITER', 'OXCRAWL_DATABASE_CA_PEM',
-}
-GATEWAY_SOURCE_SETTINGS = GATEWAY_DEPENDENCIES | {
-    GATEWAY_FINGERPRINT, GATEWAY_COMPACTION, GATEWAY_REGION,
-    'OXCRAWL_PEER_WORKER_URL', 'OXCRAWL_PEER_WORKER_TOKEN',
 }
 
 
@@ -185,7 +172,7 @@ def ready_tasks(cluster, name, arn, expected, approved=False):
     arns = aws('ecs', 'list-tasks', '--cluster', cluster, '--service-name', name)['taskArns']
     if len(arns) != expected or len(set(arns)) != expected:
         return ()
-    protected = GATEWAY_SOURCE_SETTINGS if name == GATEWAY_SERVICE else SOURCE_SETTINGS
+    protected = SOURCE_SETTINGS
     for start in range(0, expected, 100):
         batch = arns[start:start + 100]
         result = aws('ecs', 'describe-tasks', '--cluster', cluster, '--tasks', *batch)
@@ -254,30 +241,7 @@ def verify_approved_pool(cluster, region, expected, expected_fingerprint=None):
 def verify_approved_rollout(cluster, region, expected_manifest, expected_fingerprint):
     if not expected_manifest or not expected_fingerprint:
         raise ValueError('Supply the reviewed approved-source manifest reference and fingerprint')
-    report = verify_approved_pool(cluster, region, expected_manifest, expected_fingerprint)
-    state, definition = stable_service_definition(cluster, GATEWAY_SERVICE, region)
-    container, = definition['containerDefinitions']
-    if container.get('environmentFiles'):
-        raise ValueError('Gateway has an environment file in an approved-source task')
-    environment = container.get('environment', [])
-    secrets = container.get('secrets', [])
-    secret_names = {entry['name'] for entry in secrets}
-    required = {
-        GATEWAY_FINGERPRINT: expected_fingerprint,
-        GATEWAY_COMPACTION: '1',
-        GATEWAY_REGION: region,
-    }
-    for key, value in required.items():
-        configured = [entry['value'] for entry in environment if entry['name'] == key]
-        if configured != [value] or key in secret_names:
-            raise ValueError(f'Gateway requires exactly one matching {key} setting')
-    for key in sorted(GATEWAY_DEPENDENCIES):
-        sources = [entry['value'] for entry in environment if entry['name'] == key]
-        sources.extend(entry['valueFrom'] for entry in secrets if entry['name'] == key)
-        if len(sources) != 1 or not sources[0].strip():
-            raise ValueError(f'Gateway requires exactly one configured {key} source')
-    report['services'].append(approved_service_report(cluster, GATEWAY_SERVICE, state, definition))
-    return report
+    return verify_approved_pool(cluster, region, expected_manifest, expected_fingerprint)
 
 
 def task_definition(name, arn):

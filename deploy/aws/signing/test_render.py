@@ -20,7 +20,7 @@ class RenderTests(unittest.TestCase):
             if new["name"]=="admit":self.assertNotIn("OXCRAWL_KMS_KEY_ARN",env)
             else:self.assertEqual(env["OXCRAWL_KMS_KEY_ARN"],KEY);self.assertEqual(env["OXCRAWL_AUDIT_ANCHOR"],"1" if new["name"]=="fetch-0" else "0")
     def test_rejects_cross_service_or_mutable_image_rollouts(self):
-        for family in ["oxcrawl-data","oxcrawl-gateway","legacy"]:
+        for family in ["oxcrawl-data","oxcrawl-web","legacy"]:
             task=self.task();task["family"]=family
             with self.assertRaises(ValueError):task_for(task,IMAGE,KEY,bytes(32))
         with self.assertRaises(ValueError):task_for(self.task(),IMAGE.split('@')[0]+":latest",KEY,bytes(32))

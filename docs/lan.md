@@ -1,6 +1,6 @@
 # LAN deployment
 
-LAN oxcrawl is `oxcrawl-local` listening on `/mcp` for AI tools. The same Linux image is used by `docker run`, Docker Compose, and Helm. It includes Chromium, so `fetch_mode=browser` works. The process has no account, no Pingora, no TiKV, no request signing, no per-host rate, and no robots.txt check. The hosted API remains the only Gateway.
+LAN oxcrawl is `oxcrawl-local` listening on `/mcp` for AI tools. The same Linux image is used by `docker run`, Docker Compose, and Helm. It includes Chromium, so `fetch_mode=browser` works. The process has no account, no Pingora, no TiKV, no request signing, no per-host rate, and no robots.txt check. Identity, quotas, and billing are outside this repository.
 
 The container runs `oxcrawl-local --listen 0.0.0.0:8765`. A non-loopback listen address requires `OXCRAWL_LOCAL_TOKEN`. That value is a shared secret for the process, not an account. Send it as `Authorization: Bearer <token>` or `x-oxcrawl-local-token: <token>`.
 

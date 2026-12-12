@@ -1,6 +1,6 @@
 //! Crawl worker. `OXCRAWL_ROLE=admit` only writes the frontier. `OXCRAWL_ROLE=fetch`
-//! claims partitions and runs pages. The public HTTP entry is oxcrawl-gateway.
-//! A finished page is reported through [`PageObserver`]; quotas stay on that gateway.
+//! claims partitions and runs pages. Callers on the host or LAN use the worker HTTP API.
+//! A finished page is reported through [`PageObserver`].
 
 #![deny(unnameable_types)]
 

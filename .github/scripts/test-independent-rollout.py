@@ -229,7 +229,7 @@ class IndependentRolloutTest(unittest.TestCase):
         definitions = {}
         services = {}
         replicas = {}
-        for name in sorted(roll.CORE_SERVICES | {roll.GATEWAY_SERVICE}):
+        for name in sorted(roll.CORE_SERVICES):
             arn = f'arn:aws:ecs:{region}:123456789012:task-definition/{name}:7'
             services[name] = self.state(arn)
             containers = sorted(roll.TARGETS[name])
@@ -246,16 +246,6 @@ class IndependentRolloutTest(unittest.TestCase):
                               'desiredStatus': 'RUNNING', 'healthStatus': 'HEALTHY',
                               'containers': [{'name': c, 'lastStatus': 'RUNNING', 'healthStatus': 'HEALTHY'}
                                              for c in containers]}
-        gateway = roll.GATEWAY_SERVICE
-        gateway_container, = definitions[services[gateway]['taskDefinition']]['containerDefinitions']
-        gateway_container['environment'] = [
-            {'name': roll.GATEWAY_FINGERPRINT, 'value': FINGERPRINT},
-            {'name': roll.GATEWAY_COMPACTION, 'value': '1'},
-            {'name': roll.GATEWAY_REGION, 'value': region},
-        ]
-        dependencies = [{'name': key, 'valueFrom': f'fixture-{key}'}
-                        for key in sorted(roll.GATEWAY_DEPENDENCIES)]
-        gateway_container['secrets'] = dependencies.copy()
 
         def aws(service, action, *args):
             self.assertEqual(service, 'ecs')
@@ -280,33 +270,10 @@ class IndependentRolloutTest(unittest.TestCase):
             self.assertFalse(roll.verify_approved_pool('cluster', region, None)['matched_supplied_reference'])
             rollout = roll.verify_approved_rollout('cluster', region, pin, FINGERPRINT)
             self.assertEqual([row['service'] for row in rollout['services']],
-                             sorted(roll.CORE_SERVICES) + [gateway])
+                             sorted(roll.CORE_SERVICES))
             self.assertNotIn(FINGERPRINT, repr(rollout))
             with self.assertRaisesRegex(ValueError, 'Supply the reviewed'):
                 roll.verify_approved_rollout('cluster', region, pin, None)
-            for entry in gateway_container['environment']:
-                value = entry['value']
-                entry['value'] = 'unexpected'
-                with self.assertRaisesRegex(ValueError, entry['name']):
-                    roll.verify_approved_rollout('cluster', region, pin, FINGERPRINT)
-                entry['value'] = value
-            gateway_container['secrets'].append({'name': roll.GATEWAY_COMPACTION, 'valueFrom': 'duplicate'})
-            with self.assertRaisesRegex(ValueError, roll.GATEWAY_COMPACTION):
-                roll.verify_approved_rollout('cluster', region, pin, FINGERPRINT)
-            gateway_container['secrets'] = dependencies[1:]
-            with self.assertRaisesRegex(ValueError, dependencies[0]['name']):
-                roll.verify_approved_rollout('cluster', region, pin, FINGERPRINT)
-            gateway_container['secrets'] = dependencies
-            replicas[gateway]['overrides'] = {'containerOverrides': [{'name': 'gateway', 'environment': [
-                {'name': roll.GATEWAY_COMPACTION, 'value': '0'},
-            ]}]}
-            with self.assertRaisesRegex(ValueError, 'approved-source overrides'):
-                roll.verify_approved_rollout('cluster', region, pin, FINGERPRINT)
-            del replicas[gateway]['overrides']
-            replicas[gateway]['containers'][0]['healthStatus'] = 'UNHEALTHY'
-            with self.assertRaisesRegex(ValueError, 'healthy approved-source replicas'):
-                roll.verify_approved_rollout('cluster', region, pin, FINGERPRINT)
-            replicas[gateway]['containers'][0]['healthStatus'] = 'HEALTHY'
 
             override = {'containerOverrides': [{'name': 'admit', 'environment': [
                 {'name': roll.MANIFEST_REQUIRED, 'value': '0'},

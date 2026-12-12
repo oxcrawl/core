@@ -72,11 +72,6 @@ class HostRelease:
                 pending = None
             if action == 'recover':
                 if pending is None:
-                    retiring = state.get('retiring_gateway')
-                    if retiring is not None:
-                        self.hook('gateway', 'discard', retiring)
-                        del state['retiring_gateway']
-                        self.save(state)
                     for component in ('browser', 'worker', 'admit'):
                         active = state['active'].get(component)
                         if active is not None and 'version_id' in active['artifact']:
@@ -94,8 +89,6 @@ class HostRelease:
                     return
                 if base != state['last_release']:
                     raise ValueError('Manifest base does not match the active host release')
-                if 'gateway' in artifacts and state.get('retiring_gateway') is not None:
-                    raise RuntimeError('Previous Gateway slot retirement is pending')
                 if artifacts.keys() - state['active'].keys():
                     raise ValueError('Manifest contains a component without a bootstrapped host slot')
                 candidates = {}
@@ -154,10 +147,6 @@ class HostRelease:
                 return
             if action != 'confirm' or pending['phase'] != 'activated':
                 raise RuntimeError('Only an activated release can be confirmed')
-            if 'gateway' in pending['candidates']:
-                previous_gateway = state['active']['gateway']
-                if 'version_id' in previous_gateway['artifact']:
-                    state['retiring_gateway'] = previous_gateway
             state.setdefault('previous', {}).update(
                 {name: state['active'][name] for name in pending['candidates']})
             state['active'].update(pending['candidates'])

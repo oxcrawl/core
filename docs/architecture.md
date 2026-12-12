@@ -64,7 +64,7 @@ sequenceDiagram
     A-->>G: Return durable result
 ```
 
-The diagram shows logical interactions. The order of synchronous API responses can vary. The durable state confirms publication, while early results and notifications help callers obtain it. See the [Gateway architecture](https://github.com/oxcrawl/gateway/blob/main/docs/architecture.md) for Gateway billing and public response contracts.
+The diagram shows logical interactions. The order of synchronous API responses can vary. The durable state confirms publication, while early results and notifications help callers obtain it. Identity, quotas, and billing are outside this repository.
 
 ## Request and recovery paths
 

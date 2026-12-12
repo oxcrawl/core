@@ -139,8 +139,8 @@ fingerprint, or lacks a protected policy report. Set `--address` for a
 nondefault loopback port. During a controlled rehearsal the probe can omit
 `--expected` to record the active fingerprint.
 
-For the independent ECS deployment with the `oxcrawl-worker`,
-`oxcrawl-browser` and `oxcrawl-gateway` services, run the read-only check with `AWS_REGION`,
+Identity, quotas, and billing are outside this repository. For the independent
+ECS deployment with the `oxcrawl-worker` and `oxcrawl-browser` services, run the read-only check with `AWS_REGION`,
 `ECS_CLUSTER` and the reviewed `APPROVED_SOURCE_MANIFEST_REF` set.
 Set `APPROVED_SOURCE_POLICY_FINGERPRINT` to the same reviewed digest.
 
