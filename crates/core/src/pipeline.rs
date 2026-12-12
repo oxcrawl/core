@@ -1635,6 +1635,9 @@ impl Pipeline {
         let has_pdf = page.pdf.as_ref().is_some_and(|bytes| !bytes.is_empty());
         let rendered_html = document_kind == "html"
             && (cfg.effective_fetch_mode() == FetchMode::Browser || upgrade.is_some());
+        let rendered_error = rendered_html
+            .then(|| rendered_error_notice(&processed.plain_text))
+            .flatten();
         let blocked = if has_pdf {
             None
         } else {
@@ -1649,8 +1652,8 @@ impl Pipeline {
                     response_block_reason(&page)
                 } else if loading_content {
                     Some("content region was still loading after browser rendering")
-                } else if rendered_html && browser_compatibility_notice(&processed.plain_text) {
-                    Some("browser compatibility notice remained after rendering")
+                } else if rendered_error.is_some() {
+                    rendered_error
                 } else {
                     block_reason(page.status, html.as_bytes()).filter(|reason| match *reason {
                         crate::model::STRUCTURAL_NO_BODY => {
@@ -1769,10 +1772,9 @@ impl Pipeline {
                 blocked,
                 None | Some("Near-empty content" | crate::model::STRUCTURAL_NO_BODY)
             ) {
-            format!(
-                "browser rendering produced no usable content; HTTP {}; final URL {}",
-                page.status, page.final_url
-            )
+            // The public Gateway recognizes this reason and gives callers a
+            // specific message while preserving the origin status on the page.
+            "automatic browser rendering produced no extracted content".into()
         } else if let Some(reason) = blocked {
             format!(
                 "response content rejected: {reason}; HTTP {}; final URL {}; decoded response bytes={}",
@@ -1800,7 +1802,11 @@ impl Pipeline {
             html,
             cleaned_html: processed.cleaned_html,
             fit_html: processed.fit_html,
-            markdown: processed.markdown,
+            markdown: if rendered_error.is_some() && blocked.is_some() {
+                crate::MarkdownBody::default()
+            } else {
+                processed.markdown
+            },
             links: processed.links,
             media: processed.media,
             metadata: processed.metadata,
@@ -2795,19 +2801,34 @@ mod quality_tests {
     }
 }
 
-// A short compatibility notice needs both a leading diagnosis and an
-// instruction to switch browsers. Avoid rejecting articles quoting the notice.
-fn browser_compatibility_notice(text: &str) -> bool {
+// Recognize short, error-led documents with recovery instructions. An isolated
+// phrase elsewhere on a normal page is insufficient evidence.
+fn rendered_error_notice(text: &str) -> Option<&'static str> {
     let text = text.trim();
     if text.len() > 1024 {
-        return false;
+        return None;
     }
     let text = text.to_ascii_lowercase().replace('’', "'");
-    (text.starts_with("your browser is not supported")
+    if (text.starts_with("your browser is not supported")
         || text.starts_with("your browser isn't supported")
         || text.starts_with("your current browser isn't compatible")
         || text.starts_with("your current browser is not compatible"))
         && (text.contains("download") || text.contains("switch to") || text.contains("upgrade"))
+    {
+        return Some("browser compatibility notice remained after rendering");
+    }
+    let lead = text
+        .strip_prefix("sorry!")
+        .or_else(|| text.strip_prefix("sorry,"))
+        .unwrap_or(&text)
+        .trim_start();
+    ((lead.starts_with("something went wrong")
+        || lead.starts_with("the page failed to load")
+        || lead.starts_with("this page could not load"))
+        && (text.contains("try again")
+            || text.contains("reload")
+            || (text.contains("network connection") && text.contains("browser"))))
+    .then_some("page load error remained after browser rendering")
 }
 
 /// Text documents have no HTML shell; explicit restrictions still take precedence.

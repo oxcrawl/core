@@ -3003,7 +3003,7 @@ mod tests {
         assert_eq!(result.status_code, Some(200));
         assert_eq!(
             result.error_message,
-            "browser rendering produced no usable content; HTTP 200; final URL https://example.com/shell"
+            "automatic browser rendering produced no extracted content"
         );
         let execution = result.execution.unwrap();
         assert_eq!(

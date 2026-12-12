@@ -32,6 +32,10 @@ async fn browser_and_auto_include_external_script_text_by_default() {
                             "text/html; charset=utf-8",
                             "<!doctype html><html><body><main><p>Your browser is not supported.</p><p>Please download a supported browser to continue.</p></main></body></html>",
                         ),
+                        "/load-error" => (
+                            "text/html; charset=utf-8",
+                            "<!doctype html><html><body><main><h1>Sorry! Something went wrong</h1><p>Check the network connection and reload this page.</p></main><script async src=/noop.js></script></body></html>",
+                        ),
                         "/noop.js" => ("application/javascript", "void 0"),
                         _ => (
                             "text/html; charset=utf-8",
@@ -97,7 +101,7 @@ async fn browser_and_auto_include_external_script_text_by_default() {
         assert!(
             result
                 .error_message
-                .contains("browser rendering produced no usable content"),
+                .contains("browser rendering produced no extracted content"),
             "{mode:?}: {}",
             result.error_message
         );
@@ -120,5 +124,26 @@ async fn browser_and_auto_include_external_script_text_by_default() {
         "{}",
         result.error_message
     );
+    assert!(result.markdown.raw.trim().is_empty());
+    for mode in [FetchMode::Browser, FetchMode::Auto] {
+        let cfg = CrawlerRunConfig {
+            fetch_mode: mode,
+            ..Default::default()
+        };
+        let result = crawler
+            .arun(&format!("{url}load-error"), cfg)
+            .await
+            .remove(0);
+        assert!(!result.success, "{mode:?}");
+        assert_eq!(result.status_code, Some(200));
+        assert!(
+            result
+                .error_message
+                .contains("page load error remained after browser rendering"),
+            "{mode:?}: {}",
+            result.error_message
+        );
+        assert!(result.markdown.raw.trim().is_empty());
+    }
     server.abort();
 }
