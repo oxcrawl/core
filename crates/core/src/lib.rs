@@ -3358,14 +3358,6 @@ mod tests {
             ),
             (
                 CrawlerRunConfig {
-                    check_robots_txt: false,
-                    ..config.clone()
-                },
-                FailureCode::PolicyDenied,
-                "check_robots_txt",
-            ),
-            (
-                CrawlerRunConfig {
                     user_agent: Some("DifferentCrawler".into()),
                     ..config
                 },

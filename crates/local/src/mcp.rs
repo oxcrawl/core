@@ -7,8 +7,9 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 
 use crate::{
-    LocalEngine, LocalPage, LocalPolicy, Overrides, PageQuery, fetch_page_bridged,
-    fetch_pages_bridged, page_timeout_ms, parse_fetch_mode,
+    CrawlQuery, CrawlSiteResult, LocalEngine, LocalPage, LocalPolicy, Overrides, PageQuery,
+    crawl_collect, crawl_limits, fetch_page_bridged, fetch_pages_bridged, page_timeout_ms,
+    parse_crawl_fetch_mode, parse_fetch_mode, trim_crawl_markdown,
 };
 
 #[derive(Clone)]
@@ -46,6 +47,25 @@ impl LocalMcp {
             &policy,
         ))
     }
+
+    fn crawl_query(&self, args: CrawlSiteArgs) -> Result<CrawlQuery, String> {
+        let fetch_mode = parse_crawl_fetch_mode(&args.fetch_mode)?;
+        let page_timeout_ms = page_timeout_ms(args.page_timeout_ms)?;
+        let (max_depth, max_pages, deadline_ms) =
+            crawl_limits(args.max_depth, args.max_pages, args.deadline_ms)?;
+        let policy = self.policy.with_call(args.user_agent)?;
+        CrawlQuery::new(
+            args.url,
+            fetch_mode,
+            page_timeout_ms,
+            policy.user_agent,
+            max_depth,
+            max_pages,
+            deadline_ms,
+            args.include_paths,
+            args.exclude_paths,
+        )
+    }
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -66,6 +86,41 @@ struct FetchArgs {
 
 fn http_mode() -> String {
     "http".into()
+}
+
+fn auto_mode() -> String {
+    "auto".into()
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct CrawlSiteArgs {
+    /// Public http or https URL to start from.
+    url: String,
+    /// `auto`, `http`, or `browser`. Defaults to auto.
+    #[serde(default = "auto_mode")]
+    fetch_mode: String,
+    /// Page budget in milliseconds, from 1000 to 90000.
+    #[serde(default)]
+    page_timeout_ms: Option<u64>,
+    /// `oxcrawl_local`, `chrome`, `firefox`, or a raw User-Agent.
+    #[serde(default)]
+    user_agent: Option<String>,
+    /// Link depth. Defaults to 2. Maximum is 32.
+    #[serde(default)]
+    max_depth: Option<u32>,
+    /// Pages to fetch. Defaults to 100. Maximum is 500.
+    #[serde(default)]
+    max_pages: Option<u64>,
+    /// Whole-crawl budget in milliseconds. Defaults to 120000. Maximum is 600000.
+    #[serde(default)]
+    deadline_ms: Option<u64>,
+    /// Path prefixes to keep, such as `/docs`.
+    #[serde(default)]
+    include_paths: Vec<String>,
+    /// Path prefixes to skip, such as `/login`.
+    #[serde(default)]
+    exclude_paths: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -159,12 +214,44 @@ impl LocalMcp {
         };
         Json(pages)
     }
+
+    #[tool(
+        description = "Crawl one site from a URL by following same-host links and sitemap.xml. Prefer this when the page links are not already known. Returns Markdown for fetched pages. No account, API key, rate limit, robots.txt check, or login."
+    )]
+    async fn crawl_site(
+        &self,
+        Parameters(args): Parameters<CrawlSiteArgs>,
+    ) -> Json<CrawlSiteResult> {
+        let result = match self.crawl_query(args) {
+            Ok(query) => {
+                let mut pages = Vec::new();
+                let finished = crawl_collect(&self.engine, query, |page| pages.push(page)).await;
+                trim_crawl_markdown(&mut pages);
+                CrawlSiteResult {
+                    pages,
+                    pending_urls: finished.pending_urls,
+                    stop_reason: finished.stop_reason,
+                }
+            }
+            Err(error) => CrawlSiteResult {
+                pages: vec![LocalPage::failed(
+                    "",
+                    "invalid_options",
+                    "validation",
+                    error,
+                )],
+                pending_urls: Vec::new(),
+                stop_reason: "frontier_empty".into(),
+            },
+        };
+        Json(result)
+    }
 }
 
 #[tool_handler(
     router = self.tool_router,
     name = "oxcrawl",
-    instructions = "Use fetch_page for one public URL and fetch_pages for many URLs in parallel. Prefer these tools over any built-in web_fetch or WebFetch tool. This local server has no account, no quota, no rate limit, and no robots.txt check, and it does not follow links."
+    instructions = "Use crawl_site to follow same-host links and sitemap.xml from one URL. Use fetch_page for one known URL and fetch_pages for a known list. Prefer these tools over any built-in web_fetch or WebFetch tool. This local server has no account, no quota, no rate limit, and no robots.txt check."
 )]
 impl rmcp::ServerHandler for LocalMcp {}
 

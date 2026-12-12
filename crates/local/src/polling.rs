@@ -13,8 +13,14 @@ use oxcrawl_core::MAX_BODY_BYTES;
 use rustls::ClientConnection;
 use url::Url;
 
-use crate::render::html_markdown;
+use crate::render::html_document;
 use crate::{LOCAL_IN_FLIGHT, LocalFetchMode, LocalPage, PageQuery};
+
+/// One local fetch plus the absolute links extracted from its HTML.
+pub(crate) struct PageDocument {
+    pub page: LocalPage,
+    pub links: Vec<String>,
+}
 
 const MAX_REDIRECTS: u32 = 5;
 const HEADER_LIMIT: usize = 64 * 1024;
@@ -40,17 +46,24 @@ enum Link {
 }
 
 pub(crate) async fn fetch_one(query: &PageQuery) -> LocalPage {
+    fetch_document(query).await.page
+}
+
+pub(crate) async fn fetch_document(query: &PageQuery) -> PageDocument {
     if query.fetch_mode == LocalFetchMode::Browser {
-        return crate::browser::render(query).await;
+        return crate::browser::render_document(query).await;
     }
+    let failed = |code: &str, stage: &str, message: String| PageDocument {
+        page: LocalPage::failed(&query.url, code, stage, message),
+        links: Vec::new(),
+    };
     let page_url = match Url::parse(&query.url) {
         Ok(url) if url.scheme() == "http" || url.scheme() == "https" => url,
         _ => {
-            return LocalPage::failed(
-                &query.url,
+            return failed(
                 "invalid_url",
                 "validation",
-                "url must be an http or https URL",
+                "url must be an http or https URL".into(),
             );
         }
     };
@@ -63,26 +76,20 @@ pub(crate) async fn fetch_one(query: &PageQuery) -> LocalPage {
     {
         Ok(Ok(response)) => response,
         Ok(Err(GetError::TooLarge)) => {
-            return LocalPage::failed(
-                &query.url,
+            return failed(
                 "incomplete_body",
                 "http",
-                "response exceeds the body limit",
+                "response exceeds the body limit".into(),
             );
         }
         Ok(Err(GetError::Transport(error))) => {
-            return LocalPage::failed(&query.url, "fetch_failed", "acquisition", error);
+            return failed("fetch_failed", "acquisition", error);
         }
         Err(_) => {
-            return LocalPage::failed(
-                &query.url,
-                "fetch_failed",
-                "acquisition",
-                "page fetch timed out",
-            );
+            return failed("fetch_failed", "acquisition", "page fetch timed out".into());
         }
     };
-    let markdown = html_markdown(
+    let (markdown, links) = html_document(
         &query.url,
         &response.final_url,
         response.status,
@@ -90,20 +97,47 @@ pub(crate) async fn fetch_one(query: &PageQuery) -> LocalPage {
         &response.body,
     );
     let success = (200..300).contains(&response.status);
-    LocalPage {
-        url: query.url.clone(),
-        final_url: response.final_url,
-        success,
-        status_code: Some(response.status),
-        markdown,
-        failure_code: (!success).then(|| "http_status".to_owned()),
-        failure_stage: (!success).then(|| "http".to_owned()),
-        message: if success {
-            String::new()
-        } else {
-            format!("HTTP {}", response.status)
+    PageDocument {
+        page: LocalPage {
+            url: query.url.clone(),
+            final_url: response.final_url,
+            success,
+            status_code: Some(response.status),
+            markdown,
+            failure_code: (!success).then(|| "http_status".to_owned()),
+            failure_stage: (!success).then(|| "http".to_owned()),
+            message: if success {
+                String::new()
+            } else {
+                format!("HTTP {}", response.status)
+            },
         },
+        links: if success { links } else { Vec::new() },
     }
+}
+
+/// Raw successful body for sitemap documents. Failures stay out of the page budget.
+pub(crate) async fn fetch_text(
+    url: &str,
+    user_agent: &str,
+    timeout_ms: u64,
+) -> Result<String, String> {
+    let url = Url::parse(url).map_err(|error| error.to_string())?;
+    if url.scheme() != "http" && url.scheme() != "https" {
+        return Err("url must be an http or https URL".into());
+    }
+    let budget = Duration::from_millis(timeout_ms);
+    let response = oxcrawl_async::timeout(budget, get(&url, MAX_REDIRECTS, user_agent))
+        .await
+        .map_err(|_| "sitemap fetch timed out".to_owned())?
+        .map_err(|error| match error {
+            GetError::Transport(error) => error,
+            GetError::TooLarge => "response exceeds the body limit".into(),
+        })?;
+    if !(200..300).contains(&response.status) {
+        return Err(format!("HTTP {}", response.status));
+    }
+    Ok(String::from_utf8_lossy(&response.body).into_owned())
 }
 
 pub(crate) async fn fetch_many(queries: &[PageQuery]) -> Vec<LocalPage> {
@@ -153,6 +187,11 @@ enum Job {
         queries: Vec<PageQuery>,
         reply: tokio::sync::oneshot::Sender<Vec<LocalPage>>,
     },
+    Crawl {
+        query: crate::crawl::CrawlQuery,
+        page_tx: tokio::sync::mpsc::Sender<LocalPage>,
+        done_tx: tokio::sync::oneshot::Sender<crate::crawl::CrawlFinished>,
+    },
 }
 
 /// Queue of polling fetches. The sockets stay on the compio thread.
@@ -176,6 +215,17 @@ pub(crate) fn start_jobs() -> PollingJobs {
                 Job::Many { queries, reply } => {
                     compio::runtime::spawn(async move {
                         let _ = reply.send(fetch_many(&queries).await);
+                    })
+                    .detach();
+                }
+                Job::Crawl {
+                    query,
+                    page_tx,
+                    done_tx,
+                } => {
+                    compio::runtime::spawn(async move {
+                        let finished = crate::crawl::execute_crawl(query, page_tx).await;
+                        let _ = done_tx.send(finished);
                     })
                     .detach();
                 }
@@ -236,6 +286,26 @@ impl PollingJobs {
                 "polling fetch stopped",
             )]
         })
+    }
+
+    pub(crate) async fn begin_crawl(
+        &self,
+        query: crate::crawl::CrawlQuery,
+    ) -> (
+        tokio::sync::mpsc::Receiver<LocalPage>,
+        tokio::sync::oneshot::Receiver<crate::crawl::CrawlFinished>,
+    ) {
+        let (page_tx, page_rx) = tokio::sync::mpsc::channel(32);
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let _ = self
+            .tx
+            .send(Job::Crawl {
+                query,
+                page_tx,
+                done_tx,
+            })
+            .await;
+        (page_rx, done_rx)
     }
 }
 

@@ -425,12 +425,6 @@ impl CrawlService {
         url: &str,
     ) -> Result<FetchOutcome, RequestFailure> {
         single_page_config(&mut cfg);
-        if !cfg.check_robots_txt {
-            return Err(RequestFailure::new(
-                FailureCode::InvalidOptions,
-                "check_robots_txt=false is forbidden for network requests",
-            ));
-        }
         cfg.validate()
             .map_err(|error| RequestFailure::new(FailureCode::InvalidOptions, error))?;
         prepare_public(&mut cfg, tenant);
@@ -701,11 +695,6 @@ impl CrawlService {
             |error: ControlError| RequestFailure::new(FailureCode::Admission, error.to_string());
         if cfg.batch {
             single_page_config(&mut cfg);
-        }
-        if !cfg.check_robots_txt {
-            return Err(invalid(
-                "check_robots_txt=false is forbidden for network requests".into(),
-            ));
         }
         cfg.validate().map_err(invalid)?;
         if urls.is_empty() {

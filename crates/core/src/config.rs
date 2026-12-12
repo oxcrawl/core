@@ -743,6 +743,8 @@ pub struct CrawlerRunConfig {
     pub site_policies: Vec<crate::SitePolicy>,
     pub cache_mode: CacheMode,
     pub check_cache_freshness: bool,
+    /// When false, this crawl does not fetch robots.txt or apply its allow
+    /// rules and content signals. Response headers are still checked.
     pub check_robots_txt: bool,
     /// Per-host request rate override for this crawl. The crawler's configured
     /// maximum rate remains an upper bound.

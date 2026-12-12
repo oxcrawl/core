@@ -265,11 +265,21 @@ async fn robots_use_limits_and_forbidden_purposes_prevent_requests() {
     assert!(!c.arun(&format!("{base}/article"), conf).await[0].success);
     let mut conf = cfg();
     conf.check_robots_txt = false;
-    assert!(!c.arun(&format!("{base}/article"), conf).await[0].success);
+    let skipped = c.arun(&format!("{base}/article"), conf).await;
+    assert!(skipped[0].success, "{}", skipped[0].error_message);
+    assert!(visits.lock().unwrap().iter().any(|(p, _)| p == "/article"));
     let mut conf = cfg();
     conf.allow_policy_downgrade = false;
     assert!(!c.arun(&format!("{base}/article"), conf).await[0].success);
-    assert!(!visits.lock().unwrap().iter().any(|(p, _)| p == "/article"));
+    assert_eq!(
+        visits
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(path, _)| path == "/article")
+            .count(),
+        1
+    );
     task.abort();
     let _ = std::fs::remove_dir_all(dir);
 }

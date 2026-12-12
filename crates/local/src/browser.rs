@@ -46,36 +46,49 @@ pub fn requirement_message() -> String {
     }
 }
 
-pub async fn render(query: &PageQuery) -> LocalPage {
+pub fn browser_available() -> bool {
+    find_browser().is_some()
+}
+
+pub(crate) async fn render_document(query: &PageQuery) -> crate::polling::PageDocument {
     let Some(browser) = find_browser() else {
-        return LocalPage::failed(
-            &query.url,
-            "browser_unavailable",
-            "browser",
-            requirement_message(),
-        );
+        return crate::polling::PageDocument {
+            page: LocalPage::failed(
+                &query.url,
+                "browser_unavailable",
+                "browser",
+                requirement_message(),
+            ),
+            links: Vec::new(),
+        };
     };
     match render_html(&browser, query).await {
         Ok((final_url, html)) => {
-            let markdown = crate::render::html_markdown(
+            let (markdown, links) = crate::render::html_document(
                 &query.url,
                 &final_url,
                 200,
                 "text/html",
                 html.as_bytes(),
             );
-            LocalPage {
-                url: query.url.clone(),
-                final_url,
-                success: true,
-                status_code: Some(200),
-                markdown,
-                failure_code: None,
-                failure_stage: None,
-                message: String::new(),
+            crate::polling::PageDocument {
+                page: LocalPage {
+                    url: query.url.clone(),
+                    final_url,
+                    success: true,
+                    status_code: Some(200),
+                    markdown,
+                    failure_code: None,
+                    failure_stage: None,
+                    message: String::new(),
+                },
+                links,
             }
         }
-        Err(error) => LocalPage::failed(&query.url, "fetch_failed", "browser", error),
+        Err(error) => crate::polling::PageDocument {
+            page: LocalPage::failed(&query.url, "fetch_failed", "browser", error),
+            links: Vec::new(),
+        },
     }
 }
 

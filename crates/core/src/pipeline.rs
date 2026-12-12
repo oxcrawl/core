@@ -423,7 +423,7 @@ impl Pipeline {
                 return CrawlResult::failure(url, "site policy prohibits automated collection");
             }
         }
-        if !cfg.lockdown {
+        if cfg.check_robots_txt && !cfg.lockdown {
             match self
                 .robots
                 .allowed_public(url, &self.default_user_agent, cfg.public_only)

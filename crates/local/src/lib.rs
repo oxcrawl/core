@@ -9,6 +9,7 @@
 mod app;
 mod bridge;
 mod browser;
+mod crawl;
 mod driver;
 mod http;
 mod mcp;
@@ -20,7 +21,13 @@ mod resident;
 
 use std::net::SocketAddr;
 
-pub use browser::{requirement_message as browser_requirement, status_line as browser_status};
+pub use browser::{
+    browser_available, requirement_message as browser_requirement, status_line as browser_status,
+};
+pub use crawl::{
+    CrawlFetchMode, CrawlFinished, CrawlQuery, CrawlSiteResult, crawl_collect, crawl_limits,
+    parse_crawl_fetch_mode, trim_crawl_markdown,
+};
 pub use driver::label as driver_label;
 pub use http::serve_mcp_http;
 pub use mcp::{LocalMcp, serve_stdio};

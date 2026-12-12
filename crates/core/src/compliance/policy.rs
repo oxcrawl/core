@@ -1132,7 +1132,9 @@ impl Pipeline {
                 "content purpose denied by TDM-Reservation".into(),
             ));
         }
-        let mut signals = if url.starts_with("http://") || url.starts_with("https://") {
+        let mut signals = if cfg.check_robots_txt
+            && (url.starts_with("http://") || url.starts_with("https://"))
+        {
             self.robots
                 .signals_public(
                     url,
@@ -1166,10 +1168,14 @@ impl Pipeline {
             allowed: true,
             reason: "access and content policy checked; absent signals grant no additional rights"
                 .into(),
-            sources: vec![
-                format!("{}/robots.txt", origin(url).unwrap_or_default()),
-                url.into(),
-            ],
+            sources: {
+                let mut sources = Vec::new();
+                if cfg.check_robots_txt {
+                    sources.push(format!("{}/robots.txt", origin(url).unwrap_or_default()));
+                }
+                sources.push(url.into());
+                sources
+            },
             checked_at: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
@@ -1246,11 +1252,6 @@ pub(crate) fn validate_network_policy(
     {
         return Err(CrawlError::PolicyDenied(
             "approved source mode requires a public HTTP GET without custom headers, cookies, body or proxy".into(),
-        ));
-    }
-    if !cfg.check_robots_txt {
-        return Err(CrawlError::PolicyDenied(
-            "check_robots_txt=false is forbidden for network requests".into(),
         ));
     }
     let ua = cfg.user_agent_or(&pipeline.default_user_agent);

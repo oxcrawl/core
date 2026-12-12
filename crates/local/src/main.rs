@@ -7,9 +7,10 @@ use std::time::Instant;
 
 use clap::{Parser, Subcommand};
 use oxcrawl_local::{
-    LocalFetchMode, LocalMcp, LocalPage, LocalPolicy, Overrides, PageQuery, bootstrap,
-    browser_requirement, browser_status, driver_label, fetch_page, listen_secret, page_timeout_ms,
-    parse_fetch_mode, serve_mcp_http, serve_stdio, visible_text,
+    CrawlQuery, LocalFetchMode, LocalMcp, LocalPage, LocalPolicy, Overrides, PageQuery, bootstrap,
+    browser_requirement, browser_status, crawl_collect, crawl_limits, driver_label, fetch_page,
+    listen_secret, page_timeout_ms, parse_crawl_fetch_mode, parse_fetch_mode, serve_mcp_http,
+    serve_stdio, visible_text,
 };
 #[cfg(unix)]
 use oxcrawl_local::{
@@ -56,6 +57,37 @@ enum Command {
         /// `oxcrawl_local`, `chrome`, `firefox`, or a raw User-Agent.
         #[arg(long)]
         user_agent: Option<String>,
+    },
+    /// Follow same-host links and sitemap.xml from one URL.
+    ///
+    /// Each finished page is one JSON object on stdout.
+    Crawl {
+        /// Public http or https URL to start from.
+        url: String,
+        /// `auto`, `http`, or `browser`.
+        #[arg(long, default_value = "auto")]
+        fetch_mode: String,
+        /// Page budget in milliseconds, from 1000 to 90000.
+        #[arg(long)]
+        page_timeout_ms: Option<u64>,
+        /// `oxcrawl_local`, `chrome`, `firefox`, or a raw User-Agent.
+        #[arg(long)]
+        user_agent: Option<String>,
+        /// Link depth. Defaults to 2. Maximum is 32.
+        #[arg(long)]
+        max_depth: Option<u32>,
+        /// Pages to fetch. Defaults to 100. Maximum is 500.
+        #[arg(long)]
+        max_pages: Option<u64>,
+        /// Whole-crawl budget in milliseconds. Defaults to 120000. Maximum is 600000.
+        #[arg(long)]
+        deadline_ms: Option<u64>,
+        /// Path prefix to keep. Repeat for more than one.
+        #[arg(long = "include-path")]
+        include_paths: Vec<String>,
+        /// Path prefix to skip. Repeat for more than one.
+        #[arg(long = "exclude-path")]
+        exclude_paths: Vec<String>,
     },
     /// Compare parallel Markdown fetch with sequential visible-text GET.
     Bench {
@@ -166,6 +198,52 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
                 return Ok(finish_page(pages.into_iter().next().expect("one page")));
             }
             Ok(finish_pages(pages))
+        }
+        Some(Command::Crawl {
+            url,
+            fetch_mode,
+            page_timeout_ms: timeout,
+            user_agent,
+            max_depth,
+            max_pages,
+            deadline_ms,
+            include_paths,
+            exclude_paths,
+        }) => {
+            let fetch_mode = parse_crawl_fetch_mode(&fetch_mode)?;
+            let page_timeout_ms = page_timeout_ms(timeout)?;
+            let (max_depth, max_pages, deadline_ms) =
+                crawl_limits(max_depth, max_pages, deadline_ms)?;
+            let settings = LocalPolicy::load(Overrides { user_agent })?;
+            let query = CrawlQuery::new(
+                url,
+                fetch_mode,
+                page_timeout_ms,
+                settings.user_agent,
+                max_depth,
+                max_pages,
+                deadline_ms,
+                include_paths,
+                exclude_paths,
+            )?;
+            oxcrawl_async::orchestrator::bind();
+            let engine = bootstrap().await.map_err(|error| error.to_string())?;
+            let finished =
+                crawl_collect(&engine, query, |page| match serde_json::to_string(&page) {
+                    Ok(line) => println!("{line}"),
+                    Err(error) => eprintln!("oxcrawl-local: {error}"),
+                })
+                .await;
+            eprintln!("stop_reason: {}", finished.stop_reason);
+            match serde_json::to_string(&finished.pending_urls) {
+                Ok(pending) => eprintln!("pending_urls: {pending}"),
+                Err(error) => eprintln!("oxcrawl-local: {error}"),
+            }
+            Ok(if finished.seed_success {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            })
         }
         Some(Command::Bench { urls }) => run_bench(urls).await,
         Some(Command::Status) => Ok(print_status()),
