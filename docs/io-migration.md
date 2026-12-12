@@ -15,9 +15,9 @@ migration scope; do not fork those libraries solely to replace their I/O.
 Keep timeouts, bounded concurrency/retries, cancellation, authentication and
 regional ownership enforcement around those clients.
 
-Process orchestration uses **compio** (`crawl4rs-async`). Owned payload I/O
+Process orchestration uses **compio** (`oxcrawl-async`). Owned payload I/O
 stays on the custom **io_uring** reactors. Excluded transports are scheduled on
-bounded **Tokio islands** (`crawl4rs_async::island::spawn` / `initialize`) so
+bounded **Tokio islands** (`oxcrawl_async::island::spawn` / `initialize`) so
 compio does not host their upstream drivers: TiKV connect, S3 construction and
 object I/O, Redis robots-cache commands, CDP/browser pool work, and
 wire/webhook Hyper clients. Optional `OXCRAWL_PIN_CORES=1` pins the
@@ -158,8 +158,8 @@ both layouts regardless of the writer setting. Turning the flag off sends new
 writes to the legacy row. Keep reading both layouts for already-sharded days.
 
 For a controlled SQPOLL comparison, run the same release build of
-`crawl4rs-biglocal measure 256` with `CRAWL4RS_SQPOLL=0` and
-`CRAWL4RS_SQPOLL=1` in alternating order on an isolated host. The benchmark
+`oxcrawl-biglocal measure 256` with `OXCRAWL_SQPOLL=0` and
+`OXCRAWL_SQPOLL=1` in alternating order on an isolated host. The benchmark
 checks that its fetch ring actually uses the requested mode. It verifies each
 page's Markdown and reports throughput plus fetch and processing percentiles
 under the existing origin policy. Record host CPU usage alongside latency to

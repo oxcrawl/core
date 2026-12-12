@@ -46,10 +46,10 @@ publish() {
 # Push the artifacts concurrently after packaging; both consume the same
 # run-specific builder image, including when the compiler cache is cold.
 if [[ "$1" == both ]]; then
-    publish worker crawl4rs Dockerfile &
+    publish worker oxcrawl Dockerfile &
     worker_pid=$!
 fi
-publish browser crawl4rs-browser Dockerfile.browser
+publish browser oxcrawl-browser Dockerfile.browser
 if [[ -n "$worker_pid" ]]; then
     wait "$worker_pid"
     worker_pid=

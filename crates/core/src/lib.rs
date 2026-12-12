@@ -1,4 +1,4 @@
-//! Types and the single-page pipeline shared by every Crawl4rs engine.
+//! Types and the single-page pipeline shared by every Oxcrawl engine.
 //!
 //! `arun` validates fresh-fetch semantics, then applies robots, pacing, fetching and extraction.
 //! The HTTP data plane and the browser pool implement [`Fetcher`] and stay outside this crate.
@@ -216,6 +216,7 @@ mod tests {
             proxy_cursor: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             local_browser: true,
             host_pace: HostPace::new(),
+            unpaced: false,
         }
     }
 
@@ -229,6 +230,65 @@ mod tests {
         };
         let result = pipeline.arun("https://example.com/short", &cfg).await;
         assert_eq!(result.markdown.raw, "hi");
+    }
+
+    #[tokio::test]
+    async fn unpaced_fetches_overlap_on_one_origin_and_another() {
+        struct Overlap {
+            current: Arc<AtomicUsize>,
+            peak: Arc<AtomicUsize>,
+        }
+
+        #[async_trait]
+        impl Fetcher for Overlap {
+            async fn fetch(&self, req: FetchRequest) -> Result<FetchedPage, CrawlError> {
+                let now = self.current.fetch_add(1, Ordering::SeqCst) + 1;
+                self.peak.fetch_max(now, Ordering::SeqCst);
+                let started = std::time::Instant::now();
+                while self.peak.load(Ordering::SeqCst) < 3
+                    && started.elapsed() < Duration::from_millis(400)
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                self.current.fetch_sub(1, Ordering::SeqCst);
+                Ok(FetchedPage {
+                    url: req.url.clone(),
+                    final_url: req.url,
+                    status: 200,
+                    body: b"<html><body><p>Overlap</p></body></html>".to_vec(),
+                    ..FetchedPage::default()
+                })
+            }
+        }
+
+        let peak = Arc::new(AtomicUsize::new(0));
+        let fetch = Arc::new(Overlap {
+            current: Arc::new(AtomicUsize::new(0)),
+            peak: Arc::clone(&peak),
+        });
+        let mut pipeline = pipeline(200, "unused", vec![]);
+        pipeline.unpaced = true;
+        pipeline.http = fetch.clone();
+        pipeline.browser = fetch;
+        let cfg = CrawlerRunConfig {
+            fetch_mode: FetchMode::Http,
+            cache_mode: CacheMode::Bypass,
+            check_robots_txt: true,
+            semaphore_count: 3,
+            ..CrawlerRunConfig::default()
+        };
+        let urls = vec![
+            "https://example.com/a".to_owned(),
+            "https://example.com/b".to_owned(),
+            "https://example.org/c".to_owned(),
+        ];
+        let pages = pipeline.arun_many(&urls, &cfg).await;
+        assert!(pages.iter().all(|page| page.success), "{pages:?}");
+        assert!(
+            peak.load(Ordering::SeqCst) >= 3,
+            "peak {}",
+            peak.load(Ordering::SeqCst)
+        );
     }
 
     #[tokio::test]
@@ -2779,7 +2839,7 @@ mod tests {
                 assert!(req.process_iframes && req.recovery_wait_for_text);
                 FakeFetch {
                     status: 200,
-                    body: br#"<html><body><main><div title="Report" data-crawl4rs-iframe="/report"><p>The requested publisher report is readable inside its embedded document.</p></div></main></body></html>"#.to_vec(),
+                    body: br#"<html><body><main><div title="Report" data-oxcrawl-iframe="/report"><p>The requested publisher report is readable inside its embedded document.</p></div></main></body></html>"#.to_vec(),
                     headers: vec![],
                 }
                 .fetch(req)

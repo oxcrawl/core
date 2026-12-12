@@ -1,6 +1,6 @@
 //! PostgreSQL client for the optional local control plane.
 use crate::ControlError;
-use crawl4rs_async::sync::{Mutex, Semaphore, oneshot};
+use oxcrawl_async::sync::{Mutex, Semaphore, oneshot};
 use std::{future::Future, io, sync::Arc, time::Duration};
 use tokio_postgres::{Client, Config, NoTls, config::Host};
 
@@ -48,7 +48,7 @@ impl LocalPostgres {
         validate_endpoint(&config, allow_private_fixture)?;
         config.connect_timeout(Duration::from_secs(5));
         let (client, connection) = config.connect(NoTls).await.map_err(io::Error::other)?;
-        crawl4rs_async::spawn_detached(async move {
+        oxcrawl_async::spawn_detached(async move {
             if let Err(error) = connection.await {
                 tracing::warn!(%error, "local PostgreSQL connection closed");
             }
@@ -77,7 +77,7 @@ impl LocalPostgres {
         // Detach so a cancelled await cannot abort the in-flight query (compio
         // JoinHandles cancel on drop; Tokio ones detach).
         let (tx, rx) = oneshot::channel();
-        crawl4rs_async::spawn_detached(async move {
+        oxcrawl_async::spawn_detached(async move {
             let _permit = permit;
             let _ = tx.send(work(client).await);
         });

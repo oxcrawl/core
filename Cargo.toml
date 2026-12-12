@@ -49,19 +49,19 @@ unused_dependencies = "deny"
 unused_workspace_dependencies = "deny"
 
 [workspace.dependencies]
-crawl4rs-async = { path = "crates/async-runtime" }
-crawl4rs-core = { path = "crates/core" }
-crawl4rs-simd = { path = "crates/simd-scan" }
-crawl4rs-html = { path = "crates/html" }
-crawl4rs-fetch-uring = { path = "crates/fetch-uring" }
-crawl4rs-fetch-browser = { path = "crates/fetch-browser" }
-crawl4rs-extract = { path = "crates/extract" }
-crawl4rs-schedule = { path = "crates/schedule" }
-crawl4rs-observe = { path = "crates/observe" }
-crawl4rs = { path = "crates/runtime" }
-crawl4rs-server = { path = "crates/server" }
-crawl4rs-control = { path = "crates/control" }
-crawl4rs-wire = { path = "crates/wire" }
+oxcrawl-async = { path = "crates/async-runtime" }
+oxcrawl-core = { path = "crates/core" }
+oxcrawl-simd = { path = "crates/simd-scan" }
+oxcrawl-html = { path = "crates/html" }
+oxcrawl-fetch-uring = { path = "crates/fetch-uring" }
+oxcrawl-fetch-browser = { path = "crates/fetch-browser" }
+oxcrawl-extract = { path = "crates/extract" }
+oxcrawl-schedule = { path = "crates/schedule" }
+oxcrawl-observe = { path = "crates/observe" }
+oxcrawl = { path = "crates/runtime" }
+oxcrawl-server = { path = "crates/server" }
+oxcrawl-control = { path = "crates/control" }
+oxcrawl-wire = { path = "crates/wire" }
 
 tokio = "1"
 compio = { version = "0.19", default-features = false, features = [
@@ -71,7 +71,7 @@ compio = { version = "0.19", default-features = false, features = [
     "signal",
     "io-uring",
     # Fusion fallback when the host denies io_uring for the orchestration ring
-    # (owned payload I/O still uses crawl4rs-fetch-uring).
+    # (owned payload I/O still uses oxcrawl-fetch-uring).
     "polling",
 ] }
 async-trait = "0.1"

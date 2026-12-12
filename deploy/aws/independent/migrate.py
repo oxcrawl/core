@@ -89,14 +89,14 @@ def policy_for_split(policy, service_arn, instance_id=None):
     statements = [s for s in policy['Statement'] if s.get('Sid') == 'EcsUpdate']
     if len(statements) != 1 or statements[0]['Resource'] != service_arn:
         raise ValueError('Unexpected CI UpdateService policy; review before changing')
-    statements[0]['Resource'] = [old + 'crawl4rs-' + group for group in GROUPS if group != 'data']
+    statements[0]['Resource'] = [old + 'oxcrawl-' + group for group in GROUPS if group != 'data']
     if instance_id:
         parts = service_arn.split(':')
         region, account = parts[3:5]
         policy['Statement'] = [s for s in policy['Statement'] if s.get('Sid') not in {'PublishWebAssets', 'ReadWebPublication'}]
         policy['Statement'].extend([
             {'Sid': 'PublishWebAssets', 'Effect': 'Allow', 'Action': 'ssm:SendCommand',
-             'Resource': [f'arn:aws:ssm:{region}:{account}:document/crawl4rs-publish-web-assets',
+             'Resource': [f'arn:aws:ssm:{region}:{account}:document/oxcrawl-publish-web-assets',
                           f'arn:aws:ec2:{region}:{account}:instance/{instance_id}']},
             {'Sid': 'ReadWebPublication', 'Effect': 'Allow', 'Action': 'ssm:GetCommandInvocation',
              'Resource': '*', 'Condition': {'StringEquals': {'aws:RequestedRegion': region}}},
@@ -106,12 +106,12 @@ def policy_for_split(policy, service_arn, instance_id=None):
 
 def lock(plan, owner):
     # Exclude both old global-lock workflows and new independent workflows.
-    keys = ['ecs'] + ['ecs:crawl4rs-' + g for g in GROUPS if g != 'data']
+    keys = ['ecs'] + ['ecs:oxcrawl-' + g for g in GROUPS if g != 'data']
     acquired = []
     now = int(time.time())
     try:
         for key in keys:
-            aws('dynamodb', 'put-item', '--table-name', 'crawl4rs-deploy-lock',
+            aws('dynamodb', 'put-item', '--table-name', 'oxcrawl-deploy-lock',
                 '--item', json.dumps({'pk': {'S': key}, 'owner': {'S': owner},
                                       'expires': {'N': str(now + 7200)}}),
                 '--condition-expression', 'attribute_not_exists(pk) OR expires < :now',
@@ -125,7 +125,7 @@ def lock(plan, owner):
 
 def unlock(owner, keys):
     for key in reversed(keys):
-        aws('dynamodb', 'delete-item', '--table-name', 'crawl4rs-deploy-lock',
+        aws('dynamodb', 'delete-item', '--table-name', 'oxcrawl-deploy-lock',
             '--key', json.dumps({'pk': {'S': key}}), '--condition-expression', '#owner = :owner',
             '--expression-attribute-names', '{"#owner":"owner"}',
             '--expression-attribute-values', json.dumps({':owner': {'S': owner}}))
@@ -134,10 +134,10 @@ def unlock(owner, keys):
 def plan(args):
     directory = args.directory
     directory.mkdir(parents=True, exist_ok=False)
-    current = service(args.cluster, 'crawl4rs')
-    if not current or not stable(args.cluster, 'crawl4rs'):
+    current = service(args.cluster, 'oxcrawl')
+    if not current or not stable(args.cluster, 'oxcrawl'):
         raise ValueError('Original service must be stable before planning')
-    tasks = aws('ecs', 'list-tasks', '--cluster', args.cluster, '--service-name', 'crawl4rs')['taskArns']
+    tasks = aws('ecs', 'list-tasks', '--cluster', args.cluster, '--service-name', 'oxcrawl')['taskArns']
     running = aws('ecs', 'describe-tasks', '--cluster', args.cluster, '--tasks', *tasks)['tasks']
     if len(running) != 1:
         raise ValueError('Expected exactly one original task')
@@ -145,7 +145,7 @@ def plan(args):
                '--container-instances', running[0]['containerInstanceArn'])['containerInstances'][0]
     instance = host['ec2InstanceId']
     task = aws('ecs', 'describe-task-definition', '--task-definition', current['taskDefinition'])['taskDefinition']
-    role = aws('iam', 'get-role-policy', '--role-name', 'crawl4rs-gha-deploy', '--policy-name', 'deploy')['PolicyDocument']
+    role = aws('iam', 'get-role-policy', '--role-name', 'oxcrawl-gha-deploy', '--policy-name', 'deploy')['PolicyDocument']
     images = json.loads(args.images.read_text()) if args.images else {}
     for group, definition in render(task, instance, images).items():
         save(directory / (group + '.json'), definition)
@@ -165,7 +165,7 @@ def backup(directory, metadata):
     # Running snapshots are crash-consistent; database WAL recovery may be required.
     result = aws('ec2', 'create-snapshots', '--instance-specification',
                  json.dumps({'InstanceId': metadata['instance'], 'ExcludeBootVolume': False}),
-                 '--description', 'crawl4rs before independent ECS services')
+                 '--description', 'oxcrawl before independent ECS services')
     snapshots = [s['SnapshotId'] for s in result['Snapshots']]
     save(directory / 'snapshots.json', result)
     aws('ec2', 'wait', 'snapshot-completed', '--snapshot-ids', *snapshots)
@@ -185,39 +185,39 @@ def apply(directory, metadata):
             if not all(c.get('healthCheck') for c in definition['containerDefinitions'] if c.get('essential', True)):
                 raise ValueError('Prepare readiness-capable application images before apply: ' + group)
     cluster = metadata['cluster']
-    current = service(cluster, 'crawl4rs')
-    if current['taskDefinition'] != metadata['originalTask'] or not stable(cluster, 'crawl4rs'):
+    current = service(cluster, 'oxcrawl')
+    if current['taskDefinition'] != metadata['originalTask'] or not stable(cluster, 'oxcrawl'):
         raise ValueError('Production changed since planning; regenerate the plan')
-    if any(service(cluster, 'crawl4rs-' + g) for g in GROUPS):
+    if any(service(cluster, 'oxcrawl-' + g) for g in GROUPS):
         raise ValueError('Target services already exist; inspect state and use rollback')
     owner = 'service-split-' + uuid.uuid4().hex
     keys = lock(metadata, owner)
     try:
         # Recheck after obtaining the legacy deployment lock.
-        if service(cluster, 'crawl4rs')['taskDefinition'] != metadata['originalTask']:
+        if service(cluster, 'oxcrawl')['taskDefinition'] != metadata['originalTask']:
             raise ValueError('A release raced with migration; regenerate the plan')
         for group in GROUPS:
             registered = aws('ecs', 'register-task-definition', '--cli-input-json',
                              'file://' + str(directory / (group + '.json')))
             arn = registered['taskDefinition']['taskDefinitionArn']
-            config = {'cluster': cluster, 'serviceName': 'crawl4rs-' + group,
+            config = {'cluster': cluster, 'serviceName': 'oxcrawl-' + group,
                       'taskDefinition': arn, 'desiredCount': 0, 'launchType': 'EC2',
                       'deploymentConfiguration': {'minimumHealthyPercent': 0, 'maximumPercent': 100,
                                                   'deploymentCircuitBreaker': {'enable': True, 'rollback': True}},
                       'placementConstraints': [{'type': 'memberOf', 'expression': 'ec2InstanceId == ' + metadata['instance']}]}
             aws('ecs', 'create-service', '--cli-input-json', json.dumps(config))
         # Freeze legacy tags before allowing independent deployments.
-        aws('iam', 'put-role-policy', '--role-name', 'crawl4rs-gha-deploy', '--policy-name', 'deploy',
+        aws('iam', 'put-role-policy', '--role-name', 'oxcrawl-gha-deploy', '--policy-name', 'deploy',
             '--policy-document', 'file://' + str(directory / 'split-policy.json'))
-        stop_service(cluster, 'crawl4rs')
-        aws('ecs', 'update-service', '--cluster', cluster, '--service', 'crawl4rs-data', '--desired-count', '1')
-        wait_until(lambda: stable(cluster, 'crawl4rs-data'), 'data service healthy and stable')
+        stop_service(cluster, 'oxcrawl')
+        aws('ecs', 'update-service', '--cluster', cluster, '--service', 'oxcrawl-data', '--desired-count', '1')
+        wait_until(lambda: stable(cluster, 'oxcrawl-data'), 'data service healthy and stable')
         for group in GROUPS:
             if group != 'data':
-                aws('ecs', 'update-service', '--cluster', cluster, '--service', 'crawl4rs-' + group, '--desired-count', '1')
+                aws('ecs', 'update-service', '--cluster', cluster, '--service', 'oxcrawl-' + group, '--desired-count', '1')
         for group in GROUPS:
             if group != 'data':
-                wait_until(lambda: stable(cluster, 'crawl4rs-' + group), group + ' healthy and stable')
+                wait_until(lambda: stable(cluster, 'oxcrawl-' + group), group + ' healthy and stable')
         save(directory / 'applied.json', {'complete': True})
     finally:
         unlock(owner, keys)
@@ -231,15 +231,15 @@ def rollback(directory, metadata):
     try:
         # Revoke split deploy permissions before stopping any split task, so no
         # concurrent new workflow can resurrect a writer during rollback.
-        aws('iam', 'put-role-policy', '--role-name', 'crawl4rs-gha-deploy', '--policy-name', 'deploy',
+        aws('iam', 'put-role-policy', '--role-name', 'oxcrawl-gha-deploy', '--policy-name', 'deploy',
             '--policy-document', 'file://' + str(directory / 'original-policy.json'))
         for group in reversed(GROUPS):
-            name = 'crawl4rs-' + group
+            name = 'oxcrawl-' + group
             if service(cluster, name):
                 stop_service(cluster, name)
-        aws('ecs', 'update-service', '--cluster', cluster, '--service', 'crawl4rs',
+        aws('ecs', 'update-service', '--cluster', cluster, '--service', 'oxcrawl',
             '--task-definition', metadata['originalTask'], '--desired-count', str(metadata['originalDesiredCount']))
-        wait_until(lambda: stable(cluster, 'crawl4rs', metadata['originalTask']), 'original service restored')
+        wait_until(lambda: stable(cluster, 'oxcrawl', metadata['originalTask']), 'original service restored')
     finally:
         unlock(owner, keys)
     print('Original task and CI policy restored. Database volumes were not restored or overwritten.')
@@ -249,7 +249,7 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action', choices=['plan', 'images', 'backup', 'apply', 'rollback'])
     parser.add_argument('--directory', type=Path, required=True)
-    parser.add_argument('--cluster', default='crawl4rs')
+    parser.add_argument('--cluster', default='oxcrawl')
     parser.add_argument('--images', type=Path, help='Optional digest-pinned application image map; images must contain curl')
     args = parser.parse_args()
     args.directory = args.directory.resolve()

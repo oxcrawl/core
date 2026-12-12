@@ -3,14 +3,14 @@
 //! These hit public sites: a plain document, an HTTPS redirect, two scrape-friendly
 //! catalogs, a www-to-apex redirect, a two-page batch, and a shallow catalogue crawl.
 
-use crawl4rs::{
+use oxcrawl::{
     CacheMode, Crawler, CrawlerRunConfig, DeepCrawlConfig, DeepStrategy, FetchMode, Options,
 };
 use std::time::Duration;
 
 fn crawler(label: &str) -> (Crawler, std::path::PathBuf) {
     let dir = std::env::temp_dir().join(format!(
-        "crawl4rs-https-{}-{}-{}",
+        "oxcrawl-https-{}-{}-{}",
         label,
         std::process::id(),
         std::time::SystemTime::now()
@@ -29,6 +29,8 @@ fn crawler(label: &str) -> (Crawler, std::path::PathBuf) {
         local_browser: false,
         request_signer: None,
         require_request_signing: false,
+        sign_requests: true,
+        unpaced: false,
     })
     .expect("bootstrap");
     (crawler, dir)
@@ -56,7 +58,7 @@ fn books_deep() -> DeepCrawlConfig {
     }
 }
 
-async fn crawl(crawler: &Crawler, url: &str, cfg: CrawlerRunConfig) -> Vec<crawl4rs::CrawlResult> {
+async fn crawl(crawler: &Crawler, url: &str, cfg: CrawlerRunConfig) -> Vec<oxcrawl::CrawlResult> {
     let mut last = crawler.arun(url, cfg.clone()).await;
     if last.iter().all(|page| page.success) && !last.is_empty() {
         return last;
@@ -66,7 +68,7 @@ async fn crawl(crawler: &Crawler, url: &str, cfg: CrawlerRunConfig) -> Vec<crawl
     last
 }
 
-fn assert_https(page: &crawl4rs::CrawlResult, needle: &str) {
+fn assert_https(page: &oxcrawl::CrawlResult, needle: &str) {
     assert!(page.success, "{}: {}", page.url, page.error_message);
     assert_eq!(page.status_code, Some(200), "{}", page.url);
     assert!(

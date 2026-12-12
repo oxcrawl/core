@@ -2,8 +2,8 @@
 use crate::browser_startup::{open_or_create_directory, run_ring, startup_ring};
 use crate::ingress::operation;
 use crate::ring_file::{open_at, read_up_to_at, sync_data, write_all_at};
-use crawl4rs_async::sync::{Semaphore, SemaphorePermit};
-use crawl4rs_core::MAX_STORED_OBJECT_BYTES;
+use oxcrawl_async::sync::{Semaphore, SemaphorePermit};
+use oxcrawl_core::MAX_STORED_OBJECT_BYTES;
 use io_uring::{IoUring, opcode, types};
 use std::{
     ffi::{CStr, CString},

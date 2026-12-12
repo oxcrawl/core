@@ -2,11 +2,11 @@
 //! sit on the io_uring thread.
 
 use async_trait::async_trait;
-use crawl4rs_core::{
+use oxcrawl_core::{
     CrawlError, CrawlerRunConfig, CssSchema, ExtractionMode, Extractor, LlmClient, ProcessedPage,
     XPathSchema,
 };
-use crawl4rs_html::{Tok, tokenize};
+use oxcrawl_html::{Tok, tokenize};
 use scraper::{Html, Selector};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
@@ -14,18 +14,18 @@ use std::sync::{Arc, LazyLock, Mutex};
 
 pub struct StrategyExtractor {
     pub llm: Arc<dyn LlmClient>,
-    pub document_parser: Arc<dyn crawl4rs_core::DocumentParser>,
+    pub document_parser: Arc<dyn oxcrawl_core::DocumentParser>,
 }
 
 impl StrategyExtractor {
     pub fn new(llm: Arc<dyn LlmClient>) -> Self {
         Self {
             llm,
-            document_parser: Arc::new(crawl4rs_core::BuiltinDocumentParser),
+            document_parser: Arc::new(oxcrawl_core::BuiltinDocumentParser),
         }
     }
 
-    pub fn with_document_parser(mut self, parser: Arc<dyn crawl4rs_core::DocumentParser>) -> Self {
+    pub fn with_document_parser(mut self, parser: Arc<dyn oxcrawl_core::DocumentParser>) -> Self {
         self.document_parser = parser;
         self
     }
@@ -60,7 +60,7 @@ impl StrategyExtractor {
             );
         }
         let highlights = if cfg.highlights {
-            crawl4rs_core::passages(source, cfg.question.as_deref().unwrap_or(""), 5)
+            oxcrawl_core::passages(source, cfg.question.as_deref().unwrap_or(""), 5)
         } else {
             Vec::new()
         };
@@ -99,12 +99,12 @@ impl Extractor for StrategyExtractor {
             ExtractionMode::Css(schema) => {
                 let html = html.to_string();
                 let schema = schema.clone();
-                Some(crawl4rs_core::run_cpu(move || extract_css(&html, &schema)).await)
+                Some(oxcrawl_core::run_cpu(move || extract_css(&html, &schema)).await)
             }
             ExtractionMode::XPath(schema) => {
                 let html = html.to_string();
                 let schema = schema.clone();
-                Some(crawl4rs_core::run_cpu(move || extract_xpath(&html, &schema)).await)
+                Some(oxcrawl_core::run_cpu(move || extract_xpath(&html, &schema)).await)
             }
             ExtractionMode::Llm {
                 instruction,
@@ -134,7 +134,7 @@ impl Extractor for StrategyExtractor {
                         prompt.push_str(&schema.to_string());
                     }
                     let text = self.llm.complete(&prompt).await?;
-                    rows.push(crawl4rs_core::apply_schema(
+                    rows.push(oxcrawl_core::apply_schema(
                         parse_llm_json(&text),
                         schema.as_ref(),
                     ));
@@ -150,7 +150,7 @@ impl Extractor for StrategyExtractor {
                 let patterns = patterns.clone();
                 let custom = custom.clone();
                 Some(
-                    crawl4rs_core::run_cpu(move || extract_regex(&source, &patterns, &custom))
+                    oxcrawl_core::run_cpu(move || extract_regex(&source, &patterns, &custom))
                         .await,
                 )
             }
@@ -187,12 +187,12 @@ enum CssSelector {
 }
 
 struct CompiledCss<'a> {
-    field: &'a crawl4rs_core::CssField,
+    field: &'a oxcrawl_core::CssField,
     selector: CssSelector,
     nested: Vec<CompiledCss<'a>>,
 }
 
-fn compile_css(fields: &[crawl4rs_core::CssField]) -> Vec<CompiledCss<'_>> {
+fn compile_css(fields: &[oxcrawl_core::CssField]) -> Vec<CompiledCss<'_>> {
     fields
         .iter()
         .map(|field| CompiledCss {
@@ -233,7 +233,7 @@ fn selected_nodes<'a>(
 }
 
 fn css_value(node: scraper::ElementRef<'_>, field: &CompiledCss<'_>) -> Value {
-    use crawl4rs_core::FieldType;
+    use oxcrawl_core::FieldType;
     let selected = selected_nodes(node, &field.selector);
     let spec = field.field;
     match spec.kind {
@@ -320,7 +320,7 @@ enum XQuery {
 }
 
 struct BoundXPath<'a> {
-    field: &'a crawl4rs_core::XPathField,
+    field: &'a oxcrawl_core::XPathField,
     query: XQuery,
     attr_from_expr: Option<String>,
     nested: Vec<BoundXPath<'a>>,
@@ -339,7 +339,7 @@ struct XStep {
     val: Option<String>,
 }
 
-fn bind_xpath(fields: &[crawl4rs_core::XPathField]) -> Vec<BoundXPath<'_>> {
+fn bind_xpath(fields: &[oxcrawl_core::XPathField]) -> Vec<BoundXPath<'_>> {
     fields
         .iter()
         .map(|field| {
@@ -394,7 +394,7 @@ fn compile_xpath(expr: &str) -> Result<CompiledXPath, String> {
 }
 
 fn xpath_value(dom: &Dom, node: &Node, field: &BoundXPath<'_>) -> Value {
-    use crawl4rs_core::FieldType;
+    use oxcrawl_core::FieldType;
     let nodes = match &field.query {
         XQuery::Node => vec![node],
         XQuery::Invalid => Vec::new(),
@@ -667,12 +667,12 @@ fn chunk_source(
     text: &str,
     size: usize,
     overlap: usize,
-    kind: &crawl4rs_core::ChunkKind,
+    kind: &oxcrawl_core::ChunkKind,
     pattern: &str,
 ) -> Vec<String> {
     match kind {
-        crawl4rs_core::ChunkKind::Sentence => chunk_sentences(text, size.max(1)),
-        crawl4rs_core::ChunkKind::Regex => {
+        oxcrawl_core::ChunkKind::Sentence => chunk_sentences(text, size.max(1)),
+        oxcrawl_core::ChunkKind::Regex => {
             if pattern.is_empty() {
                 return vec![text.to_string()];
             }
@@ -690,7 +690,7 @@ fn chunk_source(
                 parts
             }
         }
-        crawl4rs_core::ChunkKind::Words => chunk_words_overlap(text, size, overlap),
+        oxcrawl_core::ChunkKind::Words => chunk_words_overlap(text, size, overlap),
     }
 }
 
@@ -710,21 +710,21 @@ fn chunk_sentences(text: &str, size: usize) -> Vec<String> {
 }
 
 pub fn chunk_words_overlap(text: &str, size: usize, overlap: usize) -> Vec<String> {
-    crawl4rs_core::unicode_chunks(text, size, overlap)
+    oxcrawl_core::unicode_chunks(text, size, overlap)
 }
 
-fn regex_source(page: &ProcessedPage, html: &str, input: crawl4rs_core::RegexInput) -> String {
+fn regex_source(page: &ProcessedPage, html: &str, input: oxcrawl_core::RegexInput) -> String {
     match input {
-        crawl4rs_core::RegexInput::Html => html.to_string(),
-        crawl4rs_core::RegexInput::FitHtml => {
+        oxcrawl_core::RegexInput::Html => html.to_string(),
+        oxcrawl_core::RegexInput::FitHtml => {
             if page.fit_html.is_empty() {
                 page.cleaned_html.clone()
             } else {
                 page.fit_html.clone()
             }
         }
-        crawl4rs_core::RegexInput::Text => page.plain_text.clone(),
-        crawl4rs_core::RegexInput::Markdown => {
+        oxcrawl_core::RegexInput::Text => page.plain_text.clone(),
+        oxcrawl_core::RegexInput::Markdown => {
             if page.markdown.fit.is_empty() {
                 page.markdown.raw.clone()
             } else {
@@ -841,7 +841,7 @@ fn builtin_regex(name: &str) -> Option<regex::Regex> {
 
 pub fn chunk_words_str(text: &str, size: usize) -> Vec<String> {
     let size = size.max(1);
-    crawl4rs_core::unicode_chunks(text, size, 0)
+    oxcrawl_core::unicode_chunks(text, size, 0)
 }
 
 pub fn parse_llm_json(text: &str) -> Value {
@@ -857,7 +857,7 @@ pub fn parse_llm_json(text: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crawl4rs_core::{CssField, XPathField};
+    use oxcrawl_core::{CssField, XPathField};
 
     #[test]
     fn css_and_xpath() {
@@ -902,7 +902,7 @@ mod tests {
                 base_selector: "div.category".into(),
                 base_fields: vec![CssField {
                     name: "data_cat_id".into(),
-                    kind: crawl4rs_core::FieldType::Attribute,
+                    kind: oxcrawl_core::FieldType::Attribute,
                     attr: Some("data-cat-id".into()),
                     ..CssField::default()
                 }],
@@ -915,7 +915,7 @@ mod tests {
                     CssField {
                         name: "products".into(),
                         selector: "div.product".into(),
-                        kind: crawl4rs_core::FieldType::NestedList,
+                        kind: oxcrawl_core::FieldType::NestedList,
                         fields: vec![
                             CssField {
                                 name: "name".into(),
@@ -979,10 +979,10 @@ mod tests {
         }
         let extractor = StrategyExtractor::new(Arc::new(Echo));
         let page = ProcessedPage {
-            markdown: crawl4rs_core::MarkdownBody {
+            markdown: oxcrawl_core::MarkdownBody {
                 raw: "one two three four".into(),
                 fit: String::new(),
-                ..crawl4rs_core::MarkdownBody::default()
+                ..oxcrawl_core::MarkdownBody::default()
             },
             ..ProcessedPage::default()
         };
@@ -992,7 +992,7 @@ mod tests {
                 chunk_words: 2,
                 overlap_words: 0,
                 schema: None,
-                chunking: crawl4rs_core::ChunkKind::Words,
+                chunking: oxcrawl_core::ChunkKind::Words,
                 chunk_pattern: String::new(),
             },
             ..Default::default()
@@ -1001,7 +1001,7 @@ mod tests {
             extractor.extract(&page, "", &cfg).await,
             Err(CrawlError::PolicyDenied(_))
         ));
-        cfg.content_purpose = crawl4rs_core::ContentPurpose::AiInput;
+        cfg.content_purpose = oxcrawl_core::ContentPurpose::AiInput;
         let value = extractor.extract(&page, "", &cfg).await.unwrap().unwrap();
         assert_eq!(value.as_array().unwrap().len(), 2);
     }
@@ -1053,9 +1053,9 @@ mod tests {
 
     #[test]
     fn regex_chunks_keep_an_invalid_pattern_as_one_piece() {
-        let whole = chunk_source("a,b", 1, 0, &crawl4rs_core::ChunkKind::Regex, "(unclosed");
+        let whole = chunk_source("a,b", 1, 0, &oxcrawl_core::ChunkKind::Regex, "(unclosed");
         assert_eq!(whole, vec!["a,b".to_string()]);
-        let parts = chunk_source("a,b", 1, 0, &crawl4rs_core::ChunkKind::Regex, ",");
+        let parts = chunk_source("a,b", 1, 0, &oxcrawl_core::ChunkKind::Regex, ",");
         assert_eq!(parts, vec!["a".to_string(), "b".to_string()]);
         assert_eq!(apply_pattern("id 42", Some(r"\d+")), "42");
         assert_eq!(apply_pattern("id 42", Some("(unclosed")), "");
@@ -1063,7 +1063,7 @@ mod tests {
 
     #[test]
     fn extraction_query_bench() {
-        if std::env::var_os("CRAWL4RS_SCAN_BENCH").is_none() {
+        if std::env::var_os("OXCRAWL_SCAN_BENCH").is_none() {
             return;
         }
         let mut html = String::from("<ul>");

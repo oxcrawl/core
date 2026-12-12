@@ -24,7 +24,7 @@ def main():
     if len(ids) != 1:
         raise ValueError('Expected one web container')
     cid = ids[0]
-    template = pathlib.Path('/etc/crawl4rs/nginx/default.conf.template')
+    template = pathlib.Path('/etc/oxcrawl/nginx/default.conf.template')
     old_template = template.read_text()
     live = '/etc/nginx/conf.d/default.conf'
     old_live = run('docker', 'exec', cid, 'cat', live)

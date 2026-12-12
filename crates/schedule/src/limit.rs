@@ -1,6 +1,6 @@
 use async_trait::async_trait;
-use crawl4rs_async::{Instant, sync::Mutex};
-use crawl4rs_core::HostLimiter;
+use oxcrawl_async::{Instant, sync::Mutex};
+use oxcrawl_core::HostLimiter;
 use std::collections::HashMap;
 use std::time::Duration;
 use xxhash_rust::xxh3::xxh3_64;
@@ -118,7 +118,7 @@ impl TokenLimiter {
             let Some(wait) = wait else {
                 return;
             };
-            crawl4rs_async::sleep(wait).await;
+            oxcrawl_async::sleep(wait).await;
         }
     }
 }

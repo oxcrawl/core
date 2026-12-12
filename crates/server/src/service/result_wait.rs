@@ -1,8 +1,8 @@
 //! Wait for a page and confirm terminal crawls with a final result probe.
 
-use crawl4rs_async::{Instant, sleep, timeout};
-use crawl4rs_control::StoredPage;
-use crawl4rs_core::{FailureCode, PageDocument};
+use oxcrawl_async::{Instant, sleep, timeout};
+use oxcrawl_control::StoredPage;
+use oxcrawl_core::{FailureCode, PageDocument};
 use std::future::Future;
 use std::time::Duration;
 
@@ -138,7 +138,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crawl4rs_core::CrawlResult;
+    use oxcrawl_core::CrawlResult;
     use std::future::ready;
 
     fn stored_page() -> StoredPage {

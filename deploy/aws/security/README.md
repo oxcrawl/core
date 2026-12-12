@@ -80,7 +80,7 @@ part of activation or rollback.
 
 ## Completed mTLS verification
 
-Worker `crawl4rs-worker:12` and browser `crawl4rs-browser:11` use separate
+Worker `oxcrawl-worker:12` and browser `oxcrawl-browser:11` use separate
 client certificates with required mTLS and immutable image digests. The broker
 remains `oxcrawl-request-signer:3`; only its independently operated stunnel
 listener was hardened. Gateway `:6`, web `:8`, data `:1`, both host identities,
@@ -149,7 +149,7 @@ mode 0700 and files 0600, with a SHA-256 manifest. It contains configuration and
 secret references, never private signing material or retrieved secret values.
 This is a configuration backup, not a recoverable database snapshot.
 
-- Account `123456789012`, Tokyo cluster `crawl4rs`; worker `:9`, browser `:8`,
+- Account `123456789012`, Tokyo cluster `oxcrawl`; worker `:9`, browser `:8`,
   gateway `:6`, web `:8`, data `:1`; ECS Exec is disabled on these services.
 - Actual key `01234567-0123-0123-0123-0123456789ab` is an enabled, AWS-generated,
   single-region `ECC_NIST_EDWARDS25519` `SIGN_VERIFY` KMS key, with no grants.
@@ -405,10 +405,10 @@ These local results do not certify production capacity or production networking.
 
 ```sh
 python3 -m unittest discover -s deploy/aws/security -p 'test_*.py'
-cargo test --locked -p crawl4rs-core --lib request_signing
-cargo test --locked -p crawl4rs-fetch-uring --lib ingress
-cargo test --locked -p crawl4rs-server --lib
-cargo test --locked -p crawl4rs-fetch-browser --lib
+cargo test --locked -p oxcrawl-core --lib request_signing
+cargo test --locked -p oxcrawl-fetch-uring --lib ingress
+cargo test --locked -p oxcrawl-server --lib
+cargo test --locked -p oxcrawl-fetch-browser --lib
 bash scripts/test-regional-tikv.sh
 bash scripts/trace-signing-io.sh
 python3 scripts/check-io-contract.py

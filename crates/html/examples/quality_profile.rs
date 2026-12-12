@@ -1,7 +1,7 @@
 //! Offline, deterministic content processor benchmark. Build in release mode.
 //! Usage: quality_profile [minimum_input_bytes] [iterations]
-use crawl4rs_core::{CrawlerRunConfig, FetchedPage, PageProcessor};
-use crawl4rs_html::HtmlProcessor;
+use oxcrawl_core::{CrawlerRunConfig, FetchedPage, PageProcessor};
+use oxcrawl_html::HtmlProcessor;
 use std::{hint::black_box, time::Instant};
 fn main() {
     let args: Vec<_> = std::env::args().collect();

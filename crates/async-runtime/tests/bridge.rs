@@ -1,14 +1,14 @@
 use std::time::Duration;
 
-use crawl4rs_async::{JoinError, sleep, spawn};
+use oxcrawl_async::{JoinError, sleep, spawn};
 
-#[crawl4rs_async::test]
+#[oxcrawl_async::test]
 async fn bridged_tasks_report_running_panic_and_finished() {
     // The process-wide bridge can bind to only one test runtime.
-    crawl4rs_async::orchestrator::bind();
+    oxcrawl_async::orchestrator::bind();
     assert_bridged_task_reports_running().await;
 
-    let (tx, rx) = crawl4rs_async::sync::oneshot::channel();
+    let (tx, rx) = oxcrawl_async::sync::oneshot::channel();
     std::thread::spawn(move || {
         // No current compio runtime: spawn must cross the process bridge.
         let handle = spawn(async {
@@ -35,9 +35,9 @@ async fn bridged_tasks_report_running_panic_and_finished() {
 }
 
 async fn assert_bridged_task_reports_running() {
-    let (tx, rx) = crawl4rs_async::sync::oneshot::channel();
-    let (started_tx, started_rx) = crawl4rs_async::sync::oneshot::channel();
-    let (release_tx, release_rx) = crawl4rs_async::sync::oneshot::channel();
+    let (tx, rx) = oxcrawl_async::sync::oneshot::channel();
+    let (started_tx, started_rx) = oxcrawl_async::sync::oneshot::channel();
+    let (release_tx, release_rx) = oxcrawl_async::sync::oneshot::channel();
     std::thread::spawn(move || {
         let handle = spawn(async {
             started_tx.send(()).expect("test awaits task startup");
@@ -48,7 +48,7 @@ async fn assert_bridged_task_reports_running() {
     });
 
     let handle = rx.await.expect("bridge thread installs a join handle");
-    crawl4rs_async::timeout(Duration::from_secs(5), started_rx)
+    oxcrawl_async::timeout(Duration::from_secs(5), started_rx)
         .await
         .expect("bridged task starts")
         .expect("bridged task signals startup");

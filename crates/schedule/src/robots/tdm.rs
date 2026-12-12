@@ -1,6 +1,6 @@
 use super::{RobotsCache, normalize, pattern_matches};
-use crawl4rs_async::sync::Mutex;
-use crawl4rs_core::{
+use oxcrawl_async::sync::Mutex;
+use oxcrawl_core::{
     CrawlError, FetchRequest, RobotsPolicy, SitePolicy, access_restriction_reason, origin,
     prefix_matches, redirect_location,
 };
@@ -44,7 +44,7 @@ impl RobotsCache {
         public_only: bool,
         site_policies: [&[SitePolicy]; 2],
     ) -> Result<bool, CrawlError> {
-        let lookup = crawl4rs_core::latency::Phase::start("tdm_cache_lookup");
+        let lookup = oxcrawl_core::latency::Phase::start("tdm_cache_lookup");
         let key = origin(url)?;
         let url = Url::parse(url).map_err(|e| CrawlError::InvalidUrl(e.to_string()))?;
         let public_only = public_only || self.approved_sources.is_some();
@@ -79,8 +79,8 @@ impl RobotsCache {
                 cached.rules.clone()
             } else {
                 lookup.complete_as("tdm_cache_miss", true);
-                let probe = crawl4rs_core::latency::Phase::start("tdm_network_probe");
-                let result = crawl4rs_async::timeout(
+                let probe = oxcrawl_core::latency::Phase::start("tdm_network_probe");
+                let result = oxcrawl_async::timeout(
                     PROBE_TIMEOUT,
                     self.fetch_tdm(&key, ua, public_only, site_policies),
                 )
@@ -101,7 +101,7 @@ impl RobotsCache {
             }
         }
         .map_err(|reason| CrawlError::PolicyDenied(reason.into()))?;
-        Ok(crawl4rs_core::run_cpu(move || {
+        Ok(oxcrawl_core::run_cpu(move || {
             let path = normalize(url.path())
                 .replace('$', "%24")
                 .replace('*', "%2A");
@@ -161,7 +161,7 @@ impl RobotsCache {
                 if spacing >= PROBE_TIMEOUT {
                     return Err("TDM policy publisher interval exceeds probe deadline");
                 }
-                crawl4rs_async::sleep(spacing).await;
+                oxcrawl_async::sleep(spacing).await;
                 *slot = (*slot).max(Instant::now() + spacing);
             }
             if let Some(sources) = &self.approved_sources {
@@ -211,7 +211,7 @@ impl RobotsCache {
             return match response.status {
                 404 | 410 => Ok(Arc::from([])),
                 200 if !response.truncated && response.body.len() <= MAX_POLICY_BYTES => {
-                    crawl4rs_core::run_cpu(move || parse_rules(&response.body)).await
+                    oxcrawl_core::run_cpu(move || parse_rules(&response.body)).await
                 }
                 _ => Err("origin TDM policy response unavailable"),
             };

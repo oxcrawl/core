@@ -188,12 +188,12 @@ pub trait JobStore: Send + Sync {
     async fn page_billing(
         &self,
         _page_id: &str,
-    ) -> Result<Option<crawl4rs_core::publisher_billing::PageBilling>, ControlError> {
+    ) -> Result<Option<oxcrawl_core::publisher_billing::PageBilling>, ControlError> {
         Err(ControlError::msg("regional page billing unavailable"))
     }
     async fn validate_billing(
         &self,
-        _record: &crawl4rs_core::request_signing::RequestAuthorization,
+        _record: &oxcrawl_core::request_signing::RequestAuthorization,
     ) -> Result<(), ControlError> {
         Err(ControlError::msg("regional billing validation unavailable"))
     }
@@ -202,7 +202,7 @@ pub trait JobStore: Send + Sync {
     async fn request_audit_is_private(
         &self,
         crawl_id: &str,
-        record: &crawl4rs_core::request_signing::RequestAuthorization,
+        record: &oxcrawl_core::request_signing::RequestAuthorization,
     ) -> Result<bool, ControlError> {
         if record.billing.is_some() {
             self.validate_billing(record).await?;
@@ -276,7 +276,7 @@ pub trait JobStore: Send + Sync {
     /// Verify the signed billing context before consuming signing capacity.
     async fn reserve_billed_request_signature(
         &self,
-        record: &crawl4rs_core::request_signing::RequestAuthorization,
+        record: &oxcrawl_core::request_signing::RequestAuthorization,
         workspace_rps: u32,
     ) -> Result<(), ControlError> {
         self.validate_billing(record)
@@ -447,7 +447,7 @@ pub trait JobStore: Send + Sync {
     async fn begin_request_audit(
         &self,
         crawl_id: &str,
-        record: &crawl4rs_core::request_signing::RequestAuthorization,
+        record: &oxcrawl_core::request_signing::RequestAuthorization,
     ) -> Result<bool, ControlError> {
         let private = self.request_audit_is_private(crawl_id, record).await?;
         self.append_event(

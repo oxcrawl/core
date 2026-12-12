@@ -84,7 +84,7 @@ durations overlap.
 When evidence is sparse, check log retention, the log filter on the task and
 the selected streams. The regional Terraform module configures 30 days of log
 retention. Core uses the existing ECS log driver. If `RUST_LOG` is set, include
-`crawl4rs_server=info,crawl4rs_core=info` to see queue, phase and attempt
+`oxcrawl_server=info,oxcrawl_core=info` to see queue, phase and attempt
 records. A worker can exit before it emits its final line. An event write can
 also fail after the page commits. Use the TiKV-backed job and page APIs to
 confirm durable state, and treat an absent log or a commit outcome of
@@ -99,7 +99,7 @@ confirm durable state, and treat an absent log or a commit outcome of
 - Compare `public_dns_validation`, `robots_cache_hit`/`robots_cache_miss`,
   `tdm_cache_hit`/`tdm_cache_miss`, their network probes, and
   `http_origin_budget_wait`. For `http_wire_latency`, include
-  `crawl4rs_fetch_uring=info` in the existing filter. `connection` identifies
+  `oxcrawl_fetch_uring=info` in the existing filter. `connection` identifies
   a new socket, an idle pooled socket or a shared H2 socket. Missing TCP or
   TLS time on a reused socket is expected. `first_response_us` starts when
   the request is queued on the connection and ends at the first HTTP/1
@@ -127,7 +127,7 @@ confirm durable state, and treat an absent log or a commit outcome of
    in the actual deployment runtime before activation.
 
    ```sh
-   cargo test --locked -p crawl4rs --test http_crawl crawl_latency_fixtures -- --ignored --exact --nocapture
+   cargo test --locked -p oxcrawl --test http_crawl crawl_latency_fixtures -- --ignored --exact --nocapture
    ```
 
 2. Record the SHA-256 of the running Admit, HTTP, Browser and Gateway

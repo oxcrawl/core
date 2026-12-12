@@ -1,5 +1,5 @@
 [package]
-name = "crawl4rs-extract"
+name = "oxcrawl-extract"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,8 +11,8 @@ workspace = true
 
 [dependencies]
 async-trait = { workspace = true }
-crawl4rs-core = { workspace = true }
-crawl4rs-html = { workspace = true }
+oxcrawl-core = { workspace = true }
+oxcrawl-html = { workspace = true }
 regex = "1"
 scraper = { workspace = true }
 serde_json = { workspace = true }

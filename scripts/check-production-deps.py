@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-WORKER = "crawl4rs-cli"
+WORKER = "oxcrawl-cli"
 LICENSE_FILES = {
     ("NATIVE_CRYPTO_LICENSES.txt", "LICENSE"): {"aws-lc-rs", "aws-lc-sys", "ring"},
     ("SUPPLEMENTAL_DEPENDENCY_LICENSES.txt", "LICENSE"): {
@@ -23,8 +23,8 @@ LICENSE_SOURCES = {"pdftotext-rs": "path:third_party/pdftotext-rs"}
 FORBIDDEN = {
     "rusqlite",
     "libsqlite3-sys",
-    "crawl4rs-cache",
-    "crawl4rs-fetch-tokio",
+    "oxcrawl-cache",
+    "oxcrawl-fetch-tokio",
     "tokio-postgres",
 }
 

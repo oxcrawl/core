@@ -4,7 +4,7 @@
 //! rows the public page reads. A full queue drops the notice; the crawl never
 //! waits, and neither side reads crawl-task state.
 
-use crawl4rs_async::sync::mpsc;
+use oxcrawl_async::sync::mpsc;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -47,7 +47,7 @@ pub struct DepartureBoard {
     tx: mpsc::Sender<Arrival>,
     signatures: Mutex<HashMap<String, SignatureNote>>,
     view: Mutex<Snapshot>,
-    archive: Mutex<Option<Arc<dyn crawl4rs_control::JobStore>>>,
+    archive: Mutex<Option<Arc<dyn oxcrawl_control::JobStore>>>,
 }
 
 impl DepartureBoard {
@@ -64,7 +64,7 @@ impl DepartureBoard {
         });
         let consumer = Arc::downgrade(&board);
         // Compio cancels on JoinHandle drop; detach the display consumer.
-        crawl4rs_async::spawn_detached(async move {
+        oxcrawl_async::spawn_detached(async move {
             while let Some(arrival) = rx.recv().await {
                 let Some(consumer) = consumer.upgrade() else {
                     break;
@@ -86,7 +86,7 @@ impl DepartureBoard {
     }
 
     /// The archive writer is the display consumer. Crawl tasks never call it.
-    pub fn attach_archive(&self, jobs: Arc<dyn crawl4rs_control::JobStore>) {
+    pub fn attach_archive(&self, jobs: Arc<dyn oxcrawl_control::JobStore>) {
         *self.archive.lock().expect("departure board mutex poisoned") = Some(jobs);
     }
 
@@ -103,12 +103,12 @@ impl DepartureBoard {
             .iter()
             .map(|arrival| {
                 let evidence =
-                    (!arrival.signature.is_empty()).then(|| crawl4rs_control::DepartureEvidence {
+                    (!arrival.signature.is_empty()).then(|| oxcrawl_control::DepartureEvidence {
                         request_id: arrival.request_id.clone(),
                         signature: arrival.signature.clone(),
                         signature_input: arrival.signature_input.clone(),
                     });
-                crawl4rs_control::PublicDeparture {
+                oxcrawl_control::PublicDeparture {
                     origin: arrival.origin.clone(),
                     url: arrival.url.clone(),
                     at_ms: arrival.crawled_at_ms,
@@ -300,7 +300,7 @@ fn public_crawl_target(page_url: &str) -> Option<(String, String)> {
 }
 
 fn http_origin(page_url: &str) -> Option<String> {
-    let origin = crawl4rs_core::origin_of(page_url)?;
+    let origin = oxcrawl_core::origin_of(page_url)?;
     let host_port = origin
         .strip_prefix("https://")
         .or_else(|| origin.strip_prefix("http://"))?;

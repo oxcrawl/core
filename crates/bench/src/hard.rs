@@ -1,9 +1,9 @@
 //! Diagnostic success check for a few public URLs. Not part of CI.
 //!
 //! Same HTTP settings as the site comparison: one User-Agent, cache bypass,
-//! robots on. Prints crawl4rs and crawl4ai side by side.
+//! robots on. Prints oxcrawl and crawl4ai side by side.
 
-use crawl4rs::{CacheMode, Crawler, CrawlerRunConfig, FetchMode, Options, default_user_agent};
+use oxcrawl::{CacheMode, Crawler, CrawlerRunConfig, FetchMode, Options, default_user_agent};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -23,9 +23,9 @@ const CASES: &[(&str, &str)] = &[
 #[compio::main]
 async fn main() {
     let ua = default_user_agent();
-    let cache_dir = std::env::temp_dir().join(format!("crawl4rs-hard-{}", std::process::id()));
+    let cache_dir = std::env::temp_dir().join(format!("oxcrawl-hard-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&cache_dir);
-    let browser = crawl4rs::BrowserConfig {
+    let browser = oxcrawl::BrowserConfig {
         user_agent: ua.clone(),
         ..Default::default()
     };
@@ -39,6 +39,8 @@ async fn main() {
         local_browser: true,
         request_signer: None,
         require_request_signing: false,
+        sign_requests: true,
+        unpaced: false,
     })
     .expect("bootstrap");
     let cfg = CrawlerRunConfig {
@@ -52,7 +54,7 @@ async fn main() {
     };
 
     let mut rs_ok = 0usize;
-    println!("crawl4rs");
+    println!("oxcrawl");
     for (name, url) in CASES {
         let page = crawler.arun(url, cfg.clone()).await.into_iter().next();
         let Some(page) = page else {
@@ -78,7 +80,7 @@ async fn main() {
             page.error_message,
         );
     }
-    println!("crawl4rs success {rs_ok}/{}", CASES.len());
+    println!("oxcrawl success {rs_ok}/{}", CASES.len());
 
     let urls: Vec<String> = CASES.iter().map(|(_, url)| (*url).to_string()).collect();
     match crawl4ai(&ua, &urls).await {
@@ -116,8 +118,8 @@ async fn crawl4ai(ua: &str, urls: &[String]) -> std::io::Result<Value> {
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("scripts/crawl4ai_hard.py"));
     let spec = json!({ "ua": ua, "urls": urls });
-    crawl4rs_async::island::initialize();
-    crawl4rs_async::island::spawn(async move {
+    oxcrawl_async::island::initialize();
+    oxcrawl_async::island::spawn(async move {
         use tokio::io::AsyncWriteExt;
         let mut child = tokio::process::Command::new(python)
             .arg(&script)
@@ -130,7 +132,7 @@ async fn crawl4ai(ua: &str, urls: &[String]) -> std::io::Result<Value> {
         let mut stdin = child.stdin.take().expect("stdin");
         stdin.write_all(spec.to_string().as_bytes()).await?;
         drop(stdin);
-        let output = crawl4rs_async::timeout(Duration::from_secs(180), child.wait_with_output())
+        let output = oxcrawl_async::timeout(Duration::from_secs(180), child.wait_with_output())
             .await
             .map_err(|_| {
                 std::io::Error::new(std::io::ErrorKind::TimedOut, "crawl4ai timed out")

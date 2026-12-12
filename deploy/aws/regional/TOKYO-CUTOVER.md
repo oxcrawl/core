@@ -21,7 +21,7 @@ current owner.
 ## Inventory checked on 2026-11-28 SGT
 
 - The historical ECS Worker, Browser, Gateway, Web and signer services
-  all report zero desired and running tasks. `crawl4rs-data:1` reports one
+  all report zero desired and running tasks. `oxcrawl-data:1` reports one
   desired and running task. The SSM command history includes a successful
   native Core staging operation. Before planning traffic movement, verify
   the current ingress, active application units, release manifests and

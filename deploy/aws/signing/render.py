@@ -19,12 +19,12 @@ READ_ONLY={"taskDefinitionArn","revision","status","requiresAttributes","compati
 
 def task_for(task, image, key_arn, raw_key, anchor=False):
     result={key:copy.deepcopy(value) for key,value in task.items() if key not in READ_ONLY}
-    if result["family"] not in {"crawl4rs-worker","crawl4rs-browser"} or result["networkMode"]!="host" or result["taskRoleArn"]!=ROLE:
+    if result["family"] not in {"oxcrawl-worker","oxcrawl-browser"} or result["networkMode"]!="host" or result["taskRoleArn"]!=ROLE:
         raise ValueError("unexpected task boundary/role/network; re-review before rollout")
-    expected={"admit","fetch-0","fetch-1"} if result["family"]=="crawl4rs-worker" else {"browser"}
+    expected={"admit","fetch-0","fetch-1"} if result["family"]=="oxcrawl-worker" else {"browser"}
     if {c["name"] for c in result["containerDefinitions"]}!=expected:
         raise ValueError("unexpected container membership")
-    if not re.fullmatch(rf"{ACCOUNT}\.dkr\.ecr\.{REGION}\.amazonaws\.com/crawl4rs(?:-browser)?@sha256:[0-9a-f]{{64}}",image):
+    if not re.fullmatch(rf"{ACCOUNT}\.dkr\.ecr\.{REGION}\.amazonaws\.com/oxcrawl(?:-browser)?@sha256:[0-9a-f]{{64}}",image):
         raise ValueError("image must be pinned to the reviewed regional repository digest")
     for container in result["containerDefinitions"]:
         container["image"]=image
@@ -83,17 +83,17 @@ def render(args):
     raw=spki[12:]
     output=Path(args.output);output.mkdir(mode=0o700,parents=True,exist_ok=False);os.chmod(output,0o700)
     digests={}
-    for service,image in [("crawl4rs-worker",args.worker_image),("crawl4rs-browser",args.browser_image)]:
+    for service,image in [("oxcrawl-worker",args.worker_image),("oxcrawl-browser",args.browser_image)]:
         original=json.loads((capture/f"{service}-task-before.json").read_text())["taskDefinition"]
         desired=task_for(original,image,key_arn,raw)
         digests[f"{service}-task.json"]=write(output,f"{service}-task.json",desired)
-    web=json.loads((capture/"crawl4rs-web-task-before.json").read_text())["taskDefinition"]
+    web=json.loads((capture/"oxcrawl-web-task-before.json").read_text())["taskDefinition"]
     web={key:copy.deepcopy(value) for key,value in web.items() if key not in READ_ONLY}
-    if web["family"]!="crawl4rs-web" or len(web["containerDefinitions"])!=1:raise ValueError("unexpected web task")
+    if web["family"]!="oxcrawl-web" or len(web["containerDefinitions"])!=1:raise ValueError("unexpected web task")
     if any(v["name"]=="signing-public" for v in web.get("volumes",[])):raise ValueError("signing volume already exists; re-review rotation separately")
     web.setdefault("volumes",[]).append({"name":"signing-public","host":{"sourcePath":"/var/lib/oxcrawl-signing-public"}})
     web["containerDefinitions"][0].setdefault("mountPoints",[]).append({"sourceVolume":"signing-public","containerPath":"/usr/share/nginx/signing","readOnly":True})
-    digests["crawl4rs-web-task.json"]=write(output,"crawl4rs-web-task.json",web)
+    digests["oxcrawl-web-task.json"]=write(output,"oxcrawl-web-task.json",web)
     write(output,"worker-evidence-policy.json",policy)
     write(output,"audit-bucket-policy.json",bucket_policy())
     write(output,"audit-bucket-retention.json",{"ObjectLockEnabled":"Enabled","Rule":{"DefaultRetention":{"Mode":"GOVERNANCE","Days":90}}})
@@ -102,7 +102,7 @@ def render(args):
     keys={"profile":"oxcrawl-request-v1","identity":"https://oxcrawl.com/","state":"preparing","http_signature_algorithm":"ed25519","keys":[{"kid":key_arn,"kty":"OKP","crv":"Ed25519","use":"sig","x":base64.urlsafe_b64encode(raw).decode().rstrip("="),"status":"active","valid_from":now}]}
     write(output,"keys.json",keys)
     write(output,"egress.json",{"profile":"oxcrawl-egress-v1","region":REGION,"addresses":["192.0.2.10/32"],"verified_at":now})
-    write(output,"review.json",{"account":ACCOUNT,"region":REGION,"cluster":"crawl4rs","migration_mode_approval_required":True,"task_digests":digests,"baseline":str(capture.resolve()),"data_service_unchanged":"crawl4rs-data:1","gateway_unchanged":"crawl4rs-gateway:6","key_arn":key_arn,"audit_bucket":BUCKET,"public_state":"preparing"})
+    write(output,"review.json",{"account":ACCOUNT,"region":REGION,"cluster":"oxcrawl","migration_mode_approval_required":True,"task_digests":digests,"baseline":str(capture.resolve()),"data_service_unchanged":"oxcrawl-data:1","gateway_unchanged":"oxcrawl-gateway:6","key_arn":key_arn,"audit_bucket":BUCKET,"public_state":"preparing"})
     print(json.dumps({"directory":str(output.resolve()),"tasks":list(digests),"key_id":key_arn,"production_mutations":False}))
 
 

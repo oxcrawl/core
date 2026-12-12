@@ -1,7 +1,7 @@
 use crate::MAX_INFORMATIONAL_RESPONSES;
-use crawl4rs_core::MAX_BODY_BYTES;
-use crawl4rs_html::{BodyOutput, BrotliDecoder, ZstdDecoder};
-use crawl4rs_simd::{HttpVersion, find_header_end, harvest_urls, parse_response_head};
+use oxcrawl_core::MAX_BODY_BYTES;
+use oxcrawl_html::{BodyOutput, BrotliDecoder, ZstdDecoder};
+use oxcrawl_simd::{HttpVersion, find_header_end, harvest_urls, parse_response_head};
 use flate2::write::{DeflateDecoder, MultiGzDecoder};
 
 pub(crate) const HEAD_LIMIT: usize = 64 * 1024;
@@ -172,7 +172,7 @@ impl Http1 {
 
     /// A complete header block was received but could not be parsed.
     pub(crate) fn malformed_head(&self) -> bool {
-        !self.parsed && (self.truncated || crawl4rs_simd::find_header_end(&self.raw).is_some())
+        !self.parsed && (self.truncated || oxcrawl_simd::find_header_end(&self.raw).is_some())
     }
 
     /// `Content-Length` or chunked framing ended before the body was finished.
@@ -234,7 +234,7 @@ impl Http1 {
     }
 
     fn choose_identity_mode(&mut self, limit: usize) {
-        if !crawl4rs_core::identity_content_encoding(&self.headers) {
+        if !oxcrawl_core::identity_content_encoding(&self.headers) {
             self.reject_body();
             return;
         }
@@ -485,7 +485,7 @@ impl Http1 {
                     &self.headers,
                     self.decoded.iter().copied(),
                 ) {
-                crawl4rs_core::MAX_PDF_BODY_BYTES
+                oxcrawl_core::MAX_PDF_BODY_BYTES
             } else {
                 MAX_BODY_BYTES
             };
@@ -565,7 +565,7 @@ fn connection_reusable(version: HttpVersion, headers: &[(String, String)]) -> bo
 }
 
 fn push_document_headers(req: &mut String, extra: &[(String, String)]) {
-    for (name, value) in crawl4rs_core::document_request_headers(extra) {
+    for (name, value) in oxcrawl_core::document_request_headers(extra) {
         let wire = match name {
             "accept" => "Accept",
             "accept-language" => "Accept-Language",
@@ -730,7 +730,7 @@ mod tests {
 
     #[test]
     fn header_byte_scan_bench() {
-        if std::env::var_os("CRAWL4RS_HEADER_BENCH").is_none() {
+        if std::env::var_os("OXCRAWL_HEADER_BENCH").is_none() {
             return;
         }
         let mut head = b"HTTP/1.1 200 OK\r\n".to_vec();

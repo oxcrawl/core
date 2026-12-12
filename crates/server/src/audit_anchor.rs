@@ -2,9 +2,9 @@
 //! live in regional S3. A fenced regional TiKV lease owns the durable checkpoint;
 //! no local queue or checkpoint is authoritative.
 use base64::{Engine, engine::general_purpose::STANDARD};
-use crawl4rs_control::{AuditCursor, BlobStore, JobStore};
-use crawl4rs_core::timestamp::proof::{BatchProof, ProofLink, verify_inclusion as verify_link};
-use crawl4rs_core::{
+use oxcrawl_control::{AuditCursor, BlobStore, JobStore};
+use oxcrawl_core::timestamp::proof::{BatchProof, ProofLink, verify_inclusion as verify_link};
+use oxcrawl_core::{
     CrawlError, FetchRequest, Fetcher, request_signing::RequestAuthorization, timestamp,
 };
 use sha2::{Digest, Sha256};
@@ -79,14 +79,14 @@ pub fn spawn_audit_anchor(
     jobs: Arc<dyn JobStore>,
     archive: Arc<dyn BlobStore>,
     transport: Arc<dyn Fetcher>,
-    mut shutdown: crawl4rs_async::sync::watch::Receiver<bool>,
-) -> crawl4rs_async::JoinHandle<()> {
-    crawl4rs_async::spawn(async move {
+    mut shutdown: oxcrawl_async::sync::watch::Receiver<bool>,
+) -> oxcrawl_async::JoinHandle<()> {
+    oxcrawl_async::spawn(async move {
         let mut seed = None;
-        let mut tick = crawl4rs_async::interval(Duration::from_secs(60));
-        tick.set_missed_tick_behavior(crawl4rs_async::MissedTickBehavior::Skip);
+        let mut tick = oxcrawl_async::interval(Duration::from_secs(60));
+        tick.set_missed_tick_behavior(oxcrawl_async::MissedTickBehavior::Skip);
         loop {
-            crawl4rs_async::select! { _=shutdown.changed()=>break,_=tick.tick()=>{} }
+            oxcrawl_async::select! { _=shutdown.changed()=>break,_=tick.tick()=>{} }
             // A single timeout bounds scan, network and storage work. Cancellation may leave
             // immutable orphan proofs; the next scan reconstructs links from durable records.
             if seed.is_none() {
@@ -121,7 +121,7 @@ pub fn spawn_audit_anchor(
                     continue;
                 }
             };
-            match crawl4rs_async::timeout(
+            match oxcrawl_async::timeout(
                 Duration::from_secs(45),
                 anchor_batch(archive.as_ref(), transport.as_ref(), &claim.cursor),
             )
@@ -219,7 +219,7 @@ async fn anchor_batch(
         .iter()
         .map(|r| (r.id.clone(), r.digest))
         .collect::<Vec<_>>();
-    let (root, paths) = crawl4rs_core::run_cpu(move || {
+    let (root, paths) = oxcrawl_core::run_cpu(move || {
         tree(
             &inputs
                 .iter()
@@ -228,7 +228,7 @@ async fn anchor_batch(
         )
     })
     .await;
-    let request = crawl4rs_core::run_cpu(move || timestamp::make_request(root)).await?;
+    let request = oxcrawl_core::run_cpu(move || timestamp::make_request(root)).await?;
     let response = transport
         .fetch(FetchRequest {
             url: "http://timestamp.digicert.com/".into(),
@@ -250,7 +250,7 @@ async fn anchor_batch(
     let query = request.clone();
     let reply = response.clone();
     let evidence =
-        crawl4rs_core::run_cpu(move || timestamp::verify_response(&query, &reply, Some(now)))
+        oxcrawl_core::run_cpu(move || timestamp::verify_response(&query, &reply, Some(now)))
             .await?;
     let proof = BatchProof {
         profile: "oxcrawl-rfc3161-v1".into(),
@@ -289,7 +289,7 @@ async fn anchor_batch(
         let record = row.bytes.clone();
         let test_link = link.clone();
         let test_proof = proof.clone();
-        crawl4rs_core::run_cpu(move || verify_link(&record, &test_link, &test_proof)).await?;
+        oxcrawl_core::run_cpu(move || verify_link(&record, &test_link, &test_proof)).await?;
         let key = format!("request-audit-v1/links/{}.json", row.id);
         let bytes = serde_json::to_vec(&link).map_err(|_| error())?;
         if archive.put(&key, &bytes).await.is_err()
@@ -317,7 +317,7 @@ async fn pending_record(
         return Err(error());
     }
     let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| error())?;
-    if value["profile"] == crawl4rs_core::request_signing::PRIVATE_AUDIT_PROFILE {
+    if value["profile"] == oxcrawl_core::request_signing::PRIVATE_AUDIT_PROFILE {
         return Ok((None, None));
     }
     let auth: RequestAuthorization =
@@ -353,11 +353,11 @@ async fn pending_record(
         }
         let proof: BatchProof = serde_json::from_slice(&proof).map_err(|_| error())?;
         let record = bytes.clone();
-        crawl4rs_core::run_cpu(move || verify_link(&record, &link, &proof)).await?;
+        oxcrawl_core::run_cpu(move || verify_link(&record, &link, &proof)).await?;
         return Ok((None, Some((auth.request_id, link_key))));
     }
     let for_hash = bytes.clone();
-    let digest = crawl4rs_core::run_cpu(move || hash(&for_hash)).await;
+    let digest = oxcrawl_core::run_cpu(move || hash(&for_hash)).await;
     Ok((
         Some(Row {
             id: auth.request_id,
@@ -407,7 +407,7 @@ pub(crate) async fn public_request_proof(
     {
         return Err(error());
     }
-    let public_record = crawl4rs_core::request_signing::public_audit_view(&record)?;
+    let public_record = oxcrawl_core::request_signing::public_audit_view(&record)?;
     if public_record["request_id"] != id || public_record["created"] != created {
         return Err(error());
     }
@@ -450,7 +450,7 @@ pub(crate) async fn public_request_proof(
     let check = bytes.clone();
     let check_link = link.clone();
     let check_proof = proof.clone();
-    crawl4rs_core::run_cpu(move || verify_link(&check, &check_link, &check_proof)).await?;
+    oxcrawl_core::run_cpu(move || verify_link(&check, &check_link, &check_proof)).await?;
     Ok(
         serde_json::json!({"state":"timestamp_verified","evidence":"prepared_authorization_not_delivery","record":public_record,"inclusion":link,"timestamp":proof}),
     )
@@ -530,11 +530,11 @@ pub(crate) async fn search_audits(
                 if bytes.len() > 16384 {
                     return Err(error());
                 }
-                crawl4rs_core::run_cpu(move || {
+                oxcrawl_core::run_cpu(move || {
                     let value: serde_json::Value =
                         serde_json::from_slice(&bytes).map_err(|_| error())?;
                     if !include_private
-                        && value["profile"] == crawl4rs_core::request_signing::PRIVATE_AUDIT_PROFILE
+                        && value["profile"] == oxcrawl_core::request_signing::PRIVATE_AUDIT_PROFILE
                     {
                         return Ok(None);
                     }
@@ -544,7 +544,7 @@ pub(crate) async fn search_audits(
                     if record.created < from || record.created > to {
                         return Ok(None);
                     }
-                    if crawl4rs_core::request_signing::authorization_matches_target(&record, &url)?
+                    if oxcrawl_core::request_signing::authorization_matches_target(&record, &url)?
                     {
                         Ok(Some(record))
                     } else {
@@ -567,7 +567,7 @@ pub(crate) async fn search_audits(
 mod tests {
     use super::*;
     use async_trait::async_trait;
-    use crawl4rs_control::ControlError;
+    use oxcrawl_control::ControlError;
     struct NoIo;
     #[async_trait]
     impl BlobStore for NoIo {
@@ -591,7 +591,7 @@ mod tests {
     }
     #[async_trait]
     impl Fetcher for NoIo {
-        async fn fetch(&self, _: FetchRequest) -> Result<crawl4rs_core::FetchedPage, CrawlError> {
+        async fn fetch(&self, _: FetchRequest) -> Result<oxcrawl_core::FetchedPage, CrawlError> {
             panic!("premature timestamp request")
         }
     }

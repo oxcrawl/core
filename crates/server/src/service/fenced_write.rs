@@ -1,6 +1,6 @@
 //! Bounded retries for operations with durable delivery deduplication.
 
-use crawl4rs_control::{ControlError, FrontierItem};
+use oxcrawl_control::{ControlError, FrontierItem};
 use std::future::Future;
 use std::time::Duration;
 
@@ -50,7 +50,7 @@ where
         if !will_retry {
             return Err(err);
         }
-        crawl4rs_async::sleep(delay).await;
+        oxcrawl_async::sleep(delay).await;
         delay *= 2;
         attempt += 1;
     }
@@ -59,7 +59,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crawl4rs_async::Instant;
+    use oxcrawl_async::Instant;
     use std::future::ready;
 
     fn assert_elapsed_about(elapsed: Duration, expected: Duration) {

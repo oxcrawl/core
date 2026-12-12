@@ -1,5 +1,5 @@
 [package]
-name = "crawl4rs-schedule"
+name = "oxcrawl-schedule"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,9 +12,9 @@ workspace = true
 [dependencies]
 aho-corasick = { workspace = true }
 async-trait = { workspace = true }
-crawl4rs-async = { workspace = true }
-crawl4rs-core = { workspace = true }
-crawl4rs-simd = { workspace = true }
+oxcrawl-async = { workspace = true }
+oxcrawl-core = { workspace = true }
+oxcrawl-simd = { workspace = true }
 flate2 = { workspace = true }
 quick-xml = { workspace = true }
 redis = { version = "1.8", default-features = false, features = ["tokio-comp"] }

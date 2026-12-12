@@ -29,7 +29,7 @@ and returning links do not by themselves make an operation a crawl.
 
 General admission stores `webhook_url` as crawl metadata. Observe worker
 completion through crawl status and results. Callers using the separate
-`crawl4rs_control::deliver` helper have 10 seconds for address screening
+`oxcrawl_control::deliver` helper have 10 seconds for address screening
 and receipt of the HTTP response headers.
 
 Discovery accepts XML sitemap indexes, XML URL sets, and one-URL-per-line
@@ -701,7 +701,7 @@ of accepted work.
 
 CPU parsing/signing work uses a fixed native worker set and a bounded queue; it
 no longer shares Tokio's blocking pool with runtime startup and legacy adapters.
-`CRAWL4RS_PARSE` must be in 1..=32; absent configuration uses CPU affinity
+`OXCRAWL_PARSE` must be in 1..=32; absent configuration uses CPU affinity
 capped at 32 (or two workers if affinity is unavailable). Required CPU work waits for admission. Optional prefix work is
 skipped when every slot is occupied. A cancelled waiter retains its occupied
 slot until the owned CPU job finishes. Parser panics propagate to the caller

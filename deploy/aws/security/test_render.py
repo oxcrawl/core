@@ -13,7 +13,7 @@ from gate_template import pause_template
 class SecurityRenderTests(unittest.TestCase):
     def test_admission_pause_only_changes_reviewed_servers_and_restores_from_original(self):
         original=('server {\n    server_name oxcrawl.com;\n    location = /health { return 200; }\n}\n'*2+
-                  'server {\n    server_name crawl4rs.ffgan.com;\n    location = /health { return 200; }\n}\n'*2).encode()
+                  'server {\n    server_name oxcrawl.ffgan.com;\n    location = /health { return 200; }\n}\n'*2).encode()
         paused=pause_template(original)
         self.assertEqual(paused.count(b'if ($core_security_pause) { return 503; }'),4)
         import re
@@ -31,13 +31,13 @@ class SecurityRenderTests(unittest.TestCase):
         self.capture = Path(self.directory.name)
         settings = {"OXCRAWL_KMS_KEY_ARN":render.KEY, "OXCRAWL_KMS_PUBLIC_KEY":base64.b64encode(b"p"*32).decode(),
                     "OXCRAWL_KMS_SIGNER_IDENTITY":"https://oxcrawl.com/", "OXCRAWL_KMS_EXPECTED_ROLE_ARN":render.WORKER,
-                    "OXCRAWL_IO_POLICY":"migration", "CRAWL4RS_PARTITIONS":"256", "UNCHANGED":"fixture"}
+                    "OXCRAWL_IO_POLICY":"migration", "OXCRAWL_PARTITIONS":"256", "UNCHANGED":"fixture"}
         def task(family, names):
             return {"family":family,"taskRoleArn":render.WORKER,"networkMode":"host","taskDefinitionArn":family+":9",
                     "revision":9,"containerDefinitions":[{"name":n,"image":"baseline","environment":[{"name":k,"value":v} for k,v in settings.items()],
                         "secrets":[{"name":"EXISTING_SECRET","valueFrom":"existing-reference"}],"mountPoints":[{"sourceVolume":"existing","containerPath":"/state"}]} for n in names]}
-        self.values = {"worker-task":{"taskDefinition":task("crawl4rs-worker",["admit","fetch-0","fetch-1"])},
-            "browser-task":{"taskDefinition":task("crawl4rs-browser",["browser"])},
+        self.values = {"worker-task":{"taskDefinition":task("oxcrawl-worker",["admit","fetch-0","fetch-1"])},
+            "browser-task":{"taskDefinition":task("oxcrawl-browser",["browser"])},
             "data-task":{"taskDefinition":{"taskDefinitionArn":"data:1","containerDefinitions":[{"name":"pd","command":["--client-urls=http://127.0.0.1:2379"]}]}},
             "key":{"KeyMetadata":{"Arn":render.KEY,"Origin":"AWS_KMS","KeySpec":"ECC_NIST_EDWARDS25519","KeyUsage":"SIGN_VERIFY","KeyState":"Enabled","MultiRegion":False}},
             "key-grants":{"Grants":[]},
@@ -49,8 +49,8 @@ class SecurityRenderTests(unittest.TestCase):
         self.save()
         self.params={"endpoint":"https://signer.example.com/v1/sign", "token_secret_arn":f"arn:aws:secretsmanager:{render.REGION}:{render.ACCOUNT}:secret:signer-fixture-abcdef",
             "signer_instance_id":"i-0123456789abcdef0", "pd_endpoints":"private-fixture:2379",
-            "worker_image":f"{render.ACCOUNT}.dkr.ecr.{render.REGION}.amazonaws.com/crawl4rs@sha256:"+"a"*64,
-            "browser_image":f"{render.ACCOUNT}.dkr.ecr.{render.REGION}.amazonaws.com/crawl4rs-browser@sha256:"+"b"*64}
+            "worker_image":f"{render.ACCOUNT}.dkr.ecr.{render.REGION}.amazonaws.com/oxcrawl@sha256:"+"a"*64,
+            "browser_image":f"{render.ACCOUNT}.dkr.ecr.{render.REGION}.amazonaws.com/oxcrawl-browser@sha256:"+"b"*64}
 
     def save(self):
         manifest={}
@@ -103,12 +103,12 @@ class SecurityRenderTests(unittest.TestCase):
             env={e["name"]:e["value"] for e in c["environment"]}
             self.assertEqual("OXCRAWL_SIGNER_CA_DER" in env,c["name"]!="admit")
             if c['name']!='admit':
-                self.assertEqual(env['CRAWL4RS_SQPOLL'],'0')
-                self.assertEqual(env['CRAWL4RS_KTLS'],'0')
+                self.assertEqual(env['OXCRAWL_SQPOLL'],'0')
+                self.assertEqual(env['OXCRAWL_KTLS'],'0')
 
     def test_wire_fixture_logs_only_the_controlled_marker_and_health_path(self):
         original=''
-        for domain in ['oxcrawl.com','crawl4rs.ffgan.com']:
+        for domain in ['oxcrawl.com','oxcrawl.ffgan.com']:
             original+=f'server {{\n    server_name {domain};\n}}\n'
             original+=f'server {{\n    server_name {domain};\n    location = /health {{\n        access_log off;\n        return 200;\n    }}\n}}\n'
         result=pause_template(original.encode(),'a'*32)

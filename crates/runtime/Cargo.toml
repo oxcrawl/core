@@ -1,5 +1,5 @@
 [package]
-name = "crawl4rs"
+name = "oxcrawl"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -18,14 +18,14 @@ url = { workspace = true }
 async-trait = { workspace = true }
 bytes = { workspace = true }
 compio = { workspace = true }
-crawl4rs-async = { workspace = true }
-crawl4rs-core = { workspace = true }
-crawl4rs-extract = { workspace = true }
-crawl4rs-fetch-browser = { workspace = true }
-crawl4rs-fetch-uring = { workspace = true }
-crawl4rs-html = { workspace = true }
-crawl4rs-observe = { workspace = true }
-crawl4rs-schedule = { workspace = true }
+oxcrawl-async = { workspace = true }
+oxcrawl-core = { workspace = true }
+oxcrawl-extract = { workspace = true }
+oxcrawl-fetch-browser = { workspace = true }
+oxcrawl-fetch-uring = { workspace = true }
+oxcrawl-html = { workspace = true }
+oxcrawl-observe = { workspace = true }
+oxcrawl-schedule = { workspace = true }
 rustls = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

@@ -7,7 +7,7 @@ use existing upstream clients without forking them for io_uring. Approved
 integration call sites and their limits are in scripts/io-contract.json.
 
 - Process orchestration (Admit/Fetch scheduling, timers, join sets, signals) runs
-  on compio via `crawl4rs-async`. Do not reintroduce a process-wide multi-thread
+  on compio via `oxcrawl-async`. Do not reintroduce a process-wide multi-thread
   Tokio runtime for worker orchestration. Optional `OXCRAWL_PIN_CORES=1` pins the
   orchestration thread after worker pools start, and pins fetch-uring shards;
   measure before enabling.
@@ -15,7 +15,7 @@ integration call sites and their limits are in scripts/io-contract.json.
   Do not add Tokio/Mio sockets, synchronous file/network I/O, blocking DNS, or wrap I/O in
   spawn_blocking. Async syntax alone does not establish compliance.
 - Excluded third-party transports (TiKV, S3, Redis, CDP, hyper-rustls wire/webhooks)
-  stay on bounded Tokio islands (`crawl4rs_async::island`). Report them as excluded,
+  stay on bounded Tokio islands (`oxcrawl_async::island`). Report them as excluded,
   never as io_uring-certified.
 - CPU work belongs on a bounded CPU executor. Ring creation and thread joining
   may block the orchestrator solely for startup/teardown synchronization; never

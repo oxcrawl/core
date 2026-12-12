@@ -1,5 +1,5 @@
 [package]
-name = "crawl4rs-server"
+name = "oxcrawl-server"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -15,12 +15,12 @@ subtle = "2"
 async-trait = { workspace = true }
 axum = { workspace = true }
 base64 = { workspace = true }
-crawl4rs-async = { workspace = true }
-crawl4rs = { workspace = true }
-crawl4rs-control = { workspace = true }
-crawl4rs-core = { workspace = true }
-crawl4rs-fetch-uring = { workspace = true }
-crawl4rs-wire = { workspace = true }
+oxcrawl-async = { workspace = true }
+oxcrawl = { workspace = true }
+oxcrawl-control = { workspace = true }
+oxcrawl-core = { workspace = true }
+oxcrawl-fetch-uring = { workspace = true }
+oxcrawl-wire = { workspace = true }
 hyper-util = { workspace = true, features = ["server-auto", "service"] }
 futures-util = { workspace = true }
 serde = { workspace = true }
@@ -31,8 +31,8 @@ uuid = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["io-util", "net", "test-util"] }
-crawl4rs-control = { workspace = true, features = ["local", "postgres-test-fixtures"] }
-crawl4rs-extract = { workspace = true }
-crawl4rs-html = { workspace = true }
+oxcrawl-control = { workspace = true, features = ["local", "postgres-test-fixtures"] }
+oxcrawl-extract = { workspace = true }
+oxcrawl-html = { workspace = true }
 tempfile = { workspace = true }
 tracing-subscriber = { workspace = true }

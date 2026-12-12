@@ -4,8 +4,8 @@ use crate::UringEngine;
 use async_trait::async_trait;
 use aws_credential_types::Credentials;
 use base64::{Engine, engine::general_purpose::STANDARD};
-use crawl4rs_async::sync::Mutex;
-use crawl4rs_core::{CrawlError, FetchRequest, Fetcher, request_signing::RequestSigner};
+use oxcrawl_async::sync::Mutex;
+use oxcrawl_core::{CrawlError, FetchRequest, Fetcher, request_signing::RequestSigner};
 use std::{
     io,
     sync::Arc,
@@ -215,7 +215,7 @@ impl KmsSigner {
         }
         let role = self.settings.role.clone();
         let credentials =
-            crawl4rs_core::run_cpu(move || parse_credentials(&response.body, &role)).await?;
+            oxcrawl_core::run_cpu(move || parse_credentials(&response.body, &role)).await?;
         *cached = Some(credentials.clone());
         Ok(credentials)
     }
@@ -287,11 +287,11 @@ fn kms_request(
 async fn send_kms_sign(
     transport: &dyn Fetcher,
     mut request: FetchRequest,
-) -> Result<crawl4rs_core::FetchedPage, CrawlError> {
-    let deadline = crawl4rs_async::Instant::now() + request.timeout;
+) -> Result<oxcrawl_core::FetchedPage, CrawlError> {
+    let deadline = oxcrawl_async::Instant::now() + request.timeout;
     match transport.fetch(request.clone()).await {
-        Err(error) if error.retry_class() == crawl4rs_core::RetryClass::Transient => {
-            request.timeout = deadline.saturating_duration_since(crawl4rs_async::Instant::now());
+        Err(error) if error.retry_class() == oxcrawl_core::RetryClass::Transient => {
+            request.timeout = deadline.saturating_duration_since(oxcrawl_async::Instant::now());
             if request.timeout.is_zero() {
                 return Err(error);
             }
@@ -326,7 +326,7 @@ impl RequestSigner for KmsSigner {
         let arn = self.settings.arn.clone();
         let region = self.settings.region.clone();
         let endpoint = self.settings.endpoint.clone();
-        let request = crawl4rs_core::run_cpu(move || {
+        let request = oxcrawl_core::run_cpu(move || {
             kms_request(arn, region, credentials, message, endpoint)
         })
         .await?;
@@ -348,7 +348,7 @@ impl RequestSigner for KmsSigner {
             return Err(failure("KMS signing rejected request"));
         }
         let arn = self.settings.arn.clone();
-        crawl4rs_core::run_cpu(move || {
+        oxcrawl_core::run_cpu(move || {
             let value: serde_json::Value = serde_json::from_slice(&response.body)
                 .map_err(|_| failure("invalid KMS signing response"))?;
             if value["KeyId"] != arn || value["SigningAlgorithm"] != "ED25519_SHA_512" {
@@ -372,7 +372,7 @@ mod tests {
         #[derive(Default)]
         struct Transport {
             responses:
-                Mutex<std::collections::VecDeque<Result<crawl4rs_core::FetchedPage, CrawlError>>>,
+                Mutex<std::collections::VecDeque<Result<oxcrawl_core::FetchedPage, CrawlError>>>,
             requests: Mutex<Vec<FetchRequest>>,
         }
 
@@ -381,7 +381,7 @@ mod tests {
             async fn fetch(
                 &self,
                 request: FetchRequest,
-            ) -> Result<crawl4rs_core::FetchedPage, CrawlError> {
+            ) -> Result<oxcrawl_core::FetchedPage, CrawlError> {
                 self.requests.lock().await.push(request);
                 self.responses
                     .lock()
@@ -420,7 +420,7 @@ mod tests {
 
         let transport = Transport {
             responses: Mutex::new(
-                [Ok(crawl4rs_core::FetchedPage {
+                [Ok(oxcrawl_core::FetchedPage {
                     status: 503,
                     ..Default::default()
                 })]

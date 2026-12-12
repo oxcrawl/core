@@ -11,7 +11,7 @@ FINGERPRINT = 'a' * 64
 
 class IndependentRolloutTest(unittest.TestCase):
     def task(self):
-        return {'family': 'crawl4rs-web', 'taskDefinitionArn': 'old', 'revision': 1,
+        return {'family': 'oxcrawl-web', 'taskDefinitionArn': 'old', 'revision': 1,
                 'containerDefinitions': [{'name': 'web', 'image': IMAGE,
                                           'environment': [{'name': 'KEEP', 'value': 'yes'}]}]}
 
@@ -22,19 +22,19 @@ class IndependentRolloutTest(unittest.TestCase):
 
     def test_cannot_touch_data_or_a_monolithic_task(self):
         with self.assertRaises(ValueError):
-            roll.desired_task(self.task(), 'crawl4rs-data', IMAGE)
+            roll.desired_task(self.task(), 'oxcrawl-data', IMAGE)
         task = self.task()
         task['containerDefinitions'].append({'name': 'postgres', 'image': 'database'})
         with self.assertRaises(ValueError):
-            roll.desired_task(task, 'crawl4rs-web', IMAGE)
+            roll.desired_task(task, 'oxcrawl-web', IMAGE)
         task = self.task()
-        task['family'] = 'crawl4rs'
+        task['family'] = 'oxcrawl'
         with self.assertRaises(ValueError):
-            roll.desired_task(task, 'crawl4rs-web', IMAGE)
+            roll.desired_task(task, 'oxcrawl-web', IMAGE)
 
     def test_migration_policy_is_explicit_and_scoped_to_workers(self):
         task = self.task()
-        task['family'] = 'crawl4rs-worker'
+        task['family'] = 'oxcrawl-worker'
         task['containerDefinitions'] = [
             {'name': name, 'image': IMAGE, 'environment': [
                 {'name': 'KEEP', 'value': 'yes'}, {'name': 'OXCRAWL_IO_POLICY', 'value': 'strict'},
@@ -46,8 +46,8 @@ class IndependentRolloutTest(unittest.TestCase):
             for name in ['admit', 'fetch-0', 'fetch-1']]
         storage = {'bucket': 'results', 'region': 'ap-northeast-1', 'task_role_arn': 'arn:aws:iam::123456789012:role/worker'}
         with self.assertRaises(ValueError):
-            roll.desired_task(task, 'crawl4rs-worker', IMAGE, 'migration')
-        desired = roll.desired_task(task, 'crawl4rs-worker', IMAGE, 'migration', storage)
+            roll.desired_task(task, 'oxcrawl-worker', IMAGE, 'migration')
+        desired = roll.desired_task(task, 'oxcrawl-worker', IMAGE, 'migration', storage)
         self.assertEqual(desired['taskRoleArn'], storage['task_role_arn'])
         for container in desired['containerDefinitions']:
             settings = {entry['name']: entry['value'] for entry in container['environment']}
@@ -56,15 +56,15 @@ class IndependentRolloutTest(unittest.TestCase):
             self.assertEqual(settings['OXCRAWL_S3_BUCKET'], 'results')
             self.assertEqual(settings['OXCRAWL_S3_REGION'], 'ap-northeast-1')
         self.assertEqual(task['containerDefinitions'][0]['environment'][1]['value'], 'strict')
-        self.assertEqual(roll.desired_task(task, 'crawl4rs-worker', IMAGE)['containerDefinitions'], task['containerDefinitions'])
+        self.assertEqual(roll.desired_task(task, 'oxcrawl-worker', IMAGE)['containerDefinitions'], task['containerDefinitions'])
         with self.assertRaises(ValueError):
-            roll.desired_task(self.task(), 'crawl4rs-web', IMAGE, 'migration')
+            roll.desired_task(self.task(), 'oxcrawl-web', IMAGE, 'migration')
         with self.assertRaises(ValueError):
-            roll.desired_task(task, 'crawl4rs-worker', IMAGE, 'auto')
+            roll.desired_task(task, 'oxcrawl-worker', IMAGE, 'auto')
 
     def test_strict_rollout_requires_existing_regional_configuration(self):
         task = self.task()
-        task['family'] = 'crawl4rs-browser'
+        task['family'] = 'oxcrawl-browser'
         container = task['containerDefinitions'][0]
         container['name'] = 'browser'
         container['environment'] = [
@@ -73,14 +73,14 @@ class IndependentRolloutTest(unittest.TestCase):
             {'name': 'OXCRAWL_TIKV_PD', 'value': 'pd:2379'},
             {'name': 'OXCRAWL_ORIGIN_RPS_MILLI', 'value': '500'},
             {'name': 'AWS_REGION', 'value': 'ap-northeast-1'},
-            {'name': 'CRAWL4RS_PARTITIONS', 'value': '256'},
+            {'name': 'OXCRAWL_PARTITIONS', 'value': '256'},
             {'name': 'OXCRAWL_IO_POLICY', 'value': 'migration'},
         ]
         storage = {'bucket': 'results', 'region': 'ap-northeast-1', 'task_role_arn': 'arn:aws:iam::123456789012:role/worker'}
         with self.assertRaisesRegex(ValueError, 'existing explicit 256-partition regional contract'):
-            roll.desired_task(task, 'crawl4rs-browser', IMAGE, 'strict', storage)
+            roll.desired_task(task, 'oxcrawl-browser', IMAGE, 'strict', storage)
         container['environment'].append({'name': 'OXCRAWL_CLUSTER_REGION', 'value': 'ap-northeast-1'})
-        desired = roll.desired_task(task, 'crawl4rs-browser', IMAGE, 'strict', storage)
+        desired = roll.desired_task(task, 'oxcrawl-browser', IMAGE, 'strict', storage)
         env = {entry['name']: entry['value'] for entry in desired['containerDefinitions'][0]['environment']}
         self.assertEqual(env['OXCRAWL_IO_POLICY'], 'strict')
         self.assertEqual(env['OXCRAWL_CLUSTER_REGION'], 'ap-northeast-1')
@@ -88,7 +88,7 @@ class IndependentRolloutTest(unittest.TestCase):
     def test_core_image_rollout_preserves_the_expected_pinned_manifest(self):
         secret = 'arn:aws:secretsmanager:ap-northeast-1:123456789012:secret:manifest-abc123'
         pinned = secret + ':::' + 'a' * 32
-        for service in ('crawl4rs-worker', 'crawl4rs-browser'):
+        for service in ('oxcrawl-worker', 'oxcrawl-browser'):
             with self.subTest(service=service):
                 task = {'family': service, 'containerDefinitions': [
                     {'name': name, 'image': 'previous', 'environment': [
@@ -114,7 +114,7 @@ class IndependentRolloutTest(unittest.TestCase):
                 entry['valueFrom'] = secret + ':::' + 'b' * 32
                 with self.assertRaisesRegex(ValueError, 'differs from'):
                     roll.desired_task(task, service, IMAGE, expected_manifest=pinned)
-                if service == 'crawl4rs-worker':
+                if service == 'oxcrawl-worker':
                     with self.assertRaisesRegex(ValueError, 'must use the same'):
                         roll.desired_task(task, service, IMAGE)
                 for container in task['containerDefinitions']:
@@ -141,10 +141,10 @@ class IndependentRolloutTest(unittest.TestCase):
                 return {}
             self.fail('Unexpected mutation: ' + repr(args))
         with patch.object(roll, 'aws', aws), patch.dict(roll.os.environ, {
-                'ECS_CLUSTER': 'cluster', 'ECS_SERVICE': 'crawl4rs-web',
+                'ECS_CLUSTER': 'cluster', 'ECS_SERVICE': 'oxcrawl-web',
                 'IMAGE': IMAGE, 'AWS_REGION': 'region', 'SMOKE_URL': ''}):
             roll.main()
-        self.assertIn('ecs:crawl4rs-web', repr(calls))
+        self.assertIn('ecs:oxcrawl-web', repr(calls))
         self.assertEqual(sum(c[1] == 'delete-item' for c in calls), 1)
 
     def test_new_revision_requires_repeated_healthy_http_observations(self):
@@ -160,7 +160,7 @@ class IndependentRolloutTest(unittest.TestCase):
             if action == ('ecs', 'register-task-definition'):
                 return {'taskDefinition': {'taskDefinitionArn': 'new'}}
             if action == ('ecs', 'update-service'):
-                self.assertEqual(args[args.index('--service') + 1], 'crawl4rs-web')
+                self.assertEqual(args[args.index('--service') + 1], 'oxcrawl-web')
                 updated.append(True)
                 return {}
             if action == ('ecs', 'list-tasks'):
@@ -171,7 +171,7 @@ class IndependentRolloutTest(unittest.TestCase):
             if args[0] == 'dynamodb': return {}
             self.fail(repr(args))
         with patch.object(roll, 'aws', aws), patch.object(roll, 'smoke_ok', side_effect=[False, True, True]) as probe, patch.object(roll.time, 'sleep') as wait, patch.dict(roll.os.environ, {
-                'ECS_CLUSTER': 'cluster', 'ECS_SERVICE': 'crawl4rs-web',
+                'ECS_CLUSTER': 'cluster', 'ECS_SERVICE': 'oxcrawl-web',
                 'IMAGE': IMAGE.replace('a' * 64, 'b' * 64), 'AWS_REGION': 'region'}):
             roll.main()
         self.assertEqual(probe.call_count, 3)
@@ -269,7 +269,7 @@ class IndependentRolloutTest(unittest.TestCase):
                 return {'tasks': [replicas[args[-1]]]}
             self.fail(f'Unexpected AWS operation: {action}')
 
-        worker = 'crawl4rs-worker'
+        worker = 'oxcrawl-worker'
         with patch.object(roll, 'aws', aws):
             audit = roll.verify_approved_pool('cluster', region, pin, FINGERPRINT)
             self.assertTrue(audit['matched_supplied_reference'])
@@ -341,7 +341,7 @@ class IndependentRolloutTest(unittest.TestCase):
                 roll.verify_approved_pool('cluster', region, None)
 
     def test_approved_image_release_checks_pool_before_registering(self):
-        name = 'crawl4rs-browser'
+        name = 'oxcrawl-browser'
         region = 'ap-northeast-1'
         pin = f'arn:aws:secretsmanager:{region}:123456789012:secret:manifest-abc123:::' + 'a' * 32
         task = {'family': name, 'containerDefinitions': [
@@ -422,11 +422,11 @@ class IndependentRolloutTest(unittest.TestCase):
                     roll.verify_general_core_peer('cluster', name)
 
     def test_image_change_preserves_runtime_configuration(self):
-        result = roll.desired_task(self.task(), 'crawl4rs-web', IMAGE.replace('a' * 64, 'b' * 64))
+        result = roll.desired_task(self.task(), 'oxcrawl-web', IMAGE.replace('a' * 64, 'b' * 64))
         self.assertNotIn('revision', result)
         self.assertEqual(result['containerDefinitions'][0]['environment'], self.task()['containerDefinitions'][0]['environment'])
         with self.assertRaises(ValueError):
-            roll.desired_task(self.task(), 'crawl4rs-web', 'registry/web:latest')
+            roll.desired_task(self.task(), 'oxcrawl-web', 'registry/web:latest')
 
 if __name__ == '__main__':
     unittest.main()

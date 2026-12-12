@@ -1,6 +1,6 @@
 .git
 .github
 target
-.crawl4rs
+.oxcrawl
 **/*.sqlite
 **/*.sqlite-journal

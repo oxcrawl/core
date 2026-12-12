@@ -1,6 +1,6 @@
 //! Crawl a local page through the composition root: scheduler, cache, HTML, and HTTP.
 
-use crawl4rs::{CacheMode, Crawler, CrawlerRunConfig, FetchMode, Options};
+use oxcrawl::{CacheMode, Crawler, CrawlerRunConfig, FetchMode, Options};
 use http_body_util::Full;
 use hyper::body::Bytes;
 use hyper::server::conn::http1;
@@ -79,7 +79,7 @@ async fn serve_with_policy(policy_status: u16, robots: &'static [u8]) -> u16 {
                         "/capped.ndjson" => {
                             let mut body = NDJSON_PAYLOAD.as_bytes().to_vec();
                             body.extend_from_slice(b"{\"name\":\"unfinished ");
-                            body.resize(crawl4rs::MAX_BODY_BYTES - 1, b'x');
+                            body.resize(oxcrawl::MAX_BODY_BYTES - 1, b'x');
                             body.extend_from_slice("字\"}\n".as_bytes());
                             ("application/ndjson", body)
                         }
@@ -94,14 +94,14 @@ async fn serve_with_policy(policy_status: u16, robots: &'static [u8]) -> u16 {
                         "/records.csv" => ("application/octet-stream", b"Record,Value\nVerified entry,42\n".to_vec()),
                         "/capped.csv" => {
                             let mut body = b"Record,Value\nVerified entry,42\nUnfinished entry,\"with an embedded\n".to_vec();
-                            body.resize(crawl4rs::MAX_BODY_BYTES + 32, b'x');
+                            body.resize(oxcrawl::MAX_BODY_BYTES + 32, b'x');
                             body.extend_from_slice(b"\"\n");
                             ("text/csv", body)
                         }
                         "/large.pdf" => ("application/pdf", large_pdf()),
                         "/capped.pdf" => {
                             let mut body = b"%PDF-1.4\n".to_vec();
-                            body.resize(crawl4rs::MAX_PDF_BODY_BYTES + 32, b'x');
+                            body.resize(oxcrawl::MAX_PDF_BODY_BYTES + 32, b'x');
                             ("application/pdf", body)
                         }
                         "/frame-host" | "/empty-frame-host" => ("text/html", format!(r#"<html><body><main><h1>Frame host document</h1><iframe id="details" title="Embedded report" src="/embed/{}"></iframe><iframe sandbox srcdoc="<p>Opaque child content</p>"></iframe></main></body></html>"#, if req.uri().path() == "/frame-host" { "child" } else { "empty" }).into_bytes()),
@@ -608,7 +608,7 @@ async fn compressed_http_documents_recover_and_preserve_complete_markdown() {
 
 #[tokio::test]
 async fn model_summary_accepts_complete_markdown_when_only_fit_html_is_capped() {
-    use crawl4rs_core::{
+    use oxcrawl_core::{
         ContentPurpose, CrawlError, FetchRequest, FetchedPage, Fetcher, LlmClient,
     };
     use std::sync::{
@@ -650,7 +650,7 @@ async fn model_summary_accepts_complete_markdown_when_only_fit_html_is_capped() 
     .unwrap();
     let model = Arc::new(ModelProbe::default());
     let mut pipeline = owner.pipeline().clone();
-    pipeline.extract = Arc::new(crawl4rs_extract::StrategyExtractor::new(model.clone()));
+    pipeline.extract = Arc::new(oxcrawl_extract::StrategyExtractor::new(model.clone()));
     let cfg = CrawlerRunConfig {
         fetch_mode: FetchMode::Http,
         content_purpose: ContentPurpose::AiInput,
@@ -709,7 +709,7 @@ async fn crawl_keeps_sitemap_links_when_a_sibling_returns_404() {
     let config = CrawlerRunConfig {
         fetch_mode: FetchMode::Http,
         page_timeout_ms: 12_000,
-        deep: Some(crawl4rs::DeepCrawlConfig {
+        deep: Some(oxcrawl::DeepCrawlConfig {
             seed_sitemap: true,
             max_depth: 1,
             max_pages: 4,
@@ -798,7 +798,7 @@ async fn deep_crawl_follows_head_pagination_with_a_limited_page_budget() {
                 fetch_mode: FetchMode::Http,
                 page_timeout_ms: 8000,
                 css_selector: Some("article".into()),
-                deep: Some(crawl4rs::DeepCrawlConfig {
+                deep: Some(oxcrawl::DeepCrawlConfig {
                     seed_sitemap: false,
                     max_pages: 2,
                     ..Default::default()
@@ -829,8 +829,8 @@ async fn deep_crawl_prioritizes_the_seed_and_deduplicates_redirect_targets() {
     let config = CrawlerRunConfig {
         fetch_mode: FetchMode::Http,
         page_timeout_ms: 12000,
-        deep: Some(crawl4rs::DeepCrawlConfig {
-            strategy: crawl4rs::DeepStrategy::Dfs,
+        deep: Some(oxcrawl::DeepCrawlConfig {
+            strategy: oxcrawl::DeepStrategy::Dfs,
             max_depth: 1,
             max_pages: 2,
             ..Default::default()
@@ -850,8 +850,8 @@ async fn deep_crawl_prioritizes_the_seed_and_deduplicates_redirect_targets() {
         .arun(
             &format!("http://127.0.0.1:{port}/redirect-queue"),
             CrawlerRunConfig {
-                deep: Some(crawl4rs::DeepCrawlConfig {
-                    strategy: crawl4rs::DeepStrategy::Bfs,
+                deep: Some(oxcrawl::DeepCrawlConfig {
+                    strategy: oxcrawl::DeepStrategy::Bfs,
                     max_pages: 3,
                     seed_sitemap: false,
                     ..config.deep.clone().unwrap()
@@ -869,7 +869,7 @@ async fn deep_crawl_prioritizes_the_seed_and_deduplicates_redirect_targets() {
         .arun(
             &alias,
             CrawlerRunConfig {
-                deep: Some(crawl4rs::DeepCrawlConfig {
+                deep: Some(oxcrawl::DeepCrawlConfig {
                     max_pages: 1,
                     ..config.deep.unwrap()
                 }),
@@ -906,7 +906,7 @@ async fn deep_crawl_stream_emits_the_seed_without_waiting_for_sitemaps() {
                 CrawlerRunConfig {
                     fetch_mode: FetchMode::Http,
                     page_timeout_ms: 12000,
-                    deep: Some(crawl4rs::DeepCrawlConfig {
+                    deep: Some(oxcrawl::DeepCrawlConfig {
                         max_pages: 2,
                         ..Default::default()
                     }),
@@ -947,7 +947,7 @@ async fn deep_crawl_uses_the_same_query_deduplication_rule_for_the_seed() {
             CrawlerRunConfig {
                 fetch_mode: FetchMode::Http,
                 page_timeout_ms: 8000,
-                deep: Some(crawl4rs::DeepCrawlConfig {
+                deep: Some(oxcrawl::DeepCrawlConfig {
                     seed_sitemap: false,
                     max_pages: 2,
                     ignore_query: true,
@@ -982,7 +982,7 @@ async fn crawl_processes_admitted_pages_when_a_sitemap_fills_the_local_frontier(
     let config = CrawlerRunConfig {
         fetch_mode: FetchMode::Http,
         page_timeout_ms: 10_000,
-        deep: Some(crawl4rs::DeepCrawlConfig {
+        deep: Some(oxcrawl::DeepCrawlConfig {
             seed_sitemap: true,
             max_depth: 1,
             max_pages: 2,
@@ -1012,6 +1012,8 @@ async fn short_deadline_does_not_delay_the_next_admissible_crawl() {
         local_browser: false,
         request_signer: None,
         require_request_signing: false,
+        sign_requests: true,
+        unpaced: false,
     })
     .expect("bootstrap");
     let url = format!("http://127.0.0.1:{port}/");
@@ -1073,7 +1075,7 @@ async fn crawls_a_local_page_over_http() {
 #[tokio::test]
 async fn routes_content_formats_and_exposes_provenance() {
     let port = serve_with_policy_status(200).await;
-    let dir = std::env::temp_dir().join(format!("crawl4rs-formats-{}-{port}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("oxcrawl-formats-{}-{port}", std::process::id()));
     let crawler = Crawler::bootstrap(Options {
         shards: 1,
         sqpoll: false,
@@ -1084,6 +1086,8 @@ async fn routes_content_formats_and_exposes_provenance() {
         local_browser: false,
         request_signer: None,
         require_request_signing: false,
+        sign_requests: true,
+        unpaced: false,
     })
     .unwrap();
     let cfg = CrawlerRunConfig {
@@ -1156,7 +1160,7 @@ async fn routes_content_formats_and_exposes_provenance() {
         .arun(
             &format!("http://127.0.0.1:{port}/reserved.pdf"),
             CrawlerRunConfig {
-                content_purpose: crawl4rs::ContentPurpose::AiInput,
+                content_purpose: oxcrawl::ContentPurpose::AiInput,
                 ..cfg
             },
         )
@@ -1225,7 +1229,7 @@ async fn page_retries_http2_internal_error_and_extracts_the_next_response() {
     .await
     .unwrap();
     let mut pipeline = owner.pipeline().clone();
-    pipeline.robots = std::sync::Arc::new(crawl4rs::AllowAllRobots);
+    pipeline.robots = std::sync::Arc::new(oxcrawl::AllowAllRobots);
     let result = Crawler::from_pipeline(pipeline)
         .arun(
             &url,
@@ -1333,7 +1337,7 @@ async fn assert_fresh_navigation(mode: FetchMode) {
     if mode == FetchMode::Browser {
         config.js_code = vec!["({width:innerWidth,height:innerHeight})".into()];
     } else {
-        config.content_purpose = crawl4rs::ContentPurpose::AiInput;
+        config.content_purpose = oxcrawl::ContentPurpose::AiInput;
     }
     let url = format!("{base}/fresh");
     let first = crawler.arun(&url, config.clone()).await.remove(0);
@@ -1872,7 +1876,7 @@ async fn browser_captures_nested_open_shadow_content_with_composed_slots() {
             flatten_shadow_dom: true,
             include_raw_html: true,
             wait_for: Some("css:search-results".into()),
-            js_code: vec!["document.documentElement.setAttribute('data-live-projections', document.querySelectorAll('[data-crawl4rs-shadow]').length)".into()],
+            js_code: vec!["document.documentElement.setAttribute('data-live-projections', document.querySelectorAll('[data-oxcrawl-shadow]').length)".into()],
             ..Default::default()
         },
     ] {
@@ -2009,7 +2013,7 @@ async fn auto_captures_a_parsed_article_while_a_deferred_script_is_stalled() {
         .arun(
             &format!("http://127.0.0.1:{port}/deferred-shell"),
             CrawlerRunConfig {
-                wait_until: crawl4rs::WaitUntil::Load,
+                wait_until: oxcrawl::WaitUntil::Load,
                 ..config
             },
         )
@@ -2104,7 +2108,7 @@ async fn network_idle_waits_for_a_request_started_by_the_load_handler() {
     .unwrap();
     let config = CrawlerRunConfig {
         fetch_mode: FetchMode::Browser,
-        wait_until: crawl4rs::WaitUntil::NetworkIdle,
+        wait_until: oxcrawl::WaitUntil::NetworkIdle,
         page_timeout_ms: 7000,
         ..Default::default()
     };
@@ -2128,8 +2132,8 @@ async fn network_idle_waits_for_a_request_started_by_the_load_handler() {
 
 #[tokio::test]
 async fn nonresponding_llm_http_endpoint_times_out_over_io_uring() {
-    use crawl4rs::{LlmSettings, OpenAiLlm};
-    use crawl4rs_core::LlmClient;
+    use oxcrawl::{LlmSettings, OpenAiLlm};
+    use oxcrawl_core::LlmClient;
     use std::{sync::Arc, time::Duration};
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2153,7 +2157,7 @@ async fn nonresponding_llm_http_endpoint_times_out_over_io_uring() {
             request_timeout: Duration::from_millis(250),
         },
         Arc::new(
-            crawl4rs_fetch_uring::UringEngine::start(1, false)
+            oxcrawl_fetch_uring::UringEngine::start(1, false)
                 .await
                 .unwrap(),
         ),

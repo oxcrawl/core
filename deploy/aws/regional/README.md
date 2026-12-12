@@ -13,8 +13,8 @@ application and signing hosts confirmed Ubuntu 26.04.1 LTS on x86_64, kernel
 `7.0.0-1018-aws`, `kernel.io_uring_disabled=0`, and Docker `29.1.3` on
 both hosts. EC2 still reports the original Amazon Linux 2023 ECS launch AMIs.
 
-The `crawl4rs` ECS cluster reports Agent `1.108.3` and Docker `29.1.3`.
-It runs one task each for `crawl4rs-data` and `crawl4rs-redis`. The Gateway
+The `oxcrawl` ECS cluster reports Agent `1.108.3` and Docker `29.1.3`.
+It runs one task each for `oxcrawl-data` and `oxcrawl-redis`. The Gateway
 service has zero desired and running tasks. Tokyo's Core application
 services run as native units. See the [current deployment guide](../README.md).
 
@@ -139,8 +139,8 @@ fingerprint, or lacks a protected policy report. Set `--address` for a
 nondefault loopback port. During a controlled rehearsal the probe can omit
 `--expected` to record the active fingerprint.
 
-For the independent ECS deployment with the `crawl4rs-worker`,
-`crawl4rs-browser` and `crawl4rs-gateway` services, run the read-only check with `AWS_REGION`,
+For the independent ECS deployment with the `oxcrawl-worker`,
+`oxcrawl-browser` and `oxcrawl-gateway` services, run the read-only check with `AWS_REGION`,
 `ECS_CLUSTER` and the reviewed `APPROVED_SOURCE_MANIFEST_REF` set.
 Set `APPROVED_SOURCE_POLICY_FINGERPRINT` to the same reviewed digest.
 
@@ -177,7 +177,7 @@ endpoint hides expired fields before the periodic cleanup removes them from
 current TiKV records. To reproduce it against disposable dependencies, run
 
 ```sh
-bash scripts/test-regional-tikv.sh cargo test --locked -p crawl4rs-server --lib \
+bash scripts/test-regional-tikv.sh cargo test --locked -p oxcrawl-server --lib \
   approved_projection_survives_the_queue_and_expires_at_the_results_api -- --ignored
 ```
 
@@ -444,9 +444,9 @@ services remain on the existing Tokyo deployment topology. The separately
 configured two-region budget split still requires a migration before adding
 Singapore traffic.
 
-The current `crawl4rs-data:1` task binds PD and TiKV under
-`/mnt/crawl4rs`. The attached volumes tagged `crawl4rs-pd` and
-`crawl4rs-tikv` are `vol-0123456789abcdef1` and `vol-0123456789abcdef2`,
+The current `oxcrawl-data:1` task binds PD and TiKV under
+`/mnt/oxcrawl`. The attached volumes tagged `oxcrawl-pd` and
+`oxcrawl-tikv` are `vol-0123456789abcdef1` and `vol-0123456789abcdef2`,
 respectively, as of 2026-11-19. Recheck the mappings at the window.
 PostgreSQL uses a separate volume in the same ECS task, so stopping the
 entire data task would also interrupt its clients.

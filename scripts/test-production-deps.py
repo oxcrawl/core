@@ -24,7 +24,7 @@ class ProductionDependencies(unittest.TestCase):
         self.env = {**os.environ, "CARGO_NET_OFFLINE": "true"}
 
     def package(self, name, manifest=""):
-        package = self.root if name == "crawl4rs-cli" else self.root / name
+        package = self.root if name == "oxcrawl-cli" else self.root / name
         source = package / "src"
         source.mkdir(parents=True)
         (source / "lib.rs").touch()
@@ -54,10 +54,10 @@ class ProductionDependencies(unittest.TestCase):
         )
 
     def test_rejects_normal_and_transitive_build_dependencies_by_package_name(self):
-        self.package("crawl4rs-cli", """
+        self.package("oxcrawl-cli", """
 [dependencies]
 derive-helper = { path = "derive-helper" }
-renamed-cache = { package = "crawl4rs-cache", path = "crawl4rs-cache" }
+renamed-cache = { package = "oxcrawl-cache", path = "oxcrawl-cache" }
 """)
         macro = self.package("derive-helper", """
 [lib]
@@ -68,14 +68,14 @@ libsqlite3-sys = { path = "../libsqlite3-sys" }
 """)
         (macro / "build.rs").write_text("fn main() {}\n", encoding="utf-8")
         self.package("libsqlite3-sys")
-        self.package("crawl4rs-cache")
+        self.package("oxcrawl-cache")
 
         result = self.run_gate()
         self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertIn("crawl4rs-cache, libsqlite3-sys", result.stderr)
+        self.assertIn("oxcrawl-cache, libsqlite3-sys", result.stderr)
 
     def test_permits_test_fixtures_and_matches_package_names_exactly(self):
-        self.package("crawl4rs-cli", """
+        self.package("oxcrawl-cli", """
 [dependencies]
 rusqlite-fixture = { path = "rusqlite-fixture" }
 backend = { path = "backend" }
@@ -98,7 +98,7 @@ tokio-postgres = { path = "../tokio-postgres", optional = true }
         self.assertIn("normal and build dependencies", result.stdout)
 
     def test_requires_a_locked_dependency_tree(self):
-        self.package("crawl4rs-cli")
+        self.package("oxcrawl-cli")
 
         result = self.run_gate(locked=False)
         self.assertEqual(result.returncode, 1, result.stderr)
@@ -106,7 +106,7 @@ tokio-postgres = { path = "../tokio-postgres", optional = true }
         self.assertEqual(result.stdout, "")
 
     def test_license_inventory_is_stable_and_keeps_manifest_declarations(self):
-        self.package("crawl4rs-cli", """
+        self.package("oxcrawl-cli", """
 license = "UNLICENSED"
 
 [dependencies]
@@ -130,14 +130,14 @@ build-lib = { path = "../build-lib" }
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout), [
             {"package": "build-lib", "version": "0.1.0", "source": "path:build-lib", "license": None},
-            {"package": "crawl4rs-cli", "version": "0.1.0", "source": "path:.", "license": "UNLICENSED"},
+            {"package": "oxcrawl-cli", "version": "0.1.0", "source": "path:.", "license": "UNLICENSED"},
             {"package": "normal-lib", "version": "0.1.0", "source": "path:normal-lib", "license": "MIT OR Apache-2.0"},
         ])
 
     def test_captured_production_tree_uses_the_same_gate_as_live_resolution(self):
-        self.package("crawl4rs-cli", 'license = "UNLICENSED"\n')
+        self.package("oxcrawl-cli", 'license = "UNLICENSED"\n')
         captured = self.root / "production-dependencies.tsv"
-        captured.write_text("crawl4rs-cli v0.1.0 (/src)\tUNLICENSED\n", encoding="utf-8")
+        captured.write_text("oxcrawl-cli v0.1.0 (/src)\tUNLICENSED\n", encoding="utf-8")
 
         resolved = self.run_gate("--license-inventory")
         from_builder = self.run_gate(
@@ -156,7 +156,7 @@ build-lib = { path = "../build-lib" }
     def test_captured_native_crypto_version_requires_matching_notices(self):
         captured = self.root / "production-dependencies.tsv"
         captured.write_text(
-            "crawl4rs-cli v0.1.0 (/src)\tApache-2.0\nring v0.17.14\tISC\n",
+            "oxcrawl-cli v0.1.0 (/src)\tApache-2.0\nring v0.17.14\tISC\n",
             encoding="utf-8",
         )
         notices = self.root / "NATIVE_CRYPTO_LICENSES.txt"
@@ -174,7 +174,7 @@ build-lib = { path = "../build-lib" }
     def test_captured_dependency_versions_require_each_supplemental_notice(self):
         captured = self.root / "production-dependencies.tsv"
         captured.write_text(
-            "crawl4rs-cli v0.1.0 (/src)\tApache-2.0\n"
+            "oxcrawl-cli v0.1.0 (/src)\tApache-2.0\n"
             "alloc-stdlib v0.2.4\tBSD-3-Clause\nalloc-stdlib v0.3.0\tBSD-3-Clause\n"
             "pdftotext-rs v0.1.0 (/src/third_party/pdftotext-rs)\tApache-2.0\n",
             encoding="utf-8",
@@ -212,7 +212,7 @@ build-lib = { path = "../build-lib" }
             "git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
             "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "fixture",
         ], cwd=remote, check=True)
-        self.package("crawl4rs-cli", f'''
+        self.package("oxcrawl-cli", f'''
 [dependencies]
 local-copy = {{ package = "shared-name", path = "shared-name" }}
 git-copy = {{ package = "shared-name", git = "{remote.as_uri()}" }}
@@ -230,7 +230,7 @@ git-copy = {{ package = "shared-name", git = "{remote.as_uri()}" }}
                 self.assertTrue(any(row["source"].startswith(remote.as_uri() + "#") for row in rows))
 
     def test_workspace_inventory_covers_optional_dev_and_off_target_dependencies(self):
-        self.package("crawl4rs-cli", """
+        self.package("oxcrawl-cli", """
 [workspace]
 members = ["workspace-only"]
 exclude = ["tokio-postgres", "dev-fixture", "windows-fixture"]
@@ -254,14 +254,14 @@ windows-fixture = { path = "windows-fixture" }
         self.assertEqual(production.returncode, 0, production.stderr)
         self.assertEqual(
             [row["package"] for row in json.loads(production.stdout)],
-            ["crawl4rs-cli"],
+            ["oxcrawl-cli"],
         )
         workspace = self.run_gate("--workspace-license-inventory")
         self.assertEqual(workspace.returncode, 0, workspace.stderr)
         self.assertEqual(
             {row["package"]: row["license"] for row in json.loads(workspace.stdout)},
             {
-                "crawl4rs-cli": None,
+                "oxcrawl-cli": None,
                 "dev-fixture": None,
                 "tokio-postgres": "MIT",
                 "windows-fixture": "BSD-3-Clause",

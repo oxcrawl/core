@@ -1,5 +1,5 @@
 [package]
-name = "crawl4rs-observe"
+name = "oxcrawl-observe"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,8 +12,8 @@ workspace = true
 [dependencies]
 io-uring = { workspace = true }
 async-trait = { workspace = true }
-crawl4rs-async = { workspace = true }
-crawl4rs-core = { workspace = true }
+oxcrawl-async = { workspace = true }
+oxcrawl-core = { workspace = true }
 libc = { workspace = true }
 tracing = { workspace = true }
 

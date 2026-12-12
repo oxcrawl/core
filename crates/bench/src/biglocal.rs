@@ -3,7 +3,7 @@
 //! `measure` runs Core against its own loopback fixture. `serve` and `compare`
 //! run the same corpus for an optional comparison with crawl4ai.
 
-use crawl4rs::{CacheMode, Crawler, CrawlerRunConfig, FetchMode, Options, default_user_agent};
+use oxcrawl::{CacheMode, Crawler, CrawlerRunConfig, FetchMode, Options, default_user_agent};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
@@ -50,8 +50,8 @@ async fn main() {
 }
 
 fn usage() -> ! {
-    eprintln!("usage: crawl4rs-biglocal serve | compare | measure [1..={PAGES}]");
-    eprintln!("set CRAWL4RS_SQPOLL=1 to request SQPOLL for the Core measurement");
+    eprintln!("usage: oxcrawl-biglocal serve | compare | measure [1..={PAGES}]");
+    eprintln!("set OXCRAWL_SQPOLL=1 to request SQPOLL for the Core measurement");
     std::process::exit(2);
 }
 
@@ -307,7 +307,7 @@ fn document_urls(origins: &[String], count: usize) -> Vec<String> {
 }
 
 async fn measure_core(urls: &[String], ua: &str) -> Option<(Duration, Summary)> {
-    let sqpoll = std::env::var("CRAWL4RS_SQPOLL").as_deref() == Ok("1");
+    let sqpoll = std::env::var("OXCRAWL_SQPOLL").as_deref() == Ok("1");
     let crawler = Crawler::bootstrap_async(Options {
         shards: 1,
         sqpoll,
@@ -390,7 +390,7 @@ impl Summary {
         self.verified == requested && self.unexpected == 0
     }
 
-    fn record(&mut self, pending: &mut HashSet<&str>, page: crawl4rs::CrawlResult) {
+    fn record(&mut self, pending: &mut HashSet<&str>, page: oxcrawl::CrawlResult) {
         if !pending.remove(page.url.as_str()) {
             self.unexpected += 1;
         } else if !page.success || page.status_code != Some(200) {
@@ -450,8 +450,8 @@ async fn crawl4ai(ua: &str, urls: &[String]) -> std::io::Result<Value> {
         "concurrency": CONCURRENCY,
     });
     let python = std::env::var_os("CRAWL4AI_PYTHON").unwrap_or_else(|| "python3".into());
-    crawl4rs_async::island::initialize();
-    let output = crawl4rs_async::island::spawn(async move {
+    oxcrawl_async::island::initialize();
+    let output = oxcrawl_async::island::spawn(async move {
         use tokio::io::AsyncWriteExt;
         let mut child = tokio::process::Command::new(python)
             .args(["-c", include_str!("../../../scripts/crawl4ai_biglocal.py")])
@@ -464,7 +464,7 @@ async fn crawl4ai(ua: &str, urls: &[String]) -> std::io::Result<Value> {
         let mut stdin = child.stdin.take().expect("stdin");
         stdin.write_all(spec.to_string().as_bytes()).await?;
         drop(stdin);
-        crawl4rs_async::timeout(Duration::from_secs(600), child.wait_with_output())
+        oxcrawl_async::timeout(Duration::from_secs(600), child.wait_with_output())
             .await
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "crawl4ai timed out"))?
     })
@@ -495,13 +495,13 @@ fn print_report(elapsed: Duration, rs: &Summary, ai: &Value) -> bool {
     let ai_ms = ai["ms"].as_f64().unwrap_or(0.0);
     println!("site {FIXTURE_ORIGINS} loopback origins starting at port {FIRST_PORT}");
     println!("docs {PAGES}  concurrency {CONCURRENCY}  http  cache bypass  robots on");
-    println!("crawl4rs {}", rs.report(PAGES, elapsed));
+    println!("oxcrawl {}", rs.report(PAGES, elapsed));
     println!("crawl4ai {ai}");
     let complete = rs.is_complete(PAGES)
         && ai["verified"].as_u64() == Some(PAGES as u64)
         && ai["duplicate_or_unexpected"].as_u64() == Some(0);
     if complete && rs_ms > 0.0 && ai_ms > 0.0 {
-        println!("wall_ratio crawl4rs/crawl4ai {:.3}", rs_ms / ai_ms);
+        println!("wall_ratio oxcrawl/crawl4ai {:.3}", rs_ms / ai_ms);
     }
     complete
 }
@@ -550,7 +550,7 @@ mod tests {
         assert_eq!(urls[3], "http://127.0.0.1:8766/doc/3");
         let mut pending = urls.iter().map(String::as_str).collect::<HashSet<_>>();
         let page = |index: usize, status, marker: &str| {
-            let mut result = crawl4rs::CrawlResult::failure(&urls[index], "");
+            let mut result = oxcrawl::CrawlResult::failure(&urls[index], "");
             result.success = true;
             result.status_code = Some(status);
             result.markdown.raw = marker.into();

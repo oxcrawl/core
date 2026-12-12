@@ -1,5 +1,5 @@
 [package]
-name = "crawl4rs-core"
+name = "oxcrawl-core"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,7 +10,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-crawl4rs-async = { workspace = true }
+oxcrawl-async = { workspace = true }
 libc = { workspace = true }
 cms = { version = "0.3.0-rc.2", default-features = false }
 der = { version = "0.8", features = ["alloc", "derive"] }

@@ -14,8 +14,8 @@ keys=lock(metadata,owner)
 previous=None
 changed=False
 try:
- current=service('crawl4rs','crawl4rs-web')
- if not stable('crawl4rs','crawl4rs-web'): raise ValueError('Web service is not stable')
+ current=service('oxcrawl','oxcrawl-web')
+ if not stable('oxcrawl','oxcrawl-web'): raise ValueError('Web service is not stable')
  previous=current['taskDefinition']
  task=aws('ecs','describe-task-definition','--task-definition',previous)['taskDefinition']
  save(plan/'web-before-static-service.json',current)
@@ -24,9 +24,9 @@ try:
  script=(source/'publish_web_assets.py').read_bytes()
  layers=(plan/'web-base-layers.json').read_bytes()
  image=task['containerDefinitions'][0]['image']
- commands=['set -eu',"printf '%s' '"+base64.b64encode(script).decode()+"' | base64 -d > /usr/local/libexec/crawl4rs/publish_web_assets.py",'chmod 755 /usr/local/libexec/crawl4rs/publish_web_assets.py',"printf '%s' '"+base64.b64encode(layers).decode()+"' | base64 -d > /run/crawl4rs-web-base-layers.json", 'python3 /usr/local/libexec/crawl4rs/publish_web_assets.py --bootstrap --image '+shlex.quote(image)+' --runtime-key '+shlex.quote(key)+' --serial 0 --base-layers /run/crawl4rs-web-base-layers.json']
+ commands=['set -eu',"printf '%s' '"+base64.b64encode(script).decode()+"' | base64 -d > /usr/local/libexec/oxcrawl/publish_web_assets.py",'chmod 755 /usr/local/libexec/oxcrawl/publish_web_assets.py',"printf '%s' '"+base64.b64encode(layers).decode()+"' | base64 -d > /run/oxcrawl-web-base-layers.json", 'python3 /usr/local/libexec/oxcrawl/publish_web_assets.py --bootstrap --image '+shlex.quote(image)+' --runtime-key '+shlex.quote(key)+' --serial 0 --base-layers /run/oxcrawl-web-base-layers.json']
  route=base64.b64encode((source/'configure_static_routes.py').read_bytes()).decode()
- commands[1:1]=["printf '%s' '"+route+"' | base64 -d > /usr/local/libexec/crawl4rs/configure_static_routes.py", 'python3 /usr/local/libexec/crawl4rs/configure_static_routes.py']
+ commands[1:1]=["printf '%s' '"+route+"' | base64 -d > /usr/local/libexec/oxcrawl/configure_static_routes.py", 'python3 /usr/local/libexec/oxcrawl/configure_static_routes.py']
  command=aws('ssm','send-command','--instance-ids',metadata['instance'],'--document-name','AWS-RunShellScript','--parameters',json.dumps({'commands':commands}))['Command']['CommandId']
  while True:
   result=aws('ssm','get-command-invocation','--command-id',command,'--instance-id',metadata['instance'])
@@ -36,14 +36,14 @@ try:
   break
  desired={k:v for k,v in task.items() if k in REGISTER_FIELDS}
  if any(v['name']=='web-static' for v in desired['volumes']):raise ValueError('Static root already mounted')
- desired['volumes'].append({'name':'web-static','host':{'sourcePath':'/var/lib/crawl4rs-web'}})
+ desired['volumes'].append({'name':'web-static','host':{'sourcePath':'/var/lib/oxcrawl-web'}})
  desired['containerDefinitions'][0]['mountPoints'].append({'sourceVolume':'web-static','containerPath':'/usr/share/nginx','readOnly':True})
  save(plan/'web-static-task.json',desired)
  arn=aws('ecs','register-task-definition','--cli-input-json','file://'+str(plan/'web-static-task.json'))['taskDefinition']['taskDefinitionArn']
  changed=True
- aws('ecs','update-service','--cluster','crawl4rs','--service','crawl4rs-web','--task-definition',arn)
- wait_until(lambda:stable('crawl4rs','crawl4rs-web',arn),'read-only static root mounted and web healthy')
- command=aws('ssm','send-command','--instance-ids',metadata['instance'],'--document-name','crawl4rs-publish-web-assets','--parameters',json.dumps({'Image':[image],'RuntimeKey':[key],'Serial':['0']}))['Command']['CommandId']
+ aws('ecs','update-service','--cluster','oxcrawl','--service','oxcrawl-web','--task-definition',arn)
+ wait_until(lambda:stable('oxcrawl','oxcrawl-web',arn),'read-only static root mounted and web healthy')
+ command=aws('ssm','send-command','--instance-ids',metadata['instance'],'--document-name','oxcrawl-publish-web-assets','--parameters',json.dumps({'Image':[image],'RuntimeKey':[key],'Serial':['0']}))['Command']['CommandId']
  while True:
   result=aws('ssm','get-command-invocation','--command-id',command,'--instance-id',metadata['instance'])
   if result['Status'] in ['Pending','InProgress','Delayed']:time.sleep(2);continue
@@ -54,7 +54,7 @@ try:
  print('Static publication path enabled; future asset updates do not restart this container.',flush=True)
 except Exception:
  if previous and changed:
-  aws('ecs','update-service','--cluster','crawl4rs','--service','crawl4rs-web','--task-definition',previous)
+  aws('ecs','update-service','--cluster','oxcrawl','--service','oxcrawl-web','--task-definition',previous)
  raise
 finally:
  unlock(owner,keys)

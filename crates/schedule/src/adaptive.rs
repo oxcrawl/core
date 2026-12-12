@@ -1,7 +1,7 @@
 use crate::deep::{MAX_DISCOVERY_URL_BYTES, is_cdn_cgi_path};
-use crawl4rs_async::{Id, JoinSet};
-use crawl4rs_core::{AdaptiveConfig, CrawlResult, CrawlerRunConfig, FailureCode, Pipeline};
-use crawl4rs_simd::dot_f32;
+use oxcrawl_async::{Id, JoinSet};
+use oxcrawl_core::{AdaptiveConfig, CrawlResult, CrawlerRunConfig, FailureCode, Pipeline};
+use oxcrawl_simd::dot_f32;
 use std::{
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -241,7 +241,7 @@ pub async fn adaptive_crawl(
             }
             let scoring = Arc::clone(&query);
             let config = Arc::clone(&adaptive);
-            let (result, updated_coverage, candidates) = crawl4rs_core::run_cpu(move || {
+            let (result, updated_coverage, candidates) = oxcrawl_core::run_cpu(move || {
                 let page_terms = terms(&result.markdown.raw);
                 let complete = coverage.is_sufficient(page_terms, &scoring.terms, pages, &config);
                 let candidates = (!complete).then(|| scoring.score_links(&result));
@@ -273,8 +273,8 @@ fn fetch_page(
 ) -> impl Future<Output = CrawlResult> + Send + 'static {
     let pipeline = pipeline.clone();
     let cfg = cfg.clone();
-    crawl4rs_core::request_signing::inherit_request_audit(
-        crawl4rs_core::request_signing::current_request_audit(),
+    oxcrawl_core::request_signing::inherit_request_audit(
+        oxcrawl_core::request_signing::current_request_audit(),
         async move { pipeline.arun(&url, &cfg).await },
     )
 }

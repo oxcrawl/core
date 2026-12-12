@@ -22,10 +22,10 @@
         "ecr:UploadLayerPart"
       ],
       "Resource": [
-        "arn:aws:ecr:ap-northeast-1:123456789012:repository/crawl4rs",
-        "arn:aws:ecr:ap-northeast-1:123456789012:repository/crawl4rs-browser",
-        "arn:aws:ecr:ap-northeast-1:123456789012:repository/crawl4rs-gateway",
-        "arn:aws:ecr:ap-northeast-1:123456789012:repository/crawl4rs-web"
+        "arn:aws:ecr:ap-northeast-1:123456789012:repository/oxcrawl",
+        "arn:aws:ecr:ap-northeast-1:123456789012:repository/oxcrawl-browser",
+        "arn:aws:ecr:ap-northeast-1:123456789012:repository/oxcrawl-gateway",
+        "arn:aws:ecr:ap-northeast-1:123456789012:repository/oxcrawl-web"
       ]
     },
     {
@@ -45,17 +45,17 @@
       "Effect": "Allow",
       "Action": "ecs:UpdateService",
       "Resource": [
-        "arn:aws:ecs:ap-northeast-1:123456789012:service/crawl4rs/crawl4rs-worker",
-        "arn:aws:ecs:ap-northeast-1:123456789012:service/crawl4rs/crawl4rs-browser",
-        "arn:aws:ecs:ap-northeast-1:123456789012:service/crawl4rs/crawl4rs-gateway",
-        "arn:aws:ecs:ap-northeast-1:123456789012:service/crawl4rs/crawl4rs-web"
+        "arn:aws:ecs:ap-northeast-1:123456789012:service/oxcrawl/oxcrawl-worker",
+        "arn:aws:ecs:ap-northeast-1:123456789012:service/oxcrawl/oxcrawl-browser",
+        "arn:aws:ecs:ap-northeast-1:123456789012:service/oxcrawl/oxcrawl-gateway",
+        "arn:aws:ecs:ap-northeast-1:123456789012:service/oxcrawl/oxcrawl-web"
       ]
     },
     {
       "Sid": "PassExecutionRole",
       "Effect": "Allow",
       "Action": "iam:PassRole",
-      "Resource": "arn:aws:iam::123456789012:role/crawl4rs-ecs-execution",
+      "Resource": "arn:aws:iam::123456789012:role/oxcrawl-ecs-execution",
       "Condition": {
         "StringEquals": {
           "iam:PassedToService": "ecs-tasks.amazonaws.com"
@@ -70,14 +70,14 @@
         "dynamodb:PutItem",
         "dynamodb:UpdateItem"
       ],
-      "Resource": "arn:aws:dynamodb:ap-northeast-1:123456789012:table/crawl4rs-deploy-lock"
+      "Resource": "arn:aws:dynamodb:ap-northeast-1:123456789012:table/oxcrawl-deploy-lock"
     },
     {
       "Sid": "PublishWebAssets",
       "Effect": "Allow",
       "Action": "ssm:SendCommand",
       "Resource": [
-        "arn:aws:ssm:ap-northeast-1:123456789012:document/crawl4rs-publish-web-assets",
+        "arn:aws:ssm:ap-northeast-1:123456789012:document/oxcrawl-publish-web-assets",
         "arn:aws:ec2:ap-northeast-1:123456789012:instance/i-0123456789abcdef0"
       ]
     },

@@ -22,8 +22,8 @@ impl ClusterContract {
     /// Returns an error if the region is unsupported or the count differs from 256.
     ///
     /// ```
-    /// # fn main() -> Result<(), crawl4rs_control::ControlError> {
-    /// use crawl4rs_control::{CLUSTER_PROTOCOL, ClusterContract};
+    /// # fn main() -> Result<(), oxcrawl_control::ControlError> {
+    /// use oxcrawl_control::{CLUSTER_PROTOCOL, ClusterContract};
     ///
     /// let contract = ClusterContract::new("ap-northeast-1".into(), 256)?;
     /// assert_eq!(contract.protocol, CLUSTER_PROTOCOL);
@@ -60,7 +60,7 @@ impl ClusterContract {
 
     /// Reads the regional contract when `OXCRAWL_CLUSTER_REGION` is present.
     ///
-    /// `OXCRAWL_PARTITIONS` defaults to 256. The legacy `CRAWL4RS_PARTITIONS`
+    /// `OXCRAWL_PARTITIONS` defaults to 256. The legacy `OXCRAWL_PARTITIONS`
     /// variable is consulted when the canonical variable is absent.
     ///
     /// # Errors
@@ -73,7 +73,7 @@ impl ClusterContract {
                 use std::env::VarError;
 
                 let configured = match std::env::var("OXCRAWL_PARTITIONS") {
-                    Err(VarError::NotPresent) => std::env::var("CRAWL4RS_PARTITIONS"),
+                    Err(VarError::NotPresent) => std::env::var("OXCRAWL_PARTITIONS"),
                     value => value,
                 };
                 let count = match configured {

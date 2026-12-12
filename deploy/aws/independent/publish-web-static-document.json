@@ -28,7 +28,7 @@
       "inputs": {
         "timeoutSeconds": "120",
         "runCommand": [
-          "exec /usr/bin/python3 /usr/local/libexec/crawl4rs/publish_web_assets.py --bundle-digest '{{ Digest }}' --serial '{{ Serial }}' --phase '{{ Phase }}'"
+          "exec /usr/bin/python3 /usr/local/libexec/oxcrawl/publish_web_assets.py --bundle-digest '{{ Digest }}' --serial '{{ Serial }}' --phase '{{ Phase }}'"
         ]
       }
     }

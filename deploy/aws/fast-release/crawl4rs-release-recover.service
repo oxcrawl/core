@@ -1,7 +1,0 @@
-[Unit]
-Description=Recover an interrupted Crawl4rs application release
-After=network-online.target
-
-[Service]
-Type=oneshot
-ExecStart=/usr/bin/python3 /usr/local/libexec/crawl4rs/host_release.py recover

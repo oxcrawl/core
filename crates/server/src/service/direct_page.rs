@@ -9,12 +9,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crawl4rs_async::sync::{Semaphore, watch};
-use crawl4rs_control::{CrawlHeader, FrontierItem};
-use crawl4rs_core::{
+use oxcrawl_async::sync::{Semaphore, watch};
+use oxcrawl_control::{CrawlHeader, FrontierItem};
+use oxcrawl_core::{
     CrawlError, CrawlerRunConfig, FailureCode, FetchRequest, Fetcher, PageDocument,
 };
-use crawl4rs_wire::PageRequest;
+use oxcrawl_wire::PageRequest;
 use serde::{Deserialize, Serialize};
 
 use super::{AdmissionKind, AdmitOutcome, CrawlService, RequestFailure, WorkerRole};
@@ -88,7 +88,7 @@ impl CrawlService {
             return false;
         };
         let limit = Duration::from_millis(50);
-        matches!(crawl4rs_async::timeout(limit, peer.transport.fetch(FetchRequest {
+        matches!(oxcrawl_async::timeout(limit, peer.transport.fetch(FetchRequest {
             url: format!("http://{}{DIRECT_OFFER_PATH}", peer.address),
             method: "POST".into(),
             headers: vec![
@@ -135,8 +135,8 @@ impl CrawlService {
         };
         let mut shutdown = worker.shutdown.clone();
         let lane = self.role.lanes()[0];
-        let (reply, response) = crawl4rs_async::sync::oneshot::channel();
-        crawl4rs_async::spawn_detached(async move {
+        let (reply, response) = oxcrawl_async::sync::oneshot::channel();
+        oxcrawl_async::spawn_detached(async move {
             let _slot = slot;
             let item = self
                 .frontier
@@ -158,15 +158,15 @@ impl CrawlService {
                 }
             };
             tracing::info!(crawl_id = %item.crawl_id, item_id = %item.id, lane = %item.lane,
-                at_ms = crawl4rs_control::unix_ms(), event = "direct_offer_accepted");
+                at_ms = oxcrawl_control::unix_ms(), event = "direct_offer_accepted");
             // The worker owns the lease even if the Admit RPC has timed out.
             let _ = reply.send(Ok(true));
             let work = self.deliver_item(&item);
-            crawl4rs_async::pin!(work);
-            crawl4rs_async::select! {
+            oxcrawl_async::pin!(work);
+            oxcrawl_async::select! {
                 _ = &mut work => {}
                 _ = async { let _ = shutdown.wait_for(|stopped| *stopped).await; } => {
-                    let _ = crawl4rs_async::timeout(super::DRAIN_GRACE, work).await;
+                    let _ = oxcrawl_async::timeout(super::DRAIN_GRACE, work).await;
                 }
             }
         });
@@ -180,7 +180,7 @@ impl CrawlService {
 
     pub(super) async fn drain_direct_offers(&self) {
         if let Some(worker) = &self.direct_pages.worker {
-            let _ = crawl4rs_async::timeout(
+            let _ = oxcrawl_async::timeout(
                 super::DRAIN_GRACE,
                 worker.slots.acquire_many(worker.capacity as u32),
             )
@@ -284,7 +284,7 @@ impl CrawlService {
         config: &CrawlerRunConfig,
         timeout: Duration,
     ) -> Result<Option<String>, RequestFailure> {
-        let peer = if crawl4rs_core::wants_browser(config) {
+        let peer = if oxcrawl_core::wants_browser(config) {
             &self.direct_pages.browser_peer
         } else {
             &self.direct_pages.peer
@@ -296,7 +296,7 @@ impl CrawlService {
             return Ok(None);
         };
         let started = Instant::now();
-        let crawl_id = crawl4rs_control::regional_crawl_id();
+        let crawl_id = oxcrawl_control::regional_crawl_id();
         let request = DirectPageRequest {
             crawl_id: crawl_id.clone(),
             page: PageRequest {
@@ -305,7 +305,7 @@ impl CrawlService {
                 config: config.clone(),
             },
         };
-        let body = crawl4rs_core::run_cpu(move || {
+        let body = oxcrawl_core::run_cpu(move || {
             let mut body = super::BoundedOutput::new(MAX_DIRECT_REQUEST);
             serde_json::to_writer(&mut body, &request).map(|()| body.into_bytes())
         })
@@ -352,7 +352,7 @@ impl CrawlService {
                     .min(Duration::from_millis(100));
                 if !probe.is_zero()
                     && matches!(
-                        crawl4rs_async::timeout(probe, self.header(&crawl_id)).await,
+                        oxcrawl_async::timeout(probe, self.header(&crawl_id)).await,
                         Ok(Ok(Some(_)))
                     )
                 {
@@ -415,7 +415,7 @@ impl CrawlService {
             .validate()
             .map_err(|error| RequestFailure::new(FailureCode::InvalidOptions, error))?;
         let timeout = Duration::from_millis(config.page_timeout_ms.saturating_add(15_000));
-        crawl4rs_async::timeout(
+        oxcrawl_async::timeout(
             timeout,
             self.admit_operation(
                 &page.tenant,
@@ -457,7 +457,7 @@ impl CrawlService {
             ));
         };
         tracing::info!(%crawl_id, item_id = %leased.id,
-            event = "direct_lease_committed", at_ms = crawl4rs_control::unix_ms(),
+            event = "direct_lease_committed", at_ms = oxcrawl_control::unix_ms(),
             "direct page lease committed");
         self.deliver_item(&leased).await;
         Ok(AdmitOutcome::Created {
@@ -473,10 +473,10 @@ impl CrawlService {
     ) -> Result<PageDocument, RequestFailure> {
         // The worker has finished its attempt. Read the committed page immediately.
         // Auto mode may have handed the lease off to the Browser lane.
-        crawl4rs_async::timeout(timeout, async {
+        oxcrawl_async::timeout(timeout, async {
             let page = self.load_page_bodies(crawl_id, 0, 1, include_html).await;
             if let Ok(Some(page)) = page.map(|pages| pages.into_iter().next()) {
-                return crawl4rs_core::run_cpu(move || serde_json::from_value(page.body))
+                return oxcrawl_core::run_cpu(move || serde_json::from_value(page.body))
                     .await
                     .map_err(|error| {
                         RequestFailure::for_crawl(

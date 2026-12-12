@@ -1402,11 +1402,11 @@ pub(crate) fn projected_main_frame_has_content(html: &str) -> bool {
     use std::sync::LazyLock;
     static FRAMES: LazyLock<scraper::Selector> = LazyLock::new(|| {
         scraper::Selector::parse(
-            r#":is(main, article, [role="main" i]) [data-crawl4rs-iframe][title]"#,
+            r#":is(main, article, [role="main" i]) [data-oxcrawl-iframe][title]"#,
         )
         .expect("static selector")
     });
-    html.contains("data-crawl4rs-iframe")
+    html.contains("data-oxcrawl-iframe")
         && selector_has_content(&scraper::Html::parse_document(html), &FRAMES)
 }
 
@@ -1848,7 +1848,7 @@ mod tests {
             assert_eq!(find_ci(&hay, needle), find_ci_scalar(&hay, needle));
         }
 
-        if std::env::var_os("CRAWL4RS_SCAN_BENCH").is_some() {
+        if std::env::var_os("OXCRAWL_SCAN_BENCH").is_some() {
             let mut wide = Vec::new();
             for i in 0..40_000 {
                 wide.extend(format!("<div class='x{i}'>text </div>\n").into_bytes());

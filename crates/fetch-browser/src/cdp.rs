@@ -4,11 +4,11 @@
 use crate::pool::{BrowserFactory, BrowserSession};
 use async_trait::async_trait;
 use base64::Engine;
-use crawl4rs_core::latency::Phase;
-use crawl4rs_core::{
+use oxcrawl_core::latency::Phase;
+use oxcrawl_core::{
     BrowserConfig, BrowserKind, CrawlError, FetchRequest, FetchedPage, VirtualScrollConfig,
 };
-use crawl4rs_core::{NetworkLease, SharedNetworkPolicy};
+use oxcrawl_core::{NetworkLease, SharedNetworkPolicy};
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -32,7 +32,7 @@ const BLOCK_NESTED_WORKERS: &str = "Object.defineProperty(globalThis,'Worker',{v
 static BROWSER_SHUTDOWNS: Semaphore = Semaphore::const_new(4);
 
 pub fn find_browser() -> Option<PathBuf> {
-    crawl4rs_fetch_uring::find_chromium_on_path().ok().flatten()
+    oxcrawl_fetch_uring::find_chromium_on_path().ok().flatten()
 }
 
 pub struct CdpFactory;
@@ -54,18 +54,18 @@ impl BrowserFactory for CdpFactory {
                 "signed browser transport forbids TLS bypass and custom browser flags",
             ));
         }
-        let binary = crawl4rs_fetch_uring::find_chromium_on_path()?
+        let binary = oxcrawl_fetch_uring::find_chromium_on_path()?
             .ok_or_else(|| CrawlError::fetch("chromium not found on PATH; use fetch_mode=http"))?;
-        let port = crawl4rs_fetch_uring::ephemeral_loopback_port().map_err(CrawlError::Io)?;
+        let port = oxcrawl_fetch_uring::ephemeral_loopback_port().map_err(CrawlError::Io)?;
         // Chromium owns and removes the implicit headless profile on Browser.close.
         // Preserve explicitly configured profiles and the existing headed path.
         let profile = cfg.user_data_dir.as_ref().map(PathBuf::from).or_else(|| {
-            (!cfg.headless).then(|| std::env::temp_dir().join(format!("crawl4rs-chrome-{port}")))
+            (!cfg.headless).then(|| std::env::temp_dir().join(format!("oxcrawl-chrome-{port}")))
         });
         let (stderr, child_stderr) = std::io::pipe()?;
         let mut cmd = Command::new(&binary);
         if let Some(profile) = profile {
-            crawl4rs_fetch_uring::create_browser_profile(profile.clone())
+            oxcrawl_fetch_uring::create_browser_profile(profile.clone())
                 .await
                 .map_err(|err| CrawlError::fetch(format!("chrome profile: {err}")))?;
             cmd.arg(format!("--user-data-dir={}", profile.display()));
@@ -107,7 +107,7 @@ impl BrowserFactory for CdpFactory {
             cmd.arg("--headless=new");
         }
         if std::env::var("OXCRAWL_CHROME_NO_SANDBOX")
-            .or_else(|_| std::env::var("CRAWL4RS_CHROME_NO_SANDBOX"))
+            .or_else(|_| std::env::var("OXCRAWL_CHROME_NO_SANDBOX"))
             .ok()
             .as_deref()
             == Some("1")
@@ -130,7 +130,7 @@ impl BrowserFactory for CdpFactory {
         // The Command retains its configured stderr descriptor for future spawns.
         drop(cmd);
         let (advertised, stderr) =
-            crawl4rs_fetch_uring::browser_devtools_advertisement(stderr.into()).await?;
+            oxcrawl_fetch_uring::browser_devtools_advertisement(stderr.into()).await?;
         let endpoint = devtools_endpoint(&advertised, port)?.to_string();
         let control = connect_devtools(endpoint.clone()).await?;
         Ok(Box::new(ClosingSession(Some(ChromeProcess {
@@ -216,9 +216,9 @@ impl NavigationReadiness {
                     && (data || renderer)
                     && self.pending_content_requests.len() < 128
                     && let Some(url) = params["request"]["url"].as_str()
-                    && crawl4rs_core::origin(url)
+                    && oxcrawl_core::origin(url)
                         .ok()
-                        .zip(crawl4rs_core::origin(page_url).ok())
+                        .zip(oxcrawl_core::origin(page_url).ok())
                         .is_some_and(|(resource, document)| resource == document)
                 {
                     self.saw_data_request |= data;
@@ -229,11 +229,11 @@ impl NavigationReadiness {
         }
     }
 
-    fn ready(&self, until: crawl4rs_core::WaitUntil) -> bool {
+    fn ready(&self, until: oxcrawl_core::WaitUntil) -> bool {
         match until {
-            crawl4rs_core::WaitUntil::DomContentLoaded => self.dom,
-            crawl4rs_core::WaitUntil::Default | crawl4rs_core::WaitUntil::Load => self.load,
-            crawl4rs_core::WaitUntil::NetworkIdle => self.network_idle,
+            oxcrawl_core::WaitUntil::DomContentLoaded => self.dom,
+            oxcrawl_core::WaitUntil::Default | oxcrawl_core::WaitUntil::Load => self.load,
+            oxcrawl_core::WaitUntil::NetworkIdle => self.network_idle,
         }
     }
 
@@ -295,7 +295,7 @@ struct CdpSession {
 
 struct ChromeProcess {
     child: Child,
-    _stderr: crawl4rs_fetch_uring::BrowserStderr,
+    _stderr: oxcrawl_fetch_uring::BrowserStderr,
     endpoint: String,
     signed_transport: bool,
     control: PolicySocket,
@@ -444,7 +444,7 @@ const CAPTURE_PROJECTED_DOM: &str = r#"((flattenShadow, inlineFrames) => {
             if (frame?.body && (frame.URL !== 'about:blank' || !source.hasAttribute('src')
                 || frame.body.firstChild)) {
                 const wrapper = output.createElement('div');
-                wrapper.setAttribute('data-crawl4rs-iframe', source.src || '');
+                wrapper.setAttribute('data-oxcrawl-iframe', source.src || '');
                 for (const attr of ['id', 'class', 'title', 'role', 'hidden', 'aria-hidden']) {
                     if (source.hasAttribute(attr)) wrapper.setAttribute(attr, source.getAttribute(attr));
                 }
@@ -481,7 +481,7 @@ const CAPTURE_PROJECTED_DOM: &str = r#"((flattenShadow, inlineFrames) => {
         let container = clone;
         if (shadow) {
             container = output.createElement('div');
-            container.setAttribute('data-crawl4rs-shadow', source.localName);
+            container.setAttribute('data-oxcrawl-shadow', source.localName);
             clone.appendChild(container);
         }
         for (const child of (shadow || source).childNodes) {
@@ -770,8 +770,8 @@ impl CdpSession {
                     }}
                     return {RECOVERY_CONTENT_READY};
                 }})()"#,
-                marker = crawl4rs_core::LOADING_MOUNT_MARKER,
-                chrome = crawl4rs_core::LOADING_MOUNT_CHROME,
+                marker = oxcrawl_core::LOADING_MOUNT_MARKER,
+                chrome = oxcrawl_core::LOADING_MOUNT_CHROME,
             )
         });
         let ready_expression = target_ready
@@ -1085,7 +1085,7 @@ impl CdpSession {
     async fn wait_load(
         &mut self,
         budget: Duration,
-        until: crawl4rs_core::WaitUntil,
+        until: oxcrawl_core::WaitUntil,
     ) -> Result<(), CrawlError> {
         self.drain_notes();
         if self.readiness.ready(until) {
@@ -1200,7 +1200,7 @@ impl CdpSession {
     ) -> Result<bool, CrawlError> {
         if req.recovery_early_capture
             && req.wait_for.is_none()
-            && matches!(req.wait_until, crawl4rs_core::WaitUntil::DomContentLoaded)
+            && matches!(req.wait_until, oxcrawl_core::WaitUntil::DomContentLoaded)
         {
             return self.wait_for_recovery_navigation(req, expression).await;
         }
@@ -1264,7 +1264,7 @@ impl CdpSession {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
                 return Err(CrawlError::fetch("browser recovery navigation timed out")
-                    .diagnosed(crawl4rs_core::FailureCode::BrowserDeadline));
+                    .diagnosed(oxcrawl_core::FailureCode::BrowserDeadline));
             }
             if (200..300).contains(&self.status)
                 && self.readiness.pending_content_requests.is_empty()
@@ -1355,35 +1355,35 @@ impl CdpSession {
     async fn run_actions(&mut self, req: &FetchRequest) -> Result<(), CrawlError> {
         for action in &req.actions {
             match action {
-                crawl4rs_core::PageAction::Wait { milliseconds, selector } => {
+                oxcrawl_core::PageAction::Wait { milliseconds, selector } => {
                     if let Some(ms) = milliseconds {
                         self.wait_delay(Duration::from_millis(*ms)).await?;
                     } else if let Some(selector) = selector {
                         self.wait_for_condition(selector, Duration::from_secs(30)).await?;
                     }
                 }
-                crawl4rs_core::PageAction::Click { selector, all } => {
+                oxcrawl_core::PageAction::Click { selector, all } => {
                     let sel = serde_json::to_string(selector).unwrap_or_else(|_| "\"\"".into());
                     let script = format!(
                         "(() => {{ const nodes = [...document.querySelectorAll({sel})]; if (!nodes.length) return {{ok:false, error:'missing'}}; const list = {all} ? nodes : nodes.slice(0, 1); list.forEach((el) => el.click()); return {{ok:true, count:list.length}}; }})()"
                     );
                     self.record_eval(&script).await?;
                 }
-                crawl4rs_core::PageAction::Write { text } => {
+                oxcrawl_core::PageAction::Write { text } => {
                     let text = serde_json::to_string(text).unwrap_or_else(|_| "\"\"".into());
                     let script = format!(
                         "(() => {{ const el = document.activeElement; if (!el) return {{ok:false}}; el.focus(); if ('value' in el) el.value = {text}; el.dispatchEvent(new InputEvent('input', {{bubbles:true}})); return {{ok:true}}; }})()"
                     );
                     self.record_eval(&script).await?;
                 }
-                crawl4rs_core::PageAction::Press { key } => {
+                oxcrawl_core::PageAction::Press { key } => {
                     let key = serde_json::to_string(key).unwrap_or_else(|_| "\"\"".into());
                     let script = format!(
                         "(() => {{ const el = document.activeElement || document.body; const init = {{key: {key}, bubbles:true}}; el.dispatchEvent(new KeyboardEvent('keydown', init)); el.dispatchEvent(new KeyboardEvent('keyup', init)); return {{ok:true}}; }})()"
                     );
                     self.record_eval(&script).await?;
                 }
-                crawl4rs_core::PageAction::Scroll { direction, selector } => {
+                oxcrawl_core::PageAction::Scroll { direction, selector } => {
                     let down = direction.as_deref().unwrap_or("down") != "up";
                     let dy = if down { 600 } else { -600 };
                     let script = if let Some(selector) = selector {
@@ -1396,14 +1396,14 @@ impl CdpSession {
                     };
                     self.record_eval(&script).await?;
                 }
-                crawl4rs_core::PageAction::Screenshot { .. } => {
+                oxcrawl_core::PageAction::Screenshot { .. } => {
                     if let Ok(shot) = self.call("Page.captureScreenshot", json!({"format": "png"})).await
                         && let Some(bytes) = decode_data(&shot) {
                             self.action_returns.push(json!({"type": "screenshot", "bytes": bytes.len()}));
                             self.action_shot = Some(bytes);
                         }
                 }
-                crawl4rs_core::PageAction::Scrape => {
+                oxcrawl_core::PageAction::Scrape => {
                     if let Ok(eval) = self
                         .call(
                             "Runtime.evaluate",
@@ -1417,10 +1417,10 @@ impl CdpSession {
                         self.action_returns.push(json!({"type": "scrape", "html": clipped, "chars": chars}));
                     }
                 }
-                crawl4rs_core::PageAction::ExecuteJavascript { script } => {
+                oxcrawl_core::PageAction::ExecuteJavascript { script } => {
                     self.record_eval(script).await?;
                 }
-                crawl4rs_core::PageAction::Pdf { format, landscape } => {
+                oxcrawl_core::PageAction::Pdf { format, landscape } => {
                     let paper = format.as_deref().unwrap_or("Letter");
                     if let Ok(doc) = self
                         .call(
@@ -1748,8 +1748,8 @@ struct PolicySocket {
     browser_manifests: VecDeque<(String, String)>,
     prioritize_content: bool,
     page_deadline: Option<tokio::time::Instant>,
-    signing: Option<crawl4rs_core::request_signing::SigningContext>,
-    signals: crawl4rs_core::ContentSignals,
+    signing: Option<oxcrawl_core::request_signing::SigningContext>,
+    signals: oxcrawl_core::ContentSignals,
     bodies: HashMap<i64, PausedDocument>,
     wire: Box<dyn CdpWire>,
     policy: Option<SharedNetworkPolicy>,
@@ -1845,7 +1845,7 @@ impl PolicySocket {
         }
     }
     fn resource_gate(&mut self, url: &str) -> Option<Arc<ResourceGate>> {
-        let origin = crawl4rs_core::origin(url).ok()?;
+        let origin = oxcrawl_core::origin(url).ok()?;
         if let Some(gate) = self.resource_gates.get(&origin).and_then(Weak::upgrade) {
             return Some(gate);
         }
@@ -1913,7 +1913,7 @@ async fn read_cdp(socket: &mut PolicySocket) -> Result<Value, CrawlError> {
                         let mut params = json!({"requestId":authorized.request});
                         if let Some(signed) = headers {
                             let headers = signed.headers;
-                            if let Err(error) = crawl4rs_core::request_signing::check_send_window(&headers) {
+                            if let Err(error) = oxcrawl_core::request_signing::check_send_window(&headers) {
                                 socket.command(&authorized.session,"Fetch.failRequest",json!({"requestId":authorized.request,"errorReason":"BlockedByClient"})).await?;
                                 return Err(error);
                             }
@@ -1942,7 +1942,7 @@ async fn read_cdp(socket: &mut PolicySocket) -> Result<Value, CrawlError> {
                         if authorized.subresource
                             && (resource_denied
                                 || matches!(e, CrawlError::DnsNoRecords)
-                                || code == crawl4rs_core::FailureCode::Dns)
+                                || code == oxcrawl_core::FailureCode::Dns)
                         {
                             if socket.denied.len() < 128 {
                                 socket.denied.push(json!({"type":"policy_denied_subresource","url":authorized.url,"reason":e.to_string(),"error_code":code.as_str()}));
@@ -2213,7 +2213,7 @@ async fn read_cdp(socket: &mut PolicySocket) -> Result<Value, CrawlError> {
                     if k.eq_ignore_ascii_case("content-signal") {
                         socket
                             .signals
-                            .merge(&crawl4rs_core::ContentSignals::parse(v));
+                            .merge(&oxcrawl_core::ContentSignals::parse(v));
                     }
                 }
                 policy
@@ -2221,7 +2221,7 @@ async fn read_cdp(socket: &mut PolicySocket) -> Result<Value, CrawlError> {
                     .after_network(&url, status as u16, &headers, &[])
                     .await?;
                 let access_denied =
-                    crawl4rs_core::access_restriction_reason(status as u16, &headers, &[])
+                    oxcrawl_core::access_restriction_reason(status as u16, &headers, &[])
                         .is_some();
                 let content_allowed = policy.0.response_allowed(&headers);
                 if access_denied || !content_allowed {
@@ -2374,7 +2374,7 @@ async fn read_cdp(socket: &mut PolicySocket) -> Result<Value, CrawlError> {
                 };
                 socket
                     .tasks
-                    .push(crawl4rs_async::island::handle().spawn(async move {
+                    .push(oxcrawl_async::island::handle().spawn(async move {
                         let result = async {
                             // One session may wait on the shared origin policy with
                             // only one optional request at a time. Document requests
@@ -2390,7 +2390,7 @@ async fn read_cdp(socket: &mut PolicySocket) -> Result<Value, CrawlError> {
                                 let has_body = wire_request["hasPostData"].as_bool() == Some(true)
                                     || wire_request.get("postDataEntries").is_some();
                                 let wire_url = url.clone();
-                                let mut request = crawl4rs_core::run_cpu(move || {
+                                let mut request = oxcrawl_core::run_cpu(move || {
                                     browser_signing_request(&wire_url, &wire_request)
                                 })
                                 .await?;
@@ -2428,7 +2428,7 @@ async fn read_cdp(socket: &mut PolicySocket) -> Result<Value, CrawlError> {
                                 };
                                 let body = if has_body {
                                     Some(
-                                        crawl4rs_core::run_cpu(move || {
+                                        oxcrawl_core::run_cpu(move || {
                                             base64::engine::general_purpose::STANDARD
                                                 .encode(prepared.body)
                                         })
@@ -2584,7 +2584,7 @@ async fn read_cdp(socket: &mut PolicySocket) -> Result<Value, CrawlError> {
                 ));
             };
             if document.require_complete {
-                let max_body = crawl4rs_core::MAX_BODY_BYTES;
+                let max_body = oxcrawl_core::MAX_BODY_BYTES;
                 let max_message_body = if encoded {
                     max_body.div_ceil(3) * 4
                 } else {
@@ -2597,7 +2597,7 @@ async fn read_cdp(socket: &mut PolicySocket) -> Result<Value, CrawlError> {
                 }
             }
             let bytes = if encoded {
-                crawl4rs_core::run_cpu(move || {
+                oxcrawl_core::run_cpu(move || {
                     base64::engine::general_purpose::STANDARD.decode(body)
                 })
                 .await
@@ -2605,7 +2605,7 @@ async fn read_cdp(socket: &mut PolicySocket) -> Result<Value, CrawlError> {
             } else {
                 body.into_bytes()
             };
-            if document.require_complete && bytes.len() > crawl4rs_core::MAX_BODY_BYTES {
+            if document.require_complete && bytes.len() > oxcrawl_core::MAX_BODY_BYTES {
                 return Err(CrawlError::PolicyDenied(
                     "browser response exceeds TDM inspection size limit".into(),
                 ));
@@ -2616,7 +2616,7 @@ async fn read_cdp(socket: &mut PolicySocket) -> Result<Value, CrawlError> {
                     .after_network(&document.url, document.status, &document.headers, &bytes)
                     .await?;
             }
-            if crawl4rs_core::access_restriction_reason(document.status, &document.headers, &bytes)
+            if oxcrawl_core::access_restriction_reason(document.status, &document.headers, &bytes)
                 .is_some()
             {
                 socket
@@ -2769,7 +2769,7 @@ fn frame_tree_has_child(tree: &Value, frame: &str) -> bool {
     false
 }
 
-fn proxy_server(proxy: &crawl4rs_core::ProxyConfig) -> String {
+fn proxy_server(proxy: &oxcrawl_core::ProxyConfig) -> String {
     match (&proxy.username, &proxy.password) {
         (Some(user), Some(pass)) => {
             if let Some((scheme, rest)) = proxy.server.split_once("://") {
@@ -2877,7 +2877,7 @@ mod tests {
 
     #[test]
     fn document_readiness_distinguishes_dom_load_and_frame_events() {
-        use crawl4rs_core::WaitUntil;
+        use oxcrawl_core::WaitUntil;
         let mut state = NavigationReadiness {
             loader: Some("main-loader".into()),
             ..Default::default()
@@ -2985,9 +2985,9 @@ mod tests {
     }
 
     #[async_trait]
-    impl crawl4rs_core::NetworkPolicy for FixturePolicy {
+    impl oxcrawl_core::NetworkPolicy for FixturePolicy {
         async fn before(&self, url: &str) -> Result<NetworkLease, CrawlError> {
-            if crawl4rs_core::origin(url)? != self.origin {
+            if oxcrawl_core::origin(url)? != self.origin {
                 return Err(CrawlError::RobotsDenied(url.into()));
             }
             Ok(NetworkLease::new(self.gate.clone().lock_owned().await))
@@ -2999,9 +2999,9 @@ mod tests {
         FetchRequest {
             url: url.to_string(),
             timeout: Duration::from_secs(25),
-            user_agent: crawl4rs_core::default_user_agent(),
+            user_agent: oxcrawl_core::default_user_agent(),
             network_policy: Some(SharedNetworkPolicy(Arc::new(FixturePolicy {
-                origin: crawl4rs_core::origin(url).unwrap(),
+                origin: oxcrawl_core::origin(url).unwrap(),
                 gate: Arc::new(tokio::sync::Mutex::new(std::time::Instant::now())),
             }))),
             ..FetchRequest::default()
@@ -3043,7 +3043,7 @@ mod tests {
 
         let pool = BrowserPool::new(Arc::new(CdpFactory));
         let mut request = request(&format!("http://{address}/hydration"));
-        request.wait_until = crawl4rs_core::WaitUntil::DomContentLoaded;
+        request.wait_until = oxcrawl_core::WaitUntil::DomContentLoaded;
         request.recovery_wait_for_text = true;
         let response = pool.run(&request).await;
         server.abort();
@@ -3170,7 +3170,7 @@ mod tests {
 #[cfg(test)]
 mod policy_tests {
     use super::*;
-    use crawl4rs_core::NetworkPolicy;
+    use oxcrawl_core::NetworkPolicy;
     use std::sync::Arc;
     use tokio::net::TcpStream;
     use tokio_tungstenite::WebSocketStream;
@@ -3345,7 +3345,7 @@ mod policy_tests {
 
     #[tokio::test]
     async fn signed_frame_installs_document_guards_before_resuming_without_a_context() {
-        use crawl4rs_core::request_signing::*;
+        use oxcrawl_core::request_signing::*;
         struct Audit;
         #[async_trait]
         impl RequestAudit for Audit {
@@ -3719,7 +3719,7 @@ mod policy_tests {
                 self.0.before(url).await
             }
             async fn acquire_origin(&self, _: &str) -> Result<(), CrawlError> {
-                Err(crawl4rs_core::origin_budget_deadline())
+                Err(oxcrawl_core::origin_budget_deadline())
             }
             fn after(&self, _: &str, _: u16, _: &[(String, String)], _: &[u8]) {}
         }
@@ -3737,13 +3737,13 @@ mod policy_tests {
         assert_eq!(command(&mut server).await["method"], "Fetch.failRequest");
         assert_eq!(
             read.await.unwrap().unwrap_err().failure_code(),
-            crawl4rs_core::FailureCode::OriginWaitDeadline,
+            oxcrawl_core::FailureCode::OriginWaitDeadline,
         );
     }
 
     #[tokio::test]
     async fn main_browser_get_retries_signer_503_before_dispatch() {
-        use crawl4rs_core::request_signing::*;
+        use oxcrawl_core::request_signing::*;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         #[derive(Default)]
@@ -3796,7 +3796,7 @@ mod policy_tests {
 
     #[tokio::test]
     async fn signed_browser_requests_replace_old_headers_and_body_requests_fail_closed() {
-        use crawl4rs_core::request_signing::*;
+        use oxcrawl_core::request_signing::*;
         struct Audit;
         #[async_trait]
         impl RequestAudit for Audit {
@@ -3897,14 +3897,14 @@ mod policy_tests {
         let failures: [fn() -> CrawlError; 6] = [
             || CrawlError::Signing("regional signer returned HTTP 403".into()),
             || CrawlError::OriginBudgetUnavailable,
-            crawl4rs_core::origin_budget_deadline,
+            oxcrawl_core::origin_budget_deadline,
             || {
                 CrawlError::Other("fixture DNS outage".into())
-                    .diagnosed(crawl4rs_core::FailureCode::Dns)
+                    .diagnosed(oxcrawl_core::FailureCode::Dns)
             },
             || {
                 CrawlError::Other("fixture DNS returned no public address".into())
-                    .diagnosed(crawl4rs_core::FailureCode::DnsNoPublicAddress)
+                    .diagnosed(oxcrawl_core::FailureCode::DnsNoPublicAddress)
             },
             || CrawlError::DnsNoRecords,
         ];
@@ -3915,7 +3915,7 @@ mod policy_tests {
                 let detail = reason.to_string();
                 let code = reason.failure_code();
                 let wait_deadline = matches!(reason, CrawlError::OriginWaitDeadline(_));
-                let blocked_address = code == crawl4rs_core::FailureCode::DnsNoPublicAddress
+                let blocked_address = code == oxcrawl_core::FailureCode::DnsNoPublicAddress
                     && !matches!(reason, CrawlError::DnsNoRecords);
                 socket
                     .tx
@@ -4204,7 +4204,7 @@ mod policy_tests {
                 page: FetchedPage,
                 already_utf8: bool,
             ) -> Result<(), CrawlError> {
-                crawl4rs_core::ContentPurpose::AiInput
+                oxcrawl_core::ContentPurpose::AiInput
                     .check_tdm_document(page, already_utf8)
                     .await
                     .map(drop)
@@ -4482,7 +4482,7 @@ fn browser_signing_request(url: &str, request: &Value) -> Result<FetchRequest, C
     let mut headers = headers
         .iter()
         .filter(|(name, _)| {
-            !crawl4rs_core::request_signing::reserved_header(name)
+            !oxcrawl_core::request_signing::reserved_header(name)
                 && !name.eq_ignore_ascii_case("content-length")
                 && !name.eq_ignore_ascii_case("connection")
                 && !name.eq_ignore_ascii_case("host")
@@ -4501,7 +4501,7 @@ fn browser_signing_request(url: &str, request: &Value) -> Result<FetchRequest, C
     if url::Url::parse(url).is_ok_and(|url| url.scheme() == "http") {
         // The continuation replaces Chrome's headers with this public subset.
         headers.retain(|(name, value)| {
-            crawl4rs_core::request_signing::public_http_header(name, value)
+            oxcrawl_core::request_signing::public_http_header(name, value)
         });
     }
     headers.push(("connection".into(), "close".into()));

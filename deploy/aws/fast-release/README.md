@@ -23,7 +23,7 @@ tools on the runner account's PATH. The native release uses that same Rust
 version inside the Ubuntu 26.04 toolchain image.
 
 The same laptop or EC2 host can run both jobs. Create a fresh VM from the
-trusted base for each job, register its GitHub runner for `crawl4rs/core`
+trusted base for each job, register its GitHub runner for `oxcrawl/core`
 using `./config.sh --ephemeral --labels core-linux-x64` with the repository
 URL and a fresh registration token, then start `./run.sh`. Destroy the VM
 after the job. Keep writable workspaces, tool caches, and container storage
@@ -91,8 +91,8 @@ cache mount and verifies the native Edge Rust version.
 
 Keep the existing Web runtime and read-only static mount during adoption.
 Install `publish_web_assets.py` and register
-`publish-web-static-document.json` as `crawl4rs-publish-web-static`. Put the
-regional bucket name in root-owned `/etc/crawl4rs/web-static-bucket`. The host
+`publish-web-static-document.json` as `oxcrawl-publish-web-static`. Put the
+regional bucket name in root-owned `/etc/oxcrawl/web-static-bucket`. The host
 reads only `web-static/<digest>.tar.gz`. Give the build role write access to that
 prefix and the production environment role permission to invoke only this
 document on the Web host and read the command result. Set the Web repository
@@ -113,11 +113,11 @@ staging workflow for production artifacts while the activation path is being ver
 
 The controller is a foundation for service migration. The production host
 requires a root-owned state directory initialized from the verified active
-slots and root-owned per-component adapters in `/usr/local/libexec/crawl4rs/release.d`.
+slots and root-owned per-component adapters in `/usr/local/libexec/oxcrawl/release.d`.
 Copy `host_release.py`, `release_manifest.py` and `ssm_release.sh` to
-`/usr/local/libexec/crawl4rs`. The SSM command reads
+`/usr/local/libexec/oxcrawl`. The SSM command reads
 `stack-release/<digest>.json` from the bucket configured in
-`/etc/crawl4rs/stack-release-bucket`. Scope invocation to the reviewed document
+`/etc/oxcrawl/stack-release-bucket`. Scope invocation to the reviewed document
 and host. Install the recovery timer on each host before enabling activation.
 
 A manifest uses the digest of the host's current release as `base` and an

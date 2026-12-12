@@ -1,8 +1,8 @@
 //! Refresh lane ownership without replacing an in-flight queue pull.
 
-use crawl4rs_async::sync::watch;
-use crawl4rs_async::{Instant, sleep_until, timeout, timeout_at};
-use crawl4rs_control::{CLAIM_REFRESH_MS, ControlError, Frontier, FrontierPull, LIVE_REFRESH_MS};
+use oxcrawl_async::sync::watch;
+use oxcrawl_async::{Instant, sleep_until, timeout, timeout_at};
+use oxcrawl_control::{CLAIM_REFRESH_MS, ControlError, Frontier, FrontierPull, LIVE_REFRESH_MS};
 use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
@@ -124,19 +124,19 @@ impl LaneAssignments {
                 .pull_claimed(replica, &partitions, lane, limit)
                 .await
         };
-        crawl4rs_async::pin!(pull);
+        oxcrawl_async::pin!(pull);
         // Poll once before allowing shutdown to wait on this pull.
         if let Poll::Ready(batch) = futures_util::poll!(&mut pull) {
             return LanePull::Completed(batch);
         }
         loop {
-            crawl4rs_async::select! {
+            oxcrawl_async::select! {
                 biased;
                 _ = shutdown.wait_for(|stopped| *stopped) => break,
                 batch = &mut pull => return LanePull::Completed(batch),
                 _ = sleep_until(self.deadline()) => {}
             }
-            crawl4rs_async::select! {
+            oxcrawl_async::select! {
                 biased;
                 _ = shutdown.wait_for(|stopped| *stopped) => break,
                 () = self.refresh(frontier, replica, lane) => {}

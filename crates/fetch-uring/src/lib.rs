@@ -1,6 +1,6 @@
 //! Linux io_uring fetch engine.
 //!
-//! Public entry point is [`UringEngine`], which implements the core [`Fetcher`](crawl4rs_core::Fetcher)
+//! Public entry point is [`UringEngine`], which implements the core [`Fetcher`](oxcrawl_core::Fetcher)
 //! trait. Inside each shard, connections are completion-driven state machines.
 
 mod capabilities;
@@ -38,7 +38,7 @@ pub(crate) use limits::MAX_INFORMATIONAL_RESPONSES;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crawl4rs_core::{FetchRequest, Fetcher};
+    use oxcrawl_core::{FetchRequest, Fetcher};
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::thread;
@@ -80,7 +80,7 @@ mod tests {
         FetchRequest {
             url,
             timeout: Duration::from_secs(3),
-            user_agent: "crawl4rs-test".into(),
+            user_agent: "oxcrawl-test".into(),
             ..FetchRequest::default()
         }
     }
@@ -155,14 +155,14 @@ mod tests {
         server.join().unwrap();
         assert!(matches!(
             response,
-            Err(crawl4rs_core::CrawlError::Io(err))
+            Err(oxcrawl_core::CrawlError::Io(err))
                 if err.kind() == std::io::ErrorKind::UnexpectedEof
         ));
     }
 
     #[tokio::test]
     async fn transport_rechecks_policy_before_connecting() {
-        use crawl4rs_core::{CrawlError, NetworkLease, NetworkPolicy, SharedNetworkPolicy};
+        use oxcrawl_core::{CrawlError, NetworkLease, NetworkPolicy, SharedNetworkPolicy};
 
         struct Expired;
 
@@ -198,7 +198,7 @@ mod tests {
 
     #[tokio::test]
     async fn approval_expiring_in_the_origin_budget_wait_never_connects() {
-        use crawl4rs_core::{
+        use oxcrawl_core::{
             CrawlError, OriginLimiter, SharedOriginBudget, request_signing::SigningLease,
         };
         use std::sync::Arc;
@@ -361,15 +361,15 @@ mod tests {
         });
         let engine = UringEngine::spawn(1, false).unwrap();
         for (method, retry_class) in [
-            ("GET", crawl4rs_core::RetryClass::Transient),
-            ("POST", crawl4rs_core::RetryClass::Terminal),
+            ("GET", oxcrawl_core::RetryClass::Transient),
+            ("POST", oxcrawl_core::RetryClass::Terminal),
         ] {
             let mut request = req(target.clone());
             request.method = method.into();
             let error = engine.fetch(request).await.unwrap_err();
             assert_eq!(
                 error.failure_code(),
-                crawl4rs_core::FailureCode::HttpProtocol
+                oxcrawl_core::FailureCode::HttpProtocol
             );
             assert_eq!(error.retry_class(), retry_class);
         }
@@ -506,8 +506,8 @@ mod tests {
         url_prefix: &str,
     ) -> (
         UringEngine,
-        crawl4rs_core::FetchedPage,
-        crawl4rs_core::FetchedPage,
+        oxcrawl_core::FetchedPage,
+        oxcrawl_core::FetchedPage,
     ) {
         let engine = UringEngine::spawn(1, false).unwrap();
         let first = engine.fetch(req(format!("{url_prefix}/a"))).await.unwrap();
@@ -927,8 +927,8 @@ mod tests {
             .fetch(req(format!("https://127.0.0.1:{port}/")))
             .await
             .unwrap_err();
-        assert_eq!(error.failure_code(), crawl4rs_core::FailureCode::Tls);
-        assert_eq!(error.retry_class(), crawl4rs_core::RetryClass::Terminal);
+        assert_eq!(error.failure_code(), oxcrawl_core::FailureCode::Tls);
+        assert_eq!(error.retry_class(), oxcrawl_core::RetryClass::Terminal);
         serving.await.unwrap();
     }
 
@@ -988,7 +988,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "run with CRAWL4RS_STREAMS=2"]
+    #[ignore = "run with OXCRAWL_STREAMS=2"]
     async fn h2_timeout_preserves_a_live_sibling_on_the_same_socket() {
         use std::sync::Arc;
         use tokio::sync::Notify;
@@ -1134,7 +1134,7 @@ mod tests {
         let error = engine.fetch(request).await.unwrap_err();
         assert_eq!(
             error.failure_code(),
-            crawl4rs_core::FailureCode::HttpProtocol
+            oxcrawl_core::FailureCode::HttpProtocol
         );
         server.join().unwrap();
     }
@@ -1266,7 +1266,7 @@ mod tests {
     }
     #[tokio::test]
     async fn signed_fetch_reads_an_http_only_origin_without_tls() {
-        use crawl4rs_core::request_signing::*;
+        use oxcrawl_core::request_signing::*;
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
         struct Audit;
@@ -1275,7 +1275,7 @@ mod tests {
             async fn authorize(
                 &self,
                 _: RequestAuthorization,
-            ) -> Result<(), crawl4rs_core::CrawlError> {
+            ) -> Result<(), oxcrawl_core::CrawlError> {
                 Ok(())
             }
         }
@@ -1341,7 +1341,7 @@ mod tests {
 
     #[tokio::test]
     async fn signed_https_redirects_and_repeated_fetches_have_fresh_wire_identities() {
-        use crawl4rs_core::request_signing::*;
+        use oxcrawl_core::request_signing::*;
         use http_body_util::BodyExt;
         use std::sync::{Arc, Mutex};
         #[derive(Default)]
@@ -1351,7 +1351,7 @@ mod tests {
             async fn authorize(
                 &self,
                 record: RequestAuthorization,
-            ) -> Result<(), crawl4rs_core::CrawlError> {
+            ) -> Result<(), oxcrawl_core::CrawlError> {
                 self.0.lock().unwrap().push(record);
                 Ok(())
             }
@@ -1372,7 +1372,7 @@ mod tests {
             fn public_key(&self) -> &[u8] {
                 self.key.public_key()
             }
-            async fn sign(&self, bytes: Vec<u8>) -> Result<Vec<u8>, crawl4rs_core::CrawlError> {
+            async fn sign(&self, bytes: Vec<u8>) -> Result<Vec<u8>, oxcrawl_core::CrawlError> {
                 self.engine.fetch(req(self.probe.clone())).await?;
                 self.key.sign(bytes).await
             }
@@ -1513,7 +1513,7 @@ mod tests {
 #[cfg(test)]
 mod contract_tests {
     use super::*;
-    use crawl4rs_core::{FetchRequest, Fetcher};
+    use oxcrawl_core::{FetchRequest, Fetcher};
     use std::sync::Arc;
     use std::time::Duration;
 

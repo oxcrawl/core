@@ -16,7 +16,7 @@ Client --> Gateway / Admit x N --> TiKV frontier --> HTTP fetch x N
 
 ## Three stateless services
 
-All services must use the same `OXCRAWL_TIKV_PD`, `OXCRAWL_S3_BUCKET`, `OXCRAWL_S3_REGION`, and `OXCRAWL_PARTITIONS`. Run PD and TiKV outside worker tasks. Never share task state by mounting a SQLite directory across tasks. The `CRAWL4RS_*` variables exist for rolling-upgrade compatibility.
+All services must use the same `OXCRAWL_TIKV_PD`, `OXCRAWL_S3_BUCKET`, `OXCRAWL_S3_REGION`, and `OXCRAWL_PARTITIONS`. Run PD and TiKV outside worker tasks. Never share task state by mounting a SQLite directory across tasks. The `OXCRAWL_*` variables exist for rolling-upgrade compatibility.
 
 | Service | Required environment | Scaling signals | Details |
 | --- | --- | --- | --- |

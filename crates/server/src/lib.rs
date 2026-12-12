@@ -1,5 +1,5 @@
-//! Crawl worker. `CRAWL4RS_ROLE=admit` only writes the frontier. `CRAWL4RS_ROLE=fetch`
-//! claims partitions and runs pages. The public HTTP entry is crawl4rs-gateway.
+//! Crawl worker. `OXCRAWL_ROLE=admit` only writes the frontier. `OXCRAWL_ROLE=fetch`
+//! claims partitions and runs pages. The public HTTP entry is oxcrawl-gateway.
 //! A finished page is reported through [`PageObserver`]; quotas stay on that gateway.
 
 #![deny(unnameable_types)]
@@ -29,8 +29,8 @@ pub use service::{
 mod tests {
     use super::*;
     use async_trait::async_trait;
-    use crawl4rs::Crawler;
-    use crawl4rs_core::*;
+    use oxcrawl::Crawler;
+    use oxcrawl_core::*;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -88,7 +88,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires disposable loopback TiKV; OXCRAWL_TEST_TIKV_PD"]
     async fn batch_503_retry_publishes_one_terminal_result() {
-        use crawl4rs_control::JobStore;
+        use oxcrawl_control::JobStore;
         use std::time::{Duration, Instant};
 
         struct RetrySite {
@@ -132,7 +132,7 @@ mod tests {
 
         let pd = std::env::var("OXCRAWL_TEST_TIKV_PD").expect("isolated fixture PD");
         assert!(pd.starts_with("127.0.0.1:"));
-        let store = Arc::new(crawl4rs_control::TikvStore::connect(&pd).await.unwrap());
+        let store = Arc::new(oxcrawl_control::TikvStore::connect(&pd).await.unwrap());
         let rate = 1000;
         store.validate_origin_budget(rate).await.unwrap();
         for (index, (responses, retry_after, timeout, status, hits, skip_reason)) in [
@@ -182,7 +182,7 @@ mod tests {
             let service = Arc::new(CrawlService::new(
                 Arc::new(Crawler::from_pipeline(pipeline)),
                 store.clone(),
-                Arc::new(crawl4rs_control::DirBlob::open(dir.path().join("objects")).unwrap()),
+                Arc::new(oxcrawl_control::DirBlob::open(dir.path().join("objects")).unwrap()),
                 store.clone(),
                 WorkerRole::All,
                 None,
@@ -224,7 +224,7 @@ mod tests {
                 .with_span_events(tracing_subscriber::fmt::format::FmtSpan::NONE)
                 .with_writer(move || writer.clone())
                 .finish();
-            let partitions = [crawl4rs_control::partition_of(&host)];
+            let partitions = [oxcrawl_control::partition_of(&host)];
             assert!(
                 service
                     .drain_once(&partitions, "http")
@@ -294,14 +294,14 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let site = Arc::new(LinkedSite::default());
             let frontier = if operation == "scrape" {
-                crawl4rs_control::MemoryFrontier::new()
+                oxcrawl_control::MemoryFrontier::new()
             } else {
-                crawl4rs_control::MemoryFrontier::cluster()
+                oxcrawl_control::MemoryFrontier::cluster()
             };
             let service = Arc::new(CrawlService::new(
                 Arc::new(Crawler::from_pipeline(pipeline_over(site.clone()))),
-                Arc::new(crawl4rs_control::PostgresJobs::test_fixture().await),
-                Arc::new(crawl4rs_control::DirBlob::open(dir.path().join("objects")).unwrap()),
+                Arc::new(oxcrawl_control::PostgresJobs::test_fixture().await),
+                Arc::new(oxcrawl_control::DirBlob::open(dir.path().join("objects")).unwrap()),
                 Arc::new(frontier),
                 WorkerRole::All,
                 None,
@@ -472,9 +472,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let service = Arc::new(CrawlService::new(
             Arc::new(Crawler::from_pipeline(pipeline())),
-            Arc::new(crawl4rs_control::PostgresJobs::test_fixture().await),
-            Arc::new(crawl4rs_control::DirBlob::open(dir.path().join("objects")).unwrap()),
-            Arc::new(crawl4rs_control::MemoryFrontier::cluster()),
+            Arc::new(oxcrawl_control::PostgresJobs::test_fixture().await),
+            Arc::new(oxcrawl_control::DirBlob::open(dir.path().join("objects")).unwrap()),
+            Arc::new(oxcrawl_control::MemoryFrontier::cluster()),
             WorkerRole::All,
             None,
         ));
@@ -488,7 +488,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let client =
-            crawl4rs_wire::WorkerClient::new(format!("http://{addr}"), Some("test-token".into()));
+            oxcrawl_wire::WorkerClient::new(format!("http://{addr}"), Some("test-token".into()));
         let server = tokio::spawn(async move { axum::serve(listener, worker_router(state)).await });
         // The internal crawl route enforces its own cardinality, independently
         // of public gateway validation and the typed client's single URL.
@@ -514,7 +514,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let crawl4rs_wire::AdmitOutcome::Created { crawl_id } = created else {
+        let oxcrawl_wire::AdmitOutcome::Created { crawl_id } = created else {
             panic!("new job expected")
         };
         let header = service.header(&crawl_id).await.unwrap().unwrap();
@@ -554,7 +554,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let crawl4rs_wire::AdmitOutcome::Created { crawl_id: batch_id } = created else {
+        let oxcrawl_wire::AdmitOutcome::Created { crawl_id: batch_id } = created else {
             panic!("new job expected")
         };
         let header = service.header(&batch_id).await.unwrap().unwrap();
@@ -650,8 +650,8 @@ mod tests {
             browser: fetch,
             cache: Arc::new(NullCache),
             robots: Arc::new(AllowAllRobots),
-            process: Arc::new(crawl4rs_html::HtmlProcessor),
-            extract: Arc::new(crawl4rs_extract::StrategyExtractor::new(Arc::new(
+            process: Arc::new(oxcrawl_html::HtmlProcessor),
+            extract: Arc::new(oxcrawl_extract::StrategyExtractor::new(Arc::new(
                 DisabledLlm,
             ))),
             limiter: Arc::new(NoLimit),
@@ -662,16 +662,17 @@ mod tests {
             proxy_cursor: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             local_browser: true,
             host_pace: HostPace::new(),
+            unpaced: false,
         }
     }
 
     #[tokio::test]
     async fn sharded_frontier_finishes_and_reports_each_page() {
         let hits = Arc::new(Hits(AtomicU64::new(0)));
-        let frontier = Arc::new(crawl4rs_control::MemoryFrontier::cluster());
+        let frontier = Arc::new(oxcrawl_control::MemoryFrontier::cluster());
         let dir = tempfile::tempdir().unwrap().keep();
-        let jobs = crawl4rs_control::PostgresJobs::test_fixture().await;
-        let blobs = crawl4rs_control::DirBlob::open(dir.join("objects")).unwrap();
+        let jobs = oxcrawl_control::PostgresJobs::test_fixture().await;
+        let blobs = oxcrawl_control::DirBlob::open(dir.join("objects")).unwrap();
         let mut service = CrawlService::new(
             Arc::new(Crawler::from_pipeline(pipeline())),
             Arc::new(jobs),
@@ -753,10 +754,10 @@ mod tests {
 
     #[tokio::test]
     async fn one_page_waits_until_a_fetch_replica_drains_it() {
-        let frontier = Arc::new(crawl4rs_control::MemoryFrontier::cluster());
+        let frontier = Arc::new(oxcrawl_control::MemoryFrontier::cluster());
         let dir = tempfile::tempdir().unwrap().keep();
-        let jobs = crawl4rs_control::PostgresJobs::test_fixture().await;
-        let blobs = crawl4rs_control::DirBlob::open(dir.join("objects")).unwrap();
+        let jobs = oxcrawl_control::PostgresJobs::test_fixture().await;
+        let blobs = oxcrawl_control::DirBlob::open(dir.join("objects")).unwrap();
         let service = Arc::new(CrawlService::new(
             Arc::new(Crawler::from_pipeline(pipeline())),
             Arc::new(jobs),
@@ -819,11 +820,11 @@ mod tests {
             release: tokio::sync::Notify::new(),
         });
         let dir = tempfile::tempdir().unwrap();
-        let frontier = Arc::new(crawl4rs_control::MemoryFrontier::cluster());
+        let frontier = Arc::new(oxcrawl_control::MemoryFrontier::cluster());
         let service = Arc::new(CrawlService::new(
             Arc::new(Crawler::from_pipeline(pipeline_over(site.clone()))),
-            Arc::new(crawl4rs_control::PostgresJobs::test_fixture().await),
-            Arc::new(crawl4rs_control::DirBlob::open(dir.path().join("objects")).unwrap()),
+            Arc::new(oxcrawl_control::PostgresJobs::test_fixture().await),
+            Arc::new(oxcrawl_control::DirBlob::open(dir.path().join("objects")).unwrap()),
             frontier.clone(),
             WorkerRole::Http,
             None,
@@ -888,8 +889,8 @@ mod tests {
     #[tokio::test]
     async fn a_slow_origin_does_not_hold_back_other_origins() {
         let dir = tempfile::tempdir().unwrap();
-        let jobs = Arc::new(crawl4rs_control::PostgresJobs::test_fixture().await);
-        let blobs = Arc::new(crawl4rs_control::DirBlob::open(dir.path().join("objects")).unwrap());
+        let jobs = Arc::new(oxcrawl_control::PostgresJobs::test_fixture().await);
+        let blobs = Arc::new(oxcrawl_control::DirBlob::open(dir.path().join("objects")).unwrap());
         let fetch = Arc::new(SlowOnePage {
             slow: std::time::Duration::from_secs(8),
         });
@@ -901,7 +902,7 @@ mod tests {
             ))),
             jobs,
             blobs,
-            Arc::new(crawl4rs_control::MemoryFrontier::cluster()),
+            Arc::new(oxcrawl_control::MemoryFrontier::cluster()),
             WorkerRole::Http,
             None,
         ));
@@ -983,10 +984,10 @@ mod tests {
 
     #[tokio::test]
     async fn http_worker_does_not_handoff_a_challenge_to_the_browser_lane() {
-        let frontier = Arc::new(crawl4rs_control::MemoryFrontier::cluster());
+        let frontier = Arc::new(oxcrawl_control::MemoryFrontier::cluster());
         let dir = tempfile::tempdir().unwrap();
-        let jobs = Arc::new(crawl4rs_control::PostgresJobs::test_fixture().await);
-        let blobs = Arc::new(crawl4rs_control::DirBlob::open(dir.path().join("objects")).unwrap());
+        let jobs = Arc::new(oxcrawl_control::PostgresJobs::test_fixture().await);
+        let blobs = Arc::new(oxcrawl_control::DirBlob::open(dir.path().join("objects")).unwrap());
         let challenge = Arc::new(FixedFetch {
             body: b"<html><body>Pardon Our Interruption</body></html>",
         });
@@ -1038,13 +1039,13 @@ mod tests {
     #[tokio::test]
     async fn crawl_keeps_webhook_url_and_finishes_without_worker_delivery() {
         let dir = tempfile::tempdir().unwrap();
-        let jobs = crawl4rs_control::PostgresJobs::test_fixture().await;
-        let blobs = crawl4rs_control::DirBlob::open(dir.path().join("objects")).unwrap();
+        let jobs = oxcrawl_control::PostgresJobs::test_fixture().await;
+        let blobs = oxcrawl_control::DirBlob::open(dir.path().join("objects")).unwrap();
         let service = Arc::new(CrawlService::new(
             Arc::new(Crawler::from_pipeline(pipeline())),
             Arc::new(jobs),
             Arc::new(blobs),
-            Arc::new(crawl4rs_control::MemoryFrontier::new()),
+            Arc::new(oxcrawl_control::MemoryFrontier::new()),
             WorkerRole::All,
             None,
         ));
@@ -1093,7 +1094,7 @@ mod tests {
     async fn provisional_preview_precedes_durable_page_and_is_opt_in() {
         let (service, _, _, id, item) = one_item(
             Arc::new(EchoFetch),
-            Arc::new(crawl4rs_control::MemoryFrontier::cluster()),
+            Arc::new(oxcrawl_control::MemoryFrontier::cluster()),
         )
         .await;
         let header = service.header(&id).await.unwrap().unwrap();
@@ -1169,7 +1170,7 @@ mod tests {
         }
         impl PageProcessor for Processor {
             fn process(&self, page: &FetchedPage, cfg: &CrawlerRunConfig) -> ProcessedPage {
-                let result = crawl4rs_html::HtmlProcessor.process(page, cfg);
+                let result = oxcrawl_html::HtmlProcessor.process(page, cfg);
                 self.parsed.notify_one();
                 result
             }
@@ -1187,9 +1188,9 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let service = Arc::new(CrawlService::new(
                 Arc::new(Crawler::from_pipeline(pipeline)),
-                Arc::new(crawl4rs_control::PostgresJobs::test_fixture().await),
-                Arc::new(crawl4rs_control::DirBlob::open(dir.path().join("objects")).unwrap()),
-                Arc::new(crawl4rs_control::MemoryFrontier::cluster()),
+                Arc::new(oxcrawl_control::PostgresJobs::test_fixture().await),
+                Arc::new(oxcrawl_control::DirBlob::open(dir.path().join("objects")).unwrap()),
+                Arc::new(oxcrawl_control::MemoryFrontier::cluster()),
                 WorkerRole::Http,
                 None,
             ));
@@ -1279,7 +1280,7 @@ mod tests {
     /// Counts lease renewals and acknowledgements on the wrapped frontier.
     #[derive(Default)]
     struct CountingFrontier {
-        inner: crawl4rs_control::MemoryFrontier,
+        inner: oxcrawl_control::MemoryFrontier,
         renewals: AtomicU64,
         acks: AtomicU64,
         acked: tokio::sync::Notify,
@@ -1310,11 +1311,11 @@ mod tests {
     }
 
     #[async_trait]
-    impl crawl4rs_control::Frontier for CountingFrontier {
+    impl oxcrawl_control::Frontier for CountingFrontier {
         async fn enqueue(
             &self,
-            item: crawl4rs_control::FrontierItem,
-        ) -> Result<(), crawl4rs_control::ControlError> {
+            item: oxcrawl_control::FrontierItem,
+        ) -> Result<(), oxcrawl_control::ControlError> {
             self.inner.enqueue(item).await
         }
         async fn pull(
@@ -1322,7 +1323,7 @@ mod tests {
             partitions: &[u32],
             lane: &str,
             limit: usize,
-        ) -> Result<Vec<crawl4rs_control::FrontierItem>, crawl4rs_control::ControlError> {
+        ) -> Result<Vec<oxcrawl_control::FrontierItem>, oxcrawl_control::ControlError> {
             let pull = self.pulls.fetch_add(1, Ordering::Relaxed);
             self.pulled.notify_one();
             let stall = self.stalled_pull.as_deref().filter(|_| pull == 0);
@@ -1335,7 +1336,7 @@ mod tests {
             }
             batch
         }
-        async fn ack(&self, id: &str) -> Result<(), crawl4rs_control::ControlError> {
+        async fn ack(&self, id: &str) -> Result<(), oxcrawl_control::ControlError> {
             self.inner.ack(id).await?;
             self.acks.fetch_add(1, Ordering::Relaxed);
             self.acked.notify_one();
@@ -1343,8 +1344,8 @@ mod tests {
         }
         async fn renew(
             &self,
-            _item: &crawl4rs_control::FrontierItem,
-        ) -> Result<(), crawl4rs_control::ControlError> {
+            _item: &oxcrawl_control::FrontierItem,
+        ) -> Result<(), oxcrawl_control::ControlError> {
             self.renewals.fetch_add(1, Ordering::Relaxed);
             if let Some(started) = &self.stalled_renewal {
                 started.notify_one();
@@ -1356,7 +1357,7 @@ mod tests {
             &self,
             replica: &str,
             lane: &str,
-        ) -> Result<(), crawl4rs_control::ControlError> {
+        ) -> Result<(), oxcrawl_control::ControlError> {
             self.heartbeats.fetch_add(1, Ordering::Relaxed);
             self.assignment_changed.notify_one();
             self.inner.heartbeat(replica, lane).await
@@ -1365,28 +1366,28 @@ mod tests {
             &self,
             replica: &str,
             lane: &str,
-        ) -> Result<Vec<u32>, crawl4rs_control::ControlError> {
+        ) -> Result<Vec<u32>, oxcrawl_control::ControlError> {
             self.claims.fetch_add(1, Ordering::Relaxed);
             self.assignment_changed.notify_one();
             if self.fail_claim.load(Ordering::Relaxed) {
                 self.claim_rejected.notify_one();
-                return Err(crawl4rs_control::ControlError::msg(
+                return Err(oxcrawl_control::ControlError::msg(
                     "injected claim failure",
                 ));
             }
             self.inner.claim(replica, lane).await
         }
-        async fn signal_work(&self, lane: &str) -> Result<(), crawl4rs_control::ControlError> {
+        async fn signal_work(&self, lane: &str) -> Result<(), oxcrawl_control::ControlError> {
             self.inner.signal_work(lane).await
         }
         async fn leave_lane(
             &self,
             replica: &str,
             lane: &str,
-        ) -> Result<(), crawl4rs_control::ControlError> {
+        ) -> Result<(), oxcrawl_control::ControlError> {
             self.inner.leave_lane(replica, lane).await
         }
-        async fn wake_epoch(&self, lane: &str) -> Result<u64, crawl4rs_control::ControlError> {
+        async fn wake_epoch(&self, lane: &str) -> Result<u64, oxcrawl_control::ControlError> {
             if self
                 .stalled_epoch_reads
                 .try_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| {
@@ -1407,18 +1408,18 @@ mod tests {
     /// One admitted single-page crawl and the item its frontier holds.
     async fn one_item(
         fetch: Arc<dyn Fetcher>,
-        frontier: Arc<dyn crawl4rs_control::Frontier>,
+        frontier: Arc<dyn oxcrawl_control::Frontier>,
     ) -> (
         Arc<CrawlService>,
         Arc<Hits>,
-        Arc<crawl4rs_control::PostgresJobs>,
+        Arc<oxcrawl_control::PostgresJobs>,
         String,
-        crawl4rs_control::FrontierItem,
+        oxcrawl_control::FrontierItem,
     ) {
         let hits = Arc::new(Hits(AtomicU64::new(0)));
         let dir = tempfile::tempdir().unwrap().keep();
-        let jobs = Arc::new(crawl4rs_control::PostgresJobs::test_fixture().await);
-        let blobs = crawl4rs_control::DirBlob::open(dir.join("objects")).unwrap();
+        let jobs = Arc::new(oxcrawl_control::PostgresJobs::test_fixture().await);
+        let blobs = oxcrawl_control::DirBlob::open(dir.join("objects")).unwrap();
         let mut service = CrawlService::new(
             Arc::new(Crawler::from_pipeline(pipeline_over(fetch))),
             jobs.clone(),
@@ -1457,7 +1458,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_item_run_by_two_replicas_leaves_one_page_one_event_one_usage() {
-        let frontier = Arc::new(crawl4rs_control::MemoryFrontier::cluster());
+        let frontier = Arc::new(oxcrawl_control::MemoryFrontier::cluster());
         let slow = Arc::new(SlowFetch(std::time::Duration::from_millis(150)));
         let (service, hits, _, crawl_id, item) = one_item(slow, frontier).await;
         // The first replica outlived its lease, so a second one runs the same item at once.
@@ -1481,9 +1482,9 @@ mod tests {
 
     #[tokio::test]
     async fn an_item_redelivered_past_the_cap_fails_its_page_and_is_dropped() {
-        let frontier = Arc::new(crawl4rs_control::MemoryFrontier::cluster());
+        let frontier = Arc::new(oxcrawl_control::MemoryFrontier::cluster());
         let (service, _, _, crawl_id, mut item) = one_item(Arc::new(EchoFetch), frontier).await;
-        item.redelivered = crawl4rs_control::MAX_REDELIVERIES + 1;
+        item.redelivered = oxcrawl_control::MAX_REDELIVERIES + 1;
         assert_eq!(
             service.run_watched(&item, FAR, FAR).await,
             Ok(service::DeliveryAck::Required)
@@ -1514,12 +1515,12 @@ mod tests {
     #[tokio::test]
     async fn exhausted_delivery_acks_only_after_terminal_writes_recover() {
         let frontier = Arc::new(CountingFrontier {
-            inner: crawl4rs_control::MemoryFrontier::cluster(),
+            inner: oxcrawl_control::MemoryFrontier::cluster(),
             ..Default::default()
         });
         let (service, hits, jobs, crawl_id, mut item) =
             one_item(Arc::new(EchoFetch), frontier.clone()).await;
-        item.redelivered = crawl4rs_control::MAX_REDELIVERIES + 1;
+        item.redelivered = oxcrawl_control::MAX_REDELIVERIES + 1;
 
         // Re-enqueue the same item to simulate a lease expiry and redelivery.
         for (table, expected_pages) in [("pages", 0), ("finished", 1)] {
@@ -1568,7 +1569,7 @@ mod tests {
 
     #[tokio::test]
     async fn cancelling_stops_a_page_that_is_still_fetching() {
-        let frontier = Arc::new(crawl4rs_control::MemoryFrontier::cluster());
+        let frontier = Arc::new(oxcrawl_control::MemoryFrontier::cluster());
         let stuck = Arc::new(SlowFetch(std::time::Duration::from_secs(60)));
         let (service, _, _, crawl_id, item) = one_item(stuck, frontier).await;
         let canceller = Arc::clone(&service);
@@ -1590,7 +1591,7 @@ mod tests {
     #[tokio::test]
     async fn a_long_page_keeps_renewing_its_lease() {
         let frontier = Arc::new(CountingFrontier {
-            inner: crawl4rs_control::MemoryFrontier::cluster(),
+            inner: oxcrawl_control::MemoryFrontier::cluster(),
             ..Default::default()
         });
         let slow = Arc::new(SlowFetch(std::time::Duration::from_millis(400)));
@@ -1618,7 +1619,7 @@ mod tests {
 
         let renewal_started = Arc::new(tokio::sync::Notify::new());
         let frontier = Arc::new(CountingFrontier {
-            inner: crawl4rs_control::MemoryFrontier::cluster(),
+            inner: oxcrawl_control::MemoryFrontier::cluster(),
             stalled_renewal: Some(renewal_started.clone()),
             ..Default::default()
         });
@@ -1637,9 +1638,9 @@ mod tests {
     }
 
     async fn http_worker_for_frontier(
-        frontier: Arc<dyn crawl4rs_control::Frontier>,
+        frontier: Arc<dyn oxcrawl_control::Frontier>,
     ) -> Arc<CrawlService> {
-        let jobs = crawl4rs_control::PostgresJobs::test_fixture().await;
+        let jobs = oxcrawl_control::PostgresJobs::test_fixture().await;
         Arc::new(CrawlService::new(
             Arc::new(Crawler::from_pipeline(pipeline())),
             Arc::new(jobs),
@@ -1652,11 +1653,11 @@ mod tests {
 
     #[tokio::test]
     async fn stalled_epoch_reads_allow_pulls_and_shutdown() {
-        use crawl4rs_control::Frontier;
+        use oxcrawl_control::Frontier;
         use std::time::Duration;
 
         let frontier = Arc::new(CountingFrontier {
-            inner: crawl4rs_control::MemoryFrontier::cluster(),
+            inner: oxcrawl_control::MemoryFrontier::cluster(),
             stalled_epoch_reads: AtomicU64::new(2),
             ..Default::default()
         });
@@ -1690,17 +1691,17 @@ mod tests {
             .unwrap();
         assert_eq!(
             frontier.claim("replacement", "http").await.unwrap().len(),
-            crawl4rs_control::partitions() as usize
+            oxcrawl_control::partitions() as usize
         );
     }
 
     #[tokio::test]
     async fn failed_claim_stops_pulling_until_a_bounded_retry_succeeds() {
-        use crawl4rs_control::{CLAIM_REFRESH_MS, Frontier};
+        use oxcrawl_control::{CLAIM_REFRESH_MS, Frontier};
         use std::time::Duration;
 
         let frontier = Arc::new(CountingFrontier {
-            inner: crawl4rs_control::MemoryFrontier::cluster(),
+            inner: oxcrawl_control::MemoryFrontier::cluster(),
             ..Default::default()
         });
         let service = http_worker_for_frontier(frontier.clone()).await;
@@ -1741,13 +1742,13 @@ mod tests {
 
     #[tokio::test]
     async fn pending_pull_keeps_heartbeat_and_claim_refresh_running() {
-        use crawl4rs_control::{CLAIM_REFRESH_MS, Frontier, FrontierItem};
+        use oxcrawl_control::{CLAIM_REFRESH_MS, Frontier, FrontierItem};
         use std::time::Duration;
 
         let started = Arc::new(tokio::sync::Notify::new());
         let resume = Arc::new(tokio::sync::Notify::new());
         let frontier = Arc::new(CountingFrontier {
-            inner: crawl4rs_control::MemoryFrontier::cluster(),
+            inner: oxcrawl_control::MemoryFrontier::cluster(),
             stalled_pull: Some(started.clone()),
             resume_pull: Some(resume.clone()),
             ..Default::default()
@@ -1806,13 +1807,13 @@ mod tests {
 
     #[tokio::test]
     async fn shutdown_collects_an_in_flight_pull_before_releasing_claims() {
-        use crawl4rs_control::{Frontier, FrontierItem};
+        use oxcrawl_control::{Frontier, FrontierItem};
         use std::time::Duration;
 
         let committed = Arc::new(tokio::sync::Notify::new());
         let resume = Arc::new(tokio::sync::Notify::new());
         let frontier = Arc::new(CountingFrontier {
-            inner: crawl4rs_control::MemoryFrontier::cluster(),
+            inner: oxcrawl_control::MemoryFrontier::cluster(),
             stalled_pull: Some(committed.clone()),
             resume_pull: Some(resume.clone()),
             stall_after_pull: true,
@@ -1856,7 +1857,7 @@ mod tests {
         assert_eq!(frontier.pulls.load(Ordering::Relaxed), 1);
         assert_eq!(
             frontier.claim("replacement", "http").await.unwrap().len(),
-            crawl4rs_control::partitions() as usize,
+            oxcrawl_control::partitions() as usize,
         );
     }
 
@@ -1867,7 +1868,7 @@ mod tests {
         let started = Arc::new(tokio::sync::Notify::new());
         let resume = Arc::new(tokio::sync::Notify::new());
         let frontier = Arc::new(CountingFrontier {
-            inner: crawl4rs_control::MemoryFrontier::cluster(),
+            inner: oxcrawl_control::MemoryFrontier::cluster(),
             stalled_pull: Some(started.clone()),
             resume_pull: Some(resume.clone()),
             stall_after_pull: true,
@@ -1896,11 +1897,11 @@ mod tests {
 
     #[tokio::test]
     async fn shutdown_releases_claims_while_a_pull_is_pending() {
-        use crawl4rs_control::Frontier;
+        use oxcrawl_control::Frontier;
 
         let pull_started = Arc::new(tokio::sync::Notify::new());
         let frontier = Arc::new(CountingFrontier {
-            inner: crawl4rs_control::MemoryFrontier::cluster(),
+            inner: oxcrawl_control::MemoryFrontier::cluster(),
             stalled_pull: Some(pull_started.clone()),
             ..Default::default()
         });
@@ -1928,20 +1929,20 @@ mod tests {
         assert!(frontier.wake_epoch("http").await.unwrap() > epoch);
         assert_eq!(
             frontier.claim("replacement", "http").await.unwrap().len(),
-            crawl4rs_control::partitions() as usize,
+            oxcrawl_control::partitions() as usize,
         );
     }
 
     #[tokio::test]
     async fn a_restart_fails_the_crawls_it_cannot_resume() {
         let dir = tempfile::tempdir().unwrap().keep();
-        let jobs = crawl4rs_control::PostgresJobs::test_fixture().await;
-        let blobs = crawl4rs_control::DirBlob::open(dir.join("objects")).unwrap();
+        let jobs = oxcrawl_control::PostgresJobs::test_fixture().await;
+        let blobs = oxcrawl_control::DirBlob::open(dir.join("objects")).unwrap();
         let service = Arc::new(CrawlService::new(
             Arc::new(Crawler::from_pipeline(pipeline())),
             Arc::new(jobs),
             Arc::new(blobs),
-            Arc::new(crawl4rs_control::MemoryFrontier::new()),
+            Arc::new(oxcrawl_control::MemoryFrontier::new()),
             WorkerRole::All,
             None,
         ));
@@ -1949,7 +1950,7 @@ mod tests {
         let id = "left-running".to_string();
         service
             .jobs
-            .insert(&crawl4rs_control::CrawlHeader {
+            .insert(&oxcrawl_control::CrawlHeader {
                 id: id.clone(),
                 tenant: "acme".into(),
                 status: "running".into(),
@@ -1970,28 +1971,28 @@ mod tests {
     async fn artifact_delivery_failure_is_not_reported_as_a_successful_page() {
         struct Unavailable;
         #[async_trait]
-        impl crawl4rs_control::BlobStore for Unavailable {
-            async fn put(&self, _: &str, _: &[u8]) -> Result<(), crawl4rs_control::ControlError> {
-                Err(crawl4rs_control::ControlError::msg(
+        impl oxcrawl_control::BlobStore for Unavailable {
+            async fn put(&self, _: &str, _: &[u8]) -> Result<(), oxcrawl_control::ControlError> {
+                Err(oxcrawl_control::ControlError::msg(
                     "object store unavailable",
                 ))
             }
             async fn get(
                 &self,
                 _: &str,
-            ) -> Result<Option<Vec<u8>>, crawl4rs_control::ControlError> {
+            ) -> Result<Option<Vec<u8>>, oxcrawl_control::ControlError> {
                 Ok(None)
             }
-            async fn delete(&self, _: &str) -> Result<(), crawl4rs_control::ControlError> {
+            async fn delete(&self, _: &str) -> Result<(), oxcrawl_control::ControlError> {
                 Ok(())
             }
         }
-        let jobs = crawl4rs_control::PostgresJobs::test_fixture().await;
+        let jobs = oxcrawl_control::PostgresJobs::test_fixture().await;
         let service = CrawlService::new(
             Arc::new(Crawler::from_pipeline(pipeline())),
             Arc::new(jobs),
             Arc::new(Unavailable),
-            Arc::new(crawl4rs_control::MemoryFrontier::new()),
+            Arc::new(oxcrawl_control::MemoryFrontier::new()),
             WorkerRole::All,
             None,
         );
@@ -2004,7 +2005,7 @@ mod tests {
             .await;
         let error = result.unwrap_err();
         assert!(error.message.contains("delivery failed"));
-        assert_eq!(error.code, crawl4rs_core::FailureCode::ArtifactWrite);
+        assert_eq!(error.code, oxcrawl_core::FailureCode::ArtifactWrite);
         assert!(error.crawl_id.is_some());
     }
 }

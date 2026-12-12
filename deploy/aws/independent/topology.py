@@ -39,7 +39,7 @@ def render(task, instance_id, images=None):
     rendered = {}
     for group, members in GROUPS.items():
         target = {k: deepcopy(v) for k, v in task.items() if k in REGISTER_FIELDS}
-        target['family'] = 'crawl4rs-' + group
+        target['family'] = 'oxcrawl-' + group
         target['containerDefinitions'] = [deepcopy(c) for c in containers if c['name'] in members]
         used_volumes = set()
         for c in target['containerDefinitions']:

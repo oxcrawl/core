@@ -4,10 +4,10 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crawl4rs_async::Instant as TokioInstant;
-use crawl4rs_async::sync::{Semaphore, oneshot};
-use crawl4rs_control::partition_of;
-use crawl4rs_core::{
+use oxcrawl_async::Instant as TokioInstant;
+use oxcrawl_async::sync::{Semaphore, oneshot};
+use oxcrawl_control::partition_of;
+use oxcrawl_core::{
     Fetcher, PageDocument, host_of_url, parse_canonical_http_url, screen_public_url_diagnosed,
 };
 use serde_json::json;
@@ -48,9 +48,9 @@ impl TrialPeers {
             return 0;
         };
         let budget = Duration::from_millis(40);
-        let deadline = crawl4rs_async::Instant::now() + budget;
+        let deadline = oxcrawl_async::Instant::now() + budget;
         let requests = self.addresses.iter().map(|address| async move {
-            let mut request = crawl4rs_core::FetchRequest {
+            let mut request = oxcrawl_core::FetchRequest {
                 url: format!("http://{address}{path}"),
                 body: body.to_vec(),
                 method: "POST".into(),
@@ -68,10 +68,10 @@ impl TrialPeers {
             let first = self.transport.fetch(request.clone()).await;
             if first
                 .as_ref()
-                .is_err_and(|error| error.retry_class() == crawl4rs_core::RetryClass::Transient)
+                .is_err_and(|error| error.retry_class() == oxcrawl_core::RetryClass::Transient)
             {
                 request.timeout =
-                    deadline.saturating_duration_since(crawl4rs_async::Instant::now());
+                    deadline.saturating_duration_since(oxcrawl_async::Instant::now());
                 if !request.timeout.is_zero() {
                     tracing::info!("retrying provisional relay after transient transport failure");
                     return self.transport.fetch(request).await;
@@ -80,7 +80,7 @@ impl TrialPeers {
             first
         });
         let Ok(responses) =
-            crawl4rs_async::timeout_at(deadline, futures_util::future::join_all(requests)).await
+            oxcrawl_async::timeout_at(deadline, futures_util::future::join_all(requests)).await
         else {
             tracing::info!(outcome = "timeout", "trial peer notification");
             return 0;
@@ -103,7 +103,7 @@ impl TrialPeers {
         accepted
     }
 
-    pub(super) async fn notify(&self, crawl_id: &str, item: &crawl4rs_control::FrontierItem) {
+    pub(super) async fn notify(&self, crawl_id: &str, item: &oxcrawl_control::FrontierItem) {
         let started = Instant::now();
         let path = format!(
             "/internal/trial-wake?lane={}&partition={}",
@@ -370,18 +370,18 @@ impl CrawlService {
         {
             return false;
         }
-        let Ok(origin) = crawl4rs_core::origin(&url) else {
+        let Ok(origin) = oxcrawl_core::origin(&url) else {
             return false;
         };
         let crawler = self.crawler.clone();
-        crawl4rs_async::spawn_detached(async move {
+        oxcrawl_async::spawn_detached(async move {
             let _permit = permit;
             let started = Instant::now();
             let probe = async {
                 let pipeline = crawler.pipeline();
                 screen_public_url_diagnosed(&url).await?;
                 if pipeline.site_policies.iter().any(|site| {
-                    site.prohibited && crawl4rs_core::prefix_matches(&site.url_prefix, &url)
+                    site.prohibited && oxcrawl_core::prefix_matches(&site.url_prefix, &url)
                 }) {
                     return Ok(false);
                 }
@@ -391,9 +391,9 @@ impl CrawlService {
                     .await
             };
             let completed = matches!(
-                crawl4rs_async::timeout(
+                oxcrawl_async::timeout(
                     Duration::from_secs(12),
-                    crawl4rs_core::with_page_probe(Some((origin, probe_id.to_string())), probe)
+                    oxcrawl_core::with_page_probe(Some((origin, probe_id.to_string())), probe)
                 )
                 .await,
                 Ok(Ok(_))
@@ -441,7 +441,7 @@ impl CrawlService {
             return false;
         }
         if let Some((lane, partition)) = target
-            && partition < crawl4rs_control::partitions()
+            && partition < oxcrawl_control::partitions()
             && let Some(lane) = self
                 .role
                 .lanes()
@@ -483,7 +483,7 @@ mod tests {
         let results = Arc::new(TrialResults::default());
         let expired = results.reserve("crawl").unwrap();
         // Reservations use wall-clock Instant; wait out the TTL on the island timer.
-        crawl4rs_async::sleep(RESERVATION_TTL + Duration::from_millis(20)).await;
+        oxcrawl_async::sleep(RESERVATION_TTL + Duration::from_millis(20)).await;
         let replacement = results.reserve("crawl").unwrap();
 
         drop(expired);

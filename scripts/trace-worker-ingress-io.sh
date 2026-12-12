@@ -5,7 +5,7 @@ command -v strace >/dev/null
 trace_dir=$(mktemp -d)
 trap 'rm -rf "$trace_dir"' EXIT
 if [[ $# == 0 ]]; then
-  cargo build --locked -p crawl4rs-cli
+  cargo build --locked -p oxcrawl-cli
   set -- "${CARGO_TARGET_DIR:-target}/debug/oxcrawl-worker"
 fi
 OXCRAWL_ROLE=fetch OXCRAWL_WORKER_ROLE=http OXCRAWL_IO_POLICY=strict \

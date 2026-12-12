@@ -28,7 +28,7 @@ def main():
     save("token-secret.json",token)
     execution_policy=render.document([
         {"Effect":"Allow","Action":"ecr:GetAuthorizationToken","Resource":"*"},
-        {"Effect":"Allow","Action":["ecr:BatchGetImage","ecr:GetDownloadUrlForLayer"],"Resource":f"arn:aws:ecr:{render.REGION}:{render.ACCOUNT}:repository/crawl4rs"},
+        {"Effect":"Allow","Action":["ecr:BatchGetImage","ecr:GetDownloadUrlForLayer"],"Resource":f"arn:aws:ecr:{render.REGION}:{render.ACCOUNT}:repository/oxcrawl"},
         {"Effect":"Allow","Action":["logs:CreateLogStream","logs:PutLogEvents"],"Resource":f"arn:aws:logs:{render.REGION}:{render.ACCOUNT}:log-group:/oxcrawl/request-signer:*"},
         {"Effect":"Allow","Action":"secretsmanager:GetSecretValue","Resource":token["ARN"]},
     ])

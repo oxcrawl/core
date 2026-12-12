@@ -51,7 +51,7 @@ single-in-flight guarantee across the fleet.
 
 ## Identity and browser behavior
 
-Set `OXCRAWL_USER_AGENT` (or `CRAWL4RS_USER_AGENT`) to a stable truthful identity
+Set `OXCRAWL_USER_AGENT` (or `OXCRAWL_USER_AGENT`) to a stable truthful identity
 beginning with an RFC 9309 product token, followed by version and a public contact
 URL. The default is `oxcrawl/<version>` with the project repository URL.
 Per-task identity changes and User-Agent header overrides are rejected.
@@ -152,7 +152,7 @@ review is an operator responsibility; the crawler does not infer consent from
 robots Allow or automatically accept website terms.
 
 Both `OXCRAWL_ROBOTS_AUTHORIZED_URL_PREFIXES` and
-`CRAWL4RS_ROBOTS_AUTHORIZED_URL_PREFIXES` now cause startup errors, even when
+`OXCRAWL_ROBOTS_AUTHORIZED_URL_PREFIXES` now cause startup errors, even when
 present with an empty value. Remove them from deployment configuration. Ask a
 publisher to update robots.txt for the bot or provide an authorized API.
 The ECS rollout script removes both legacy variables.

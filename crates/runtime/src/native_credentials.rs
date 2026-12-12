@@ -1,6 +1,6 @@
 //! Scoped S3 credentials for Tokyo native Core. All HTTP goes through the ring.
 use aws_credential_types::Credentials;
-use crawl4rs_core::{CrawlError, FetchRequest, Fetcher, run_cpu};
+use oxcrawl_core::{CrawlError, FetchRequest, Fetcher, run_cpu};
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, SystemTime};
 
@@ -255,7 +255,7 @@ pub async fn refresh_native_s3_credentials(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crawl4rs_core::FetchedPage;
+    use oxcrawl_core::FetchedPage;
     use std::{collections::VecDeque, sync::Mutex};
 
     #[test]

@@ -126,7 +126,7 @@ class Worker:
     async def start(self, binary, socket, log):
         self.pending = {}
         env = os.environ.copy()
-        env.pop("CRAWL4RS_DOCUMENT_PARSER_URL", None)
+        env.pop("OXCRAWL_DOCUMENT_PARSER_URL", None)
         self.proc = await asyncio.create_subprocess_exec(
             str(binary.resolve()),
             socket,

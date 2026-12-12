@@ -1,5 +1,5 @@
 [package]
-name = "crawl4rs-html"
+name = "oxcrawl-html"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,7 +10,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-crawl4rs-core = { workspace = true }
+oxcrawl-core = { workspace = true }
 flate2 = { workspace = true }
 brotli = { workspace = true }
 htmd = { version = "0.7.0", default-features = false, features = ["rcdom"] }

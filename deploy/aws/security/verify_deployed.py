@@ -10,20 +10,20 @@ def main():
  changed=load('cutover-complete.json')
  expected={n:changed[n] if n in ['worker','browser'] else load(n+'-service-before.json')['taskDefinition'] for n in ['worker','browser','gateway','web','data']}
  report={'migration_owned_findings':60,'strict_compliant':False,'fleet_capacity_verified':False}
- for cluster,names in [('crawl4rs',['crawl4rs-'+n for n in expected]),('oxcrawl-signing',['oxcrawl-request-signer'])]:
+ for cluster,names in [('oxcrawl',['oxcrawl-'+n for n in expected]),('oxcrawl-signing',['oxcrawl-request-signer'])]:
   services=aws('ecs','describe-services','--cluster',cluster,'--services',*names)['services']
   assert len(services)==len(names)
   save('final-'+cluster+'-services.json',services)
   for s in services:
-   definition=load('signer-release-registered.json')['taskDefinition']['taskDefinitionArn'] if cluster=='oxcrawl-signing' else expected[s['serviceName'].removeprefix('crawl4rs-')]
+   definition=load('signer-release-registered.json')['taskDefinition']['taskDefinitionArn'] if cluster=='oxcrawl-signing' else expected[s['serviceName'].removeprefix('oxcrawl-')]
    assert s['taskDefinition']==definition and s['runningCount']==s['desiredCount']==1 and s['pendingCount']==0
    assert s['deployments'][0]['rolloutState']=='COMPLETED' and not s.get('enableExecuteCommand')
    arns=aws('ecs','list-tasks','--cluster',cluster,'--service-name',s['serviceName'])['taskArns'];assert len(arns)==1
    task=aws('ecs','describe-tasks','--cluster',cluster,'--tasks',*arns)['tasks'][0]
    assert task['lastStatus']=='RUNNING' and task['healthStatus']=='HEALTHY' and task['taskDefinitionArn']==definition
    save('final-'+s['serviceName']+'-task.json',task)
-   if s['serviceName'] in ['crawl4rs-worker','crawl4rs-browser','oxcrawl-request-signer']:
-    wanted=load('candidate-'+('signer' if cluster=='oxcrawl-signing' else s['serviceName'].removeprefix('crawl4rs-'))+'-task.json')
+   if s['serviceName'] in ['oxcrawl-worker','oxcrawl-browser','oxcrawl-request-signer']:
+    wanted=load('candidate-'+('signer' if cluster=='oxcrawl-signing' else s['serviceName'].removeprefix('oxcrawl-'))+'-task.json')
     byname={c['name']:c for c in wanted['containerDefinitions']}
     for c in task['containers']:assert c.get('imageDigest')==byname[c['name']]['image'].split('@')[1]
    report[s['serviceName']]=definition
@@ -31,7 +31,7 @@ def main():
   ('kms-key-policy',['kms','get-key-policy','--key-id',render.KEY,'--policy-name','default'],'Policy'),
   ('worker-evidence-policy',['iam','get-role-policy','--role-name','oxcrawl-worker-regional-s3','--policy-name','SignedRequestEvidenceV1'],'PolicyDocument'),
   ('audit-bucket-policy',['s3api','get-bucket-policy','--bucket',render.BUCKET],'Policy'),
-  ('deploy-role-deny-signer',['iam','get-role-policy','--role-name','crawl4rs-gha-deploy','--policy-name','DenySigningAdministrationV1'],'PolicyDocument')]:
+  ('deploy-role-deny-signer',['iam','get-role-policy','--role-name','oxcrawl-gha-deploy','--policy-name','DenySigningAdministrationV1'],'PolicyDocument')]:
   current=aws(*args)[field]
   if isinstance(current,str):current=json.loads(current)
   assert current==load('candidate-'+n+'.json'),n+' drift'
@@ -62,7 +62,7 @@ def main():
    if c['name']=='admit':continue
    e={x['name']:x['value'] for x in c['environment']}
    assert not any(k.startswith('OXCRAWL_KMS_') for k in e)
-   assert e['CRAWL4RS_SQPOLL']==e['CRAWL4RS_KTLS']=='0'
+   assert e['OXCRAWL_SQPOLL']==e['OXCRAWL_KTLS']=='0'
  for p in load('resized-source-probes.json').values():assert p['exit_code']==0
  assert load('production-ring-trace-result.json')['Status']=='Success'
  assert load('permission-verification.json')['old_role_direct_sign_denied']

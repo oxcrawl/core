@@ -1,5 +1,5 @@
 //! Process-lifetime bounded CPU workers. Request cancellation never frees a busy slot.
-use crawl4rs_async::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
+use oxcrawl_async::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use std::{
     io,
     sync::{Arc, Mutex, OnceLock, mpsc},
@@ -132,7 +132,7 @@ fn worker_count(raw: Option<&str>, parallelism: usize) -> io::Result<usize> {
             .ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    "CRAWL4RS_PARSE must be in 1..=32",
+                    "OXCRAWL_PARSE must be in 1..=32",
                 )
             }),
         None => Ok(parallelism.clamp(1, MAX_WORKERS)),
@@ -159,7 +159,7 @@ fn affinity_parallelism() -> usize {
 fn pool() -> io::Result<&'static CpuPool> {
     static POOL: OnceLock<Result<CpuPool, String>> = OnceLock::new();
     POOL.get_or_init(|| {
-        let raw = std::env::var("CRAWL4RS_PARSE").ok();
+        let raw = std::env::var("OXCRAWL_PARSE").ok();
         let n = worker_count(raw.as_deref(), affinity_parallelism());
         n.and_then(CpuPool::new).map_err(|e| e.to_string())
     })

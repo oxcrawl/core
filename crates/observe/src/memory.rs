@@ -1,6 +1,6 @@
 use async_trait::async_trait;
-use crawl4rs_async::sync::Notify;
-use crawl4rs_core::MemoryGate;
+use oxcrawl_async::sync::Notify;
+use oxcrawl_core::MemoryGate;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -109,7 +109,7 @@ impl MemoryGate for AdaptiveMemory {
             {
                 return;
             }
-            crawl4rs_async::select! {
+            oxcrawl_async::select! {
                 _ = notified => {},
                 changed = samples.changed(), if monitoring => { if changed.is_err() {monitoring=false;} }
             }

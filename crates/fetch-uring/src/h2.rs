@@ -4,7 +4,7 @@
 
 use crate::MAX_INFORMATIONAL_RESPONSES;
 use bytes::BytesMut;
-use crawl4rs_core::MAX_BODY_BYTES;
+use oxcrawl_core::MAX_BODY_BYTES;
 use hpack::{Decoder, encoder::encode_integer_into};
 use std::collections::HashMap;
 
@@ -162,7 +162,7 @@ impl StreamState {
                 )
             })
             .collect();
-        if !crawl4rs_core::identity_content_encoding(&self.headers) {
+        if !oxcrawl_core::identity_content_encoding(&self.headers) {
             return Err(Cancel);
         }
         self.expected_body_len = match self.status {
@@ -401,7 +401,7 @@ impl H2Machine {
             .is_some_and(|stream| stream.headers_done)
     }
 
-    pub fn body_prefix(&self, id: u32) -> Option<crawl4rs_core::BodyPrefix> {
+    pub fn body_prefix(&self, id: u32) -> Option<oxcrawl_core::BodyPrefix> {
         let stream = self.streams.get(&id)?;
         if !stream.headers_done
             || stream.identity_body_limit.is_some()
@@ -415,9 +415,9 @@ impl H2Machine {
         {
             return None;
         }
-        Some(crawl4rs_core::BodyPrefix {
+        Some(oxcrawl_core::BodyPrefix {
             encoded: true,
-            page: crawl4rs_core::FetchedPage {
+            page: oxcrawl_core::FetchedPage {
                 status: stream.status,
                 headers: stream.headers.clone(),
                 body: stream.body[..stream.body.len().min(65536)].to_vec(),
@@ -527,7 +527,7 @@ impl H2Machine {
                                     &state.headers,
                                     state.body.iter().chain(data).copied(),
                                 ) {
-                                crawl4rs_core::MAX_PDF_BODY_BYTES
+                                oxcrawl_core::MAX_PDF_BODY_BYTES
                             } else {
                                 MAX_BODY_BYTES
                             };
@@ -688,7 +688,7 @@ impl H2Machine {
                 b"gzip, deflate, br, zstd",
             );
         }
-        for (name, value) in crawl4rs_core::document_request_headers(extra) {
+        for (name, value) in oxcrawl_core::document_request_headers(extra) {
             literal_field(&mut block, 0, name.as_bytes(), value.as_bytes());
         }
         for (name, value) in extra {
@@ -1263,7 +1263,7 @@ mod tests {
     fn larger_pdf_budget_uses_both_media_type_and_signature_and_stays_bounded() {
         let url = url::Url::parse("https://example.com/report").unwrap();
         for (enable, signature, cap) in [
-            (true, b"%PDF-", crawl4rs_core::MAX_PDF_BODY_BYTES),
+            (true, b"%PDF-", oxcrawl_core::MAX_PDF_BODY_BYTES),
             (true, b"<html", MAX_BODY_BYTES),
             (false, b"%PDF-", MAX_BODY_BYTES),
         ] {
@@ -1537,11 +1537,11 @@ mod tests {
         let first_url = url::Url::parse("https://example.com/a").unwrap();
         let second_url = url::Url::parse("https://example.com/b").unwrap();
         let mut machine = H2Machine::new();
-        let first = machine.request_bytes(&first_url, "crawl4rs-test", &[], None);
+        let first = machine.request_bytes(&first_url, "oxcrawl-test", &[], None);
         assert!(first.starts_with(PREFACE));
         respond(&mut machine, "200", &[], b"one", false);
         assert!(machine.can_reuse());
-        let second = machine.request_bytes(&second_url, "crawl4rs-test", &[], None);
+        let second = machine.request_bytes(&second_url, "oxcrawl-test", &[], None);
         assert!(!second.starts_with(PREFACE));
         assert!(!second.windows(PREFACE.len()).any(|w| w == PREFACE));
         assert_eq!(frames_of(&second), vec![(0x1, 3)]);

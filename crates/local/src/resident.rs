@@ -18,8 +18,8 @@ use std::{
 use tokio::io::DuplexStream;
 
 use crate::{
-    LocalEngine, LocalFetchMode, LocalPage, PageQuery, bootstrap, fetch_page_bridged,
-    page_timeout_ms, parse_fetch_mode,
+    LocalEngine, LocalFetchMode, LocalPage, MAX_LOCAL_URLS, PageQuery, bootstrap,
+    fetch_page_bridged, fetch_pages_bridged, page_timeout_ms, parse_fetch_mode,
 };
 
 const MAX_FRAME: usize = 8 * 1024 * 1024;
@@ -29,30 +29,61 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct ResidentRequest {
+    #[serde(default)]
     url: String,
+    #[serde(default)]
+    urls: Vec<String>,
     fetch_mode: String,
     page_timeout_ms: u64,
 }
 
+fn mode_name(mode: LocalFetchMode) -> String {
+    match mode {
+        LocalFetchMode::Http => "http",
+        LocalFetchMode::Browser => "browser",
+    }
+    .to_owned()
+}
+
 impl ResidentRequest {
-    fn from_query(query: &PageQuery) -> Self {
+    fn one(query: &PageQuery) -> Self {
         Self {
             url: query.url.clone(),
-            fetch_mode: match query.fetch_mode {
-                LocalFetchMode::Http => "http",
-                LocalFetchMode::Browser => "browser",
-            }
-            .to_owned(),
+            urls: Vec::new(),
+            fetch_mode: mode_name(query.fetch_mode),
             page_timeout_ms: query.page_timeout_ms,
         }
     }
 
-    fn into_query(self) -> Result<PageQuery, Box<LocalPage>> {
+    fn many(queries: &[PageQuery]) -> Self {
+        let first = &queries[0];
+        Self {
+            url: String::new(),
+            urls: queries.iter().map(|query| query.url.clone()).collect(),
+            fetch_mode: mode_name(first.fetch_mode),
+            page_timeout_ms: first.page_timeout_ms,
+        }
+    }
+
+    fn is_batch(&self) -> bool {
+        !self.urls.is_empty()
+    }
+
+    fn label(&self) -> &str {
+        self.urls
+            .first()
+            .map(String::as_str)
+            .filter(|url| !url.is_empty())
+            .unwrap_or(self.url.as_str())
+    }
+
+    fn into_queries(self) -> Result<Vec<PageQuery>, Box<LocalPage>> {
+        let label = self.label().to_owned();
         let fetch_mode = match parse_fetch_mode(&self.fetch_mode) {
             Ok(mode) => mode,
             Err(error) => {
                 return Err(Box::new(LocalPage::failed(
-                    &self.url,
+                    &label,
                     "invalid_mode",
                     "validation",
                     error,
@@ -63,26 +94,70 @@ impl ResidentRequest {
             Ok(timeout) => timeout,
             Err(error) => {
                 return Err(Box::new(LocalPage::failed(
-                    &self.url,
+                    &label,
                     "invalid_timeout",
                     "validation",
                     error,
                 )));
             }
         };
-        Ok(PageQuery {
-            url: self.url,
-            fetch_mode,
-            page_timeout_ms,
-        })
+        let urls = if !self.urls.is_empty() {
+            self.urls
+        } else if !self.url.is_empty() {
+            vec![self.url]
+        } else {
+            return Err(Box::new(LocalPage::failed(
+                "",
+                "invalid_options",
+                "validation",
+                "url or urls is required",
+            )));
+        };
+        if urls.len() > MAX_LOCAL_URLS {
+            return Err(Box::new(LocalPage::failed(
+                &label,
+                "invalid_options",
+                "validation",
+                format!("at most {MAX_LOCAL_URLS} urls"),
+            )));
+        }
+        Ok(urls
+            .into_iter()
+            .map(|url| PageQuery {
+                url,
+                fetch_mode,
+                page_timeout_ms,
+            })
+            .collect())
     }
 }
 
 /// Fetches one page through the resident crawler, starting it when needed.
 pub async fn fetch_resident(query: PageQuery) -> Result<LocalPage, String> {
+    let budget = Duration::from_millis(query.page_timeout_ms.saturating_add(5_000));
+    let payload =
+        serde_json::to_vec(&ResidentRequest::one(&query)).map_err(|error| error.to_string())?;
+    let stream = open_resident().await?;
+    exchange(stream, payload, budget).await
+}
+
+/// Fetches many pages through one resident connection. The resident runs them
+/// together on the shared crawler.
+pub async fn fetch_resident_many(queries: Vec<PageQuery>) -> Result<Vec<LocalPage>, String> {
+    if queries.is_empty() {
+        return Err("urls must not be empty".into());
+    }
+    let budget = Duration::from_millis(queries[0].page_timeout_ms.saturating_add(5_000));
+    let payload =
+        serde_json::to_vec(&ResidentRequest::many(&queries)).map_err(|error| error.to_string())?;
+    let stream = open_resident().await?;
+    exchange(stream, payload, budget).await
+}
+
+async fn open_resident() -> Result<compio::net::UnixStream, String> {
     let socket = socket_path().map_err(|error| error.to_string())?;
     if let Some(stream) = connect_socket(&socket).await? {
-        return exchange(stream, &query).await;
+        return Ok(stream);
     }
 
     let mut gate = Some(lock_exclusive(&socket).map_err(|error| error.to_string())?);
@@ -91,7 +166,7 @@ pub async fn fetch_resident(query: PageQuery) -> Result<LocalPage, String> {
     loop {
         if let Some(stream) = connect_socket(&socket).await? {
             drop(gate.take());
-            return exchange(stream, &query).await;
+            return Ok(stream);
         }
         if let Some(pid) = child {
             if !child_running(pid) {
@@ -111,7 +186,7 @@ pub async fn fetch_resident(query: PageQuery) -> Result<LocalPage, String> {
                 child.or_else(|| live_pid(&socket)),
             ));
         }
-        crawl4rs_async::time::sleep(Duration::from_millis(20)).await;
+        oxcrawl_async::time::sleep(Duration::from_millis(20)).await;
     }
 }
 
@@ -123,7 +198,7 @@ pub async fn serve_resident(socket: Option<PathBuf>) -> io::Result<()> {
     };
     prepare_socket(&socket)?;
     let engine = bootstrap().await?;
-    let mut ingress = crawl4rs_fetch_uring::RingStreamIngress::start_unix(&socket)?;
+    let mut ingress = oxcrawl_fetch_uring::RingStreamIngress::start_unix(&socket)?;
     let _cleanup = Removed {
         paths: vec![socket.clone(), pid_file(&socket)],
     };
@@ -131,16 +206,16 @@ pub async fn serve_resident(socket: Option<PathBuf>) -> io::Result<()> {
     write_pid(&pid_file(&socket))?;
     eprintln!("oxcrawl-local resident ready");
 
-    let (shutdown_tx, mut shutdown) = crawl4rs_async::sync::watch::channel(false);
+    let (shutdown_tx, mut shutdown) = oxcrawl_async::sync::watch::channel(false);
     // Detach so dropping the join handle cannot cancel the watcher and close
     // the channel. A closed channel would look like a shutdown request.
-    crawl4rs_async::spawn_detached(async move {
-        let terminate = crawl4rs_async::signal::unix::signal(
-            crawl4rs_async::signal::unix::SignalKind::terminate(),
+    oxcrawl_async::spawn_detached(async move {
+        let terminate = oxcrawl_async::signal::unix::signal(
+            oxcrawl_async::signal::unix::SignalKind::terminate(),
         );
-        let ctrl_c = crawl4rs_async::signal::ctrl_c();
-        crawl4rs_async::pin!(ctrl_c);
-        let stop = crawl4rs_async::select! {
+        let ctrl_c = oxcrawl_async::signal::ctrl_c();
+        oxcrawl_async::pin!(ctrl_c);
+        let stop = oxcrawl_async::select! {
             result = terminate => result.is_ok(),
             result = &mut ctrl_c => result.is_ok(),
         };
@@ -150,11 +225,11 @@ pub async fn serve_resident(socket: Option<PathBuf>) -> io::Result<()> {
         std::future::pending::<()>().await
     });
 
-    crawl4rs_async::island::initialize();
-    let mut connections = crawl4rs_async::JoinSet::new();
+    oxcrawl_async::island::initialize();
+    let mut connections = oxcrawl_async::JoinSet::new();
     while !*shutdown.borrow() {
-        let idle = crawl4rs_async::time::sleep(IDLE);
-        crawl4rs_async::select! {
+        let idle = oxcrawl_async::time::sleep(IDLE);
+        oxcrawl_async::select! {
             biased;
             result = shutdown.changed() => {
                 if result.is_ok() && *shutdown.borrow() {
@@ -166,13 +241,13 @@ pub async fn serve_resident(socket: Option<PathBuf>) -> io::Result<()> {
                     tracing::warn!(%error, "resident fetch task failed");
                 }
             }
-            stream = ingress.accept(), if connections.len() < crawl4rs_fetch_uring::STREAM_INGRESS_CONNECTIONS => {
-                let Some(crawl4rs_fetch_uring::RingStreamConnection { io, closed: _ }) = stream else {
+            stream = ingress.accept(), if connections.len() < oxcrawl_fetch_uring::STREAM_INGRESS_CONNECTIONS => {
+                let Some(oxcrawl_fetch_uring::RingStreamConnection { io, closed: _ }) = stream else {
                     break;
                 };
                 let engine = engine.clone();
                 connections.spawn(async move {
-                    crawl4rs_async::hyper_exec::serve_on_island(async move {
+                    oxcrawl_async::hyper_exec::serve_on_island(async move {
                         if let Err(error) = conversation(io, engine).await {
                             tracing::debug!(%error, "resident connection closed");
                         }
@@ -186,7 +261,7 @@ pub async fn serve_resident(socket: Option<PathBuf>) -> io::Result<()> {
 
     ingress.stop_accepting();
     let drain = Duration::from_secs(5);
-    match crawl4rs_async::timeout(drain, async {
+    match oxcrawl_async::timeout(drain, async {
         while connections.join_next().await.is_some() {}
         ingress.join().await
     })
@@ -206,15 +281,29 @@ async fn conversation(mut io: DuplexStream, engine: LocalEngine) -> io::Result<(
         Ok(request) => request,
         Err(error) => {
             let page = LocalPage::failed("", "bad_request", "validation", error.to_string());
-            return write_page(&mut io, &page).await;
+            return write_json(&mut io, &page).await;
         }
     };
-    let query = match request.into_query() {
-        Ok(query) => query,
-        Err(page) => return write_page(&mut io, &page).await,
+    let batch = request.is_batch();
+    let queries = match request.into_queries() {
+        Ok(queries) => queries,
+        Err(page) => {
+            if batch {
+                return write_json(&mut io, &vec![*page]).await;
+            }
+            return write_json(&mut io, &page).await;
+        }
     };
+    if batch {
+        let pages = fetch_pages_bridged(engine, queries).await;
+        return write_json(&mut io, &pages).await;
+    }
+    let query = queries
+        .into_iter()
+        .next()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing url"))?;
     let page = fetch_page_bridged(engine, query).await;
-    write_page(&mut io, &page).await
+    write_json(&mut io, &page).await
 }
 
 async fn read_request(io: &mut DuplexStream) -> io::Result<ResidentRequest> {
@@ -241,9 +330,9 @@ async fn read_payload(io: &mut DuplexStream) -> io::Result<Vec<u8>> {
     Ok(body)
 }
 
-async fn write_page(io: &mut DuplexStream, page: &LocalPage) -> io::Result<()> {
+async fn write_json(io: &mut DuplexStream, value: &impl serde::Serialize) -> io::Result<()> {
     use tokio::io::AsyncWriteExt;
-    let payload = serde_json::to_vec(page).map_err(io::Error::other)?;
+    let payload = serde_json::to_vec(value).map_err(io::Error::other)?;
     let frame = encode_frame(&payload)?;
     io.write_all(&frame).await?;
     Ok(())
@@ -267,21 +356,22 @@ fn is_absent(error: &io::Error) -> bool {
     )
 }
 
-async fn exchange(stream: compio::net::UnixStream, query: &PageQuery) -> Result<LocalPage, String> {
-    let budget = Duration::from_millis(query.page_timeout_ms.saturating_add(5_000));
-    match crawl4rs_async::timeout(budget, read_page(stream, query)).await {
+async fn exchange<T: serde::de::DeserializeOwned>(
+    stream: compio::net::UnixStream,
+    payload: Vec<u8>,
+    budget: Duration,
+) -> Result<T, String> {
+    match oxcrawl_async::timeout(budget, round_trip(stream, payload)).await {
         Ok(result) => result,
         Err(_) => Err("resident fetch timed out".into()),
     }
 }
 
-async fn read_page(
+async fn round_trip<T: serde::de::DeserializeOwned>(
     mut stream: compio::net::UnixStream,
-    query: &PageQuery,
-) -> Result<LocalPage, String> {
+    payload: Vec<u8>,
+) -> Result<T, String> {
     use compio::io::{AsyncReadExt, AsyncWriteExt};
-    let payload = serde_json::to_vec(&ResidentRequest::from_query(query))
-        .map_err(|error| error.to_string())?;
     let frame = encode_frame(&payload).map_err(|error| error.to_string())?;
     let written = stream.write_all(frame).await;
     written.0.map_err(|error| error.to_string())?;
@@ -642,5 +732,37 @@ mod tests {
     fn frame_length_rejects_an_oversized_payload() {
         let error = encode_frame(&vec![0; MAX_FRAME + 1]).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn single_url_frames_stay_one_page_and_urls_are_a_batch() {
+        let first = PageQuery {
+            url: "https://example.com/a".into(),
+            fetch_mode: LocalFetchMode::Http,
+            page_timeout_ms: 30_000,
+        };
+        let single: ResidentRequest =
+            serde_json::from_str(&serde_json::to_string(&ResidentRequest::one(&first)).unwrap())
+                .unwrap();
+        assert!(!single.is_batch());
+        assert_eq!(single.into_queries().unwrap().len(), 1);
+
+        let second = PageQuery {
+            url: "https://example.org/b".into(),
+            fetch_mode: LocalFetchMode::Http,
+            page_timeout_ms: 30_000,
+        };
+        let batch: ResidentRequest = serde_json::from_str(
+            &serde_json::to_string(&ResidentRequest::many(&[first, second])).unwrap(),
+        )
+        .unwrap();
+        assert!(batch.is_batch());
+        let urls: Vec<_> = batch
+            .into_queries()
+            .unwrap()
+            .into_iter()
+            .map(|query| query.url)
+            .collect();
+        assert_eq!(urls, ["https://example.com/a", "https://example.org/b"]);
     }
 }

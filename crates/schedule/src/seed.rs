@@ -1,5 +1,5 @@
-use crawl4rs_async::{Instant, timeout_at};
-use crawl4rs_core::{CrawlError, CrawlerRunConfig, FailureCode, Pipeline};
+use oxcrawl_async::{Instant, timeout_at};
+use oxcrawl_core::{CrawlError, CrawlerRunConfig, FailureCode, Pipeline};
 use quick_xml::{Reader, events::Event};
 use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
@@ -70,7 +70,7 @@ pub async fn seed_sitemaps(
     if pipeline.approved_sources.is_some() {
         return Ok(Vec::new());
     }
-    crawl4rs_core::validate_network_config(pipeline, config)?;
+    oxcrawl_core::validate_network_config(pipeline, config)?;
 
     let deadline = Instant::now() + config.timeout();
     let user_agent = config.user_agent_or(&pipeline.default_user_agent);
@@ -82,7 +82,7 @@ pub async fn seed_sitemaps(
     )
     .await
     .map_err(|_| sitemap_deadline())??;
-    let mut maps = crawl4rs_core::run_cpu(move || {
+    let mut maps = oxcrawl_core::run_cpu(move || {
         let mut pending = SitemapQueue::default();
         pending.extend(
             maps.into_iter()
@@ -112,7 +112,7 @@ pub async fn seed_sitemaps(
             Ok((Kind::Index, children)) => maps.extend(children),
             Ok((Kind::Pages, pages)) => {
                 let exhausted;
-                (urls, exhausted) = crawl4rs_core::run_cpu(move || {
+                (urls, exhausted) = oxcrawl_core::run_cpu(move || {
                     let exhausted = urls.add_pages(pages);
                     (urls, exhausted)
                 })
@@ -138,7 +138,7 @@ pub async fn seed_sitemaps(
     {
         return Err(error);
     }
-    Ok(crawl4rs_core::run_cpu(move || {
+    Ok(oxcrawl_core::run_cpu(move || {
         let mut urls: Vec<_> = urls.urls.into_iter().collect();
         urls.sort_unstable();
         urls.into_iter().map(|url| url.to_string()).collect()
@@ -170,7 +170,7 @@ async fn fetch_sitemap(
             .saturating_duration_since(Instant::now())
             .as_millis()
             .max(1) as u64,
-        fetch_mode: crawl4rs_core::FetchMode::Http,
+        fetch_mode: oxcrawl_core::FetchMode::Http,
         ..Default::default()
     };
     let page = pipeline.fetch_network(url, &cfg, None).await?;
@@ -181,7 +181,7 @@ async fn fetch_sitemap(
     if page.truncated || page.header("content-range").is_some() {
         return Err(sitemap_parse_error("incomplete sitemap body"));
     }
-    crawl4rs_core::run_cpu(move || decode_sitemap(&page.body)).await
+    oxcrawl_core::run_cpu(move || decode_sitemap(&page.body)).await
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -235,7 +235,7 @@ fn sitemap_parse_error(reason: impl std::fmt::Display) -> CrawlError {
 }
 
 fn decode_sitemap(body: &[u8]) -> Result<(Kind, Vec<Arc<str>>), CrawlError> {
-    let limit = crawl4rs_core::MAX_BODY_BYTES;
+    let limit = oxcrawl_core::MAX_BODY_BYTES;
     if body.len() > limit {
         return Err(sitemap_parse_error("body exceeds size limit"));
     }
@@ -452,7 +452,7 @@ mod tests {
         );
         body.pop();
         assert!(decode_sitemap(&body).is_err());
-        let oversized = gzip(&vec![b' '; crawl4rs_core::MAX_BODY_BYTES + 1]);
+        let oversized = gzip(&vec![b' '; oxcrawl_core::MAX_BODY_BYTES + 1]);
         assert!(
             decode_sitemap(&oversized)
                 .unwrap_err()

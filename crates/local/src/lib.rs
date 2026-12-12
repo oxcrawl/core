@@ -2,7 +2,8 @@
 //!
 //! Linux `fetch` reuses one resident io_uring crawler. macOS and Windows fetch
 //! in the calling process. Neither path opens TiKV, S3, or the public Gateway,
-//! and neither returns billing fields.
+//! and neither returns billing fields. Local fetches are unsigned and are not
+//! rate limited. One call can fetch many pages at once.
 
 mod app;
 #[cfg(target_os = "linux")]
@@ -21,7 +22,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 #[cfg(target_os = "linux")]
-use crawl4rs::{CacheMode, Crawler, CrawlerRunConfig, FailureCode, FetchMode, Options};
+use oxcrawl::{CacheMode, Crawler, CrawlerRunConfig, FailureCode, FetchMode, Options};
 
 #[cfg(target_os = "linux")]
 pub use http::serve_mcp_http;
@@ -29,7 +30,13 @@ pub use mcp::{LocalMcp, serve_stdio};
 #[cfg(not(target_os = "linux"))]
 pub use portable_http::serve_mcp_http;
 #[cfg(target_os = "linux")]
-pub use resident::{fetch_resident, serve_resident};
+pub use resident::{fetch_resident, fetch_resident_many, serve_resident};
+
+/// Pages one local process may fetch at the same time.
+pub const LOCAL_IN_FLIGHT: usize = 256;
+
+/// URLs accepted in one local batch. Further URLs wait inside that batch.
+pub const MAX_LOCAL_URLS: usize = 1024;
 
 /// Markdown result for one local fetch. The shape has no tenant or billing fields.
 #[derive(
@@ -77,6 +84,17 @@ impl LocalPage {
             failure_stage: Some(stage.to_owned()),
             message: message.into(),
         }
+    }
+}
+
+/// Rejects an empty batch and a batch above [`MAX_LOCAL_URLS`].
+pub fn batch_size(len: usize) -> Result<(), String> {
+    if len == 0 {
+        Err("urls must not be empty".into())
+    } else if len > MAX_LOCAL_URLS {
+        Err(format!("at most {MAX_LOCAL_URLS} urls"))
+    } else {
+        Ok(())
     }
 }
 
@@ -157,7 +175,7 @@ pub struct LocalEngine {
 pub async fn bootstrap() -> std::io::Result<LocalEngine> {
     #[cfg(target_os = "linux")]
     {
-        let chromium = crawl4rs_fetch_uring::find_chromium_on_path()
+        let chromium = oxcrawl_fetch_uring::find_chromium_on_path()
             .ok()
             .flatten()
             .is_some();
@@ -192,6 +210,9 @@ fn start_crawler(browser: bool) -> impl std::future::Future<Output = std::io::Re
     Crawler::bootstrap_async_without_robots(Options {
         local_browser: browser,
         require_request_signing: false,
+        sign_requests: false,
+        unpaced: true,
+        max_in_flight: LOCAL_IN_FLIGHT,
         ..Options::default()
     })
 }
@@ -213,13 +234,13 @@ struct LocalOriginPace;
 
 #[cfg(target_os = "linux")]
 #[async_trait::async_trait]
-impl crawl4rs::OriginLimiter for LocalOriginPace {
+impl oxcrawl::OriginLimiter for LocalOriginPace {
     async fn defer(
         &self,
         _origin: &str,
         _duration: std::time::Duration,
-        _lease: Option<crawl4rs::request_signing::SigningLease>,
-    ) -> Result<(), crawl4rs::CrawlError> {
+        _lease: Option<oxcrawl::request_signing::SigningLease>,
+    ) -> Result<(), oxcrawl::CrawlError> {
         Ok(())
     }
 
@@ -227,8 +248,8 @@ impl crawl4rs::OriginLimiter for LocalOriginPace {
         &self,
         _origin: &str,
         _min_spacing: std::time::Duration,
-        _lease: Option<crawl4rs::request_signing::SigningLease>,
-    ) -> Result<(), crawl4rs::CrawlError> {
+        _lease: Option<oxcrawl::request_signing::SigningLease>,
+    ) -> Result<(), oxcrawl::CrawlError> {
         Ok(())
     }
 }
@@ -247,6 +268,35 @@ pub async fn fetch_page(engine: &LocalEngine, query: PageQuery) -> LocalPage {
     {
         let _ = engine;
         portable::fetch(&query)
+    }
+}
+
+/// Fetches many pages at once. Linux schedules them on the shared crawler.
+/// Other systems use a bounded set of portable fetch threads.
+///
+/// An invalid URL becomes that input's failure and does not cancel the rest.
+/// The result order matches the input order.
+pub async fn fetch_pages(engine: &LocalEngine, queries: Vec<PageQuery>) -> Vec<LocalPage> {
+    if let Err(error) = batch_size(queries.len()) {
+        let url = queries
+            .first()
+            .map(|query| query.url.as_str())
+            .unwrap_or("");
+        return vec![LocalPage::failed(
+            url,
+            "invalid_options",
+            "validation",
+            error,
+        )];
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux_fetch_many(engine, queries).await
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = engine;
+        portable::fetch_many(&queries)
     }
 }
 
@@ -279,8 +329,77 @@ async fn linux_fetch(engine: &LocalEngine, query: PageQuery) -> LocalPage {
         .into_iter()
         .next()
         .unwrap_or_else(|| {
-            crawl4rs::CrawlResult::failure_with_code(&url, FailureCode::NoPage, "no page")
+            oxcrawl::CrawlResult::failure_with_code(&url, FailureCode::NoPage, "no page")
         });
+    page_from_result(url, result)
+}
+
+#[cfg(target_os = "linux")]
+async fn linux_fetch_many(engine: &LocalEngine, queries: Vec<PageQuery>) -> Vec<LocalPage> {
+    let mut slots = Vec::with_capacity(queries.len());
+    let mut runnable = Vec::new();
+    for (index, query) in queries.into_iter().enumerate() {
+        if let Some(page) = reject_query(engine, &query) {
+            slots.push(Some(page));
+            continue;
+        }
+        slots.push(None);
+        runnable.push((index, query));
+    }
+    if runnable.is_empty() {
+        return slots.into_iter().flatten().collect();
+    }
+    let mut config = CrawlerRunConfig {
+        cache_mode: CacheMode::Disabled,
+        check_robots_txt: true,
+        fetch_mode: match runnable[0].1.fetch_mode {
+            LocalFetchMode::Http => FetchMode::Http,
+            LocalFetchMode::Browser => FetchMode::Browser,
+        },
+        page_timeout_ms: runnable[0].1.page_timeout_ms,
+        semaphore_count: LOCAL_IN_FLIGHT,
+        ..CrawlerRunConfig::default()
+    };
+    config.billing = None;
+    let urls: Vec<String> = runnable
+        .iter()
+        .map(|(_, query)| query.url.clone())
+        .collect();
+    let results = engine.crawler.arun_many(&urls, config).await;
+    for ((index, query), result) in runnable.into_iter().zip(results) {
+        slots[index] = Some(page_from_result(query.url, result));
+    }
+    slots
+        .into_iter()
+        .map(|slot| {
+            slot.unwrap_or_else(|| LocalPage::failed("", "fetch_failed", "acquisition", "no page"))
+        })
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+fn reject_query(engine: &LocalEngine, query: &PageQuery) -> Option<LocalPage> {
+    if let Err(error) = require_http_url(&query.url) {
+        return Some(LocalPage::failed(
+            &query.url,
+            "invalid_url",
+            "validation",
+            error,
+        ));
+    }
+    if query.fetch_mode == LocalFetchMode::Browser && !engine.browser_ready {
+        return Some(LocalPage::failed(
+            &query.url,
+            "browser_unavailable",
+            "browser",
+            "Chromium is not available for fetch_mode=browser",
+        ));
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn page_from_result(url: String, result: oxcrawl::CrawlResult) -> LocalPage {
     let code = result.failure_code();
     LocalPage {
         url,
@@ -317,12 +436,12 @@ async fn linux_fetch(engine: &LocalEngine, query: PageQuery) -> LocalPage {
 /// Runs `fetch_page` for an MCP handler.
 ///
 /// On Linux, MCP handlers run on the Tokio island and the crawl is scheduled
-/// back onto the runtime bound by [`crawl4rs_async::orchestrator::bind`].
+/// back onto the runtime bound by [`oxcrawl_async::orchestrator::bind`].
 pub async fn fetch_page_bridged(engine: LocalEngine, query: PageQuery) -> LocalPage {
     #[cfg(target_os = "linux")]
     {
         let url = query.url.clone();
-        let joined = crawl4rs_async::spawn(async move { fetch_page(&engine, query).await }).await;
+        let joined = oxcrawl_async::spawn(async move { fetch_page(&engine, query).await }).await;
         match joined {
             Ok(page) => page,
             Err(error) => LocalPage::failed(&url, "fetch_failed", "acquisition", error.to_string()),
@@ -331,6 +450,35 @@ pub async fn fetch_page_bridged(engine: LocalEngine, query: PageQuery) -> LocalP
     #[cfg(not(target_os = "linux"))]
     {
         fetch_page(&engine, query).await
+    }
+}
+
+/// Runs [`fetch_pages`] for an MCP handler.
+///
+/// On Linux, MCP handlers run on the Tokio island and the crawl is scheduled
+/// back onto the runtime bound by [`oxcrawl_async::orchestrator::bind`].
+pub async fn fetch_pages_bridged(engine: LocalEngine, queries: Vec<PageQuery>) -> Vec<LocalPage> {
+    #[cfg(target_os = "linux")]
+    {
+        let label = queries
+            .first()
+            .map(|query| query.url.clone())
+            .unwrap_or_default();
+        let joined =
+            oxcrawl_async::spawn(async move { fetch_pages(&engine, queries).await }).await;
+        match joined {
+            Ok(pages) => pages,
+            Err(error) => vec![LocalPage::failed(
+                &label,
+                "fetch_failed",
+                "acquisition",
+                error.to_string(),
+            )],
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        fetch_pages(&engine, queries).await
     }
 }
 
@@ -376,6 +524,14 @@ mod tests {
         assert_eq!(listen_secret(loopback, None).unwrap(), None);
         let v6 = SocketAddr::from((Ipv6Addr::LOCALHOST, 8765));
         assert!(listen_secret(v6, None).is_ok());
+    }
+
+    #[test]
+    fn batch_size_rejects_empty_and_oversized_lists() {
+        assert!(batch_size(0).is_err());
+        assert!(batch_size(1).is_ok());
+        assert!(batch_size(MAX_LOCAL_URLS).is_ok());
+        assert!(batch_size(MAX_LOCAL_URLS + 1).is_err());
     }
 
     #[test]

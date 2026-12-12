@@ -15,16 +15,16 @@ if [[ $# == 0 || ${1:-} == --state-only ]]; then
   selected_tests=(python3 "$script_dir/run-selected-rust-tests.py")
   # Direct admission registers a regional contract. Keep that store separate
   # from the integration tests that also exercise unregistered clusters.
-  bash "$0" "${selected_tests[@]}" -p crawl4rs-control --test tikv_live \
+  bash "$0" "${selected_tests[@]}" -p oxcrawl-control --test tikv_live \
     --ignored --test-threads 1 --skip "$direct_admission"
   bash "$0" env OXCRAWL_TIKV_SHARD_PAGE_USAGE=1 \
-    "${selected_tests[@]}" -p crawl4rs-control --test tikv_live --ignored --exact \
+    "${selected_tests[@]}" -p oxcrawl-control --test tikv_live --ignored --exact \
     atomic_admission_and_publication_survive_replica_replacement
-  bash "$0" "${selected_tests[@]}" -p crawl4rs-control --test tikv_live --ignored --exact "$direct_admission"
+  bash "$0" "${selected_tests[@]}" -p oxcrawl-control --test tikv_live --ignored --exact "$direct_admission"
   bash "$0" env OXCRAWL_CLUSTER_REGION=ap-northeast-1 OXCRAWL_PARTITIONS=256 \
-    "${selected_tests[@]}" -p crawl4rs-server --test regional_admission --ignored
+    "${selected_tests[@]}" -p oxcrawl-server --test regional_admission --ignored
   pending_age=tikv::store::tests::oldest_pending_age_tracks_lane_and_survives_legacy_dequeue
-  bash "$0" "${selected_tests[@]}" -p crawl4rs-control --lib --ignored --exact "$pending_age"
+  bash "$0" "${selected_tests[@]}" -p oxcrawl-control --lib --ignored --exact "$pending_age"
   if [[ ${1:-} == --state-only ]]; then
     exit 0
   fi
@@ -32,22 +32,22 @@ if [[ $# == 0 || ${1:-} == --state-only ]]; then
   bash "$0" --failover
   bash "$0" --pd-failover
   bash "$0" env OXCRAWL_CLUSTER_REGION=ap-northeast-1 OXCRAWL_PARTITIONS=256 \
-    "${selected_tests[@]}" -p crawl4rs-server --lib --ignored --exact \
+    "${selected_tests[@]}" -p oxcrawl-server --lib --ignored --exact \
     internal::readiness_tests::synchronous_page_executes_over_loopback_and_persists_once
   bash "$0" env OXCRAWL_CLUSTER_REGION=ap-northeast-1 OXCRAWL_PARTITIONS=256 \
-    "${selected_tests[@]}" -p crawl4rs-server --lib --ignored --exact \
+    "${selected_tests[@]}" -p oxcrawl-server --lib --ignored --exact \
     internal::readiness_tests::synchronous_browser_page_uses_direct_browser_lane
-  bash "$0" "${selected_tests[@]}" -p crawl4rs-server --lib --ignored --exact \
+  bash "$0" "${selected_tests[@]}" -p oxcrawl-server --lib --ignored --exact \
     internal::readiness_tests::fetch_metrics_requires_a_token_and_exports_partition_pulls
-  bash "$0" "${selected_tests[@]}" -p crawl4rs-control --lib --ignored --exact "$browser_handoff"
-  bash "$0" "${selected_tests[@]}" -p crawl4rs-control --lib --ignored --exact "$stopped_delivery"
-  bash "$0" cargo test --locked -p crawl4rs-control --lib tikv::store::tests -- --ignored --test-threads=1 \
+  bash "$0" "${selected_tests[@]}" -p oxcrawl-control --lib --ignored --exact "$browser_handoff"
+  bash "$0" "${selected_tests[@]}" -p oxcrawl-control --lib --ignored --exact "$stopped_delivery"
+  bash "$0" cargo test --locked -p oxcrawl-control --lib tikv::store::tests -- --ignored --test-threads=1 \
     --skip "$browser_handoff" --skip "$stopped_delivery" --skip "$pending_age"
-  bash "$0" "${selected_tests[@]}" -p crawl4rs-server --lib --ignored --exact \
+  bash "$0" "${selected_tests[@]}" -p oxcrawl-server --lib --ignored --exact \
     signing_broker::tests::broker_persists_before_release_and_fences_stale_and_failed_archives
-  bash "$0" "${selected_tests[@]}" -p crawl4rs-server --lib --ignored --exact \
+  bash "$0" "${selected_tests[@]}" -p oxcrawl-server --lib --ignored --exact \
     origin_limiter::tests::captured_lease_authorizes_child_tasks_and_rejects_stale_tokens
-  bash "$0" "${selected_tests[@]}" -p crawl4rs-server --lib --ignored --exact \
+  bash "$0" "${selected_tests[@]}" -p oxcrawl-server --lib --ignored --exact \
     tests::batch_503_retry_publishes_one_terminal_result
   exit
 fi
@@ -76,7 +76,7 @@ case ${1:-} in
     ;;
 esac
 if (( $# == 0 )); then
-  set -- python3 "$script_dir/run-selected-rust-tests.py" -p crawl4rs-control \
+  set -- python3 "$script_dir/run-selected-rust-tests.py" -p oxcrawl-control \
     --test tikv_live --ignored --exact direct_admission_leases_atomically_and_recovers_after_expiry
 fi
 command -v curl >/dev/null

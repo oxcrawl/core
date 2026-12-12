@@ -19,7 +19,7 @@ def elapsed(start, end):
 
 
 def sample(repo, run_id, verification_step=None):
-    run = gh('run', 'view', run_id, '-R', f'crawl4rs/{repo}',
+    run = gh('run', 'view', run_id, '-R', f'oxcrawl/{repo}',
              '--json', 'createdAt,updatedAt,status,conclusion,jobs')
     if run['status'] != 'completed':
         raise ValueError(f'{repo}/{run_id} is still running')
@@ -51,7 +51,7 @@ def main():
     args = parser.parse_args()
     runs = set()
     for run in args.runs:
-        if not re.fullmatch(r'(core|crawl4rs-gateway|crawl4rs-web)/[0-9]+', run):
+        if not re.fullmatch(r'(core|oxcrawl-gateway|oxcrawl-web)/[0-9]+', run):
             parser.error(f'invalid run {run}')
         if run in runs:
             parser.error(f'duplicate run {run}')

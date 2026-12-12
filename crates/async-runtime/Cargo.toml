@@ -1,5 +1,5 @@
 [package]
-name = "crawl4rs-async"
+name = "oxcrawl-async"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

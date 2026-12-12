@@ -111,7 +111,7 @@ fn validate_contract(raw: &str) -> io::Result<()> {
 ///
 /// ```
 /// # fn main() -> std::io::Result<()> {
-/// crawl4rs_core::validate_io_policy("strict")?;
+/// oxcrawl_core::validate_io_policy("strict")?;
 /// # Ok(())
 /// # }
 /// ```

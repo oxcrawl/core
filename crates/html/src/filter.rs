@@ -203,9 +203,9 @@ fn link_char_count(toks: &[Tok<'_>]) -> usize {
 }
 
 pub fn word_count(text: &str) -> usize {
-    crawl4rs_core::text_word_count(text)
+    oxcrawl_core::text_word_count(text)
 }
 
 pub fn tokenize_terms(text: &str) -> Vec<String> {
-    crawl4rs_core::search_terms(text)
+    oxcrawl_core::search_terms(text)
 }

@@ -1,7 +1,7 @@
 //! Authenticated loopback endpoint for the S3 client's container credential provider.
-use crawl4rs::{NativeS3Credentials, UringEngine, refresh_native_s3_credentials};
-use crawl4rs_async::sync::watch;
-use crawl4rs_fetch_uring::{RingHttpIngress, RingHttpRequest, read_credential_token};
+use oxcrawl::{NativeS3Credentials, UringEngine, refresh_native_s3_credentials};
+use oxcrawl_async::sync::watch;
+use oxcrawl_fetch_uring::{RingHttpIngress, RingHttpRequest, read_credential_token};
 use std::{io, net::SocketAddr, path::PathBuf, time::Duration};
 use subtle::ConstantTimeEq;
 
@@ -41,7 +41,7 @@ fn response(status: &str, body: &[u8]) -> Vec<u8> {
 
 async fn refresh(engine: &UringEngine, cache: watch::Sender<Option<NativeS3Credentials>>) {
     loop {
-        let result = crawl4rs_async::timeout(
+        let result = oxcrawl_async::timeout(
             Duration::from_secs(10),
             refresh_native_s3_credentials(engine),
         )
@@ -59,7 +59,7 @@ async fn refresh(engine: &UringEngine, cache: watch::Sender<Option<NativeS3Crede
                 Duration::from_secs(5)
             }
         };
-        crawl4rs_async::sleep(delay).await;
+        oxcrawl_async::sleep(delay).await;
     }
 }
 
@@ -75,7 +75,7 @@ pub async fn serve_native_s3_credentials() -> io::Result<()> {
         })?;
     let token = read_credential_token(&directory.join("core-s3-token"))?;
     let termination =
-        crawl4rs_async::signal::unix::signal(crawl4rs_async::signal::unix::SignalKind::terminate());
+        oxcrawl_async::signal::unix::signal(oxcrawl_async::signal::unix::SignalKind::terminate());
     let engine = UringEngine::start(1, false).await?;
     let mut ingress =
         match RingHttpIngress::start_credentials(SocketAddr::from(([127, 0, 0, 1], 19673))) {
@@ -89,10 +89,10 @@ pub async fn serve_native_s3_credentials() -> io::Result<()> {
     let (sender, cache) = watch::channel(None);
     let result = {
         let refreshing = refresh(&engine, sender);
-        let interrupt = crawl4rs_async::signal::ctrl_c();
-        crawl4rs_async::pin!(refreshing, interrupt, termination);
+        let interrupt = oxcrawl_async::signal::ctrl_c();
+        oxcrawl_async::pin!(refreshing, interrupt, termination);
         loop {
-            crawl4rs_async::select! {
+            oxcrawl_async::select! {
                 _ = &mut refreshing => break Err(io::Error::other("credential refresher stopped")),
                 result = &mut interrupt => break result,
                 _ = &mut termination => break Ok(()),
@@ -100,7 +100,7 @@ pub async fn serve_native_s3_credentials() -> io::Result<()> {
                     let Some(RingHttpRequest { wire, reply }) = request else {
                         break Err(io::Error::other("credential ingress stopped"));
                     };
-                    let authorization = crawl4rs_core::run_cpu(move || authorize(&wire, &token)).await;
+                    let authorization = oxcrawl_core::run_cpu(move || authorize(&wire, &token)).await;
                     let wire = match authorization {
                         Err(status) => response(status, b"{}"),
                         Ok(()) => match cache.borrow().as_ref().and_then(NativeS3Credentials::document) {
@@ -173,7 +173,7 @@ mod tests {
         assert!(RingHttpIngress::start_credentials("0.0.0.0:0".parse().unwrap()).is_err());
         let address = SocketAddr::from((
             [127, 0, 0, 1],
-            crawl4rs_fetch_uring::ephemeral_loopback_port().unwrap(),
+            oxcrawl_fetch_uring::ephemeral_loopback_port().unwrap(),
         ));
         let mut ingress = RingHttpIngress::start_credentials(address).unwrap();
         let client = std::thread::spawn(move || {

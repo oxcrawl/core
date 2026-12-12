@@ -14,7 +14,7 @@ class TopologyTest(unittest.TestCase):
                                    'secrets': [{'name': 'PASSWORD', 'valueFrom': 'secret-reference'}],
                                    'mountPoints': [{'sourceVolume': name, 'containerPath': '/data'}],
                                    'linuxParameters': {'capabilities': {'add': ['IPC_LOCK']}}})
-        return {'family': 'crawl4rs', 'networkMode': 'host', 'containerDefinitions': containers,
+        return {'family': 'oxcrawl', 'networkMode': 'host', 'containerDefinitions': containers,
                 'taskDefinitionArn': 'old', 'executionRoleArn': 'execution-role',
                 'volumes': [{'name': c['name'], 'host': {'sourcePath': '/state/' + c['name']}}
                             for c in containers]}
@@ -60,7 +60,7 @@ class TopologyTest(unittest.TestCase):
             self.assertTrue(stopped('cluster', 'service', ['original-writer']))
 
     def test_ci_cannot_update_data_or_legacy_service(self):
-        arn = 'arn:aws:ecs:region:account:service/cluster/crawl4rs'
+        arn = 'arn:aws:ecs:region:account:service/cluster/oxcrawl'
         policy = {'Statement': [{'Sid': 'EcsReadRegister', 'Action': ['ecs:DescribeServices']}, {'Sid': 'EcsUpdate', 'Resource': arn, 'Action': 'ecs:UpdateService'}]}
         result = policy_for_split(policy, arn)
         resources = result['Statement'][1]['Resource']

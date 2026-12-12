@@ -15,7 +15,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 use xxhash_rust::xxh3::xxh3_64;
 
-/// Default logical partitions. Override with `CRAWL4RS_PARTITIONS` (cluster-wide).
+/// Default logical partitions. Override with `OXCRAWL_PARTITIONS` (cluster-wide).
 /// Keep this at least about `2 × fetch_replicas` so a new pod can take a share.
 pub const PARTITIONS: u32 = 256;
 /// How long a partition claim or replica heartbeat stays valid.
@@ -39,7 +39,7 @@ pub fn partitions() -> u32 {
     static N: OnceLock<u32> = OnceLock::new();
     *N.get_or_init(|| {
         std::env::var("OXCRAWL_PARTITIONS")
-            .or_else(|_| std::env::var("CRAWL4RS_PARTITIONS"))
+            .or_else(|_| std::env::var("OXCRAWL_PARTITIONS"))
             .ok()
             .and_then(|value| value.parse().ok())
             .filter(|n| *n >= 1)
@@ -64,7 +64,7 @@ pub struct FrontierItem {
     pub logical_page_id: String,
     /// Carries the logical page deadline and attempt history across worker lanes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub page_execution: Option<crawl4rs_core::ExecutionReport>,
+    pub page_execution: Option<oxcrawl_core::ExecutionReport>,
     pub id: String,
     pub crawl_id: String,
     pub tenant: String,
@@ -106,7 +106,7 @@ pub fn partition_of(host: &str) -> u32 {
     let name = if host.is_empty() {
         "_".to_string()
     } else {
-        crawl4rs_core::registrable_host(host)
+        oxcrawl_core::registrable_host(host)
     };
     (xxh3_64(name.as_bytes()) % u64::from(partitions())) as u32
 }

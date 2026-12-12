@@ -59,8 +59,8 @@
     "dirty_worktree": true,
     "sha256": {
       "target/english-quality-baseline": "f44ccbf72ef9be70714a3d9cf48344608aeaa6c8eab2cae01643cb2ed400fad0",
-      "target/debug/crawl4rs-english": "2181b6ce7f8d6ddc1dc0f7131b37c028243558a4cd0eb05165bd946a55e45e1c",
-      "target/debug/crawl4rs-quality": "3144c167dc214aae8980b7b6896bf46714afb9cff40a4761c5e9e957c5003023",
+      "target/debug/oxcrawl-english": "2181b6ce7f8d6ddc1dc0f7131b37c028243558a4cd0eb05165bd946a55e45e1c",
+      "target/debug/oxcrawl-quality": "3144c167dc214aae8980b7b6896bf46714afb9cff40a4761c5e9e957c5003023",
       "target/english-markdown-baseline.rs": "6493033833898baeb8e893c5281be704a5d52be23721ceed3e71d48000764561",
       "crates/html/src/markdown.rs": "740430c8be9e5cdf8341d1b8748bad14e308b5e1c29291b3f4d9d6fbca506503",
       "crates/bench/quality/english-sites.json": "379fa39228d161d789586ce7f66aabc50b0a1e86fe5bf0101deb61fbb65702bc"

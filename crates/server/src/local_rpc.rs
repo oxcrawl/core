@@ -1,13 +1,13 @@
 //! Local Admit RPC. OXRP v1 uses a binary frame header and JSON payloads.
 use crate::internal::WorkerState;
 use crate::service::{AdmitOutcome, BoundedOutput, FetchOutcome, RequestFailure};
-use crawl4rs_async::{
+use oxcrawl_async::{
     JoinSet, sleep,
     sync::{Semaphore, watch},
     timeout,
 };
-use crawl4rs_fetch_uring::{RingStreamConnection, RingStreamIngress};
-use crawl4rs_wire::{AdmitRequest, EventPoll, PageRequest, PageResponse};
+use oxcrawl_fetch_uring::{RingStreamConnection, RingStreamIngress};
+use oxcrawl_wire::{AdmitRequest, EventPoll, PageRequest, PageResponse};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{io, io::Write, path::Path, sync::Arc, time::Duration};
 use subtle::ConstantTimeEq;
@@ -62,7 +62,7 @@ pub(crate) async fn serve(
     let mut tasks = JoinSet::new();
     let reads = Arc::new(Semaphore::new(8));
     while !*shutdown.borrow() {
-        crawl4rs_async::select! {
+        oxcrawl_async::select! {
             biased;
             _ = shutdown.changed() => break,
             _ = tasks.join_next(), if !tasks.is_empty() => {},
@@ -109,7 +109,7 @@ async fn handle(
     })
     .await??;
     let mut unexpected = [0];
-    crawl4rs_async::select! {
+    oxcrawl_async::select! {
         _ = connection.closed => Ok(()),
         _ = reader.read(&mut unexpected) => Ok(()),
         result = dispatch(&state, &reads, op, body, &mut writer) => result,
@@ -121,7 +121,7 @@ async fn request<T: DeserializeOwned + Send + 'static>(
     bytes: Vec<u8>,
     admission: bool,
 ) -> Result<T, &'static str> {
-    let request = crawl4rs_core::run_cpu(move || serde_json::from_slice::<Request<T>>(&bytes))
+    let request = oxcrawl_core::run_cpu(move || serde_json::from_slice::<Request<T>>(&bytes))
         .await
         .map_err(|_| "invalid RPC request")?;
     if !state
@@ -149,7 +149,7 @@ async fn frame<T: Serialize + Send + 'static>(
     kind: u8,
     value: T,
 ) -> io::Result<()> {
-    let wire = crawl4rs_core::run_cpu(move || {
+    let wire = oxcrawl_core::run_cpu(move || {
         let mut output = BoundedOutput::new(RESPONSE_MAX + 10);
         let mut header = *b"OXRP\x01\x00\x00\x00\x00\x00";
         header[5] = kind;
@@ -177,8 +177,8 @@ async fn reject(writer: &mut Writer, message: &'static str) -> io::Result<()> {
 fn local_crawl(id: &str) -> bool {
     id.len() <= 128
         && !id.is_empty()
-        && crawl4rs_control::crawl_owner(id)
-            .is_none_or(|owner| crawl4rs_control::configured_region().as_deref() == Some(owner))
+        && oxcrawl_control::crawl_owner(id)
+            .is_none_or(|owner| oxcrawl_control::configured_region().as_deref() == Some(owner))
 }
 
 async fn dispatch(
@@ -248,13 +248,13 @@ async fn dispatch(
             };
             match result {
                 Ok(AdmitOutcome::Created { crawl_id }) => {
-                    frame(writer, 1, crawl4rs_wire::AdmitOutcome::Created { crawl_id }).await
+                    frame(writer, 1, oxcrawl_wire::AdmitOutcome::Created { crawl_id }).await
                 }
                 Ok(AdmitOutcome::Existing { crawl_id }) => {
                     frame(
                         writer,
                         1,
-                        crawl4rs_wire::AdmitOutcome::Existing { crawl_id },
+                        oxcrawl_wire::AdmitOutcome::Existing { crawl_id },
                     )
                     .await
                 }
@@ -324,7 +324,7 @@ async fn dispatch(
             #[derive(Deserialize)]
             struct Preflight {
                 urls: Vec<String>,
-                content_purpose: crawl4rs_core::ContentPurpose,
+                content_purpose: oxcrawl_core::ContentPurpose,
             }
             let body = decode!(Preflight, true);
             let pipeline = state.service.crawler.pipeline();
@@ -365,7 +365,7 @@ async fn dispatch(
 async fn subscribe(state: &WorkerState, writer: &mut Writer, body: Subscribe) -> io::Result<()> {
     let mut after = body.after.max(0);
     // Finite subscriptions allow a blue/green client to resume at its last cursor.
-    let deadline = crawl4rs_async::Instant::now() + Duration::from_secs(60);
+    let deadline = oxcrawl_async::Instant::now() + Duration::from_secs(60);
     loop {
         let terminal = match state.service.header(&body.id).await {
             Ok(Some(header)) => header.status != "running",
@@ -401,7 +401,7 @@ async fn subscribe(state: &WorkerState, writer: &mut Writer, body: Subscribe) ->
             )
             .await;
         } else {
-            if crawl4rs_async::Instant::now() >= deadline {
+            if oxcrawl_async::Instant::now() >= deadline {
                 return frame(writer, 3, ()).await;
             }
             sleep(Duration::from_millis(250)).await;
@@ -412,7 +412,7 @@ async fn subscribe(state: &WorkerState, writer: &mut Writer, body: Subscribe) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crawl4rs_control::{CrawlHeader, DirBlob, JobStore, MemoryFrontier, PostgresJobs};
+    use oxcrawl_control::{CrawlHeader, DirBlob, JobStore, MemoryFrontier, PostgresJobs};
     use serde_json::{Value, json};
     use tokio::net::UnixStream;
 
@@ -434,8 +434,8 @@ mod tests {
         })
         .await
         .unwrap();
-        let page = crawl4rs_core::PageDocument::from_result(
-            &crawl4rs_core::CrawlResult::failure("https://example.com", "fixture"),
+        let page = oxcrawl_core::PageDocument::from_result(
+            &oxcrawl_core::CrawlResult::failure("https://example.com", "fixture"),
             Vec::new(),
         );
         jobs.append_page(&id, &serde_json::to_value(page).unwrap())
@@ -446,14 +446,14 @@ mod tests {
         jobs.set_status(&id, "done").await.unwrap();
         let state = Arc::new(WorkerState {
             service: Arc::new(crate::service::CrawlService::new(
-                Arc::new(crawl4rs::Crawler::from_pipeline(crate::tests::pipeline())),
+                Arc::new(oxcrawl::Crawler::from_pipeline(crate::tests::pipeline())),
                 jobs.clone(),
                 Arc::new(DirBlob::open(directory.path().join("blobs")).unwrap()),
                 Arc::new(MemoryFrontier::cluster()),
                 crate::service::WorkerRole::Http,
                 None,
             )),
-            llm: Arc::new(crawl4rs_core::DisabledLlm),
+            llm: Arc::new(oxcrawl_core::DisabledLlm),
             token: Some("fixture-token".into()),
             audit_read_token: None,
             usage: None,
@@ -483,7 +483,7 @@ mod tests {
                         "admission": {
                             "tenant": "local-rpc-test",
                             "urls": ["https://example.com/"],
-                            "config": crawl4rs_core::CrawlerRunConfig::default(),
+                            "config": oxcrawl_core::CrawlerRunConfig::default(),
                             "idempotency_key": slot,
                         },
                         "early_result": false,

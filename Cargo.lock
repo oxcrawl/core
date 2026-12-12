@@ -1090,7 +1090,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "crawl4rs"
+name = "oxcrawl"
 version = "0.1.0"
 dependencies = [
  "async-trait",
@@ -1099,14 +1099,14 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "compio",
- "crawl4rs-async",
- "crawl4rs-core",
- "crawl4rs-extract",
- "crawl4rs-fetch-browser",
- "crawl4rs-fetch-uring",
- "crawl4rs-html",
- "crawl4rs-observe",
- "crawl4rs-schedule",
+ "oxcrawl-async",
+ "oxcrawl-core",
+ "oxcrawl-extract",
+ "oxcrawl-fetch-browser",
+ "oxcrawl-fetch-uring",
+ "oxcrawl-html",
+ "oxcrawl-observe",
+ "oxcrawl-schedule",
  "flate2",
  "http-body-util",
  "hyper 1.13.1",
@@ -1126,7 +1126,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "crawl4rs-async"
+name = "oxcrawl-async"
 version = "0.1.0"
 dependencies = [
  "compio",
@@ -1140,20 +1140,20 @@ dependencies = [
 ]
 
 [[package]]
-name = "crawl4rs-bench"
+name = "oxcrawl-bench"
 version = "0.1.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
  "bytes",
  "compio",
- "crawl4rs",
- "crawl4rs-async",
- "crawl4rs-core",
- "crawl4rs-fetch-uring",
- "crawl4rs-html",
- "crawl4rs-schedule",
- "crawl4rs-simd",
+ "oxcrawl",
+ "oxcrawl-async",
+ "oxcrawl-core",
+ "oxcrawl-fetch-uring",
+ "oxcrawl-html",
+ "oxcrawl-schedule",
+ "oxcrawl-simd",
  "csv",
  "flate2",
  "futures-util",
@@ -1172,27 +1172,27 @@ dependencies = [
 ]
 
 [[package]]
-name = "crawl4rs-billing"
+name = "oxcrawl-billing"
 version = "0.1.0"
 dependencies = [
  "async-trait",
  "compio",
- "crawl4rs-async",
- "crawl4rs-control",
+ "oxcrawl-async",
+ "oxcrawl-control",
  "tracing",
 ]
 
 [[package]]
-name = "crawl4rs-cli"
+name = "oxcrawl-cli"
 version = "0.1.0"
 dependencies = [
  "async-trait",
  "clap",
  "compio",
- "crawl4rs",
- "crawl4rs-async",
- "crawl4rs-control",
- "crawl4rs-server",
+ "oxcrawl",
+ "oxcrawl-async",
+ "oxcrawl-control",
+ "oxcrawl-server",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
@@ -1200,15 +1200,15 @@ dependencies = [
 ]
 
 [[package]]
-name = "crawl4rs-control"
+name = "oxcrawl-control"
 version = "0.1.0"
 dependencies = [
  "async-trait",
  "bytes",
  "compio",
- "crawl4rs-async",
- "crawl4rs-core",
- "crawl4rs-fetch-uring",
+ "oxcrawl-async",
+ "oxcrawl-core",
+ "oxcrawl-fetch-uring",
  "futures-util",
  "hmac",
  "http-body-util",
@@ -1232,7 +1232,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "crawl4rs-core"
+name = "oxcrawl-core"
 version = "0.1.0"
 dependencies = [
  "aho-corasick",
@@ -1244,7 +1244,7 @@ dependencies = [
  "calamine",
  "chardetng",
  "cms",
- "crawl4rs-async",
+ "oxcrawl-async",
  "csv",
  "der",
  "ego-tree",
@@ -1278,12 +1278,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "crawl4rs-extract"
+name = "oxcrawl-extract"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "crawl4rs-core",
- "crawl4rs-html",
+ "oxcrawl-core",
+ "oxcrawl-html",
  "regex",
  "scraper",
  "serde_json",
@@ -1292,14 +1292,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "crawl4rs-fetch-browser"
+name = "oxcrawl-fetch-browser"
 version = "0.1.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
- "crawl4rs-async",
- "crawl4rs-core",
- "crawl4rs-fetch-uring",
+ "oxcrawl-async",
+ "oxcrawl-core",
+ "oxcrawl-fetch-uring",
  "futures-util",
  "http-body-util",
  "hyper 1.13.1",
@@ -1317,17 +1317,17 @@ dependencies = [
 ]
 
 [[package]]
-name = "crawl4rs-fetch-uring"
+name = "oxcrawl-fetch-uring"
 version = "0.1.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
  "bytes",
  "core_affinity",
- "crawl4rs-async",
- "crawl4rs-core",
- "crawl4rs-html",
- "crawl4rs-simd",
+ "oxcrawl-async",
+ "oxcrawl-core",
+ "oxcrawl-html",
+ "oxcrawl-simd",
  "flate2",
  "hpack",
  "http 1.6.0",
@@ -1348,11 +1348,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "crawl4rs-html"
+name = "oxcrawl-html"
 version = "0.1.0"
 dependencies = [
  "brotli",
- "crawl4rs-core",
+ "oxcrawl-core",
  "ego-tree",
  "flate2",
  "htmd",
@@ -1365,13 +1365,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "crawl4rs-observe"
+name = "oxcrawl-observe"
 version = "0.1.0"
 dependencies = [
  "async-trait",
  "compio",
- "crawl4rs-async",
- "crawl4rs-core",
+ "oxcrawl-async",
+ "oxcrawl-core",
  "io-uring",
  "libc",
  "tempfile",
@@ -1379,14 +1379,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "crawl4rs-schedule"
+name = "oxcrawl-schedule"
 version = "0.1.0"
 dependencies = [
  "aho-corasick",
  "async-trait",
- "crawl4rs-async",
- "crawl4rs-core",
- "crawl4rs-simd",
+ "oxcrawl-async",
+ "oxcrawl-core",
+ "oxcrawl-simd",
  "flate2",
  "quick-xml 0.42.0",
  "redis",
@@ -1399,20 +1399,20 @@ dependencies = [
 ]
 
 [[package]]
-name = "crawl4rs-server"
+name = "oxcrawl-server"
 version = "0.1.0"
 dependencies = [
  "async-trait",
  "axum 0.8.9",
  "base64 0.23.1",
- "crawl4rs",
- "crawl4rs-async",
- "crawl4rs-control",
- "crawl4rs-core",
- "crawl4rs-extract",
- "crawl4rs-fetch-uring",
- "crawl4rs-html",
- "crawl4rs-wire",
+ "oxcrawl",
+ "oxcrawl-async",
+ "oxcrawl-control",
+ "oxcrawl-core",
+ "oxcrawl-extract",
+ "oxcrawl-fetch-uring",
+ "oxcrawl-html",
+ "oxcrawl-wire",
  "futures-util",
  "hyper-util",
  "serde",
@@ -1427,22 +1427,22 @@ dependencies = [
 ]
 
 [[package]]
-name = "crawl4rs-simd"
+name = "oxcrawl-simd"
 version = "0.1.0"
 dependencies = [
- "crawl4rs-simd",
+ "oxcrawl-simd",
  "memchr",
  "xxhash-rust",
 ]
 
 [[package]]
-name = "crawl4rs-wire"
+name = "oxcrawl-wire"
 version = "0.1.0"
 dependencies = [
  "bytes",
- "crawl4rs-async",
- "crawl4rs-control",
- "crawl4rs-core",
+ "oxcrawl-async",
+ "oxcrawl-control",
+ "oxcrawl-core",
  "http 1.6.0",
  "http-body-util",
  "hyper 1.13.1",
@@ -3091,11 +3091,11 @@ dependencies = [
  "axum 0.8.9",
  "clap",
  "compio",
- "crawl4rs",
- "crawl4rs-async",
- "crawl4rs-core",
- "crawl4rs-fetch-uring",
- "crawl4rs-html",
+ "oxcrawl",
+ "oxcrawl-async",
+ "oxcrawl-core",
+ "oxcrawl-fetch-uring",
+ "oxcrawl-html",
  "http 1.6.0",
  "http-body-util",
  "hyper 1.13.1",

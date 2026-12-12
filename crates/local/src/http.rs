@@ -3,7 +3,7 @@
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use axum::Router;
-use crawl4rs_fetch_uring::{RingStreamConnection, RingStreamIngress, STREAM_INGRESS_CONNECTIONS};
+use oxcrawl_fetch_uring::{RingStreamConnection, RingStreamIngress, STREAM_INGRESS_CONNECTIONS};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder;
 use hyper_util::service::TowerToHyperService;
@@ -16,7 +16,7 @@ pub async fn serve_mcp_http(
     addr: SocketAddr,
     token: Option<String>,
     server: LocalMcp,
-    shutdown: crawl4rs_async::sync::watch::Receiver<bool>,
+    shutdown: oxcrawl_async::sync::watch::Receiver<bool>,
 ) -> std::io::Result<SocketAddr> {
     let app = mcp_router(server, token);
     let ingress = RingStreamIngress::start(addr)?;
@@ -29,9 +29,9 @@ pub async fn serve_mcp_http(
 async fn serve_ingress(
     mut ingress: RingStreamIngress,
     app: Router,
-    mut shutdown: crawl4rs_async::sync::watch::Receiver<bool>,
+    mut shutdown: oxcrawl_async::sync::watch::Receiver<bool>,
 ) -> std::io::Result<()> {
-    crawl4rs_async::island::initialize();
+    oxcrawl_async::island::initialize();
     let mut builder = Builder::new(TokioExecutor::new());
     builder
         .http1()
@@ -39,9 +39,9 @@ async fn serve_ingress(
         .header_read_timeout(Duration::from_secs(10));
     builder.http2().max_concurrent_streams(64);
     let builder = Arc::new(builder);
-    let mut connections = crawl4rs_async::JoinSet::new();
+    let mut connections = oxcrawl_async::JoinSet::new();
     while !*shutdown.borrow() {
-        crawl4rs_async::select! {
+        oxcrawl_async::select! {
             biased;
             _ = shutdown.changed() => break,
             Some(result) = connections.join_next(), if !connections.is_empty() => {
@@ -55,10 +55,10 @@ async fn serve_ingress(
                 let service = TowerToHyperService::new(app.clone());
                 let mut signal = shutdown.clone();
                 connections.spawn(async move {
-                    crawl4rs_async::hyper_exec::serve_on_island(async move {
+                    oxcrawl_async::hyper_exec::serve_on_island(async move {
                         let connection = builder.serve_connection_with_upgrades(TokioIo::new(io), service);
-                        crawl4rs_async::pin!(connection);
-                        let result = crawl4rs_async::select! {
+                        oxcrawl_async::pin!(connection);
+                        let result = oxcrawl_async::select! {
                             biased;
                             _ = &mut closed => return,
                             _ = async {
@@ -67,7 +67,7 @@ async fn serve_ingress(
                                 }
                             } => {
                                 connection.as_mut().graceful_shutdown();
-                                crawl4rs_async::select! {
+                                oxcrawl_async::select! {
                                     result = &mut connection => result,
                                     _ = &mut closed => return,
                                 }
@@ -85,7 +85,7 @@ async fn serve_ingress(
     }
     ingress.stop_accepting();
     let drain = Duration::from_secs(5);
-    match crawl4rs_async::timeout(drain, async {
+    match oxcrawl_async::timeout(drain, async {
         while connections.join_next().await.is_some() {}
         ingress.join().await
     })

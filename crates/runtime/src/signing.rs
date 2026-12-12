@@ -2,7 +2,7 @@
 use crate::UringEngine;
 use async_trait::async_trait;
 use base64::{Engine, engine::general_purpose::STANDARD};
-use crawl4rs_core::{
+use oxcrawl_core::{
     CrawlError, FetchRequest, Fetcher,
     request_signing::{RequestSigner, SigningLease},
 };
@@ -224,12 +224,12 @@ impl RequestSigner for RegionalSigner {
         &self,
         base: Vec<u8>,
         lease: Option<SigningLease>,
-    ) -> Result<crawl4rs_core::web_bot_auth::SignatureBundle, CrawlError> {
+    ) -> Result<oxcrawl_core::web_bot_auth::SignatureBundle, CrawlError> {
         let lease =
             lease.ok_or_else(|| CrawlError::fetch("regional signing requires delivery lease"))?;
         // Keep the existing RPC path for compatibility with v3 workers and routing.
         let raw = self.request(base, Some(lease), "sign-v3").await?;
-        crawl4rs_core::run_cpu(move || serde_json::from_slice(&raw))
+        oxcrawl_core::run_cpu(move || serde_json::from_slice(&raw))
             .await
             .map_err(|_| CrawlError::fetch("invalid regional signature bundle"))
     }
@@ -257,7 +257,7 @@ impl RegionalSigner {
         if signature_base.len() > 4096 {
             return Err(CrawlError::fetch("signature base too large"));
         }
-        let body = crawl4rs_core::run_cpu(move || {
+        let body = oxcrawl_core::run_cpu(move || {
             serde_json::to_vec(&serde_json::json!({
                 "signature_base": STANDARD.encode(signature_base), "lease": lease,
             }))

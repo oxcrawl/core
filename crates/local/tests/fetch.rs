@@ -3,7 +3,8 @@
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use http_body_util::Full;
 use hyper::body::Bytes;
@@ -137,6 +138,163 @@ impl Drop for ResidentStop {
         }
         let _ = std::fs::remove_dir_all(&self.dir);
     }
+}
+
+#[test]
+fn fetch_many_overlaps_same_and_different_origins() {
+    let hold = Arc::new(Hold {
+        count: Mutex::new(0),
+        watch: tokio::sync::watch::channel(0usize).0,
+    });
+    let (port_tx, port_rx) = std::sync::mpsc::channel();
+    let server = Arc::clone(&hold);
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async move {
+            let first = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let second = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            port_tx
+                .send((
+                    first.local_addr().unwrap().port(),
+                    second.local_addr().unwrap().port(),
+                ))
+                .unwrap();
+            let left = accept_hold(first, Arc::clone(&server), true);
+            let right = accept_hold(second, server, false);
+            tokio::join!(left, right);
+        });
+    });
+    let (port_a, port_b) = port_rx.recv().unwrap();
+    let scratch = std::env::temp_dir().join(format!(
+        "oxcrawl-fetch-many-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&scratch).unwrap();
+    let socket = scratch.join("sock");
+    let _stop = ResidentStop {
+        dir: scratch.clone(),
+    };
+    let ready = run_fetch_env(&socket, &[&format!("http://127.0.0.1:{port_a}/ready")]);
+    assert!(ready.status.success(), "{}", failure_text(&ready, &scratch));
+
+    let one = format!("http://127.0.0.1:{port_a}/one");
+    let two = format!("http://127.0.0.1:{port_a}/two");
+    let three = format!("http://127.0.0.1:{port_b}/three");
+    let started = Instant::now();
+    let burst = run_fetch_env(
+        &socket,
+        &[
+            "--page-timeout-ms",
+            "8000",
+            one.as_str(),
+            two.as_str(),
+            three.as_str(),
+        ],
+    );
+    let elapsed = started.elapsed();
+    assert!(
+        burst.status.success(),
+        "{} elapsed {elapsed:?}",
+        failure_text(&burst, &scratch)
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "burst took {elapsed:?}; pages were not fetched together"
+    );
+    let stdout = String::from_utf8(burst.stdout).expect("utf-8 json");
+    let pages: Vec<serde_json::Value> =
+        serde_json::from_str(stdout.trim()).expect("json page array");
+    assert_eq!(pages.len(), 3, "{pages:?}");
+    for (page, url) in pages.iter().zip([&one, &two, &three]) {
+        assert_eq!(page["url"].as_str(), Some(url.as_str()));
+        assert_eq!(page["success"], true, "{page}");
+        assert!(
+            page["markdown"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Integration"),
+            "{page}"
+        );
+    }
+}
+
+struct Hold {
+    count: Mutex<usize>,
+    watch: tokio::sync::watch::Sender<usize>,
+}
+
+async fn accept_hold(listener: tokio::net::TcpListener, hold: Arc<Hold>, allow_ready: bool) {
+    loop {
+        let Ok((stream, _)) = listener.accept().await else {
+            break;
+        };
+        let hold = Arc::clone(&hold);
+        tokio::spawn(async move {
+            let _ = http1::Builder::new()
+                .serve_connection(
+                    TokioIo::new(stream),
+                    service_fn(move |request: Request<hyper::body::Incoming>| {
+                        let hold = Arc::clone(&hold);
+                        async move { hold_response(hold, allow_ready, request.uri().path()).await }
+                    }),
+                )
+                .await;
+        });
+    }
+}
+
+async fn hold_response(
+    hold: Arc<Hold>,
+    allow_ready: bool,
+    path: &str,
+) -> Result<Response<Full<Bytes>>, Infallible> {
+    if !(allow_ready && path == "/ready") {
+        let mut rx = hold.watch.subscribe();
+        {
+            let mut count = hold.count.lock().expect("hold count");
+            *count += 1;
+            let _ = hold.watch.send(*count);
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                if *rx.borrow() >= 3 {
+                    break;
+                }
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await;
+    }
+    let body = format!("<html><body><h1>Local page</h1><p>Integration {path}</p></body></html>");
+    Ok(Response::builder()
+        .status(200)
+        .header("content-type", "text/html")
+        .body(Full::new(Bytes::from(body)))
+        .unwrap())
+}
+
+fn run_fetch_env(socket: &Path, args: &[&str]) -> std::process::Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_oxcrawl-local"));
+    command
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("OXCRAWL_ROBOTS_REDIS_URL", "")
+        .env("OXCRAWL_IO_POLICY", "strict")
+        .env("OXCRAWL_LOCAL_SOCKET", socket)
+        .env("OXCRAWL_REQUEST_SIGNING_REQUIRED", "1")
+        .env("OXCRAWL_RPS", "1")
+        .arg("fetch")
+        .args(args);
+    command.output().expect("run oxcrawl-local fetch")
 }
 
 #[test]

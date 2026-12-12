@@ -16,8 +16,8 @@ page count, and Core configuration for repeat runs. Pass a number from 1 to
 2,000 after `measure` for a smaller run.
 
 ```sh
-OXCRAWL_ROBOTS_REDIS_URL= cargo run --release --locked -p crawl4rs-bench \
-  --bin crawl4rs-biglocal -- measure
+OXCRAWL_ROBOTS_REDIS_URL= cargo run --release --locked -p oxcrawl-bench \
+  --bin oxcrawl-biglocal -- measure
 ```
 
 The JSON result includes batch wall time, verified pages per second, failures,
@@ -32,8 +32,8 @@ To compare builds, run the same page count on the same host and keep the JSON
 from several independent processes per build.
 
 ```sh
-cargo build --release --locked -p crawl4rs-bench --bin crawl4rs-biglocal
-python3 crates/bench/quality/repeat_loopback.py target/release/crawl4rs-biglocal \
+cargo build --release --locked -p oxcrawl-bench --bin oxcrawl-biglocal
+python3 crates/bench/quality/repeat_loopback.py target/release/oxcrawl-biglocal \
   --pages 2000 --runs 5 > loopback-results.json
 ```
 
@@ -43,8 +43,8 @@ minimum, median, and maximum of throughput and of each trial's fetch and
 processing p99. Any incomplete trial makes the combined command exit nonzero.
 
 For the optional Crawl4AI comparison, install `scripts/requirements-compare.txt`
-in a Python environment, then start `crawl4rs-biglocal serve` in one terminal
-and run `CRAWL4AI_PYTHON=/path/to/python crawl4rs-biglocal compare` in another.
+in a Python environment, then start `oxcrawl-biglocal serve` in one terminal
+and run `CRAWL4AI_PYTHON=/path/to/python oxcrawl-biglocal compare` in another.
 Both commands use the same local fixtures on ports 8765 through 8780. The
 comparison prints a wall-time ratio only when both sides verify the full corpus.
 Core retains its normal publisher pacing in the comparison. The ratio includes
@@ -62,7 +62,7 @@ rate is capped at one request per second per host. Auto uses guarded Chromium.
 Run the two modes sequentially if collecting both.
 
 ```sh
-cargo build --locked -p crawl4rs-bench --bin scrape-content
+cargo build --locked -p oxcrawl-bench --bin scrape-content
 sha256sum dataset.csv target/debug/scrape-content > target/scrape-content-inputs.sha256
 target/debug/scrape-content auto < dataset.csv \
   > target/scrape-content-auto-rows.jsonl 2> target/scrape-content-auto.log
@@ -81,14 +81,14 @@ Firecrawl's published figures used its own harness and acquisition
 environment on the January 13, 2026 run.
 
 ```sh
-cargo run -p crawl4rs-cli --bin oxcrawl-worker -- probe-io
-cargo build -p crawl4rs-bench --bin crawl4rs-quality
-target/debug/crawl4rs-quality capture crates/bench/quality/sites.json target/quality-live-run
-target/debug/crawl4rs-quality replay target/quality-live-run before
+cargo run -p oxcrawl-cli --bin oxcrawl-worker -- probe-io
+cargo build -p oxcrawl-bench --bin oxcrawl-quality
+target/debug/oxcrawl-quality capture crates/bench/quality/sites.json target/quality-live-run
+target/debug/oxcrawl-quality replay target/quality-live-run before
 python3 crates/bench/quality/evaluate.py target/quality-live-run before
 python3 crates/bench/quality/diagnose.py target/quality-live-run
 # After a repair, replay the SAME saved decoded HTML, without fetching again.
-target/debug/crawl4rs-quality replay target/quality-live-run after
+target/debug/oxcrawl-quality replay target/quality-live-run after
 python3 crates/bench/quality/evaluate.py target/quality-live-run after
 python3 -m unittest discover -s crates/bench/quality -p 'test_*.py'
 ```
@@ -189,7 +189,7 @@ pixel match.
 
 # English website quality investigation
 
-The separate CI full-site comparison (`crawl4rs-site`) requires publisher
+The separate CI full-site comparison (`oxcrawl-site`) requires publisher
 permission to retain full bodies. A successful policy decision restricting
 retention to reference/immediate mode exits with status 78 and an explicit
 `result: unavailable`; CI records a notice, not a benchmark pass. It does not
@@ -209,9 +209,9 @@ Build the bench binaries and freeze the pre-change processor binary before
 editing production code:
 
 ```sh
-cargo build --locked -p crawl4rs-bench --bin crawl4rs-quality --bin crawl4rs-english
-cp target/debug/crawl4rs-quality target/english-quality-baseline
-target/debug/crawl4rs-english crates/bench/quality/english-sites.json target/english-live
+cargo build --locked -p oxcrawl-bench --bin oxcrawl-quality --bin oxcrawl-english
+cp target/debug/oxcrawl-quality target/english-quality-baseline
+target/debug/oxcrawl-english crates/bench/quality/english-sites.json target/english-live
 ```
 
 The last optional argument selects a site or one page ID, for example
@@ -253,7 +253,7 @@ same saved, decoded processor inputs:
 
 ```sh
 target/english-quality-baseline replay target/english-live before
-target/debug/crawl4rs-english replay target/english-live after 3
+target/debug/oxcrawl-english replay target/english-live after 3
 python3 crates/bench/quality/english_report.py \
   crates/bench/quality/english-sites.json target/english-live before after
 python3 -m unittest discover -s crates/bench/quality -p 'test_english_report.py'

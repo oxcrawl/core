@@ -227,7 +227,7 @@ resource "aws_db_instance" "gateway" {
   db_subnet_group_name          = aws_db_subnet_group.gateway[0].name
   parameter_group_name          = aws_db_parameter_group.gateway[0].name
   vpc_security_group_ids        = [aws_security_group.gateway_database[0].id]
-  db_name                       = "crawl4rs"
+  db_name                       = "oxcrawl"
   username                      = "gateway_admin"
   manage_master_user_password   = true
   master_user_secret_kms_key_id = var.gateway_database.kms_key_arn

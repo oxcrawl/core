@@ -215,17 +215,17 @@ jobs:
         env:
           OXCRAWL_ROBOTS_REDIS_URL: ""
         run: |
-          cargo test --locked -p crawl4rs \
+          cargo test --locked -p oxcrawl \
             --test http_crawl --test compliance --test child_frame --test rendered_text \
             -- --ignored --skip crawl_latency_fixtures --test-threads=1
       - name: Verify signed HTTP and Chromium requests at a local TLS origin
         run: |
-          python3 scripts/run-selected-rust-tests.py -p crawl4rs --lib --ignored --exact \
+          python3 scripts/run-selected-rust-tests.py -p oxcrawl --lib --ignored --exact \
             signed_wire_tests::worker_web_bot_auth_on_robots_documents_redirects_and_browser_resources
       - name: Verify crawls against public HTTPS endpoints
-        run: cargo test --locked -p crawl4rs --test https_live -- --ignored --skip authorized_9to5linux_feed_over_https
+        run: cargo test --locked -p oxcrawl --test https_live -- --ignored --skip authorized_9to5linux_feed_over_https
       - name: Build the compare binaries
-        run: cargo build -p crawl4rs-bench --release --locked --bin crawl4rs-compare --bin crawl4rs-site
+        run: cargo build -p oxcrawl-bench --release --locked --bin oxcrawl-compare --bin oxcrawl-site
       - name: Use the cached crawl4ai environment
         run: |
           set -euo pipefail
@@ -240,12 +240,12 @@ jobs:
           "$py" -m venv "$venv"
           "$venv/bin/pip" install --cache-dir "${RUNNER_TOOL_CACHE}/ci-cache/pip" -r scripts/requirements-compare.txt
           printf '%s\n' "$requirements_hash" > "$venv/requirements.sha256"
-      - name: Compare crawl4rs with crawl4ai
+      - name: Compare oxcrawl with crawl4ai
         env:
           CRAWL4AI_PYTHON: ${{ runner.tool_cache }}/ci-cache/c4ai-venv/bin/python
         run: |
           set -o pipefail
-          "$CARGO_TARGET_DIR/release/crawl4rs-compare" | tee "$RUNNER_TEMP/compare.txt"
+          "$CARGO_TARGET_DIR/release/oxcrawl-compare" | tee "$RUNNER_TEMP/compare.txt"
           {
             echo '```'
             cat "$RUNNER_TEMP/compare.txt"
@@ -257,7 +257,7 @@ jobs:
         run: |
           set -o pipefail
           set +e
-          "$CARGO_TARGET_DIR/release/crawl4rs-site" | tee "$RUNNER_TEMP/site.txt"
+          "$CARGO_TARGET_DIR/release/oxcrawl-site" | tee "$RUNNER_TEMP/site.txt"
           statuses=("${PIPESTATUS[@]}")
           set -e
           {

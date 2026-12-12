@@ -1,7 +1,7 @@
 //! Bounded, resumable English-site investigation. Ordinary I/O stays in bench.
 use async_trait::async_trait;
-use crawl4rs::*;
-use crawl4rs_schedule::RobotsCache;
+use oxcrawl::*;
+use oxcrawl_schedule::RobotsCache;
 use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
 use std::{
@@ -142,7 +142,7 @@ impl Fetcher for Capture {
                 std::fs::write(self.dir.join(format!("{stem}.body")), &p.body)?;
                 write_json(
                     &self.dir.join(format!("{stem}.json")),
-                    &json!({"requested":requested,"final_url":p.final_url,"status":p.status,"headers":p.headers,"truncated":p.truncated,"bytes":p.body.len(),"body_hash":crawl4rs_simd::xxh3(&p.body)}),
+                    &json!({"requested":requested,"final_url":p.final_url,"status":p.status,"headers":p.headers,"truncated":p.truncated,"bytes":p.body.len(),"body_hash":oxcrawl_simd::xxh3(&p.body)}),
                 );
             }
             Err(e) => write_json(
@@ -300,14 +300,14 @@ async fn main() {
         assert_eq!(
             args.len(),
             5,
-            "usage: crawl4rs-english replay ROOT LABEL ITERATIONS"
+            "usage: oxcrawl-english replay ROOT LABEL ITERATIONS"
         );
         replay(Path::new(&args[2]), &args[3], args[4].parse().unwrap()).await;
         return;
     }
     assert!(
         args.len() >= 3,
-        "usage: crawl4rs-english MANIFEST OUT [SITE|all] [http,auto|http|auto|browser]"
+        "usage: oxcrawl-english MANIFEST OUT [SITE|all] [http,auto|http|auto|browser]"
     );
     let modes = args.get(4).map(String::as_str);
     if let Some(modes) = modes {
@@ -362,7 +362,7 @@ async fn main() {
         RobotsCache::new(pipeline.http.clone(), default_user_agent())
             .with_coordinator(pipeline.host_pace.clone()),
     );
-    let environment = json!({"browser_protocol":"http1","modes":modes,"run":run,"ua":default_user_agent(),"io":owner.io_report(),"page_concurrency":2,"per_host_rps":1,"timeout_ms":30000,"max_retries":1,"browser_authorizations_per_attempt":MAX_REQUESTS,"max_body_bytes":MAX_BODY_BYTES,"browser_artifact_limit_bytes":16*1024*1024,"browser_wire_body_limit":"Chromium transport; artifact limit does not bound aggregate subresource bytes","viewport":[1280,720],"language":"en-US,en;q=0.8","source_hashes":{"markdown":crawl4rs_simd::xxh3(include_bytes!("../../html/src/markdown.rs")),"harness":crawl4rs_simd::xxh3(include_bytes!("english.rs")),"html":crawl4rs_simd::xxh3(include_bytes!("../../html/src/process.rs")),"pipeline":crawl4rs_simd::xxh3(include_bytes!("../../core/src/pipeline.rs")),"engine":crawl4rs_simd::xxh3(include_bytes!("../../fetch-uring/src/engine.rs")),"browser":crawl4rs_simd::xxh3(include_bytes!("../../fetch-browser/src/cdp.rs")),"reference":crawl4rs_simd::xxh3(include_bytes!("../quality/reference.js"))}});
+    let environment = json!({"browser_protocol":"http1","modes":modes,"run":run,"ua":default_user_agent(),"io":owner.io_report(),"page_concurrency":2,"per_host_rps":1,"timeout_ms":30000,"max_retries":1,"browser_authorizations_per_attempt":MAX_REQUESTS,"max_body_bytes":MAX_BODY_BYTES,"browser_artifact_limit_bytes":16*1024*1024,"browser_wire_body_limit":"Chromium transport; artifact limit does not bound aggregate subresource bytes","viewport":[1280,720],"language":"en-US,en;q=0.8","source_hashes":{"markdown":oxcrawl_simd::xxh3(include_bytes!("../../html/src/markdown.rs")),"harness":oxcrawl_simd::xxh3(include_bytes!("english.rs")),"html":oxcrawl_simd::xxh3(include_bytes!("../../html/src/process.rs")),"pipeline":oxcrawl_simd::xxh3(include_bytes!("../../core/src/pipeline.rs")),"engine":oxcrawl_simd::xxh3(include_bytes!("../../fetch-uring/src/engine.rs")),"browser":oxcrawl_simd::xxh3(include_bytes!("../../fetch-browser/src/cdp.rs")),"reference":oxcrawl_simd::xxh3(include_bytes!("../quality/reference.js"))}});
     write_json(&out.join(format!("environment-{run}.json")), &environment);
     let selected = sites.into_iter().filter(|s| {
         args.get(3).is_none_or(|filter| {
@@ -413,7 +413,7 @@ async fn replay(root: &Path, label: &str, iterations: usize) {
             if !r.success || r.html.is_empty() {
                 continue;
             }
-            let input_hash = crawl4rs_simd::xxh3(r.html.as_bytes());
+            let input_hash = oxcrawl_simd::xxh3(r.html.as_bytes());
             // result.html is the pipeline's decoded/format-routed processor input.
             // Do not decode it again using the original response charset.
             let page = FetchedPage {
@@ -425,7 +425,7 @@ async fn replay(root: &Path, label: &str, iterations: usize) {
                 ..Default::default()
             };
             let (p, mut samples) = run_cpu(move || {
-                use crawl4rs_html::HtmlProcessor;
+                use oxcrawl_html::HtmlProcessor;
                 let p = HtmlProcessor.process(&page, &Default::default());
                 let samples = (0..iterations)
                     .map(|_| {

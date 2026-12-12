@@ -147,10 +147,10 @@ The local HTTP test exercises HTML, Markdown, plain text, feeds, and GB18030.
 Run:
 
 ```sh
-cargo test -p crawl4rs-core -p crawl4rs-html -p crawl4rs-extract
-cargo test -p crawl4rs --test http_crawl
+cargo test -p oxcrawl-core -p oxcrawl-html -p oxcrawl-extract
+cargo test -p oxcrawl --test http_crawl
 cargo test --workspace
-cargo build --release -p crawl4rs-html --example quality_profile
+cargo build --release -p oxcrawl-html --example quality_profile
 /usr/bin/time -f 'peak_rss_kib=%M' target/release/examples/quality_profile 100000 30
 /usr/bin/time -f 'peak_rss_kib=%M' target/release/examples/quality_profile 1000000 10
 ```

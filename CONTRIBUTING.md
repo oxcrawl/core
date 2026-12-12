@@ -11,7 +11,7 @@ fixtures use containers, and the syscall checks use strace.
 From the repository root, build the worker and probe its admission path. The probe uses local fixtures and works without cloud credentials, TiKV, S3, or Chromium.
 
 ```bash
-cargo build --locked -p crawl4rs-cli
+cargo build --locked -p oxcrawl-cli
 OXCRAWL_ROLE=admit ./target/debug/oxcrawl-worker probe-io
 ```
 
@@ -55,7 +55,7 @@ On Linux with the required io_uring operations, run the loopback HTTP and
 publisher policy tests without a database or Chromium.
 
 ```bash
-OXCRAWL_ROBOTS_REDIS_URL= cargo test --locked -p crawl4rs --test http_crawl --test compliance
+OXCRAWL_ROBOTS_REDIS_URL= cargo test --locked -p oxcrawl --test http_crawl --test compliance
 ```
 
 Run the browser cases explicitly on Linux with Chromium on `PATH` and the
@@ -64,13 +64,13 @@ for rendered Markdown, iframe and shadow DOM projection, and request policy.
 The private runtime CI runs the same functional suite.
 
 ```bash
-OXCRAWL_ROBOTS_REDIS_URL= cargo test --release --locked -p crawl4rs \
+OXCRAWL_ROBOTS_REDIS_URL= cargo test --release --locked -p oxcrawl \
   --test http_crawl --test compliance --test child_frame --test rendered_text \
   -- --ignored --skip crawl_latency_fixtures --test-threads=1
 ```
 
 Run the latency fixture separately with
-`OXCRAWL_ROBOTS_REDIS_URL= cargo test --release --locked -p crawl4rs --test http_crawl -- --ignored --exact crawl_latency_fixtures --nocapture`
+`OXCRAWL_ROBOTS_REDIS_URL= cargo test --release --locked -p oxcrawl --test http_crawl -- --ignored --exact crawl_latency_fixtures --nocapture`
 to print cold and repeat navigation measurements.
 
 Run the cross-replica robots cache test with the same disposable Redis
@@ -141,7 +141,7 @@ All three fault tests run in the full suite.
 
 For transport changes, run the relevant `scripts/trace-*-io.sh` checks. For
 changes to the Rust batch APIs, run
-`cargo test --locked -p crawl4rs --test batch_stream` to check cancellation and
+`cargo test --locked -p oxcrawl --test batch_stream` to check cancellation and
 invalid inputs with an injected fetcher. The repository's
 `.github/workflows/ci.yml` lists the fixtures and checks run for each pull request.
 
@@ -151,7 +151,7 @@ verifies robots requests, both sides of a redirect, and browser resources
 with billing enabled and disabled.
 
 ```bash
-python3 scripts/run-selected-rust-tests.py -p crawl4rs --lib --ignored --exact \
+python3 scripts/run-selected-rust-tests.py -p oxcrawl --lib --ignored --exact \
   signed_wire_tests::worker_web_bot_auth_on_robots_documents_redirects_and_browser_resources
 ```
 
@@ -161,7 +161,7 @@ crawl and an added query parameter. Core applies its normal public destination
 and robots policy. Use the `browser` lane with Chromium on `PATH`.
 
 ```bash
-cargo build --locked -p crawl4rs-cli --bin oxcrawl-worker
+cargo build --locked -p oxcrawl-cli --bin oxcrawl-worker
 bash scripts/test-native-worker-handoff.sh target/debug/oxcrawl-worker http "$FIXTURE_URL"
 ```
 
@@ -171,7 +171,7 @@ while a signature is in flight, and activates the standby. It verifies one
 stored page for that job and for a second job submitted after the first
 worker has exited. Use a URL without credentials or a fragment.
 
-The private runtime CI job runs the public HTTPS smoke tests in a dedicated step. To run that step locally, use `cargo test --locked -p crawl4rs --test https_live -- --ignored --skip authorized_9to5linux_feed_over_https`. The 9to5Linux case requires explicit publisher authorization.
+The private runtime CI job runs the public HTTPS smoke tests in a dedicated step. To run that step locally, use `cargo test --locked -p oxcrawl --test https_live -- --ignored --skip authorized_9to5linux_feed_over_https`. The 9to5Linux case requires explicit publisher authorization.
 
 ## CI runners
 
@@ -257,7 +257,7 @@ The built-in PDF parser uses the pinned native `pdftotext-rs` library under
 `third_party/pdftotext-rs/`. When changing it, preserve the upstream file
 notices and Adobe data attribution, update
 `SUPPLEMENTAL_DEPENDENCY_LICENSES.txt`, and run
-`cargo test --locked -p crawl4rs-core --lib content::document_tests`.
+`cargo test --locked -p oxcrawl-core --lib content::document_tests`.
 The suite covers the 8 MiB UTF-8 output budget, incomplete ToUnicode maps,
 font-specific encodings, password handling, and nested Form XObjects.
 Verify any change to extraction order and text boundaries against
@@ -314,7 +314,7 @@ Follow the [Google Rust style guide](https://google.github.io/styleguide/rustgui
 The guide's own `[chrome]` and `[Fuchsia]` labels stay in those projects: flat `rust_library` layout, no `async`, no standard-library threads, `fuchsia_sync::Mutex`, and `rust_gtest_interop`. This repository is a Cargo workspace, uses Tokio, and uses Cargo tests. Lock poison is a bug: `expect` states the invariant, and `PoisonError::into_inner` is denied.
 
 - A non-leaf module only declares submodules and re-exports. `Crawler`, `TikvStore`, `RobotsCache`, and `Plane` each live in a leaf module. `pub use submodule::*` is the allowed non-leaf re-export. Do not add a new prelude. `use super::*` belongs in an inline `mod tests`. Import types unqualified. Call free functions through their module path.
-- Prefer `&str`, `&[T]`, and `Option<&T>` over `&String`, `&Vec<T>`, and `&Option<T>`. Return `Result` or `Option` for recoverable failures. Panic only for a broken invariant, and use `expect` with the invariant stated. Do not turn a panic into `Ok` or `Err`. `crawl4rs_core::fault::isolate` only carries a panic from a CPU worker so the caller can `resume_unwind`. The io_uring ingress thread catches only to abort before destructors drop kernel-visible buffers.
+- Prefer `&str`, `&[T]`, and `Option<&T>` over `&String`, `&Vec<T>`, and `&Option<T>`. Return `Result` or `Option` for recoverable failures. Panic only for a broken invariant, and use `expect` with the invariant stated. Do not turn a panic into `Ok` or `Err`. `oxcrawl_core::fault::isolate` only carries a panic from a CPU worker so the caller can `resume_unwind`. The io_uring ingress thread catches only to abort before destructors drop kernel-visible buffers.
 - Document observable behavior, errors, and panic or safety preconditions on public entry points. Give user-facing APIs a runnable example when a call sequence needs one. Each unsafe operation needs a local safety explanation covering the actual preconditions. For io_uring submissions, document the owner and how completion or cancellation ends kernel access. Justify performance-only unsafe with measurements. Use a reasoned item-level `#[expect]` when a lint conflicts with an existing interface or invariant.
 - Run formatting, strict Clippy, and the relevant tests locally before review. [Apache Iggy contributor guide](https://github.com/apache/iggy/blob/master/CONTRIBUTING.md#quality-checks)
 

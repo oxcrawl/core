@@ -29,7 +29,7 @@ def capture_tokens(root, row, label, count):
         return None, "non_html_source"
     warnings = quality.get("warnings") or []
     wire_truncated = any(
-        name.lower() == "x-crawl4rs-truncated" for name, _ in (result.get("response_headers") or [])
+        name.lower() == "x-oxcrawl-truncated" for name, _ in (result.get("response_headers") or [])
     )
     only_fit_artifact_capped = "fit_html_truncated" in warnings and not any(
         "truncated" in warning and warning != "fit_html_truncated" for warning in warnings

@@ -1,9 +1,9 @@
 //! Localhost comparisons of scans, gzip, and the fetch engines.
 
 use super::tokio_baseline::TokioFetcher;
-use crawl4rs_core::Fetcher;
-use crawl4rs_fetch_uring::UringEngine;
-use crawl4rs_simd::{find_header_end, find_header_end_scalar, isa, xxh3};
+use oxcrawl_core::Fetcher;
+use oxcrawl_fetch_uring::UringEngine;
+use oxcrawl_simd::{find_header_end, find_header_end_scalar, isa, xxh3};
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use std::io::Write;
@@ -16,8 +16,8 @@ pub async fn run() {
     bench_hash();
     bench_gzip();
     // Localhost hyper/Tokio fixtures stay on the excluded-client island.
-    crawl4rs_async::island::initialize();
-    crawl4rs_async::island::spawn(async {
+    oxcrawl_async::island::initialize();
+    oxcrawl_async::island::spawn(async {
         bench_fetch().await;
         bench_window().await;
         bench_h2_mux().await;
@@ -92,7 +92,7 @@ async fn bench_fetch() {
     let uring_elapsed = time_fetch(n, &url, &uring).await;
     let tokio_elapsed = time_fetch(n, &url, &tokio_fetcher).await;
     println!("localhost fetch x{n} uring={uring_elapsed:?} hyper={tokio_elapsed:?}");
-    if std::env::var("CRAWL4RS_SQPOLL").ok().as_deref() == Some("1") {
+    if std::env::var("OXCRAWL_SQPOLL").ok().as_deref() == Some("1") {
         match UringEngine::spawn(1, true) {
             Ok(engine) => {
                 let elapsed = time_fetch(n, &url, &engine).await;
@@ -106,15 +106,15 @@ async fn bench_fetch() {
 async fn time_fetch(
     n: usize,
     url: &str,
-    fetcher: &impl crawl4rs_core::Fetcher,
+    fetcher: &impl oxcrawl_core::Fetcher,
 ) -> std::time::Duration {
     let started = Instant::now();
     for i in 0..n {
-        let req = crawl4rs_core::FetchRequest {
+        let req = oxcrawl_core::FetchRequest {
             url: url.to_string(),
             timeout: std::time::Duration::from_secs(2),
             user_agent: "bench".into(),
-            ..crawl4rs_core::FetchRequest::default()
+            ..oxcrawl_core::FetchRequest::default()
         };
         fetcher
             .fetch(req)
@@ -186,11 +186,11 @@ fn serve_graph(listener: TcpListener, port: u16, pages: usize, delay: std::time:
 
 async fn time_deep(port: u16, window: usize, pages: usize) -> std::time::Duration {
     use async_trait::async_trait;
-    use crawl4rs_core::{
+    use oxcrawl_core::{
         CacheMode, CrawlerRunConfig, DeepCrawlConfig, DeepStrategy, FetchMode, FetchedPage,
         HostPace, Link, LinkSet, MemoryGate, PageProcessor, Pipeline, ProcessedPage,
     };
-    use crawl4rs_schedule::deep_crawl;
+    use oxcrawl_schedule::deep_crawl;
     use std::sync::Arc;
 
     struct Cap(usize);
@@ -232,9 +232,9 @@ async fn time_deep(port: u16, window: usize, pages: usize) -> std::time::Duratio
     impl Fetcher for NoBrowser {
         async fn fetch(
             &self,
-            req: crawl4rs_core::FetchRequest,
-        ) -> Result<FetchedPage, crawl4rs_core::CrawlError> {
-            Err(crawl4rs_core::CrawlError::fetch(format!(
+            req: oxcrawl_core::FetchRequest,
+        ) -> Result<FetchedPage, oxcrawl_core::CrawlError> {
+            Err(oxcrawl_core::CrawlError::fetch(format!(
                 "browser unused for {}",
                 req.url
             )))
@@ -247,21 +247,22 @@ async fn time_deep(port: u16, window: usize, pages: usize) -> std::time::Duratio
         site_policies: Arc::new(Vec::new()),
         http: http.clone(),
         browser: Arc::new(NoBrowser),
-        cache: Arc::new(crawl4rs_core::NullCache),
-        robots: Arc::new(crawl4rs_schedule::RobotsCache::new(
+        cache: Arc::new(oxcrawl_core::NullCache),
+        robots: Arc::new(oxcrawl_schedule::RobotsCache::new(
             http.clone(),
-            crawl4rs_core::default_user_agent(),
+            oxcrawl_core::default_user_agent(),
         )),
         process: Arc::new(HrefProc),
         extract: Arc::new(NoExtract),
-        limiter: Arc::new(crawl4rs_core::NoLimit),
+        limiter: Arc::new(oxcrawl_core::NoLimit),
         memory: Arc::new(Cap(window)),
-        browser_config: crawl4rs_core::BrowserConfig::default(),
+        browser_config: oxcrawl_core::BrowserConfig::default(),
         default_user_agent: "bench".into(),
-        hooks: Arc::new(crawl4rs_core::NoHooks),
+        hooks: Arc::new(oxcrawl_core::NoHooks),
         proxy_cursor: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         local_browser: true,
         host_pace: HostPace::new(),
+        unpaced: false,
     };
     let cfg = CrawlerRunConfig {
         cache_mode: CacheMode::Disabled,
@@ -290,13 +291,13 @@ async fn time_deep(port: u16, window: usize, pages: usize) -> std::time::Duratio
 struct NoExtract;
 
 #[async_trait::async_trait]
-impl crawl4rs_core::Extractor for NoExtract {
+impl oxcrawl_core::Extractor for NoExtract {
     async fn extract(
         &self,
-        _: &crawl4rs_core::ProcessedPage,
+        _: &oxcrawl_core::ProcessedPage,
         _: &str,
-        _: &crawl4rs_core::CrawlerRunConfig,
-    ) -> Result<Option<serde_json::Value>, crawl4rs_core::CrawlError> {
+        _: &oxcrawl_core::CrawlerRunConfig,
+    ) -> Result<Option<serde_json::Value>, oxcrawl_core::CrawlError> {
         Ok(None)
     }
 }
@@ -358,12 +359,12 @@ async fn bench_h2_mux() {
 }
 
 async fn h2_fetch(engine: &UringEngine, port: u16, path: &str) -> Vec<u8> {
-    let req = crawl4rs_core::FetchRequest {
+    let req = oxcrawl_core::FetchRequest {
         url: format!("http://127.0.0.1:{port}{path}"),
         timeout: std::time::Duration::from_secs(4),
         user_agent: "bench".into(),
         http2_prior_knowledge: true,
-        ..crawl4rs_core::FetchRequest::default()
+        ..oxcrawl_core::FetchRequest::default()
     };
     engine
         .fetch(req)

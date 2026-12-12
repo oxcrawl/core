@@ -14,8 +14,8 @@ DESCRIBE_ONLY = {
 
 
 def render(task, images):
-    if task["family"] != "crawl4rs-data" or task["networkMode"] != "host":
-        raise ValueError("Expected the Tokyo host-networked crawl4rs-data task")
+    if task["family"] != "oxcrawl-data" or task["networkMode"] != "host":
+        raise ValueError("Expected the Tokyo host-networked oxcrawl-data task")
     containers = {container["name"]: container for container in task["containerDefinitions"]}
     if len(task["containerDefinitions"]) != 3 or containers.keys() != {"pd", "tikv", "postgres"}:
         raise ValueError("Unexpected data task container set")

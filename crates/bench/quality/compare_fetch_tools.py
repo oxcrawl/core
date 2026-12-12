@@ -2,7 +2,7 @@
 """Time oxcrawl-local against fetch tools installed on this machine.
 
 Each URL is warmed up once, then timed twice. The recorded latency is the
-upper median, matching crawl4rs-deepseek. oxcrawl-local is the release CLI.
+upper median, matching oxcrawl-deepseek. oxcrawl-local is the release CLI.
 The warmup fetch starts the resident crawler; timed fetches reuse it. dsh is
 its default web_fetch: the http provider plus the tool's markdown, kept in
 one process the way the tool stays loaded inside dsh. Crawl4AI is included
@@ -67,7 +67,7 @@ def host_line():
 def oxcrawl_user_agent(binary):
     proc = subprocess.run([str(binary), "--version"], check=False, capture_output=True, text=True)
     version = proc.stdout.strip().split()[-1] if proc.stdout.strip() else "0.0.0"
-    return f"oxcrawl/{version} (+https://github.com/crawl4rs/core)"
+    return f"oxcrawl/{version} (+https://github.com/oxcrawl/core)"
 
 
 def run_timed(command, timeout):
@@ -363,7 +363,7 @@ def main():
     if layout is None:
         notes.append("dsh: not installed, or its web_fetch packages were not found")
         if os.environ.get("DEEPSEEK_API_KEY"):
-            notes.append("DEEPSEEK_API_KEY is set; run crawl4rs-deepseek --report for the billed Fetch API")
+            notes.append("DEEPSEEK_API_KEY is set; run oxcrawl-deepseek --report for the billed Fetch API")
         else:
             notes.append("DEEPSEEK_API_KEY is unset; DeepSeek Fetch was not called")
     else:
@@ -374,7 +374,7 @@ def main():
         except (OSError, RuntimeError, TimeoutError, json.JSONDecodeError) as exc:
             notes.append(f"dsh web_fetch: {exc}")
             if os.environ.get("DEEPSEEK_API_KEY"):
-                notes.append("DEEPSEEK_API_KEY is set; run crawl4rs-deepseek --report for the billed Fetch API")
+                notes.append("DEEPSEEK_API_KEY is set; run oxcrawl-deepseek --report for the billed Fetch API")
             else:
                 notes.append("DEEPSEEK_API_KEY is unset; DeepSeek Fetch was not called")
         finally:

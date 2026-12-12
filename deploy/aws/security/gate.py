@@ -12,7 +12,7 @@ _PATCH_FUNCTION_
 pause=PAUSE
 root=pathlib.Path(HOST_BACKUP_ROOT)
 if pause: root.mkdir(parents=True,exist_ok=False,mode=0o700)
-live=pathlib.Path('/etc/crawl4rs/nginx/default.conf.template')
+live=pathlib.Path('/etc/oxcrawl/nginx/default.conf.template')
 backup=root/'admission-template-before'
 container_backup=root/'admission-nginx-before'
 ids=subprocess.check_output(['docker','ps','-q','--filter','label=com.amazonaws.ecs.container-name=web'],text=True).split()

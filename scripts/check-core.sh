@@ -50,9 +50,9 @@ python3 scripts/test-native-abi.py
 printf '\nChecking formatting and linting\n'
 cargo fmt --all -- --check
 cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
-cargo clippy --locked -p crawl4rs-control --no-default-features --all-targets -- -D warnings
+cargo clippy --locked -p oxcrawl-control --no-default-features --all-targets -- -D warnings
 for features in tikv s3 local postgres-test-fixtures; do
-  cargo clippy --locked -p crawl4rs-control --no-default-features --all-targets --features "$features" -- -D warnings
+  cargo clippy --locked -p oxcrawl-control --no-default-features --all-targets --features "$features" -- -D warnings
 done
 
 printf '\nChecking API documentation\n'
@@ -61,14 +61,14 @@ cargo test --workspace --locked --doc
 
 printf '\nTesting with local or injected fixtures\n'
 cargo test --locked --lib \
-  -p crawl4rs-billing -p crawl4rs-core -p crawl4rs-extract -p crawl4rs-html -p crawl4rs-schedule -p crawl4rs-simd
-cargo test --locked -p crawl4rs-wire --lib
-python3 scripts/run-selected-rust-tests.py -p crawl4rs-fetch-uring --lib http1::tests:: h2::tests::
-python3 scripts/run-selected-rust-tests.py -p crawl4rs-control --lib \
+  -p oxcrawl-billing -p oxcrawl-core -p oxcrawl-extract -p oxcrawl-html -p oxcrawl-schedule -p oxcrawl-simd
+cargo test --locked -p oxcrawl-wire --lib
+python3 scripts/run-selected-rust-tests.py -p oxcrawl-fetch-uring --lib http1::tests:: h2::tests::
+python3 scripts/run-selected-rust-tests.py -p oxcrawl-control --lib \
   frontier::tests:: tikv::store::tests:: tikv::projections::tests:: tikv::public_archive::tests:: s3::tests:: local_postgres::tests::
-python3 scripts/run-selected-rust-tests.py -p crawl4rs-server --lib \
+python3 scripts/run-selected-rust-tests.py -p oxcrawl-server --lib \
   departure_board::tests:: lane_wake::tests:: service::discovery::tests:: service::fenced_write::tests:: service::page_bodies::tests:: \
   service::page_list::tests:: service::result_wait::tests:: service::trial::tests:: internal::response_tests::
-cargo test --locked -p crawl4rs --lib --test batch_stream --test adaptive
-cargo test --locked -p crawl4rs-cli --test startup
-cargo test --locked -p crawl4rs-bench --bin crawl4rs-biglocal
+cargo test --locked -p oxcrawl --lib --test batch_stream --test adaptive
+cargo test --locked -p oxcrawl-cli --test startup
+cargo test --locked -p oxcrawl-bench --bin oxcrawl-biglocal

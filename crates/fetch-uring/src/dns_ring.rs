@@ -1,6 +1,6 @@
 //! Bounded process-lifetime DNS ring workers. Jobs own buffers through all CQEs.
 use crate::ingress::{operation, timed};
-use crawl4rs_async::sync::{Semaphore, oneshot};
+use oxcrawl_async::sync::{Semaphore, oneshot};
 use io_uring::{IoUring, Probe, opcode, types};
 use socket2::SockAddr;
 use std::{
@@ -14,7 +14,7 @@ struct Job {
     host: String,
     deadline: Instant,
     reply: oneshot::Sender<io::Result<(Vec<IpAddr>, u32)>>,
-    _permit: crawl4rs_async::sync::OwnedSemaphorePermit,
+    _permit: oxcrawl_async::sync::OwnedSemaphorePermit,
 }
 pub(crate) struct Resolver {
     sender: mpsc::SyncSender<Job>,
@@ -89,7 +89,7 @@ impl Resolver {
             let (tx, rx) = mpsc::sync_channel(1);
             ready.push(rx);
             std::thread::Builder::new()
-                .name(format!("crawl4rs-dns-{index}"))
+                .name(format!("oxcrawl-dns-{index}"))
                 .spawn(move || {
                     let initialized = ring().and_then(|mut r| nameservers(&mut r).map(|s| (r, s)));
                     let (mut ring, servers) = match initialized {
@@ -146,7 +146,7 @@ impl Resolver {
             .map_err(|_| io::Error::other("DNS queue unavailable"))?;
         // The job retains its admission permit and any kernel-visible buffers
         // after the caller stops waiting. A queued job with no reader is skipped.
-        crawl4rs_async::timeout_at(deadline, rx)
+        oxcrawl_async::timeout_at(deadline, rx)
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "DNS deadline"))?
             .map_err(io::Error::other)?
@@ -506,7 +506,7 @@ mod tests {
             server.send_to(&reply, peer).unwrap();
         });
         let (addresses, ttl) = std::thread::Builder::new()
-            .name("crawl4rs-dns-t".into())
+            .name("oxcrawl-dns-t".into())
             .spawn(move || query(&mut ring().unwrap(), &[address], "fixture.test").unwrap())
             .unwrap()
             .join()
@@ -566,7 +566,7 @@ mod tests {
             kinds
         });
         let (addresses, ttl) = std::thread::Builder::new()
-            .name("crawl4rs-dns-lo".into())
+            .name("oxcrawl-dns-lo".into())
             .spawn(move || query(&mut ring().unwrap(), &[address], "loss.test").unwrap())
             .unwrap()
             .join()
@@ -654,7 +654,7 @@ mod tests {
             kinds
         });
         let (answers, _) = std::thread::Builder::new()
-            .name("crawl4rs-dns-sf".into())
+            .name("oxcrawl-dns-sf".into())
             .spawn(move || query(&mut ring().unwrap(), &[address], "servfail.test").unwrap())
             .unwrap()
             .join()
@@ -683,7 +683,7 @@ mod tests {
             kinds
         });
         let error = std::thread::Builder::new()
-            .name("crawl4rs-dns-sf".into())
+            .name("oxcrawl-dns-sf".into())
             .spawn(move || query(&mut ring().unwrap(), &[address], "persistent.test").unwrap_err())
             .unwrap()
             .join()

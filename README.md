@@ -10,9 +10,9 @@ or Chromium. Install the [build prerequisites](CONTRIBUTING.md#local-setup), the
 run these commands from the repository root.
 
 ```bash
-cargo build --locked -p crawl4rs-cli
+cargo build --locked -p oxcrawl-cli
 OXCRAWL_ROLE=admit ./target/debug/oxcrawl-worker probe-io
-OXCRAWL_ROBOTS_REDIS_URL= cargo test --locked -p crawl4rs --test http_crawl -- --exact crawls_a_local_page_over_http
+OXCRAWL_ROBOTS_REDIS_URL= cargo test --locked -p oxcrawl --test http_crawl -- --exact crawls_a_local_page_over_http
 ```
 
 The probe should report `worker_ingress_roundtrip: true` and
@@ -37,7 +37,7 @@ when automatic registration cannot merge an existing file.
 
 Linux uses the in-process io_uring crawler. macOS and Windows use the portable
 fetcher in `oxcrawl-local`: HTTP GET and HTML to Markdown through
-`crawl4rs-html`. Local fetch does not request robots.txt. The portable fetcher
+`oxcrawl-html`. Local fetch does not request robots.txt. The portable fetcher
 is not the io_uring engine. The regional worker still enforces robots.txt. `fetch_mode=browser` stays on the Linux engine when Chromium is
 installed. The regional worker remains Linux and io_uring.
 
@@ -59,11 +59,15 @@ and named `oxcrawl-local-<version>-<os>-<arch>.tar.gz`. The published set is
 `oxcrawl-local-0.1.0-darwin-aarch64.tar.gz`, or
 `oxcrawl-local-0.1.0-windows-x86_64.tar.gz`. Windows archives contain
 `oxcrawl-local.exe`.
-`oxcrawl-local fetch URL` prints Markdown. On Linux the first fetch starts a
-background crawler and later fetches reuse it until it has been idle for 10
-minutes. With no arguments the same binary
-speaks MCP on stdio. `oxcrawl-local --listen 127.0.0.1:8765` serves Streamable
-HTTP on `/mcp` with no token. A non-loopback address requires
+`oxcrawl-local fetch URL` prints Markdown. Several URLs in one command run at
+the same time and print a JSON array of page results. Local fetches are not
+signed and are not rate limited: `OXCRAWL_REQUEST_SIGNING_REQUIRED` and
+`OXCRAWL_RPS` do not apply. A publisher 429 or 503 still applies its cooldown.
+On Linux the first fetch starts a background crawler and later fetches reuse
+it until it has been idle for 10 minutes. With no arguments the same binary
+speaks MCP on stdio. `fetch_page` fetches one URL. `fetch_pages` fetches many
+URLs in parallel and does not follow links. `oxcrawl-local --listen 127.0.0.1:8765`
+serves Streamable HTTP on `/mcp` with no token. A non-loopback address requires
 `--token` or `OXCRAWL_LOCAL_TOKEN`, which is a local shared secret, not an
 account.
 

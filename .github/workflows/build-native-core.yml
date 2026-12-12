@@ -49,9 +49,9 @@ jobs:
           dockerfile=Dockerfile
           if [[ "$INCREMENTAL_TRIAL" == true ]]; then
             dockerfile="$RUNNER_TEMP/Dockerfile.core-incremental-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-            sed 's/cargo build --release/RUSTC_WRAPPER= CARGO_INCREMENTAL=1 cargo build --release/;s/id=crawl4rs-cargo-target,/id=crawl4rs-cargo-incremental-trial,/' Dockerfile > "$dockerfile"
+            sed 's/cargo build --release/RUSTC_WRAPPER= CARGO_INCREMENTAL=1 cargo build --release/;s/id=oxcrawl-cargo-target,/id=oxcrawl-cargo-incremental-trial,/' Dockerfile > "$dockerfile"
             grep -Fq 'RUSTC_WRAPPER= CARGO_INCREMENTAL=1 cargo build --release' "$dockerfile"
-            grep -Fq 'id=crawl4rs-cargo-incremental-trial,' "$dockerfile"
+            grep -Fq 'id=oxcrawl-cargo-incremental-trial,' "$dockerfile"
           fi
           base_repository=docker.io/library/ubuntu
           base_image="$base_repository:26.04"

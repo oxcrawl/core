@@ -6,15 +6,15 @@ use super::lane_assignments::{LaneAssignments, LanePull};
 pub(crate) use super::test_support::DelayedBlobs;
 pub(crate) use super::trial::{TRIAL_RESULT_BYTES, TrialResult};
 use super::trial::{Trial, TrialPeers};
-use crawl4rs::Crawler;
-use crawl4rs_async::sync::{Notify, OwnedSemaphorePermit, Semaphore};
-use crawl4rs_async::{JoinError, JoinSet};
-pub(in crate::service) use crawl4rs_control::{
+use oxcrawl::Crawler;
+use oxcrawl_async::sync::{Notify, OwnedSemaphorePermit, Semaphore};
+use oxcrawl_async::{JoinError, JoinSet};
+pub(in crate::service) use oxcrawl_control::{
     BlobStore, ControlError, CrawlEvent, CrawlHeader, CrawlListingScope, CrawlProgress,
     CrawlSummary, Frontier, FrontierItem, JobStore, LEASE_RENEW_MS, MAX_REDELIVERIES, PageUsage,
     StoppedDelivery, StoredPage, partition_of, unix_ms,
 };
-use crawl4rs_core::{
+use oxcrawl_core::{
     ArtifactRef, ChangeTracking, CrawlResult, CrawlerRunConfig, DNS_FAILURE_CACHE_TTL,
     DeepCrawlConfig, FailureCode, FetchMode, PageDocument, PathFilter, RetryClass, SitemapMode,
     artifact_owned, cache_scope_for, canonical_http_url, change_key, change_wants, host_name,
@@ -189,7 +189,7 @@ impl RequestFailure {
         }
     }
 
-    fn from_screen(error: crawl4rs_core::CrawlError) -> Self {
+    fn from_screen(error: oxcrawl_core::CrawlError) -> Self {
         let code = error.failure_code();
         if code == FailureCode::DnsNoPublicAddress {
             return Self::new(code, code.as_str());
@@ -301,7 +301,7 @@ impl CrawlService {
         from: u64,
         to: u64,
         after: String,
-    ) -> Result<serde_json::Value, crawl4rs_core::CrawlError> {
+    ) -> Result<serde_json::Value, oxcrawl_core::CrawlError> {
         crate::audit_anchor::search_audits(
             self.request_archive.as_ref(),
             url,
@@ -317,7 +317,7 @@ impl CrawlService {
         &self,
         id: &str,
         created: u64,
-    ) -> Result<serde_json::Value, crawl4rs_core::CrawlError> {
+    ) -> Result<serde_json::Value, oxcrawl_core::CrawlError> {
         crate::audit_anchor::public_request_proof(
             self.jobs.as_ref(),
             self.request_archive.as_ref(),
@@ -388,8 +388,8 @@ impl CrawlService {
     /// A completed crawl can return a page with `card.success == false`.
     ///
     /// ```
-    /// use crawl4rs_core::CrawlerRunConfig;
-    /// use crawl4rs_server::{CrawlService, FetchOutcome};
+    /// use oxcrawl_core::CrawlerRunConfig;
+    /// use oxcrawl_server::{CrawlService, FetchOutcome};
     ///
     /// async fn read_page(service: &CrawlService) -> Result<(), String> {
     ///     match service
@@ -514,8 +514,8 @@ impl CrawlService {
                 .allows(&cfg, lane_of(&cfg))
                 .map_err(|error| RequestFailure::new(FailureCode::WorkerRole, error))?;
             let browser = wants_browser(&cfg);
-            let llm = matches!(cfg.extraction, crawl4rs_core::ExtractionMode::Llm { .. });
-            let crawl_id = crawl4rs_control::regional_crawl_id();
+            let llm = matches!(cfg.extraction, oxcrawl_core::ExtractionMode::Llm { .. });
+            let crawl_id = oxcrawl_control::regional_crawl_id();
             let result = self
                 .crawler
                 .arun(url, cfg.clone())
@@ -523,7 +523,7 @@ impl CrawlService {
                 .await
                 .into_iter()
                 .next()
-                .unwrap_or_else(|| crawl4rs_core::CrawlResult::failure(url, "no page"));
+                .unwrap_or_else(|| oxcrawl_core::CrawlResult::failure(url, "no page"));
             let result = self.decorate(tenant, &cfg, result).await;
             let artifacts = self
                 .store_artifacts(tenant, &result)
@@ -552,7 +552,7 @@ impl CrawlService {
         cfg.batch = false;
         cfg.adaptive = None;
         cfg.deep
-            .get_or_insert_with(|| crawl4rs_core::DeepCrawlConfig {
+            .get_or_insert_with(|| oxcrawl_core::DeepCrawlConfig {
                 allow_subdomains: true,
                 ..Default::default()
             });
@@ -718,7 +718,7 @@ impl CrawlService {
         cfg.public_only = true;
         let pipeline = self.crawler.pipeline();
         if pipeline.approved_sources.is_some() {
-            crawl4rs_core::validate_network_config(pipeline, &cfg)
+            oxcrawl_core::validate_network_config(pipeline, &cfg)
                 .map_err(RequestFailure::from_screen)?;
             if cfg.c4a_script.is_some() {
                 return Err(invalid(
@@ -746,15 +746,15 @@ impl CrawlService {
             }
         }
         prepare_public(&mut cfg, tenant);
-        let screening_deadline = crawl4rs_async::Instant::now() + cfg.timeout();
-        let mut retry_at = crawl4rs_async::Instant::now();
+        let screening_deadline = oxcrawl_async::Instant::now() + cfg.timeout();
+        let mut retry_at = oxcrawl_async::Instant::now();
         let mut pending = Vec::new();
         for url in &urls {
             pipeline
                 .validate_approved_source(url, cfg.content_purpose)
                 .map_err(RequestFailure::from_screen)?;
             if let Err(error) = screen_public_url_diagnosed(url).await {
-                retry_at = crawl4rs_async::Instant::now() + DNS_FAILURE_CACHE_TTL;
+                retry_at = oxcrawl_async::Instant::now() + DNS_FAILURE_CACHE_TTL;
                 if error.failure_code() != FailureCode::Dns
                     || error.retry_class() != RetryClass::Transient
                     || retry_at >= screening_deadline
@@ -767,13 +767,13 @@ impl CrawlService {
         if !pending.is_empty() {
             // All pending seeds share one cache wait and one retry window.
             let deadline =
-                screening_deadline.min(crawl4rs_async::Instant::now() + Duration::from_secs(5));
-            crawl4rs_async::sleep_until(retry_at).await;
+                screening_deadline.min(oxcrawl_async::Instant::now() + Duration::from_secs(5));
+            oxcrawl_async::sleep_until(retry_at).await;
             for (url, first_error) in pending {
-                if crawl4rs_async::Instant::now() >= deadline {
+                if oxcrawl_async::Instant::now() >= deadline {
                     return Err(RequestFailure::from_screen(first_error));
                 }
-                crawl4rs_async::timeout_at(deadline, screen_public_url_diagnosed(url))
+                oxcrawl_async::timeout_at(deadline, screen_public_url_diagnosed(url))
                     .await
                     .map_err(|_| RequestFailure::from_screen(first_error))?
                     .map_err(RequestFailure::from_screen)?;
@@ -792,7 +792,7 @@ impl CrawlService {
                 .await
                 .map_err(admission)?
                 .ok_or_else(|| invalid("idempotent crawl no longer exists".into()))?;
-            let policy = crawl4rs_control::approved_policy_binding(&existing.payload_json)
+            let policy = oxcrawl_control::approved_policy_binding(&existing.payload_json)
                 .map_err(admission)?;
             if policy != self.approved_policy_fingerprint {
                 return Err(invalid(
@@ -807,7 +807,7 @@ impl CrawlService {
                 .map_err(RequestFailure::from_screen)?;
         }
         let direct = direct_id.is_some();
-        let id = direct_id.unwrap_or_else(crawl4rs_control::regional_crawl_id);
+        let id = direct_id.unwrap_or_else(oxcrawl_control::regional_crawl_id);
         if let Some(probe_id) = probe_id {
             tracing::info!(%probe_id, crawl_id = %id, stage = "admit_allocated", "page admission");
         }
@@ -910,7 +910,7 @@ impl CrawlService {
                 let service = self.clone();
                 let crawl_id = id.clone();
                 let tenant = tenant.to_string();
-                crawl4rs_async::spawn_detached(async move {
+                oxcrawl_async::spawn_detached(async move {
                     service.run_local(crawl_id, tenant, urls, cfg).await;
                 });
             }
@@ -971,7 +971,7 @@ impl CrawlService {
     async fn wake_lane(&self, lane: &str) {
         // The durable queue is the source of truth. A lost wake is recovered by polling.
         let _ =
-            crawl4rs_async::timeout(Duration::from_millis(250), self.frontier.signal_work(lane))
+            oxcrawl_async::timeout(Duration::from_millis(250), self.frontier.signal_work(lane))
                 .await;
         self.kick_frontier();
     }
@@ -1067,7 +1067,7 @@ impl CrawlService {
 
     /// Reads the next bounded batch of visible crawl events after the cursor.
     pub async fn events_after(&self, id: &str, after: i64) -> Result<Vec<CrawlEvent>, String> {
-        crawl4rs_async::timeout(EVENT_POLL_TIMEOUT, async {
+        oxcrawl_async::timeout(EVENT_POLL_TIMEOUT, async {
             if self.header(id).await?.is_none() {
                 return Ok(Vec::new());
             }
@@ -1110,7 +1110,7 @@ impl CrawlService {
     pub async fn header(&self, id: &str) -> Result<Option<CrawlHeader>, String> {
         let header = self.jobs.get(id).await.map_err(|err| err.to_string())?;
         Ok(header.filter(|row| {
-            crawl4rs_control::approved_policy_binding(&row.payload_json)
+            oxcrawl_control::approved_policy_binding(&row.payload_json)
                 .is_ok_and(|binding| binding == self.approved_policy_fingerprint)
         }))
     }
@@ -1311,7 +1311,7 @@ impl CrawlService {
         if bytes.len() as u64 != size {
             return Err("operation result size mismatch".into());
         }
-        let payload = crawl4rs_core::run_cpu(move || serde_json::from_slice(&bytes))
+        let payload = oxcrawl_core::run_cpu(move || serde_json::from_slice(&bytes))
             .await
             .map_err(|err| err.to_string())?;
         Ok(Some((payload, size)))
@@ -1321,7 +1321,7 @@ impl CrawlService {
     pub async fn drain_frontier(
         self: Arc<Self>,
         replica: String,
-        shutdown: crawl4rs_async::sync::watch::Receiver<bool>,
+        shutdown: oxcrawl_async::sync::watch::Receiver<bool>,
     ) {
         self.activate_direct_pages();
         let lanes = self.role.lanes().iter().map(|&lane| {
@@ -1336,10 +1336,10 @@ impl CrawlService {
 
     pub async fn expire_projections(
         &self,
-        mut shutdown: crawl4rs_async::sync::watch::Receiver<bool>,
+        mut shutdown: oxcrawl_async::sync::watch::Receiver<bool>,
     ) {
         while !*shutdown.borrow() {
-            let result = crawl4rs_async::select! {
+            let result = oxcrawl_async::select! {
                 result = self.jobs.purge_expired_projections() => result,
                 _ = shutdown.changed() => return,
             };
@@ -1354,8 +1354,8 @@ impl CrawlService {
                     Duration::from_secs(30)
                 }
             };
-            crawl4rs_async::select! {
-                _ = crawl4rs_async::sleep(wait) => {},
+            oxcrawl_async::select! {
+                _ = oxcrawl_async::sleep(wait) => {},
                 _ = shutdown.changed() => return,
             }
         }
@@ -1369,14 +1369,14 @@ impl CrawlService {
         self: Arc<Self>,
         replica: String,
         lane: &'static str,
-        mut shutdown: crawl4rs_async::sync::watch::Receiver<bool>,
+        mut shutdown: oxcrawl_async::sync::watch::Receiver<bool>,
         drain_grace: Duration,
     ) {
         let mut deliveries = JoinSet::new();
         let deadline = self
             .run_lane(&replica, lane, &mut deliveries, &mut shutdown, drain_grace)
             .await;
-        if crawl4rs_async::timeout_at(deadline, async {
+        if oxcrawl_async::timeout_at(deadline, async {
             while let Some(result) = deliveries.join_next().await {
                 report_delivery_exit(lane, result);
             }
@@ -1387,7 +1387,7 @@ impl CrawlService {
             // Stop renewing unfinished deliveries so another replica can reclaim them.
             deliveries.shutdown().await;
         }
-        let handoff = crawl4rs_async::timeout(
+        let handoff = oxcrawl_async::timeout(
             Duration::from_secs(1),
             self.frontier.leave_lane(&replica, lane),
         )
@@ -1403,10 +1403,10 @@ impl CrawlService {
         replica: &str,
         lane: &'static str,
         deliveries: &mut JoinSet<()>,
-        shutdown: &mut crawl4rs_async::sync::watch::Receiver<bool>,
+        shutdown: &mut oxcrawl_async::sync::watch::Receiver<bool>,
         drain_grace: Duration,
-    ) -> crawl4rs_async::Instant {
-        use crawl4rs_async::Instant as TokioInstant;
+    ) -> oxcrawl_async::Instant {
+        use oxcrawl_async::Instant as TokioInstant;
 
         let capacity = lane_concurrency(lane) - self.direct_page_capacity(lane);
         let mut next_epoch = TokioInstant::now();
@@ -1414,7 +1414,7 @@ impl CrawlService {
         let mut wake_epoch = 0;
         let mut targeted_pulls = 0;
         loop {
-            crawl4rs_async::select! {
+            oxcrawl_async::select! {
                 biased;
                 _ = shutdown.wait_for(|stopped| *stopped) => return TokioInstant::now() + drain_grace,
                 () = async {
@@ -1515,7 +1515,7 @@ impl CrawlService {
                     .deadline()
                     .saturating_duration_since(TokioInstant::now()),
             );
-            crawl4rs_async::select! {
+            oxcrawl_async::select! {
                 biased;
                 _ = shutdown.wait_for(|stopped| *stopped) => return TokioInstant::now() + drain_grace,
                 Some(result) = deliveries.join_next(), if !deliveries.is_empty() => {
@@ -1545,7 +1545,7 @@ impl CrawlService {
             Ok(batch) => batch,
             Err(err) => {
                 tracing::debug!(%err, "frontier pull");
-                crawl4rs_async::sleep(Duration::from_millis(500)).await;
+                oxcrawl_async::sleep(Duration::from_millis(500)).await;
                 return false;
             }
         };
@@ -1580,7 +1580,7 @@ impl CrawlService {
             cfg.adaptive = None;
         }
         let browser = wants_browser(&cfg);
-        let llm = matches!(cfg.extraction, crawl4rs_core::ExtractionMode::Llm { .. });
+        let llm = matches!(cfg.extraction, oxcrawl_core::ExtractionMode::Llm { .. });
         for url in urls {
             if self.is_cancelled(&crawl_id).await {
                 self.emit(&crawl_id, "cancelled", json!({})).await;
@@ -1688,11 +1688,11 @@ impl CrawlService {
             blobs: self.request_archive.clone(),
             item: item.clone(),
             board: Some(self.board.clone()),
-            page_billing: crawl4rs_async::sync::OnceCell::new(),
+            page_billing: oxcrawl_async::sync::OnceCell::new(),
         });
-        crawl4rs_core::request_signing::with_request_audit(
+        oxcrawl_core::request_signing::with_request_audit(
             audit,
-            crawl4rs_control::with_item_lease(
+            oxcrawl_control::with_item_lease(
                 item.clone(),
                 self.run_watched(item, WATCH_EVERY, Duration::from_millis(LEASE_RENEW_MS)),
             ),
@@ -1716,7 +1716,7 @@ impl CrawlService {
             at_ms = unix_ms(), event = "claimed", redelivered = item.redelivered,
             "page queue lifecycle");
         // Box the execution future to keep its state off the worker's stack.
-        let stopped = crawl4rs_async::select! {
+        let stopped = oxcrawl_async::select! {
             biased;
             stopped = self.watch_frontier_item(item, logical_page_id, watch_every, renew_every) => stopped?,
             outcome = Box::pin(self.run_frontier_item(item)) => return outcome,
@@ -1740,14 +1740,14 @@ impl CrawlService {
         renew_every: Duration,
     ) -> Result<Option<StopReason>, String> {
         let mut tick =
-            crawl4rs_async::interval_at(crawl4rs_async::Instant::now() + watch_every, watch_every);
-        tick.set_missed_tick_behavior(crawl4rs_async::MissedTickBehavior::Skip);
-        let mut renewed = crawl4rs_async::Instant::now();
+            oxcrawl_async::interval_at(oxcrawl_async::Instant::now() + watch_every, watch_every);
+        tick.set_missed_tick_behavior(oxcrawl_async::MissedTickBehavior::Skip);
+        let mut renewed = oxcrawl_async::Instant::now();
         loop {
             tick.tick().await;
             if renewed.elapsed() >= renew_every {
                 let renewal =
-                    crawl4rs_async::timeout(WATCH_REQUEST_TIMEOUT, self.frontier.renew(item))
+                    oxcrawl_async::timeout(WATCH_REQUEST_TIMEOUT, self.frontier.renew(item))
                         .await
                         .unwrap_or_else(|_| Err(ControlError::msg("lease renewal timed out")));
                 if let Err(err) = renewal {
@@ -1763,10 +1763,10 @@ impl CrawlService {
                         "page execution interrupted");
                     return Err(format!("lease renewal failed: {err}"));
                 }
-                renewed = crawl4rs_async::Instant::now();
+                renewed = oxcrawl_async::Instant::now();
             }
             let status =
-                crawl4rs_async::timeout(WATCH_REQUEST_TIMEOUT, self.jobs.get(&item.crawl_id));
+                oxcrawl_async::timeout(WATCH_REQUEST_TIMEOUT, self.jobs.get(&item.crawl_id));
             if let Ok(Ok(header)) = status.await {
                 let Some(header) = header.filter(|header| header.status != "purging") else {
                     return Ok(None);
@@ -1783,7 +1783,7 @@ impl CrawlService {
         item: &FrontierItem,
         header: &CrawlHeader,
     ) -> Result<(), String> {
-        if crawl4rs_control::approved_policy_binding(&header.payload_json)
+        if oxcrawl_control::approved_policy_binding(&header.payload_json)
             .is_ok_and(|binding| binding == self.approved_policy_fingerprint)
         {
             return Ok(());
@@ -1907,7 +1907,7 @@ impl CrawlService {
         }
         let mut cfg = spec.config.clone();
         if let Some(report) = &item.page_execution {
-            cfg.execution = Some(Arc::new(crawl4rs_core::ExecutionContext {
+            cfg.execution = Some(Arc::new(oxcrawl_core::ExecutionContext {
                 report: std::sync::Mutex::new(report.clone()),
             }));
         }
@@ -1935,7 +1935,7 @@ impl CrawlService {
             return self.complete_item(&item.crawl_id, &item.id).await;
         }
         let browser = wants_browser(&cfg);
-        let llm = matches!(cfg.extraction, crawl4rs_core::ExtractionMode::Llm { .. });
+        let llm = matches!(cfg.extraction, oxcrawl_core::ExtractionMode::Llm { .. });
         // The public pipeline screens before any network access (including
         // robots); repeating that DNS lookup here adds no safety.
         let acquisition = Instant::now();
@@ -1951,9 +1951,9 @@ impl CrawlService {
         };
         let results = if self.trial.robots.is_some()
             && let Some(probe_id) = probe_id
-            && let Ok(origin) = crawl4rs_core::origin(&item.url)
+            && let Ok(origin) = oxcrawl_core::origin(&item.url)
         {
-            crawl4rs_core::with_page_probe(Some((origin, probe_id.to_string())), run).await
+            oxcrawl_core::with_page_probe(Some((origin, probe_id.to_string())), run).await
         } else {
             run.await
         };
@@ -1978,9 +1978,9 @@ impl CrawlService {
                 && result
                     .policy
                     .as_ref()
-                    .is_some_and(|p| p.saving_mode == crawl4rs_core::SavingMode::Full)
+                    .is_some_and(|p| p.saving_mode == oxcrawl_core::SavingMode::Full)
             {
-                let card = crawl4rs_core::PageCard::from_result(&result);
+                let card = oxcrawl_core::PageCard::from_result(&result);
                 if !card.markdown.is_empty() {
                     self.jobs
                         .append_event(
@@ -2048,7 +2048,7 @@ impl CrawlService {
                 None
             };
             let links = result.links;
-            crawl4rs_core::run_cpu(move || {
+            oxcrawl_core::run_cpu(move || {
                 let filter = DiscoveryFilter::new(spec);
                 let children = filter.child_urls(&page_url, &links);
                 let retained = retain.map(|permit| RetainedSitemapFilter {
@@ -2062,7 +2062,7 @@ impl CrawlService {
             (Vec::new(), None)
         };
         if !delay.is_zero() && (!children.is_empty() || seed_sitemap) {
-            crawl4rs_async::sleep(delay).await;
+            oxcrawl_async::sleep(delay).await;
         }
         if !children.is_empty() {
             let lane = lane_of(&spec.config);
@@ -2098,7 +2098,7 @@ impl CrawlService {
     async fn handoff_to_browser(
         &self,
         item: &FrontierItem,
-        execution: Option<crawl4rs_core::ExecutionReport>,
+        execution: Option<oxcrawl_core::ExecutionReport>,
         direct_offers: bool,
     ) -> Result<(), String> {
         let mut next = item.clone();
@@ -2199,19 +2199,19 @@ impl CrawlService {
         watch_commit: bool,
         allow_early: bool,
     ) -> (Result<PageDocument, RequestFailure>, bool) {
-        let deadline = crawl4rs_async::Instant::now() + timeout;
+        let deadline = oxcrawl_async::Instant::now() + timeout;
         let durable = self.wait_page(crawl_id, timeout, include_html);
-        crawl4rs_async::pin!(durable);
+        oxcrawl_async::pin!(durable);
         if let Some(mut waiter) = watch_commit
             .then(|| self.wait_trial_result(crawl_id))
             .flatten()
         {
-            crawl4rs_async::select! {
+            oxcrawl_async::select! {
                 outcome = &mut durable => (outcome, false),
                 signal = &mut waiter.receiver => match signal {
                     Ok(TrialResult::Early(document)) if allow_early => (Ok(*document), true),
                     Ok(TrialResult::Committed) => {
-                        let remaining = deadline.saturating_duration_since(crawl4rs_async::Instant::now());
+                        let remaining = deadline.saturating_duration_since(oxcrawl_async::Instant::now());
                         (self.wait_page(crawl_id, remaining, include_html).await, false)
                     }
                     _ => (durable.await, false),
@@ -2229,7 +2229,7 @@ impl CrawlService {
         output: T,
         result: &CrawlResult,
     ) -> Result<(), String> {
-        let encoded = crawl4rs_core::run_cpu(move || {
+        let encoded = oxcrawl_core::run_cpu(move || {
             let mut bytes = BoundedOutput::new(LEGACY_OUTPUT_BYTES as usize);
             serde_json::to_writer(&mut bytes, &output)?;
             Ok::<_, serde_json::Error>(bytes.into_bytes())
@@ -2280,12 +2280,12 @@ impl CrawlService {
             || !result
                 .policy
                 .as_ref()
-                .is_some_and(|policy| policy.saving_mode == crawl4rs_core::SavingMode::Full)
+                .is_some_and(|policy| policy.saving_mode == oxcrawl_core::SavingMode::Full)
         {
             skipped("ineligible_result");
             return;
         }
-        let Some(audit) = crawl4rs_core::request_signing::current_request_audit() else {
+        let Some(audit) = oxcrawl_core::request_signing::current_request_audit() else {
             skipped("audit_unavailable");
             return;
         };
@@ -2311,7 +2311,7 @@ impl CrawlService {
             skipped("body_limit");
             return;
         }
-        match crawl4rs_async::timeout(
+        match oxcrawl_async::timeout(
             Duration::from_millis(40),
             self.frontier.verify_relay_lease(item, 40),
         )
@@ -2442,7 +2442,7 @@ impl CrawlService {
         &self,
         crawl_id: &str,
         item_id: Option<&str>,
-    ) -> Result<Option<crawl4rs_core::publisher_billing::PageBilling>, String> {
+    ) -> Result<Option<oxcrawl_core::publisher_billing::PageBilling>, String> {
         let prepared = async {
             if item_id.is_none() {
                 return Ok(None);
@@ -2461,7 +2461,7 @@ impl CrawlService {
             {
                 return Ok(None);
             }
-            let audit = crawl4rs_core::request_signing::current_request_audit()
+            let audit = oxcrawl_core::request_signing::current_request_audit()
                 .ok_or("missing page audit")?;
             // Fenced publication still validates the lease at commit time.
             let billing = audit
@@ -2501,7 +2501,7 @@ impl CrawlService {
             Some(item_id) => {
                 let started = Instant::now();
                 let metrics =
-                    crawl4rs_control::active_item_lane().map(|lane| self.lane_metrics(lane));
+                    oxcrawl_control::active_item_lane().map(|lane| self.lane_metrics(lane));
                 let write = retry_fenced_write("append page", || {
                     self.jobs.publish_page(
                         crawl_id,
@@ -2780,7 +2780,7 @@ impl CrawlService {
     async fn store_artifacts(
         &self,
         tenant: &str,
-        result: &crawl4rs_core::CrawlResult,
+        result: &oxcrawl_core::CrawlResult,
     ) -> Result<Vec<ArtifactRef>, String> {
         let mut objects = Vec::with_capacity(4);
         if !result.html.is_empty() {
@@ -2810,7 +2810,7 @@ impl CrawlService {
         if result
             .policy
             .as_ref()
-            .is_some_and(|p| p.saving_mode != crawl4rs_core::SavingMode::Full)
+            .is_some_and(|p| p.saving_mode != oxcrawl_core::SavingMode::Full)
         {
             if let Some(change) = &cfg.change {
                 let _ = self
@@ -2931,7 +2931,7 @@ impl CrawlService {
         };
         let started = Instant::now();
         let urls =
-            match crawl4rs::seed_sitemaps(self.crawler.pipeline(), &origin, &spec.config).await {
+            match oxcrawl::seed_sitemaps(self.crawler.pipeline(), &origin, &spec.config).await {
                 Ok(urls) => urls,
                 Err(error) => {
                     tracing::warn!(%crawl_id, event = "discovery_failed", stage = "discovery",
@@ -2946,7 +2946,7 @@ impl CrawlService {
             urls
         } else {
             let page_url = page_url.to_owned();
-            crawl4rs_core::run_cpu(move || {
+            oxcrawl_core::run_cpu(move || {
                 let urls = urls.iter().map(String::as_str);
                 match retained {
                     Some(retained) => retained.filter.urls(&page_url, urls),
@@ -2983,7 +2983,7 @@ impl CrawlService {
         };
         #[cfg(test)]
         {
-            crawl4rs_core::screen_public_url(url).await?;
+            oxcrawl_core::screen_public_url(url).await?;
             self.discover_map(tenant, url, options).await
         }
         #[cfg(not(test))]
@@ -3039,7 +3039,7 @@ impl CrawlService {
         let mut links = Vec::new();
         if sitemap != SitemapMode::Skip
             && let Some(origin) = origin_of(url)
-            && let Ok(found) = crawl4rs::seed_sitemaps(
+            && let Ok(found) = oxcrawl::seed_sitemaps(
                 self.crawler.pipeline(),
                 &origin,
                 &CrawlerRunConfig {
@@ -3056,7 +3056,7 @@ impl CrawlService {
             let mut cfg = CrawlerRunConfig::default();
             cfg.validate()?;
             prepare_public(&mut cfg, tenant);
-            cfg.cache_mode = crawl4rs_core::CacheMode::Disabled;
+            cfg.cache_mode = oxcrawl_core::CacheMode::Disabled;
             cfg.fetch_mode = FetchMode::Http;
             cfg.include_links = true;
             if let Some(page) = self.crawler.arun(url, cfg).await.into_iter().next() {
@@ -3124,7 +3124,7 @@ impl CrawlService {
     }
 
     pub fn preview(&self, prompt: &str) -> serde_json::Value {
-        crawl4rs_core::preview_crawl(prompt)
+        oxcrawl_core::preview_crawl(prompt)
     }
 }
 
@@ -3157,11 +3157,11 @@ impl BoundedOutput {
 /// Keep the admission slot until the transport releases its last byte slice.
 pub(crate) fn response_bytes(
     bytes: Vec<u8>,
-    permit: crawl4rs_async::sync::SemaphorePermit<'static>,
+    permit: oxcrawl_async::sync::SemaphorePermit<'static>,
 ) -> axum::body::Bytes {
     struct Payload {
         bytes: Vec<u8>,
-        _permit: crawl4rs_async::sync::SemaphorePermit<'static>,
+        _permit: oxcrawl_async::sync::SemaphorePermit<'static>,
     }
 
     impl AsRef<[u8]> for Payload {
@@ -3221,7 +3221,7 @@ pub(in crate::service) enum CrawlOperation {
         include_subdomains: bool,
     },
     Legacy,
-    Adaptive(crawl4rs_core::AdaptiveConfig),
+    Adaptive(oxcrawl_core::AdaptiveConfig),
     // Older workers reject this operation during decoding, before any fetch.
     PolicyBound {
         operation: Option<Box<CrawlOperation>>,
@@ -3296,7 +3296,7 @@ async fn validate_regional_traversal(deep: DeepCrawlConfig) -> Result<DeepCrawlC
             "deep.checkpoint_path and deep.resume are unsupported. Regional crawls retain progress by job ID".into(),
         );
     }
-    if deep.strategy != crawl4rs_core::DeepStrategy::Bfs {
+    if deep.strategy != oxcrawl_core::DeepStrategy::Bfs {
         return Err(
             "deep.strategy selects local SDK traversal order. Regional workers schedule pages independently".into(),
         );
@@ -3312,7 +3312,7 @@ async fn validate_regional_traversal(deep: DeepCrawlConfig) -> Result<DeepCrawlC
     if deep.include_paths.is_empty() && deep.exclude_paths.is_empty() {
         return Ok(deep);
     }
-    crawl4rs_core::run_cpu(move || {
+    oxcrawl_core::run_cpu(move || {
         PathFilter::validate_patterns(&deep.include_paths, &deep.exclude_paths)?;
         Ok(deep)
     })
@@ -3439,7 +3439,7 @@ pub fn worker_role_from_env() -> Result<WorkerRole, &'static str> {
 
 fn env(suffix: &str) -> Result<String, std::env::VarError> {
     match std::env::var(format!("OXCRAWL_{suffix}")) {
-        Err(std::env::VarError::NotPresent) => std::env::var(format!("CRAWL4RS_{suffix}")),
+        Err(std::env::VarError::NotPresent) => std::env::var(format!("OXCRAWL_{suffix}")),
         value => value,
     }
 }
@@ -3480,19 +3480,19 @@ pub(crate) struct ExecutionRequestAudit {
     pub(crate) item: FrontierItem,
     pub(crate) board: Option<Arc<crate::departure_board::DepartureBoard>>,
     pub(crate) page_billing:
-        crawl4rs_async::sync::OnceCell<Option<crawl4rs_core::publisher_billing::PageBilling>>,
+        oxcrawl_async::sync::OnceCell<Option<oxcrawl_core::publisher_billing::PageBilling>>,
 }
 #[async_trait::async_trait]
-impl crawl4rs_core::request_signing::RequestAudit for ExecutionRequestAudit {
+impl oxcrawl_core::request_signing::RequestAudit for ExecutionRequestAudit {
     async fn preview(
         &self,
         markdown: String,
         title: String,
-    ) -> Result<(), crawl4rs_core::CrawlError> {
+    ) -> Result<(), oxcrawl_core::CrawlError> {
         if markdown.chars().count() > 8000 || title.len() > 4096 {
-            return Err(crawl4rs_core::CrawlError::fetch("preview bound exceeded"));
+            return Err(oxcrawl_core::CrawlError::fetch("preview bound exceeded"));
         }
-        crawl4rs_control::with_item_lease(
+        oxcrawl_control::with_item_lease(
             self.item.clone(),
             self.jobs.append_event(
                 &self.item.crawl_id,
@@ -3501,12 +3501,12 @@ impl crawl4rs_core::request_signing::RequestAudit for ExecutionRequestAudit {
             ),
         )
         .await
-        .map_err(|e| crawl4rs_core::CrawlError::fetch(e.to_string()))?;
+        .map_err(|e| oxcrawl_core::CrawlError::fetch(e.to_string()))?;
         Ok(())
     }
     async fn page_allocation(
         &self,
-    ) -> Result<Option<crawl4rs_core::publisher_billing::PageBilling>, crawl4rs_core::CrawlError>
+    ) -> Result<Option<oxcrawl_core::publisher_billing::PageBilling>, oxcrawl_core::CrawlError>
     {
         let id = if self.item.logical_page_id.is_empty() {
             &self.item.id
@@ -3517,9 +3517,9 @@ impl crawl4rs_core::request_signing::RequestAudit for ExecutionRequestAudit {
         // publishing still validate the lease at their durable writes.
         self.page_billing
             .get_or_try_init(|| async {
-                crawl4rs_control::with_item_lease(self.item.clone(), self.jobs.page_billing(id))
+                oxcrawl_control::with_item_lease(self.item.clone(), self.jobs.page_billing(id))
                     .await
-                    .map_err(|e| crawl4rs_core::CrawlError::fetch(e.to_string()))
+                    .map_err(|e| oxcrawl_core::CrawlError::fetch(e.to_string()))
             })
             .await
             .cloned()
@@ -3530,29 +3530,29 @@ impl crawl4rs_core::request_signing::RequestAudit for ExecutionRequestAudit {
         url: &str,
         resource: bool,
     ) -> Result<
-        Option<crawl4rs_core::publisher_billing::BillingAuthorization>,
-        crawl4rs_core::CrawlError,
+        Option<oxcrawl_core::publisher_billing::BillingAuthorization>,
+        oxcrawl_core::CrawlError,
     > {
         let read_header = async {
             self.jobs
                 .get(&self.item.crawl_id)
                 .await
-                .map_err(|err| crawl4rs_core::CrawlError::fetch(err.to_string()))?
-                .ok_or_else(|| crawl4rs_core::CrawlError::fetch("missing billing crawl"))
+                .map_err(|err| oxcrawl_core::CrawlError::fetch(err.to_string()))?
+                .ok_or_else(|| oxcrawl_core::CrawlError::fetch("missing billing crawl"))
         };
         let (header, page) = tokio::try_join!(read_header, self.page_allocation())?;
         let spec: CrawlSpec = serde_json::from_str(&header.payload_json)
-            .map_err(|_| crawl4rs_core::CrawlError::fetch("invalid billing crawl"))?;
+            .map_err(|_| oxcrawl_core::CrawlError::fetch("invalid billing crawl"))?;
         let budget = spec
             .config
             .billing
-            .ok_or_else(|| crawl4rs_core::CrawlError::fetch("missing trusted billing context"))?;
-        let page = page.ok_or_else(|| crawl4rs_core::CrawlError::fetch("missing page billing"))?;
+            .ok_or_else(|| oxcrawl_core::CrawlError::fetch("missing trusted billing context"))?;
+        let page = page.ok_or_else(|| oxcrawl_core::CrawlError::fetch("missing page billing"))?;
         budget.authorize(&page, url, resource).map(Some)
     }
 
-    fn signing_lease(&self) -> Option<crawl4rs_core::request_signing::SigningLease> {
-        Some(crawl4rs_core::request_signing::SigningLease {
+    fn signing_lease(&self) -> Option<oxcrawl_core::request_signing::SigningLease> {
+        Some(oxcrawl_core::request_signing::SigningLease {
             crawl_id: self.item.crawl_id.clone(),
             item_id: self.item.id.clone(),
             partition: self.item.shard,
@@ -3561,8 +3561,8 @@ impl crawl4rs_core::request_signing::RequestAudit for ExecutionRequestAudit {
     }
     async fn authorize(
         &self,
-        record: crawl4rs_core::request_signing::RequestAuthorization,
-    ) -> Result<(), crawl4rs_core::CrawlError> {
+        record: oxcrawl_core::request_signing::RequestAuthorization,
+    ) -> Result<(), oxcrawl_core::CrawlError> {
         let prepared = self.begin(&record).await?;
         self.archive(record, prepared).await
     }
@@ -3576,15 +3576,15 @@ pub(crate) struct AuditPreparation {
 impl ExecutionRequestAudit {
     pub(crate) async fn begin(
         &self,
-        record: &crawl4rs_core::request_signing::RequestAuthorization,
-    ) -> Result<AuditPreparation, crawl4rs_core::CrawlError> {
+        record: &oxcrawl_core::request_signing::RequestAuthorization,
+    ) -> Result<AuditPreparation, oxcrawl_core::CrawlError> {
         let started = Instant::now();
-        let private = crawl4rs_control::with_item_lease(
+        let private = oxcrawl_control::with_item_lease(
             self.item.clone(),
             self.jobs.begin_request_audit(&self.item.crawl_id, record),
         )
         .await
-        .map_err(|error| crawl4rs_core::CrawlError::fetch(error.to_string()))?;
+        .map_err(|error| oxcrawl_core::CrawlError::fetch(error.to_string()))?;
         Ok(AuditPreparation {
             private,
             elapsed: started.elapsed(),
@@ -3593,9 +3593,9 @@ impl ExecutionRequestAudit {
 
     pub(crate) async fn archive(
         &self,
-        record: crawl4rs_core::request_signing::RequestAuthorization,
+        record: oxcrawl_core::request_signing::RequestAuthorization,
         preparation: AuditPreparation,
-    ) -> Result<(), crawl4rs_core::CrawlError> {
+    ) -> Result<(), oxcrawl_core::CrawlError> {
         let AuditPreparation { private, elapsed } = preparation;
         let fenced = Instant::now();
         let key = format!(
@@ -3604,13 +3604,13 @@ impl ExecutionRequestAudit {
             record.request_id
         );
         let profile = if private {
-            crawl4rs_core::request_signing::PRIVATE_AUDIT_PROFILE
+            oxcrawl_core::request_signing::PRIVATE_AUDIT_PROFILE
         } else {
             "oxcrawl-audit-v1"
         };
         let envelope = json!({"profile":profile, "authorization":record});
         let bytes = serde_json::to_vec(&envelope)
-            .map_err(|_| crawl4rs_core::CrawlError::fetch("request audit serialization failed"))?;
+            .map_err(|_| oxcrawl_core::CrawlError::fetch("request audit serialization failed"))?;
         // Validate ownership before creating an archive object; publish its index only under
         // the same delivery token afterwards. A lease lost during S3 upload leaves an orphan,
         // never an authorized send. Prefix-scoped retention cleans up such orphans.
@@ -3623,7 +3623,7 @@ impl ExecutionRequestAudit {
             ))
             .await
             .map_err(|_| {
-                crawl4rs_core::CrawlError::fetch("request audit archive failed; send blocked")
+                oxcrawl_core::CrawlError::fetch("request audit archive failed; send blocked")
             })?;
         let archived = Instant::now();
         let board_note = (
@@ -3632,16 +3632,16 @@ impl ExecutionRequestAudit {
             record.signature_input.clone(),
         );
         let mut body = serde_json::to_value(record)
-            .map_err(|_| crawl4rs_core::CrawlError::fetch("request audit serialization failed"))?;
+            .map_err(|_| oxcrawl_core::CrawlError::fetch("request audit serialization failed"))?;
         body["archive_key"] = json!(key);
-        crawl4rs_control::with_item_lease(
+        oxcrawl_control::with_item_lease(
             self.item.clone(),
             self.jobs
                 .append_event(&self.item.crawl_id, "request_authorized", &body),
         )
         .await
         .map_err(|_| {
-            crawl4rs_core::CrawlError::fetch("durable fenced request authorization failed")
+            oxcrawl_core::CrawlError::fetch("durable fenced request authorization failed")
         })?;
         tracing::info!(
             crawl_id = %self.item.crawl_id,
@@ -3663,16 +3663,16 @@ impl ExecutionRequestAudit {
 mod tests {
     use super::*;
     use async_trait::async_trait;
-    use crawl4rs_core::artifact_key;
+    use oxcrawl_core::artifact_key;
     use std::sync::atomic::Ordering;
 
     async fn object_service(blobs: Arc<dyn BlobStore>) -> CrawlService {
-        let jobs = crawl4rs_control::PostgresJobs::test_fixture().await;
+        let jobs = oxcrawl_control::PostgresJobs::test_fixture().await;
         CrawlService::new(
             Arc::new(Crawler::from_pipeline(crate::tests::pipeline())),
             Arc::new(jobs),
             blobs,
-            Arc::new(crawl4rs_control::MemoryFrontier::new()),
+            Arc::new(oxcrawl_control::MemoryFrontier::new()),
             WorkerRole::All,
             None,
         )
@@ -3680,7 +3680,7 @@ mod tests {
 
     #[tokio::test]
     async fn frontier_shutdown_joins_finished_and_cancelled_deliveries() {
-        use crawl4rs_core::{CrawlError, FetchRequest, FetchedPage, Fetcher};
+        use oxcrawl_core::{CrawlError, FetchRequest, FetchedPage, Fetcher};
         use futures_util::FutureExt;
 
         struct PausedFetch {
@@ -3714,10 +3714,10 @@ mod tests {
                 stopped: Notify::new(),
             });
             pipeline.http = fetch.clone();
-            let frontier = Arc::new(crawl4rs_control::MemoryFrontier::cluster());
+            let frontier = Arc::new(oxcrawl_control::MemoryFrontier::cluster());
             let service = Arc::new(CrawlService::new(
                 Arc::new(Crawler::from_pipeline(pipeline)),
-                Arc::new(crawl4rs_control::PostgresJobs::test_fixture().await),
+                Arc::new(oxcrawl_control::PostgresJobs::test_fixture().await),
                 Arc::new(DelayedBlobs::default()),
                 frontier.clone(),
                 WorkerRole::Http,
@@ -3740,19 +3740,19 @@ mod tests {
             else {
                 panic!("new crawl expected");
             };
-            let (stop, shutdown) = crawl4rs_async::sync::watch::channel(false);
+            let (stop, shutdown) = oxcrawl_async::sync::watch::channel(false);
             let grace = if finishes {
                 Duration::from_secs(3)
             } else {
                 Duration::from_millis(50)
             };
-            let lane = crawl4rs_async::spawn(Arc::clone(&service).drain_lane(
+            let lane = oxcrawl_async::spawn(Arc::clone(&service).drain_lane(
                 "fixture".into(),
                 "http",
                 shutdown,
                 grace,
             ));
-            crawl4rs_async::timeout(Duration::from_secs(5), fetch.entered.notified())
+            oxcrawl_async::timeout(Duration::from_secs(5), fetch.entered.notified())
                 .await
                 .expect("delivery entered the fetcher");
             let observed_epoch = frontier.wake_epoch("http").await.unwrap();
@@ -3769,7 +3769,7 @@ mod tests {
             } else {
                 drop(stop);
             }
-            crawl4rs_async::timeout(Duration::from_secs(5), lane)
+            oxcrawl_async::timeout(Duration::from_secs(5), lane)
                 .await
                 .expect("lane stopped by its drain deadline")
                 .unwrap();
@@ -3777,7 +3777,7 @@ mod tests {
             assert!(frontier.wake_epoch("http").await.unwrap() > observed_epoch);
             assert_eq!(
                 frontier.claim("replacement", "http").await.unwrap().len(),
-                crawl4rs_control::partitions() as usize
+                oxcrawl_control::partitions() as usize
             );
             let pages = service.pages(&crawl_id, 0, 10).await.unwrap();
             assert_eq!(pages.len(), usize::from(finishes));
@@ -3795,7 +3795,7 @@ mod tests {
 
     #[tokio::test]
     async fn trial_relay_is_single_delivery_and_removes_disconnected_waiters() {
-        use crawl4rs_core::publisher_billing::{Funding, PageBilling};
+        use oxcrawl_core::publisher_billing::{Funding, PageBilling};
 
         let service = object_service(Arc::new(DelayedBlobs::default())).await;
         let id = "trial-crawl";
@@ -3849,7 +3849,7 @@ mod tests {
             vec![10]
         );
         assert!(service.take_wake_partitions("http", &[10, 11]).is_empty());
-        crawl4rs_async::timeout(Duration::from_secs(1), notified.notified())
+        oxcrawl_async::timeout(Duration::from_secs(1), notified.notified())
             .await
             .expect("wake received before subscribing must be retained");
         service.role = WorkerRole::Browser;
@@ -3919,7 +3919,7 @@ mod tests {
         let cases = [
             (
                 DeepCrawlConfig {
-                    strategy: crawl4rs_core::DeepStrategy::Dfs,
+                    strategy: oxcrawl_core::DeepStrategy::Dfs,
                     ..Default::default()
                 },
                 "deep.strategy",
@@ -4000,7 +4000,7 @@ mod tests {
     async fn regional_delay_does_not_hold_terminal_pages_or_invalid_persisted_jobs() {
         let service = object_service(Arc::new(DelayedBlobs::default())).await;
         for (delay_ms, expected_code) in [(300_000, None), (u64::MAX, Some("invalid_crawl_spec"))] {
-            let id = crawl4rs_control::regional_crawl_id();
+            let id = oxcrawl_control::regional_crawl_id();
             let tenant = "regional-delay-fixture";
             let urls = ["https://example.com/leaf".to_owned()];
             let (mut spec, _) = spec_from(&mut CrawlerRunConfig {
@@ -4029,7 +4029,7 @@ mod tests {
                 .seed_items(&id, tenant, &urls, "http", spec.max_depth)
                 .remove(0);
 
-            crawl4rs_async::timeout(Duration::from_secs(5), service.run_frontier_item(&item))
+            oxcrawl_async::timeout(Duration::from_secs(5), service.run_frontier_item(&item))
                 .await
                 .expect("terminal delivery should settle without waiting for discovery")
                 .unwrap();
@@ -4095,24 +4095,24 @@ mod tests {
         let manifest = json!({(url): entry, (blocked): entry});
         let mut pipeline = crate::tests::pipeline();
         pipeline.approved_sources = Some(Arc::new(
-            crawl4rs_core::ApprovedSources::from_json(&manifest.to_string()).unwrap(),
+            oxcrawl_core::ApprovedSources::from_json(&manifest.to_string()).unwrap(),
         ));
         let service = CrawlService::new(
             Arc::new(Crawler::from_pipeline(pipeline)),
-            Arc::new(crawl4rs_control::PostgresJobs::test_fixture().await),
+            Arc::new(oxcrawl_control::PostgresJobs::test_fixture().await),
             Arc::new(DelayedBlobs::default()),
-            Arc::new(crawl4rs_control::MemoryFrontier::cluster()),
+            Arc::new(oxcrawl_control::MemoryFrontier::cluster()),
             WorkerRole::Http,
             None,
         );
         let cfg = CrawlerRunConfig {
-            content_purpose: crawl4rs_core::ContentPurpose::AiInput,
+            content_purpose: oxcrawl_core::ContentPurpose::AiInput,
             fetch_mode: FetchMode::Http,
-            saving_mode: crawl4rs_core::SavingMode::Immediate,
+            saving_mode: oxcrawl_core::SavingMode::Immediate,
             host_rps: Some(0.25),
             page_timeout_ms: 1_234,
             session_id: Some("omit-fixture-session".into()),
-            site_policies: vec![crawl4rs_core::SitePolicy {
+            site_policies: vec![oxcrawl_core::SitePolicy {
                 url_prefix: blocked.into(),
                 terms_url: Some("https://93.184.215.14/terms?ref=omit-fixture-terms".into()),
                 review: "omit-fixture-site-review".into(),
@@ -4124,7 +4124,7 @@ mod tests {
             target_elements: vec!["#omit-fixture-target".into()],
             excluded_selector: Some("#omit-fixture-excluded".into()),
             excluded_tags: vec!["omit-fixture-tag".into()],
-            attributes: vec![crawl4rs_core::AttributeSelector {
+            attributes: vec![oxcrawl_core::AttributeSelector {
                 selector: "#omit-fixture-attribute".into(),
                 attribute: "id".into(),
             }],
@@ -4182,11 +4182,11 @@ mod tests {
         let spec: CrawlSpec = serde_json::from_str(&persisted).unwrap();
         assert_eq!(
             spec.config.content_purpose,
-            crawl4rs_core::ContentPurpose::AiInput
+            oxcrawl_core::ContentPurpose::AiInput
         );
         assert_eq!(
             spec.config.saving_mode,
-            crawl4rs_core::SavingMode::Immediate
+            oxcrawl_core::SavingMode::Immediate
         );
         assert_eq!(spec.config.host_rps, Some(0.25));
         assert_eq!(spec.config.page_timeout_ms, 1_234);
@@ -4211,7 +4211,7 @@ mod tests {
         let fingerprint = "a".repeat(64);
         service.approved_policy_fingerprint = Some(fingerprint.clone());
         let url = "https://publisher.invalid/feed.json";
-        for adaptive in [None, Some(crawl4rs_core::AdaptiveConfig::default())] {
+        for adaptive in [None, Some(oxcrawl_core::AdaptiveConfig::default())] {
             let cfg = CrawlerRunConfig {
                 adaptive,
                 ..Default::default()
@@ -4233,7 +4233,7 @@ mod tests {
             APPROVED_PAGE_RESULTS_REQUIRED,
         );
 
-        let id = crawl4rs_control::regional_crawl_id();
+        let id = oxcrawl_control::regional_crawl_id();
         let (mut spec, _) = spec_from(&mut CrawlerRunConfig::default());
         spec.approved_policy_fingerprint = Some(fingerprint);
         spec.operation = Some(CrawlOperation::PolicyBound {
@@ -4283,7 +4283,7 @@ mod tests {
         ];
         let mut public_id = String::new();
         for (service, url) in inputs {
-            let id = crawl4rs_control::regional_crawl_id();
+            let id = oxcrawl_control::regional_crawl_id();
             if service.approved_policy_fingerprint.is_none() {
                 public_id.clone_from(&id);
             }
@@ -4313,7 +4313,7 @@ mod tests {
             );
             assert_eq!(service.jobs.list_pages(&id, 0, 2).await.unwrap().len(), 1);
         }
-        let snapshot = crawl4rs_async::timeout(Duration::from_secs(2), async {
+        let snapshot = oxcrawl_async::timeout(Duration::from_secs(2), async {
             loop {
                 let snapshot = public.board.public_json();
                 if snapshot["entries"]
@@ -4341,8 +4341,8 @@ mod tests {
         approved.approved_policy_fingerprint = Some("a".repeat(64));
         let mut rotated = approved.clone();
         rotated.approved_policy_fingerprint = Some("b".repeat(64));
-        let general_id = crawl4rs_control::regional_crawl_id();
-        let approved_id = crawl4rs_control::regional_crawl_id();
+        let general_id = oxcrawl_control::regional_crawl_id();
+        let approved_id = oxcrawl_control::regional_crawl_id();
         let tenant = "result-isolation-fixture";
         let private_payload = json!({
             "approved_policy_fingerprint": "a".repeat(64),
@@ -4468,7 +4468,7 @@ mod tests {
     #[tokio::test]
     async fn queued_policy_binding_is_checked_before_operation_execution() {
         let service = object_service(Arc::new(DelayedBlobs::default())).await;
-        let id = crawl4rs_control::regional_crawl_id();
+        let id = oxcrawl_control::regional_crawl_id();
         let tenant = "policy-binding-fixture";
         let (mut spec, _) = spec_from(&mut CrawlerRunConfig::default());
         spec.approved_policy_fingerprint = Some("a".repeat(64));
@@ -4533,7 +4533,7 @@ mod tests {
             ..Default::default()
         });
         let service = object_service(blobs.clone()).await;
-        let id = crawl4rs_control::regional_crawl_id();
+        let id = oxcrawl_control::regional_crawl_id();
         let tenant = "tenant-purge-fixture";
         service
             .jobs
@@ -4645,7 +4645,7 @@ mod tests {
             ..Default::default()
         }))
         .await;
-        let id = crawl4rs_control::regional_crawl_id();
+        let id = oxcrawl_control::regional_crawl_id();
         let mut document = PageDocument::from_result(
             &CrawlResult::failure(
                 "https://example.com/?token=private",
@@ -4686,7 +4686,7 @@ mod tests {
             ..Default::default()
         });
         let service = object_service(blobs.clone()).await;
-        let id = crawl4rs_control::regional_crawl_id();
+        let id = oxcrawl_control::regional_crawl_id();
         service
             .jobs
             .insert(&CrawlHeader {
@@ -4746,7 +4746,7 @@ mod tests {
     async fn queued_publication_preserves_one_reference_per_body() {
         let blobs = Arc::new(DelayedBlobs::default());
         let service = object_service(blobs.clone()).await;
-        let id = crawl4rs_control::regional_crawl_id();
+        let id = oxcrawl_control::regional_crawl_id();
         service
             .jobs
             .insert(&CrawlHeader {
@@ -4795,7 +4795,7 @@ mod tests {
     #[tokio::test]
     async fn synchronous_result_timeout_keeps_the_id_for_a_later_committed_page() {
         let service = object_service(Arc::new(DelayedBlobs::default())).await;
-        let id = crawl4rs_control::regional_crawl_id();
+        let id = oxcrawl_control::regional_crawl_id();
         let header = CrawlHeader {
             id: id.clone(),
             tenant: "tenant".into(),
@@ -4839,7 +4839,7 @@ mod tests {
             ..Default::default()
         });
         let service = object_service(blobs.clone()).await;
-        let header = crawl4rs_control::CrawlHeader {
+        let header = oxcrawl_control::CrawlHeader {
             id: "read-retry-fixture".into(),
             tenant: "tenant".into(),
             status: "done".into(),
@@ -4878,7 +4878,7 @@ mod tests {
         let blobs = Arc::new(DelayedBlobs::default());
         let service = object_service(blobs.clone()).await;
         tokio::time::pause();
-        let header = crawl4rs_control::CrawlHeader {
+        let header = oxcrawl_control::CrawlHeader {
             id: "read-fixture".into(),
             tenant: "tenant".into(),
             status: "done".into(),
@@ -4928,7 +4928,7 @@ mod tests {
         assert_eq!(error, super::super::page_list::PAGE_LIST_TOO_LARGE);
         assert_eq!(blobs.reads.load(Ordering::Relaxed), 3);
 
-        let expected = serde_json::to_vec(&crawl4rs_wire::PageList { pages }).unwrap();
+        let expected = serde_json::to_vec(&oxcrawl_wire::PageList { pages }).unwrap();
         let encoded = service
             .encode_page_list(&header.id, 0, 1, true, expected.len(), permit())
             .await
@@ -4956,7 +4956,7 @@ mod tests {
             .encode_page_list(&header.id, 0, 2, false, 4096, permit())
             .await
             .unwrap();
-        let batch: crawl4rs_wire::PageList = serde_json::from_slice(&encoded).unwrap();
+        let batch: oxcrawl_wire::PageList = serde_json::from_slice(&encoded).unwrap();
         drop(encoded);
         assert_eq!(
             batch.pages.iter().map(|page| page.seq).collect::<Vec<_>>(),
@@ -4968,7 +4968,7 @@ mod tests {
             .encode_page_list(&header.id, 1, 2, false, 4096, permit())
             .await
             .unwrap();
-        let next: crawl4rs_wire::PageList = serde_json::from_slice(&encoded).unwrap();
+        let next: oxcrawl_wire::PageList = serde_json::from_slice(&encoded).unwrap();
         assert_eq!(next.pages, batch.pages[1..]);
 
         blobs

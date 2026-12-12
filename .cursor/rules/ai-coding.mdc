@@ -31,6 +31,6 @@ Run the full-site comparison in every CI run, alongside localhost and public-pag
 
 Use every `<loc>` in `https://blog.ffgan.com/sitemap.xml` as the full-site URL list. Crawl the same list in both implementations over HTTP with caching disabled and the same User-Agent as the other comparisons. Log concurrent wall-clock duration for the entire site, median/mean/p95 per-page latency, Markdown completeness, and actual page retrieval success rate across the sitemap.
 
-Also run a deep crawl from the home page and report its sitemap coverage. Fail the check if the comparison does not finish or crawl4rs fails to retrieve sitemap pages.
+Also run a deep crawl from the home page and report its sitemap coverage. Fail the check if the comparison does not finish or oxcrawl fails to retrieve sitemap pages.
 
 The full-site comparison must also outperform Crawl4AI on all four metrics before merging into `main`. Check the measured results in addition to the CI status.

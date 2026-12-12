@@ -9,8 +9,8 @@ import subprocess
 
 REGION = "ap-northeast-1"
 ACCOUNT = "123456789012"
-CLUSTER = "crawl4rs"
-SERVICES = ["crawl4rs-worker", "crawl4rs-browser", "crawl4rs-gateway", "crawl4rs-web", "crawl4rs-data"]
+CLUSTER = "oxcrawl"
+SERVICES = ["oxcrawl-worker", "oxcrawl-browser", "oxcrawl-gateway", "oxcrawl-web", "oxcrawl-data"]
 
 
 def aws(*args):

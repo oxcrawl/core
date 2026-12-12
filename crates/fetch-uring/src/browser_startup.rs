@@ -1,6 +1,6 @@
 //! Bounded startup I/O for core's Chromium launcher.
 use crate::ingress::{operation, timed};
-use crawl4rs_async::sync::{Semaphore, oneshot};
+use oxcrawl_async::sync::{Semaphore, oneshot};
 use io_uring::{IoUring, Probe, opcode, types};
 use std::{
     ffi::CString,
@@ -36,7 +36,7 @@ async fn run<T: Send + 'static>(
 }
 
 pub(crate) async fn run_ring<T: Send + 'static>(
-    permit: crawl4rs_async::sync::SemaphorePermit<'static>,
+    permit: oxcrawl_async::sync::SemaphorePermit<'static>,
     required: &'static [u8],
     thread_name: &str,
     work: impl FnOnce(&mut IoUring) -> io::Result<T> + Send + 'static,

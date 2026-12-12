@@ -1,5 +1,5 @@
 # Not the running stack. The live service is the host-network task in
-# task-definition.json on the crawl4rs ECS cluster in ap-northeast-1.
+# task-definition.json on the oxcrawl ECS cluster in ap-northeast-1.
 # Do not apply this file.
 #
 # Private TiKV cluster plus the public API.
@@ -41,7 +41,7 @@ resource "aws_vpc" "main" {
   cidr_block           = "10.40.0.0/16"
   enable_dns_support   = true
   enable_dns_hostnames = true
-  tags                 = { Name = "crawl4rs" }
+  tags                 = { Name = "oxcrawl" }
 }
 
 resource "aws_internet_gateway" "main" {
@@ -54,7 +54,7 @@ resource "aws_subnet" "public" {
   cidr_block              = cidrsubnet(aws_vpc.main.cidr_block, 8, count.index)
   availability_zone       = local.azs[count.index]
   map_public_ip_on_launch = true
-  tags                    = { Name = "crawl4rs-public-${count.index}" }
+  tags                    = { Name = "oxcrawl-public-${count.index}" }
 }
 
 resource "aws_subnet" "private" {
@@ -62,7 +62,7 @@ resource "aws_subnet" "private" {
   vpc_id            = aws_vpc.main.id
   cidr_block        = cidrsubnet(aws_vpc.main.cidr_block, 8, count.index + 10)
   availability_zone = local.azs[count.index]
-  tags              = { Name = "crawl4rs-private-${count.index}" }
+  tags              = { Name = "oxcrawl-private-${count.index}" }
 }
 
 resource "aws_eip" "nat" {
@@ -72,7 +72,7 @@ resource "aws_eip" "nat" {
 resource "aws_nat_gateway" "main" {
   allocation_id = aws_eip.nat.id
   subnet_id     = aws_subnet.public[0].id
-  tags          = { Name = "crawl4rs" }
+  tags          = { Name = "oxcrawl" }
 }
 
 resource "aws_route_table" "public" {
@@ -104,7 +104,7 @@ resource "aws_route_table_association" "private" {
 }
 
 resource "aws_security_group" "alb" {
-  name   = "crawl4rs-alb"
+  name   = "oxcrawl-alb"
   vpc_id = aws_vpc.main.id
   ingress {
     from_port   = 443
@@ -121,7 +121,7 @@ resource "aws_security_group" "alb" {
 }
 
 resource "aws_security_group" "api" {
-  name   = "crawl4rs-api"
+  name   = "oxcrawl-api"
   vpc_id = aws_vpc.main.id
   ingress {
     from_port       = 8080
@@ -138,7 +138,7 @@ resource "aws_security_group" "api" {
 }
 
 resource "aws_security_group" "tikv" {
-  name   = "crawl4rs-tikv"
+  name   = "oxcrawl-tikv"
   vpc_id = aws_vpc.main.id
   ingress {
     description     = "PD client from API"
@@ -184,7 +184,7 @@ resource "aws_security_group" "tikv" {
 }
 
 resource "aws_s3_bucket" "bodies" {
-  bucket_prefix = "crawl4rs-bodies-"
+  bucket_prefix = "oxcrawl-bodies-"
 }
 
 resource "aws_s3_bucket_public_access_block" "bodies" {
@@ -224,7 +224,7 @@ data "aws_iam_policy_document" "task" {
 }
 
 resource "aws_iam_role" "task" {
-  name               = "crawl4rs-task"
+  name               = "oxcrawl-task"
   assume_role_policy = jsonencode({
     Version = "2012-10-17"
     Statement = [{
@@ -241,7 +241,7 @@ resource "aws_iam_role_policy" "task" {
 }
 
 resource "aws_iam_role" "execution" {
-  name               = "crawl4rs-execution"
+  name               = "oxcrawl-execution"
   assume_role_policy = aws_iam_role.task.assume_role_policy
 }
 
@@ -260,11 +260,11 @@ variable "ubuntu_ecs_ami_id" {
 }
 
 resource "aws_ecs_cluster" "main" {
-  name = "crawl4rs"
+  name = "oxcrawl"
 }
 
 resource "aws_iam_role" "ecs_instance" {
-  name = "crawl4rs-ecs-instance"
+  name = "oxcrawl-ecs-instance"
   assume_role_policy = jsonencode({
     Version = "2012-10-17"
     Statement = [{
@@ -281,12 +281,12 @@ resource "aws_iam_role_policy_attachment" "ecs_instance" {
 }
 
 resource "aws_iam_instance_profile" "ecs" {
-  name = "crawl4rs-ecs"
+  name = "oxcrawl-ecs"
   role = aws_iam_role.ecs_instance.name
 }
 
 resource "aws_launch_template" "api" {
-  name_prefix   = "crawl4rs-api-"
+  name_prefix   = "oxcrawl-api-"
   image_id      = var.ubuntu_ecs_ami_id
   instance_type = "c7i.large"
   iam_instance_profile {
@@ -299,7 +299,7 @@ resource "aws_launch_template" "api" {
 }
 
 resource "aws_autoscaling_group" "api" {
-  name                = "crawl4rs-api"
+  name                = "oxcrawl-api"
   max_size            = 4
   min_size            = 2
   desired_capacity    = 2
@@ -310,13 +310,13 @@ resource "aws_autoscaling_group" "api" {
   }
   tag {
     key                 = "Name"
-    value               = "crawl4rs-api"
+    value               = "oxcrawl-api"
     propagate_at_launch = true
   }
 }
 
 resource "aws_ecs_task_definition" "api" {
-  family                   = "crawl4rs-api"
+  family                   = "oxcrawl-api"
   network_mode             = "host"
   requires_compatibilities = ["EC2"]
   task_role_arn            = aws_iam_role.task.arn
@@ -327,11 +327,11 @@ resource "aws_ecs_task_definition" "api" {
     essential = true
     portMappings = [{ containerPort = 8080, hostPort = 8080, protocol = "tcp" }]
     environment = [
-      { name = "CRAWL4RS_PUBLIC", value = "1" },
-      { name = "CRAWL4RS_TIKV_PD", value = join(",", [for ip in aws_instance.pd[*].private_ip : "${ip}:2379"]) },
-      { name = "CRAWL4RS_S3_BUCKET", value = aws_s3_bucket.bodies.bucket },
-      { name = "CRAWL4RS_S3_REGION", value = var.region },
-      { name = "CRAWL4RS_API_KEYS", value = var.api_keys },
+      { name = "OXCRAWL_PUBLIC", value = "1" },
+      { name = "OXCRAWL_TIKV_PD", value = join(",", [for ip in aws_instance.pd[*].private_ip : "${ip}:2379"]) },
+      { name = "OXCRAWL_S3_BUCKET", value = aws_s3_bucket.bodies.bucket },
+      { name = "OXCRAWL_S3_REGION", value = var.region },
+      { name = "OXCRAWL_API_KEYS", value = var.api_keys },
     ]
   }])
 }
@@ -351,14 +351,14 @@ resource "aws_ecs_service" "api" {
 }
 
 resource "aws_lb" "api" {
-  name               = "crawl4rs"
+  name               = "oxcrawl"
   load_balancer_type = "application"
   security_groups    = [aws_security_group.alb.id]
   subnets            = aws_subnet.public[*].id
 }
 
 resource "aws_lb_target_group" "api" {
-  name     = "crawl4rs-api"
+  name     = "oxcrawl-api"
   port     = 8080
   protocol = "HTTP"
   vpc_id   = aws_vpc.main.id
@@ -410,7 +410,7 @@ resource "aws_instance" "pd" {
     peers     = join(",", [for i, ip in local.pd_ips : "pd${i}=http://${ip}:2380"])
     pd        = ""
   })
-  tags = { Name = "crawl4rs-pd-${count.index}" }
+  tags = { Name = "oxcrawl-pd-${count.index}" }
 }
 
 resource "aws_instance" "tikv" {
@@ -426,7 +426,7 @@ resource "aws_instance" "tikv" {
     peers     = ""
     pd        = join(",", [for ip in local.pd_ips : "${ip}:2379"])
   })
-  tags = { Name = "crawl4rs-tikv-${count.index}" }
+  tags = { Name = "oxcrawl-tikv-${count.index}" }
 }
 
 output "tikv_pd" {

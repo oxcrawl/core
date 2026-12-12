@@ -1,5 +1,5 @@
 [Unit]
-Description=Check for an expired Crawl4rs release
+Description=Check for an expired Oxcrawl release
 
 [Timer]
 OnBootSec=2s

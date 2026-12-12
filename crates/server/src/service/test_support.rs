@@ -1,7 +1,7 @@
 //! Shared storage doubles for service tests.
 
 use async_trait::async_trait;
-use crawl4rs_control::{BlobStore, ControlError};
+use oxcrawl_control::{BlobStore, ControlError};
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};

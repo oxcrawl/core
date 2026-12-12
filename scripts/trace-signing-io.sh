@@ -6,7 +6,7 @@ trace_dir=$(mktemp -d)
 trap 'rm -rf "$trace_dir"' EXIT
 strace -ff -yy -o "$trace_dir/trace" \
   -e trace=prctl,io_uring_setup,io_uring_enter,connect,accept,accept4,read,readv,write,writev,sendto,sendmsg,sendmmsg,recvfrom,recvmsg,recvmmsg,pread64,pwrite64 \
-  cargo test --locked -p crawl4rs-fetch-uring --lib ingress::tests::ring_ingress_drains_timeouts_disconnects_and_shutdown -- --exact
+  cargo test --locked -p oxcrawl-fetch-uring --lib ingress::tests::ring_ingress_drains_timeouts_disconnects_and_shutdown -- --exact
 python3 - "$trace_dir" <<'PY'
 import pathlib,re,sys
 traces=[p.read_text() for p in pathlib.Path(sys.argv[1]).glob('trace.*')]

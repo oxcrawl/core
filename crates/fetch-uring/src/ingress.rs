@@ -1,6 +1,6 @@
 //! Small bounded HTTP/1 ingress for the isolated signing broker, behind an internal TLS ALB.
 //! A ring thread owns every SQE buffer until both the operation and timeout CQEs arrive.
-use crawl4rs_async::sync::mpsc as async_mpsc;
+use oxcrawl_async::sync::mpsc as async_mpsc;
 use io_uring::{IoUring, Probe, opcode, squeue, types};
 use socket2::SockAddr;
 use std::{
@@ -369,7 +369,7 @@ impl RingHttpIngress {
         self.requests.close();
         for handle in self.workers.drain(..) {
             while !handle.is_finished() {
-                crawl4rs_async::sleep(Duration::from_millis(10)).await;
+                oxcrawl_async::sleep(Duration::from_millis(10)).await;
             }
             let _ = handle.join(); // Already finished; no runtime thread waits for I/O.
         }
@@ -441,7 +441,7 @@ mod tests {
                 )
                 .unwrap();
             while !client.is_finished() {
-                crawl4rs_async::sleep(Duration::from_millis(5)).await;
+                oxcrawl_async::sleep(Duration::from_millis(5)).await;
             }
             client.join().unwrap();
             ingress.shutdown().await;
@@ -489,7 +489,7 @@ mod tests {
             );
         }
         while !client.is_finished() {
-            crawl4rs_async::sleep(Duration::from_millis(10)).await;
+            oxcrawl_async::sleep(Duration::from_millis(10)).await;
         }
         client.join().unwrap();
         tokio::time::timeout(Duration::from_secs(3), ingress.shutdown())

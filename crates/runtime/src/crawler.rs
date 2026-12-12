@@ -6,20 +6,20 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use crawl4rs_async::sync::mpsc::{self, Sender};
-use crawl4rs_core::request_signing;
-use crawl4rs_core::{
+use oxcrawl_async::sync::mpsc::{self, Sender};
+use oxcrawl_core::request_signing;
+use oxcrawl_core::{
     AllowAllRobots, ApprovedSources, BrowserConfig, CrawlError, CrawlResult, CrawlerRunConfig,
-    DisabledLlm, FailureCode, FetchRequest, FetchedPage, Fetcher, HostPace, NoHooks, NoLimit,
-    NoMemoryGate, NullCache, PageProcessor, Pipeline, ProcessedPage, SitePolicy,
+    DisabledLlm, FailureCode, FetchRequest, FetchedPage, Fetcher, HostLimiter, HostPace, NoHooks,
+    NoLimit, NoMemoryGate, NullCache, PageProcessor, Pipeline, ProcessedPage, SitePolicy,
     default_user_agent, origin, page_probe_for_origin, with_page_probe,
 };
-use crawl4rs_extract::StrategyExtractor;
-use crawl4rs_fetch_browser::{BrowserFetcher, BrowserPool, CdpFactory};
-use crawl4rs_fetch_uring::UringEngine;
-use crawl4rs_html::HtmlProcessor;
-use crawl4rs_observe::AdaptiveMemory;
-use crawl4rs_schedule::{RobotsCache, TokenLimiter, adaptive_crawl, deep_crawl};
+use oxcrawl_extract::StrategyExtractor;
+use oxcrawl_fetch_browser::{BrowserFetcher, BrowserPool, CdpFactory};
+use oxcrawl_fetch_uring::UringEngine;
+use oxcrawl_html::HtmlProcessor;
+use oxcrawl_observe::AdaptiveMemory;
+use oxcrawl_schedule::{RobotsCache, TokenLimiter, adaptive_crawl, deep_crawl};
 
 use super::document;
 use super::initialize_memory_monitor;
@@ -45,12 +45,18 @@ pub struct Options {
     pub request_signer: Option<Arc<dyn request_signing::RequestSigner>>,
     /// Production regional workers require signing; local library users can opt out.
     pub require_request_signing: bool,
+    /// When false, compose ignores signer environment variables and
+    /// `OXCRAWL_REQUEST_SIGNING_REQUIRED`. Local oxcrawl sets this false.
+    pub sign_requests: bool,
     pub shards: usize,
     pub sqpoll: bool,
     /// Compatibility field; production does not use local page caching.
     pub cache_dir: PathBuf,
     pub per_host_rps: f64,
     pub max_in_flight: usize,
+    /// Skip per-host token pacing and the shared origin lock.
+    /// Publisher 429 and 503 cooldowns still apply.
+    pub unpaced: bool,
     pub browser: BrowserConfig,
     /// HTTP workers leave this false so JavaScript shells are queued, not rendered here.
     pub local_browser: bool,
@@ -64,22 +70,24 @@ impl Default for Options {
         Self {
             request_signer: None,
             require_request_signing: false,
+            sign_requests: true,
             shards,
-            sqpoll: std::env::var("CRAWL4RS_SQPOLL").ok().as_deref() == Some("1"),
-            cache_dir: PathBuf::from(".crawl4rs"),
+            sqpoll: std::env::var("OXCRAWL_SQPOLL").ok().as_deref() == Some("1"),
+            cache_dir: PathBuf::from(".oxcrawl"),
             per_host_rps: std::env::var("OXCRAWL_RPS")
-                .or_else(|_| std::env::var("CRAWL4RS_RPS"))
+                .or_else(|_| std::env::var("OXCRAWL_RPS"))
                 .ok()
                 .and_then(|value| value.parse().ok())
                 // A single request per second is a conservative default for
                 // unsolicited crawling. Publisher directives can slow this
                 // down further, but never speed it up.
                 .unwrap_or(1.0),
-            max_in_flight: std::env::var("CRAWL4RS_MAX_IN_FLIGHT")
+            max_in_flight: std::env::var("OXCRAWL_MAX_IN_FLIGHT")
                 .ok()
                 .and_then(|value| value.parse().ok())
                 .filter(|n| *n >= 1)
                 .unwrap_or(64),
+            unpaced: false,
             browser: BrowserConfig::default(),
             local_browser: true,
         }
@@ -101,7 +109,7 @@ impl Crawler {
     ///
     /// ```
     /// use async_trait::async_trait;
-    /// use crawl4rs::{
+    /// use oxcrawl::{
     ///     CrawlError, Crawler, CrawlerRunConfig, FetchMode, FetchRequest, FetchedPage, Fetcher,
     /// };
     /// use std::sync::Arc;
@@ -168,6 +176,7 @@ impl Crawler {
                 proxy_cursor: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 local_browser: false,
                 host_pace: HostPace::new(),
+                unpaced: false,
             },
             browser_pool: None,
             io: None,
@@ -212,7 +221,7 @@ impl Crawler {
     /// the memory sampler, io_uring engine, or bounded CPU executor fails.
     ///
     /// ```no_run
-    /// use crawl4rs::{Crawler, CrawlerRunConfig, Options};
+    /// use oxcrawl::{Crawler, CrawlerRunConfig, Options};
     ///
     /// # #[compio::main]
     /// # async fn main() -> std::io::Result<()> {
@@ -265,22 +274,25 @@ impl Crawler {
         )
     }
 
-    pub(crate) fn compose(
-        mut opts: Options,
-        engine: Arc<UringEngine>,
-        approved_sources: Option<Arc<ApprovedSources>>,
-        unsigned_robots: bool,
-        skip_robots: bool,
-    ) -> std::io::Result<Self> {
-        crawl4rs_core::initialize_cpu()?;
-        crawl4rs_observe::start_memory_monitor()?;
-        if opts.request_signer.is_none() {
-            opts.request_signer = kms_signing::from_env(engine.clone())?;
-            if opts.request_signer.is_none() {
-                opts.request_signer = signing::from_env(engine.clone())?;
-            }
+    /// Loads a signer only when [`Options::sign_requests`] is set.
+    ///
+    /// Local oxcrawl passes `sign_requests: false`, so a machine that also has
+    /// worker signer variables does not sign or refuse to start.
+    fn prepare_request_signing(
+        opts: &mut Options,
+        signing_required_env: Result<String, std::env::VarError>,
+        load_env_signer: impl FnOnce()
+            -> std::io::Result<Option<Arc<dyn request_signing::RequestSigner>>>,
+    ) -> std::io::Result<()> {
+        if !opts.sign_requests {
+            opts.request_signer = None;
+            opts.browser.signed_transport = false;
+            return Ok(());
         }
-        let signing_required = match std::env::var("OXCRAWL_REQUEST_SIGNING_REQUIRED") {
+        if opts.request_signer.is_none() {
+            opts.request_signer = load_env_signer()?;
+        }
+        let signing_required = match signing_required_env {
             Ok(value) if value == "1" => true,
             Ok(value) if value == "0" => false,
             Err(std::env::VarError::NotPresent) => false,
@@ -298,6 +310,27 @@ impl Crawler {
             ));
         }
         opts.browser.signed_transport = opts.request_signer.is_some();
+        Ok(())
+    }
+
+    pub(crate) fn compose(
+        mut opts: Options,
+        engine: Arc<UringEngine>,
+        approved_sources: Option<Arc<ApprovedSources>>,
+        unsigned_robots: bool,
+        skip_robots: bool,
+    ) -> std::io::Result<Self> {
+        oxcrawl_core::initialize_cpu()?;
+        oxcrawl_observe::start_memory_monitor()?;
+        let signer_engine = Arc::clone(&engine);
+        Self::prepare_request_signing(
+            &mut opts,
+            std::env::var("OXCRAWL_REQUEST_SIGNING_REQUIRED"),
+            || match kms_signing::from_env(Arc::clone(&signer_engine))? {
+                Some(signer) => Ok(Some(signer)),
+                None => signing::from_env(signer_engine),
+            },
+        )?;
         let internal_http: Arc<dyn Fetcher> = engine.clone();
         let host_pace = HostPace::new();
         let http: Arc<dyn Fetcher> = match &opts.request_signer {
@@ -310,7 +343,7 @@ impl Crawler {
         };
         let (browser, browser_pool): (Arc<dyn Fetcher>, Option<Arc<BrowserPool>>) =
             if opts.local_browser {
-                crawl4rs_fetch_uring::probe_browser_startup()?;
+                oxcrawl_fetch_uring::probe_browser_startup()?;
                 let pool = BrowserPool::new(Arc::new(CdpFactory));
                 (Arc::new(BrowserFetcher::new(Arc::clone(&pool))), Some(pool))
             } else {
@@ -327,7 +360,7 @@ impl Crawler {
         let cache = NullCache;
         for name in [
             "OXCRAWL_ROBOTS_AUTHORIZED_URL_PREFIXES",
-            "CRAWL4RS_ROBOTS_AUTHORIZED_URL_PREFIXES",
+            "OXCRAWL_ROBOTS_AUTHORIZED_URL_PREFIXES",
         ] {
             if std::env::var_os(name).is_some() {
                 return Err(std::io::Error::new(
@@ -339,7 +372,7 @@ impl Crawler {
             }
         }
         let site_policies = site_policies_from_env()?;
-        let robots: Arc<dyn crawl4rs_core::RobotsPolicy> = if skip_robots {
+        let robots: Arc<dyn oxcrawl_core::RobotsPolicy> = if skip_robots {
             Arc::new(AllowAllRobots)
         } else {
             let robots_http: Arc<dyn Fetcher> = if unsigned_robots && approved_sources.is_none() {
@@ -390,10 +423,17 @@ impl Crawler {
             robots,
             process: Arc::new(HtmlProcessor),
             extract: Arc::new(extract),
-            limiter: Arc::new(TokenLimiter::new(
-                opts.per_host_rps,
-                opts.per_host_rps.max(1.0),
-            )),
+            limiter: {
+                let limiter: Arc<dyn HostLimiter> = if opts.unpaced {
+                    Arc::new(NoLimit)
+                } else {
+                    Arc::new(TokenLimiter::new(
+                        opts.per_host_rps,
+                        opts.per_host_rps.max(1.0),
+                    ))
+                };
+                limiter
+            },
             memory: AdaptiveMemory::new(1, opts.max_in_flight),
             browser_config: opts.browser.clone(),
             default_user_agent: opts.browser.user_agent,
@@ -401,6 +441,7 @@ impl Crawler {
             proxy_cursor: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             local_browser: opts.local_browser,
             host_pace,
+            unpaced: opts.unpaced,
         };
         Ok(Self {
             request_signer: opts.request_signer,
@@ -452,12 +493,12 @@ impl Crawler {
             .map_err(|_| CrawlError::fetch("invalid signing clock"))?
             .as_secs();
         type DirectoryCache = Option<(String, u64, (String, Vec<(String, String)>))>;
-        static CACHE: std::sync::OnceLock<crawl4rs_async::sync::Mutex<DirectoryCache>> =
+        static CACHE: std::sync::OnceLock<oxcrawl_async::sync::Mutex<DirectoryCache>> =
             std::sync::OnceLock::new();
         let cache_key = format!("{}:{:?}", signer.identity(), signer.public_key());
         // One bounded metadata signature in flight; concurrent directory lookups share it.
         let mut cache = CACHE
-            .get_or_init(|| crawl4rs_async::sync::Mutex::new(None))
+            .get_or_init(|| oxcrawl_async::sync::Mutex::new(None))
             .lock()
             .await;
         if let Some((key, until, value)) = &*cache
@@ -469,18 +510,18 @@ impl Crawler {
 
         let identity = signer.identity().to_string();
         let key = signer.public_key().to_vec();
-        let (body, base, params) = crawl4rs_core::run_cpu(move || {
-            let body = crawl4rs_core::web_bot_auth::directory_body(&key)?;
+        let (body, base, params) = oxcrawl_core::run_cpu(move || {
+            let body = oxcrawl_core::web_bot_auth::directory_body(&key)?;
             let (base, params) =
-                crawl4rs_core::web_bot_auth::directory_base(&identity, &key, created)?;
+                oxcrawl_core::web_bot_auth::directory_base(&identity, &key, created)?;
             Ok::<_, CrawlError>((body, base, params))
         })
         .await?;
         let signature = signer.sign_directory(base.as_bytes().to_vec()).await?;
         let public = signer.public_key().to_vec();
-        let (signature, digest) = crawl4rs_core::run_cpu(move || {
+        let (signature, digest) = oxcrawl_core::run_cpu(move || {
             use base64::Engine;
-            crawl4rs_core::request_signing::verify_raw_signature(
+            oxcrawl_core::request_signing::verify_raw_signature(
                 &public,
                 base.as_bytes(),
                 &signature,
@@ -534,7 +575,7 @@ impl Crawler {
     /// Use [`CrawlResult::failure_code`] for a known diagnostic code.
     /// Deep and adaptive configurations can return multiple page results.
     /// Adaptive mode takes precedence when both are configured.
-    pub async fn arun(&self, url: &str, cfg: CrawlerRunConfig) -> Vec<crawl4rs_core::CrawlResult> {
+    pub async fn arun(&self, url: &str, cfg: CrawlerRunConfig) -> Vec<oxcrawl_core::CrawlResult> {
         if let Err(error) = cfg.validate() {
             return vec![CrawlResult::failure_with_code(
                 url,
@@ -563,7 +604,7 @@ impl Crawler {
         &self,
         urls: &[String],
         cfg: CrawlerRunConfig,
-    ) -> Vec<crawl4rs_core::CrawlResult> {
+    ) -> Vec<oxcrawl_core::CrawlResult> {
         self.pipeline.arun_many(urls, &cfg).await
     }
 
@@ -574,7 +615,7 @@ impl Crawler {
     /// discards URLs that have not started.
     ///
     /// ```no_run
-    /// use crawl4rs::{Crawler, CrawlerRunConfig, Options};
+    /// use oxcrawl::{Crawler, CrawlerRunConfig, Options};
     ///
     /// # #[compio::main]
     /// # async fn main() -> std::io::Result<()> {
@@ -600,7 +641,7 @@ impl Crawler {
         &self,
         urls: &[String],
         cfg: CrawlerRunConfig,
-    ) -> mpsc::Receiver<crawl4rs_core::CrawlResult> {
+    ) -> mpsc::Receiver<oxcrawl_core::CrawlResult> {
         self.pipeline.spawn_many(urls, &cfg)
     }
 
@@ -617,13 +658,13 @@ impl Crawler {
         &self,
         url: &str,
         cfg: CrawlerRunConfig,
-        tx: Sender<crawl4rs_core::CrawlResult>,
+        tx: Sender<oxcrawl_core::CrawlResult>,
     ) {
         if cfg.adaptive.is_none() && cfg.deep.is_some() {
             let _ = deep_crawl(&self.pipeline, url, cfg, Some(tx)).await;
             return;
         }
-        crawl4rs_async::select! {
+        oxcrawl_async::select! {
             biased;
             _ = tx.closed() => {}
             _ = async {
@@ -661,7 +702,7 @@ fn site_policies_from_env() -> std::io::Result<Vec<SitePolicy>> {
         Err(e) => return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, e)),
     };
     for site in &sites {
-        crawl4rs_core::origin(&site.url_prefix)
+        oxcrawl_core::origin(&site.url_prefix)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
     }
     Ok(sites)
@@ -778,7 +819,7 @@ impl Fetcher for RobotsProbeFetch {
 #[cfg(test)]
 mod robots_probe_tests {
     use super::*;
-    use crawl4rs_core::{OriginLimiter, SharedOriginBudget};
+    use oxcrawl_core::{OriginLimiter, SharedOriginBudget};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[derive(Default)]
@@ -864,6 +905,48 @@ mod robots_probe_tests {
         );
         assert_eq!(direct.0.load(Ordering::Relaxed), 1);
         assert_eq!(signed.0.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[cfg(test)]
+mod signing_options_tests {
+    use super::Crawler;
+
+    #[test]
+    fn unsigned_local_options_skip_env_signing() {
+        let mut opts = super::Options {
+            sign_requests: false,
+            require_request_signing: true,
+            ..super::Options::default()
+        };
+        let mut loaded = false;
+        Crawler::prepare_request_signing(&mut opts, Ok("1".into()), || {
+            loaded = true;
+            Ok(None)
+        })
+        .unwrap();
+        assert!(!loaded);
+        assert!(opts.request_signer.is_none());
+        assert!(!opts.browser.signed_transport);
+
+        let mut invalid = super::Options {
+            sign_requests: false,
+            ..super::Options::default()
+        };
+        Crawler::prepare_request_signing(&mut invalid, Ok("required".into()), || {
+            panic!("local signing must not load a signer");
+        })
+        .unwrap();
+        assert!(invalid.request_signer.is_none());
+    }
+
+    #[test]
+    fn required_signing_still_fails_without_a_signer() {
+        let mut opts = super::Options::default();
+        assert!(opts.sign_requests);
+        let error =
+            Crawler::prepare_request_signing(&mut opts, Ok("1".into()), || Ok(None)).unwrap_err();
+        assert!(error.to_string().contains("request signing is required"));
     }
 }
 

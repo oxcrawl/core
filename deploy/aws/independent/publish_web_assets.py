@@ -15,11 +15,11 @@ import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-ROOT = Path('/var/lib/crawl4rs-web')
-IMAGE_PATTERN = r'123456789012[.]dkr[.]ecr[.]ap-northeast-1[.]amazonaws[.]com/crawl4rs-web@sha256:[a-f0-9]{64}'
+ROOT = Path('/var/lib/oxcrawl-web')
+IMAGE_PATTERN = r'123456789012[.]dkr[.]ecr[.]ap-northeast-1[.]amazonaws[.]com/oxcrawl-web@sha256:[a-f0-9]{64}'
 MAX_BYTES = 64 * 1024 * 1024
 MAX_TAR_BYTES = MAX_BYTES + 4096 * 1024 + 10240
-BUNDLE_CONFIG = Path('/etc/crawl4rs/web-static-bucket')
+BUNDLE_CONFIG = Path('/etc/oxcrawl/web-static-bucket')
 DIGEST_PATTERN = r'[a-f0-9]{64}'
 
 
@@ -154,7 +154,7 @@ def check_public_bundle(digest):
             raise ValueError(f'{host} returned an unexpected private route status')
 
     with ThreadPoolExecutor(max_workers=2) as pool:
-        list(pool.map(verify, ('oxcrawl.com', 'crawl4rs.ffgan.com')))
+        list(pool.map(verify, ('oxcrawl.com', 'oxcrawl.ffgan.com')))
 
 
 def download_bundle(digest, directory):
@@ -242,7 +242,7 @@ def publish(image, runtime_key, serial, bootstrap=False, base_layers=None, *, bu
             runtime_key = state['runtime_key']
         elif runtime_key != state['runtime_key'] or current['Config']['Image'] != state.get('runtime_image'):
             labels = docker_json('image', 'inspect', current['Config']['Image'])['Config'].get('Labels') or {}
-            if current['Config']['Image'] != image or labels.get('io.crawl4rs.web.runtime') != runtime_key:
+            if current['Config']['Image'] != image or labels.get('io.oxcrawl.web.runtime') != runtime_key:
                 print('RUNTIME_UPDATE_REQUIRED', flush=True)
                 return 42
         digest = bundle_digest if bundle_digest is not None else image.rsplit(':', 1)[1]

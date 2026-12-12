@@ -7,7 +7,7 @@ Wants=network-online.target
 Type=exec
 DynamicUser=yes
 EnvironmentFile=/etc/oxcrawl/native-gateway/%i.env
-ExecStart=/usr/bin/env OXCRAWL_GATEWAY_STANDBY=1 /opt/oxcrawl/gateway/slots/%i/crawl4rs-gateway serve --bind ${OXCRAWL_SLOT_BIND}
+ExecStart=/usr/bin/env OXCRAWL_GATEWAY_STANDBY=1 /opt/oxcrawl/gateway/slots/%i/oxcrawl-gateway serve --bind ${OXCRAWL_SLOT_BIND}
 PrivateTmp=yes
 ProtectSystem=strict
 ProtectHome=yes

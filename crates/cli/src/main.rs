@@ -2,9 +2,9 @@
 //! `OXCRAWL_ROLE=fetch` claims partitions and runs pages. Callers use the gateway.
 
 use clap::{Parser, Subcommand};
-use crawl4rs::{Crawler, Options, llm_from_env};
-use crawl4rs_control::Plane;
-use crawl4rs_server::{
+use oxcrawl::{Crawler, Options, llm_from_env};
+use oxcrawl_control::Plane;
+use oxcrawl_server::{
     CrawlService, ProcessRole, TenantUsage, WorkerRole, WorkerState, new_replica_id,
     process_role_from_env, serve, serve_health, worker_role_from_env,
 };
@@ -15,7 +15,7 @@ use std::sync::Arc;
 #[derive(Parser)]
 #[command(
     name = "oxcrawl-worker",
-    about = "Crawl worker. Public calls go to crawl4rs-gateway."
+    about = "Crawl worker. Public calls go to oxcrawl-gateway."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -62,7 +62,7 @@ enum Cmd {
     },
 }
 
-struct ForgetUsage(Arc<dyn crawl4rs_control::UsageLedger>);
+struct ForgetUsage(Arc<dyn oxcrawl_control::UsageLedger>);
 
 #[async_trait::async_trait]
 impl TenantUsage for ForgetUsage {
@@ -97,7 +97,7 @@ where
     }
 }
 
-fn join_failure(stage: &'static str, error: crawl4rs_async::JoinError) -> CommandError {
+fn join_failure(stage: &'static str, error: oxcrawl_async::JoinError) -> CommandError {
     CommandError::Failed {
         stage,
         source: std::io::Error::other(error.to_string()).into(),
@@ -136,14 +136,14 @@ async fn run(command: Cmd) -> Result<(), CommandError> {
                 ));
             }
         };
-        crawl4rs::validate_io_policy(&policy)
+        oxcrawl::validate_io_policy(&policy)
             .map_err(|error| CommandError::Usage(error.to_string()))?;
         tracing_subscriber::fmt()
             .with_writer(std::io::stderr)
             .with_ansi(false)
             .with_env_filter(
                 tracing_subscriber::EnvFilter::try_from_default_env()
-                    .unwrap_or_else(|_| "warn,crawl4rs_server=info,crawl4rs_core=info".into()),
+                    .unwrap_or_else(|_| "warn,oxcrawl_server=info,oxcrawl_core=info".into()),
             )
             .init();
     }
@@ -164,7 +164,7 @@ async fn run(command: Cmd) -> Result<(), CommandError> {
             println!("{fingerprint}");
         }
         Cmd::ProbeSigningIo => {
-            crawl4rs_server::probe_signing_ingress()
+            oxcrawl_server::probe_signing_ingress()
                 .await
                 .map_err(failure("signing ingress mandatory capability failure"))?;
             println!(
@@ -180,11 +180,11 @@ async fn run(command: Cmd) -> Result<(), CommandError> {
         }
         Cmd::ProbeSigning => {
             let engine = Arc::new(
-                crawl4rs::UringEngine::start(1, false)
+                oxcrawl::UringEngine::start(1, false)
                     .await
                     .map_err(failure("signer probe ring"))?,
             );
-            let result = crawl4rs::probe_configured_signer(engine.clone()).await;
+            let result = oxcrawl::probe_configured_signer(engine.clone()).await;
             Arc::try_unwrap(engine)
                 .map_err(|_| {
                     CommandError::Invalid("signer probe still holds its transport".into())
@@ -196,15 +196,15 @@ async fn run(command: Cmd) -> Result<(), CommandError> {
             println!("{report}");
         }
         Cmd::NativeS3Credentials => {
-            crawl4rs::initialize_cpu()
+            oxcrawl::initialize_cpu()
                 .map_err(failure("native S3 credentials CPU executor startup"))?;
-            crawl4rs_server::serve_native_s3_credentials()
+            oxcrawl_server::serve_native_s3_credentials()
                 .await
                 .map_err(failure("native S3 credentials service"))?;
         }
         Cmd::SigningBroker { bind } => {
-            crawl4rs::initialize_cpu().map_err(failure("signer CPU executor startup"))?;
-            crawl4rs_server::serve_signing_broker(bind)
+            oxcrawl::initialize_cpu().map_err(failure("signer CPU executor startup"))?;
+            oxcrawl_server::serve_signing_broker(bind)
                 .await
                 .map_err(failure("signing broker startup/service failure"))?;
         }
@@ -219,7 +219,7 @@ async fn run(command: Cmd) -> Result<(), CommandError> {
             );
         }
         Cmd::Serve { bind } => {
-            crawl4rs_async::island::initialize();
+            oxcrawl_async::island::initialize();
             run_worker(bind).await?;
         }
     }
@@ -227,13 +227,13 @@ async fn run(command: Cmd) -> Result<(), CommandError> {
 }
 
 async fn check_health(url: String) -> Result<(), CommandError> {
-    use crawl4rs::Fetcher;
+    use oxcrawl::Fetcher;
 
-    let engine = crawl4rs::UringEngine::start(1, false)
+    let engine = oxcrawl::UringEngine::start(1, false)
         .await
         .map_err(failure("health ring"))?;
     let result = engine
-        .fetch(crawl4rs::FetchRequest {
+        .fetch(oxcrawl::FetchRequest {
             url,
             follow_redirects: false,
             timeout: std::time::Duration::from_secs(2),
@@ -262,8 +262,8 @@ async fn check_health(url: String) -> Result<(), CommandError> {
 async fn run_worker(bind: String) -> Result<(), CommandError> {
     // Bind the orchestration bridge and start the Tokio island before any
     // OXCRAWL_PIN_CORES affinity change so worker pools inherit the full mask.
-    crawl4rs_async::orchestrator::bind();
-    crawl4rs_async::island::initialize();
+    oxcrawl_async::orchestrator::bind();
+    oxcrawl_async::island::initialize();
     let token = env("INTERNAL_TOKEN").ok().filter(|value| !value.is_empty());
     if token.is_none() && !is_loopback(&bind) {
         return Err(CommandError::Invalid(
@@ -280,8 +280,8 @@ async fn run_worker(bind: String) -> Result<(), CommandError> {
         ProcessRole::Fetch => "OXCRAWL_FETCH_STANDBY",
     };
     let activation = match std::env::var(standby_variable).as_deref() {
-        Ok("1") => Some(crawl4rs_async::signal::unix::signal(
-            crawl4rs_async::signal::unix::SignalKind::user_defined2(),
+        Ok("1") => Some(oxcrawl_async::signal::unix::signal(
+            oxcrawl_async::signal::unix::SignalKind::user_defined2(),
         )), // registers immediately via Signal::watch
         Ok("0") | Err(std::env::VarError::NotPresent) => None,
         _ => {
@@ -299,7 +299,7 @@ async fn run_worker(bind: String) -> Result<(), CommandError> {
             ));
         }
     };
-    let contract = crawl4rs_control::ClusterContract::required_from_env()
+    let contract = oxcrawl_control::ClusterContract::required_from_env()
         .map_err(failure("regional contract"))?;
     let region = contract.region.clone();
     let allow_unsigned_robots = match env("UNSIGNED_ROBOTS").as_deref() {
@@ -351,12 +351,12 @@ async fn run_worker(bind: String) -> Result<(), CommandError> {
             ));
         }
     };
-    crawl4rs::initialize_cpu().map_err(failure("worker CPU executor startup"))?;
+    oxcrawl::initialize_cpu().map_err(failure("worker CPU executor startup"))?;
     let (crawler, admission_transport) = if role == ProcessRole::Admit {
         let crawler = Crawler::idle_for_admission().map_err(|_| {
             CommandError::Invalid("Invalid admission source policy configuration".into())
         })?;
-        let transport = crawl4rs::UringEngine::start(1, false)
+        let transport = oxcrawl::UringEngine::start(1, false)
             .await
             .map_err(failure("admission ring capabilities"))?;
         (crawler, Some(Arc::new(transport)))
@@ -369,7 +369,7 @@ async fn run_worker(bind: String) -> Result<(), CommandError> {
         )
     };
     // Pin after island/CPU/ring threads exist so they keep the full cpuset.
-    crawl4rs_async::affinity::pin_orchestrator();
+    oxcrawl_async::affinity::pin_orchestrator();
     if let Some(expected) = expected_source_policy.as_deref()
         && crawler.pipeline().approved_policy_fingerprint().as_deref() != Some(expected)
     {
@@ -386,7 +386,7 @@ async fn run_worker(bind: String) -> Result<(), CommandError> {
             .validate_origin_budget(rate)
             .await
             .map_err(failure("regional origin allocation"))?;
-        let limiter = crawl4rs_server::RegionalOriginLimiter::new(plane.jobs.clone(), rate)
+        let limiter = oxcrawl_server::RegionalOriginLimiter::new(plane.jobs.clone(), rate)
             .map_err(failure("origin allocation bound"))?;
         crawler
             .pipeline()
@@ -395,7 +395,7 @@ async fn run_worker(bind: String) -> Result<(), CommandError> {
             .map_err(failure("origin limiter installation"))?;
         if unsigned_robots && crawler.pipeline().approved_sources.is_none() {
             let limiter =
-                crawl4rs_server::RegionalOriginLimiter::for_robots(plane.jobs.clone(), rate)
+                oxcrawl_server::RegionalOriginLimiter::for_robots(plane.jobs.clone(), rate)
                     .map_err(failure("robots origin allocation bound"))?;
             crawler
                 .pipeline()
@@ -412,9 +412,9 @@ async fn run_worker(bind: String) -> Result<(), CommandError> {
     }
     let request_archive = match env("REQUEST_AUDIT_BUCKET") {
         Ok(bucket) => Some(Arc::new(
-            crawl4rs_control::S3Blob::from_regional_env(&bucket, &region)
+            oxcrawl_control::S3Blob::from_regional_env(&bucket, &region)
                 .map_err(failure("regional request audit archive"))?,
-        ) as Arc<dyn crawl4rs_control::BlobStore>),
+        ) as Arc<dyn oxcrawl_control::BlobStore>),
         Err(_) if crawler.signing_key_document().is_some() => {
             return Err(CommandError::Invalid(
                 "signed workers require OXCRAWL_REQUEST_AUDIT_BUCKET".into(),
@@ -429,12 +429,12 @@ async fn run_worker(bind: String) -> Result<(), CommandError> {
     } else {
         None
     };
-    let auxiliary: Arc<dyn crawl4rs::Fetcher> = match admission_transport {
+    let auxiliary: Arc<dyn oxcrawl::Fetcher> = match admission_transport {
         Some(transport) => transport,
         None => crawler.auxiliary_fetcher(),
     };
-    let llm: Arc<dyn crawl4rs::LlmClient> = if crawler.pipeline().approved_sources.is_some() {
-        Arc::new(crawl4rs::DisabledLlm)
+    let llm: Arc<dyn oxcrawl::LlmClient> = if crawler.pipeline().approved_sources.is_some() {
+        Arc::new(oxcrawl::DisabledLlm)
     } else {
         llm_from_env(auxiliary.clone())
     };
@@ -471,7 +471,7 @@ async fn run_worker(bind: String) -> Result<(), CommandError> {
     let usage = Arc::new(ForgetUsage(plane.ledger));
     service.set_max_age(crawl_max_age());
     service.set_board_token(token.clone());
-    let (shutdown_tx, shutdown_rx) = crawl4rs_async::sync::watch::channel(false);
+    let (shutdown_tx, shutdown_rx) = oxcrawl_async::sync::watch::channel(false);
     let direct_offers = env("DIRECT_OFFERS").as_deref() == Ok("1");
     if direct_offers {
         service.enable_direct_offers();
@@ -512,18 +512,18 @@ async fn run_worker(bind: String) -> Result<(), CommandError> {
             .map_err(failure("direct fetch slots configuration"))?;
     }
     let service = Arc::new(service);
-    let signal_watcher = crawl4rs_async::spawn(watch_shutdown(shutdown_tx.clone()));
+    let signal_watcher = oxcrawl_async::spawn(watch_shutdown(shutdown_tx.clone()));
     let background = {
         let service = Arc::clone(&service);
         let mut shutdown = shutdown_rx.clone();
-        crawl4rs_async::spawn(async move {
+        oxcrawl_async::spawn(async move {
             if let Some(activation) = activation
                 && !wait_for_activation(activation, &mut shutdown).await
             {
                 return;
             }
             let anchor = anchor_archive.map(|archive| {
-                crawl4rs_server::spawn_audit_anchor(
+                oxcrawl_server::spawn_audit_anchor(
                     service.jobs.clone(),
                     archive,
                     auxiliary,
@@ -563,12 +563,12 @@ async fn run_worker(bind: String) -> Result<(), CommandError> {
 
 async fn supervise_worker(
     ingress: impl std::future::Future<Output = std::io::Result<()>>,
-    mut background: crawl4rs_async::JoinHandle<()>,
-    shutdown: &crawl4rs_async::sync::watch::Sender<bool>,
+    mut background: oxcrawl_async::JoinHandle<()>,
+    shutdown: &oxcrawl_async::sync::watch::Sender<bool>,
     role: ProcessRole,
 ) -> Result<(), CommandError> {
-    crawl4rs_async::pin!(ingress);
-    let (served, background) = crawl4rs_async::select! {
+    oxcrawl_async::pin!(ingress);
+    let (served, background) = oxcrawl_async::select! {
         served = &mut ingress => {
             shutdown.send_replace(true);
             let background = background
@@ -607,15 +607,15 @@ async fn probe_io(sqpoll: bool) -> Result<serde_json::Value, String> {
     let browser_startup_probed =
         role == ProcessRole::Fetch && worker_role_from_env()? != WorkerRole::Http;
     if browser_startup_probed {
-        crawl4rs::probe_browser_startup().map_err(|error| format!("Chromium startup: {error}"))?;
+        oxcrawl::probe_browser_startup().map_err(|error| format!("Chromium startup: {error}"))?;
     }
-    crawl4rs::initialize_memory_monitor()
+    oxcrawl::initialize_memory_monitor()
         .await
         .map_err(|error| format!("memory sampler: {error}"))?;
-    let engine = crawl4rs::UringEngine::start(1, sqpoll)
+    let engine = oxcrawl::UringEngine::start(1, sqpoll)
         .await
         .map_err(|error| format!("fetch ring: {error}"))?;
-    let ingress = crawl4rs_server::probe_worker_ingress(&engine).await;
+    let ingress = oxcrawl_server::probe_worker_ingress(&engine).await;
     let capabilities = engine.capabilities().to_vec();
     let shutdown = engine.shutdown().await;
     ingress.map_err(|error| format!("worker HTTP ingress: {error}"))?;
@@ -629,7 +629,7 @@ async fn probe_io(sqpoll: bool) -> Result<serde_json::Value, String> {
         "io_policy_scope": "core_owned_io",
         "third_party_io_certified": false,
         "capabilities": capabilities,
-        "strict_process_ready": crawl4rs::validate_io_policy("strict").is_ok(),
+        "strict_process_ready": oxcrawl::validate_io_policy("strict").is_ok(),
     }))
 }
 
@@ -644,7 +644,7 @@ async fn probe_source_policy(
     address: std::net::SocketAddr,
     expected: Option<&str>,
 ) -> Result<String, &'static str> {
-    use crawl4rs::Fetcher;
+    use oxcrawl::Fetcher;
 
     if !address.ip().is_loopback() {
         return Err("Source policy probe requires a loopback address");
@@ -656,11 +656,11 @@ async fn probe_source_policy(
         .ok()
         .filter(|token| !token.is_empty())
         .ok_or("Source policy probe requires OXCRAWL_INTERNAL_TOKEN")?;
-    let engine = crawl4rs::UringEngine::start(1, false)
+    let engine = oxcrawl::UringEngine::start(1, false)
         .await
         .map_err(|_| "Source policy probe could not start its io_uring transport")?;
     let result = engine
-        .fetch(crawl4rs::FetchRequest {
+        .fetch(oxcrawl::FetchRequest {
             url: format!("http://{address}/internal/source-policy"),
             headers: vec![
                 ("x-internal-token".into(), token),
@@ -716,7 +716,7 @@ fn crawl_max_age() -> std::time::Duration {
 /// deployments working until operators migrate their environment configuration.
 fn env(suffix: &str) -> Result<String, std::env::VarError> {
     match std::env::var(format!("OXCRAWL_{suffix}")) {
-        Err(std::env::VarError::NotPresent) => std::env::var(format!("CRAWL4RS_{suffix}")),
+        Err(std::env::VarError::NotPresent) => std::env::var(format!("OXCRAWL_{suffix}")),
         value => value,
     }
 }
@@ -724,12 +724,12 @@ fn env(suffix: &str) -> Result<String, std::env::VarError> {
 // A pending shutdown takes precedence over a concurrently delivered activation.
 async fn wait_for_activation(
     activation: impl std::future::Future<Output = std::io::Result<()>>,
-    shutdown: &mut crawl4rs_async::sync::watch::Receiver<bool>,
+    shutdown: &mut oxcrawl_async::sync::watch::Receiver<bool>,
 ) -> bool {
     if *shutdown.borrow() {
         return false;
     }
-    crawl4rs_async::select! {
+    oxcrawl_async::select! {
         biased;
         _ = shutdown.changed() => false,
         signal = activation => {
@@ -744,12 +744,12 @@ async fn wait_for_activation(
     }
 }
 
-async fn watch_shutdown(tx: crawl4rs_async::sync::watch::Sender<bool>) {
+async fn watch_shutdown(tx: oxcrawl_async::sync::watch::Sender<bool>) {
     let term =
-        crawl4rs_async::signal::unix::signal(crawl4rs_async::signal::unix::SignalKind::terminate());
-    let ctrl_c = crawl4rs_async::signal::ctrl_c();
-    crawl4rs_async::pin!(ctrl_c);
-    crawl4rs_async::select! {
+        oxcrawl_async::signal::unix::signal(oxcrawl_async::signal::unix::SignalKind::terminate());
+    let ctrl_c = oxcrawl_async::signal::ctrl_c();
+    oxcrawl_async::pin!(ctrl_c);
+    oxcrawl_async::select! {
         result = term => {
             if let Err(error) = result {
                 eprintln!("Shutdown SIGTERM listener failed: {error}");
@@ -775,7 +775,7 @@ fn is_loopback(bind: &str) -> bool {
 #[cfg(test)]
 mod supervision_tests {
     use super::*;
-    use crawl4rs_async::sync::watch;
+    use oxcrawl_async::sync::watch;
 
     #[compio::test]
     async fn unexpected_background_exit_drains_ingress_and_fails_worker() {
@@ -784,7 +784,7 @@ mod supervision_tests {
             stopped.wait_for(|value| *value).await.unwrap();
             Ok(())
         };
-        let background = crawl4rs_async::spawn(async {});
+        let background = oxcrawl_async::spawn(async {});
 
         let error = supervise_worker(ingress, background, &shutdown, ProcessRole::Fetch)
             .await
@@ -796,7 +796,7 @@ mod supervision_tests {
     #[compio::test]
     async fn ingress_failure_stops_and_joins_the_background_task() {
         let (shutdown, mut stopped) = watch::channel(false);
-        let background = crawl4rs_async::spawn(async move {
+        let background = oxcrawl_async::spawn(async move {
             stopped.wait_for(|value| *value).await.unwrap();
         });
         let ingress = async { Err(std::io::Error::from(std::io::ErrorKind::AddrInUse)) };
@@ -813,7 +813,7 @@ mod supervision_tests {
 #[cfg(test)]
 mod standby_tests {
     use super::wait_for_activation;
-    use crawl4rs_async::sync::{oneshot, watch};
+    use oxcrawl_async::sync::{oneshot, watch};
     use std::future::{pending, ready};
 
     #[compio::test]
@@ -828,7 +828,7 @@ mod standby_tests {
             },
             &mut shutdown,
         ));
-        crawl4rs_async::select! {
+        oxcrawl_async::select! {
             biased;
             _ = &mut waiting => panic!("Worker activated without a signal"),
             _ = ready(()) => {}

@@ -7,7 +7,7 @@ pub(crate) fn permits_large_pdf(
 ) -> bool {
     status == 200
         && prefix.take(5).eq(*b"%PDF-")
-        && crawl4rs_core::header_value(headers, "content-type").is_some_and(|value| {
+        && oxcrawl_core::header_value(headers, "content-type").is_some_and(|value| {
             value
                 .split(';')
                 .next()
@@ -15,6 +15,6 @@ pub(crate) fn permits_large_pdf(
                 .trim()
                 .eq_ignore_ascii_case("application/pdf")
         })
-        && crawl4rs_core::header_value(headers, "content-range").is_none()
-        && crawl4rs_core::identity_content_encoding(headers)
+        && oxcrawl_core::header_value(headers, "content-range").is_none()
+        && oxcrawl_core::identity_content_encoding(headers)
 }

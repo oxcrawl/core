@@ -1,6 +1,6 @@
 use super::{Entry, RobotsTxt, VERIFIED_POLICY_TTL};
-use crawl4rs_async::sync::{Mutex, Semaphore};
-use crawl4rs_core::FetchedPage;
+use oxcrawl_async::sync::{Mutex, Semaphore};
+use oxcrawl_core::FetchedPage;
 use redis::aio::MultiplexedConnection;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -113,7 +113,7 @@ impl SharedCache {
             return None;
         }
         let policy: Policy =
-            crawl4rs_core::run_cpu(move || serde_json::from_slice(&bytes).ok()).await?;
+            oxcrawl_core::run_cpu(move || serde_json::from_slice(&bytes).ok()).await?;
         let remaining = Duration::from_millis(policy.expires_at_ms.checked_sub(unix_ms()?)?)
             .min(Duration::from_millis(u64::try_from(ttl).ok()?).saturating_sub(started.elapsed()));
         if remaining.is_zero() || remaining > VERIFIED_POLICY_TTL {
@@ -142,7 +142,7 @@ impl SharedCache {
         };
         let remaining = entry.expires.saturating_duration_since(Instant::now());
         let expires_at_ms = now_ms.saturating_add(remaining.as_millis() as u64);
-        let encoded = crawl4rs_core::run_cpu(move || {
+        let encoded = oxcrawl_core::run_cpu(move || {
             // Serialize from the shared policy without cloning the rule tree.
             #[derive(Serialize)]
             struct BorrowedPolicy<'a> {
@@ -186,11 +186,11 @@ impl SharedCache {
         &self,
         command: redis::Pipeline,
     ) -> Option<T> {
-        crawl4rs_async::island::initialize();
+        oxcrawl_async::island::initialize();
         let client = self.client.clone();
         let connection = Arc::clone(&self.connection);
         let request_budget = self.request_budget;
-        crawl4rs_async::island::spawn(async move {
+        oxcrawl_async::island::spawn(async move {
             let deadline = Instant::now() + request_budget;
             let shared = {
                 let mut state = connection.try_lock().ok()?;
@@ -203,7 +203,7 @@ impl SharedCache {
                     let config = redis::AsyncConnectionConfig::new()
                         .set_connection_timeout(Some(request_budget))
                         .set_response_timeout(Some(request_budget));
-                    let result = crawl4rs_async::timeout_at(
+                    let result = oxcrawl_async::timeout_at(
                         deadline,
                         client.get_multiplexed_async_connection_with_config(&config),
                     )
@@ -219,7 +219,7 @@ impl SharedCache {
                 }
             };
             let mut conn = shared.as_ref().clone();
-            match crawl4rs_async::timeout_at(deadline, command.query_async(&mut conn)).await {
+            match oxcrawl_async::timeout_at(deadline, command.query_async(&mut conn)).await {
                 Ok(Ok(value)) => Some(value),
                 _ => {
                     if let Ok(mut state) = connection.try_lock()

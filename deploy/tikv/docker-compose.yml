@@ -1,9 +1,9 @@
 # Three PD nodes and three TiKV nodes. No host ports are published.
 # API workers on this network use:
-#   CRAWL4RS_TIKV_PD=pd0:2379,pd1:2379,pd2:2379
-# HTML, screenshots, and PDF stay in S3 via CRAWL4RS_S3_BUCKET.
+#   OXCRAWL_TIKV_PD=pd0:2379,pd1:2379,pd2:2379
+# HTML, screenshots, and PDF stay in S3 via OXCRAWL_S3_BUCKET.
 
-name: crawl4rs-tikv
+name: oxcrawl-tikv
 
 services:
   pd0:

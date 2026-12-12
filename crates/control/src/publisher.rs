@@ -31,8 +31,8 @@ pub enum PublisherCommand {
 }
 impl PublisherCommand {
     pub fn validate(&self) -> Result<(), crate::ControlError> {
-        let id = |s: &str| crawl4rs_core::credit_billing::valid_id(s);
-        let origin = |s: &str| crawl4rs_core::publisher_billing::origin(s).is_ok_and(|v| v == s);
+        let id = |s: &str| oxcrawl_core::credit_billing::valid_id(s);
+        let origin = |s: &str| oxcrawl_core::publisher_billing::origin(s).is_ok_and(|v| v == s);
         let cursor = |s: &str| {
             s.len() <= 300
                 && !s.contains("..")

@@ -1,5 +1,5 @@
 [package]
-name = "crawl4rs-wire"
+name = "oxcrawl-wire"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,9 +11,9 @@ workspace = true
 
 [dependencies]
 bytes = { workspace = true }
-crawl4rs-async = { workspace = true }
-crawl4rs-control = { workspace = true }
-crawl4rs-core = { workspace = true }
+oxcrawl-async = { workspace = true }
+oxcrawl-control = { workspace = true }
+oxcrawl-core = { workspace = true }
 http = { workspace = true }
 http-body-util = { workspace = true }
 hyper = { workspace = true }

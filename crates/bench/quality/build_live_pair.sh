@@ -30,7 +30,7 @@ for path in "${paths[@]}"; do
 done
 for label in baseline candidate; do
     (cd "$out/$label-src" && CARGO_TARGET_DIR="$out/$label-build" \
-        cargo build --release -j6 --locked -p crawl4rs-bench --bin live-worker)
+        cargo build --release -j6 --locked -p oxcrawl-bench --bin live-worker)
 done
 if cmp -s "$out/baseline-build/release/live-worker" "$out/candidate-build/release/live-worker"; then
     echo "Identical binaries, refusing comparison" >&2
@@ -48,6 +48,6 @@ if [[ ${3:-} == --with-dns-fix ]]; then
         cp "$repo/$path" "$out/optimized-src/$path"
     done
     (cd "$out/optimized-src" && CARGO_TARGET_DIR="$out/optimized-build" \
-        cargo build --release -j6 --locked -p crawl4rs-bench --bin live-worker)
+        cargo build --release -j6 --locked -p oxcrawl-bench --bin live-worker)
     (cd "$out" && sha256sum optimized-dns.patch optimized-build/release/live-worker >> binaries.sha256)
 fi

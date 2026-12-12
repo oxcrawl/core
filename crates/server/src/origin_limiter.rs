@@ -1,6 +1,6 @@
 //! Fenced regional admission shared by every actual signed wire attempt.
-use crawl4rs_control::JobStore;
-use crawl4rs_core::{CrawlError, OriginLimiter};
+use oxcrawl_control::JobStore;
+use oxcrawl_core::{CrawlError, OriginLimiter};
 use std::{sync::Arc, time::Duration};
 
 pub struct RegionalOriginLimiter {
@@ -31,7 +31,7 @@ impl OriginLimiter for RegionalOriginLimiter {
         &self,
         origin: &str,
         duration: Duration,
-        lease: Option<crawl4rs_core::request_signing::SigningLease>,
+        lease: Option<oxcrawl_core::request_signing::SigningLease>,
     ) -> Result<(), CrawlError> {
         let millis = u64::try_from(duration.as_millis())
             .map_err(|_| CrawlError::PolicyDenied("origin cooldown overflow".into()))?;
@@ -43,7 +43,7 @@ impl OriginLimiter for RegionalOriginLimiter {
                 .map_err(|error| CrawlError::PolicyDenied(error.to_string()));
         }
         let item = execution_item(lease)?;
-        crawl4rs_control::with_item_lease(item, self.jobs.defer_origin_budget(origin, millis))
+        oxcrawl_control::with_item_lease(item, self.jobs.defer_origin_budget(origin, millis))
             .await
             .map_err(|e| CrawlError::PolicyDenied(e.to_string()))
     }
@@ -51,7 +51,7 @@ impl OriginLimiter for RegionalOriginLimiter {
         &self,
         origin: &str,
         spacing: Duration,
-        lease: Option<crawl4rs_core::request_signing::SigningLease>,
+        lease: Option<oxcrawl_core::request_signing::SigningLease>,
     ) -> Result<(), CrawlError> {
         self.acquire_with_deadline(origin, spacing, lease, None)
             .await
@@ -60,15 +60,15 @@ impl OriginLimiter for RegionalOriginLimiter {
         &self,
         origin: &str,
         spacing: Duration,
-        lease: Option<crawl4rs_core::request_signing::SigningLease>,
-        deadline: crawl4rs_async::Instant,
+        lease: Option<oxcrawl_core::request_signing::SigningLease>,
+        deadline: oxcrawl_async::Instant,
     ) -> Result<(), CrawlError> {
-        crawl4rs_async::timeout_at(
+        oxcrawl_async::timeout_at(
             deadline,
             self.acquire_with_deadline(origin, spacing, lease, Some(deadline)),
         )
         .await
-        .map_err(|_| crawl4rs_core::origin_budget_deadline())?
+        .map_err(|_| oxcrawl_core::origin_budget_deadline())?
     }
 }
 
@@ -77,8 +77,8 @@ impl RegionalOriginLimiter {
         &self,
         origin: &str,
         spacing: Duration,
-        lease: Option<crawl4rs_core::request_signing::SigningLease>,
-        deadline: Option<crawl4rs_async::Instant>,
+        lease: Option<oxcrawl_core::request_signing::SigningLease>,
+        deadline: Option<oxcrawl_async::Instant>,
     ) -> Result<(), CrawlError> {
         let spacing = u64::try_from(spacing.as_nanos().div_ceil(1_000_000))
             .map_err(|_| CrawlError::PolicyDenied("origin spacing overflow".into()))?;
@@ -87,11 +87,11 @@ impl RegionalOriginLimiter {
         } else {
             Some(execution_item(lease)?)
         };
-        let probe = crawl4rs_core::page_probe_for_origin(origin);
+        let probe = oxcrawl_core::page_probe_for_origin(origin);
         for _ in 0..64 {
             let wait = match (&item, probe.as_deref()) {
                 (Some(item), Some(probe_id)) => {
-                    crawl4rs_control::with_item_lease(
+                    oxcrawl_control::with_item_lease(
                         item.clone(),
                         self.jobs.reserve_probed_page_budget(
                             origin,
@@ -103,7 +103,7 @@ impl RegionalOriginLimiter {
                     .await
                 }
                 (Some(item), None) => {
-                    crawl4rs_control::with_item_lease(
+                    oxcrawl_control::with_item_lease(
                         item.clone(),
                         self.jobs
                             .reserve_origin_budget(origin, self.rps_milli, spacing),
@@ -117,7 +117,7 @@ impl RegionalOriginLimiter {
                 }
             }
             .map_err(|error| match error {
-                crawl4rs_control::ControlError::TiKvRetryableConflict => {
+                oxcrawl_control::ControlError::TiKvRetryableConflict => {
                     CrawlError::OriginBudgetUnavailable
                 }
                 error => CrawlError::PolicyDenied(error.to_string()),
@@ -127,20 +127,20 @@ impl RegionalOriginLimiter {
             }
             let wait = Duration::from_millis(wait);
             if deadline.is_some_and(|until| {
-                wait >= until.saturating_duration_since(crawl4rs_async::Instant::now())
+                wait >= until.saturating_duration_since(oxcrawl_async::Instant::now())
             }) {
-                return Err(crawl4rs_core::origin_budget_deadline());
+                return Err(oxcrawl_core::origin_budget_deadline());
             }
             // Do not retain a ring admission permit while waiting for source budget.
-            crawl4rs_async::sleep(wait).await;
+            oxcrawl_async::sleep(wait).await;
         }
         Err(CrawlError::OriginBudgetUnavailable)
     }
 }
 
 fn execution_item(
-    lease: Option<crawl4rs_core::request_signing::SigningLease>,
-) -> Result<crawl4rs_control::FrontierItem, CrawlError> {
+    lease: Option<oxcrawl_core::request_signing::SigningLease>,
+) -> Result<oxcrawl_control::FrontierItem, CrawlError> {
     let lease = lease.ok_or_else(|| {
         CrawlError::PolicyDenied("origin budget requires captured execution lease".into())
     })?;
@@ -152,7 +152,7 @@ fn execution_item(
             "invalid origin budget lease".into(),
         ));
     }
-    Ok(crawl4rs_control::FrontierItem {
+    Ok(oxcrawl_control::FrontierItem {
         logical_page_id: String::new(),
         page_execution: None,
         id: lease.item_id,
@@ -172,7 +172,7 @@ fn execution_item(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crawl4rs_control::{CrawlHeader, Frontier, FrontierItem, TikvStore, partition_of};
+    use oxcrawl_control::{CrawlHeader, Frontier, FrontierItem, TikvStore, partition_of};
     #[tokio::test]
     #[ignore = "requires isolated local TiKV; OXCRAWL_TEST_TIKV_PD"]
     async fn captured_lease_authorizes_child_tasks_and_rejects_stale_tokens() {
@@ -217,7 +217,7 @@ mod tests {
             .await
             .unwrap()
             .remove(0);
-        let authority = crawl4rs_core::request_signing::SigningLease {
+        let authority = oxcrawl_core::request_signing::SigningLease {
             crawl_id: id.clone(),
             item_id: item.id.clone(),
             partition: item.shard,
@@ -232,7 +232,7 @@ mod tests {
                 .unwrap(),
             0
         );
-        let wait = crawl4rs_control::with_item_lease(
+        let wait = oxcrawl_control::with_item_lease(
             item.clone(),
             store.reserve_origin_budget(&shared_origin, 1000, 0),
         )
@@ -259,7 +259,7 @@ mod tests {
             0,
         );
         let page_grant = || {
-            crawl4rs_control::with_item_lease(
+            oxcrawl_control::with_item_lease(
                 item.clone(),
                 store.reserve_probed_page_budget(&paired_origin, 1000, 0, &probe),
             )

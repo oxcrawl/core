@@ -196,9 +196,9 @@ pub trait OriginLimiter: Send + Sync {
         origin: &str,
         min_spacing: std::time::Duration,
         lease: Option<crate::request_signing::SigningLease>,
-        deadline: crawl4rs_async::Instant,
+        deadline: oxcrawl_async::Instant,
     ) -> Result<(), crate::CrawlError> {
-        crawl4rs_async::timeout_at(deadline, self.acquire(origin, min_spacing, lease))
+        oxcrawl_async::timeout_at(deadline, self.acquire(origin, min_spacing, lease))
             .await
             .map_err(|_| origin_budget_deadline())?
     }

@@ -15,8 +15,8 @@ import time
 
 from release_manifest import COMPONENTS, DIGEST, parse
 
-ROOT = Path('/var/lib/crawl4rs-release')
-HOOKS = Path('/usr/local/libexec/crawl4rs/release.d')
+ROOT = Path('/var/lib/oxcrawl-release')
+HOOKS = Path('/usr/local/libexec/oxcrawl/release.d')
 ACTIVATION_TIMEOUT = 30
 PREPARE_TIMEOUT = 120
 

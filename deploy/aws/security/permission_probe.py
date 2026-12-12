@@ -5,11 +5,11 @@ from ops import aws,load,save
 
 
 def run(definition,label):
- r=aws('ecs','run-task',payload={'cluster':'crawl4rs','taskDefinition':definition,'count':1,'launchType':'EC2','startedBy':'security-permission-probe'})
+ r=aws('ecs','run-task',payload={'cluster':'oxcrawl','taskDefinition':definition,'count':1,'launchType':'EC2','startedBy':'security-permission-probe'})
  assert not r.get('failures') and len(r['tasks'])==1
  arn=r['tasks'][0]['taskArn']
  for _ in range(60):
-  t=aws('ecs','describe-tasks','--cluster','crawl4rs','--tasks',arn)['tasks'][0]
+  t=aws('ecs','describe-tasks','--cluster','oxcrawl','--tasks',arn)['tasks'][0]
   if t['lastStatus']=='STOPPED':save(label+'-task.json',t);return t
   time.sleep(3)
  raise TimeoutError(label)

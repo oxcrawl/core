@@ -102,7 +102,7 @@ def wait_snapshots():
 def renew_lock():
     lock=load('deploy-lock.json')
     for key in lock['keys']:
-        aws('dynamodb','update-item',payload={'TableName':'crawl4rs-deploy-lock','Key':{'pk':{'S':key}},
+        aws('dynamodb','update-item',payload={'TableName':'oxcrawl-deploy-lock','Key':{'pk':{'S':key}},
             'UpdateExpression':'SET expires = :expires','ConditionExpression':'#owner = :owner',
             'ExpressionAttributeNames':{'#owner':'owner'},'ExpressionAttributeValues':{':owner':{'S':lock['owner']},':expires':{'N':str(int(time.time())+7200)}}})
 
@@ -111,10 +111,10 @@ def initialize():
     if (ROOT/"deploy-lock.json").exists():raise RuntimeError("deployment journal already owns a lock")
     caller=aws("sts","get-caller-identity")
     if caller["Account"]!=ACCOUNT:raise RuntimeError("wrong AWS account")
-    services=aws("ecs","describe-services","--cluster","crawl4rs","--services",*["crawl4rs-"+n for n in ["worker","browser","web","gateway","data"]])
+    services=aws("ecs","describe-services","--cluster","oxcrawl","--services",*["oxcrawl-"+n for n in ["worker","browser","web","gateway","data"]])
     expected={"worker":9,"browser":8,"web":8,"gateway":6,"data":1}
     for service in services["services"]:
-        name=service["serviceName"].removeprefix("crawl4rs-")
+        name=service["serviceName"].removeprefix("oxcrawl-")
         if not service["taskDefinition"].endswith(":"+str(expected[name])) or service["runningCount"]!=1 or service["pendingCount"]!=0:
             raise RuntimeError("service baseline drift")
         save(name+"-service-before.json",service)
@@ -128,17 +128,17 @@ def initialize():
         "rollback":"pause admission, stop changed workers, restore captured key/worker/bucket policies, restore worker:9 and browser:8 counts; stop new signer; retain evidence/logging/key",
         "stop_conditions":["mandatory container probe failure","private TLS/identity failure","lease/audit/signature failure","production health regression"]})
     owner="security-"+str(int(time.time()))
-    keys=["ecs"]+["ecs:crawl4rs-"+n for n in ["worker","browser","gateway","web"]]
+    keys=["ecs"]+["ecs:oxcrawl-"+n for n in ["worker","browser","gateway","web"]]
     now=int(time.time())
     acquired=[]
     try:
         for key in keys:
-            aws("dynamodb","put-item",payload={"TableName":"crawl4rs-deploy-lock","Item":{"pk":{"S":key},"owner":{"S":owner},"expires":{"N":str(now+7200)}},
+            aws("dynamodb","put-item",payload={"TableName":"oxcrawl-deploy-lock","Item":{"pk":{"S":key},"owner":{"S":owner},"expires":{"N":str(now+7200)}},
                 "ConditionExpression":"attribute_not_exists(pk) OR expires < :now","ExpressionAttributeValues":{":now":{"N":str(now)}}})
             acquired.append(key)
     except Exception:
         for key in acquired:
-            aws("dynamodb","delete-item",payload={"TableName":"crawl4rs-deploy-lock","Key":{"pk":{"S":key}},"ConditionExpression":"#owner = :owner","ExpressionAttributeNames":{"#owner":"owner"},"ExpressionAttributeValues":{":owner":{"S":owner}}})
+            aws("dynamodb","delete-item",payload={"TableName":"oxcrawl-deploy-lock","Key":{"pk":{"S":key}},"ConditionExpression":"#owner = :owner","ExpressionAttributeNames":{"#owner":"owner"},"ExpressionAttributeValues":{":owner":{"S":owner}}})
         raise
     save("deploy-lock.json",{"owner":owner,"keys":keys})
     save("snapshots.json",aws("ec2","create-snapshots",payload={"InstanceSpecification":{"InstanceId":SOURCE_INSTANCE,"ExcludeBootVolume":False},"Description":"Approved signing isolation rollback backup 2026-11-14"}))
@@ -146,7 +146,7 @@ def initialize():
         "key-policy-before":["kms","get-key-policy","--key-id","arn:aws:kms:ap-northeast-1:123456789012:key/01234567-0123-0123-0123-0123456789ab","--policy-name","default"],
         "worker-sign-policy-before":["iam","get-role-policy","--role-name","oxcrawl-worker-regional-s3","--policy-name","SignedRequestEvidenceV1"],
         "bucket-policy-before":["s3api","get-bucket-policy","--bucket","oxcrawl-request-audit-ap-northeast-1-123456789012"],
-        "source-profile-before":["iam","get-instance-profile","--instance-profile-name","crawl4rs-ecs-instance"],
+        "source-profile-before":["iam","get-instance-profile","--instance-profile-name","oxcrawl-ecs-instance"],
     }.items():save(name+".json",aws(*args))
     command=ssm_start(SOURCE_INSTANCE,"""set -eu
 umask 077

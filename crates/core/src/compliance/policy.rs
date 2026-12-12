@@ -1,7 +1,7 @@
 //! Site approval, network leases, and content-use decisions.
 use crate::{CrawlError, CrawlResult, CrawlerRunConfig, FetchMode, Pipeline};
 use async_trait::async_trait;
-use crawl4rs_async::sync::OwnedMutexGuard;
+use oxcrawl_async::sync::OwnedMutexGuard;
 use serde::{Deserialize, Serialize, de};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -591,7 +591,9 @@ pub fn prefix_matches(prefix: &str, url: &str) -> bool {
                 .is_some_and(|x| x.starts_with('/')))
 }
 
-/// A lease holds the origin's single in-flight slot until the response completes.
+/// A paced lease holds the origin's single in-flight slot until the response
+/// completes. An unpaced pipeline keeps a private guard so requests to that
+/// origin are not queued behind each other.
 pub struct NetworkLease {
     pub min_spacing: Duration,
     _guard: OwnedMutexGuard<Instant>,
@@ -687,7 +689,7 @@ impl CrawlNetworkPolicy {
                     origin,
                     min_spacing,
                     self.lease.clone(),
-                    crawl4rs_async::Instant::now() + self.config.remaining_timeout(),
+                    oxcrawl_async::Instant::now() + self.config.remaining_timeout(),
                 )
                 .await?;
         }
@@ -712,7 +714,7 @@ impl CrawlNetworkPolicy {
                 phase.complete(true);
                 return Ok(());
             }
-            crawl4rs_async::sleep(wait).await;
+            oxcrawl_async::sleep(wait).await;
         }
     }
 }
@@ -799,6 +801,22 @@ impl NetworkPolicy for CrawlNetworkPolicy {
             return Err(CrawlError::PolicyDenied(
                 "content purpose denied by origin TDM reservation".into(),
             ));
+        }
+        if self.pipeline.unpaced {
+            // Local crawls do not pace. The private guard keeps the lease type
+            // without taking the shared origin slot. Publisher cooldowns still apply.
+            self.wait_for_publisher(&key, Instant::now()).await?;
+            self.before_submit(url)?;
+            let guard = Arc::new(oxcrawl_async::sync::Mutex::new(Instant::now()))
+                .lock_owned()
+                .await;
+            phase.complete(true);
+            return Ok(NetworkLease {
+                min_spacing: Duration::ZERO,
+                _guard: guard,
+                origin: Some(key),
+                signals,
+            });
         }
         let robots_interval = access.min_interval;
         let robots_ready = access.ready_at.ok_or_else(|| {

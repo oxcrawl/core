@@ -4,7 +4,7 @@
   "parameters": {
     "Image": {
       "type": "String",
-      "allowedPattern": "^123456789012[.]dkr[.]ecr[.]ap-northeast-1[.]amazonaws[.]com/crawl4rs-web@sha256:[a-f0-9]{64}$"
+      "allowedPattern": "^123456789012[.]dkr[.]ecr[.]ap-northeast-1[.]amazonaws[.]com/oxcrawl-web@sha256:[a-f0-9]{64}$"
     },
     "RuntimeKey": {
       "type": "String",
@@ -22,7 +22,7 @@
       "inputs": {
         "timeoutSeconds": "180",
         "runCommand": [
-          "set -eu\npython3 /usr/local/libexec/crawl4rs/publish_web_assets.py --image '{{ Image }}' --runtime-key '{{ RuntimeKey }}' --serial '{{ Serial }}'\n"
+          "set -eu\npython3 /usr/local/libexec/oxcrawl/publish_web_assets.py --image '{{ Image }}' --runtime-key '{{ RuntimeKey }}' --serial '{{ Serial }}'\n"
         ]
       }
     }

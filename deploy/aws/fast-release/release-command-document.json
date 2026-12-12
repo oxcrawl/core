@@ -1,6 +1,6 @@
 {
   "schemaVersion": "2.2",
-  "description": "Control a validated Crawl4rs host release using a content-addressed manifest",
+  "description": "Control a validated Oxcrawl host release using a content-addressed manifest",
   "parameters": {
     "Action": {
       "type": "String",
@@ -18,7 +18,7 @@
       "inputs": {
         "timeoutSeconds": "180",
         "runCommand": [
-          "exec /bin/bash /usr/local/libexec/crawl4rs/ssm_release.sh '{{ Action }}' '{{ Digest }}'"
+          "exec /bin/bash /usr/local/libexec/oxcrawl/ssm_release.sh '{{ Action }}' '{{ Digest }}'"
         ]
       }
     }

@@ -97,7 +97,7 @@ def linux_cpu_model():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("binary", type=Path, help="path to the compiled crawl4rs-biglocal executable")
+    parser.add_argument("binary", type=Path, help="path to the compiled oxcrawl-biglocal executable")
     parser.add_argument("--pages", type=int, default=2000)
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--timeout", type=int, default=600, help="seconds allowed per benchmark process")
@@ -125,7 +125,7 @@ def main():
     samples = []
     # Keep every trial on the same binary even if another build replaces the original.
     with tempfile.TemporaryDirectory(prefix="core-loopback-") as directory:
-        binary = Path(directory) / "crawl4rs-biglocal"
+        binary = Path(directory) / "oxcrawl-biglocal"
         shutil.copy2(args.binary, binary)
         with binary.open("rb") as stream:
             report["binary_sha256"] = hashlib.file_digest(stream, "sha256").hexdigest()

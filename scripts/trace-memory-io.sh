@@ -6,7 +6,7 @@ trace_dir=$(mktemp -d)
 trap 'rm -rf "$trace_dir"' EXIT
 strace -ff -yy -o "$trace_dir/trace" \
   -e trace=prctl,io_uring_setup,io_uring_enter,openat,close,read,readv,pread64,write,writev,sendto,recvfrom \
-  cargo test --locked -p crawl4rs-observe --lib ring_sampler::tests::actual_ring_produces_a_bounded_memory_snapshot -- --exact
+  cargo test --locked -p oxcrawl-observe --lib ring_sampler::tests::actual_ring_produces_a_bounded_memory_snapshot -- --exact
 python3 - "$trace_dir" <<'PY'
 import pathlib,re,sys
 threads=[p for p in pathlib.Path(sys.argv[1]).glob('trace.*') if 'PR_SET_NAME, "oxcrawl-memory"' in p.read_text()]

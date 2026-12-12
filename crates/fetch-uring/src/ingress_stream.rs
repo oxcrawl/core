@@ -1,6 +1,6 @@
 //! Bounded full-duplex stream transport driven by io_uring.
 use crate::ingress::{create_ring, open_listener, operation};
-use crawl4rs_async::sync::{mpsc, oneshot};
+use oxcrawl_async::sync::{mpsc, oneshot};
 use io_uring::{IoUring, opcode, squeue, types};
 use std::{
     io,

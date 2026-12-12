@@ -1,11 +1,11 @@
 [Unit]
-Description=Reapply crawl4rs container egress rejects
+Description=Reapply oxcrawl container egress rejects
 After=docker.service
 Requires=docker.service
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/python3 /usr/local/sbin/crawl4rs-isolate
+ExecStart=/usr/bin/python3 /usr/local/sbin/oxcrawl-isolate
 Restart=always
 RestartSec=2
 

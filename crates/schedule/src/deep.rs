@@ -1,6 +1,6 @@
 use aho_corasick::AhoCorasick;
-use crawl4rs_async::sync::mpsc::Sender;
-use crawl4rs_core::{
+use oxcrawl_async::sync::mpsc::Sender;
+use oxcrawl_core::{
     CrawlResult, CrawlerRunConfig, DeepCrawlConfig, DeepStrategy, FailureCode, Link, PathFilter,
     Pipeline,
 };
@@ -124,7 +124,7 @@ pub async fn deep_crawl(
     let Some(cancellation) = tx.clone() else {
         return deep_crawl_inner(pipeline, start, cfg, None).await;
     };
-    crawl4rs_async::select! {
+    oxcrawl_async::select! {
         biased;
         _ = cancellation.closed() => Vec::new(),
         results = deep_crawl_inner(pipeline, start, cfg, tx) => results,
@@ -154,7 +154,7 @@ async fn deep_crawl_inner(
     let root = Url::parse(start).ok();
     let seed = seed_url(pipeline, start);
     let options = Arc::clone(&deep);
-    let mut discovery = crawl4rs_core::run_cpu(move || Discovery::new(root, seed, options)).await;
+    let mut discovery = oxcrawl_core::run_cpu(move || Discovery::new(root, seed, options)).await;
     let mut results = Vec::new();
     let mut completed = 0usize;
     let mut output = None;
@@ -178,7 +178,7 @@ async fn deep_crawl_inner(
             output = Some(slot);
         }
         if completed > 0 && deep.delay_ms > 0 {
-            crawl4rs_async::sleep(Duration::from_millis(deep.delay_ms)).await;
+            oxcrawl_async::sleep(Duration::from_millis(deep.delay_ms)).await;
         }
         let mut result = pipeline.arun(&item.url, &cfg).await;
         result.depth = item.depth;
@@ -192,11 +192,11 @@ async fn deep_crawl_inner(
         if completed < deep.max_pages
             && result.success
             && item.depth < deep.max_depth
-            && deep.sitemap != crawl4rs_core::SitemapMode::Only
+            && deep.sitemap != oxcrawl_core::SitemapMode::Only
             && discovery.has_capacity()
             && !(result.links.internal.is_empty() && result.links.external.is_empty())
         {
-            (discovery, result) = crawl4rs_core::run_cpu(move || {
+            (discovery, result) = oxcrawl_core::run_cpu(move || {
                 discovery.add_links(&result, item.depth + 1);
                 (discovery, result)
             })
@@ -215,7 +215,7 @@ async fn deep_crawl_inner(
             && discovery.has_capacity()
             && deep.seed_sitemap
             && deep.max_depth > 0
-            && deep.sitemap != crawl4rs_core::SitemapMode::Skip
+            && deep.sitemap != oxcrawl_core::SitemapMode::Skip
             && let Some(root) = &discovery.root
         {
             // The seed is already queued. Reserve the next page's slot before
@@ -230,7 +230,7 @@ async fn deep_crawl_inner(
                 crate::seed_sitemaps(pipeline, &root.origin().ascii_serialization(), &cfg).await
                 && !urls.is_empty()
             {
-                discovery = crawl4rs_core::run_cpu(move || {
+                discovery = oxcrawl_core::run_cpu(move || {
                     discovery.add_sitemap(urls);
                     discovery
                 })
@@ -367,8 +367,8 @@ impl Discovery {
         if !deep.include_external
             && host != root_host
             && !(deep.allow_subdomains
-                && crawl4rs_core::registrable_host(host)
-                    == crawl4rs_core::registrable_host(root_host))
+                && oxcrawl_core::registrable_host(host)
+                    == oxcrawl_core::registrable_host(root_host))
         {
             return None;
         }
@@ -391,7 +391,7 @@ impl Discovery {
             && !deep
                 .url_patterns
                 .iter()
-                .any(|pattern| crawl4rs_core::glob_url(pattern, url.path()))
+                .any(|pattern| oxcrawl_core::glob_url(pattern, url.path()))
         {
             return None;
         }
@@ -400,7 +400,7 @@ impl Discovery {
 }
 
 fn discovery_key(url: &str, deep: &DeepCrawlConfig) -> String {
-    crawl4rs_core::discovery_url_key(url, deep.deduplicate_similar, deep.ignore_query)
+    oxcrawl_core::discovery_url_key(url, deep.deduplicate_similar, deep.ignore_query)
 }
 
 fn domain_matches(host: &str, domain: &str) -> bool {
@@ -473,7 +473,7 @@ pub(crate) fn is_cdn_cgi_path(path: &str) -> bool {
 mod tests {
     use super::*;
     use async_trait::async_trait;
-    use crawl4rs_core::{
+    use oxcrawl_core::{
         AllowAllRobots, BrowserConfig, CacheMode, CrawlError, CrawlerRunConfig, FetchMode,
         FetchRequest, FetchedPage, Fetcher, HostPace, Link, LinkSet, MarkdownBody, MediaSet,
         NoLimit, NoMemoryGate, NullCache, PageProcessor, Pipeline, ProcessedPage,
@@ -533,7 +533,7 @@ mod tests {
     struct NoExtract;
 
     #[async_trait]
-    impl crawl4rs_core::Extractor for NoExtract {
+    impl oxcrawl_core::Extractor for NoExtract {
         async fn extract(
             &self,
             _page: &ProcessedPage,
@@ -559,10 +559,11 @@ mod tests {
             memory: Arc::new(NoMemoryGate),
             browser_config: BrowserConfig::default(),
             default_user_agent: "test".into(),
-            hooks: Arc::new(crawl4rs_core::NoHooks),
+            hooks: Arc::new(oxcrawl_core::NoHooks),
             proxy_cursor: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             local_browser: true,
             host_pace: HostPace::new(),
+            unpaced: false,
         }
     }
 
@@ -615,7 +616,7 @@ mod tests {
             let pipeline = map_pipeline(LinkProc);
             let config = CrawlerRunConfig {
                 fetch_mode: FetchMode::Http,
-                deep: Some(crawl4rs_core::DeepCrawlConfig {
+                deep: Some(oxcrawl_core::DeepCrawlConfig {
                     max_pages,
                     seed_sitemap: false,
                     delay_ms: 60_000,
@@ -641,11 +642,11 @@ mod tests {
             fetch_mode: FetchMode::Http,
             cache_mode: CacheMode::Bypass,
             check_robots_txt: true,
-            deep: Some(crawl4rs_core::DeepCrawlConfig {
+            deep: Some(oxcrawl_core::DeepCrawlConfig {
                 strategy: DeepStrategy::Bfs,
                 max_depth: 1,
                 max_pages: 5,
-                ..crawl4rs_core::DeepCrawlConfig::default()
+                ..oxcrawl_core::DeepCrawlConfig::default()
             }),
             ..Default::default()
         };
@@ -657,7 +658,7 @@ mod tests {
         assert_eq!(pages[1].depth, 1);
         let approved = "https://example.com/start";
         pipeline.approved_sources = Some(Arc::new(
-            crawl4rs_core::ApprovedSources::new([(approved.into(), "review-1".into())].into())
+            oxcrawl_core::ApprovedSources::new([(approved.into(), "review-1".into())].into())
                 .unwrap(),
         ));
         cfg.public_only = true;
@@ -745,11 +746,11 @@ mod tests {
             fetch_mode: FetchMode::Http,
             cache_mode: CacheMode::Bypass,
             check_robots_txt: true,
-            deep: Some(crawl4rs_core::DeepCrawlConfig {
+            deep: Some(oxcrawl_core::DeepCrawlConfig {
                 strategy: DeepStrategy::Bfs,
                 max_depth: 1,
                 max_pages: 8,
-                ..crawl4rs_core::DeepCrawlConfig::default()
+                ..oxcrawl_core::DeepCrawlConfig::default()
             }),
             ..Default::default()
         };
@@ -853,20 +854,21 @@ mod tests {
             memory: Arc::new(NoMemoryGate),
             browser_config: BrowserConfig::default(),
             default_user_agent: "test".into(),
-            hooks: Arc::new(crawl4rs_core::NoHooks),
+            hooks: Arc::new(oxcrawl_core::NoHooks),
             proxy_cursor: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             local_browser: true,
             host_pace: HostPace::new(),
+            unpaced: false,
         };
         let cfg = CrawlerRunConfig {
             fetch_mode: FetchMode::Http,
             cache_mode: CacheMode::Bypass,
             check_robots_txt: true,
-            deep: Some(crawl4rs_core::DeepCrawlConfig {
+            deep: Some(oxcrawl_core::DeepCrawlConfig {
                 strategy: DeepStrategy::Bfs,
                 max_depth: 1,
                 max_pages: 5,
-                ..crawl4rs_core::DeepCrawlConfig::default()
+                ..oxcrawl_core::DeepCrawlConfig::default()
             }),
             ..Default::default()
         };
@@ -931,7 +933,7 @@ mod tests {
         );
         assert!(intrinsic_score("CLICK HERE", "/docs") < intrinsic_score("Docs", "/docs"));
 
-        if std::env::var_os("CRAWL4RS_SCAN_BENCH").is_some() {
+        if std::env::var_os("OXCRAWL_SCAN_BENCH").is_some() {
             let started = std::time::Instant::now();
             for _ in 0..8 {
                 for (host, domain, _) in hosts {

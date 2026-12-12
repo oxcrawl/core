@@ -1,7 +1,7 @@
 //! Orchestration runtime facade for Core.
 //!
 //! Owned socket/file/DNS payload I/O stays on the custom io_uring reactors in
-//! `crawl4rs-fetch-uring`. This crate drives Admit/Fetch task scheduling:
+//! `oxcrawl-fetch-uring`. This crate drives Admit/Fetch task scheduling:
 //! spawn, timers, join sets, and signals on **compio**, while re-exporting
 //! Tokio's runtime-agnostic sync primitives and hosting a bounded Tokio
 //! **island** for excluded third-party clients (TiKV, S3, Redis, CDP, wire).

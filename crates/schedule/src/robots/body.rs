@@ -1,6 +1,6 @@
 use async_trait::async_trait;
-use crawl4rs_async::sync::Mutex;
-use crawl4rs_core::{
+use oxcrawl_async::sync::Mutex;
+use oxcrawl_core::{
     ContentSignals, CrawlError, FetchRequest, Fetcher, RetryClass, RobotsAccess, RobotsPolicy,
     access_restriction_reason, origin, redirect_location,
 };
@@ -501,8 +501,8 @@ impl OriginCache {
 }
 
 pub struct RobotsCache {
-    pub(in crate::robots) coordinator: Arc<crawl4rs_core::HostPace>,
-    pub(in crate::robots) approved_sources: Option<Arc<crawl4rs_core::ApprovedSources>>,
+    pub(in crate::robots) coordinator: Arc<oxcrawl_core::HostPace>,
+    pub(in crate::robots) approved_sources: Option<Arc<oxcrawl_core::ApprovedSources>>,
     pub(in crate::robots) fetcher: Arc<dyn Fetcher>,
     ua: String,
     cache: Mutex<OriginCache>,
@@ -526,7 +526,7 @@ fn robots_deadline_error(stage: &str, retry_cause: Option<&str>) -> CrawlError {
 impl RobotsCache {
     pub fn new(fetcher: Arc<dyn Fetcher>, ua: impl Into<String>) -> Self {
         Self {
-            coordinator: crawl4rs_core::HostPace::new(),
+            coordinator: oxcrawl_core::HostPace::new(),
             approved_sources: None,
             fetcher,
             ua: ua.into(),
@@ -550,13 +550,13 @@ impl RobotsCache {
         )?);
         Ok(self)
     }
-    pub fn with_coordinator(mut self, coordinator: Arc<crawl4rs_core::HostPace>) -> Self {
+    pub fn with_coordinator(mut self, coordinator: Arc<oxcrawl_core::HostPace>) -> Self {
         self.coordinator = coordinator;
         self
     }
     pub fn with_approved_sources(
         mut self,
-        sources: Option<Arc<crawl4rs_core::ApprovedSources>>,
+        sources: Option<Arc<oxcrawl_core::ApprovedSources>>,
     ) -> Self {
         self.approved_sources = sources;
         self
@@ -572,13 +572,13 @@ impl RobotsCache {
         }
         Ok(Self::new(fetcher, ua))
     }
-    fn is_plain_text(page: &crawl4rs_core::FetchedPage) -> bool {
+    fn is_plain_text(page: &oxcrawl_core::FetchedPage) -> bool {
         page.header("content-type")
             .and_then(|value| value.split(';').next())
             .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/plain"))
     }
 
-    fn policy_file_access_error(&self, page: &crawl4rs_core::FetchedPage) -> bool {
+    fn policy_file_access_error(&self, page: &oxcrawl_core::FetchedPage) -> bool {
         self.approved_sources.is_none()
             && matches!(page.status, 401 | 403)
             && page.header("retry-after").is_none()
@@ -619,7 +619,7 @@ impl RobotsCache {
         key: &str,
         public_only: bool,
     ) -> Result<PolicySnapshot, CrawlError> {
-        let lookup = crawl4rs_core::latency::Phase::start("robots_cache_lookup");
+        let lookup = oxcrawl_core::latency::Phase::start("robots_cache_lookup");
         if let Some(sources) = &self.approved_sources {
             sources.validate_policy_origin(key)?;
         }
@@ -646,7 +646,7 @@ impl RobotsCache {
         if let Some(shared) = shared
             && entry.is_none()
         {
-            let lookup = crawl4rs_core::latency::Phase::start("robots_redis_lookup");
+            let lookup = oxcrawl_core::latency::Phase::start("robots_redis_lookup");
             if let Some(cached) = shared.get(key, &self.ua, approved).await
                 && let Some(robots) = cached.robots.clone()
             {
@@ -661,7 +661,7 @@ impl RobotsCache {
             }
             lookup.complete_as("robots_redis_miss", true);
         }
-        let probe = crawl4rs_core::latency::Phase::start("robots_network_probe");
+        let probe = oxcrawl_core::latency::Phase::start("robots_network_probe");
         let mut headers = Vec::new();
         if let Some(e) = entry.as_ref().filter(|e| e.last_known.is_some()) {
             if let Some(v) = &e.etag {
@@ -720,7 +720,7 @@ impl RobotsCache {
                 // A slow first exchange should leave time for the existing
                 // transient retry. Both attempts still require a policy slot.
                 let response = if !retried && remaining > FIRST_FETCH_BUDGET {
-                    match crawl4rs_async::timeout(FIRST_FETCH_BUDGET, self.fetcher.fetch(request))
+                    match oxcrawl_async::timeout(FIRST_FETCH_BUDGET, self.fetcher.fetch(request))
                         .await
                     {
                         Ok(result) => result,
@@ -803,7 +803,7 @@ impl RobotsCache {
                 "robots redirect limit exceeded".into(),
             ))
         };
-        let fetched = crawl4rs_async::timeout(ROBOTS_VERIFICATION_BUDGET, fetched)
+        let fetched = oxcrawl_async::timeout(ROBOTS_VERIFICATION_BUDGET, fetched)
             .await
             .unwrap_or_else(|_| Err(robots_deadline_error(stage, retry_cause.as_deref())));
         probe.complete(fetched.is_ok());
@@ -815,8 +815,8 @@ impl RobotsCache {
             Err(e)
                 if matches!(
                     e.failure_code(),
-                    crawl4rs_core::FailureCode::SignerUnavailable
-                        | crawl4rs_core::FailureCode::OriginWaitDeadline
+                    oxcrawl_core::FailureCode::SignerUnavailable
+                        | oxcrawl_core::FailureCode::OriginWaitDeadline
                 ) =>
             {
                 return Err(e);
@@ -838,12 +838,12 @@ impl RobotsCache {
                     || (stage == "fetch"
                         && matches!(
                             e.failure_code(),
-                            crawl4rs_core::FailureCode::Deadline
-                                | crawl4rs_core::FailureCode::Dns
-                                | crawl4rs_core::FailureCode::DnsNoPublicAddress
-                                | crawl4rs_core::FailureCode::Connect
-                                | crawl4rs_core::FailureCode::Tls
-                                | crawl4rs_core::FailureCode::HttpProtocol
+                            oxcrawl_core::FailureCode::Deadline
+                                | oxcrawl_core::FailureCode::Dns
+                                | oxcrawl_core::FailureCode::DnsNoPublicAddress
+                                | oxcrawl_core::FailureCode::Connect
+                                | oxcrawl_core::FailureCode::Tls
+                                | oxcrawl_core::FailureCode::HttpProtocol
                         ));
                 let negative_ttl = if e.retry_class() == RetryClass::Transient
                     || matches!(e, CrawlError::OriginBudgetUnavailable)
@@ -919,7 +919,7 @@ impl RobotsCache {
         {
             let body = std::mem::take(&mut page.body);
             let ua = self.ua.clone();
-            crawl4rs_core::run_cpu(move || {
+            oxcrawl_core::run_cpu(move || {
                 if restrictive_error {
                     let text = std::str::from_utf8(&body).ok()?;
                     if !canonical_denial_document(text) {
@@ -1087,7 +1087,7 @@ impl RobotsPolicy for RobotsCache {
         url: &str,
         ua: &str,
         public_only: bool,
-        site_policies: [&[crawl4rs_core::SitePolicy]; 2],
+        site_policies: [&[oxcrawl_core::SitePolicy]; 2],
     ) -> Result<bool, CrawlError> {
         self.origin_tdm_reserved(url, ua, public_only, site_policies)
             .await
@@ -1220,12 +1220,12 @@ impl RobotsPolicy for RobotsCache {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crawl4rs_core::FetchedPage;
+    use oxcrawl_core::FetchedPage;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn robots_match_bench() {
-        if std::env::var_os("CRAWL4RS_SCAN_BENCH").is_none() {
+        if std::env::var_os("OXCRAWL_SCAN_BENCH").is_none() {
             return;
         }
         let mut body = String::from("User-agent: *\n");
@@ -1366,7 +1366,7 @@ mod tests {
         assert_eq!(r.signals("oxcrawl/1").ai_train, Some(false));
         assert_eq!(
             r.signals("otherbot/1").saving,
-            Some(crawl4rs_core::SavingMode::Reference)
+            Some(oxcrawl_core::SavingMode::Reference)
         );
     }
     #[test]
@@ -1593,7 +1593,7 @@ mod tests {
             }
         }
         let url = "https://publisher.test/feed";
-        let approved = crawl4rs_core::ApprovedSources::from_json(r#"{
+        let approved = oxcrawl_core::ApprovedSources::from_json(r#"{
             "https://publisher.test/feed":{"review":"origin-review","expires_at":4000000000,"min_interval_ms":1500,"fields":{"count":"number"}}
         }"#).unwrap();
         let fetcher = Arc::new(Redirect(AtomicUsize::new(0)));
@@ -1892,13 +1892,13 @@ mod tests {
             async fn fetch(&self, _: FetchRequest) -> Result<FetchedPage, CrawlError> {
                 self.0.fetch_add(1, Ordering::SeqCst);
                 // Use orchestration timers so the fetch shares the wall-clock budget.
-                crawl4rs_async::sleep(Duration::from_secs(6)).await;
+                oxcrawl_async::sleep(Duration::from_secs(6)).await;
                 Err(CrawlError::Io(std::io::ErrorKind::ConnectionReset.into()))
             }
         }
         let fetcher = Arc::new(SlowReset(AtomicUsize::new(0)));
         let r = RobotsCache::new(fetcher.clone(), "oxcrawl/1");
-        let started = crawl4rs_async::Instant::now();
+        let started = oxcrawl_async::Instant::now();
         assert!(
             r.allowed("https://example.com/", "oxcrawl/1")
                 .await
@@ -2203,7 +2203,7 @@ mod tests {
         );
         assert_eq!(calls.load(Ordering::SeqCst), 5);
 
-        let sources = Arc::new(crawl4rs_core::ApprovedSources::from_json(r#"{
+        let sources = Arc::new(oxcrawl_core::ApprovedSources::from_json(r#"{
             "https://example.com/feed":{"review":"review-1","expires_at":4000000000,"min_interval_ms":1500,"fields":{"count":"number"}}
         }"#).unwrap());
         let approved_writer =
@@ -2213,7 +2213,7 @@ mod tests {
         assert!(!approved_writer.allowed(path, "oxcrawl/1").await.unwrap());
         assert!(!approved_reader.allowed(path, "oxcrawl/1").await.unwrap());
         let unapproved = replica("oxcrawl/1", &url, false).with_approved_sources(Some(Arc::new(
-            crawl4rs_core::ApprovedSources::from_json("{}").unwrap(),
+            oxcrawl_core::ApprovedSources::from_json("{}").unwrap(),
         )));
         assert!(matches!(
             unapproved.allowed(path, "oxcrawl/1").await,

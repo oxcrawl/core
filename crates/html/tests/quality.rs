@@ -1,5 +1,5 @@
-use crawl4rs_core::*;
-use crawl4rs_html::HtmlProcessor;
+use oxcrawl_core::*;
+use oxcrawl_html::HtmlProcessor;
 fn page(text: &str, content_type: &str, url: &str) -> FetchedPage {
     FetchedPage {
         body: text.as_bytes().to_vec(),
@@ -150,7 +150,7 @@ fn cleaned_document_omits_a_duplicate_header_toc_and_keeps_explicit_selection() 
             ..Default::default()
         },
         CrawlerRunConfig {
-            markdown_source: crawl4rs_core::MarkdownSource::Raw,
+            markdown_source: oxcrawl_core::MarkdownSource::Raw,
             ..Default::default()
         },
     ] {

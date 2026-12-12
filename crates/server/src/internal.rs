@@ -1,4 +1,4 @@
-//! Worker HTTP. The public entry is the separate crawl4rs-gateway repository.
+//! Worker HTTP. The public entry is the separate oxcrawl-gateway repository.
 
 use crate::service::{
     AdmitOutcome, BoundedOutput, CrawlService, FetchOutcome, LEGACY_OUTPUT_BYTES, response_bytes,
@@ -11,10 +11,10 @@ use axum::middleware::{Next, from_fn, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
-use crawl4rs_control::CrawlSummary;
-use crawl4rs_core::{CrawlResult, LlmClient};
-use crawl4rs_fetch_uring::{RingStreamConnection, RingStreamIngress, STREAM_INGRESS_CONNECTIONS};
-use crawl4rs_wire::{
+use oxcrawl_control::CrawlSummary;
+use oxcrawl_core::{CrawlResult, LlmClient};
+use oxcrawl_fetch_uring::{RingStreamConnection, RingStreamIngress, STREAM_INGRESS_CONNECTIONS};
+use oxcrawl_wire::{
     AdmitOutcome as WireAdmit, AdmitRequest, CrawlView, EventPoll, LegacyJob, LegacyJobCreated,
     LegacyJobRequest, LlmRequest, LlmResponse, MAX_EVENT_POLL_RESPONSE_BYTES,
     MAX_LEGACY_JSON_RESPONSE_BYTES, MAX_PAGE_LIST_RESPONSE_BYTES, MapRequest, MapResponse,
@@ -27,11 +27,11 @@ use std::time::Duration;
 use subtle::ConstantTimeEq;
 
 async fn json_response<T: Serialize + Send + 'static>(value: T) -> Response {
-    crawl4rs_core::run_cpu(move || Json(value).into_response()).await
+    oxcrawl_core::run_cpu(move || Json(value).into_response()).await
 }
 
 async fn bounded_json_response<T: Serialize + Send + 'static>(value: T, limit: usize) -> Response {
-    crawl4rs_core::run_cpu(move || {
+    oxcrawl_core::run_cpu(move || {
         let mut output = BoundedOutput::new(limit);
         match serde_json::to_writer(&mut output, &value) {
             Ok(()) => (
@@ -152,7 +152,7 @@ async fn no_store_internal(request: Request<Body>, next: Next) -> Response {
 pub async fn serve(
     addr: &str,
     state: WorkerState,
-    shutdown: crawl4rs_async::sync::watch::Receiver<bool>,
+    shutdown: oxcrawl_async::sync::watch::Receiver<bool>,
 ) -> std::io::Result<()> {
     let ingress = open_http_ingress(addr)?;
     if let Some(path) = std::env::var_os("OXCRAWL_ADMIT_RPC_SOCKET") {
@@ -189,7 +189,7 @@ impl FromRef<Arc<CrawlService>> for CrawlServiceState {
 pub async fn serve_health(
     addr: &str,
     service: Arc<CrawlService>,
-    shutdown: crawl4rs_async::sync::watch::Receiver<bool>,
+    shutdown: oxcrawl_async::sync::watch::Receiver<bool>,
 ) -> std::io::Result<()> {
     serve_ingress(
         open_http_ingress(addr)?,
@@ -202,13 +202,13 @@ pub async fn serve_health(
 
 /// Exercise the worker frontend and the fetch ring together over loopback.
 pub async fn probe_worker_ingress(
-    engine: &crawl4rs_fetch_uring::UringEngine,
+    engine: &oxcrawl_fetch_uring::UringEngine,
 ) -> std::io::Result<()> {
-    use crawl4rs_core::{FetchRequest, Fetcher};
+    use oxcrawl_core::{FetchRequest, Fetcher};
 
     let ingress = open_http_ingress("127.0.0.1:0")?;
     let address = ingress.local_addr();
-    let (stop, shutdown) = crawl4rs_async::sync::watch::channel(false);
+    let (stop, shutdown) = oxcrawl_async::sync::watch::channel(false);
     let app = Router::new().route("/health", get(health));
     let run = serve_ingress(ingress, app, shutdown, Duration::from_secs(2));
     let request = async {
@@ -251,10 +251,10 @@ fn open_http_ingress(addr: &str) -> std::io::Result<RingStreamIngress> {
 async fn serve_ingress(
     mut ingress: RingStreamIngress,
     app: Router,
-    mut shutdown: crawl4rs_async::sync::watch::Receiver<bool>,
+    mut shutdown: oxcrawl_async::sync::watch::Receiver<bool>,
     drain_time: Duration,
 ) -> std::io::Result<()> {
-    use crawl4rs_async::hyper_exec::serve_on_island;
+    use oxcrawl_async::hyper_exec::serve_on_island;
     use hyper_util::{
         rt::{TokioExecutor, TokioIo, TokioTimer},
         server::conn::auto::Builder,
@@ -262,7 +262,7 @@ async fn serve_ingress(
     };
 
     // Accept stays on the ring; Hyper's Tokio Io/timer/executor run on the island.
-    crawl4rs_async::island::initialize();
+    oxcrawl_async::island::initialize();
     let mut builder = Builder::new(TokioExecutor::new());
     builder
         .http1()
@@ -270,9 +270,9 @@ async fn serve_ingress(
         .header_read_timeout(Duration::from_secs(10));
     builder.http2().max_concurrent_streams(64);
     let builder = Arc::new(builder);
-    let mut connections = crawl4rs_async::JoinSet::new();
+    let mut connections = oxcrawl_async::JoinSet::new();
     while !*shutdown.borrow() {
-        crawl4rs_async::select! {
+        oxcrawl_async::select! {
             biased;
             _ = shutdown.changed() => break,
             Some(result) = connections.join_next(), if !connections.is_empty() => {
@@ -316,7 +316,7 @@ async fn serve_ingress(
         }
     }
     ingress.stop_accepting();
-    match crawl4rs_async::timeout(drain_time, async {
+    match oxcrawl_async::timeout(drain_time, async {
         while connections.join_next().await.is_some() {}
         ingress.join().await
     })
@@ -396,7 +396,7 @@ async fn direct_page(
     if !fetch_token_authorized(&service, &headers) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    let Ok(request) = crawl4rs_core::run_cpu(move || {
+    let Ok(request) = oxcrawl_core::run_cpu(move || {
         serde_json::from_slice::<crate::service::direct_page::DirectPageRequest>(&body)
     })
     .await
@@ -406,7 +406,7 @@ async fn direct_page(
     match service.accept_direct_page(request).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(error) => {
-            let declined = error.code == crawl4rs_core::FailureCode::AdmissionCapacity;
+            let declined = error.code == oxcrawl_core::FailureCode::AdmissionCapacity;
             let mut response = request_failure_response(error);
             if declined {
                 *response.status_mut() = StatusCode::TOO_MANY_REQUESTS;
@@ -502,12 +502,12 @@ async fn fetch_metrics(
         return StatusCode::NOT_FOUND.into_response();
     };
     // Concurrent scrapes share one bounded TiKV sampling slot per process.
-    static QUEUE_AGE_SCRAPE: crawl4rs_async::sync::Semaphore =
-        crawl4rs_async::sync::Semaphore::const_new(1);
+    static QUEUE_AGE_SCRAPE: oxcrawl_async::sync::Semaphore =
+        oxcrawl_async::sync::Semaphore::const_new(1);
     let pending_ages = if let Ok(_permit) = QUEUE_AGE_SCRAPE.try_acquire() {
         let frontier = &service.frontier;
         let sample = |lane| async move {
-            crawl4rs_async::timeout(Duration::from_secs(1), frontier.oldest_pending_age_ms(lane))
+            oxcrawl_async::timeout(Duration::from_secs(1), frontier.oldest_pending_age_ms(lane))
                 .await
                 .ok()
                 .and_then(Result::ok)
@@ -518,13 +518,13 @@ async fn fetch_metrics(
     } else {
         [None, None]
     };
-    crawl4rs_core::run_cpu(move || fetch_metrics_response(http, browser, pending_ages, &service))
+    oxcrawl_core::run_cpu(move || fetch_metrics_response(http, browser, pending_ages, &service))
         .await
 }
 
 fn fetch_metrics_response(
-    http: crawl4rs_control::PartitionPullMetrics,
-    browser: crawl4rs_control::PartitionPullMetrics,
+    http: oxcrawl_control::PartitionPullMetrics,
+    browser: oxcrawl_control::PartitionPullMetrics,
     pending_ages: [Option<u64>; 2],
     service: &CrawlService,
 ) -> Response {
@@ -621,7 +621,7 @@ async fn source_policy_report(
 struct SourceAdmissionRequest {
     urls: Vec<String>,
     #[serde(default)]
-    content_purpose: crawl4rs_core::ContentPurpose,
+    content_purpose: oxcrawl_core::ContentPurpose,
 }
 
 async fn source_admission_preflight(
@@ -682,9 +682,9 @@ async fn public_signing_origins(
     State(state): State<CrawlServiceState>,
     Query(query): Query<PublicOriginsQuery>,
 ) -> Response {
-    static SLOTS: std::sync::OnceLock<crawl4rs_async::sync::Semaphore> = std::sync::OnceLock::new();
+    static SLOTS: std::sync::OnceLock<oxcrawl_async::sync::Semaphore> = std::sync::OnceLock::new();
     let Ok(_permit) = SLOTS
-        .get_or_init(|| crawl4rs_async::sync::Semaphore::new(16))
+        .get_or_init(|| oxcrawl_async::sync::Semaphore::new(16))
         .try_acquire()
     else {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
@@ -729,10 +729,10 @@ async fn public_signing_records(
     Query(query): Query<BoardQuery>,
 ) -> Response {
     if matches!(query.archive.as_str(), "1" | "true") {
-        static ARCHIVE_SLOTS: std::sync::OnceLock<crawl4rs_async::sync::Semaphore> =
+        static ARCHIVE_SLOTS: std::sync::OnceLock<oxcrawl_async::sync::Semaphore> =
             std::sync::OnceLock::new();
         let Ok(_archive) = ARCHIVE_SLOTS
-            .get_or_init(|| crawl4rs_async::sync::Semaphore::new(8))
+            .get_or_init(|| oxcrawl_async::sync::Semaphore::new(8))
             .try_acquire()
         else {
             return StatusCode::TOO_MANY_REQUESTS.into_response();
@@ -770,9 +770,9 @@ async fn public_signing_records(
             Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
         };
     }
-    static SLOTS: std::sync::OnceLock<crawl4rs_async::sync::Semaphore> = std::sync::OnceLock::new();
+    static SLOTS: std::sync::OnceLock<oxcrawl_async::sync::Semaphore> = std::sync::OnceLock::new();
     let Ok(_permit) = SLOTS
-        .get_or_init(|| crawl4rs_async::sync::Semaphore::new(16))
+        .get_or_init(|| oxcrawl_async::sync::Semaphore::new(16))
         .try_acquire()
     else {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
@@ -787,7 +787,7 @@ async fn departure_board(service: &CrawlService, signed: bool) -> Response {
         "public, max-age=1"
     };
     if service.frontier.is_distributed() {
-        let shared = crawl4rs_async::timeout(
+        let shared = oxcrawl_async::timeout(
             Duration::from_secs(2),
             service.jobs.recent_departure_board(signed),
         )
@@ -804,7 +804,7 @@ async fn departure_board(service: &CrawlService, signed: bool) -> Response {
             _ if signed => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
             _ => {}
         }
-        let archive = crawl4rs_async::timeout(
+        let archive = oxcrawl_async::timeout(
             Duration::from_secs(2),
             service.jobs.public_recent_archive("", "", 32),
         )
@@ -837,9 +837,9 @@ async fn fetch_signing_board(
 }
 
 async fn signing_board(State(state): State<Arc<WorkerState>>) -> Response {
-    static SLOTS: std::sync::OnceLock<crawl4rs_async::sync::Semaphore> = std::sync::OnceLock::new();
+    static SLOTS: std::sync::OnceLock<oxcrawl_async::sync::Semaphore> = std::sync::OnceLock::new();
     let Ok(_permit) = SLOTS
-        .get_or_init(|| crawl4rs_async::sync::Semaphore::new(8))
+        .get_or_init(|| oxcrawl_async::sync::Semaphore::new(8))
         .try_acquire()
     else {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
@@ -859,14 +859,14 @@ async fn search_request_audits(
     State(state): State<Arc<WorkerState>>,
     Json(query): Json<AuditSearch>,
 ) -> Response {
-    static SLOTS: std::sync::OnceLock<crawl4rs_async::sync::Semaphore> = std::sync::OnceLock::new();
+    static SLOTS: std::sync::OnceLock<oxcrawl_async::sync::Semaphore> = std::sync::OnceLock::new();
     let Ok(_permit) = SLOTS
-        .get_or_init(|| crawl4rs_async::sync::Semaphore::new(4))
+        .get_or_init(|| oxcrawl_async::sync::Semaphore::new(4))
         .try_acquire()
     else {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     };
-    match crawl4rs_async::timeout(
+    match oxcrawl_async::timeout(
         Duration::from_secs(10),
         state
             .service
@@ -897,14 +897,14 @@ async fn public_signing_lookup(
     {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    static SLOTS: std::sync::OnceLock<crawl4rs_async::sync::Semaphore> = std::sync::OnceLock::new();
+    static SLOTS: std::sync::OnceLock<oxcrawl_async::sync::Semaphore> = std::sync::OnceLock::new();
     let Ok(_permit) = SLOTS
-        .get_or_init(|| crawl4rs_async::sync::Semaphore::new(8))
+        .get_or_init(|| oxcrawl_async::sync::Semaphore::new(8))
         .try_acquire()
     else {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     };
-    let result = match crawl4rs_async::timeout(
+    let result = match oxcrawl_async::timeout(
         Duration::from_secs(2),
         state.0.jobs.public_signing_record(&query.digest),
     )
@@ -926,14 +926,14 @@ async fn public_signing_proof(
     Path(id): Path<String>,
     Query(query): Query<PublicProofQuery>,
 ) -> Response {
-    static SLOTS: std::sync::OnceLock<crawl4rs_async::sync::Semaphore> = std::sync::OnceLock::new();
+    static SLOTS: std::sync::OnceLock<oxcrawl_async::sync::Semaphore> = std::sync::OnceLock::new();
     let Ok(_permit) = SLOTS
-        .get_or_init(|| crawl4rs_async::sync::Semaphore::new(16))
+        .get_or_init(|| oxcrawl_async::sync::Semaphore::new(16))
         .try_acquire()
     else {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     };
-    match crawl4rs_async::timeout(
+    match oxcrawl_async::timeout(
         Duration::from_secs(5),
         state.0.public_request_proof(&id, query.created),
     )
@@ -963,15 +963,15 @@ async fn control_ready(service: &CrawlService) -> StatusCode {
         return StatusCode::SERVICE_UNAVAILABLE;
     }
     let check = async {
-        service.jobs.get("__crawl4rs_readiness_probe__").await?;
-        service.blobs.get("__crawl4rs_readiness_probe__").await?;
+        service.jobs.get("__oxcrawl_readiness_probe__").await?;
+        service.blobs.get("__oxcrawl_readiness_probe__").await?;
         if service.frontier.is_distributed() {
             service.frontier.validate_cluster().await?;
             service.frontier.wake_epoch("http").await?;
         }
-        Ok::<(), crawl4rs_control::ControlError>(())
+        Ok::<(), oxcrawl_control::ControlError>(())
     };
-    match crawl4rs_async::timeout(Duration::from_secs(2), check).await {
+    match oxcrawl_async::timeout(Duration::from_secs(2), check).await {
         Ok(Ok(())) => StatusCode::OK,
         Ok(Err(err)) => {
             tracing::warn!(%err, "control plane readiness check failed");
@@ -988,8 +988,8 @@ async fn control_ready(service: &CrawlService) -> StatusCode {
 mod readiness_tests {
     use super::*;
     use crate::service::WorkerRole;
-    use crawl4rs::Crawler;
-    use crawl4rs_control::{DirBlob, MemoryFrontier, PostgresJobs};
+    use oxcrawl::Crawler;
+    use oxcrawl_control::{DirBlob, MemoryFrontier, PostgresJobs};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[tokio::test]
@@ -997,7 +997,7 @@ mod readiness_tests {
     async fn fetch_metrics_requires_a_token_and_exports_partition_pulls() {
         let pd = std::env::var("OXCRAWL_TEST_TIKV_PD").expect("isolated TiKV fixture");
         assert!(pd.starts_with("127.0.0.1:"));
-        let store = Arc::new(crawl4rs_control::TikvStore::connect(&pd).await.unwrap());
+        let store = Arc::new(oxcrawl_control::TikvStore::connect(&pd).await.unwrap());
         let dir = tempfile::tempdir().unwrap();
         let service = Arc::new(CrawlService::new(
             Arc::new(Crawler::idle()),
@@ -1066,7 +1066,7 @@ mod readiness_tests {
         ));
         let state = Arc::new(WorkerState {
             service,
-            llm: Arc::new(crawl4rs_core::DisabledLlm),
+            llm: Arc::new(oxcrawl_core::DisabledLlm),
             token: None,
             audit_read_token: None,
             usage: None,
@@ -1097,7 +1097,7 @@ mod readiness_tests {
 
     #[test]
     fn standalone_model_input_requires_success_and_an_ai_input_policy() {
-        use crawl4rs_core::{ContentPurpose, ContentQuality, PolicyDecision, SavingMode};
+        use oxcrawl_core::{ContentPurpose, ContentQuality, PolicyDecision, SavingMode};
 
         let mut result = CrawlResult::failure("https://example.test/", "");
         result.markdown.raw = "publisher text".into();
@@ -1159,8 +1159,8 @@ mod readiness_tests {
     #[ignore = "requires isolated local TiKV; uses OXCRAWL_TEST_TIKV_PD"]
     async fn approved_projection_survives_the_queue_and_expires_at_the_results_api() {
         use crate::service::AdmitOutcome;
-        use crawl4rs::{CrawlerRunConfig, FetchMode, FetchRequest, FetchedPage, Fetcher};
-        use crawl4rs_control::{
+        use oxcrawl::{CrawlerRunConfig, FetchMode, FetchRequest, FetchedPage, Fetcher};
+        use oxcrawl_control::{
             ClusterContract, Frontier, JobStore, TikvStore, partition_of, unix_ms,
         };
         use serde_json::{Value, json};
@@ -1180,7 +1180,7 @@ mod readiness_tests {
             async fn fetch(
                 &self,
                 request: FetchRequest,
-            ) -> Result<FetchedPage, crawl4rs::CrawlError> {
+            ) -> Result<FetchedPage, oxcrawl::CrawlError> {
                 assert!(request.public_only && !request.follow_redirects);
                 assert_eq!(request.identity_body_limit, Some(1024 * 1024));
                 assert!(
@@ -1231,7 +1231,7 @@ mod readiness_tests {
         }});
         let manifest = json!({(GOOD):fields, (REDIRECT):"redirect-fixture", (CHANGED):fields});
         pipeline.approved_sources = Some(Arc::new(
-            crawl4rs::ApprovedSources::from_json(&manifest.to_string()).unwrap(),
+            oxcrawl::ApprovedSources::from_json(&manifest.to_string()).unwrap(),
         ));
         let service = Arc::new(CrawlService::new(
             Arc::new(Crawler::from_pipeline(pipeline)),
@@ -1243,7 +1243,7 @@ mod readiness_tests {
         ));
         let state = WorkerState {
             service: service.clone(),
-            llm: Arc::new(crawl4rs::DisabledLlm),
+            llm: Arc::new(oxcrawl::DisabledLlm),
             token: Some("fixture-token".into()),
             audit_read_token: None,
             usage: None,
@@ -1272,10 +1272,10 @@ mod readiness_tests {
         let partitions = store.claim("projection-fixture", "http").await.unwrap();
         let partition = partition_of("93.184.215.14");
         assert!(partitions.contains(&partition));
-        crawl4rs_async::timeout(Duration::from_secs(6), async {
+        oxcrawl_async::timeout(Duration::from_secs(6), async {
             while service.header(&crawl_id).await.unwrap().unwrap().status == "running" {
                 if !service.drain_once(&[partition], "http").await {
-                    crawl4rs_async::sleep(Duration::from_millis(100)).await;
+                    oxcrawl_async::sleep(Duration::from_millis(100)).await;
                 }
             }
         })
@@ -1325,7 +1325,7 @@ mod readiness_tests {
             .as_u64()
             .unwrap();
         let seq = approved["seq"].as_i64().unwrap();
-        crawl4rs_async::sleep(Duration::from_millis(
+        oxcrawl_async::sleep(Duration::from_millis(
             (expiry * 1000).saturating_sub(unix_ms()),
         ))
         .await;
@@ -1337,17 +1337,17 @@ mod readiness_tests {
         let approved = stored.iter().find(|page| page.seq == seq).unwrap();
         assert_eq!(approved.body["extracted"], json!({"count": 15}));
 
-        let (stop_cleanup, shutdown) = crawl4rs_async::sync::watch::channel(false);
+        let (stop_cleanup, shutdown) = oxcrawl_async::sync::watch::channel(false);
         let cleanup =
-            crawl4rs_async::spawn(async move { service.expire_projections(shutdown).await });
-        let sweep = crawl4rs_async::timeout(Duration::from_secs(5), async {
+            oxcrawl_async::spawn(async move { service.expire_projections(shutdown).await });
+        let sweep = oxcrawl_async::timeout(Duration::from_secs(5), async {
             loop {
                 let stored = store.list_pages_for_purge(&crawl_id, 0, 3).await.unwrap();
                 let approved = stored.iter().find(|page| page.seq == seq).unwrap();
                 if approved.body.get("extracted").is_none() {
                     break;
                 }
-                crawl4rs_async::sleep(Duration::from_millis(50)).await;
+                oxcrawl_async::sleep(Duration::from_millis(50)).await;
             }
         })
         .await;
@@ -1365,7 +1365,7 @@ mod readiness_tests {
 
     #[tokio::test]
     async fn source_policy_report_requires_a_token_on_admit_and_fetch() {
-        use crawl4rs_control::JobStore;
+        use oxcrawl_control::JobStore;
 
         let dir = tempfile::tempdir().unwrap();
         let jobs = Arc::new(PostgresJobs::test_fixture().await);
@@ -1377,9 +1377,9 @@ mod readiness_tests {
         }"#;
         let mut pipeline = crate::tests::pipeline();
         pipeline.approved_sources = Some(Arc::new(
-            crawl4rs_core::ApprovedSources::from_json(manifest).unwrap(),
+            oxcrawl_core::ApprovedSources::from_json(manifest).unwrap(),
         ));
-        pipeline.site_policies = Arc::new(vec![crawl4rs_core::SitePolicy {
+        pipeline.site_policies = Arc::new(vec![oxcrawl_core::SitePolicy {
             url_prefix: "https://publisher.example/private".into(),
             prohibited: true,
             ..Default::default()
@@ -1398,8 +1398,8 @@ mod readiness_tests {
             .crawl(
                 tenant,
                 "https://publisher.example/private/metrics".into(),
-                crawl4rs::CrawlerRunConfig {
-                    fetch_mode: crawl4rs::FetchMode::Http,
+                oxcrawl::CrawlerRunConfig {
+                    fetch_mode: oxcrawl::FetchMode::Http,
                     ..Default::default()
                 },
                 Some("blocked-seed".into()),
@@ -1415,7 +1415,7 @@ mod readiness_tests {
         service.set_board_token(Some("test-token".into()));
         let admit = router(WorkerState {
             service: service.clone(),
-            llm: Arc::new(crawl4rs_core::DisabledLlm),
+            llm: Arc::new(oxcrawl_core::DisabledLlm),
             token: Some("test-token".into()),
             audit_read_token: None,
             usage: None,
@@ -1473,7 +1473,7 @@ mod readiness_tests {
                     "POST {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n{headers}Content-Type: application/json\r\nContent-Length: 1\r\n\r\n{{"
                 ).as_bytes()).await.unwrap();
                 let mut response = String::new();
-                crawl4rs_async::timeout(
+                oxcrawl_async::timeout(
                     Duration::from_secs(2),
                     stream.read_to_string(&mut response),
                 )
@@ -1488,15 +1488,15 @@ mod readiness_tests {
             }
         }
         let wire =
-            crawl4rs_wire::WorkerClient::new(format!("http://{admit}"), Some("test-token".into()))
+            oxcrawl_wire::WorkerClient::new(format!("http://{admit}"), Some("test-token".into()))
                 .with_source_policy(fingerprint.clone())
                 .unwrap();
         let denied = wire
             .crawl(
                 tenant,
                 "https://publisher.example/private/metrics".into(),
-                crawl4rs::CrawlerRunConfig {
-                    fetch_mode: crawl4rs::FetchMode::Http,
+                oxcrawl::CrawlerRunConfig {
+                    fetch_mode: oxcrawl::FetchMode::Http,
                     ..Default::default()
                 },
                 None,
@@ -1591,7 +1591,7 @@ mod readiness_tests {
                 body.len(),
             ).as_bytes()).await.unwrap();
             let mut response = String::new();
-            crawl4rs_async::timeout(Duration::from_secs(2), stream.read_to_string(&mut response))
+            oxcrawl_async::timeout(Duration::from_secs(2), stream.read_to_string(&mut response))
                 .await
                 .unwrap()
                 .unwrap();
@@ -1628,7 +1628,7 @@ mod readiness_tests {
             let mut pipeline = crate::tests::pipeline();
             if approved {
                 pipeline.approved_sources = Some(Arc::new(
-                    crawl4rs_core::ApprovedSources::from_json("{}").unwrap(),
+                    oxcrawl_core::ApprovedSources::from_json("{}").unwrap(),
                 ));
             }
             let service = Arc::new(CrawlService::new(
@@ -1641,7 +1641,7 @@ mod readiness_tests {
             ));
             let state = WorkerState {
                 service: service.clone(),
-                llm: Arc::new(crawl4rs_core::DisabledLlm),
+                llm: Arc::new(oxcrawl_core::DisabledLlm),
                 token: Some("test-token".into()),
                 audit_read_token: approved.then(|| "test-audit-token".into()),
                 usage: None,
@@ -1666,7 +1666,7 @@ mod readiness_tests {
                     "POST {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nx-internal-token: test-token\r\nContent-Type: application/json\r\nContent-Length: 1\r\n\r\n{{"
                 ).as_bytes()).await.unwrap();
                 let mut response = String::new();
-                crawl4rs_async::timeout(
+                oxcrawl_async::timeout(
                     Duration::from_secs(2),
                     stream.read_to_string(&mut response),
                 )
@@ -1745,7 +1745,7 @@ mod readiness_tests {
         service.set_board_token(Some("test-token".into()));
         let state = WorkerState {
             service: Arc::clone(&service),
-            llm: Arc::new(crawl4rs_core::DisabledLlm),
+            llm: Arc::new(oxcrawl_core::DisabledLlm),
             token: Some("test-token".into()),
             audit_read_token: None,
             usage: None,
@@ -1842,10 +1842,10 @@ mod readiness_tests {
 
     #[tokio::test]
     async fn trial_wait_returns_body_before_a_durable_page_exists() {
-        use crawl4rs_control::{CrawlHeader, JobStore};
-        use crawl4rs_core::publisher_billing::{Funding, PageBilling};
+        use oxcrawl_control::{CrawlHeader, JobStore};
+        use oxcrawl_core::publisher_billing::{Funding, PageBilling};
 
-        let jobs = Arc::new(crawl4rs_control::PostgresJobs::test_fixture().await);
+        let jobs = Arc::new(oxcrawl_control::PostgresJobs::test_fixture().await);
         let blobs = tempfile::tempdir().unwrap();
         let id = uuid::Uuid::new_v4().to_string();
         jobs.insert(&CrawlHeader {
@@ -1861,16 +1861,16 @@ mod readiness_tests {
         .await
         .unwrap();
         let service = Arc::new(CrawlService::new(
-            Arc::new(crawl4rs::Crawler::idle()),
+            Arc::new(oxcrawl::Crawler::idle()),
             jobs,
-            Arc::new(crawl4rs_control::DirBlob::open(blobs.path()).unwrap()),
-            Arc::new(crawl4rs_control::MemoryFrontier::cluster()),
+            Arc::new(oxcrawl_control::DirBlob::open(blobs.path()).unwrap()),
+            Arc::new(oxcrawl_control::MemoryFrontier::cluster()),
             crate::service::WorkerRole::Http,
             None,
         ));
         let state = Arc::new(WorkerState {
             service: service.clone(),
-            llm: Arc::new(crawl4rs_core::DisabledLlm),
+            llm: Arc::new(oxcrawl_core::DisabledLlm),
             token: Some("fixture-token".into()),
             audit_read_token: None,
             usage: None,
@@ -1890,10 +1890,10 @@ mod readiness_tests {
                 wait_ms: Some(5_000),
             }),
         );
-        crawl4rs_async::pin!(waiting);
+        oxcrawl_async::pin!(waiting);
         assert!(futures_util::poll!(&mut waiting).is_pending());
-        let grace = crawl4rs_async::sleep(Duration::from_millis(2100));
-        crawl4rs_async::select! {
+        let grace = oxcrawl_async::sleep(Duration::from_millis(2100));
+        oxcrawl_async::select! {
             _ = grace => {}
             _ = &mut waiting => panic!("the direct waiter expired before its deadline"),
         }
@@ -1901,7 +1901,7 @@ mod readiness_tests {
         let mut result = CrawlResult::failure("https://example.com/", "");
         result.success = true;
         result.markdown.raw = "Ready".into();
-        let mut doc = crawl4rs_core::PageDocument::from_result(&result, Vec::new());
+        let mut doc = oxcrawl_core::PageDocument::from_result(&result, Vec::new());
         doc.billing = Some(PageBilling {
             credit: None,
             page_id: "trial-page".into(),
@@ -1930,7 +1930,7 @@ mod readiness_tests {
         let body = axum::body::to_bytes(response.into_body(), 4096)
             .await
             .unwrap();
-        let decoded: crawl4rs_core::PageDocument = serde_json::from_slice(&body).unwrap();
+        let decoded: oxcrawl_core::PageDocument = serde_json::from_slice(&body).unwrap();
         assert_eq!(decoded.markdown, "Ready");
         assert!(service.pages(&id, 0, 1).await.unwrap().is_empty());
     }
@@ -1940,19 +1940,19 @@ mod readiness_tests {
         drain: Duration,
     ) -> (
         std::net::SocketAddr,
-        crawl4rs_async::sync::watch::Sender<bool>,
-        crawl4rs_async::JoinHandle<std::io::Result<()>>,
+        oxcrawl_async::sync::watch::Sender<bool>,
+        oxcrawl_async::JoinHandle<std::io::Result<()>>,
     ) {
         let ingress = RingStreamIngress::start("127.0.0.1:0".parse().unwrap())
             .expect("mandatory Fetch ingress ring capabilities");
         let address = ingress.local_addr();
-        let (stop, signal) = crawl4rs_async::sync::watch::channel(false);
-        let server = crawl4rs_async::spawn(serve_ingress(ingress, app, signal, drain));
+        let (stop, signal) = oxcrawl_async::sync::watch::channel(false);
+        let server = oxcrawl_async::spawn(serve_ingress(ingress, app, signal, drain));
         (address, stop, server)
     }
 
-    async fn finish_http_fixture(server: crawl4rs_async::JoinHandle<std::io::Result<()>>) {
-        crawl4rs_async::timeout(Duration::from_secs(3), server)
+    async fn finish_http_fixture(server: oxcrawl_async::JoinHandle<std::io::Result<()>>) {
+        oxcrawl_async::timeout(Duration::from_secs(3), server)
             .await
             .expect("Fetch ingress and its ring thread must exit")
             .unwrap()
@@ -1962,19 +1962,19 @@ mod readiness_tests {
     #[tokio::test]
     #[ignore = "requires disposable loopback TiKV and a real io_uring runtime"]
     async fn synchronous_page_executes_over_loopback_and_persists_once() {
-        synchronous_direct_page_fixture(WorkerRole::Http, crawl4rs_core::FetchMode::Http).await;
+        synchronous_direct_page_fixture(WorkerRole::Http, oxcrawl_core::FetchMode::Http).await;
     }
 
     #[tokio::test]
     #[ignore = "requires disposable loopback TiKV and a real io_uring runtime"]
     async fn synchronous_browser_page_uses_direct_browser_lane() {
-        synchronous_direct_page_fixture(WorkerRole::Browser, crawl4rs_core::FetchMode::Browser)
+        synchronous_direct_page_fixture(WorkerRole::Browser, oxcrawl_core::FetchMode::Browser)
             .await;
     }
 
-    async fn synchronous_direct_page_fixture(role: WorkerRole, mode: crawl4rs_core::FetchMode) {
-        use crawl4rs_control::{ClusterContract, FrontierItem, JobStore, TikvStore, partition_of};
-        use crawl4rs_core::{CrawlError, CrawlerRunConfig, FetchRequest, FetchedPage, Fetcher};
+    async fn synchronous_direct_page_fixture(role: WorkerRole, mode: oxcrawl_core::FetchMode) {
+        use oxcrawl_control::{ClusterContract, FrontierItem, JobStore, TikvStore, partition_of};
+        use oxcrawl_core::{CrawlError, CrawlerRunConfig, FetchRequest, FetchedPage, Fetcher};
         use std::sync::atomic::{AtomicBool, Ordering};
 
         if let Ok(filter) = std::env::var("OXCRAWL_TEST_PAGE_TRACE") {
@@ -1986,7 +1986,7 @@ mod readiness_tests {
         }
 
         struct DirectTransport {
-            engine: Arc<crawl4rs_fetch_uring::UringEngine>,
+            engine: Arc<oxcrawl_fetch_uring::UringEngine>,
             completed: AtomicBool,
             drop_reply: AtomicBool,
         }
@@ -2019,20 +2019,20 @@ mod readiness_tests {
                 None,
             )
         };
-        let (stop_worker, shutdown) = crawl4rs_async::sync::watch::channel(false);
+        let (stop_worker, shutdown) = oxcrawl_async::sync::watch::channel(false);
         struct FixturePolicy {
             origin: String,
-            slot: Arc<crawl4rs_async::sync::Mutex<std::time::Instant>>,
+            slot: Arc<oxcrawl_async::sync::Mutex<std::time::Instant>>,
         }
         #[async_trait]
-        impl crawl4rs_core::NetworkPolicy for FixturePolicy {
-            async fn before(&self, url: &str) -> Result<crawl4rs_core::NetworkLease, CrawlError> {
+        impl oxcrawl_core::NetworkPolicy for FixturePolicy {
+            async fn before(&self, url: &str) -> Result<oxcrawl_core::NetworkLease, CrawlError> {
                 if !url.starts_with(&self.origin) {
                     return Err(CrawlError::PolicyDenied(
                         "outside disposable Chromium fixture".into(),
                     ));
                 }
-                Ok(crawl4rs_core::NetworkLease::new(
+                Ok(oxcrawl_core::NetworkLease::new(
                     self.slot.clone().lock_owned().await,
                 ))
             }
@@ -2051,10 +2051,10 @@ mod readiness_tests {
                 // the test transport redirects it to a disposable fixture.
                 request.url = format!("http://{}/", self.address);
                 request.public_only = false;
-                request.network_policy = Some(crawl4rs_core::SharedNetworkPolicy(Arc::new(
+                request.network_policy = Some(oxcrawl_core::SharedNetworkPolicy(Arc::new(
                     FixturePolicy {
                         origin: request.url.clone(),
-                        slot: Arc::new(crawl4rs_async::sync::Mutex::new(std::time::Instant::now())),
+                        slot: Arc::new(oxcrawl_async::sync::Mutex::new(std::time::Instant::now())),
                     },
                 )));
                 request.origin_budget = None;
@@ -2066,7 +2066,7 @@ mod readiness_tests {
 
         let mut pipeline = crate::tests::pipeline();
         let browser_fixture = if role == WorkerRole::Browser {
-            let chromium = Crawler::bootstrap_async(crawl4rs::Options {
+            let chromium = Crawler::bootstrap_async(oxcrawl::Options {
                 local_browser: true,
                 shards: 1,
                 sqpoll: false,
@@ -2080,7 +2080,7 @@ mod readiness_tests {
                 axum::response::Html("<!doctype html><html><body><main><h1>Chromium fixture</h1><p id='rendered'></p></main><script>document.querySelector('#rendered').textContent = 'Chromium rendered the direct page and committed the visible article.';</script></body></html>")
             }));
             let http =
-                crawl4rs_async::spawn(async move { axum::serve(listener, fixture).await.unwrap() });
+                oxcrawl_async::spawn(async move { axum::serve(listener, fixture).await.unwrap() });
             pipeline.browser = Arc::new(FixtureOrigin {
                 inner: chromium.pipeline().browser.clone(),
                 address,
@@ -2099,10 +2099,10 @@ mod readiness_tests {
                 }),
             );
             let server =
-                crawl4rs_async::spawn(async move { axum::serve(listener, fixture).await.unwrap() });
+                oxcrawl_async::spawn(async move { axum::serve(listener, fixture).await.unwrap() });
             pipeline.http = Arc::new(FixtureOrigin {
                 inner: Arc::new(
-                    crawl4rs_fetch_uring::UringEngine::start(1, false)
+                    oxcrawl_fetch_uring::UringEngine::start(1, false)
                         .await
                         .unwrap(),
                 ),
@@ -2126,7 +2126,7 @@ mod readiness_tests {
         let (address, stop_ingress, ingress) =
             start_http_fixture(fetch_router(worker.clone()), Duration::from_secs(2));
         let engine = Arc::new(
-            crawl4rs_fetch_uring::UringEngine::start(1, false)
+            oxcrawl_fetch_uring::UringEngine::start(1, false)
                 .await
                 .unwrap(),
         );
@@ -2151,7 +2151,7 @@ mod readiness_tests {
         .unwrap();
 
         // The direct worker becomes available when the fetch process activates.
-        let drain = crawl4rs_async::spawn(worker.drain_frontier("direct-fixture".into(), shutdown));
+        let drain = oxcrawl_async::spawn(worker.drain_frontier("direct-fixture".into(), shutdown));
         tokio::task::yield_now().await;
         let tenant = uuid::Uuid::new_v4().to_string();
         let url = "https://1.1.1.1/direct-fixture";
@@ -2215,7 +2215,7 @@ mod readiness_tests {
 
         // The nominated page is durably registered before the reserved worker
         // accepts it. The RPC acknowledges ownership independently of execution.
-        header.id = crawl4rs_control::regional_crawl_id();
+        header.id = oxcrawl_control::regional_crawl_id();
         header.status = "running".into();
         let host = "8.8.8.8";
         let item = FrontierItem {
@@ -2307,12 +2307,12 @@ mod readiness_tests {
             let socket = dir.join("admit-blue.sock");
             let state = Arc::new(WorkerState {
                 service: Arc::new(admit),
-                llm: Arc::new(crawl4rs_core::DisabledLlm),
+                llm: Arc::new(oxcrawl_core::DisabledLlm),
                 token: Some("fixture-token".into()),
                 audit_read_token: None,
                 usage: None,
             });
-            let (stop, shutdown) = crawl4rs_async::sync::watch::channel(false);
+            let (stop, shutdown) = oxcrawl_async::sync::watch::channel(false);
             let rpc = tokio::spawn({
                 let socket = socket.clone();
                 async move { crate::local_rpc::serve(&socket, state, shutdown).await }
@@ -2416,13 +2416,13 @@ mod readiness_tests {
             .await
             .unwrap();
         // Let the ring observe one fragment before writing the next.
-        crawl4rs_async::sleep(Duration::from_millis(20)).await;
+        oxcrawl_async::sleep(Duration::from_millis(20)).await;
         client.write_all(b"st: fixture\r\n\r\n").await.unwrap();
         let mut first = Vec::new();
         let expected = br#"{"status":"ok"}"#;
         while !first.ends_with(expected) {
             let mut chunk = [0u8; 256];
-            let n = crawl4rs_async::timeout(Duration::from_secs(2), client.read(&mut chunk))
+            let n = oxcrawl_async::timeout(Duration::from_secs(2), client.read(&mut chunk))
                 .await
                 .unwrap()
                 .unwrap();
@@ -2435,7 +2435,7 @@ mod readiness_tests {
             .await
             .unwrap();
         let mut second = String::new();
-        crawl4rs_async::timeout(Duration::from_secs(2), client.read_to_string(&mut second))
+        oxcrawl_async::timeout(Duration::from_secs(2), client.read_to_string(&mut second))
             .await
             .unwrap()
             .unwrap();
@@ -2453,7 +2453,7 @@ mod readiness_tests {
         let mut admitted = Vec::new();
         for _ in 0..STREAM_INGRESS_CONNECTIONS {
             let socket = TcpStream::connect(address).await.unwrap();
-            let stream = crawl4rs_async::timeout(Duration::from_secs(2), ingress.accept())
+            let stream = oxcrawl_async::timeout(Duration::from_secs(2), ingress.accept())
                 .await
                 .unwrap()
                 .unwrap();
@@ -2461,7 +2461,7 @@ mod readiness_tests {
         }
         let extra = TcpStream::connect(address).await.unwrap();
         assert!(
-            crawl4rs_async::timeout(Duration::from_millis(80), ingress.accept())
+            oxcrawl_async::timeout(Duration::from_millis(80), ingress.accept())
                 .await
                 .is_err()
         );
@@ -2469,24 +2469,24 @@ mod readiness_tests {
         drop(socket);
         let mut byte = [0u8; 1];
         assert_eq!(
-            crawl4rs_async::timeout(Duration::from_secs(2), io.read(&mut byte))
+            oxcrawl_async::timeout(Duration::from_secs(2), io.read(&mut byte))
                 .await
                 .unwrap()
                 .unwrap(),
             0
         );
         drop(io);
-        crawl4rs_async::timeout(Duration::from_secs(2), closed)
+        oxcrawl_async::timeout(Duration::from_secs(2), closed)
             .await
             .unwrap()
             .unwrap_err();
-        let replacement = crawl4rs_async::timeout(Duration::from_secs(2), ingress.accept())
+        let replacement = oxcrawl_async::timeout(Duration::from_secs(2), ingress.accept())
             .await
             .unwrap()
             .unwrap();
         ingress.stop_accepting();
         ingress.cancel();
-        crawl4rs_async::timeout(Duration::from_secs(2), ingress.join())
+        oxcrawl_async::timeout(Duration::from_secs(2), ingress.join())
             .await
             .unwrap()
             .unwrap();
@@ -2495,7 +2495,7 @@ mod readiness_tests {
 
     #[tokio::test]
     async fn fetch_ingress_drains_and_cancels_at_deadline() {
-        use crawl4rs_async::sync::Notify;
+        use oxcrawl_async::sync::Notify;
 
         for complete in [true, false] {
             let entered = Arc::new(Notify::new());
@@ -2533,7 +2533,7 @@ mod readiness_tests {
                 .write_all(b"GET /delayed HTTP/1.1\r\nHost: fixture\r\n\r\n")
                 .await
                 .unwrap();
-            crawl4rs_async::timeout(Duration::from_secs(2), entered.notified())
+            oxcrawl_async::timeout(Duration::from_secs(2), entered.notified())
                 .await
                 .unwrap();
             stop.send(true).unwrap();
@@ -2541,7 +2541,7 @@ mod readiness_tests {
                 release.notify_one();
             }
             let mut response = String::new();
-            crawl4rs_async::timeout(Duration::from_secs(3), client.read_to_string(&mut response))
+            oxcrawl_async::timeout(Duration::from_secs(3), client.read_to_string(&mut response))
                 .await
                 .unwrap()
                 .unwrap();
@@ -2551,7 +2551,7 @@ mod readiness_tests {
                 assert!(response.is_empty());
             }
             finish_http_fixture(server).await;
-            crawl4rs_async::timeout(Duration::from_secs(1), cancelled.notified())
+            oxcrawl_async::timeout(Duration::from_secs(1), cancelled.notified())
                 .await
                 .unwrap();
         }
@@ -2577,14 +2577,14 @@ mod readiness_tests {
             .await
             .unwrap();
         let mut first = [0u8; 12];
-        crawl4rs_async::timeout(Duration::from_secs(2), reader.read_exact(&mut first))
+        oxcrawl_async::timeout(Duration::from_secs(2), reader.read_exact(&mut first))
             .await
             .unwrap()
             .unwrap();
         assert_eq!(&first, b"HTTP/1.1 200");
         // The client abandons a streaming response with unread data.
         drop(reader);
-        let health = crawl4rs_async::timeout(Duration::from_secs(2), request(address, "/health"))
+        let health = oxcrawl_async::timeout(Duration::from_secs(2), request(address, "/health"))
             .await
             .unwrap();
         assert!(health.starts_with("HTTP/1.1 200"));
@@ -2593,7 +2593,7 @@ mod readiness_tests {
         slow.write_all(b"GET /large HTTP/1.1\r\nHost: fixture\r\n\r\n")
             .await
             .unwrap();
-        crawl4rs_async::timeout(Duration::from_secs(2), slow.read_exact(&mut first))
+        oxcrawl_async::timeout(Duration::from_secs(2), slow.read_exact(&mut first))
             .await
             .unwrap()
             .unwrap();
@@ -2700,8 +2700,8 @@ async fn authorize(
         .strip_prefix("/internal/crawls/")
         .or_else(|| path.strip_prefix("/internal/legacy/jobs/"))
         .and_then(|path| path.split('/').next())
-        && let Some(owner) = crawl4rs_control::crawl_owner(id)
-        && crawl4rs_control::configured_region().as_deref() != Some(owner)
+        && let Some(owner) = oxcrawl_control::crawl_owner(id)
+        && oxcrawl_control::configured_region().as_deref() != Some(owner)
     {
         let mut response = (
             StatusCode::CONFLICT,
@@ -3000,7 +3000,7 @@ async fn list_pages(
     Query(query): Query<PageQuery>,
 ) -> Response {
     // Each admitted response can retain up to 64 MiB of encoded JSON.
-    static SLOTS: crawl4rs_async::sync::Semaphore = crawl4rs_async::sync::Semaphore::const_new(4);
+    static SLOTS: oxcrawl_async::sync::Semaphore = oxcrawl_async::sync::Semaphore::const_new(4);
 
     // Accept the regional maximum plus the gateway's pagination lookahead.
     if query.limit > crate::service::MAX_CRAWL_PAGES as i64 + 1 {
@@ -3055,7 +3055,7 @@ async fn relay_trial_result(
     State(state): State<Arc<WorkerState>>,
     headers: axum::http::HeaderMap,
     Path(id): Path<String>,
-    Json(document): Json<crawl4rs_core::PageDocument>,
+    Json(document): Json<oxcrawl_core::PageDocument>,
 ) -> StatusCode {
     if !trial_token_matches(&state, &headers) {
         return StatusCode::UNAUTHORIZED;
@@ -3094,7 +3094,7 @@ async fn wait_single_page(
     if !trial_token_matches(&state, &headers) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    static SLOTS: crawl4rs_async::sync::Semaphore = crawl4rs_async::sync::Semaphore::const_new(32);
+    static SLOTS: oxcrawl_async::sync::Semaphore = oxcrawl_async::sync::Semaphore::const_new(32);
     let Ok(_permit) = SLOTS.try_acquire() else {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     };
@@ -3130,7 +3130,7 @@ async fn events(
     Path(id): Path<String>,
     Query(query): Query<AfterQuery>,
 ) -> Response {
-    static SLOTS: crawl4rs_async::sync::Semaphore = crawl4rs_async::sync::Semaphore::const_new(4);
+    static SLOTS: oxcrawl_async::sync::Semaphore = oxcrawl_async::sync::Semaphore::const_new(4);
     let Ok(permit) = SLOTS.try_acquire() else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -3151,7 +3151,7 @@ async fn events(
         };
         terminal = header.status != "running";
         if !terminal {
-            crawl4rs_async::sleep(Duration::from_millis(100)).await;
+            oxcrawl_async::sleep(Duration::from_millis(100)).await;
         }
         // Observe terminal state before the final read so the completion event
         // cannot be missed if another replica committed it between reads.
@@ -3161,7 +3161,7 @@ async fn events(
         events = available;
         terminal &= events.is_empty();
     }
-    crawl4rs_core::run_cpu(move || {
+    oxcrawl_core::run_cpu(move || {
         match encode_event_poll(
             EventPoll { events, terminal },
             MAX_EVENT_POLL_RESPONSE_BYTES,
@@ -3293,7 +3293,7 @@ async fn legacy_stream(
         Ok(id) => id,
         Err(err) => return (StatusCode::BAD_REQUEST, err).into_response(),
     };
-    let deadline = crawl4rs_async::Instant::now() + LEGACY_WAIT;
+    let deadline = oxcrawl_async::Instant::now() + LEGACY_WAIT;
     let stream = unfold(
         Some((
             state.service.clone(),
@@ -3305,13 +3305,13 @@ async fn legacy_stream(
             let (service, id, mut after, mut pending) = state?;
             loop {
                 if let Some(result) = pending.pop_front() {
-                    let line = crawl4rs_core::run_cpu(move || format!("{result}\n")).await;
+                    let line = oxcrawl_core::run_cpu(move || format!("{result}\n")).await;
                     return Some((
                         Ok::<String, std::io::Error>(line),
                         Some((service, id, after, pending)),
                     ));
                 }
-                let page = crawl4rs_async::timeout_at(deadline, async {
+                let page = oxcrawl_async::timeout_at(deadline, async {
                     loop {
                         if let Some(page) =
                             service.legacy_next(&id, after, LEGACY_OUTPUT_BYTES).await?
@@ -3325,7 +3325,7 @@ async fn legacy_stream(
                         {
                             return service.legacy_next(&id, after, LEGACY_OUTPUT_BYTES).await;
                         }
-                        crawl4rs_async::sleep(Duration::from_millis(100)).await;
+                        oxcrawl_async::sleep(Duration::from_millis(100)).await;
                     }
                 })
                 .await;
@@ -3380,8 +3380,8 @@ async fn legacy_job(State(state): State<Arc<WorkerState>>, Path(id): Path<String
 async fn llm(State(state): State<Arc<WorkerState>>, Json(body): Json<LlmRequest>) -> Response {
     let mut config = body.config;
     match config.content_purpose {
-        crawl4rs_core::ContentPurpose::Collection | crawl4rs_core::ContentPurpose::AiInput => {
-            config.content_purpose = crawl4rs_core::ContentPurpose::AiInput;
+        oxcrawl_core::ContentPurpose::Collection | oxcrawl_core::ContentPurpose::AiInput => {
+            config.content_purpose = oxcrawl_core::ContentPurpose::AiInput;
         }
         _ => {
             return (
@@ -3421,11 +3421,11 @@ fn model_input_markdown(pages: &[CrawlResult]) -> Option<&str> {
             .status_code
             .is_some_and(|status| (200..300).contains(&status))
         && policy.allowed
-        && policy.purpose == crawl4rs_core::ContentPurpose::AiInput
+        && policy.purpose == oxcrawl_core::ContentPurpose::AiInput
         && policy
             .signals
-            .permits(crawl4rs_core::ContentPurpose::AiInput)
-        && policy.saving_mode == crawl4rs_core::SavingMode::Full
+            .permits(oxcrawl_core::ContentPurpose::AiInput)
+        && policy.saving_mode == oxcrawl_core::SavingMode::Full
         && result
             .content_quality
             .as_ref()
@@ -3439,9 +3439,9 @@ async fn map_links(
     Json(body): Json<MapRequest>,
 ) -> Response {
     let sitemap = match body.sitemap.as_str() {
-        "skip" => crawl4rs_core::SitemapMode::Skip,
-        "only" => crawl4rs_core::SitemapMode::Only,
-        _ => crawl4rs_core::SitemapMode::Include,
+        "skip" => oxcrawl_core::SitemapMode::Skip,
+        "only" => oxcrawl_core::SitemapMode::Only,
+        _ => oxcrawl_core::SitemapMode::Include,
     };
     match state
         .service
@@ -3471,7 +3471,7 @@ async fn parse_document(
         bytes,
     } = body;
     let Ok(bytes) =
-        crawl4rs_core::run_cpu(move || base64::engine::general_purpose::STANDARD.decode(bytes))
+        oxcrawl_core::run_cpu(move || base64::engine::general_purpose::STANDARD.decode(bytes))
             .await
     else {
         return (StatusCode::BAD_REQUEST, "invalid base64").into_response();
@@ -3498,17 +3498,17 @@ async fn preview_crawl(
 const LEGACY_WAIT: Duration = Duration::from_secs(300);
 
 async fn legacy_results(service: &CrawlService, id: &str) -> Result<Vec<CrawlResult>, String> {
-    crawl4rs_async::timeout(LEGACY_WAIT, async {
+    oxcrawl_async::timeout(LEGACY_WAIT, async {
         loop {
             let header = service.header(id).await?.ok_or("missing regional job")?;
             match header.status.as_str() {
-                "running" => crawl4rs_async::sleep(Duration::from_millis(100)).await,
+                "running" => oxcrawl_async::sleep(Duration::from_millis(100)).await,
                 "done" => {
                     let (_, results) = service
                         .legacy_job(id)
                         .await?
                         .ok_or("missing regional job")?;
-                    return crawl4rs_core::run_cpu(move || serde_json::from_value(results))
+                    return oxcrawl_core::run_cpu(move || serde_json::from_value(results))
                         .await
                         .map_err(|err| err.to_string());
                 }
@@ -3524,7 +3524,7 @@ async fn legacy_results(service: &CrawlService, id: &str) -> Result<Vec<CrawlRes
 mod response_tests {
     use super::{EventPoll, Response, bounded_json_response, encode_event_poll, json_response};
     use axum::http::{StatusCode, header::CONTENT_TYPE};
-    use crawl4rs_control::CrawlEvent;
+    use oxcrawl_control::CrawlEvent;
     use serde::{Serialize, Serializer};
 
     #[test]
@@ -3641,16 +3641,16 @@ mod page_query_tests {
 
 async fn publisher_command(
     State(state): State<Arc<WorkerState>>,
-    Json(command): Json<crawl4rs_control::PublisherCommand>,
+    Json(command): Json<oxcrawl_control::PublisherCommand>,
 ) -> Response {
-    static SLOTS: std::sync::OnceLock<crawl4rs_async::sync::Semaphore> = std::sync::OnceLock::new();
+    static SLOTS: std::sync::OnceLock<oxcrawl_async::sync::Semaphore> = std::sync::OnceLock::new();
     let Ok(_permit) = SLOTS
-        .get_or_init(|| crawl4rs_async::sync::Semaphore::new(4))
+        .get_or_init(|| oxcrawl_async::sync::Semaphore::new(4))
         .try_acquire()
     else {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     };
-    match crawl4rs_async::timeout(
+    match oxcrawl_async::timeout(
         Duration::from_secs(15),
         state.service.jobs.publisher_ledger(command),
     )
@@ -3678,9 +3678,9 @@ async fn public_signing_directory(
     if headers.get("host").and_then(|s| s.to_str().ok()) != Some(authority) {
         return StatusCode::MISDIRECTED_REQUEST.into_response();
     }
-    static SLOTS: std::sync::OnceLock<crawl4rs_async::sync::Semaphore> = std::sync::OnceLock::new();
+    static SLOTS: std::sync::OnceLock<oxcrawl_async::sync::Semaphore> = std::sync::OnceLock::new();
     let Ok(_permit) = SLOTS
-        .get_or_init(|| crawl4rs_async::sync::Semaphore::new(2))
+        .get_or_init(|| oxcrawl_async::sync::Semaphore::new(2))
         .try_acquire()
     else {
         return StatusCode::TOO_MANY_REQUESTS.into_response();

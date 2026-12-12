@@ -23,15 +23,15 @@ COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY third_party ./third_party
 COPY scripts/io-contract.json ./scripts/io-contract.json
-RUN --mount=type=cache,id=crawl4rs-core-sccache,target=/cache/sccache,sharing=locked \
-    --mount=type=cache,id=crawl4rs-core-ccache,target=/cache/ccache,sharing=locked \
-    --mount=type=cache,id=crawl4rs-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
-    --mount=type=cache,id=crawl4rs-cargo-git,target=/usr/local/cargo/git,sharing=locked \
-    --mount=type=cache,id=crawl4rs-cargo-target,target=/src/target,sharing=locked \
-    cargo build --release --locked --timings -p crawl4rs-cli \
+RUN --mount=type=cache,id=oxcrawl-core-sccache,target=/cache/sccache,sharing=locked \
+    --mount=type=cache,id=oxcrawl-core-ccache,target=/cache/ccache,sharing=locked \
+    --mount=type=cache,id=oxcrawl-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=oxcrawl-cargo-git,target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=cache,id=oxcrawl-cargo-target,target=/src/target,sharing=locked \
+    cargo build --release --locked --timings -p oxcrawl-cli \
     && install -D target/release/oxcrawl-worker /out/oxcrawl-worker \
     && cp Cargo.lock /out/Cargo.lock \
-    && cargo tree --locked --package crawl4rs-cli --edges normal,build \
+    && cargo tree --locked --package oxcrawl-cli --edges normal,build \
         --prefix none --color never --format "$(printf '{p}\t{l}')" > /out/production-dependencies.tsv \
     && ( . /etc/os-release \
         && printf 'builder_os: %s\n' "${VERSION_CODENAME:?}" \
@@ -50,8 +50,8 @@ COPY LICENSE THIRD_PARTY_NOTICES.md NATIVE_CRYPTO_LICENSES.txt SUPPLEMENTAL_DEPE
 RUN --mount=type=bind,source=scripts/list-ubuntu-packages.sh,target=/tmp/list-ubuntu-packages.sh \
     sh /tmp/list-ubuntu-packages.sh > /usr/share/doc/oxcrawl-worker/ubuntu-packages.tsv
 # Existing ECS revisions still invoke the pre-rename command.
-RUN ln -s oxcrawl-worker /usr/local/bin/crawl4rs-worker
+RUN ln -s oxcrawl-worker /usr/local/bin/oxcrawl-worker
 EXPOSE 8080
 ENTRYPOINT ["oxcrawl-worker", "serve", "--bind", "0.0.0.0:8080"]
-LABEL org.opencontainers.image.source="https://github.com/crawl4rs/core" \
+LABEL org.opencontainers.image.source="https://github.com/oxcrawl/core" \
       org.opencontainers.image.licenses="AGPL-3.0-only"

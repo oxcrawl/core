@@ -2,7 +2,7 @@ use flate2::bufread::MultiGzDecoder;
 use std::io;
 
 // Keep one extra byte so the fetcher can distinguish a body at the exact limit.
-const STREAM_OUTPUT_LIMIT: usize = crawl4rs_core::MAX_BODY_BYTES + 1;
+const STREAM_OUTPUT_LIMIT: usize = oxcrawl_core::MAX_BODY_BYTES + 1;
 
 /// In-memory sink for streaming response decoders.
 #[derive(Default)]
@@ -74,7 +74,7 @@ pub fn decode_content_encodings<'a>(
     use std::borrow::Cow;
 
     const MAX_LAYERS: usize = 4;
-    const MAX_INTERMEDIATE_BYTES: usize = 2 * crawl4rs_core::MAX_BODY_BYTES;
+    const MAX_INTERMEDIATE_BYTES: usize = 2 * oxcrawl_core::MAX_BODY_BYTES;
     let mut layers = Vec::with_capacity(MAX_LAYERS);
     for token in encodings.into_iter().flat_map(|value| value.split(',')) {
         let token = token.trim();

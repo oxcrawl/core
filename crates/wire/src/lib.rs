@@ -3,9 +3,9 @@
 //! The gateway does not link the crawler. The worker does not serve the public API.
 
 use bytes::Bytes;
-use crawl4rs_async::hyper_exec::IslandExecutor;
-use crawl4rs_control::{CrawlEvent, CrawlHeader, StoredPage};
-use crawl4rs_core::{CrawlResult, CrawlerRunConfig, MAX_STORED_OBJECT_BYTES, PageDocument};
+use oxcrawl_async::hyper_exec::IslandExecutor;
+use oxcrawl_control::{CrawlEvent, CrawlHeader, StoredPage};
+use oxcrawl_core::{CrawlResult, CrawlerRunConfig, MAX_STORED_OBJECT_BYTES, PageDocument};
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::body::{Body, Incoming};
 use hyper_util::client::legacy::Client;
@@ -200,7 +200,7 @@ pub struct WorkerClient {
 
 impl WorkerClient {
     pub fn new(base: impl Into<String>, token: Option<String>) -> Self {
-        crawl4rs_async::island::initialize();
+        oxcrawl_async::island::initialize();
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let connector = hyper_rustls::HttpsConnectorBuilder::new()
             .with_webpki_roots()
@@ -380,7 +380,7 @@ impl WorkerClient {
     pub async fn cancel(&self, id: &str) -> Result<bool, String> {
         let this = self.clone();
         let path = format!("/internal/crawls/{id}/cancel");
-        crawl4rs_async::island::spawn(async move {
+        oxcrawl_async::island::spawn(async move {
             let response = this.send(http::Method::POST, &path, None).await?;
             if response.status() == http::StatusCode::NOT_FOUND {
                 return Ok(false);
@@ -396,7 +396,7 @@ impl WorkerClient {
     pub async fn artifact(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
         let this = self.clone();
         let path = format!("/internal/artifacts/{key}");
-        crawl4rs_async::island::spawn(async move {
+        oxcrawl_async::island::spawn(async move {
             let response = this.send(http::Method::GET, &path, None).await?;
             if response.status() == http::StatusCode::NOT_FOUND {
                 return Ok(None);
@@ -433,7 +433,7 @@ impl WorkerClient {
         config: CrawlerRunConfig,
     ) -> Result<Incoming, String> {
         let this = self.clone();
-        crawl4rs_async::island::spawn(async move {
+        oxcrawl_async::island::spawn(async move {
             let payload =
                 serde_json::to_vec(&RunRequest { urls, config }).map_err(|err| err.to_string())?;
             let response = this
@@ -515,7 +515,7 @@ impl WorkerClient {
     ) -> Result<Option<T>, String> {
         let this = self.clone();
         let path = path.to_string();
-        crawl4rs_async::island::spawn(async move {
+        oxcrawl_async::island::spawn(async move {
             let response = this.send(http::Method::GET, &path, None).await?;
             if response.status() == http::StatusCode::NOT_FOUND {
                 return Ok(None);
@@ -538,7 +538,7 @@ impl WorkerClient {
     ) -> Result<T, String> {
         let this = self.clone();
         let path = path.to_string();
-        crawl4rs_async::island::spawn(async move {
+        oxcrawl_async::island::spawn(async move {
             let response = this.send(method, &path, body).await?;
             if !response.status().is_success() {
                 return Err(text_of(response).await);
@@ -608,7 +608,7 @@ async fn decode<T: DeserializeOwned + Send + 'static, B: Body<Data = Bytes>>(
 where
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
-    crawl4rs_core::initialize_cpu().map_err(|error| error.to_string())?;
+    oxcrawl_core::initialize_cpu().map_err(|error| error.to_string())?;
     let frames = match limit {
         Some(limit) => Limited::new(body, limit).collect().await.map_err(|error| {
             if error.is::<LengthLimitError>() {
@@ -622,7 +622,7 @@ where
             .await
             .map_err(|error| error.into().to_string())?,
     };
-    crawl4rs_core::run_cpu(move || {
+    oxcrawl_core::run_cpu(move || {
         serde_json::from_slice(&frames.to_bytes()).map_err(|error| error.to_string())
     })
     .await

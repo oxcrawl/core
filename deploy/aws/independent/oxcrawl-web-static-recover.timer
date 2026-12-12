@@ -1,5 +1,5 @@
 [Unit]
-Description=Check for interrupted Crawl4rs Web static publication
+Description=Check for interrupted Oxcrawl Web static publication
 
 [Timer]
 OnBootSec=2s

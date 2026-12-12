@@ -84,7 +84,7 @@ fn conflict_backoff(attempt: u32) -> std::time::Duration {
 // and owns cancellation even when it runs on compio.
 async fn poll_tikv<F: Future>(operation: F) -> F::Output {
     let mut operation = std::pin::pin!(operation);
-    std::future::poll_fn(|cx| crawl4rs_async::island::with_entered(|| operation.as_mut().poll(cx)))
+    std::future::poll_fn(|cx| oxcrawl_async::island::with_entered(|| operation.as_mut().poll(cx)))
         .await
 }
 
@@ -208,7 +208,7 @@ struct DiscoveryDeduplication {
 
 impl DiscoveryDeduplication {
     fn key(&self, url: &str) -> String {
-        crawl4rs_core::discovery_url_key(url, self.deduplicate_similar, self.ignore_query)
+        oxcrawl_core::discovery_url_key(url, self.deduplicate_similar, self.ignore_query)
     }
 }
 
@@ -234,7 +234,7 @@ struct FrontierRef {
 fn check_signing_billing(
     row: &CrawlRow,
     item: &FrontierItem,
-    record: &crawl4rs_core::request_signing::RequestAuthorization,
+    record: &oxcrawl_core::request_signing::RequestAuthorization,
     allocation: Option<Vec<u8>>,
 ) -> Result<(), ControlError> {
     match (billing_budget(&row.payload_json)?, &record.billing) {
@@ -248,14 +248,14 @@ fn check_signing_billing(
                 return Err(ControlError::msg("untrusted billing authorization"));
             }
             let raw = allocation.ok_or_else(|| ControlError::msg("page billing not allocated"))?;
-            let page: crawl4rs_core::publisher_billing::PageBilling = serde_json::from_slice(&raw)
+            let page: oxcrawl_core::publisher_billing::PageBilling = serde_json::from_slice(&raw)
                 .map_err(|_| ControlError::msg("invalid page billing"))?;
             let expected = budget
                 .authorize(&page, &record.origin, auth.resource)
                 .map_err(|e| ControlError::msg(e.to_string()))?;
-            if crawl4rs_core::request_signing::encode_billing(&expected)
+            if oxcrawl_core::request_signing::encode_billing(&expected)
                 .map_err(|e| ControlError::msg(e.to_string()))?
-                != crawl4rs_core::request_signing::encode_billing(auth)
+                != oxcrawl_core::request_signing::encode_billing(auth)
                     .map_err(|e| ControlError::msg(e.to_string()))?
             {
                 return Err(ControlError::msg("untrusted billing authorization"));
@@ -286,9 +286,9 @@ impl TikvStore {
         pd: &str,
         contract: Option<crate::ClusterContract>,
     ) -> Result<Self, ControlError> {
-        crawl4rs_async::island::initialize();
+        oxcrawl_async::island::initialize();
         let pd = pd.to_string();
-        crawl4rs_async::island::spawn(async move {
+        oxcrawl_async::island::spawn(async move {
             let endpoints: Vec<String> = pd
                 .split(',')
                 .map(str::trim)
@@ -337,7 +337,7 @@ impl TikvStore {
     }
     async fn defer_budget(&self, origin: &str, duration_ms: u64) -> Result<(), ControlError> {
         if origin.len() > 512
-            || crawl4rs_core::origin(origin).map_err(|e| ControlError::msg(e.to_string()))?
+            || oxcrawl_core::origin(origin).map_err(|e| ControlError::msg(e.to_string()))?
                 != origin
         {
             return Err(ControlError::msg("invalid origin"));
@@ -349,7 +349,7 @@ impl TikvStore {
                 .await
                 .map_err(|e| ControlError::msg(e.to_string()))?
                 .ok_or_else(|| ControlError::msg("missing regional origin budget"))?;
-            let mut row: crawl4rs_core::OriginBudgetState =
+            let mut row: oxcrawl_core::OriginBudgetState =
                 serde_json::from_slice(&bytes).map_err(|e| ControlError::msg(e.to_string()))?;
             row.defer_until(
                 unix_ms()
@@ -371,16 +371,16 @@ impl TikvStore {
         rps_milli: u32,
         min_spacing_ms: u64,
         item: Option<&FrontierItem>,
-        probe: Option<crawl4rs_core::ProbeBudget<'_>>,
+        probe: Option<oxcrawl_core::ProbeBudget<'_>>,
     ) -> Result<u64, ControlError> {
-        if let Some(crawl4rs_core::ProbeBudget::Robots(id) | crawl4rs_core::ProbeBudget::Page(id)) =
+        if let Some(oxcrawl_core::ProbeBudget::Robots(id) | oxcrawl_core::ProbeBudget::Page(id)) =
             probe
             && (id.len() != 36 || uuid::Uuid::parse_str(id).is_err())
         {
             return Err(ControlError::msg("invalid origin probe identifier"));
         }
         if origin.len() > 512
-            || crawl4rs_core::origin(origin).map_err(|e| ControlError::msg(e.to_string()))?
+            || oxcrawl_core::origin(origin).map_err(|e| ControlError::msg(e.to_string()))?
                 != origin
         {
             return Err(ControlError::msg("invalid budget origin"));
@@ -428,15 +428,15 @@ impl TikvStore {
             }
             let prior = snapshot
                 .remove(&prior_key)
-                .map(|bytes| serde_json::from_slice::<crawl4rs_core::OriginBudgetState>(&bytes))
+                .map(|bytes| serde_json::from_slice::<oxcrawl_core::OriginBudgetState>(&bytes))
                 .transpose()
                 .map_err(|e| ControlError::msg(e.to_string()))?;
             let now = unix_ms();
             let reserve = if override_host.is_some_and(|rate_override| now < rate_override.until_ms)
             {
-                crawl4rs_core::OriginBudgetState::reserve_without_token_limit
+                oxcrawl_core::OriginBudgetState::reserve_without_token_limit
             } else {
-                crawl4rs_core::OriginBudgetState::reserve_with_probe
+                oxcrawl_core::OriginBudgetState::reserve_with_probe
             };
             let (next, wait) =
                 reserve(prior, now, rps_milli, min_spacing_ms, probe).map_err(ControlError::msg)?;
@@ -465,7 +465,7 @@ impl TikvStore {
         crawl_id: &str,
         kind: &str,
         body: &serde_json::Value,
-        record: Option<&crawl4rs_core::request_signing::RequestAuthorization>,
+        record: Option<&oxcrawl_core::request_signing::RequestAuthorization>,
     ) -> Result<(CrawlEvent, bool), ControlError> {
         let crawl_id = crawl_id.to_string();
         let kind = kind.to_string();
@@ -500,7 +500,7 @@ impl TikvStore {
                 .as_u64()
                 .ok_or_else(|| ControlError::msg("request authorization missing time"))?;
             let signature = stored["signature"].as_str().unwrap_or_default().to_owned();
-            let (key, signature_lookup) = crawl4rs_core::run_cpu(move || {
+            let (key, signature_lookup) = oxcrawl_core::run_cpu(move || {
                 let key = format!("{PUBLIC_ORIGINS}{}", origin_digest(&origin));
                 let lookup = crawl_signature_digest(&signature)
                     .map(|digest| (digest, PublicSigningRecord { origin, created }));
@@ -617,7 +617,7 @@ impl TikvStore {
                 }
             }
             if kind == "request_authorized" && stored.get("billing").is_some_and(|v| !v.is_null()) {
-                let record: crawl4rs_core::request_signing::RequestAuthorization =
+                let record: oxcrawl_core::request_signing::RequestAuthorization =
                     serde_json::from_value(stored.clone())
                         .map_err(|_| ControlError::msg("invalid billing audit"))?;
                 let auth = record
@@ -678,7 +678,7 @@ impl TikvStore {
         request_id: &str,
         created: u64,
         workspace_rps: u32,
-        record: Option<&crawl4rs_core::request_signing::RequestAuthorization>,
+        record: Option<&oxcrawl_core::request_signing::RequestAuthorization>,
     ) -> Result<(), ControlError> {
         let item = crate::lease::active_item()
             .ok_or_else(|| ControlError::msg("signing requires a delivery lease"))?;
@@ -782,7 +782,7 @@ impl TikvStore {
     }
     async fn validated_billing_context(
         &self,
-        record: &crawl4rs_core::request_signing::RequestAuthorization,
+        record: &oxcrawl_core::request_signing::RequestAuthorization,
         read_policy: bool,
     ) -> Result<bool, ControlError> {
         let item = crate::lease::active_item()
@@ -948,7 +948,7 @@ impl BenchmarkRateOverride {
 
 fn rps_milli_from_env() -> i64 {
     let rps = std::env::var("OXCRAWL_RPS")
-        .or_else(|_| std::env::var("CRAWL4RS_RPS"))
+        .or_else(|_| std::env::var("OXCRAWL_RPS"))
         .ok()
         .and_then(|value| value.parse::<f64>().ok())
         .unwrap_or(1.0)
@@ -978,7 +978,7 @@ impl JobStore for TikvStore {
     async fn page_billing(
         &self,
         page_id: &str,
-    ) -> Result<Option<crawl4rs_core::publisher_billing::PageBilling>, ControlError> {
+    ) -> Result<Option<oxcrawl_core::publisher_billing::PageBilling>, ControlError> {
         let item = crate::lease::active_item()
             .ok_or_else(|| ControlError::msg("billing requires lease"))?;
         let page_id = page_id.to_string();
@@ -1028,7 +1028,7 @@ impl JobStore for TikvStore {
     }
     async fn validate_billing(
         &self,
-        record: &crawl4rs_core::request_signing::RequestAuthorization,
+        record: &oxcrawl_core::request_signing::RequestAuthorization,
     ) -> Result<(), ControlError> {
         self.validated_billing_context(record, false)
             .await
@@ -1038,7 +1038,7 @@ impl JobStore for TikvStore {
     async fn request_audit_is_private(
         &self,
         crawl_id: &str,
-        record: &crawl4rs_core::request_signing::RequestAuthorization,
+        record: &oxcrawl_core::request_signing::RequestAuthorization,
     ) -> Result<bool, ControlError> {
         if record.billing.is_some() {
             if !crate::lease::active_item().is_some_and(|item| item.crawl_id == crawl_id) {
@@ -1122,7 +1122,7 @@ impl JobStore for TikvStore {
         min_spacing_ms: u64,
         probe_id: Option<&str>,
     ) -> Result<u64, ControlError> {
-        let probe = probe_id.map(crawl4rs_core::ProbeBudget::Robots);
+        let probe = probe_id.map(oxcrawl_core::ProbeBudget::Robots);
         self.reserve_budget(origin, rps_milli, min_spacing_ms, None, probe)
             .await
     }
@@ -1140,7 +1140,7 @@ impl JobStore for TikvStore {
             rps_milli,
             min_spacing_ms,
             Some(&item),
-            Some(crawl4rs_core::ProbeBudget::Page(probe_id)),
+            Some(oxcrawl_core::ProbeBudget::Page(probe_id)),
         )
         .await
     }
@@ -1156,7 +1156,7 @@ impl JobStore for TikvStore {
 
     async fn reserve_billed_request_signature(
         &self,
-        record: &crawl4rs_core::request_signing::RequestAuthorization,
+        record: &oxcrawl_core::request_signing::RequestAuthorization,
         workspace_rps: u32,
     ) -> Result<(), ControlError> {
         self.reserve_signing(
@@ -1409,7 +1409,7 @@ impl JobStore for TikvStore {
                     };
                     let value: serde_json::Value = serde_json::from_slice(&bytes)
                         .map_err(|_| ControlError::msg("invalid public crawl record"))?;
-                    let value = crawl4rs_core::request_signing::parse_public_crawl_record(&value)
+                    let value = oxcrawl_core::request_signing::parse_public_crawl_record(&value)
                         .map_err(|_| ControlError::msg("invalid public crawl record"))?;
                     let records = if value["created"]
                         .as_u64()
@@ -1442,7 +1442,7 @@ impl JobStore for TikvStore {
             for pair in pairs.into_iter().take(limit as usize) {
                 let value: serde_json::Value = serde_json::from_slice(pair.value())
                     .map_err(|_| ControlError::msg("invalid public crawl record"))?;
-                let value = crawl4rs_core::request_signing::parse_public_crawl_record(&value)
+                let value = oxcrawl_core::request_signing::parse_public_crawl_record(&value)
                     .map_err(|_| ControlError::msg("invalid public crawl record"))?;
                 cursor = Some(key_text(pair.key()).trim_start_matches(&prefix).to_string());
                 if value["created"]
@@ -1887,7 +1887,7 @@ impl JobStore for TikvStore {
     async fn begin_request_audit(
         &self,
         crawl_id: &str,
-        record: &crawl4rs_core::request_signing::RequestAuthorization,
+        record: &oxcrawl_core::request_signing::RequestAuthorization,
     ) -> Result<bool, ControlError> {
         self.append_event_with_audit(
             crawl_id,
@@ -2665,7 +2665,7 @@ impl Frontier for TikvStore {
             }
             if phase == "commit" && matches!(error, ControlError::TiKvFailure("tikv_txn_not_found"))
             {
-                match crawl4rs_async::timeout(
+                match oxcrawl_async::timeout(
                     std::time::Duration::from_secs(4),
                     poll_tikv(recover_stopped_header_lock(&self.client, item)),
                 )
@@ -2970,7 +2970,7 @@ impl TikvStore {
                 return Err(ControlError::msg("missing page billing evidence"));
             }
             if let Some(billing) = value.get("billing").filter(|v| !v.is_null()) {
-                let page: crawl4rs_core::publisher_billing::PageBilling =
+                let page: oxcrawl_core::publisher_billing::PageBilling =
                     serde_json::from_value(billing.clone())
                         .map_err(|_| ControlError::msg("invalid result billing"))?;
                 let item = crate::lease::active_item()
@@ -2981,7 +2981,7 @@ impl TikvStore {
                 let raw = txn_get(&mut txn, &billing_page_key(&crawl_id, &page.page_id))
                     .await?
                     .ok_or_else(|| ControlError::msg("missing result billing"))?;
-                let stored: crawl4rs_core::publisher_billing::PageBilling =
+                let stored: oxcrawl_core::publisher_billing::PageBilling =
                     serde_json::from_slice(&raw)
                         .map_err(|_| ControlError::msg("invalid stored billing"))?;
                 if stored != page {
@@ -3003,7 +3003,7 @@ impl TikvStore {
                     .unwrap_or("");
                 // A transport failure has no HTTP response and creates no publisher payable.
                 let chargeable = if budget.credit_contract.is_some() {
-                    crawl4rs_core::credit_billing::effective_page(&value)
+                    oxcrawl_core::credit_billing::effective_page(&value)
                 } else {
                     status > 0
                 };
@@ -4504,14 +4504,14 @@ fn billing_page_key(crawl: &str, page: &str) -> String {
 }
 fn billing_budget(
     payload: &str,
-) -> Result<Option<crawl4rs_core::publisher_billing::BillingBudget>, ControlError> {
+) -> Result<Option<oxcrawl_core::publisher_billing::BillingBudget>, ControlError> {
     let value: serde_json::Value = serde_json::from_str(payload)
         .map_err(|_| ControlError::msg("invalid crawl billing payload"))?;
     value
         .pointer("/config/billing")
         .filter(|v| !v.is_null())
         .map(|v| {
-            let budget: crawl4rs_core::publisher_billing::BillingBudget =
+            let budget: oxcrawl_core::publisher_billing::BillingBudget =
                 serde_json::from_value(v.clone())
                     .map_err(|_| ControlError::msg("invalid billing budget"))?;
             budget

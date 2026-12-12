@@ -2,7 +2,7 @@
 
 use super::{BoundedOutput, CrawlService, StoredPage, page_bodies, response_bytes};
 use axum::body::Bytes;
-use crawl4rs_async::sync::SemaphorePermit;
+use oxcrawl_async::sync::SemaphorePermit;
 
 pub(super) const PAGE_LIST_TOO_LARGE: &str =
     "page list exceeds its response size limit. Retry with a smaller limit.";
@@ -65,7 +65,7 @@ impl CrawlService {
             self.hydrate_listed_page(id, &mut page, include_html)
                 .await?;
             // The active CPU job owns the buffer and its permit if the request is cancelled.
-            buffer = crawl4rs_core::run_cpu(move || {
+            buffer = oxcrawl_core::run_cpu(move || {
                 let written = buffer.write_page(index, &page);
                 drop(page);
                 written.map(|()| buffer)
@@ -123,13 +123,13 @@ mod tests {
         let (started, running) = oneshot::channel();
         let (resume, paused) = std::sync::mpsc::channel();
         // Tokio test runtime: abort-then-await matches `tokio::task::JoinHandle`.
-        let request = tokio::spawn(crawl4rs_core::run_cpu(move || {
+        let request = tokio::spawn(oxcrawl_core::run_cpu(move || {
             started.send(()).unwrap();
             paused.recv().unwrap();
             buffer
         }));
         let timeout = Duration::from_secs(5);
-        crawl4rs_async::timeout(timeout, running)
+        oxcrawl_async::timeout(timeout, running)
             .await
             .unwrap()
             .unwrap();
@@ -137,7 +137,7 @@ mod tests {
         assert!(matches!(request.await, Err(error) if error.is_cancelled()));
         assert!(SLOTS.try_acquire().is_err());
         resume.send(()).unwrap();
-        let _permit = crawl4rs_async::timeout(timeout, SLOTS.acquire())
+        let _permit = oxcrawl_async::timeout(timeout, SLOTS.acquire())
             .await
             .unwrap()
             .unwrap();

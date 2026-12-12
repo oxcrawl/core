@@ -8,7 +8,7 @@ trap 'rm -rf "$trace_dir"' EXIT
 if (( $# == 1 )); then
   probe=("$1" tests::http1_content_length --exact)
 elif (( $# == 0 )); then
-  probe=(cargo test --locked -p crawl4rs-fetch-uring --lib tests::http1_content_length -- --exact)
+  probe=(cargo test --locked -p oxcrawl-fetch-uring --lib tests::http1_content_length -- --exact)
 else
   echo "Usage: $0 [FETCH_URING_TEST_BINARY]" >&2
   exit 2
@@ -18,7 +18,7 @@ strace -ff -yy -o "$trace_dir/trace" \
   "${probe[@]}"
 python3 - "$trace_dir" <<'PY'
 import pathlib, re, sys
-files = [p for p in pathlib.Path(sys.argv[1]).glob('trace.*') if any(name in p.read_text() for name in ['PR_SET_NAME, "crawl4rs-uring-', 'PR_SET_NAME, "crawl4rs-dns-'])]
+files = [p for p in pathlib.Path(sys.argv[1]).glob('trace.*') if any(name in p.read_text() for name in ['PR_SET_NAME, "oxcrawl-uring-', 'PR_SET_NAME, "oxcrawl-dns-'])]
 if not files:
     raise SystemExit('no named io_uring shard trace found')
 for path in files:

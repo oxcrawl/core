@@ -1,12 +1,12 @@
 //! Exercises the worker library's production admission path against real TiKV.
 
 use async_trait::async_trait;
-use crawl4rs::Crawler;
-use crawl4rs_control::{
+use oxcrawl::Crawler;
+use oxcrawl_control::{
     BlobStore, ClusterContract, ControlError, Frontier, JobStore, TikvStore, partition_of,
 };
-use crawl4rs_core::{CrawlerRunConfig, FetchMode};
-use crawl4rs_server::{AdmitOutcome, CrawlService, WorkerRole};
+use oxcrawl_core::{CrawlerRunConfig, FetchMode};
+use oxcrawl_server::{AdmitOutcome, CrawlService, WorkerRole};
 use std::net::SocketAddrV4;
 use std::sync::Arc;
 

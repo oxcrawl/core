@@ -1,5 +1,5 @@
 [package]
-name = "crawl4rs-billing"
+name = "oxcrawl-billing"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,11 +10,11 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-crawl4rs-async = { workspace = true }
-crawl4rs-control = { workspace = true }
+oxcrawl-async = { workspace = true }
+oxcrawl-control = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
 compio = { workspace = true }
-crawl4rs-control = { workspace = true, features = ["local"] }
+oxcrawl-control = { workspace = true, features = ["local"] }
 async-trait = { workspace = true }

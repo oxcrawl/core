@@ -15,7 +15,7 @@ select_gateway() (
 
 if [[ $# == 4 ]]; then
     [[ $operation == switch &&
-       $artifact =~ ^123456789012[.]dkr[.]ecr[.]ap-northeast-1[.]amazonaws[.]com/crawl4rs-gateway@sha256:[a-f0-9]{64}$ ]] || exit 2
+       $artifact =~ ^123456789012[.]dkr[.]ecr[.]ap-northeast-1[.]amazonaws[.]com/oxcrawl-gateway@sha256:[a-f0-9]{64}$ ]] || exit 2
     legacy=$(docker ps -q --filter label=com.amazonaws.ecs.container-name=gateway)
     [[ $legacy =~ ^[a-f0-9]{12,64}$ ]]
     [[ $(docker inspect --format '{{.Config.Image}}' "$legacy") == "$artifact" ]]
@@ -44,7 +44,7 @@ case "$operation" in
         [[ $(cat "$release/bundle.sha256") == "$digest" ]]
         binary=$(cat "$release/binary.sha256")
         [[ $binary =~ ^[a-f0-9]{64}$ ]]
-        printf '%s  %s\n' "$binary" "$release/crawl4rs-gateway" | sha256sum --check --status
+        printf '%s  %s\n' "$binary" "$release/oxcrawl-gateway" | sha256sum --check --status
         install -d -m 0755 "$root/slots"
         case "$(systemctl show "$unit" --property=ActiveState --value)" in
             active|activating) [[ $(readlink "$root/slots/$slot") == "$release" ]] ;;

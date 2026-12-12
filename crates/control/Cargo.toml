@@ -1,5 +1,5 @@
 [package]
-name = "crawl4rs-control"
+name = "oxcrawl-control"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,7 +11,7 @@ workspace = true
 
 [features]
 default = ["tikv", "s3"]
-local = ["dep:crawl4rs-fetch-uring", "dep:tokio-postgres"]
+local = ["dep:oxcrawl-fetch-uring", "dep:tokio-postgres"]
 postgres-test-fixtures = ["local"]
 tikv = ["dep:tikv-client"]
 s3 = ["dep:object_store"]
@@ -23,9 +23,9 @@ required-features = ["tikv"]
 [dependencies]
 async-trait = { workspace = true }
 bytes = { workspace = true }
-crawl4rs-async = { workspace = true }
-crawl4rs-core = { workspace = true }
-crawl4rs-fetch-uring = { workspace = true, optional = true }
+oxcrawl-async = { workspace = true }
+oxcrawl-core = { workspace = true }
+oxcrawl-fetch-uring = { workspace = true, optional = true }
 futures-util = { workspace = true }
 hmac = "0.13"
 http-body-util = { workspace = true }
@@ -50,5 +50,5 @@ xxhash-rust = { workspace = true }
 compio = { workspace = true }
 tokio = { workspace = true, features = ["macros", "net", "test-util"] }
 tokio-postgres = "0.7.18"
-crawl4rs-fetch-uring = { workspace = true }
+oxcrawl-fetch-uring = { workspace = true }
 tempfile = { workspace = true }

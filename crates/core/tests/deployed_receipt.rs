@@ -4,7 +4,7 @@ use base64::{
     Engine,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
-use crawl4rs_core::{
+use oxcrawl_core::{
     request_signing::verify_request,
     timestamp::proof::{
         BatchProof, HistoricalRequest, ProofLink, TrustedSigner, verify_request_receipt,
@@ -120,7 +120,7 @@ fn deployed_wire_signatures_and_timestamp_receipts_verify_offline() {
             let request = STANDARD.decode(&proof.request_der).unwrap();
             let response = STANDARD.decode(&proof.response_der).unwrap();
             let evidence =
-                crawl4rs_core::timestamp::verify_response(&request, &response, None).unwrap();
+                oxcrawl_core::timestamp::verify_response(&request, &response, None).unwrap();
             assert!(evidence.generated_at >= verified.created.saturating_sub(30));
             assert_eq!(evidence.root_sha256, proof.evidence.root_sha256);
         }

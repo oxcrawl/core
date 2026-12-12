@@ -1,4 +1,4 @@
-"""Measure Crawl4AI on the loopback corpus served by crawl4rs-biglocal."""
+"""Measure Crawl4AI on the loopback corpus served by oxcrawl-biglocal."""
 
 import asyncio
 import json

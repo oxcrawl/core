@@ -3,10 +3,10 @@
 use async_trait::async_trait;
 use base64::Engine;
 use bytes::Bytes;
-use crawl4rs_core::{
+use oxcrawl_core::{
     CrawlError, FetchRequest, FetchedPage, Fetcher, header_value, redirect_location,
 };
-use crawl4rs_html::decode_full;
+use oxcrawl_html::decode_full;
 use http_body_util::{BodyExt, Full};
 use hyper::Request;
 use hyper_rustls::HttpsConnectorBuilder;
@@ -56,7 +56,7 @@ impl Fetcher for TokioFetcher {
         let mut current = req.url.clone();
         for _ in 0..5 {
             if req.public_only {
-                crawl4rs_core::screen_public_url(&current)
+                oxcrawl_core::screen_public_url(&current)
                     .await
                     .map_err(CrawlError::fetch)?;
             }
@@ -69,10 +69,10 @@ impl Fetcher for TokioFetcher {
             if let Some(next) = redirect_location(page.status, &page.headers, &current) {
                 if same_host(&current, &next) {
                     for (name, value) in &page.set_cookies {
-                        req.cookies.push(crawl4rs_core::Cookie {
+                        req.cookies.push(oxcrawl_core::Cookie {
                             name: name.clone(),
                             value: value.clone(),
-                            ..crawl4rs_core::Cookie::default()
+                            ..oxcrawl_core::Cookie::default()
                         });
                     }
                     req.headers
@@ -112,7 +112,7 @@ impl TokioFetcher {
         let mut builder = Request::builder().method(method).uri(url);
         builder = builder.header("user-agent", &req.user_agent);
         builder = builder.header("accept-encoding", "gzip, deflate, br, zstd");
-        for (name, value) in crawl4rs_core::document_request_headers(&req.headers) {
+        for (name, value) in oxcrawl_core::document_request_headers(&req.headers) {
             builder = builder.header(name, value);
         }
         for (k, v) in &req.headers {
@@ -140,9 +140,9 @@ impl TokioFetcher {
             .map_err(|err| CrawlError::fetch(err.to_string()))?
             .to_bytes();
         let mut body = decode_full(encoding.as_deref(), &body).unwrap_or_else(|_| body.to_vec());
-        let truncated = body.len() > crawl4rs_core::MAX_BODY_BYTES;
+        let truncated = body.len() > oxcrawl_core::MAX_BODY_BYTES;
         if truncated {
-            body.truncate(crawl4rs_core::MAX_BODY_BYTES);
+            body.truncate(oxcrawl_core::MAX_BODY_BYTES);
         }
         Ok(page_from(url, status, headers, body, truncated))
     }
@@ -247,7 +247,7 @@ fn proxy_addr(server: &str) -> Result<(String, u16), CrawlError> {
     Ok((host.to_string(), port))
 }
 
-fn proxy_authorization(proxy: &crawl4rs_core::ProxyConfig) -> String {
+fn proxy_authorization(proxy: &oxcrawl_core::ProxyConfig) -> String {
     match (&proxy.username, &proxy.password) {
         (Some(user), Some(pass)) => {
             let token = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"));
@@ -286,7 +286,7 @@ where
         target.host_str().unwrap_or(""),
         req.user_agent
     );
-    for (name, value) in crawl4rs_core::document_request_headers(&req.headers) {
+    for (name, value) in oxcrawl_core::document_request_headers(&req.headers) {
         let wire = match name {
             "accept" => "Accept",
             "accept-language" => "Accept-Language",
@@ -324,8 +324,8 @@ where
             break;
         }
         buf.extend_from_slice(&tmp[..n]);
-        if buf.len() > crawl4rs_core::MAX_BODY_BYTES {
-            buf.truncate(crawl4rs_core::MAX_BODY_BYTES);
+        if buf.len() > oxcrawl_core::MAX_BODY_BYTES {
+            buf.truncate(oxcrawl_core::MAX_BODY_BYTES);
             truncated = true;
             break;
         }

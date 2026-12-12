@@ -2,9 +2,9 @@
 # Install as worker, browser and admit. Each uses its own systemd template.
 set -euo pipefail
 case ${0##*/} in
-    worker) lanes=(fetch-0 fetch-1); ecs_ports=(8082 8083); template=oxcrawl-native-fetch; repository=crawl4rs ;;
-    admit) lanes=(admit); ecs_ports=(8081); template=oxcrawl-native-admit; repository=crawl4rs ;;
-    browser) lanes=(browser); ecs_ports=(8084); template=oxcrawl-native-browser; repository=crawl4rs-browser ;;
+    worker) lanes=(fetch-0 fetch-1); ecs_ports=(8082 8083); template=oxcrawl-native-fetch; repository=oxcrawl ;;
+    admit) lanes=(admit); ecs_ports=(8081); template=oxcrawl-native-admit; repository=oxcrawl ;;
+    browser) lanes=(browser); ecs_ports=(8084); template=oxcrawl-native-browser; repository=oxcrawl-browser ;;
     *) exit 2 ;;
 esac
 [[ $# -ge 4 && $# -le 6 ]] || exit 2

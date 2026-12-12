@@ -1,7 +1,7 @@
 //! Live quality investigation. All ordinary file I/O is confined to this bench.
 use async_trait::async_trait;
-use crawl4rs::*;
-use crawl4rs_html::HtmlProcessor;
+use oxcrawl::*;
+use oxcrawl_html::HtmlProcessor;
 use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
@@ -33,7 +33,7 @@ impl Fetcher for Capture {
             &self.dir.join(format!("{stem}.json")),
             &json!({
                 "requested":requested,"url":page.url,"final_url":page.final_url,"status":page.status,
-                "headers":page.headers,"truncated":page.truncated,"body_hash":crawl4rs_simd::xxh3(&page.body),
+                "headers":page.headers,"truncated":page.truncated,"body_hash":oxcrawl_simd::xxh3(&page.body),
                 "bytes":page.body.len(),"unix_seconds":now(),"lane":self.lane
             }),
         );
@@ -76,7 +76,7 @@ async fn main() {
     match args.get(1).map(String::as_str) {
         Some("capture") => capture(&args).await,
         Some("replay") => replay(&args).await,
-        _ => panic!("usage: crawl4rs-quality capture MANIFEST OUT [ID] | replay OUT LABEL"),
+        _ => panic!("usage: oxcrawl-quality capture MANIFEST OUT [ID] | replay OUT LABEL"),
     }
 }
 async fn capture(args: &[String]) {
@@ -103,11 +103,11 @@ async fn capture(args: &[String]) {
     .expect("mandatory io_uring");
     let environment = json!({"timestamp":now(),"ua":ua,"io":owner.io_report(),"viewport":[1280,900],"language":"en-US,en;q=0.8","max_in_flight":2,"rps":1,"timeout_ms":30000,"max_retries":1,
     "source_hashes":{
-        "html":crawl4rs_simd::xxh3(include_bytes!("../../html/src/process.rs")),
-        "pipeline":crawl4rs_simd::xxh3(include_bytes!("../../core/src/pipeline.rs")),
-        "engine":crawl4rs_simd::xxh3(include_bytes!("../../fetch-uring/src/engine.rs")),
-        "browser":crawl4rs_simd::xxh3(include_bytes!("../../fetch-browser/src/cdp.rs")),
-        "reference":crawl4rs_simd::xxh3(include_bytes!("../quality/reference.js"))
+        "html":oxcrawl_simd::xxh3(include_bytes!("../../html/src/process.rs")),
+        "pipeline":oxcrawl_simd::xxh3(include_bytes!("../../core/src/pipeline.rs")),
+        "engine":oxcrawl_simd::xxh3(include_bytes!("../../fetch-uring/src/engine.rs")),
+        "browser":oxcrawl_simd::xxh3(include_bytes!("../../fetch-browser/src/cdp.rs")),
+        "reference":oxcrawl_simd::xxh3(include_bytes!("../quality/reference.js"))
     }});
     write_json(&out.join("environment.json"), &environment);
     for site in sites.as_array().unwrap().iter().take(32) {

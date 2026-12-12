@@ -1,23 +1,24 @@
-//! Local oxcrawl. `fetch` prints Markdown. No arguments serve MCP on stdio.
+//! Local oxcrawl. `fetch` prints Markdown. Several URLs print JSON and run together.
+//! No arguments serve MCP on stdio.
 
 use std::net::SocketAddr;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-#[cfg(not(target_os = "linux"))]
-use oxcrawl_local::fetch_page;
 use oxcrawl_local::{
     LocalMcp, LocalPage, PageQuery, bootstrap, listen_secret, page_timeout_ms, parse_fetch_mode,
     serve_mcp_http, serve_stdio,
 };
+#[cfg(not(target_os = "linux"))]
+use oxcrawl_local::{fetch_page, fetch_pages};
 #[cfg(target_os = "linux")]
-use oxcrawl_local::{fetch_resident, serve_resident};
+use oxcrawl_local::{fetch_resident, fetch_resident_many, serve_resident};
 
 #[derive(Parser)]
 #[command(
     name = "oxcrawl-local",
     version,
-    about = "Turn one public page into Markdown on this machine. Cloud API access stays on the Gateway."
+    about = "Turn public pages into Markdown on this machine. Cloud API access stays on the Gateway."
 )]
 struct Cli {
     /// Streamable HTTP MCP address. A loopback address does not require a token.
@@ -33,11 +34,14 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Fetch one URL and print its Markdown.
+    /// Fetch one or more URLs.
     ///
+    /// One URL prints Markdown. Several URLs run together and print a JSON array.
     /// On Linux the crawler stays running and later fetches reuse it.
     Fetch {
-        url: String,
+        /// Public http or https URLs.
+        #[arg(required = true, num_args = 1..)]
+        urls: Vec<String>,
         /// `http` or `browser`.
         #[arg(long, default_value = "http")]
         fetch_mode: String,
@@ -55,7 +59,7 @@ enum Command {
 
 #[cfg(target_os = "linux")]
 fn validate_policy(policy: &str) -> Result<(), String> {
-    crawl4rs::validate_io_policy(policy).map_err(|error| error.to_string())
+    oxcrawl::validate_io_policy(policy).map_err(|error| error.to_string())
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -127,29 +131,46 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
 
     match cli.command {
         Some(Command::Fetch {
-            url,
+            urls,
             fetch_mode,
             page_timeout_ms: timeout,
         }) => {
-            let query = PageQuery {
-                url,
-                fetch_mode: parse_fetch_mode(&fetch_mode)?,
-                page_timeout_ms: page_timeout_ms(timeout)?,
-            };
+            let fetch_mode = parse_fetch_mode(&fetch_mode)?;
+            let page_timeout_ms = page_timeout_ms(timeout)?;
+            let queries: Vec<PageQuery> = urls
+                .into_iter()
+                .map(|url| PageQuery {
+                    url,
+                    fetch_mode,
+                    page_timeout_ms,
+                })
+                .collect();
+            if queries.len() == 1 {
+                let query = queries.into_iter().next().expect("one url");
+                #[cfg(target_os = "linux")]
+                let page = fetch_resident(query).await?;
+                #[cfg(not(target_os = "linux"))]
+                let page = {
+                    oxcrawl_async::orchestrator::bind();
+                    let engine = bootstrap().await.map_err(|error| error.to_string())?;
+                    fetch_page(&engine, query).await
+                };
+                return Ok(finish_page(page));
+            }
             #[cfg(target_os = "linux")]
-            let page = fetch_resident(query).await?;
+            let pages = fetch_resident_many(queries).await?;
             #[cfg(not(target_os = "linux"))]
-            let page = {
-                crawl4rs_async::orchestrator::bind();
+            let pages = {
+                oxcrawl_async::orchestrator::bind();
                 let engine = bootstrap().await.map_err(|error| error.to_string())?;
-                fetch_page(&engine, query).await
+                fetch_pages(&engine, queries).await
             };
-            Ok(finish_page(page))
+            Ok(finish_pages(pages))
         }
         Some(Command::Resident { socket }) => {
             #[cfg(target_os = "linux")]
             {
-                crawl4rs_async::orchestrator::bind();
+                oxcrawl_async::orchestrator::bind();
                 serve_resident(socket)
                     .await
                     .map_err(|error| error.to_string())?;
@@ -162,14 +183,14 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
             }
         }
         None => {
-            crawl4rs_async::orchestrator::bind();
+            oxcrawl_async::orchestrator::bind();
             let engine = bootstrap().await.map_err(|error| error.to_string())?;
             let server = LocalMcp::new(engine);
             if let Some(addr) = cli.listen {
                 let token = listen_secret(addr, token.as_deref())?;
-                let (shutdown_tx, shutdown_rx) = crawl4rs_async::sync::watch::channel(false);
-                let signal = crawl4rs_async::spawn(async move {
-                    if crawl4rs_async::signal::ctrl_c().await.is_ok() {
+                let (shutdown_tx, shutdown_rx) = oxcrawl_async::sync::watch::channel(false);
+                let signal = oxcrawl_async::spawn(async move {
+                    if oxcrawl_async::signal::ctrl_c().await.is_ok() {
                         let _ = shutdown_tx.send(true);
                     }
                 });
@@ -185,6 +206,21 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
                 Ok(ExitCode::SUCCESS)
             }
         }
+    }
+}
+
+fn finish_pages(pages: Vec<LocalPage>) -> ExitCode {
+    match serde_json::to_string(&pages) {
+        Ok(json) => println!("{json}"),
+        Err(error) => {
+            eprintln!("oxcrawl-local: {error}");
+            return ExitCode::FAILURE;
+        }
+    }
+    if pages.iter().all(|page| page.success) {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
     }
 }
 

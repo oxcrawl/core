@@ -1,6 +1,6 @@
 use async_trait::async_trait;
-use crawl4rs_async::sync::{Mutex, Notify};
-use crawl4rs_core::{BrowserConfig, CrawlError, FetchRequest, FetchedPage, Fetcher};
+use oxcrawl_async::sync::{Mutex, Notify};
+use oxcrawl_core::{BrowserConfig, CrawlError, FetchRequest, FetchedPage, Fetcher};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -84,7 +84,7 @@ impl BrowserPool {
             cold_ttl: Duration::from_secs(30),
             hot_ttl: Duration::from_secs(180),
             max_sessions: std::env::var("OXCRAWL_BROWSERS")
-                .or_else(|_| std::env::var("CRAWL4RS_BROWSERS"))
+                .or_else(|_| std::env::var("OXCRAWL_BROWSERS"))
                 .ok()
                 .and_then(|value| value.parse().ok())
                 .unwrap_or(4)
@@ -125,10 +125,10 @@ impl BrowserPool {
 
     /// Start the resident browser before the first page arrives.
     pub async fn warm(self: &Arc<Self>, cfg: &BrowserConfig) -> Result<(), CrawlError> {
-        crawl4rs_async::island::initialize();
+        oxcrawl_async::island::initialize();
         let pool = Arc::clone(self);
         let cfg = cfg.clone();
-        crawl4rs_async::island::spawn(async move { pool.warm_on_island(&cfg).await }).await
+        oxcrawl_async::island::spawn(async move { pool.warm_on_island(&cfg).await }).await
     }
 
     async fn warm_on_island(&self, cfg: &BrowserConfig) -> Result<(), CrawlError> {
@@ -169,22 +169,22 @@ impl BrowserPool {
 
     /// Run a browser fetch on the excluded Tokio island (CDP WebSocket + timers).
     pub async fn run(self: &Arc<Self>, req: &FetchRequest) -> Result<FetchedPage, CrawlError> {
-        crawl4rs_async::island::initialize();
+        oxcrawl_async::island::initialize();
         let pool = Arc::clone(self);
         let req = req.clone();
-        crawl4rs_async::island::spawn(async move { pool.run_on_island(&req).await }).await
+        oxcrawl_async::island::spawn(async move { pool.run_on_island(&req).await }).await
     }
 
     async fn run_on_island(&self, req: &FetchRequest) -> Result<FetchedPage, CrawlError> {
         let deadline = Instant::now() + req.timeout;
         let mut stage = "admission";
-        match crawl4rs_async::timeout_at(deadline, self.run_until(req, deadline, &mut stage)).await
+        match oxcrawl_async::timeout_at(deadline, self.run_until(req, deadline, &mut stage)).await
         {
             Ok(result) => result,
             Err(_) => Err(CrawlError::fetch(format!(
                 "browser {stage} exceeded the request deadline"
             ))
-            .diagnosed(crawl4rs_core::FailureCode::BrowserDeadline)),
+            .diagnosed(oxcrawl_core::FailureCode::BrowserDeadline)),
         }
     }
 
@@ -207,7 +207,7 @@ impl BrowserPool {
             ));
         }
         let sig = Self::signature(&req.browser);
-        let mut pool_wait = Some(crawl4rs_core::latency::Phase::start("browser_pool_wait"));
+        let mut pool_wait = Some(oxcrawl_core::latency::Phase::start("browser_pool_wait"));
         let ((id, mut slot), activity) = loop {
             let waiter = self.returned.notified();
             let mut inner = self.inner.lock().await;
@@ -245,7 +245,7 @@ impl BrowserPool {
                 drop(retired);
                 pool_wait.take().unwrap().complete(true);
                 *stage = "launch";
-                let launch = crawl4rs_core::latency::Phase::start("browser_launch");
+                let launch = oxcrawl_core::latency::Phase::start("browser_launch");
                 let session = self.factory.launch(&req.browser).await;
                 launch.complete(session.is_ok());
                 let session = session?;
@@ -507,7 +507,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(
             error.failure_code(),
-            crawl4rs_core::FailureCode::BrowserDeadline
+            oxcrawl_core::FailureCode::BrowserDeadline
         );
         assert!(error.to_string().contains("launch"));
         assert_eq!(pool.run(&req()).await.unwrap().status, 200);

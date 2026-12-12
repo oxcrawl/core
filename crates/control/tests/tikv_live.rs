@@ -1,8 +1,8 @@
 //! Regional integration tests run against a disposable loopback TiKV fixture.
 //! Start it with `scripts/test-regional-tikv.sh`. The legacy claim test uses
-//! `CRAWL4RS_TIKV_PD` and skips when that variable is unset.
+//! `OXCRAWL_TIKV_PD` and skips when that variable is unset.
 
-use crawl4rs_control::{
+use oxcrawl_control::{
     CrawlHeader, Frontier, FrontierItem, JobStore, TikvStore, partition_of, partitions,
 };
 use std::collections::HashSet;
@@ -120,7 +120,7 @@ fn run_with_rate(test_name: &str, rps: &str) -> bool {
 #[tokio::test]
 #[ignore = "requires isolated local TiKV; uses OXCRAWL_TEST_TIKV_PD"]
 async fn regional_discovery_deduplicates_query_variants_across_workers() {
-    use crawl4rs_control::{ClusterContract, with_item_lease};
+    use oxcrawl_control::{ClusterContract, with_item_lease};
 
     let pd = std::env::var("OXCRAWL_TEST_TIKV_PD").expect("isolated PD endpoint");
     assert!(pd.starts_with("127.0.0.1:"));
@@ -229,7 +229,7 @@ async fn regional_discovery_deduplicates_query_variants_across_workers() {
 #[tokio::test]
 #[ignore = "requires isolated local TiKV; uses OXCRAWL_TEST_TIKV_PD"]
 async fn retained_projection_expires_without_losing_page_sequence() {
-    use crawl4rs_control::unix_ms;
+    use oxcrawl_control::unix_ms;
     use serde_json::json;
 
     let pd = std::env::var("OXCRAWL_TEST_TIKV_PD").expect("isolated PD endpoint");
@@ -322,7 +322,7 @@ async fn retained_projection_expires_without_losing_page_sequence() {
 #[tokio::test]
 #[ignore = "requires isolated local TiKV; uses OXCRAWL_TEST_TIKV_PD"]
 async fn purge_fences_worker_writes_and_preserves_internal_inventory() {
-    use crawl4rs_control::with_item_lease;
+    use oxcrawl_control::with_item_lease;
     use serde_json::json;
 
     let pd = std::env::var("OXCRAWL_TEST_TIKV_PD").expect("isolated PD endpoint");
@@ -356,7 +356,7 @@ async fn purge_fences_worker_writes_and_preserves_internal_inventory() {
         .append_event(&id, "preview", &json!({}))
         .await
         .unwrap();
-    let created = crawl4rs_control::unix_ms() / 1000;
+    let created = oxcrawl_control::unix_ms() / 1000;
     let audit = admin
         .append_event(&id, "request_authorizing", &json!({"created": created}))
         .await
@@ -475,8 +475,8 @@ async fn purge_fences_worker_writes_and_preserves_internal_inventory() {
 #[tokio::test]
 #[ignore = "requires explicitly configured isolated TiKV; OXCRAWL_TEST_TIKV_PD"]
 async fn credit_v3_completion_is_once_and_manual_payout_retains_fractional_atoms() {
-    use crawl4rs_control::{PublisherCommand, with_item_lease};
-    use crawl4rs_core::{credit_billing::*, publisher_billing::*};
+    use oxcrawl_control::{PublisherCommand, with_item_lease};
+    use oxcrawl_core::{credit_billing::*, publisher_billing::*};
     let pd = std::env::var("OXCRAWL_TEST_TIKV_PD").expect("isolated TiKV required");
     let store = TikvStore::connect(&pd).await.unwrap();
     let crawl = format!("ap-southeast-1~{}", uuid::Uuid::new_v4());
@@ -556,12 +556,12 @@ async fn credit_v3_completion_is_once_and_manual_payout_retains_fractional_atoms
         .await
         .is_err()
     );
-    let record = crawl4rs_core::request_signing::RequestAuthorization {
+    let record = oxcrawl_core::request_signing::RequestAuthorization {
         request_id: "ab".repeat(32),
         origin: origin.clone(),
         method: "GET".into(),
-        created: crawl4rs_control::unix_ms() / 1000,
-        expires: crawl4rs_control::unix_ms() / 1000 + 60,
+        created: oxcrawl_control::unix_ms() / 1000,
+        expires: oxcrawl_control::unix_ms() / 1000 + 60,
         key_id: "fixture".into(),
         signer: "https://crawler.example/".into(),
         signature_input: "fixture".into(),
@@ -667,8 +667,8 @@ async fn credit_v3_completion_is_once_and_manual_payout_retains_fractional_atoms
 
 #[tokio::test]
 async fn claim_splits_and_one_host_budget_is_shared() {
-    let Ok(pd) = std::env::var("CRAWL4RS_TIKV_PD") else {
-        eprintln!("skip tikv live test: CRAWL4RS_TIKV_PD is unset");
+    let Ok(pd) = std::env::var("OXCRAWL_TIKV_PD") else {
+        eprintln!("skip tikv live test: OXCRAWL_TIKV_PD is unset");
         return;
     };
     // One token, then a refill only after a second. The store reads this at connect.
@@ -932,7 +932,7 @@ async fn crashed_worker_lease_is_recovered_past_live_leases() {
 #[tokio::test]
 #[ignore = "requires isolated local TiKV; uses OXCRAWL_TEST_TIKV_PD"]
 async fn stale_delivery_cannot_publish_renew_or_ack() {
-    use crawl4rs_control::with_item_lease;
+    use oxcrawl_control::with_item_lease;
     let pd = std::env::var("OXCRAWL_TEST_TIKV_PD").expect("isolated PD endpoint");
     assert!(pd.starts_with("127.0.0.1:"), "test requires loopback PD");
     if !run_with_rate("stale_delivery_cannot_publish_renew_or_ack", "1000") {
@@ -985,7 +985,7 @@ async fn stale_delivery_cannot_publish_renew_or_ack() {
         .unwrap()
         .remove(0);
     assert_ne!(first.lease_token, second.lease_token);
-    let created = crawl4rs_control::unix_ms() / 1000;
+    let created = oxcrawl_control::unix_ms() / 1000;
     let request_id = "a".repeat(64);
     assert!(
         with_item_lease(
@@ -1059,7 +1059,7 @@ async fn stale_delivery_cannot_publish_renew_or_ack() {
         "request_id":"fresh-request",
         "signature_base_sha256":"commitment",
         "origin":"https://example.com",
-        "created":crawl4rs_control::unix_ms()/1000,
+        "created":oxcrawl_control::unix_ms()/1000,
         "signature":format!("crawl=:{signature}:"),
     });
     assert!(
@@ -1145,7 +1145,7 @@ async fn stale_delivery_cannot_publish_renew_or_ack() {
 #[tokio::test]
 #[ignore = "requires isolated local TiKV; uses OXCRAWL_TEST_TIKV_PD"]
 async fn regional_contract_rejects_mismatched_region_and_protocol() {
-    use crawl4rs_control::ClusterContract;
+    use oxcrawl_control::ClusterContract;
     let pd = std::env::var("OXCRAWL_TEST_TIKV_PD").expect("isolated PD endpoint");
     assert!(pd.starts_with("127.0.0.1:"));
     let tokyo = ClusterContract::new("ap-northeast-1".into(), 256).unwrap();
@@ -1211,12 +1211,12 @@ async fn audit_anchor_claims_fence_publication_and_recover_after_expiry() {
     let pd = std::env::var("OXCRAWL_TEST_TIKV_PD").expect("isolated PD endpoint");
     assert!(pd.starts_with("127.0.0.1:"));
     let store = TikvStore::connect(&pd).await.unwrap();
-    let minute = crawl4rs_control::unix_ms() / 60_000 - 10;
+    let minute = oxcrawl_control::unix_ms() / 60_000 - 10;
     let claim = store.claim_audit_anchor(minute).await.unwrap().unwrap();
     assert!(store.claim_audit_anchor(minute).await.unwrap().is_none());
     let id = "a".repeat(64);
     let key = format!("request-audit-v1/links/{id}.json");
-    let next = crawl4rs_control::AuditCursor {
+    let next = oxcrawl_control::AuditCursor {
         minute: claim.cursor.minute + 1,
         after: String::new(),
     };
@@ -1288,9 +1288,9 @@ async fn publisher_billing_survives_handoff_and_fences_completion() {
     ) {
         return;
     }
-    use crawl4rs_control::with_item_lease;
-    use crawl4rs_core::publisher_billing::*;
-    use crawl4rs_core::request_signing::RequestAuthorization;
+    use oxcrawl_control::with_item_lease;
+    use oxcrawl_core::publisher_billing::*;
+    use oxcrawl_core::request_signing::RequestAuthorization;
     let pd = std::env::var("OXCRAWL_TEST_TIKV_PD").expect("isolated PD endpoint");
     assert!(pd.starts_with("127.0.0.1:"));
     let store = TikvStore::connect(&pd).await.unwrap();
@@ -1409,8 +1409,8 @@ async fn publisher_billing_survives_handoff_and_fences_completion() {
         request_id: "a".repeat(64),
         origin: "https://billing-fixture.example".into(),
         method: "GET".into(),
-        created: crawl4rs_control::unix_ms() / 1000,
-        expires: crawl4rs_control::unix_ms() / 1000 + 60,
+        created: oxcrawl_control::unix_ms() / 1000,
+        expires: oxcrawl_control::unix_ms() / 1000 + 60,
         key_id: "fixture".into(),
         signer: "https://crawler.example/".into(),
         signature_input: "fixture".into(),
@@ -1544,7 +1544,7 @@ async fn publisher_billing_survives_handoff_and_fences_completion() {
 #[tokio::test]
 #[ignore = "requires isolated local TiKV; uses OXCRAWL_TEST_TIKV_PD"]
 async fn regional_wire_budget_shares_burst_cooldown_and_fences_stale_workers() {
-    use crawl4rs_control::with_item_lease;
+    use oxcrawl_control::with_item_lease;
     let pd = std::env::var("OXCRAWL_TEST_TIKV_PD").unwrap();
     assert!(pd.starts_with("127.0.0.1:"));
     let store = TikvStore::connect(&pd).await.unwrap();
@@ -1650,7 +1650,7 @@ async fn regional_wire_budget_shares_burst_cooldown_and_fences_stale_workers() {
 #[tokio::test]
 #[ignore = "requires isolated local TiKV; uses OXCRAWL_TEST_TIKV_PD"]
 async fn atomic_admission_and_publication_survive_replica_replacement() {
-    use crawl4rs_control::{ClusterContract, ControlError, PageUsage, with_item_lease};
+    use oxcrawl_control::{ClusterContract, ControlError, PageUsage, with_item_lease};
     let pd = std::env::var("OXCRAWL_TEST_TIKV_PD").expect("isolated PD endpoint");
     assert!(pd.starts_with("127.0.0.1:"));
     let contract = ClusterContract::new("ap-northeast-1".into(), 256).unwrap();
@@ -1739,7 +1739,7 @@ async fn atomic_admission_and_publication_survive_replica_replacement() {
         header.payload_json
     );
     assert!(second.get(loser).await.unwrap().is_none());
-    use crawl4rs_control::CrawlListingScope;
+    use oxcrawl_control::CrawlListingScope;
     let listed = second
         .list_for_tenant_scoped(&tenant, 1, CrawlListingScope::Policy(Some("a".repeat(64))))
         .await
@@ -1870,11 +1870,11 @@ async fn atomic_admission_and_publication_survive_replica_replacement() {
     };
     assert_eq!(usage_key, expected_key);
     txn.rollback().await.unwrap();
-    use crawl4rs_control::UsageLedger;
+    use oxcrawl_control::UsageLedger;
     second.add(&tenant, 2, 1, 7, 1).await.unwrap();
     assert_eq!(
         second.daily_usage(&tenant, day).await.unwrap(),
-        crawl4rs_control::DailyUsage {
+        oxcrawl_control::DailyUsage {
             pages: 3,
             browser_pages: 1,
             artifact_bytes: 20,
@@ -2000,7 +2000,7 @@ async fn atomic_admission_and_publication_survive_replica_replacement() {
     second.delete_tenant(&tenant).await.unwrap();
     assert_eq!(
         second.daily_usage(&tenant, day).await.unwrap(),
-        crawl4rs_control::DailyUsage::default()
+        oxcrawl_control::DailyUsage::default()
     );
     let mut txn = client.begin_optimistic().await.unwrap();
     txn.delete("c4/config/cluster".to_string()).await.unwrap();
@@ -2010,7 +2010,7 @@ async fn atomic_admission_and_publication_survive_replica_replacement() {
 #[tokio::test]
 #[ignore = "requires isolated local TiKV; uses OXCRAWL_TEST_TIKV_PD"]
 async fn signing_reservations_share_each_workspaces_budget_only() {
-    use crawl4rs_control::{unix_ms, with_item_lease};
+    use oxcrawl_control::{unix_ms, with_item_lease};
 
     let pd = std::env::var("OXCRAWL_TEST_TIKV_PD").expect("isolated PD endpoint");
     assert!(pd.starts_with("127.0.0.1:"));
@@ -2205,7 +2205,7 @@ async fn claim_refresh_requires_a_current_heartbeat() {
     assert_eq!(owned.len(), partitions() as usize);
 
     let key = format!("c4/live/{lane}/{replica}");
-    let expired = crawl4rs_control::unix_ms().saturating_sub(60_000);
+    let expired = oxcrawl_control::unix_ms().saturating_sub(60_000);
     let mut txn = client.begin_optimistic().await.unwrap();
     txn.put(key, expired.to_string().into_bytes())
         .await
@@ -2340,7 +2340,7 @@ async fn a_failed_partition_does_not_hide_work_in_the_next_wave() {
     store.ack_item(&batch.items.remove(0)).await.unwrap();
     assert!(matches!(
         store.pull_claimed(replica, &[blocked.shard], lane, 1).await,
-        Err(crawl4rs_control::ControlError::Message(_))
+        Err(oxcrawl_control::ControlError::Message(_))
     ));
 
     let mut txn = client.begin_optimistic().await.unwrap();
@@ -2356,7 +2356,7 @@ async fn a_failed_partition_does_not_hide_work_in_the_next_wave() {
     store.ack_item(&batch.items.remove(0)).await.unwrap();
     assert_eq!(
         store.partition_pull_metrics(lane).unwrap(),
-        crawl4rs_control::PartitionPullMetrics {
+        oxcrawl_control::PartitionPullMetrics {
             succeeded: 2,
             failed: 2
         },
@@ -2378,7 +2378,7 @@ async fn work_and_handoff_signals_both_advance_a_lane_epoch() {
     let client = tikv_client::TransactionClient::new(vec![pd]).await.unwrap();
     let lane = format!("wake-fixture-{}", uuid::Uuid::new_v4());
     let key = format!("c4/wake/{lane}");
-    let future_epoch = crawl4rs_control::unix_ms() + 60_000;
+    let future_epoch = oxcrawl_control::unix_ms() + 60_000;
     let mut txn = client.begin_optimistic().await.unwrap();
     txn.put(key.clone(), future_epoch.to_string())
         .await
@@ -2399,7 +2399,7 @@ async fn work_and_handoff_signals_both_advance_a_lane_epoch() {
 
 async fn disrupt_tikv_fixture_if_requested(
     pd: &str,
-    contract: &crawl4rs_control::ClusterContract,
+    contract: &oxcrawl_control::ClusterContract,
     replacement: TikvStore,
     lease_key: &str,
 ) -> TikvStore {
@@ -2455,7 +2455,7 @@ async fn disrupt_tikv_fixture_if_requested(
 #[tokio::test]
 #[ignore = "requires disposable loopback TiKV; OXCRAWL_TEST_TIKV_PD"]
 async fn direct_admission_leases_atomically_and_recovers_after_expiry() {
-    use crawl4rs_control::{ClusterContract, ControlError, PageUsage, with_item_lease};
+    use oxcrawl_control::{ClusterContract, ControlError, PageUsage, with_item_lease};
 
     if !run_with_rate(
         "direct_admission_leases_atomically_and_recovers_after_expiry",

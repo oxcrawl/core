@@ -230,7 +230,7 @@ fn fixture_tls_key() -> Option<rcgen::KeyPair> {
     if let Ok(pem) = std::env::var(KEY) {
         return Some(rcgen::KeyPair::from_pem(&pem).unwrap());
     }
-    let browser_binary = crawl4rs_fetch_browser::find_browser().expect("Chromium on PATH");
+    let browser_binary = oxcrawl_fetch_browser::find_browser().expect("Chromium on PATH");
     let tls_key = rcgen::KeyPair::generate().unwrap();
     let wrapper_dir = tempfile::tempdir().unwrap();
     let wrapper = wrapper_dir.path().join("chromium");

@@ -1,6 +1,6 @@
 use crate::filter::{Block, bm25, prune, split_blocks, word_count};
 use crate::token::Tok;
-use crawl4rs_core::{
+use oxcrawl_core::{
     ContentFilterKind, CrawlerRunConfig, FetchedPage, Link, LinkSet, MarkdownBody, MarkdownSource,
     MediaItem, MediaSet, PageProcessor, ProcessedPage, TableData,
 };
@@ -13,13 +13,13 @@ pub struct HtmlProcessor;
 impl PageProcessor for HtmlProcessor {
     fn process(&self, page: &FetchedPage, cfg: &CrawlerRunConfig) -> ProcessedPage {
         let input = String::from_utf8_lossy(&page.body);
-        let native_markdown = crawl4rs_core::is_markdown_input(
+        let native_markdown = oxcrawl_core::is_markdown_input(
             page.header("content-type").unwrap_or(""),
             &page.final_url,
             &input,
         );
         let json_input =
-            crawl4rs_core::json_media_format(page.header("content-type").unwrap_or(""));
+            oxcrawl_core::json_media_format(page.header("content-type").unwrap_or(""));
         let plain_input = json_input.is_some()
             || (!native_markdown
                 && page
@@ -29,7 +29,7 @@ impl PageProcessor for HtmlProcessor {
                     .next()
                     .is_some_and(|v| v.trim().eq_ignore_ascii_case("text/plain")));
         let body = if native_markdown {
-            crawl4rs_core::markdown_html(&input)
+            oxcrawl_core::markdown_html(&input)
         } else if plain_input {
             format!("<pre>{}</pre>", escape_text(&input))
         } else {
@@ -129,7 +129,7 @@ impl PageProcessor for HtmlProcessor {
             render_markdown(markdown_tokens, cfg, &base, &mut warnings)
         };
         if target_tokens.is_some() && markdown_raw.trim().is_empty() {
-            warnings.push(crawl4rs_core::ContentQuality::TARGET_ELEMENTS_EMPTY.into());
+            warnings.push(oxcrawl_core::ContentQuality::TARGET_ELEMENTS_EMPTY.into());
         }
         let filtered_on = !matches!(cfg.content_filter, ContentFilterKind::None);
         let (fit_html, fit_md) = if !filtered_on {
@@ -138,7 +138,7 @@ impl PageProcessor for HtmlProcessor {
                 None => cleaned_html.clone(),
             };
             if fit_html.len() > 300_000 {
-                warnings.push(crawl4rs_core::ContentQuality::FIT_HTML_TRUNCATED.into());
+                warnings.push(oxcrawl_core::ContentQuality::FIT_HTML_TRUNCATED.into());
             }
             truncate_utf8(&mut fit_html, 300_000);
             (fit_html, markdown_raw.clone())
@@ -159,7 +159,7 @@ impl PageProcessor for HtmlProcessor {
                     || cfg
                         .bm25_query
                         .as_deref()
-                        .is_none_or(|q| crawl4rs_core::search_terms(q).is_empty()))
+                        .is_none_or(|q| oxcrawl_core::search_terms(q).is_empty()))
                 && markdown_tokens
                     .iter()
                     .any(|t| matches!(t, Tok::Text(v) if !v.trim().is_empty()))
@@ -170,7 +170,7 @@ impl PageProcessor for HtmlProcessor {
             let fit_toks = flatten_blocks(&fit_blocks);
             let mut fit_html = serialize(&fit_toks, cfg.keep_data_attributes);
             if fit_html.len() > 300_000 {
-                warnings.push(crawl4rs_core::ContentQuality::FIT_HTML_TRUNCATED.into());
+                warnings.push(oxcrawl_core::ContentQuality::FIT_HTML_TRUNCATED.into());
             }
             truncate_utf8(&mut fit_html, 300_000);
             (
@@ -226,7 +226,7 @@ impl PageProcessor for HtmlProcessor {
             && !matches!(cfg.markdown_source, MarkdownSource::Fit)
         {
             if cfg.only_text && native_markdown {
-                crawl4rs_core::markdown_text(&input)
+                oxcrawl_core::markdown_text(&input)
             } else {
                 input.to_string()
             }
@@ -269,7 +269,7 @@ fn render_markdown(
 
 fn apply_only_text(md: String, cfg: &CrawlerRunConfig) -> String {
     if cfg.only_text {
-        crawl4rs_core::markdown_text(&md)
+        oxcrawl_core::markdown_text(&md)
     } else {
         md
     }
@@ -370,7 +370,7 @@ fn scope_html(
             Ok(selector) => {
                 let matches: Vec<_> = doc.select(&selector).collect();
                 if matches.is_empty() {
-                    warnings.push(crawl4rs_core::ContentQuality::CSS_SELECTOR_NO_MATCH.into());
+                    warnings.push(oxcrawl_core::ContentQuality::CSS_SELECTOR_NO_MATCH.into());
                 } else {
                     let roots: HashSet<_> = matches.iter().map(|node| node.id()).collect();
                     let mut ancestors = HashSet::new();
@@ -1244,7 +1244,7 @@ fn markdown_target_tokens<'a>(
         warnings.push("invalid_target_element_selector".into());
     }
     if roots.is_empty() {
-        warnings.push(crawl4rs_core::ContentQuality::TARGET_ELEMENTS_NO_MATCH.into());
+        warnings.push(oxcrawl_core::ContentQuality::TARGET_ELEMENTS_NO_MATCH.into());
         return None;
     }
 
@@ -2136,7 +2136,7 @@ mod tests {
 
     #[test]
     fn html_process_bench() {
-        if std::env::var_os("CRAWL4RS_HTML_BENCH").is_none() {
+        if std::env::var_os("OXCRAWL_HTML_BENCH").is_none() {
             return;
         }
         let mut html = String::from("<html><body>");

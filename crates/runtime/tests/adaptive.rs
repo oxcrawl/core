@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use crawl4rs::{
+use oxcrawl::{
     AdaptiveConfig, CrawlError, Crawler, CrawlerRunConfig, DeepCrawlConfig, FetchMode,
     FetchRequest, FetchedPage, Fetcher, Link, LinkSet, MarkdownBody, PageProcessor, ProcessedPage,
 };

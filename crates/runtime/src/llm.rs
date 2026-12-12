@@ -1,7 +1,7 @@
 //! OpenAI-compatible chat client. Ollama and most gateways speak the same JSON.
 
 use async_trait::async_trait;
-use crawl4rs_core::{CrawlError, FetchRequest, Fetcher, LlmClient};
+use oxcrawl_core::{CrawlError, FetchRequest, Fetcher, LlmClient};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::Duration;
@@ -34,7 +34,7 @@ impl std::fmt::Debug for LlmSettings {
 
 impl LlmSettings {
     pub fn from_env() -> Option<Self> {
-        let provider = std::env::var("CRAWL4RS_LLM_PROVIDER")
+        let provider = std::env::var("OXCRAWL_LLM_PROVIDER")
             .or_else(|_| std::env::var("CRAWL4AI_LLM_PROVIDER"))
             .unwrap_or_else(|_| {
                 if std::env::var_os("OPENAI_API_KEY").is_some() {
@@ -51,11 +51,11 @@ impl LlmSettings {
             None => ("openai".to_string(), provider.clone()),
         };
         let base_url =
-            std::env::var("CRAWL4RS_LLM_BASE_URL").unwrap_or_else(|_| match kind.as_str() {
+            std::env::var("OXCRAWL_LLM_BASE_URL").unwrap_or_else(|_| match kind.as_str() {
                 "ollama" => "http://127.0.0.1:11434/v1".into(),
                 _ => "https://api.openai.com/v1".into(),
             });
-        let token = std::env::var("CRAWL4RS_LLM_API_TOKEN")
+        let token = std::env::var("OXCRAWL_LLM_API_TOKEN")
             .or_else(|_| std::env::var("OPENAI_API_KEY"))
             .unwrap_or_default();
         Some(Self {
@@ -67,7 +67,7 @@ impl LlmSettings {
             attempts: 3,
             base_delay: Duration::from_secs(2),
             factor: 2.0,
-            request_timeout: std::env::var("CRAWL4RS_LLM_TIMEOUT_SECS")
+            request_timeout: std::env::var("OXCRAWL_LLM_TIMEOUT_SECS")
                 .ok()
                 .and_then(|value| value.parse::<u64>().ok())
                 .filter(|secs| *secs > 0)
@@ -106,7 +106,7 @@ impl LlmClient for OpenAiLlm {
         let mut last = CrawlError::Other("llm request failed".into());
         for attempt in 0..attempts {
             let outcome =
-                crawl4rs_async::timeout(self.settings.request_timeout, self.once(&url, &payload))
+                oxcrawl_async::timeout(self.settings.request_timeout, self.once(&url, &payload))
                     .await
                     .unwrap_or_else(|_| {
                         Err(CrawlError::Other(format!(
@@ -119,7 +119,7 @@ impl LlmClient for OpenAiLlm {
                 Err(err) => {
                     last = err;
                     if attempt + 1 < attempts {
-                        crawl4rs_async::sleep(delay).await;
+                        oxcrawl_async::sleep(delay).await;
                         delay = delay.mul_f32(self.settings.factor.max(1.0));
                     }
                 }
@@ -132,7 +132,7 @@ impl LlmClient for OpenAiLlm {
 impl OpenAiLlm {
     async fn once(&self, url: &str, payload: &Value) -> Result<String, CrawlError> {
         let payload = payload.clone();
-        let body = crawl4rs_core::run_cpu(move || serde_json::to_vec(&payload))
+        let body = oxcrawl_core::run_cpu(move || serde_json::to_vec(&payload))
             .await
             .map_err(|err| CrawlError::Other(err.to_string()))?;
         let mut headers = vec![("content-type".into(), "application/json".into())];
@@ -161,7 +161,7 @@ impl OpenAiLlm {
             return Err(CrawlError::Other("llm response exceeds limit".into()));
         }
         let bytes = response.body;
-        let value: Value = crawl4rs_core::run_cpu(move || serde_json::from_slice(&bytes))
+        let value: Value = oxcrawl_core::run_cpu(move || serde_json::from_slice(&bytes))
             .await
             .map_err(|err| CrawlError::Other(err.to_string()))?;
         value["choices"][0]["message"]["content"]
@@ -174,7 +174,7 @@ impl OpenAiLlm {
 pub fn llm_from_env(transport: Arc<dyn Fetcher>) -> ArcDyn {
     match LlmSettings::from_env() {
         Some(settings) => std::sync::Arc::new(OpenAiLlm::new(settings, transport)),
-        None => std::sync::Arc::new(crawl4rs_core::DisabledLlm),
+        None => std::sync::Arc::new(oxcrawl_core::DisabledLlm),
     }
 }
 
@@ -217,7 +217,7 @@ mod tests {
             async fn fetch(
                 &self,
                 request: FetchRequest,
-            ) -> Result<crawl4rs_core::FetchedPage, CrawlError> {
+            ) -> Result<oxcrawl_core::FetchedPage, CrawlError> {
                 assert_eq!(request.timeout, REQUEST_TIMEOUT);
                 self.0.store(true, Ordering::Relaxed);
                 std::future::pending().await
@@ -239,7 +239,7 @@ mod tests {
             },
             transport.clone(),
         );
-        let error = crawl4rs_async::timeout(Duration::from_secs(5), llm.complete("hello"))
+        let error = oxcrawl_async::timeout(Duration::from_secs(5), llm.complete("hello"))
             .await
             .expect("the client must enforce its own request timeout")
             .unwrap_err();

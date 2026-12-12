@@ -1,7 +1,7 @@
 //! Local measurement adapter. All publisher traffic uses the production crawler.
 use async_trait::async_trait;
-use crawl4rs::*;
-use crawl4rs_schedule::RobotsCache;
+use oxcrawl::*;
+use oxcrawl_schedule::RobotsCache;
 use serde_json::{Value, json};
 use std::{
     io::{self, Write},
@@ -19,8 +19,8 @@ impl Coordinator {
     async fn call(&self, op: &str, key: &str, ms: u64) -> Result<u64, CrawlError> {
         let path = self.0.clone();
         let payload = format!("{}\n", json!([op, key, ms]));
-        crawl4rs_async::island::initialize();
-        crawl4rs_async::island::spawn(async move {
+        oxcrawl_async::island::initialize();
+        oxcrawl_async::island::spawn(async move {
             let mut sock = UnixStream::connect(&path).await?;
             sock.write_all(payload.as_bytes()).await?;
             let mut line = String::new();
@@ -65,7 +65,7 @@ impl OriginLimiter for Coordinator {
             if wait == 0 {
                 return Ok(());
             }
-            crawl4rs_async::sleep(Duration::from_millis(wait)).await;
+            oxcrawl_async::sleep(Duration::from_millis(wait)).await;
         }
     }
 }
@@ -137,7 +137,7 @@ impl PageProcessor for MeasuredProcessor {
 
 #[compio::main]
 async fn main() {
-    crawl4rs_async::orchestrator::bind();
+    oxcrawl_async::orchestrator::bind();
     let coordinator = Arc::new(Coordinator(
         std::env::args().nth(1).expect("coordinator socket"),
     ));
@@ -172,7 +172,7 @@ async fn main() {
     });
 
     let admission = Arc::new(Semaphore::new(16));
-    let (job_tx, mut job_rx) = crawl4rs_async::sync::mpsc::unbounded_channel::<Value>();
+    let (job_tx, mut job_rx) = oxcrawl_async::sync::mpsc::unbounded_channel::<Value>();
     // Keep blocking stdin off the orchestration thread so in-flight crawls keep polling.
     std::thread::Builder::new()
         .name("live-worker-stdin".into())
@@ -190,7 +190,7 @@ async fn main() {
     while let Some(job) = job_rx.recv().await {
         let mut pipeline = pipeline.clone();
         let permit = admission.clone().acquire_owned().await.unwrap();
-        crawl4rs_async::spawn_detached(async move {
+        oxcrawl_async::spawn_detached(async move {
             let _permit = permit;
             let start = Instant::now();
             let mode = if job["mode"] == "auto" {

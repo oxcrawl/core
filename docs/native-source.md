@@ -17,7 +17,7 @@ same runtime ABI. With the build tools available, Cargo uses the included
 ```sh
 tar -xzf core-source.tar.gz
 cd core-source
-cargo build --frozen --release -p crawl4rs-cli
+cargo build --frozen --release -p oxcrawl-cli
 target/release/oxcrawl-worker --help
 ```
 

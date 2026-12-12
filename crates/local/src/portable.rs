@@ -1,14 +1,14 @@
 //! Portable fetch for macOS and Windows.
 //!
 //! HTTP GET goes through the ureq client. Socket and DNS work stay inside that
-//! library. HTML becomes Markdown through `crawl4rs-html`. This path does not
+//! library. HTML becomes Markdown through `oxcrawl-html`. This path does not
 //! fetch robots.txt. It is not the Linux io_uring engine.
 
 use std::io::ErrorKind;
 use std::time::{Duration, Instant};
 
-use crawl4rs_core::{CrawlerRunConfig, FetchedPage, MAX_BODY_BYTES, PageProcessor};
-use crawl4rs_html::HtmlProcessor;
+use oxcrawl_core::{CrawlerRunConfig, FetchedPage, MAX_BODY_BYTES, PageProcessor};
+use oxcrawl_html::HtmlProcessor;
 use url::Url;
 
 use crate::{LocalFetchMode, LocalPage, PageQuery};
@@ -48,7 +48,7 @@ pub(crate) fn fetch(query: &PageQuery) -> LocalPage {
         }
     };
     let deadline = Instant::now() + Duration::from_millis(query.page_timeout_ms);
-    let ua = crawl4rs_core::default_user_agent();
+    let ua = oxcrawl_core::default_user_agent();
     let response = match get(&page_url, &ua, deadline, MAX_BODY_BYTES) {
         Ok(response) => response,
         Err(GetError::TooLarge) => {
@@ -85,6 +85,53 @@ pub(crate) fn fetch(query: &PageQuery) -> LocalPage {
             format!("HTTP {}", response.status)
         },
     }
+}
+
+/// Fetches pages on a bounded set of threads. ureq is synchronous, so each
+/// worker blocks in that client instead of the io_uring engine.
+pub(crate) fn fetch_many(queries: &[PageQuery]) -> Vec<LocalPage> {
+    if queries.is_empty() {
+        return vec![LocalPage::failed(
+            "",
+            "invalid_options",
+            "validation",
+            "urls must not be empty",
+        )];
+    }
+    let workers = queries.len().min(crate::LOCAL_IN_FLIGHT).max(1);
+    std::thread::scope(|scope| {
+        let queue = std::sync::Arc::new(std::sync::Mutex::new(queries.iter().enumerate()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        for _ in 0..workers.min(queries.len()) {
+            let tx = tx.clone();
+            let queue = std::sync::Arc::clone(&queue);
+            scope.spawn(move || {
+                loop {
+                    let next = queue.lock().expect("portable fetch queue").next();
+                    let Some((index, query)) = next else {
+                        break;
+                    };
+                    let page = fetch(query);
+                    if tx.send((index, page)).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(tx);
+        let mut slots = vec![None; queries.len()];
+        for (index, page) in rx {
+            slots[index] = Some(page);
+        }
+        slots
+            .into_iter()
+            .map(|page| {
+                page.unwrap_or_else(|| {
+                    LocalPage::failed("", "fetch_failed", "acquisition", "no page")
+                })
+            })
+            .collect()
+    })
 }
 
 fn get(url: &Url, ua: &str, deadline: Instant, limit: usize) -> Result<Got, GetError> {
@@ -233,5 +280,82 @@ mod tests {
         });
         assert!(blocked_path.success, "{blocked_path:?}");
         assert!(blocked_path.markdown.contains("Integration"));
+    }
+
+    #[test]
+    fn portable_batch_overlaps_two_requests() {
+        use std::sync::{Condvar, Mutex};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let state = std::sync::Arc::new((Mutex::new(0usize), Condvar::new()));
+        std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let state = std::sync::Arc::clone(&state);
+                std::thread::spawn(move || {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut request = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while request.len() < 8192 {
+                        if std::io::Read::read(&mut stream, &mut byte).ok() != Some(1) {
+                            break;
+                        }
+                        request.push(byte[0]);
+                        if request.ends_with(b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    {
+                        let (lock, cvar) = &*state;
+                        let mut arrived = lock.lock().expect("arrival lock");
+                        *arrived += 1;
+                        if *arrived >= 2 {
+                            cvar.notify_all();
+                        } else {
+                            let (guard, _) = cvar
+                                .wait_timeout(arrived, Duration::from_secs(3))
+                                .expect("arrival wait");
+                            drop(guard);
+                        }
+                    }
+                    let body = b"<html><body><h1>Local page</h1><p>Integration</p></body></html>"
+                        .as_slice();
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = std::io::Write::write_all(&mut stream, header.as_bytes());
+                    let _ = std::io::Write::write_all(&mut stream, body);
+                });
+            }
+        });
+        let started = Instant::now();
+        let pages = fetch_many(&[
+            PageQuery {
+                url: format!("http://127.0.0.1:{port}/one"),
+                fetch_mode: LocalFetchMode::Http,
+                page_timeout_ms: 5_000,
+            },
+            PageQuery {
+                url: format!("http://127.0.0.1:{port}/two"),
+                fetch_mode: LocalFetchMode::Http,
+                page_timeout_ms: 5_000,
+            },
+        ]);
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "elapsed {:?}",
+            started.elapsed()
+        );
+        assert_eq!(pages.len(), 2);
+        assert!(pages.iter().all(|page| page.success), "{pages:?}");
+        assert!(
+            pages
+                .iter()
+                .all(|page| page.markdown.contains("Integration"))
+        );
     }
 }

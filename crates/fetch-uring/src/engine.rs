@@ -10,10 +10,10 @@ use crate::http1::{HEAD_LIMIT, Http1, build_request};
 use crate::ktls::probe as ktls_probe;
 use async_trait::async_trait;
 use base64::Engine;
-use crawl4rs_async::sync::mpsc::{self, Receiver, Sender};
-use crawl4rs_async::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
-use crawl4rs_core::{CrawlError, FailureCode, FetchRequest, FetchedPage, Fetcher};
-use crawl4rs_simd::xxh3;
+use oxcrawl_async::sync::mpsc::{self, Receiver, Sender};
+use oxcrawl_async::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
+use oxcrawl_core::{CrawlError, FailureCode, FetchRequest, FetchedPage, Fetcher};
+use oxcrawl_simd::xxh3;
 use io_uring::{IoUring, cqueue, opcode, squeue, types};
 use rustls::ClientConfig;
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
@@ -43,7 +43,7 @@ const IDLE_TTL: std::time::Duration = std::time::Duration::from_secs(45);
 fn host_cap() -> u32 {
     static CAP: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *CAP.get_or_init(|| {
-        std::env::var("CRAWL4RS_HOST_CAP")
+        std::env::var("OXCRAWL_HOST_CAP")
             .ok()
             .and_then(|value| value.parse().ok())
             .unwrap_or(32)
@@ -54,7 +54,7 @@ fn host_cap() -> u32 {
 fn streams_per_conn() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| {
-        std::env::var("CRAWL4RS_STREAMS")
+        std::env::var("OXCRAWL_STREAMS")
             .ok()
             .and_then(|value| value.parse().ok())
             .unwrap_or(1)
@@ -181,7 +181,7 @@ type SignedHeaders = Vec<(String, String)>;
 
 struct Job {
     pending_signature: Option<oneshot::Receiver<SignedHeaders>>,
-    body_prefix: Option<mpsc::Sender<crawl4rs_core::BodyPrefix>>,
+    body_prefix: Option<mpsc::Sender<oxcrawl_core::BodyPrefix>>,
     identity_body_limit: Option<usize>,
     allow_large_pdf: bool,
     url: Url,
@@ -190,7 +190,7 @@ struct Job {
     headers: Vec<(String, String)>,
     method: String,
     body: Vec<u8>,
-    proxy: Option<crawl4rs_core::ProxyConfig>,
+    proxy: Option<oxcrawl_core::ProxyConfig>,
     /// Resolved on the Tokio side so the shard thread never calls getaddrinfo.
     proxy_addr: Option<SocketAddr>,
     prefetch: bool,
@@ -203,7 +203,7 @@ struct Job {
 }
 
 struct H2Live {
-    body_prefix: Option<mpsc::Sender<crawl4rs_core::BodyPrefix>>,
+    body_prefix: Option<mpsc::Sender<oxcrawl_core::BodyPrefix>>,
     id: u32,
     url: Url,
     deadline: Instant,
@@ -236,15 +236,15 @@ impl RingPage {
                     && !value.trim().eq_ignore_ascii_case("identity")
             })
         {
-            page = crawl4rs_async::timeout_at(
+            page = oxcrawl_async::timeout_at(
                 deadline,
-                crawl4rs_core::run_cpu(move || {
-                    let limit = crawl4rs_core::MAX_BODY_BYTES;
+                oxcrawl_core::run_cpu(move || {
+                    let limit = oxcrawl_core::MAX_BODY_BYTES;
                     let encodings = page.headers.iter().filter_map(|(name, value)| {
                         name.eq_ignore_ascii_case("content-encoding")
                             .then_some(value.as_str())
                     });
-                    match crawl4rs_html::decode_content_encodings(encodings, &page.body, limit + 1)
+                    match oxcrawl_html::decode_content_encodings(encodings, &page.body, limit + 1)
                     {
                         Ok(mut body) => {
                             page.truncated |= body.len() > limit;
@@ -252,7 +252,7 @@ impl RingPage {
                             page.body = body;
                         }
                         Err(error) if !page.truncated && (200..300).contains(&page.status) => {
-                            let corrupt = matches!(error, crawl4rs_html::DecodeError::Invalid(_));
+                            let corrupt = matches!(error, oxcrawl_html::DecodeError::Invalid(_));
                             let message = if corrupt {
                                 "HTTP response content decoding failed".into()
                             } else {
@@ -294,7 +294,7 @@ struct Conn {
     pending_signature: Option<oneshot::Receiver<SignedHeaders>>,
     // The peer may send HTTP/2 SETTINGS immediately after its TLS handshake.
     pre_signature_plain: Vec<u8>,
-    body_prefix: Option<mpsc::Sender<crawl4rs_core::BodyPrefix>>,
+    body_prefix: Option<mpsc::Sender<oxcrawl_core::BodyPrefix>>,
     identity_body_limit: Option<usize>,
     generation: u16,
     fd: RawFd,
@@ -497,7 +497,7 @@ impl DnsCache {
     ) -> Result<Vec<SocketAddr>, CrawlError> {
         if let Ok(ip) = host.parse::<std::net::IpAddr>() {
             let addr = SocketAddr::new(ip, port);
-            if !crawl4rs_core::socket_is_public(addr) {
+            if !oxcrawl_core::socket_is_public(addr) {
                 return Err(CrawlError::fetch(format!("blocked address {ip}"))
                     .diagnosed(FailureCode::PolicyDenied));
             }
@@ -575,7 +575,7 @@ impl UringEngine {
             let shard_wake = wake.clone();
             let tls = tls.clone();
             let join = std::thread::Builder::new()
-                .name(format!("crawl4rs-uring-{id}"))
+                .name(format!("oxcrawl-uring-{id}"))
                 .spawn(move || shard_main(id, rx, shard_wake, sqpoll, tls, ready_tx))?;
             // The ring must be created by its SINGLE_ISSUER thread. Wait for an
             // explicit capability acknowledgement, never report a dead shard ready.
@@ -729,7 +729,7 @@ impl Drop for UringEngine {
 #[async_trait]
 impl Fetcher for UringEngine {
     async fn fetch(&self, req: FetchRequest) -> Result<FetchedPage, CrawlError> {
-        if req.body.len() > crawl4rs_core::MAX_BODY_BYTES
+        if req.body.len() > oxcrawl_core::MAX_BODY_BYTES
             || req.url.len() > 8192
             || req.user_agent.len() > 8192
             || req.method.len() > 32
@@ -758,7 +758,7 @@ impl Fetcher for UringEngine {
             ));
         }
         let deadline = Instant::now() + req.timeout;
-        crawl4rs_async::timeout_at(deadline, self.fetch_inner(req, deadline))
+        oxcrawl_async::timeout_at(deadline, self.fetch_inner(req, deadline))
             .await
             .map_err(|_| {
                 CrawlError::Transient("uring fetch timed out (deadline exceeded)".into())
@@ -784,7 +784,7 @@ impl UringEngine {
                 .host_str()
                 .ok_or_else(|| CrawlError::InvalidUrl(current.clone()))?;
             let port = url.port_or_known_default().unwrap_or(80);
-            let dns = crawl4rs_core::latency::Phase::start("http_dns_lookup");
+            let dns = oxcrawl_core::latency::Phase::start("http_dns_lookup");
             let addrs = if req.public_only {
                 self.dns.resolve_public(host, port).await
             } else {
@@ -800,14 +800,14 @@ impl UringEngine {
                 return Ok(page);
             }
             if let Some(next) =
-                crawl4rs_core::redirect_location(page.status, &page.headers, &current)
+                oxcrawl_core::redirect_location(page.status, &page.headers, &current)
             {
                 if req.public_only {
-                    crawl4rs_core::screen_public_url(&next)
+                    oxcrawl_core::screen_public_url(&next)
                         .await
                         .map_err(CrawlError::fetch)?;
                 }
-                let cookies = crawl4rs_core::response_set_cookies(&page.headers);
+                let cookies = oxcrawl_core::response_set_cookies(&page.headers);
                 req.carry_same_host_cookies(&current, &next, &cookies);
                 current = next;
                 continue;
@@ -820,7 +820,7 @@ impl UringEngine {
 
 // A 503 from the regional signer arrives before any bytes can go to the target.
 async fn prepare_http_signature(
-    context: &crawl4rs_core::request_signing::SigningContext,
+    context: &oxcrawl_core::request_signing::SigningContext,
     request: &FetchRequest,
     url: &Url,
     deadline: Instant,
@@ -829,13 +829,13 @@ async fn prepare_http_signature(
     let mut retry = false;
     loop {
         request.approval_remaining()?;
-        match crawl4rs_async::timeout_at(deadline, context.prepare(request.clone())).await {
+        match oxcrawl_async::timeout_at(deadline, context.prepare(request.clone())).await {
             Ok(Err(CrawlError::SignerUnavailable)) if !retry => {
                 let next = Instant::now() + RETRY_DELAY;
                 if next >= deadline {
                     return Err(CrawlError::SignerUnavailable);
                 }
-                crawl4rs_async::sleep_until(next).await;
+                oxcrawl_async::sleep_until(next).await;
                 // Recheck publisher pacing after waiting for the signer.
                 request.approval_remaining()?;
                 acquire_http_origin(request, url, deadline).await?;
@@ -852,7 +852,7 @@ async fn prepare_http_signature(
             Err(_) => {
                 return Err(
                     CrawlError::Signing("regional signer deadline exceeded".into())
-                        .diagnosed(crawl4rs_core::FailureCode::SignerUnavailable),
+                        .diagnosed(oxcrawl_core::FailureCode::SignerUnavailable),
                 );
             }
         }
@@ -891,7 +891,7 @@ impl UringEngine {
             .map(|remaining| Instant::now() + remaining);
         let deadline =
             approval_deadline.map_or(request_deadline, |until| until.min(request_deadline));
-        let budget = crawl4rs_core::latency::Phase::start("http_origin_budget_wait");
+        let budget = oxcrawl_core::latency::Phase::start("http_origin_budget_wait");
         let admission = acquire_http_origin(req, &url, deadline).await;
         budget.complete(admission.is_ok());
         admission.map_err(|error| {
@@ -909,7 +909,7 @@ impl UringEngine {
         // otherwise a full set of signed requests would deadlock its own signer RPCs.
         let _signing_permit = if req.signing.is_some() {
             Some(
-                crawl4rs_async::timeout_at(
+                oxcrawl_async::timeout_at(
                     deadline,
                     self.signing_admission.clone().acquire_owned(),
                 )
@@ -937,7 +937,7 @@ impl UringEngine {
         // Sign a fresh copy per round trip; redirect state never carries old signature headers.
         let prepared;
         let req = if !parallel && let Some(context) = &req.signing {
-            let signing = crawl4rs_core::latency::Phase::start("http_signing");
+            let signing = oxcrawl_core::latency::Phase::start("http_signing");
             let result = prepare_http_signature(context, req, &url, deadline).await;
             signing.complete(result.is_ok());
             prepared = result?;
@@ -947,7 +947,7 @@ impl UringEngine {
         };
         let permit = match handshake_permit {
             Some(permit) => permit,
-            None => crawl4rs_async::timeout_at(deadline, self.admission.clone().acquire_owned())
+            None => oxcrawl_async::timeout_at(deadline, self.admission.clone().acquire_owned())
                 .await
                 .map_err(|_| CrawlError::fetch("uring admission timed out"))?
                 .map_err(|_| CrawlError::fetch("uring engine shutting down"))?,
@@ -1013,7 +1013,7 @@ impl UringEngine {
             tracing::warn!(%error, shard = idx, "io_uring shard notification failed");
         }
         if let (Some(publish), Some(context)) = (publish_signature, &req.signing) {
-            let signing = crawl4rs_core::latency::Phase::start("http_signing");
+            let signing = oxcrawl_core::latency::Phase::start("http_signing");
             let result = prepare_http_signature(context, req, &url, deadline).await;
             signing.complete(result.is_ok());
             let signed = result?;
@@ -1040,7 +1040,7 @@ impl UringEngine {
 
     async fn resolve_proxy(
         &self,
-        proxy: &crawl4rs_core::ProxyConfig,
+        proxy: &oxcrawl_core::ProxyConfig,
     ) -> Result<SocketAddr, CrawlError> {
         let url = if proxy.server.contains("://") {
             Url::parse(&proxy.server).map_err(|err| CrawlError::InvalidUrl(err.to_string()))?
@@ -1135,7 +1135,7 @@ fn shard_main(
         zc_send = shard.zc_send,
         host_cap = host_cap(),
         streams = streams_per_conn(),
-        ktls = std::env::var("CRAWL4RS_KTLS").ok().as_deref() == Some("1"),
+        ktls = std::env::var("OXCRAWL_KTLS").ok().as_deref() == Some("1"),
         "uring shard ready"
     );
     arm_wake(&mut shard);
@@ -2137,7 +2137,7 @@ fn handle_cqe(shard: &mut Shard, ud: u64, result: i32, flags: u32) {
     }
 }
 
-fn proxy_authorization(proxy: Option<&crawl4rs_core::ProxyConfig>) -> String {
+fn proxy_authorization(proxy: Option<&oxcrawl_core::ProxyConfig>) -> String {
     let Some(proxy) = proxy else {
         return String::new();
     };
@@ -2216,7 +2216,7 @@ fn after_tcp(shard: &mut Shard, slot: u32) {
         match rustls::pki_types::ServerName::try_from(host) {
             Ok(name) => match rustls::ClientConnection::new(config, name) {
                 Ok(mut tls) => {
-                    tls.set_buffer_limit(Some(crawl4rs_core::MAX_BODY_BYTES + 128 * 1024));
+                    tls.set_buffer_limit(Some(oxcrawl_core::MAX_BODY_BYTES + 128 * 1024));
                     conn.tls = Some(tls);
                     conn.phase = Phase::Tls;
                     if let Some(timing) =
@@ -2251,7 +2251,7 @@ fn after_tcp(shard: &mut Shard, slot: u32) {
 /// already carries `streams_per_conn` requests is left alone so the next
 /// request dials, or reuses another warm socket. The default is one stream:
 /// five concurrent page fetches open five sockets instead of queueing on
-/// one window. Set `CRAWL4RS_STREAMS` above 1 to multiplex.
+/// one window. Set `OXCRAWL_STREAMS` above 1 to multiplex.
 fn conn_load(conn: &Conn) -> usize {
     usize::from(conn.reply.is_some()) + conn.h2_live.len() + conn.h2_queue.len()
 }
@@ -2341,11 +2341,11 @@ fn open_h2_stream(
     ua: String,
     extra: Vec<(String, String)>,
     reply: Option<(Reply, Instant)>,
-    body_prefix: Option<mpsc::Sender<crawl4rs_core::BodyPrefix>>,
+    body_prefix: Option<mpsc::Sender<oxcrawl_core::BodyPrefix>>,
     identity_body_limit: Option<usize>,
     allow_large_pdf: bool,
 ) -> Result<(), String> {
-    crawl4rs_core::request_signing::check_send_window(&extra).map_err(|e| e.to_string())?;
+    oxcrawl_core::request_signing::check_send_window(&extra).map_err(|e| e.to_string())?;
     let h2 = conn.h2.get_or_insert_with(H2Machine::new);
     let bytes = h2.request_bytes(&url, &ua, &extra, identity_body_limit);
     if let Some(err) = h2.fatal() {
@@ -2516,7 +2516,7 @@ fn begin_request(conn: &mut Conn) -> Result<(), String> {
             }
         }
     }
-    crawl4rs_core::request_signing::check_send_window(&conn.extra).map_err(|e| e.to_string())?;
+    oxcrawl_core::request_signing::check_send_window(&conn.extra).map_err(|e| e.to_string())?;
     let alpn_h2 = conn.tls.as_ref().and_then(|t| t.alpn_protocol()) == Some(b"h2");
     let has_body = !conn.body.is_empty()
         || !(conn.method.eq_ignore_ascii_case("GET")
@@ -2551,7 +2551,7 @@ fn queue_app(conn: &mut Conn, bytes: &[u8]) -> Result<(), String> {
         return Ok(());
     }
     if bytes.len() + conn.out_buf.len() + conn.pending_app.len()
-        > crawl4rs_core::MAX_BODY_BYTES + 128 * 1024
+        > oxcrawl_core::MAX_BODY_BYTES + 128 * 1024
     {
         return Err("connection output buffer limit exceeded".into());
     }
@@ -2855,7 +2855,7 @@ fn on_recv(shard: &mut Shard, slot: u32, n: usize, flags: u32) {
         let conn = shard.conns[slot as usize].as_mut().unwrap();
         let take = bytes.len().min(HEAD_LIMIT - conn.proxy_buf.len());
         conn.proxy_buf.extend_from_slice(&bytes[..take]);
-        let ready = crawl4rs_simd::parse_response_head(&conn.proxy_buf);
+        let ready = oxcrawl_simd::parse_response_head(&conn.proxy_buf);
         if let Some(parsed) = ready {
             if parsed.status != 200 {
                 fail(
@@ -2972,7 +2972,7 @@ fn on_recv(shard: &mut Shard, slot: u32, n: usize, flags: u32) {
 
 /// Returns true when the connection was failed and the caller must stop.
 fn maybe_ktls(shard: &mut Shard, slot: u32) -> bool {
-    if std::env::var("CRAWL4RS_KTLS").ok().as_deref() != Some("1") || !ktls_probe() {
+    if std::env::var("OXCRAWL_KTLS").ok().as_deref() != Some("1") || !ktls_probe() {
         return false;
     }
     let Some(conn) = shard.conns[slot as usize].as_mut() else {
@@ -3092,7 +3092,7 @@ fn accept_plain(shard: &mut Shard, slot: u32, plain: &[u8]) {
             k.eq_ignore_ascii_case("content-type") && v.to_ascii_lowercase().contains("text/html")
         })
     {
-        let _ = sender.try_send(crawl4rs_core::BodyPrefix {
+        let _ = sender.try_send(oxcrawl_core::BodyPrefix {
             encoded: conn.http.needs_body_decode(),
             page: FetchedPage {
                 url: conn.url.to_string(),
@@ -3301,7 +3301,7 @@ fn complete(shard: &mut Shard, slot: u32) {
             timing.response_complete.get_or_insert_with(Instant::now);
         }
         let headers = std::mem::take(&mut conn.http.headers);
-        let set_cookies = crawl4rs_core::response_set_cookies(&headers);
+        let set_cookies = oxcrawl_core::response_set_cookies(&headers);
         let page = RingPage {
             decode: conn.http.needs_body_decode(),
             page: FetchedPage {
@@ -3686,11 +3686,11 @@ mod completion_tests;
 #[cfg(test)]
 mod signer_retry_tests {
     use super::*;
-    use crawl4rs_core::request_signing::{
+    use oxcrawl_core::request_signing::{
         Ed25519Signer, RequestAudit, RequestAuthorization, RequestSigner, SigningContext,
         SigningLease,
     };
-    use crawl4rs_core::web_bot_auth::SignatureBundle;
+    use oxcrawl_core::web_bot_auth::SignatureBundle;
     use std::sync::{Arc, Mutex};
 
     struct Signer {

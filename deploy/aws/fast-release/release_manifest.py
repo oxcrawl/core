@@ -12,13 +12,13 @@ NATIVE_PREFIX = {'signer': 'core', 'browser': 'core', 'worker': 'core',
                  'admit': 'core', 'gateway': 'gateway', 'edge': 'pingora'}
 # This order is also the activation order. Independent starts happen in parallel.
 COMPONENTS = {
-    'signer': ('core', 'crawl4rs'),
-    'browser': ('core', 'crawl4rs-browser'),
-    'worker': ('core', 'crawl4rs'),
-    'admit': ('core', 'crawl4rs'),
-    'gateway': ('crawl4rs-gateway', 'crawl4rs-gateway'),
-    'edge': ('crawl4rs-gateway', 'crawl4rs-gateway'),
-    'web': ('crawl4rs-web', None),
+    'signer': ('core', 'oxcrawl'),
+    'browser': ('core', 'oxcrawl-browser'),
+    'worker': ('core', 'oxcrawl'),
+    'admit': ('core', 'oxcrawl'),
+    'gateway': ('oxcrawl-gateway', 'oxcrawl-gateway'),
+    'edge': ('oxcrawl-gateway', 'oxcrawl-gateway'),
+    'web': ('oxcrawl-web', None),
 }
 
 

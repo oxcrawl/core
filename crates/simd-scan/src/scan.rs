@@ -349,7 +349,7 @@ mod tests {
             harvest_urls(&page, &mut once),
             harvest_urls_rescan(&page, &mut twice)
         );
-        if std::env::var_os("CRAWL4RS_URL_BENCH").is_some() {
+        if std::env::var_os("OXCRAWL_URL_BENCH").is_some() {
             let started = std::time::Instant::now();
             for _ in 0..8 {
                 let mut carry = Vec::new();

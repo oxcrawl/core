@@ -1,5 +1,5 @@
 //! Run the public scrape-content CSV through the local crawler and retain metrics.
-use crawl4rs::{CacheMode, CrawlResult, Crawler, CrawlerRunConfig, FetchMode, Options};
+use oxcrawl::{CacheMode, CrawlResult, Crawler, CrawlerRunConfig, FetchMode, Options};
 use futures_util::{StreamExt, stream};
 use serde::{Deserialize, Serialize};
 use serde_json::json;

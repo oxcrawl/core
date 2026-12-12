@@ -1,7 +1,7 @@
 //! Store full page bodies as artifacts and restore them for result delivery.
 
-use crawl4rs_control::BlobStore;
-use crawl4rs_core::{ArtifactRef, CARD_MARKDOWN_CHARS, PageDocument, artifact_key, object_key};
+use oxcrawl_control::BlobStore;
+use oxcrawl_core::{ArtifactRef, CARD_MARKDOWN_CHARS, PageDocument, artifact_key, object_key};
 use futures_util::future::join_all;
 use serde_json::Value;
 
@@ -152,7 +152,7 @@ async fn verified_preview(body: &Value) -> Option<String> {
     let (_, expected) = artifact.key.rsplit_once('.')?;
     let (preview, expected) = (preview.to_owned(), expected.to_owned());
     // A truncated card can still match the full body's byte length.
-    crawl4rs_core::run_cpu(move || (object_key(preview.as_bytes()) == expected).then_some(preview))
+    oxcrawl_core::run_cpu(move || (object_key(preview.as_bytes()) == expected).then_some(preview))
         .await
 }
 
@@ -165,7 +165,7 @@ async fn read_body(blobs: &dyn BlobStore, artifact: BodyArtifact<'_>) -> Option<
         return None;
     }
     let expected = content_hash(artifact.key).map(str::to_owned);
-    crawl4rs_core::run_cpu(move || {
+    oxcrawl_core::run_cpu(move || {
         if expected.is_some_and(|hash| !hash.eq_ignore_ascii_case(&object_key(&bytes))) {
             return None;
         }
@@ -187,7 +187,7 @@ fn content_hash(key: &str) -> Option<&str> {
 mod tests {
     use super::super::test_support::DelayedBlobs;
     use super::*;
-    use crawl4rs_core::CrawlResult;
+    use oxcrawl_core::CrawlResult;
     use serde_json::json;
     use std::sync::atomic::Ordering;
     use std::time::Duration;
@@ -274,8 +274,8 @@ mod tests {
 
         // Truncation adds a three-byte ellipsis: a preview can have exactly
         // the original byte length. Length alone must never authorize reuse.
-        let full = "x".repeat(crawl4rs_core::CARD_MARKDOWN_CHARS + 3);
-        let preview = format!("{}…", "x".repeat(crawl4rs_core::CARD_MARKDOWN_CHARS));
+        let full = "x".repeat(oxcrawl_core::CARD_MARKDOWN_CHARS + 3);
+        let preview = format!("{}…", "x".repeat(oxcrawl_core::CARD_MARKDOWN_CHARS));
         assert_eq!(full.len(), preview.len());
         let refs = store_artifact_set(&blobs, "tenant", vec![("markdown", full.as_bytes())])
             .await

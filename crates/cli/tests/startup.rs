@@ -31,14 +31,14 @@ fn invalid_worker_roles_fail_with_actionable_diagnostics() {
     assert_failure(output, 1, "OXCRAWL_ROLE must be admit or fetch");
 
     let output = worker(&["serve"])
-        .env("CRAWL4RS_ROLE", "fetch")
+        .env("OXCRAWL_ROLE", "fetch")
         .output()
         .unwrap();
     assert_failure(output, 1, "fetch workers require OXCRAWL_WORKER_ROLE");
 
     let output = worker(&["serve"])
         .env("OXCRAWL_ROLE", OsStr::from_bytes(b"fetch\xff"))
-        .env("CRAWL4RS_ROLE", "fetch")
+        .env("OXCRAWL_ROLE", "fetch")
         .output()
         .unwrap();
     assert_failure(output, 1, "OXCRAWL_ROLE must be admit or fetch");
@@ -60,7 +60,7 @@ fn malformed_partition_count_does_not_fall_back_to_legacy_settings() {
         .env("OXCRAWL_ROLE", "admit")
         .env("OXCRAWL_CLUSTER_REGION", "ap-northeast-1")
         .env("OXCRAWL_PARTITIONS", OsStr::from_bytes(b"256\xff"))
-        .env("CRAWL4RS_PARTITIONS", "256")
+        .env("OXCRAWL_PARTITIONS", "256")
         .output()
         .unwrap();
     assert_failure(

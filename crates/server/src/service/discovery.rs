@@ -1,7 +1,7 @@
 //! URL selection for links and sitemaps discovered by regional workers.
 
 use super::{CrawlSpec, MAX_CRAWL_PAGES};
-use crawl4rs_core::{
+use oxcrawl_core::{
     LinkSet, PathFilter, discovery_url_key, host_name, host_of_url, parse_canonical_http_url,
     registrable_host,
 };
@@ -114,7 +114,7 @@ fn domain_matches(host: &str, domains: &[String]) -> bool {
 mod tests {
     use super::*;
     use crate::service::spec_from;
-    use crawl4rs_core::{CrawlerRunConfig, DeepCrawlConfig, Link};
+    use oxcrawl_core::{CrawlerRunConfig, DeepCrawlConfig, Link};
 
     #[test]
     fn children_stay_on_the_site_and_inside_the_depth() {

@@ -11,7 +11,7 @@ import json,subprocess,urllib.request,time
 ids=subprocess.check_output(['docker','ps','-q','--filter','label=com.amazonaws.ecs.container-name=admit'],text=True).split();assert len(ids)==1
 config=json.loads(subprocess.check_output(['docker','inspect',ids[0]],text=True))[0]['Config']
 env=dict(x.split('=',1) for x in config['Env'] if '=' in x)
-token=env.get('OXCRAWL_INTERNAL_TOKEN',env.get('CRAWL4RS_INTERNAL_TOKEN'));assert token
+token=env.get('OXCRAWL_INTERNAL_TOKEN',env.get('OXCRAWL_INTERNAL_TOKEN'));assert token
 def request(path,body=None):
  data=None if body is None else json.dumps(body).encode()
  req=urllib.request.Request('http://127.0.0.1:8081'+path,data=data,headers={'content-type':'application/json','x-internal-token':token})

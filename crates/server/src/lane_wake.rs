@@ -1,14 +1,14 @@
 //! Wake remote fetch replicas without scanning empty queues on every probe.
 
-use crawl4rs_async::sync::Notify;
-use crawl4rs_control::Frontier;
+use oxcrawl_async::sync::Notify;
+use oxcrawl_control::Frontier;
 use std::time::Duration;
 
 pub(crate) const EPOCH_CHECK: Duration = Duration::from_millis(250);
 
 pub(crate) async fn probe_lane_epoch(frontier: &dyn Frontier, lane: &str) -> Option<u64> {
     // A stalled advisory read should leave time for claims and queue scans.
-    crawl4rs_async::timeout(EPOCH_CHECK, frontier.wake_epoch(lane))
+    oxcrawl_async::timeout(EPOCH_CHECK, frontier.wake_epoch(lane))
         .await
         .ok()?
         .ok()
@@ -22,8 +22,8 @@ pub(crate) async fn wait_for_lane_work(
     idle: Duration,
 ) -> Option<u64> {
     let mut probes =
-        crawl4rs_async::interval_at(crawl4rs_async::Instant::now() + EPOCH_CHECK, EPOCH_CHECK);
-    probes.set_missed_tick_behavior(crawl4rs_async::MissedTickBehavior::Skip);
+        oxcrawl_async::interval_at(oxcrawl_async::Instant::now() + EPOCH_CHECK, EPOCH_CHECK);
+    probes.set_missed_tick_behavior(oxcrawl_async::MissedTickBehavior::Skip);
     let changed_epoch = async {
         loop {
             probes.tick().await;
@@ -35,9 +35,9 @@ pub(crate) async fn wait_for_lane_work(
         }
     };
     // Bound the idle wait even if an epoch lookup stalls.
-    crawl4rs_async::select! {
+    oxcrawl_async::select! {
         _ = notification.notified() => None,
-        _ = crawl4rs_async::sleep(idle) => None,
+        _ = oxcrawl_async::sleep(idle) => None,
         epoch = changed_epoch => Some(epoch),
     }
 }
@@ -45,8 +45,8 @@ pub(crate) async fn wait_for_lane_work(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crawl4rs_async::Instant;
-    use crawl4rs_control::MemoryFrontier;
+    use oxcrawl_async::Instant;
+    use oxcrawl_control::MemoryFrontier;
     use futures_util::poll;
     use std::task::Poll;
 
@@ -56,7 +56,7 @@ mod tests {
         let pending = Notify::new();
         frontier.signal_work("http").await.unwrap();
         let wait = wait_for_lane_work(&frontier, "http", 0, &pending, Duration::from_secs(2));
-        let epoch = crawl4rs_async::timeout(Duration::from_millis(500), wait)
+        let epoch = oxcrawl_async::timeout(Duration::from_millis(500), wait)
             .await
             .expect("epoch probe should fire within one check interval");
         assert!(matches!(epoch, Some(value) if value > 0));

@@ -5,7 +5,7 @@
 //! failure is logged and does not change that page. Crawl execution does not
 //! read counters and does not reject work because a quota was exceeded.
 
-use crawl4rs_control::UsageLedger;
+use oxcrawl_control::UsageLedger;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -38,9 +38,9 @@ pub struct Permit {
 impl Admission {
     pub fn from_env() -> Self {
         Self::new(
-            env_usize("CRAWL4RS_MAX_CRAWLS", 64),
-            env_usize("CRAWL4RS_TENANT_CRAWLS", 8),
-            env_u64("CRAWL4RS_TENANT_PAGES_PER_MIN", 120),
+            env_usize("OXCRAWL_MAX_CRAWLS", 64),
+            env_usize("OXCRAWL_TENANT_CRAWLS", 8),
+            env_u64("OXCRAWL_TENANT_PAGES_PER_MIN", 120),
         )
     }
 
@@ -191,11 +191,11 @@ impl UsageReporter {
     }
 
     /// Flushes every `every` until the returned task is aborted.
-    pub fn spawn_flusher(&self, every: Duration) -> crawl4rs_async::JoinHandle<()> {
+    pub fn spawn_flusher(&self, every: Duration) -> oxcrawl_async::JoinHandle<()> {
         let reporter = self.clone();
-        crawl4rs_async::spawn(async move {
-            let mut tick = crawl4rs_async::interval(every);
-            tick.set_missed_tick_behavior(crawl4rs_async::MissedTickBehavior::Delay);
+        oxcrawl_async::spawn(async move {
+            let mut tick = oxcrawl_async::interval(every);
+            tick.set_missed_tick_behavior(oxcrawl_async::MissedTickBehavior::Delay);
             tick.tick().await;
             loop {
                 tick.tick().await;
@@ -269,13 +269,13 @@ mod tests {
             browser_pages: i64,
             artifact_bytes: i64,
             llm_calls: i64,
-        ) -> Result<(), crawl4rs_control::ControlError> {
+        ) -> Result<(), oxcrawl_control::ControlError> {
             if self
                 .fail
                 .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
                 .is_ok()
             {
-                return Err(crawl4rs_control::ControlError::msg("ledger down"));
+                return Err(oxcrawl_control::ControlError::msg("ledger down"));
             }
             self.writes.lock().unwrap().push((
                 tenant.to_string(),
@@ -287,7 +287,7 @@ mod tests {
             Ok(())
         }
 
-        async fn delete_tenant(&self, _tenant: &str) -> Result<(), crawl4rs_control::ControlError> {
+        async fn delete_tenant(&self, _tenant: &str) -> Result<(), oxcrawl_control::ControlError> {
             Ok(())
         }
     }

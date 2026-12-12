@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reapply egress rejects for crawl4rs containers.
+"""Reapply egress rejects for oxcrawl containers.
 
 Default policy stays accept. Worker packets to the public internet are not
 matched. Only IMDS, local admin ports, and data-plane egress are rejected.
@@ -59,7 +59,7 @@ def containers():
 
 def render(found):
     lines = [
-        "table inet crawl4rs {",
+        "table inet oxcrawl {",
         "  chain output {",
         "    type filter hook output priority filter; policy accept;",
     ]
@@ -84,9 +84,9 @@ def render(found):
 
 def apply():
     found = containers()
-    subprocess.run(["nft", "delete", "table", "inet", "crawl4rs"], check=False)
+    subprocess.run(["nft", "delete", "table", "inet", "oxcrawl"], check=False)
     if not found:
-        print("no crawl4rs containers; table removed", flush=True)
+        print("no oxcrawl containers; table removed", flush=True)
         return
     rules = render(found)
     subprocess.run(["nft", "-f", "-"], input=rules, text=True, check=True)

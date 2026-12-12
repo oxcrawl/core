@@ -22,7 +22,7 @@ path = "src/main.rs"
 axum = { workspace = true }
 clap = { workspace = true }
 compio = { workspace = true }
-crawl4rs-async = { workspace = true }
+oxcrawl-async = { workspace = true }
 http = { workspace = true }
 hyper = { workspace = true }
 hyper-util = { workspace = true, features = ["server-auto", "service"] }
@@ -40,18 +40,19 @@ url = { workspace = true }
 [target.'cfg(target_os = "linux")'.dependencies]
 async-trait = { workspace = true }
 compio = { workspace = true, features = ["net"] }
-crawl4rs = { workspace = true }
-crawl4rs-fetch-uring = { workspace = true }
+oxcrawl = { workspace = true }
+oxcrawl-fetch-uring = { workspace = true }
 libc = { workspace = true }
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
-crawl4rs-core = { workspace = true }
-crawl4rs-html = { workspace = true }
+oxcrawl-core = { workspace = true }
+oxcrawl-html = { workspace = true }
 ureq = { version = "2.12.1", default-features = false, features = ["tls", "gzip"] }
 
 [dev-dependencies]
-crawl4rs-core = { workspace = true }
-crawl4rs-html = { workspace = true }
+oxcrawl-core = { workspace = true }
+serde_json = { workspace = true }
+oxcrawl-html = { workspace = true }
 http-body-util = { workspace = true }
 hyper = { workspace = true }
 hyper-util = { workspace = true }

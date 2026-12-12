@@ -1,10 +1,10 @@
 //! Private signing service. Run on dedicated EC2 capacity, never beside Chromium/workers.
 use crate::service::ExecutionRequestAudit;
 use base64::{Engine, engine::general_purpose::STANDARD};
-use crawl4rs_async::{JoinSet, sync::Mutex};
-use crawl4rs_control::{BlobStore, FrontierItem, JobStore, Plane, crawl_owner, with_item_lease};
-use crawl4rs_core::request_signing::{RequestSigner, SigningLease, inspect_signature_base};
-use crawl4rs_fetch_uring::{RingHttpIngress, RingHttpRequest};
+use oxcrawl_async::{JoinSet, sync::Mutex};
+use oxcrawl_control::{BlobStore, FrontierItem, JobStore, Plane, crawl_owner, with_item_lease};
+use oxcrawl_core::request_signing::{RequestSigner, SigningLease, inspect_signature_base};
+use oxcrawl_fetch_uring::{RingHttpIngress, RingHttpRequest};
 use serde::Deserialize;
 use std::{
     io,
@@ -145,7 +145,7 @@ fn lease_item(lease: SigningLease, region: &str, migration: bool) -> Result<Fron
 impl Broker {
     async fn handle(&self, wire: Vec<u8>) -> Result<Vec<u8>, u16> {
         let (token, key_id) = (self.token.clone(), self.signer.key_id().to_string());
-        let input = crawl4rs_core::run_cpu(move || decode(&wire, &token, &key_id)).await?;
+        let input = oxcrawl_core::run_cpu(move || decode(&wire, &token, &key_id)).await?;
         let (envelope, probe, bundled, directory) = match input {
             Input::Health => return Ok(b"ok".to_vec()),
             Input::Sign(e) => (e, false, false, false),
@@ -153,7 +153,7 @@ impl Broker {
             Input::Bundle(e) => (e, false, true, false),
             Input::Directory(e) => (e, false, false, true),
         };
-        let bytes = crawl4rs_core::run_cpu(move || {
+        let bytes = oxcrawl_core::run_cpu(move || {
             STANDARD
                 .decode(envelope.signature_base)
                 .map(|b| (b, envelope.lease))
@@ -168,8 +168,8 @@ impl Broker {
                 .and_then(|(_, s)| s.split_once(';'))
                 .and_then(|(s, _)| s.parse::<u64>().ok())
                 .ok_or(400u16)?;
-            let now = crawl4rs_control::unix_ms() / 1000;
-            let (expected, _) = crawl4rs_core::web_bot_auth::directory_base(
+            let now = oxcrawl_control::unix_ms() / 1000;
+            let (expected, _) = oxcrawl_core::web_bot_auth::directory_base(
                 self.signer.identity(),
                 self.signer.public_key(),
                 created,
@@ -230,9 +230,9 @@ impl Broker {
             self.signer.key_id().to_string(),
             bytes.clone(),
         );
-        let now = crawl4rs_control::unix_ms() / 1000;
+        let now = oxcrawl_control::unix_ms() / 1000;
         let mut record =
-            crawl4rs_core::run_cpu(move || inspect_signature_base(&copy, &identity, &key_id, now))
+            oxcrawl_core::run_cpu(move || inspect_signature_base(&copy, &identity, &key_id, now))
                 .await
                 .map_err(|_| 400u16)?;
         // Both billed profiles can use the bundle RPC. Keep the legacy v2
@@ -249,9 +249,9 @@ impl Broker {
         )
         .await
         .map_err(|error| match error {
-            crawl4rs_control::ControlError::SigningBillingRejected => 403,
-            crawl4rs_control::ControlError::LeaseMissing
-            | crawl4rs_control::ControlError::LeaseSuperseded => unavailable("delivery_lease"),
+            oxcrawl_control::ControlError::SigningBillingRejected => 403,
+            oxcrawl_control::ControlError::LeaseMissing
+            | oxcrawl_control::ControlError::LeaseSuperseded => unavailable("delivery_lease"),
             _ => unavailable("regional_reservation"),
         })?;
         let reserved = Instant::now();
@@ -270,8 +270,8 @@ impl Broker {
                 self.signer.identity().to_string(),
                 self.signer.public_key().to_vec(),
             );
-            let (base, _) = crawl4rs_core::run_cpu(move || {
-                crawl4rs_core::web_bot_auth::companion(&copy, &identity, &key)
+            let (base, _) = oxcrawl_core::run_cpu(move || {
+                oxcrawl_core::web_bot_auth::companion(&copy, &identity, &key)
             })
             .await
             .map_err(|_| 400u16)?;
@@ -286,7 +286,7 @@ impl Broker {
             blobs: self.blobs.clone(),
             item,
             board: None,
-            page_billing: crawl4rs_async::sync::OnceCell::new(),
+            page_billing: oxcrawl_async::sync::OnceCell::new(),
         };
         let signing = async {
             let signatures = tokio::try_join!(sign_crawl, sign_bot);
@@ -306,17 +306,17 @@ impl Broker {
                 format!("crawl=:{}:", STANDARD.encode(&signature)),
             ),
         ];
-        crawl4rs_core::request_signing::check_send_window(&headers)
+        oxcrawl_core::request_signing::check_send_window(&headers)
             .map_err(|_| unavailable("signature_send_window"))?;
         // Verify the pinned public key before persisting or exposing a KMS response.
         let (public, sig) = (self.signer.public_key().to_vec(), signature.clone());
         let verification_base = bytes.clone();
-        crawl4rs_core::run_cpu(move || {
-            crawl4rs_core::request_signing::verify_raw_signature(&public, &verification_base, &sig)
+        oxcrawl_core::run_cpu(move || {
+            oxcrawl_core::request_signing::verify_raw_signature(&public, &verification_base, &sig)
         })
         .await
         .map_err(|_| unavailable("signature_verification"))?;
-        let bundle = crawl4rs_core::web_bot_auth::SignatureBundle {
+        let bundle = oxcrawl_core::web_bot_auth::SignatureBundle {
             crawl: signature.clone(),
             bot,
         };
@@ -327,8 +327,8 @@ impl Broker {
                 self.signer.public_key().to_vec(),
                 bundle.clone(),
             );
-            let (input, sig) = crawl4rs_core::run_cpu(move || {
-                crawl4rs_core::web_bot_auth::headers(&copy, &identity, &key, &sigs)
+            let (input, sig) = oxcrawl_core::run_cpu(move || {
+                oxcrawl_core::web_bot_auth::headers(&copy, &identity, &key, &sigs)
             })
             .await
             .map_err(|_| unavailable("signature_headers"))?;
@@ -380,7 +380,7 @@ pub async fn serve_signing_broker(bind: SocketAddr) -> io::Result<()> {
     if !(43..=4096).contains(&token.len())
         || !token.bytes().all(|b| (0x21..=0x7e).contains(&b))
         || !matches!(region.as_str(), "ap-northeast-1" | "ap-southeast-1")
-        || !["OXCRAWL_TIKV_PD", "CRAWL4RS_TIKV_PD"]
+        || !["OXCRAWL_TIKV_PD", "OXCRAWL_TIKV_PD"]
             .iter()
             .any(|n| std::env::var(n).is_ok_and(|v| !v.is_empty()))
     {
@@ -403,8 +403,8 @@ pub async fn serve_signing_broker(bind: SocketAddr) -> io::Result<()> {
         .ok()
         .filter(|v| (1..=128).contains(v))
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid signing budget"))?;
-    let engine = Arc::new(crawl4rs::UringEngine::start(1, false).await?);
-    let signer = crawl4rs::configured_kms_signer(engine.clone())?;
+    let engine = Arc::new(oxcrawl::UringEngine::start(1, false).await?);
+    let signer = oxcrawl::configured_kms_signer(engine.clone())?;
     if !signer
         .key_id()
         .starts_with(&format!("arn:aws:kms:{region}:"))
@@ -414,11 +414,11 @@ pub async fn serve_signing_broker(bind: SocketAddr) -> io::Result<()> {
             "signer key region mismatch",
         ));
     }
-    crawl4rs_core::request_signing::verify_signer_key(signer.clone())
+    oxcrawl_core::request_signing::verify_signer_key(signer.clone())
         .await
         .map_err(|_| io::Error::other("signer startup key probe failed"))?;
     let contract =
-        crawl4rs_control::ClusterContract::required_from_env().map_err(io::Error::other)?;
+        oxcrawl_control::ClusterContract::required_from_env().map_err(io::Error::other)?;
     if contract.region != region {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -439,14 +439,14 @@ pub async fn serve_signing_broker(bind: SocketAddr) -> io::Result<()> {
     });
     let mut ingress = RingHttpIngress::start(bind)?;
     let cleanup_jobs = broker.jobs.clone();
-    let cleanup = crawl4rs_async::spawn(async move {
-        let mut tick = crawl4rs_async::interval(Duration::from_secs(1));
-        tick.set_missed_tick_behavior(crawl4rs_async::MissedTickBehavior::Skip);
+    let cleanup = oxcrawl_async::spawn(async move {
+        let mut tick = oxcrawl_async::interval(Duration::from_secs(1));
+        tick.set_missed_tick_behavior(oxcrawl_async::MissedTickBehavior::Skip);
         loop {
             tick.tick().await;
             let operation = cleanup_jobs.prune_expired_request_signatures();
             if !matches!(
-                crawl4rs_async::timeout(Duration::from_secs(5), operation).await,
+                oxcrawl_async::timeout(Duration::from_secs(5), operation).await,
                 Ok(Ok(()))
             ) {
                 tracing::warn!("expired signing identity cleanup will retry");
@@ -455,18 +455,18 @@ pub async fn serve_signing_broker(bind: SocketAddr) -> io::Result<()> {
     });
     let mut handlers = JoinSet::new();
     let termination =
-        crawl4rs_async::signal::unix::signal(crawl4rs_async::signal::unix::SignalKind::terminate());
-    let interrupt = crawl4rs_async::signal::ctrl_c();
-    crawl4rs_async::pin!(interrupt, termination);
+        oxcrawl_async::signal::unix::signal(oxcrawl_async::signal::unix::SignalKind::terminate());
+    let interrupt = oxcrawl_async::signal::ctrl_c();
+    oxcrawl_async::pin!(interrupt, termination);
     loop {
-        crawl4rs_async::select! {
+        oxcrawl_async::select! {
             _ = &mut interrupt => break,
             _ = &mut termination => break,
             Some(_) = handlers.join_next(), if !handlers.is_empty() => {},
             Some(RingHttpRequest { wire, reply }) = ingress.requests.recv(), if handlers.len() < 8 => {
                 let broker = broker.clone();
                 handlers.spawn(async move {
-                    let result = crawl4rs_async::timeout(Duration::from_secs(8), broker.handle(wire)).await;
+                    let result = oxcrawl_async::timeout(Duration::from_secs(8), broker.handle(wire)).await;
                     let wire = match result {
                         Ok(Ok(body)) => response(200, &body),
                         Ok(Err(status)) => response(status, b"request rejected"),
@@ -565,8 +565,8 @@ mod tests {
     }
 
     async fn broker_archive_fixture(approved: bool) {
-        use crawl4rs_control::{ControlError, CrawlHeader, Frontier, TikvStore};
-        use crawl4rs_core::{CrawlError, FetchRequest, request_signing::*};
+        use oxcrawl_control::{ControlError, CrawlHeader, Frontier, TikvStore};
+        use oxcrawl_core::{CrawlError, FetchRequest, request_signing::*};
         use std::sync::{
             Mutex as StdMutex,
             atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -598,8 +598,8 @@ mod tests {
             }
         }
         struct NoAudit(
-            crawl4rs_core::publisher_billing::BillingBudget,
-            crawl4rs_core::publisher_billing::PageBilling,
+            oxcrawl_core::publisher_billing::BillingBudget,
+            oxcrawl_core::publisher_billing::PageBilling,
         );
         #[async_trait::async_trait]
         impl RequestAudit for NoAudit {
@@ -607,7 +607,7 @@ mod tests {
                 &self,
                 url: &str,
                 resource: bool,
-            ) -> Result<Option<crawl4rs_core::publisher_billing::BillingAuthorization>, CrawlError>
+            ) -> Result<Option<oxcrawl_core::publisher_billing::BillingAuthorization>, CrawlError>
             {
                 self.0.authorize(&self.1, url, resource).map(Some)
             }
@@ -675,7 +675,7 @@ mod tests {
         assert!(pd.starts_with("127.0.0.1:"));
         let store = Arc::new(TikvStore::connect(&pd).await.unwrap());
         let crawl_id = format!("ap-northeast-1~{}", uuid::Uuid::new_v4());
-        let budget = crawl4rs_core::publisher_billing::BillingBudget {
+        let budget = oxcrawl_core::publisher_billing::BillingBudget {
             credit_contract: None,
             reservation: uuid::Uuid::new_v4().to_string(),
             entrypoint: "fetch".into(),
@@ -708,7 +708,7 @@ mod tests {
             logical_page_id: String::new(),
             id: uuid::Uuid::new_v4().to_string(),
             crawl_id: crawl_id.clone(),
-            shard: crawl4rs_control::partition_of(&host),
+            shard: oxcrawl_control::partition_of(&host),
             host,
             url: format!("{origin}/"),
             tenant: "broker-test".into(),
@@ -752,7 +752,7 @@ mod tests {
             signer: signer.clone(),
             audit: Arc::new(NoAudit(
                 budget,
-                crawl4rs_control::with_item_lease(first.clone(), store.page_billing(&first.id))
+                oxcrawl_control::with_item_lease(first.clone(), store.page_billing(&first.id))
                     .await
                     .unwrap()
                     .unwrap(),
@@ -786,7 +786,7 @@ mod tests {
             &bytes,
             signer.identity(),
             signer.key_id(),
-            crawl4rs_control::unix_ms() / 1000,
+            oxcrawl_control::unix_ms() / 1000,
         )
         .unwrap();
         forged.billing.as_mut().unwrap().page.page_id = "wrong-page".into();
@@ -803,7 +803,7 @@ mod tests {
         let response = broker.handle(wire(bytes.clone(), &first)).await.unwrap();
         assert_eq!(signer.calls.load(Ordering::SeqCst), before + 2);
         let bundle = serde_json::from_slice(&response).unwrap();
-        let (input, signature) = crawl4rs_core::web_bot_auth::headers(
+        let (input, signature) = oxcrawl_core::web_bot_auth::headers(
             &bytes,
             signer.identity(),
             signer.public_key(),

@@ -18,7 +18,7 @@ init_pid=info['State']['Pid']
 candidates=[init_pid]+[int(n) for n in pathlib.Path(f'/proc/{init_pid}/task/{init_pid}/children').read_text().split()]
 tids=[]
 for pid in candidates:
- selected=[int(p.name) for p in pathlib.Path(f'/proc/{pid}/task').iterdir() if p.joinpath('comm').read_text().strip().startswith(('signer-ring','crawl4rs-uring-'))]
+ selected=[int(p.name) for p in pathlib.Path(f'/proc/{pid}/task').iterdir() if p.joinpath('comm').read_text().strip().startswith(('signer-ring','oxcrawl-uring-'))]
  if len(selected)==9:tids=selected;break
 assert len(tids)==9
 directory=pathlib.Path('/var/lib/oxcrawl-security-validation')/('trace-'+secrets.token_hex(8));directory.mkdir(mode=0o700,parents=True)

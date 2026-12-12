@@ -20,12 +20,12 @@ pub trait BlobStore: Send + Sync {
 }
 
 #[cfg(any(test, feature = "local"))]
-pub struct DirBlob(crawl4rs_fetch_uring::RingLocalObjects);
+pub struct DirBlob(oxcrawl_fetch_uring::RingLocalObjects);
 
 #[cfg(any(test, feature = "local"))]
 impl DirBlob {
     pub fn open(root: impl Into<PathBuf>) -> std::io::Result<Self> {
-        crawl4rs_fetch_uring::RingLocalObjects::open(&root.into()).map(Self)
+        oxcrawl_fetch_uring::RingLocalObjects::open(&root.into()).map(Self)
     }
 }
 

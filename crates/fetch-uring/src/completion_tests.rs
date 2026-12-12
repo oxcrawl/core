@@ -21,7 +21,7 @@ fn shard_wake_coalesces_notifications_until_the_ring_consumes_them() {
 
 #[tokio::test]
 async fn compressed_h2_completion_is_bounded_after_leaving_the_shard() {
-    let limit = crawl4rs_core::MAX_BODY_BYTES;
+    let limit = oxcrawl_core::MAX_BODY_BYTES;
     let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
     std::io::Write::write_all(&mut encoder, &vec![b'x'; limit + 4096]).unwrap();
     let response = RingPage {
@@ -43,7 +43,7 @@ async fn compressed_h2_completion_is_bounded_after_leaving_the_shard() {
 
 #[tokio::test]
 async fn invalid_gzip_h2_completion_keeps_http_failure_status_and_rejects_corrupt_success() {
-    use crawl4rs_core::RetryClass;
+    use oxcrawl_core::RetryClass;
     let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
     std::io::Write::write_all(&mut encoder, b"Complete article text before compression").unwrap();
     let mut compressed = encoder.finish().unwrap();
@@ -442,9 +442,9 @@ fn multiplexed_failure_keeps_io_retry_class_and_drains_before_reply() {
         assert_eq!(
             error.retry_class(),
             if kind == io::ErrorKind::ConnectionReset {
-                crawl4rs_core::RetryClass::Transient
+                oxcrawl_core::RetryClass::Transient
             } else {
-                crawl4rs_core::RetryClass::Terminal
+                oxcrawl_core::RetryClass::Terminal
             }
         );
     }
@@ -564,7 +564,7 @@ mod address_fallback {
 
     #[tokio::test]
     async fn redirect_hops_share_one_transport_deadline() {
-        use crawl4rs_core::{OriginLimiter, SharedOriginBudget, request_signing::SigningLease};
+        use oxcrawl_core::{OriginLimiter, SharedOriginBudget, request_signing::SigningLease};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         #[derive(Default)]

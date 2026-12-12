@@ -8,7 +8,7 @@ class RolloutTest(unittest.TestCase):
  def test_legacy_commands_and_custom_configuration(self):
   task={'containerDefinitions':[]}
   for i,name in enumerate(['admit','fetch-0','browser','worker']):
-   binary='crawl4rs-worker' if i%2 else 'oxcrawl-worker'
+   binary='oxcrawl-worker' if i%2 else 'oxcrawl-worker'
    task['containerDefinitions'].append({'name':name,'entryPoint':['/bin/sh','-c'],'command':[f'i=0; while [ $i -lt 90 ]; do {binary} serve --bind 127.0.0.1:8081 && exit 0; i=$((i+1)); sleep 2; done; exit 1'],'environment':[{'name':'KEEP','value':'yes'}]})
   task['containerDefinitions'] += [{'name':'gateway','command':['serve']},{'name':'fetch-custom','entryPoint':['/bin/sh','-c'],'command':['custom-worker']}]
   result=self.migrate(task)

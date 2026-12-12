@@ -1,6 +1,6 @@
 //! One bounded, process-lifetime io_uring sampler; request threads only read snapshots.
 use crate::memory::{MemorySnapshot, cgroup_pressure, proc_pressure};
-use crawl4rs_async::sync::watch;
+use oxcrawl_async::sync::watch;
 use io_uring::{IoUring, Probe, opcode, squeue, types};
 use std::{
     io,
@@ -203,7 +203,7 @@ mod tests {
     use super::*;
     #[compio::test]
     async fn actual_ring_produces_a_bounded_memory_snapshot() {
-        crawl4rs_async::timeout(Duration::from_secs(3), initialize())
+        oxcrawl_async::timeout(Duration::from_secs(3), initialize())
             .await
             .unwrap()
             .unwrap();

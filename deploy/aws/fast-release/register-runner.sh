@@ -18,8 +18,8 @@ printf '%s  %s\n' "$sha" "$work/runner.tgz" | sha256sum -c -
 for lane in core gateway edge web; do
     case "$lane" in
         core) repo=core ;;
-        gateway|edge) repo=crawl4rs-gateway ;;
-        web) repo=crawl4rs-web ;;
+        gateway|edge) repo=oxcrawl-gateway ;;
+        web) repo=oxcrawl-web ;;
     esac
     user="gha-$lane"
     runner="/home/$user/actions-runner"
@@ -45,7 +45,7 @@ for lane in core gateway edge web; do
     if [[ ! -f .runner ]]; then
         token=$(aws ssm get-parameter --region "$region" --name "/oxcrawl/build-runner/bootstrap/$lane" \
             --with-decryption --query 'Parameter.Value' --output text)
-        runuser -u "$user" -- ./config.sh --unattended --url "https://github.com/crawl4rs/$repo" \
+        runuser -u "$user" -- ./config.sh --unattended --url "https://github.com/oxcrawl/$repo" \
             --token "$token" --name "oxcrawl-tokyo-$lane-1" --labels "oxcrawl-tokyo-$lane"
         unset token
     fi

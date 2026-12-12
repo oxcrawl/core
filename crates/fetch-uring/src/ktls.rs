@@ -1,7 +1,7 @@
 //! Kernel TLS capability probe and offload configuration.
 //!
 //! Secret export from rustls is consumed only after the handshake, and only when
-//! `CRAWL4RS_KTLS=1`. A failed offload leaves the rustls connection in place.
+//! `OXCRAWL_KTLS=1`. A failed offload leaves the rustls connection in place.
 
 use std::io;
 use std::os::fd::{AsRawFd, RawFd};

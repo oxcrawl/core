@@ -5,11 +5,11 @@ one host. For multi-AZ or dual-region deployment, use the
 [regional ECS migration package](../regional/README.md).
 
 Service ownership:
-- `crawl4rs-data`: PD, TiKV and PostgreSQL; never updated by application CI.
-- `crawl4rs-worker`: admit and the two HTTP fetch replicas.
-- `crawl4rs-browser`: the browser fetch replica.
-- `crawl4rs-gateway`: public API.
-- `crawl4rs-web`: public site and reverse proxy.
+- `oxcrawl-data`: PD, TiKV and PostgreSQL; never updated by application CI.
+- `oxcrawl-worker`: admit and the two HTTP fetch replicas.
+- `oxcrawl-browser`: the browser fetch replica.
+- `oxcrawl-gateway`: public API.
+- `oxcrawl-web`: public site and reverse proxy.
 
 Tasks use host networking and are explicitly pinned to the existing EC2
 instance. They continue to communicate over the existing loopback ports. Each
@@ -111,7 +111,7 @@ Reference: https://docs.aws.amazon.com/cli/latest/reference/ecs/wait/services-st
 
 ## Web assets without a container replacement
 
-The web runtime mounts `/var/lib/crawl4rs-web` read-only at `/usr/share/nginx`.
+The web runtime mounts `/var/lib/oxcrawl-web` read-only at `/usr/share/nginx`.
 Normal frontend releases extract validated assets from the digest-pinned web
 image and atomically switch `html` to a release directory. Existing hashed
 asset URLs remain accessible through `__releases`; at most twenty recent
@@ -127,7 +127,7 @@ origin verification and asset activation. The publisher verifies the running
 runtime image against its recorded identity, so an out-of-band runtime change
 cannot silently inherit an unrelated fingerprint.
 
-SSM exposes only `crawl4rs-publish-web-assets`, a fixed document executing the
+SSM exposes only `oxcrawl-publish-web-assets`, a fixed document executing the
 root-owned publisher. CI can invoke that document only on the pinned host;
 its image parameter accepts only a web repository digest, with bounded numeric
 serial and fingerprint inputs. CI cannot send arbitrary RunShellScript commands.
@@ -135,7 +135,7 @@ The command checks local HTTPS inside the container, bypassing neither public
 TLS configuration nor edge security. Public site checks remain a separate check.
 
 For a new host, install `publish_web_assets.py` at
-`/usr/local/libexec/crawl4rs/publish_web_assets.py`, create the supplied SSM
+`/usr/local/libexec/oxcrawl/publish_web_assets.py`, create the supplied SSM
 document, prepare `web-base-layers.json` from the pinned nginx image and
 `web-runtime-key` from the workflow fingerprint algorithm in the private plan.
 Then run `python3 bootstrap_static_web.py --directory /private/path/plan` after

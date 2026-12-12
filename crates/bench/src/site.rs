@@ -3,7 +3,7 @@
 //! Every CI run crawls each URL in the live sitemap, then a shallow deep crawl
 //! from the homepage. `scripts/crawl4ai_site.py` times crawl4ai on the same list.
 
-use crawl4rs::{
+use oxcrawl::{
     CacheMode, Crawler, CrawlerRunConfig, DeepCrawlConfig, DeepStrategy, FetchMode, Options,
     default_user_agent,
 };
@@ -35,9 +35,9 @@ struct PageStat {
 #[compio::main]
 async fn main() {
     let ua = default_user_agent();
-    let cache_dir = std::env::temp_dir().join(format!("crawl4rs-site-{}", std::process::id()));
+    let cache_dir = std::env::temp_dir().join(format!("oxcrawl-site-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&cache_dir);
-    let browser = crawl4rs::BrowserConfig {
+    let browser = oxcrawl::BrowserConfig {
         user_agent: ua.clone(),
         ..Default::default()
     };
@@ -51,6 +51,8 @@ async fn main() {
         local_browser: true,
         request_signer: None,
         require_request_signing: false,
+        sign_requests: true,
+        unpaced: false,
     })
     .expect("bootstrap");
 
@@ -88,12 +90,12 @@ async fn main() {
     }
     eprintln!("sitemap {}", urls.len());
 
-    eprintln!("warmup crawl4rs");
+    eprintln!("warmup oxcrawl");
     let _ = crawler.arun(HOME, cfg(&ua, None)).await;
 
     let mut runs = Vec::new();
     for pass in 0..2 {
-        eprintln!("crawl4rs sequential {pass}");
+        eprintln!("oxcrawl sequential {pass}");
         let mut pages = Vec::with_capacity(urls.len());
         for url in &urls {
             let started = Instant::now();
@@ -111,18 +113,18 @@ async fn main() {
     let mut batch_ms = Vec::new();
     let mut batch_ok = 0usize;
     for pass in 0..2 {
-        eprintln!("crawl4rs batch {pass}");
+        eprintln!("oxcrawl batch {pass}");
         let started = Instant::now();
         let pages = crawler.arun_many(&urls, cfg(&ua, None)).await;
         batch_ms.push(started.elapsed().as_secs_f64() * 1000.0);
         batch_ok = pages.iter().filter(|page| page.success).count();
         if pages.len() != urls.len() {
-            eprintln!("crawl4rs batch returned {} of {}", pages.len(), urls.len());
+            eprintln!("oxcrawl batch returned {} of {}", pages.len(), urls.len());
             std::process::exit(1);
         }
     }
 
-    eprintln!("crawl4rs deep");
+    eprintln!("oxcrawl deep");
     let deep = DeepCrawlConfig {
         strategy: DeepStrategy::Bfs,
         max_depth: 3,
@@ -206,14 +208,14 @@ async fn main() {
 
     println!("blog.ffgan.com full site, {} sitemap urls", urls.len());
     println!(
-        "crawl4rs {} vs crawl4ai {version}",
+        "oxcrawl {} vs crawl4ai {version}",
         env!("CARGO_PKG_VERSION")
     );
     println!("HTTP, cache bypass, robots on, concurrency 5, same User-Agent");
-    println!("speedup = crawl4ai time / crawl4rs time");
+    println!("speedup = crawl4ai time / oxcrawl time");
     println!();
     println!(
-        "speed  concurrent batch median  crawl4rs {} ({}/{})  crawl4ai {} ({}/{})  {}",
+        "speed  concurrent batch median  oxcrawl {} ({}/{})  crawl4ai {} ({}/{})  {}",
         ms(median(&batch_ms)),
         batch_ok,
         urls.len(),
@@ -226,7 +228,7 @@ async fn main() {
         speedup(median(&ai_batch_ms), median(&batch_ms))
     );
     println!(
-        "latency  warm sequential  crawl4rs median {} mean {} p95 {}  crawl4ai median {} mean {} p95 {}",
+        "latency  warm sequential  oxcrawl median {} mean {} p95 {}  crawl4ai median {} mean {} p95 {}",
         ms(median(&rs_warm)),
         ms(mean(&rs_warm)),
         ms(percentile(&rs_warm, 0.95)),
@@ -237,18 +239,18 @@ async fn main() {
     let rs_chars: usize = sequential.iter().map(|page| page.markdown_chars).sum();
     let ai_chars: usize = ai_seq.iter().map(|page| page.markdown_chars).sum();
     println!(
-        "content  crawl4rs cjk {rs_cjk} markdown {rs_chars} titles {rs_titles}/{}  crawl4ai cjk {ai_cjk} markdown {ai_chars} titles {ai_titles}/{}",
+        "content  oxcrawl cjk {rs_cjk} markdown {rs_chars} titles {rs_titles}/{}  crawl4ai cjk {ai_cjk} markdown {ai_chars} titles {ai_titles}/{}",
         sequential.len(),
         ai_seq.len()
     );
     println!(
-        "success  crawl4rs {rs_ok}/{}  crawl4ai {}/{}",
+        "success  oxcrawl {rs_ok}/{}  crawl4ai {}/{}",
         sequential.len(),
         ai_seq.iter().filter(|page| page.ok).count(),
         ai_seq.len()
     );
     println!(
-        "deep  crawl4rs {} pages {} sitemap {rs_cover}/{}  crawl4ai {} pages {} sitemap {ai_cover}/{}",
+        "deep  oxcrawl {} pages {} sitemap {rs_cover}/{}  crawl4ai {} pages {} sitemap {ai_cover}/{}",
         ms(deep_ms),
         deep_urls.len(),
         urls.len(),
@@ -269,12 +271,12 @@ async fn main() {
     for page in &sequential {
         if !page.ok {
             eprintln!(
-                "crawl4rs {} -> {} status {:?} {}",
+                "oxcrawl {} -> {} status {:?} {}",
                 page.url, page.final_url, page.status, page.error
             );
         }
     }
-    if let Ok(dir) = std::env::var("CRAWL4RS_SITE_OUT") {
+    if let Ok(dir) = std::env::var("OXCRAWL_SITE_OUT") {
         if let Err(err) = write_dump(
             &dir,
             &ua,
@@ -305,10 +307,10 @@ async fn main() {
     println!("result: pass");
 }
 
-fn body_comparison_unavailable(page: &crawl4rs::CrawlResult) -> bool {
+fn body_comparison_unavailable(page: &oxcrawl::CrawlResult) -> bool {
     page.success
         && page.policy.as_ref().is_some_and(|policy| {
-            policy.allowed && policy.saving_mode != crawl4rs::SavingMode::Full
+            policy.allowed && policy.saving_mode != oxcrawl::SavingMode::Full
         })
 }
 
@@ -324,7 +326,7 @@ fn cfg(ua: &str, deep: Option<DeepCrawlConfig>) -> CrawlerRunConfig {
     }
 }
 
-fn stat_from(url: &str, page: Option<&crawl4rs::CrawlResult>, wall_ms: f64) -> PageStat {
+fn stat_from(url: &str, page: Option<&oxcrawl::CrawlResult>, wall_ms: f64) -> PageStat {
     let Some(page) = page else {
         return PageStat {
             url: url.to_string(),
@@ -536,7 +538,7 @@ fn write_dump(
     ai_deep_urls: &[String],
 ) -> std::io::Result<()> {
     let root = PathBuf::from(dir);
-    let rs_dir = root.join("crawl4rs");
+    let rs_dir = root.join("oxcrawl");
     let ai_dir = root.join("crawl4ai");
     std::fs::create_dir_all(&rs_dir)?;
     std::fs::create_dir_all(&ai_dir)?;
@@ -562,7 +564,7 @@ fn write_dump(
         "site": HOME,
         "sitemap": SITEMAP,
         "user_agent": ua,
-        "crawl4rs_version": env!("CARGO_PKG_VERSION"),
+        "oxcrawl_version": env!("CARGO_PKG_VERSION"),
         "crawl4ai_version": version,
         "protocol": "HTTP",
         "cache": "bypass",
@@ -644,8 +646,8 @@ async fn crawl4ai(ua: &str, urls: &[String]) -> std::io::Result<Value> {
         "urls": urls,
         "deep_pages": DEEP_PAGES,
     });
-    crawl4rs_async::island::initialize();
-    crawl4rs_async::island::spawn(async move {
+    oxcrawl_async::island::initialize();
+    oxcrawl_async::island::spawn(async move {
         use tokio::io::AsyncWriteExt;
         let mut child = tokio::process::Command::new(python)
             .arg(&script)
@@ -658,7 +660,7 @@ async fn crawl4ai(ua: &str, urls: &[String]) -> std::io::Result<Value> {
         let mut stdin = child.stdin.take().expect("stdin");
         stdin.write_all(spec.to_string().as_bytes()).await?;
         drop(stdin);
-        let output = crawl4rs_async::timeout(Duration::from_secs(900), child.wait_with_output())
+        let output = oxcrawl_async::timeout(Duration::from_secs(900), child.wait_with_output())
             .await
             .map_err(|_| {
                 std::io::Error::new(std::io::ErrorKind::TimedOut, "crawl4ai timed out")
@@ -685,18 +687,18 @@ mod tests {
 
     #[test]
     fn restricted_retention_is_unavailable_but_errors_are_not_skipped() {
-        let mut page = crawl4rs::CrawlResult::failure(HOME, "");
+        let mut page = oxcrawl::CrawlResult::failure(HOME, "");
         page.success = true;
         assert!(!body_comparison_unavailable(&page));
-        page.policy = Some(crawl4rs::PolicyDecision {
+        page.policy = Some(oxcrawl::PolicyDecision {
             allowed: true,
             reason: "publisher retention".into(),
             sources: vec![],
             checked_at: 0,
             extracted_expires_at: None,
             approval_expires_at: None,
-            purpose: crawl4rs::ContentPurpose::Collection,
-            saving_mode: crawl4rs::SavingMode::Reference,
+            purpose: oxcrawl::ContentPurpose::Collection,
+            saving_mode: oxcrawl::SavingMode::Reference,
             signals: Default::default(),
         });
         assert!(body_comparison_unavailable(&page));
@@ -706,7 +708,7 @@ mod tests {
         page.policy.as_mut().unwrap().allowed = false;
         assert!(!body_comparison_unavailable(&page));
         page.policy.as_mut().unwrap().allowed = true;
-        page.policy.as_mut().unwrap().saving_mode = crawl4rs::SavingMode::Full;
+        page.policy.as_mut().unwrap().saving_mode = oxcrawl::SavingMode::Full;
         assert!(!body_comparison_unavailable(&page));
     }
 

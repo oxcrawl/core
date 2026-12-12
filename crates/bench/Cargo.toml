@@ -1,5 +1,5 @@
 [package]
-name = "crawl4rs-bench"
+name = "oxcrawl-bench"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,35 +10,35 @@ publish.workspace = true
 workspace = true
 
 [[bin]]
-name = "crawl4rs-bench"
+name = "oxcrawl-bench"
 path = "src/main.rs"
 
 [[bin]]
-name = "crawl4rs-compare"
+name = "oxcrawl-compare"
 path = "src/compare.rs"
 
 [[bin]]
-name = "crawl4rs-site"
+name = "oxcrawl-site"
 path = "src/site.rs"
 
 [[bin]]
-name = "crawl4rs-hard"
+name = "oxcrawl-hard"
 path = "src/hard.rs"
 
 [[bin]]
-name = "crawl4rs-biglocal"
+name = "oxcrawl-biglocal"
 path = "src/biglocal.rs"
 
 [[bin]]
-name = "crawl4rs-deepseek"
+name = "oxcrawl-deepseek"
 path = "src/deepseek.rs"
 
 [[bin]]
-name = "crawl4rs-quality"
+name = "oxcrawl-quality"
 path = "src/quality.rs"
 
 [[bin]]
-name = "crawl4rs-english"
+name = "oxcrawl-english"
 path = "src/english.rs"
 
 [dependencies]
@@ -47,13 +47,13 @@ base64 = { workspace = true }
 bytes = { workspace = true }
 compio = { workspace = true }
 csv = "1"
-crawl4rs = { workspace = true }
-crawl4rs-async = { workspace = true }
-crawl4rs-core = { workspace = true }
-crawl4rs-html = { workspace = true }
-crawl4rs-fetch-uring = { workspace = true }
-crawl4rs-schedule = { workspace = true }
-crawl4rs-simd = { workspace = true }
+oxcrawl = { workspace = true }
+oxcrawl-async = { workspace = true }
+oxcrawl-core = { workspace = true }
+oxcrawl-html = { workspace = true }
+oxcrawl-fetch-uring = { workspace = true }
+oxcrawl-schedule = { workspace = true }
+oxcrawl-simd = { workspace = true }
 futures-util = { workspace = true }
 flate2 = { workspace = true }
 http = { workspace = true }

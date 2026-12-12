@@ -78,7 +78,7 @@ pub(super) fn rate_key(host: &str) -> String {
     let host = if host.is_empty() {
         "_".to_string()
     } else {
-        crawl4rs_core::registrable_host(host)
+        oxcrawl_core::registrable_host(host)
     };
     format!("c4/rate/{}", host.replace('/', "_"))
 }

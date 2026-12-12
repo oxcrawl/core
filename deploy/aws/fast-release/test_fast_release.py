@@ -22,10 +22,10 @@ class HostReleaseTest(unittest.TestCase):
         self.now = 10000
         self.bad_switch = None
         self.host = HostRelease(Path(self.directory.name), self.hook, clock=lambda: self.now)
-        self.old = {'browser': {'slot': 'blue', 'artifact': artifact('crawl4rs-browser', '1')},
-                    'worker': {'slot': 'blue', 'artifact': artifact('crawl4rs', '1')}}
-        self.new = {'browser': artifact('crawl4rs-browser', '2'),
-                    'worker': artifact('crawl4rs', '2')}
+        self.old = {'browser': {'slot': 'blue', 'artifact': artifact('oxcrawl-browser', '1')},
+                    'worker': {'slot': 'blue', 'artifact': artifact('oxcrawl', '1')}}
+        self.new = {'browser': artifact('oxcrawl-browser', '2'),
+                    'worker': artifact('oxcrawl', '2')}
         self.host.save({'active': self.old, 'pending': None, 'last_release': BASE})
 
     def state(self):
@@ -160,9 +160,9 @@ class HostReleaseTest(unittest.TestCase):
         self.assertEqual(len(digest), 64)
         self.assertEqual(parse(payload), (BASE, self.new))
         with self.assertRaisesRegex(ValueError, 'Conflicting commits'):
-            encode(BASE, dict(self.new, worker=artifact('crawl4rs', '3')))
+            encode(BASE, dict(self.new, worker=artifact('oxcrawl', '3')))
         with self.assertRaisesRegex(ValueError, 'repository or digest'):
-            encode(BASE, dict(self.new, worker=artifact('crawl4rs-browser', '2')))
+            encode(BASE, dict(self.new, worker=artifact('oxcrawl-browser', '2')))
         with self.assertRaisesRegex(ValueError, 'Duplicate'):
             parse(b'{"version":1,"version":1}')
 

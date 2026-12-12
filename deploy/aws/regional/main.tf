@@ -284,10 +284,10 @@ resource "aws_ecs_task_definition" "worker" {
       { name = "OXCRAWL_REQUEST_AUDIT_BUCKET", value = var.request_audit_bucket },
       { name = "OXCRAWL_RPS", value = tostring(var.regional_rps) },
       { name = "OXCRAWL_DRAIN_CONCURRENCY", value = tostring(each.value.concurrency) },
-      { name = "CRAWL4RS_MAX_IN_FLIGHT", value = tostring(each.value.concurrency) },
-      { name = "CRAWL4RS_SQPOLL", value = "0" },
+      { name = "OXCRAWL_MAX_IN_FLIGHT", value = tostring(each.value.concurrency) },
+      { name = "OXCRAWL_SQPOLL", value = "0" },
       { name = "OXCRAWL_NAPI", value = "0" },
-      { name = "CRAWL4RS_KTLS", value = "0" }
+      { name = "OXCRAWL_KTLS", value = "0" }
       ], each.key == "admit" ? [] : [
       { name = "OXCRAWL_ORIGIN_BURST", value = "2" },
       { name = "OXCRAWL_ORIGIN_RPS_MILLI", value = tostring(var.regional_rps * 1000) },

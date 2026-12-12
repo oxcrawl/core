@@ -114,7 +114,7 @@ def bucket_policy(baseline):
 
 
 def image(value, browser=False):
-    repository = "crawl4rs-browser" if browser else "crawl4rs"
+    repository = "oxcrawl-browser" if browser else "oxcrawl"
     if not re.fullmatch(rf"{ACCOUNT}\.dkr\.ecr\.{REGION}\.amazonaws\.com/{repository}@sha256:[0-9a-f]{{64}}", value):
         raise ValueError("pin an image digest in the exact regional repository")
     return value
@@ -122,9 +122,9 @@ def image(value, browser=False):
 
 def client_task(task, endpoint, secret, worker_image, browser_image):
     result = {k: copy.deepcopy(v) for k, v in task.items() if k not in READ_ONLY}
-    if result.get("taskRoleArn") != WORKER or result.get("family") not in {"crawl4rs-worker", "crawl4rs-browser"}:
+    if result.get("taskRoleArn") != WORKER or result.get("family") not in {"oxcrawl-worker", "oxcrawl-browser"}:
         raise ValueError("unexpected worker role/family")
-    expected = {"admit", "fetch-0", "fetch-1"} if result["family"] == "crawl4rs-worker" else {"browser"}
+    expected = {"admit", "fetch-0", "fetch-1"} if result["family"] == "oxcrawl-worker" else {"browser"}
     if {c["name"] for c in result["containerDefinitions"]} != expected:
         raise ValueError("unexpected container membership")
     for container in result["containerDefinitions"]:
@@ -145,7 +145,7 @@ def client_task(task, endpoint, secret, worker_image, browser_image):
                 del settings[name]
         # Legacy fetch tasks enabled optional polling/kernel TLS. The isolated
         # signer rollout uses ordinary rings until separately measured.
-        settings.update({"CRAWL4RS_SQPOLL": "0", "CRAWL4RS_KTLS": "0"})
+        settings.update({"OXCRAWL_SQPOLL": "0", "OXCRAWL_KTLS": "0"})
         settings.update({"OXCRAWL_SIGNER_URL": endpoint, "OXCRAWL_SIGNER_KEY_ID": KEY,
                          "OXCRAWL_SIGNER_PUBLIC_KEY": key, "OXCRAWL_SIGNER_IDENTITY": identity})
         container["environment"] = [{"name": k, "value": v} for k, v in sorted(settings.items())]
@@ -161,7 +161,7 @@ def signer_task(worker, pinned_image, secret, signer_instance, pd_endpoints):
                 "OXCRAWL_SIGNING_REGION": REGION, "OXCRAWL_SIGNING_WORKSPACE_RPS": "32", "OXCRAWL_TIKV_PD": pd_endpoints,
                 "OXCRAWL_S3_BUCKET": BUCKET, "OXCRAWL_S3_REGION": REGION, "AWS_CHECKSUM_ALGORITHM": "sha256"})
     # Preserve an existing immutable regional contract; never silently create one for legacy state.
-    for name in ["OXCRAWL_CLUSTER_REGION", "OXCRAWL_PARTITIONS", "CRAWL4RS_PARTITIONS"]:
+    for name in ["OXCRAWL_CLUSTER_REGION", "OXCRAWL_PARTITIONS", "OXCRAWL_PARTITIONS"]:
         if name in settings: env[name] = settings[name]
     return {"family": "oxcrawl-request-signer", "networkMode": "awsvpc", "requiresCompatibilities": ["EC2"],
             "taskRoleArn": SIGNER, "executionRoleArn": EXECUTION,
@@ -221,7 +221,7 @@ def render(capture, parameters):
         "key-admin-trust.json": document([{"Effect":"Allow","Principal":{"AWS":ROOT},"Action":"sts:AssumeRole","Condition":{"Bool":{"aws:MultiFactorAuthPresent":"true"}}}]),
         "signer-execution-policy.json": document([
             {"Effect":"Allow","Action":"ecr:GetAuthorizationToken","Resource":"*"},
-            {"Effect":"Allow","Action":["ecr:BatchGetImage","ecr:GetDownloadUrlForLayer"],"Resource":f"arn:aws:ecr:{REGION}:{ACCOUNT}:repository/crawl4rs"},
+            {"Effect":"Allow","Action":["ecr:BatchGetImage","ecr:GetDownloadUrlForLayer"],"Resource":f"arn:aws:ecr:{REGION}:{ACCOUNT}:repository/oxcrawl"},
             {"Effect":"Allow","Action":["logs:CreateLogStream","logs:PutLogEvents"],"Resource":f"arn:aws:logs:{REGION}:{ACCOUNT}:log-group:/oxcrawl/request-signer:*"},
             {"Effect":"Allow","Action":"secretsmanager:GetSecretValue","Resource":secret},
         ]),
@@ -250,7 +250,7 @@ def render(capture, parameters):
         container["command"][-1] = "127.0.0.1:8090"
         container["portMappings"][0]["hostPort"] = 8090
         container["dockerSecurityOptions"] = ["no-new-privileges"]
-        container["extraHosts"] = [{"hostname":n,"ipAddress":"127.0.0.1"} for n in ["crawl4rs-pd-0.crawl4rs-pd", "crawl4rs-tikv-0.crawl4rs-tikv"]]
+        container["extraHosts"] = [{"hostname":n,"ipAddress":"127.0.0.1"} for n in ["oxcrawl-pd-0.oxcrawl-pd", "oxcrawl-tikv-0.oxcrawl-tikv"]]
     elif params.get("transport_mode", "internal-alb") != "internal-alb":
         raise ValueError("unsupported signing transport mode")
     policies["review.json"] = {"status":"review_only_not_approved_for_deployment", "region":REGION, "key_arn":KEY,

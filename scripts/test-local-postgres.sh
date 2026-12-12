@@ -13,7 +13,7 @@ if [[ ${1:-} == --ci ]]; then
     printf '%s\n' 'Use --ci by itself to run the CI server tests.' >&2
     exit 2
   fi
-  set -- python3 "$script_dir/run-selected-rust-tests.py" -p crawl4rs-server --lib --exact \
+  set -- python3 "$script_dir/run-selected-rust-tests.py" -p oxcrawl-server --lib --exact \
     service::crawl::tests::frontier_shutdown_joins_finished_and_cancelled_deliveries \
     service::crawl::tests::page_read_requires_full_markdown_and_can_omit_html_objects \
     service::crawl::tests::queued_publication_waits_for_all_bodies_and_can_retry \
@@ -30,7 +30,7 @@ if [[ ${1:-} == --ci ]]; then
     tests::shutdown_releases_claims_while_a_pull_is_pending \
     tests::stalled_epoch_reads_allow_pulls_and_shutdown
 elif (( $# == 0 )); then
-  set -- cargo test --locked -p crawl4rs-control -p crawl4rs-server --lib
+  set -- cargo test --locked -p oxcrawl-control -p oxcrawl-server --lib
 fi
 
 if [[ $existing == true ]]; then
@@ -59,6 +59,6 @@ else
 fi
 
 "$@"
-python3 "$script_dir/run-selected-rust-tests.py" -p crawl4rs-control --lib --ignored --exact \
+python3 "$script_dir/run-selected-rust-tests.py" -p oxcrawl-control --lib --ignored --exact \
   postgres_jobs::tests::concurrent_jobs_share_budget_and_deduplicate_pages \
   ledger::tests::totals_add_and_delete_by_tenant

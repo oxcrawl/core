@@ -444,7 +444,7 @@ pub(super) async fn gc_public_origins(txn: &mut Transaction, now: u64) -> Result
         let raw = pair.value();
         let value: serde_json::Value = serde_json::from_slice(raw)
             .map_err(|_| ControlError::msg("invalid public crawl record"))?;
-        let value = crawl4rs_core::request_signing::parse_public_crawl_record(&value)
+        let value = oxcrawl_core::request_signing::parse_public_crawl_record(&value)
             .map_err(|_| ControlError::msg("invalid public crawl record"))?;
         let id = value["request_id"]
             .as_str()

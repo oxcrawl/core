@@ -1,5 +1,5 @@
 [package]
-name = "crawl4rs-cli"
+name = "oxcrawl-cli"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -17,10 +17,10 @@ path = "src/main.rs"
 clap = { workspace = true }
 async-trait = { workspace = true }
 compio = { workspace = true }
-crawl4rs-async = { workspace = true }
-crawl4rs = { workspace = true }
-crawl4rs-control = { workspace = true }
-crawl4rs-server = { workspace = true }
+oxcrawl-async = { workspace = true }
+oxcrawl = { workspace = true }
+oxcrawl-control = { workspace = true }
+oxcrawl-server = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "sync"] }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

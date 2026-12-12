@@ -25,7 +25,7 @@ def main():
   try:cmd=(p/'cmdline').read_bytes().split(b'\0')
   except OSError:continue
   if cmd[:3]==[b'python3',b'deploy/aws/security/cutover.py',b'rollback']:os.kill(int(p.name),signal.SIGTERM)
- services=aws('ecs','describe-services','--cluster','crawl4rs','--services',*['crawl4rs-'+n for n in ['worker','browser','gateway','web','data']])['services']
+ services=aws('ecs','describe-services','--cluster','oxcrawl','--services',*['oxcrawl-'+n for n in ['worker','browser','gateway','web','data']])['services']
  save('resize-services-before.json',services)
  for n in ['worker','browser','gateway','web','data']:stop(n)
  print('All source ECS services stopped gracefully',flush=True)
@@ -59,8 +59,8 @@ def main():
  # Only infrastructure/read services first. Worker/browser stay paused until
  # dedicated signer and new non-polling task readiness is verified.
  for name in ['data','gateway','web']:
-  s=next(s for s in services if s['serviceName']=='crawl4rs-'+name)
-  aws('ecs','update-service','--cluster','crawl4rs','--service',s['serviceName'],'--desired-count',str(s['desiredCount']))
+  s=next(s for s in services if s['serviceName']=='oxcrawl-'+name)
+  aws('ecs','update-service','--cluster','oxcrawl','--service',s['serviceName'],'--desired-count',str(s['desiredCount']))
  save('resize-complete.json',{'type':after['InstanceType'],'original_volumes_preserved':True,'original_ips_preserved':True,'worker_browser_paused':True})
 
 

@@ -1,4 +1,4 @@
-"""Time crawl4ai on the same localhost fixture crawl4rs-compare is serving.
+"""Time crawl4ai on the same localhost fixture oxcrawl-compare is serving.
 
 Stdout is reserved for one `CRAWL4AI_JSON ` line. Library logs go to stderr.
 """

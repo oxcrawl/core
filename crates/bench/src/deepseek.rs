@@ -1,14 +1,14 @@
-//! Manual comparison of crawl4rs HTTP fetch+Markdown against DeepSeek Fetch.
+//! Manual comparison of oxcrawl HTTP fetch+Markdown against DeepSeek Fetch.
 //!
 //! Not part of CI. Needs `DEEPSEEK_API_KEY`. DeepSeek Fetch is billed per
 //! successful request (5 CNY / 1k). Same public HTTPS URLs on both sides,
-//! serial timing, cache bypass. Pass only when crawl4rs is faster and keeps
+//! serial timing, cache bypass. Pass only when oxcrawl is faster and keeps
 //! at least 90% of DeepSeek's markdown volume. `--report` prints that table
 //! and exits 0 either way.
 
 use bytes::Bytes;
-use crawl4rs::{CacheMode, Crawler, CrawlerRunConfig, FetchMode, Options, default_user_agent};
-use crawl4rs_async::hyper_exec::IslandExecutor;
+use oxcrawl::{CacheMode, Crawler, CrawlerRunConfig, FetchMode, Options, default_user_agent};
+use oxcrawl_async::hyper_exec::IslandExecutor;
 use http_body_util::{BodyExt, Full};
 use hyper_rustls::HttpsConnectorBuilder;
 use hyper_util::client::legacy::Client;
@@ -21,9 +21,9 @@ const NAME_WIDTH: usize = 28;
 
 // Own product site — unlikely to be in DeepSeek's hot index.
 const URLS: &[&str] = &[
-    "https://crawl4rs.ffgan.com/",
-    "https://crawl4rs.ffgan.com/docs.html",
-    "https://crawl4rs.ffgan.com/login.html",
+    "https://oxcrawl.ffgan.com/",
+    "https://oxcrawl.ffgan.com/docs.html",
+    "https://oxcrawl.ffgan.com/login.html",
 ];
 
 struct Side {
@@ -49,7 +49,7 @@ fn report_only() -> bool {
         if arg == "--report" {
             report = true;
         } else {
-            eprintln!("usage: DEEPSEEK_API_KEY=... crawl4rs-deepseek [--report]");
+            eprintln!("usage: DEEPSEEK_API_KEY=... oxcrawl-deepseek [--report]");
             std::process::exit(1);
         }
     }
@@ -62,7 +62,7 @@ async fn main() {
     let api_key = match std::env::var("DEEPSEEK_API_KEY") {
         Ok(key) if !key.trim().is_empty() => key,
         _ => {
-            eprintln!("usage: DEEPSEEK_API_KEY=... crawl4rs-deepseek [--report]");
+            eprintln!("usage: DEEPSEEK_API_KEY=... oxcrawl-deepseek [--report]");
             eprintln!("DeepSeek Fetch is billed per successful request; not part of CI.");
             std::process::exit(1);
         }
@@ -70,9 +70,9 @@ async fn main() {
     eprintln!("DeepSeek Fetch is billed per successful request (5 CNY / 1k)");
 
     let ua = default_user_agent();
-    let cache_dir = std::env::temp_dir().join(format!("crawl4rs-deepseek-{}", std::process::id()));
+    let cache_dir = std::env::temp_dir().join(format!("oxcrawl-deepseek-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&cache_dir);
-    let browser = crawl4rs::BrowserConfig {
+    let browser = oxcrawl::BrowserConfig {
         user_agent: ua.clone(),
         ..Default::default()
     };
@@ -86,6 +86,8 @@ async fn main() {
         local_browser: true,
         request_signer: None,
         require_request_signing: false,
+        sign_requests: true,
+        unpaced: false,
     })
     .expect("bootstrap");
     let cfg = CrawlerRunConfig {
@@ -102,10 +104,10 @@ async fn main() {
     let mut rs_sides = Vec::with_capacity(URLS.len());
     let mut ds_sides = Vec::with_capacity(URLS.len());
     for url in URLS {
-        eprintln!("warmup crawl4rs {url}");
-        let _ = time_crawl4rs(&crawler, &cfg, url).await;
-        eprintln!("time crawl4rs {url}");
-        rs_sides.push(median_side(|| time_crawl4rs(&crawler, &cfg, url)).await);
+        eprintln!("warmup oxcrawl {url}");
+        let _ = time_oxcrawl(&crawler, &cfg, url).await;
+        eprintln!("time oxcrawl {url}");
+        rs_sides.push(median_side(|| time_oxcrawl(&crawler, &cfg, url)).await);
 
         eprintln!("warmup deepseek {url}");
         let _ = deepseek.fetch(url).await;
@@ -114,14 +116,14 @@ async fn main() {
     }
     let _ = std::fs::remove_dir_all(&cache_dir);
 
-    println!("crawl4rs {} vs DeepSeek Fetch", env!("CARGO_PKG_VERSION"));
+    println!("oxcrawl {} vs DeepSeek Fetch", env!("CARGO_PKG_VERSION"));
     println!("public HTTPS, cache bypass, robots on, serial, same URL list");
-    println!("speedup = deepseek time / crawl4rs time");
+    println!("speedup = deepseek time / oxcrawl time");
     println!();
     println!(
         "{:<width$} {:>12} {:>12} {:>10}  content",
         "url",
-        "crawl4rs",
+        "oxcrawl",
         "deepseek",
         "speedup",
         width = NAME_WIDTH
@@ -156,7 +158,7 @@ async fn main() {
             ));
         }
         if !rs.error.is_empty() {
-            notes.push(format!("crawl4rs: {}", rs.error));
+            notes.push(format!("oxcrawl: {}", rs.error));
         }
         if !ds.error.is_empty() {
             notes.push(format!("deepseek: {}", ds.error));
@@ -177,7 +179,7 @@ async fn main() {
 
     println!();
     println!(
-        "speed  total  crawl4rs {:.1} ms  deepseek {:.1} ms  {}",
+        "speed  total  oxcrawl {:.1} ms  deepseek {:.1} ms  {}",
         rs_total_ms,
         ds_total_ms,
         if rs_total_ms > 0.0 && ds_total_ms > 0.0 {
@@ -186,22 +188,22 @@ async fn main() {
             "n/a".into()
         }
     );
-    println!("content  crawl4rs markdown {rs_chars}  deepseek markdown {ds_chars}");
+    println!("content  oxcrawl markdown {rs_chars}  deepseek markdown {ds_chars}");
     let rs_ok = rs_sides.iter().filter(|side| side.ok).count();
     let ds_ok = ds_sides.iter().filter(|side| side.ok).count();
     println!(
-        "success  crawl4rs {rs_ok}/{}  deepseek {ds_ok}/{}",
+        "success  oxcrawl {rs_ok}/{}  deepseek {ds_ok}/{}",
         URLS.len(),
         URLS.len()
     );
 
     if rs_total_ms >= ds_total_ms {
-        eprintln!("crawl4rs total wall time is not faster than DeepSeek");
+        eprintln!("oxcrawl total wall time is not faster than DeepSeek");
         failed = true;
     }
     let min_chars = (ds_chars as f64 * 0.9).ceil() as usize;
     if rs_chars < min_chars {
-        eprintln!("crawl4rs markdown {rs_chars} is below 90% of DeepSeek {ds_chars}");
+        eprintln!("oxcrawl markdown {rs_chars} is below 90% of DeepSeek {ds_chars}");
         failed = true;
     }
 
@@ -219,7 +221,7 @@ async fn main() {
 
 impl DeepSeek {
     fn new(api_key: String) -> Self {
-        crawl4rs_async::island::initialize();
+        oxcrawl_async::island::initialize();
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let https = HttpsConnectorBuilder::new()
             .with_webpki_roots()
@@ -269,7 +271,7 @@ impl DeepSeek {
         };
         let client = self.client.clone();
         let response =
-            match crawl4rs_async::island::spawn(async move { client.request(request).await }).await
+            match oxcrawl_async::island::spawn(async move { client.request(request).await }).await
             {
                 Ok(response) => response,
                 Err(err) => {
@@ -284,7 +286,7 @@ impl DeepSeek {
                 }
             };
         let status = response.status();
-        let bytes = match crawl4rs_async::island::spawn(async move {
+        let bytes = match oxcrawl_async::island::spawn(async move {
             response.into_body().collect().await
         })
         .await
@@ -350,7 +352,7 @@ impl DeepSeek {
     }
 }
 
-async fn time_crawl4rs(crawler: &Crawler, cfg: &CrawlerRunConfig, url: &str) -> Side {
+async fn time_oxcrawl(crawler: &Crawler, cfg: &CrawlerRunConfig, url: &str) -> Side {
     let started = Instant::now();
     let page = crawler.arun(url, cfg.clone()).await.into_iter().next();
     let ms = started.elapsed().as_secs_f64() * 1000.0;

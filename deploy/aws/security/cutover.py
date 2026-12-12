@@ -7,7 +7,7 @@ from ops import ROOT,aws,load,save,wait_snapshots
 import render
 
 
-def service(name):return aws("ecs","describe-services","--cluster","crawl4rs","--services","crawl4rs-"+name)["services"][0]
+def service(name):return aws("ecs","describe-services","--cluster","oxcrawl","--services","oxcrawl-"+name)["services"][0]
 
 
 def wait(check,label,seconds=300):
@@ -19,19 +19,19 @@ def wait(check,label,seconds=300):
 
 
 def stop(name):
-    aws("ecs","update-service","--cluster","crawl4rs","--service","crawl4rs-"+name,"--desired-count","0")
+    aws("ecs","update-service","--cluster","oxcrawl","--service","oxcrawl-"+name,"--desired-count","0")
     def stopped():
         s=service(name)
-        return s['runningCount']==s['pendingCount']==0 and not aws('ecs','list-tasks','--cluster','crawl4rs','--service-name','crawl4rs-'+name,'--desired-status','RUNNING')['taskArns']
+        return s['runningCount']==s['pendingCount']==0 and not aws('ecs','list-tasks','--cluster','oxcrawl','--service-name','oxcrawl-'+name,'--desired-status','RUNNING')['taskArns']
     wait(stopped,"fully stopped "+name)
 
 
 def healthy(name,definition):
     s=service(name)
     if s['taskDefinition']!=definition or s['runningCount']!=1 or s['pendingCount']!=0:return False
-    arns=aws('ecs','list-tasks','--cluster','crawl4rs','--service-name','crawl4rs-'+name)['taskArns']
+    arns=aws('ecs','list-tasks','--cluster','oxcrawl','--service-name','oxcrawl-'+name)['taskArns']
     if len(arns)!=1:return False
-    tasks=aws('ecs','describe-tasks','--cluster','crawl4rs','--tasks',*arns)['tasks']
+    tasks=aws('ecs','describe-tasks','--cluster','oxcrawl','--tasks',*arns)['tasks']
     return all(t.get('healthStatus')=='HEALTHY' and t['lastStatus']=='RUNNING' for t in tasks)
 
 
@@ -44,7 +44,7 @@ def policies(restore=False):
     aws('iam','put-role-policy','--role-name','oxcrawl-worker-regional-s3','--policy-name','SignedRequestEvidenceV1','--policy-document',json.dumps(worker))
     aws('s3api','put-bucket-policy','--bucket',render.BUCKET,'--policy',json.dumps(bucket))
     if not restore:
-        aws('iam','put-role-policy','--role-name','crawl4rs-gha-deploy','--policy-name','DenySigningAdministrationV1','--policy-document',json.dumps(load('candidate-deploy-role-deny-signer.json')))
+        aws('iam','put-role-policy','--role-name','oxcrawl-gha-deploy','--policy-name','DenySigningAdministrationV1','--policy-document',json.dumps(load('candidate-deploy-role-deny-signer.json')))
 
 
 def rollback():
@@ -52,7 +52,7 @@ def rollback():
     policies(restore=True)
     for name in ['worker','browser']:
         old=load(name+'-service-before.json')
-        aws('ecs','update-service',payload={'cluster':'crawl4rs','service':'crawl4rs-'+name,'taskDefinition':old['taskDefinition'],'desiredCount':old['desiredCount'],'deploymentConfiguration':old['deploymentConfiguration']})
+        aws('ecs','update-service',payload={'cluster':'oxcrawl','service':'oxcrawl-'+name,'taskDefinition':old['taskDefinition'],'desiredCount':old['desiredCount'],'deploymentConfiguration':old['deploymentConfiguration']})
     for name in ['worker','browser']:wait(lambda n=name:healthy(n,load(n+'-service-before.json')['taskDefinition']),"rollback "+name)
     save('rollback-complete.json',{'restored':{'worker':service('worker')['taskDefinition'],'browser':service('browser')['taskDefinition']}})
 
@@ -88,7 +88,7 @@ def apply():
         for name in ['worker','browser']:stop(name)
         for name in ['worker','browser']:
             old=load(name+'-service-before.json')
-            aws('ecs','update-service',payload={'cluster':'crawl4rs','service':'crawl4rs-'+name,'taskDefinition':registered[name],'desiredCount':1,'deploymentConfiguration':old['deploymentConfiguration']})
+            aws('ecs','update-service',payload={'cluster':'oxcrawl','service':'oxcrawl-'+name,'taskDefinition':registered[name],'desiredCount':1,'deploymentConfiguration':old['deploymentConfiguration']})
         for name in ['worker','browser']:wait(lambda n=name:healthy(n,registered[n]),'new '+name)
         policies()
         # Read back the actual policies, not only successful API status codes.

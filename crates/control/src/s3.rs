@@ -2,7 +2,7 @@ use crate::blob::BlobStore;
 use crate::error::ControlError;
 use async_trait::async_trait;
 use bytes::Bytes;
-use crawl4rs_core::MAX_STORED_OBJECT_BYTES;
+use oxcrawl_core::MAX_STORED_OBJECT_BYTES;
 use futures_util::{StreamExt, TryStreamExt};
 use object_store::ClientOptions;
 use object_store::aws::AmazonS3Builder;
@@ -37,21 +37,21 @@ impl S3Blob {
     }
 
     fn configured_region() -> Result<String, std::env::VarError> {
-        std::env::var("OXCRAWL_S3_REGION").or_else(|_| std::env::var("CRAWL4RS_S3_REGION"))
+        std::env::var("OXCRAWL_S3_REGION").or_else(|_| std::env::var("OXCRAWL_S3_REGION"))
     }
 
     fn build(bucket: &str, region: &str) -> Result<Self, ControlError> {
-        crawl4rs_async::island::initialize();
+        oxcrawl_async::island::initialize();
         // Construct the upstream client while the island runtime is entered so
         // its reqwest/Tokio internals bind to the excluded-client handle.
-        crawl4rs_async::island::with_entered(|| {
+        oxcrawl_async::island::with_entered(|| {
             let mut builder = AmazonS3Builder::from_env()
                 .with_bucket_name(bucket)
                 .with_region(region)
                 .with_allow_http(false)
                 .with_http_connector(StorageHttpConnector);
             let endpoint = std::env::var("OXCRAWL_S3_ENDPOINT")
-                .or_else(|_| std::env::var("CRAWL4RS_S3_ENDPOINT"))
+                .or_else(|_| std::env::var("OXCRAWL_S3_ENDPOINT"))
                 .ok()
                 .or_else(|| builder.get_config_value(&AmazonS3ConfigKey::Endpoint));
             if let Some(endpoint) = endpoint {
@@ -197,7 +197,7 @@ impl BlobStore for S3Blob {
             },
             ..Default::default()
         };
-        crawl4rs_async::island::spawn(async move {
+        oxcrawl_async::island::spawn(async move {
             store
                 .put_opts(&path, payload, options)
                 .await
@@ -219,7 +219,7 @@ impl BlobStore for S3Blob {
         let store = Arc::clone(&self.store);
         let prefix = Path::from(prefix);
         let after = after.to_string();
-        crawl4rs_async::island::spawn(async move {
+        oxcrawl_async::island::spawn(async move {
             let stream = if after.is_empty() {
                 store.list(Some(&prefix))
             } else {
@@ -238,7 +238,7 @@ impl BlobStore for S3Blob {
     async fn get(&self, key: &str) -> Result<Option<Vec<u8>>, ControlError> {
         let store = Arc::clone(&self.store);
         let path = Path::from(key);
-        crawl4rs_async::island::spawn(async move {
+        oxcrawl_async::island::spawn(async move {
             match store.get(&path).await {
                 Ok(result) => read_object(result).await.map(Some),
                 Err(object_store::Error::NotFound { .. }) => Ok(None),
@@ -251,7 +251,7 @@ impl BlobStore for S3Blob {
     async fn delete(&self, key: &str) -> Result<(), ControlError> {
         let store = Arc::clone(&self.store);
         let path = Path::from(key);
-        crawl4rs_async::island::spawn(async move {
+        oxcrawl_async::island::spawn(async move {
             match store.delete(&path).await {
                 Ok(()) => Ok(()),
                 Err(object_store::Error::NotFound { .. }) => Ok(()),

@@ -8,8 +8,8 @@ use crate::model::{
     header_value, html_browser_upgrade, html_redirect_location, meta_charset, response_set_cookies,
 };
 use crate::traits::{BuiltinDocumentParser, DocumentParser, HostDelay, HostPace, Pipeline};
-use crawl4rs_async::JoinSet;
-use crawl4rs_async::sync::mpsc;
+use oxcrawl_async::JoinSet;
+use oxcrawl_async::sync::mpsc;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -190,7 +190,7 @@ impl Pipeline {
         let entered_at_ms = now_ms();
         let validation = cfg.validate();
         let started_at_ms = if !delay.is_zero() && validation.is_ok() {
-            crawl4rs_async::sleep(delay).await;
+            oxcrawl_async::sleep(delay).await;
             // Approval may have expired while the batch item was waiting.
             if let Err(error) = self.validate_approved_source(url, cfg.content_purpose) {
                 return CrawlResult::failure_with_code("", error.failure_code(), error.to_string());
@@ -235,7 +235,7 @@ impl Pipeline {
             if remaining == 0 {
                 None
             } else {
-                crawl4rs_async::timeout(
+                oxcrawl_async::timeout(
                     Duration::from_millis(remaining),
                     // Keep the acquisition future out of its callers' poll frames.
                     Box::pin(self.arun_inner(url, &cfg)),
@@ -492,8 +492,8 @@ impl Pipeline {
             let mut options = cfg.clone();
             options.body_prefix = Some(tx);
             let fetch = self.fetch_with_retries(url, &options);
-            crawl4rs_async::pin!(fetch);
-            crawl4rs_async::select! {
+            oxcrawl_async::pin!(fetch);
+            oxcrawl_async::select! {
                 result = &mut fetch => (result, None),
                 prefix = rx.recv() => {
                     let processor = self.process.clone();
@@ -726,7 +726,7 @@ impl Pipeline {
         };
         let pipeline = Arc::new(self.clone());
         let audit = crate::request_signing::current_request_audit();
-        crawl4rs_async::spawn_detached(async move {
+        oxcrawl_async::spawn_detached(async move {
             if workers == 0 || out_tx.is_closed() {
                 return;
             }
@@ -766,7 +766,7 @@ impl Pipeline {
                     ));
                     started.insert(task.id(), (idx, url));
                 }
-                let joined = crawl4rs_async::select! {
+                let joined = oxcrawl_async::select! {
                     biased;
                     _ = out_tx.closed() => break,
                     joined = set.join_next_with_id() => joined,
@@ -794,10 +794,10 @@ impl Pipeline {
         out_rx
     }
 
-    fn acquisition_deadline(cfg: &CrawlerRunConfig) -> crawl4rs_async::Instant {
+    fn acquisition_deadline(cfg: &CrawlerRunConfig) -> oxcrawl_async::Instant {
         // Keep time for parsing a returned body within the same page deadline.
         let reserve = (cfg.timeout() / 10).min(Duration::from_secs(2));
-        crawl4rs_async::Instant::now() + cfg.remaining_timeout().saturating_sub(reserve)
+        oxcrawl_async::Instant::now() + cfg.remaining_timeout().saturating_sub(reserve)
     }
 
     async fn fetch_with_retries(
@@ -833,7 +833,7 @@ impl Pipeline {
                 Some(page) => self.status_retry_wait(&host, page).await,
                 None => self.host_pace.request_wait(&host)?,
             };
-            let remaining = deadline.saturating_duration_since(crawl4rs_async::Instant::now());
+            let remaining = deadline.saturating_duration_since(oxcrawl_async::Instant::now());
             if wait >= remaining {
                 if let Some(page) = last_response {
                     if cfg.batch_retry_503 && page.status == 503 {
@@ -883,7 +883,7 @@ impl Pipeline {
                             log_batch_retry_skipped(
                                 "access_restricted",
                                 None,
-                                deadline.saturating_duration_since(crawl4rs_async::Instant::now()),
+                                deadline.saturating_duration_since(oxcrawl_async::Instant::now()),
                             );
                         }
                         return Ok(page);
@@ -893,7 +893,7 @@ impl Pipeline {
                             log_batch_retry_skipped(
                                 "retry_budget_exhausted",
                                 None,
-                                deadline.saturating_duration_since(crawl4rs_async::Instant::now()),
+                                deadline.saturating_duration_since(oxcrawl_async::Instant::now()),
                             );
                             return Ok(page);
                         }
@@ -906,10 +906,10 @@ impl Pipeline {
                         && (limited
                             || RETRY_BACKOFF
                                 < deadline
-                                    .saturating_duration_since(crawl4rs_async::Instant::now()))
+                                    .saturating_duration_since(oxcrawl_async::Instant::now()))
                     {
                         if !limited {
-                            crawl4rs_async::sleep(RETRY_BACKOFF).await;
+                            oxcrawl_async::sleep(RETRY_BACKOFF).await;
                         }
                         last_response = Some(page);
                         attempt += 1;
@@ -951,9 +951,9 @@ impl Pipeline {
                     );
                     if attempt < remaining_retries
                         && retry_backoff.max(self.host_pace.remaining(&retry_origin))
-                            < deadline.saturating_duration_since(crawl4rs_async::Instant::now())
+                            < deadline.saturating_duration_since(oxcrawl_async::Instant::now())
                     {
-                        crawl4rs_async::sleep(retry_backoff).await;
+                        oxcrawl_async::sleep(retry_backoff).await;
                         attempt += 1;
                         continue;
                     }
@@ -981,7 +981,7 @@ impl Pipeline {
             ));
         }
         crate::validate_network_config(self, cfg)?;
-        let deadline = crawl4rs_async::Instant::now() + cfg.remaining_timeout();
+        let deadline = oxcrawl_async::Instant::now() + cfg.remaining_timeout();
         self.fetch_page_network(url, cfg, proxy, deadline, &mut None)
             .await
     }
@@ -991,7 +991,7 @@ impl Pipeline {
         url: &str,
         cfg: &CrawlerRunConfig,
         proxy: Option<crate::config::ProxyConfig>,
-        deadline: crawl4rs_async::Instant,
+        deadline: oxcrawl_async::Instant,
         redirect_retry: &mut Option<RedirectRetry>,
     ) -> Result<FetchedPage, CrawlError> {
         // The caller checked static options. Source approval can expire between attempts.
@@ -1001,10 +1001,10 @@ impl Pipeline {
                 "approved source mode forbids proxies".into(),
             ));
         }
-        if deadline <= crawl4rs_async::Instant::now() {
+        if deadline <= oxcrawl_async::Instant::now() {
             return Err(network_timeout_error(url, cfg));
         }
-        crawl4rs_async::timeout_at(
+        oxcrawl_async::timeout_at(
             deadline,
             self.fetch_network_inner(url, cfg, proxy, deadline, redirect_retry),
         )
@@ -1016,7 +1016,7 @@ impl Pipeline {
         url: &str,
         cfg: &CrawlerRunConfig,
         proxy: Option<crate::config::ProxyConfig>,
-        deadline: crawl4rs_async::Instant,
+        deadline: oxcrawl_async::Instant,
         redirect_retry: &mut Option<RedirectRetry>,
     ) -> Result<FetchedPage, CrawlError> {
         let (mut req, mut signals, mut approval_expires_at, first_hop) =
@@ -1029,7 +1029,7 @@ impl Pipeline {
                 )
             } else {
                 let mut req = FetchRequest::from_run(url, cfg, &self.browser_config);
-                req.timeout = deadline.saturating_duration_since(crawl4rs_async::Instant::now());
+                req.timeout = deadline.saturating_duration_since(oxcrawl_async::Instant::now());
                 req.proxy = proxy.or(req.proxy);
                 req.follow_redirects = false;
                 req.allow_large_pdf = self.approved_sources.is_none() && cfg.parses("pdf");
@@ -1078,7 +1078,7 @@ impl Pipeline {
                 req.network_policy = Some(self.network_policy_until(cfg, approval_expires_at));
             }
             req.url = current.clone();
-            req.timeout = deadline.saturating_duration_since(crawl4rs_async::Instant::now());
+            req.timeout = deadline.saturating_duration_since(oxcrawl_async::Instant::now());
             if req.timeout.is_zero() {
                 return Err(network_timeout_error(&current, cfg));
             }
@@ -1086,7 +1086,7 @@ impl Pipeline {
             let index = cfg.begin_attempt(&current, mode)?;
             let started = Instant::now();
             let response = self.dispatch(&req, mode).await;
-            let response_at = crawl4rs_async::Instant::now();
+            let response_at = oxcrawl_async::Instant::now();
             record_attempt(cfg, index, mode, started, &response);
             let mut page = match response {
                 Ok(page) => page,
@@ -1163,7 +1163,7 @@ impl Pipeline {
                         )
                         .diagnosed(FailureCode::HttpStatus));
                     }
-                    crawl4rs_async::sleep_until(response_at + delay).await;
+                    oxcrawl_async::sleep_until(response_at + delay).await;
                 }
                 // HTTP dispatch validates each destination before invoking the
                 // fetcher and preserves typed DNS errors for the retry loop.
@@ -1625,7 +1625,7 @@ impl Pipeline {
         let mut page = page;
         if page.truncated {
             page.headers
-                .push(("x-crawl4rs-truncated".into(), "1".into()));
+                .push(("x-oxcrawl-truncated".into(), "1".into()));
         }
         if let Some(context) = &cfg.execution {
             context.report.lock().unwrap().parsing =
@@ -1904,7 +1904,7 @@ async fn screen_initial_public_url(url: &str, cfg: &CrawlerRunConfig) -> Result<
         report.retries_used += 1;
     }
     // The resolver coalesces callers behind the recently failed lookup.
-    crawl4rs_async::sleep(DNS_FAILURE_CACHE_TTL).await;
+    oxcrawl_async::sleep(DNS_FAILURE_CACHE_TTL).await;
     screen_public_url_diagnosed(url).await
 }
 
@@ -2018,7 +2018,7 @@ impl HostPace {
     pub async fn robots_slot(
         &self,
         url: &str,
-    ) -> Result<crawl4rs_async::sync::OwnedMutexGuard<Instant>, CrawlError> {
+    ) -> Result<oxcrawl_async::sync::OwnedMutexGuard<Instant>, CrawlError> {
         let key = crate::origin(url)?;
         let gate = self.origin_gate(&key).await?;
         let mut guard = gate.lock_owned().await;
@@ -2035,7 +2035,7 @@ impl HostPace {
                 "origin policy wait exceeds robots lookup deadline",
             ));
         }
-        crawl4rs_async::sleep(wait).await;
+        oxcrawl_async::sleep(wait).await;
         *guard = if self.regional.get().is_some() {
             Instant::now()
         } else {
@@ -2630,12 +2630,12 @@ mod tests {
         }
         let legacy = HostPace::new();
         drop(legacy.robots_slot("https://example.test/").await.unwrap());
-        let before = crawl4rs_async::Instant::now();
+        let before = oxcrawl_async::Instant::now();
         drop(legacy.robots_slot("https://example.test/").await.unwrap());
         assert!(before.elapsed() >= Duration::from_secs(1));
         let regional = HostPace::new();
         regional.set_regional_limiter(Arc::new(Budget)).unwrap();
-        let before = crawl4rs_async::Instant::now();
+        let before = oxcrawl_async::Instant::now();
         drop(regional.robots_slot("https://example.test/").await.unwrap());
         drop(regional.robots_slot("https://example.test/").await.unwrap());
         // Orchestration Instant is wall-clock (std); regional mode must not sleep.

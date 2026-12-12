@@ -27,7 +27,7 @@ class TokenEfficiencyTests(unittest.TestCase):
                         "markdown": {"raw_markdown": "1234" if label == "baseline" else "12"},
                         "content_quality": {"input_format": "html", "truncated": capped,
                                             "warnings": ["fit_html_truncated"] if capped else []},
-                        "response_headers": [["x-crawl4rs-truncated", "1"]]
+                        "response_headers": [["x-oxcrawl-truncated", "1"]]
                         if capped and name == "wire_cap" else [],
                     }))
             score = {"capture_complete": True, "comparison_valid": True, "rows": rows}

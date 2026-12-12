@@ -1,6 +1,6 @@
 use crate::error::ControlError;
 use bytes::Bytes;
-use crawl4rs_async::hyper_exec::IslandExecutor;
+use oxcrawl_async::hyper_exec::IslandExecutor;
 use hmac::{Hmac, KeyInit, Mac};
 use http_body_util::Full;
 use hyper::Request;
@@ -34,16 +34,16 @@ pub fn sign(secret: &str, body: &[u8]) -> String {
 /// construction or transport fails, or the response is outside the 2xx range.
 /// Screening and receipt of the response headers share a 10-second timeout.
 pub async fn deliver(url: &str, secret: Option<&str>, body: &[u8]) -> Result<u16, ControlError> {
-    crawl4rs_async::island::initialize();
+    oxcrawl_async::island::initialize();
     let url = url.to_string();
     let secret = secret.map(str::to_owned);
     let body = body.to_vec();
-    crawl4rs_async::island::spawn(async move {
+    oxcrawl_async::island::spawn(async move {
         deliver_before_deadline(
             &url,
             secret.as_deref(),
             &body,
-            crawl4rs_core::screen_public_url(&url),
+            oxcrawl_core::screen_public_url(&url),
         )
         .await
     })

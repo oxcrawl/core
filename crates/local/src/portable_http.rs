@@ -119,8 +119,8 @@ pub(crate) fn drive_connection(stream: std::net::TcpStream, app: Router) {
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
-    crawl4rs_async::island::initialize();
-    let _entered = crawl4rs_async::island::handle().enter();
+    oxcrawl_async::island::initialize();
+    let _entered = oxcrawl_async::island::handle().enter();
     let connection = hyper::server::conn::http1::Builder::new()
         .serve_connection(BlockingIo { stream }, TowerToHyperService::new(app));
     if let Err(error) = block_on(connection) {
@@ -133,7 +133,7 @@ pub async fn serve_mcp_http(
     addr: SocketAddr,
     token: Option<String>,
     server: LocalMcp,
-    mut shutdown: crawl4rs_async::sync::watch::Receiver<bool>,
+    mut shutdown: oxcrawl_async::sync::watch::Receiver<bool>,
 ) -> std::io::Result<SocketAddr> {
     let listener = std::net::TcpListener::bind(addr)?;
     listener.set_nonblocking(true)?;
@@ -154,14 +154,14 @@ pub async fn serve_mcp_http(
         if *shutdown.borrow() || done_rx.try_recv().is_ok() {
             break;
         }
-        crawl4rs_async::select! {
+        oxcrawl_async::select! {
             biased;
             result = shutdown.changed() => {
                 if result.is_ok() {
                     break;
                 }
             }
-            _ = crawl4rs_async::sleep(Duration::from_millis(200)) => {}
+            _ = oxcrawl_async::sleep(Duration::from_millis(200)) => {}
         }
     }
     stop.store(true, Ordering::Relaxed);

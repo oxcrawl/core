@@ -6,11 +6,11 @@
 //! `scripts/crawl4ai_compare.py` times crawl4ai on the same URLs. The table is
 //! the CI log.
 
-use crawl4rs::{
+use oxcrawl::{
     CacheMode, Crawler, CrawlerRunConfig, DeepCrawlConfig, DeepStrategy, FetchMode, Options,
     PageProcessor,
 };
-use crawl4rs_html::HtmlProcessor;
+use oxcrawl_html::HtmlProcessor;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -119,7 +119,7 @@ async fn main() {
     let batch: Vec<String> = (1..=LEAVES).map(|i| format!("{origin}/p/{i}")).collect();
     let article = article_html();
 
-    let cache_dir = std::env::temp_dir().join(format!("crawl4rs-compare-{}", std::process::id()));
+    let cache_dir = std::env::temp_dir().join(format!("oxcrawl-compare-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&cache_dir);
     let crawler = Crawler::bootstrap(Options {
         shards: 1,
@@ -131,24 +131,26 @@ async fn main() {
         local_browser: true,
         request_signer: None,
         require_request_signing: false,
+        sign_requests: true,
+        unpaced: false,
     })
     .expect("bootstrap");
 
-    eprintln!("warmup crawl4rs");
+    eprintln!("warmup oxcrawl");
     let _ = crawler.arun(&single, run_cfg(None)).await;
 
-    eprintln!("time crawl4rs single");
+    eprintln!("time oxcrawl single");
     let rs_single = time_single(&crawler, &single).await;
-    eprintln!("time crawl4rs batch");
+    eprintln!("time oxcrawl batch");
     let rs_batch = time_batch(&crawler, &batch).await;
-    eprintln!("time crawl4rs deep");
+    eprintln!("time oxcrawl deep");
     let rs_deep = time_deep(&crawler, &deep).await;
-    eprintln!("time crawl4rs markdown");
+    eprintln!("time oxcrawl markdown");
     let rs_markdown = time_markdown(&article);
-    eprintln!("time crawl4rs live https");
+    eprintln!("time oxcrawl live https");
     let mut rs_live = Vec::with_capacity(LIVE.len());
     for item in LIVE {
-        eprintln!("time crawl4rs {}", item.name);
+        eprintln!("time oxcrawl {}", item.name);
         rs_live.push(time_live(&crawler, item).await);
     }
 
@@ -177,16 +179,16 @@ async fn main() {
     let ai_markdown = side(&ai, "markdown");
 
     println!(
-        "crawl4rs {pkg} vs crawl4ai {version}",
+        "oxcrawl {pkg} vs crawl4ai {version}",
         pkg = env!("CARGO_PKG_VERSION")
     );
     println!("localhost HTTP, cache bypass, robots off, concurrency 8, mean_delay 0");
-    println!("speedup = crawl4ai time / crawl4rs time");
+    println!("speedup = crawl4ai time / oxcrawl time");
     println!();
     println!(
         "{:<width$} {:>12} {:>12} {:>10}  result",
         "scenario",
-        "crawl4rs",
+        "oxcrawl",
         "crawl4ai",
         "speedup",
         width = NAME_WIDTH
@@ -255,7 +257,7 @@ fn print_row(name: &str, rs: &Side, ai: &Side, count: &str, expect: &str) -> boo
         rs.ok_pages, rs.pages, ai.ok_pages, ai.pages
     ));
     if !rs.error.is_empty() {
-        notes.push(format!("crawl4rs: {}", rs.error));
+        notes.push(format!("oxcrawl: {}", rs.error));
     }
     if !ai.error.is_empty() {
         notes.push(format!("crawl4ai: {}", ai.error));
@@ -377,7 +379,7 @@ async fn time_batch(crawler: &Crawler, urls: &[String]) -> Side {
 async fn time_live(crawler: &Crawler, item: &LiveCase) -> Side {
     let mut side = time_live_once(crawler, item).await;
     if !side.ok {
-        crawl4rs_async::sleep(Duration::from_millis(400)).await;
+        oxcrawl_async::sleep(Duration::from_millis(400)).await;
         side = time_live_once(crawler, item).await;
     }
     side
@@ -447,7 +449,7 @@ async fn time_deep(crawler: &Crawler, url: &str) -> Side {
 }
 
 fn time_markdown(html: &str) -> Side {
-    let page = crawl4rs::FetchedPage {
+    let page = oxcrawl::FetchedPage {
         url: "http://127.0.0.1/article".into(),
         final_url: "http://127.0.0.1/article".into(),
         status: 200,
@@ -457,7 +459,7 @@ fn time_markdown(html: &str) -> Side {
         screenshot: None,
         pdf: None,
         js_result: None,
-        ..crawl4rs::FetchedPage::default()
+        ..oxcrawl::FetchedPage::default()
     };
     let cfg = CrawlerRunConfig::default();
     let started = Instant::now();
@@ -475,7 +477,7 @@ fn time_markdown(html: &str) -> Side {
     }
 }
 
-fn note_pages(ms: f64, pages: &[crawl4rs::CrawlResult], contains: impl Fn(&str) -> bool) -> Side {
+fn note_pages(ms: f64, pages: &[oxcrawl::CrawlResult], contains: impl Fn(&str) -> bool) -> Side {
     let text = pages
         .iter()
         .map(|page| page.markdown.raw.as_str())
@@ -514,7 +516,7 @@ async fn crawl4ai(
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("scripts/crawl4ai_compare.py"));
     let spec = json!({
-        "ua": crawl4rs::default_user_agent(),
+        "ua": oxcrawl::default_user_agent(),
         "origin": origin,
         "single_url": single,
         "batch_urls": batch,
@@ -540,8 +542,8 @@ async fn crawl4ai(
             "markdown": NEEDLE_SINGLE,
         }
     });
-    crawl4rs_async::island::initialize();
-    crawl4rs_async::island::spawn(async move {
+    oxcrawl_async::island::initialize();
+    oxcrawl_async::island::spawn(async move {
         use tokio::io::AsyncWriteExt;
         let mut child = tokio::process::Command::new(python)
             .arg(&script)
@@ -554,7 +556,7 @@ async fn crawl4ai(
         let mut stdin = child.stdin.take().expect("stdin");
         stdin.write_all(spec.to_string().as_bytes()).await?;
         drop(stdin);
-        let output = crawl4rs_async::timeout(Duration::from_secs(360), child.wait_with_output())
+        let output = oxcrawl_async::timeout(Duration::from_secs(360), child.wait_with_output())
             .await
             .map_err(|_| {
                 std::io::Error::new(std::io::ErrorKind::TimedOut, "crawl4ai timed out")

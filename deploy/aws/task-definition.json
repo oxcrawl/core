@@ -1,10 +1,10 @@
 {
-  "family": "crawl4rs",
+  "family": "oxcrawl",
   "networkMode": "host",
   "requiresCompatibilities": [
     "EC2"
   ],
-  "executionRoleArn": "arn:aws:iam::123456789012:role/crawl4rs-ecs-execution",
+  "executionRoleArn": "arn:aws:iam::123456789012:role/oxcrawl-ecs-execution",
   "containerDefinitions": [
     {
       "name": "pd",
@@ -17,12 +17,12 @@
         "/pd-server"
       ],
       "command": [
-        "--name=crawl4rs-pd-0",
+        "--name=oxcrawl-pd-0",
         "--client-urls=http://127.0.0.1:2379",
         "--peer-urls=http://127.0.0.1:2380",
-        "--advertise-client-urls=http://crawl4rs-pd-0.crawl4rs-pd:2379",
-        "--advertise-peer-urls=http://crawl4rs-pd-0.crawl4rs-pd:2380",
-        "--initial-cluster=crawl4rs-pd-0=http://crawl4rs-pd-0.crawl4rs-pd:2380",
+        "--advertise-client-urls=http://oxcrawl-pd-0.oxcrawl-pd:2379",
+        "--advertise-peer-urls=http://oxcrawl-pd-0.oxcrawl-pd:2380",
+        "--initial-cluster=oxcrawl-pd-0=http://oxcrawl-pd-0.oxcrawl-pd:2380",
         "--data-dir=/data"
       ],
       "environment": [],
@@ -36,11 +36,11 @@
       "volumesFrom": [],
       "extraHosts": [
         {
-          "hostname": "crawl4rs-pd-0.crawl4rs-pd",
+          "hostname": "oxcrawl-pd-0.oxcrawl-pd",
           "ipAddress": "127.0.0.1"
         },
         {
-          "hostname": "crawl4rs-tikv-0.crawl4rs-tikv",
+          "hostname": "oxcrawl-tikv-0.oxcrawl-tikv",
           "ipAddress": "127.0.0.1"
         }
       ],
@@ -54,9 +54,9 @@
       "logConfiguration": {
         "logDriver": "awslogs",
         "options": {
-          "awslogs-group": "/ecs/crawl4rs",
+          "awslogs-group": "/ecs/oxcrawl",
           "awslogs-region": "ap-northeast-1",
-          "awslogs-stream-prefix": "crawl4rs"
+          "awslogs-stream-prefix": "oxcrawl"
         }
       },
       "systemControls": []
@@ -73,9 +73,9 @@
       ],
       "command": [
         "--addr=127.0.0.1:20160",
-        "--advertise-addr=crawl4rs-tikv-0.crawl4rs-tikv:20160",
+        "--advertise-addr=oxcrawl-tikv-0.oxcrawl-tikv:20160",
         "--status-addr=127.0.0.1:20180",
-        "--pd=crawl4rs-pd-0.crawl4rs-pd:2379",
+        "--pd=oxcrawl-pd-0.oxcrawl-pd:2379",
         "--data-dir=/data"
       ],
       "environment": [],
@@ -95,11 +95,11 @@
       ],
       "extraHosts": [
         {
-          "hostname": "crawl4rs-pd-0.crawl4rs-pd",
+          "hostname": "oxcrawl-pd-0.oxcrawl-pd",
           "ipAddress": "127.0.0.1"
         },
         {
-          "hostname": "crawl4rs-tikv-0.crawl4rs-tikv",
+          "hostname": "oxcrawl-tikv-0.oxcrawl-tikv",
           "ipAddress": "127.0.0.1"
         }
       ],
@@ -113,9 +113,9 @@
       "logConfiguration": {
         "logDriver": "awslogs",
         "options": {
-          "awslogs-group": "/ecs/crawl4rs",
+          "awslogs-group": "/ecs/oxcrawl",
           "awslogs-region": "ap-northeast-1",
-          "awslogs-stream-prefix": "crawl4rs"
+          "awslogs-stream-prefix": "oxcrawl"
         }
       },
       "systemControls": []
@@ -135,7 +135,7 @@
       "environment": [
         {
           "name": "POSTGRES_USER",
-          "value": "crawl4rs"
+          "value": "oxcrawl"
         },
         {
           "name": "PGDATA",
@@ -143,7 +143,7 @@
         },
         {
           "name": "POSTGRES_DB",
-          "value": "crawl4rs"
+          "value": "oxcrawl"
         }
       ],
       "mountPoints": [
@@ -157,21 +157,21 @@
       "secrets": [
         {
           "name": "POSTGRES_PASSWORD",
-          "valueFrom": "arn:aws:ssm:ap-northeast-1:123456789012:parameter/crawl4rs/postgres-password"
+          "valueFrom": "arn:aws:ssm:ap-northeast-1:123456789012:parameter/oxcrawl/postgres-password"
         }
       ],
       "logConfiguration": {
         "logDriver": "awslogs",
         "options": {
-          "awslogs-group": "/ecs/crawl4rs",
+          "awslogs-group": "/ecs/oxcrawl",
           "awslogs-region": "ap-northeast-1",
-          "awslogs-stream-prefix": "crawl4rs"
+          "awslogs-stream-prefix": "oxcrawl"
         }
       },
       "healthCheck": {
         "command": [
           "CMD-SHELL",
-          "pg_isready -h 127.0.0.1 -U crawl4rs -d crawl4rs"
+          "pg_isready -h 127.0.0.1 -U oxcrawl -d oxcrawl"
         ],
         "interval": 10,
         "timeout": 5,
@@ -182,7 +182,7 @@
     },
     {
       "name": "admit",
-      "image": "123456789012.dkr.ecr.ap-northeast-1.amazonaws.com/crawl4rs@sha256:b5130aeb104c784cce7a494719ff90d0444bc3d536d970e9448f0a24ace294ae",
+      "image": "123456789012.dkr.ecr.ap-northeast-1.amazonaws.com/oxcrawl@sha256:b5130aeb104c784cce7a494719ff90d0444bc3d536d970e9448f0a24ace294ae",
       "cpu": 0,
       "memoryReservation": 192,
       "portMappings": [],
@@ -196,19 +196,19 @@
       ],
       "environment": [
         {
-          "name": "CRAWL4RS_TIKV_PD",
-          "value": "crawl4rs-pd-0.crawl4rs-pd:2379"
+          "name": "OXCRAWL_TIKV_PD",
+          "value": "oxcrawl-pd-0.oxcrawl-pd:2379"
         },
         {
-          "name": "CRAWL4RS_DATA",
-          "value": "/var/lib/crawl4rs"
+          "name": "OXCRAWL_DATA",
+          "value": "/var/lib/oxcrawl"
         },
         {
-          "name": "CRAWL4RS_ROLE",
+          "name": "OXCRAWL_ROLE",
           "value": "admit"
         },
         {
-          "name": "CRAWL4RS_PARTITIONS",
+          "name": "OXCRAWL_PARTITIONS",
           "value": "256"
         },
         {
@@ -219,15 +219,15 @@
       "mountPoints": [
         {
           "sourceVolume": "worker",
-          "containerPath": "/var/lib/crawl4rs",
+          "containerPath": "/var/lib/oxcrawl",
           "readOnly": false
         }
       ],
       "volumesFrom": [],
       "secrets": [
         {
-          "name": "CRAWL4RS_INTERNAL_TOKEN",
-          "valueFrom": "arn:aws:ssm:ap-northeast-1:123456789012:parameter/crawl4rs/internal-token"
+          "name": "OXCRAWL_INTERNAL_TOKEN",
+          "valueFrom": "arn:aws:ssm:ap-northeast-1:123456789012:parameter/oxcrawl/internal-token"
         }
       ],
       "dependsOn": [
@@ -236,14 +236,14 @@
           "condition": "START"
         }
       ],
-      "workingDirectory": "/var/lib/crawl4rs",
+      "workingDirectory": "/var/lib/oxcrawl",
       "extraHosts": [
         {
-          "hostname": "crawl4rs-pd-0.crawl4rs-pd",
+          "hostname": "oxcrawl-pd-0.oxcrawl-pd",
           "ipAddress": "127.0.0.1"
         },
         {
-          "hostname": "crawl4rs-tikv-0.crawl4rs-tikv",
+          "hostname": "oxcrawl-tikv-0.oxcrawl-tikv",
           "ipAddress": "127.0.0.1"
         }
       ],
@@ -257,16 +257,16 @@
       "logConfiguration": {
         "logDriver": "awslogs",
         "options": {
-          "awslogs-group": "/ecs/crawl4rs",
+          "awslogs-group": "/ecs/oxcrawl",
           "awslogs-region": "ap-northeast-1",
-          "awslogs-stream-prefix": "crawl4rs"
+          "awslogs-stream-prefix": "oxcrawl"
         }
       },
       "systemControls": []
     },
     {
       "name": "fetch-0",
-      "image": "123456789012.dkr.ecr.ap-northeast-1.amazonaws.com/crawl4rs@sha256:b5130aeb104c784cce7a494719ff90d0444bc3d536d970e9448f0a24ace294ae",
+      "image": "123456789012.dkr.ecr.ap-northeast-1.amazonaws.com/oxcrawl@sha256:b5130aeb104c784cce7a494719ff90d0444bc3d536d970e9448f0a24ace294ae",
       "cpu": 0,
       "memoryReservation": 192,
       "portMappings": [],
@@ -280,39 +280,39 @@
       ],
       "environment": [
         {
-          "name": "CRAWL4RS_TIKV_PD",
-          "value": "crawl4rs-pd-0.crawl4rs-pd:2379"
+          "name": "OXCRAWL_TIKV_PD",
+          "value": "oxcrawl-pd-0.oxcrawl-pd:2379"
         },
         {
-          "name": "CRAWL4RS_DATA",
-          "value": "/var/lib/crawl4rs"
+          "name": "OXCRAWL_DATA",
+          "value": "/var/lib/oxcrawl"
         },
         {
-          "name": "CRAWL4RS_ROLE",
+          "name": "OXCRAWL_ROLE",
           "value": "fetch"
         },
         {
-          "name": "CRAWL4RS_REPLICA_ID",
+          "name": "OXCRAWL_REPLICA_ID",
           "value": "fetch-0"
         },
         {
-          "name": "CRAWL4RS_PARTITIONS",
+          "name": "OXCRAWL_PARTITIONS",
           "value": "256"
         },
         {
-          "name": "CRAWL4RS_SQPOLL",
+          "name": "OXCRAWL_SQPOLL",
           "value": "1"
         },
         {
-          "name": "CRAWL4RS_KTLS",
+          "name": "OXCRAWL_KTLS",
           "value": "1"
         },
         {
-          "name": "CRAWL4RS_STREAMS",
+          "name": "OXCRAWL_STREAMS",
           "value": "4"
         },
         {
-          "name": "CRAWL4RS_HOST_CAP",
+          "name": "OXCRAWL_HOST_CAP",
           "value": "64"
         },
         {
@@ -323,15 +323,15 @@
       "mountPoints": [
         {
           "sourceVolume": "worker",
-          "containerPath": "/var/lib/crawl4rs",
+          "containerPath": "/var/lib/oxcrawl",
           "readOnly": false
         }
       ],
       "volumesFrom": [],
       "secrets": [
         {
-          "name": "CRAWL4RS_INTERNAL_TOKEN",
-          "valueFrom": "arn:aws:ssm:ap-northeast-1:123456789012:parameter/crawl4rs/internal-token"
+          "name": "OXCRAWL_INTERNAL_TOKEN",
+          "valueFrom": "arn:aws:ssm:ap-northeast-1:123456789012:parameter/oxcrawl/internal-token"
         }
       ],
       "dependsOn": [
@@ -340,14 +340,14 @@
           "condition": "START"
         }
       ],
-      "workingDirectory": "/var/lib/crawl4rs",
+      "workingDirectory": "/var/lib/oxcrawl",
       "extraHosts": [
         {
-          "hostname": "crawl4rs-pd-0.crawl4rs-pd",
+          "hostname": "oxcrawl-pd-0.oxcrawl-pd",
           "ipAddress": "127.0.0.1"
         },
         {
-          "hostname": "crawl4rs-tikv-0.crawl4rs-tikv",
+          "hostname": "oxcrawl-tikv-0.oxcrawl-tikv",
           "ipAddress": "127.0.0.1"
         }
       ],
@@ -374,16 +374,16 @@
       "logConfiguration": {
         "logDriver": "awslogs",
         "options": {
-          "awslogs-group": "/ecs/crawl4rs",
+          "awslogs-group": "/ecs/oxcrawl",
           "awslogs-region": "ap-northeast-1",
-          "awslogs-stream-prefix": "crawl4rs"
+          "awslogs-stream-prefix": "oxcrawl"
         }
       },
       "systemControls": []
     },
     {
       "name": "fetch-1",
-      "image": "123456789012.dkr.ecr.ap-northeast-1.amazonaws.com/crawl4rs@sha256:b5130aeb104c784cce7a494719ff90d0444bc3d536d970e9448f0a24ace294ae",
+      "image": "123456789012.dkr.ecr.ap-northeast-1.amazonaws.com/oxcrawl@sha256:b5130aeb104c784cce7a494719ff90d0444bc3d536d970e9448f0a24ace294ae",
       "cpu": 0,
       "memoryReservation": 192,
       "portMappings": [],
@@ -397,39 +397,39 @@
       ],
       "environment": [
         {
-          "name": "CRAWL4RS_TIKV_PD",
-          "value": "crawl4rs-pd-0.crawl4rs-pd:2379"
+          "name": "OXCRAWL_TIKV_PD",
+          "value": "oxcrawl-pd-0.oxcrawl-pd:2379"
         },
         {
-          "name": "CRAWL4RS_DATA",
-          "value": "/var/lib/crawl4rs"
+          "name": "OXCRAWL_DATA",
+          "value": "/var/lib/oxcrawl"
         },
         {
-          "name": "CRAWL4RS_ROLE",
+          "name": "OXCRAWL_ROLE",
           "value": "fetch"
         },
         {
-          "name": "CRAWL4RS_REPLICA_ID",
+          "name": "OXCRAWL_REPLICA_ID",
           "value": "fetch-1"
         },
         {
-          "name": "CRAWL4RS_PARTITIONS",
+          "name": "OXCRAWL_PARTITIONS",
           "value": "256"
         },
         {
-          "name": "CRAWL4RS_SQPOLL",
+          "name": "OXCRAWL_SQPOLL",
           "value": "1"
         },
         {
-          "name": "CRAWL4RS_KTLS",
+          "name": "OXCRAWL_KTLS",
           "value": "1"
         },
         {
-          "name": "CRAWL4RS_STREAMS",
+          "name": "OXCRAWL_STREAMS",
           "value": "4"
         },
         {
-          "name": "CRAWL4RS_HOST_CAP",
+          "name": "OXCRAWL_HOST_CAP",
           "value": "64"
         },
         {
@@ -440,15 +440,15 @@
       "mountPoints": [
         {
           "sourceVolume": "worker",
-          "containerPath": "/var/lib/crawl4rs",
+          "containerPath": "/var/lib/oxcrawl",
           "readOnly": false
         }
       ],
       "volumesFrom": [],
       "secrets": [
         {
-          "name": "CRAWL4RS_INTERNAL_TOKEN",
-          "valueFrom": "arn:aws:ssm:ap-northeast-1:123456789012:parameter/crawl4rs/internal-token"
+          "name": "OXCRAWL_INTERNAL_TOKEN",
+          "valueFrom": "arn:aws:ssm:ap-northeast-1:123456789012:parameter/oxcrawl/internal-token"
         }
       ],
       "dependsOn": [
@@ -457,14 +457,14 @@
           "condition": "START"
         }
       ],
-      "workingDirectory": "/var/lib/crawl4rs",
+      "workingDirectory": "/var/lib/oxcrawl",
       "extraHosts": [
         {
-          "hostname": "crawl4rs-pd-0.crawl4rs-pd",
+          "hostname": "oxcrawl-pd-0.oxcrawl-pd",
           "ipAddress": "127.0.0.1"
         },
         {
-          "hostname": "crawl4rs-tikv-0.crawl4rs-tikv",
+          "hostname": "oxcrawl-tikv-0.oxcrawl-tikv",
           "ipAddress": "127.0.0.1"
         }
       ],
@@ -491,16 +491,16 @@
       "logConfiguration": {
         "logDriver": "awslogs",
         "options": {
-          "awslogs-group": "/ecs/crawl4rs",
+          "awslogs-group": "/ecs/oxcrawl",
           "awslogs-region": "ap-northeast-1",
-          "awslogs-stream-prefix": "crawl4rs"
+          "awslogs-stream-prefix": "oxcrawl"
         }
       },
       "systemControls": []
     },
     {
       "name": "browser",
-      "image": "123456789012.dkr.ecr.ap-northeast-1.amazonaws.com/crawl4rs-browser@sha256:9d863b046a7a3aa08125eb0103cea884f9863332fbe030c24014db45a3907919",
+      "image": "123456789012.dkr.ecr.ap-northeast-1.amazonaws.com/oxcrawl-browser@sha256:9d863b046a7a3aa08125eb0103cea884f9863332fbe030c24014db45a3907919",
       "cpu": 0,
       "memoryReservation": 512,
       "portMappings": [],
@@ -514,35 +514,35 @@
       ],
       "environment": [
         {
-          "name": "CRAWL4RS_TIKV_PD",
-          "value": "crawl4rs-pd-0.crawl4rs-pd:2379"
+          "name": "OXCRAWL_TIKV_PD",
+          "value": "oxcrawl-pd-0.oxcrawl-pd:2379"
         },
         {
-          "name": "CRAWL4RS_DATA",
-          "value": "/var/lib/crawl4rs"
+          "name": "OXCRAWL_DATA",
+          "value": "/var/lib/oxcrawl"
         },
         {
-          "name": "CRAWL4RS_ROLE",
+          "name": "OXCRAWL_ROLE",
           "value": "fetch"
         },
         {
-          "name": "CRAWL4RS_WORKER_ROLE",
+          "name": "OXCRAWL_WORKER_ROLE",
           "value": "browser"
         },
         {
-          "name": "CRAWL4RS_REPLICA_ID",
+          "name": "OXCRAWL_REPLICA_ID",
           "value": "browser-0"
         },
         {
-          "name": "CRAWL4RS_PARTITIONS",
+          "name": "OXCRAWL_PARTITIONS",
           "value": "256"
         },
         {
-          "name": "CRAWL4RS_CHROME_NO_SANDBOX",
+          "name": "OXCRAWL_CHROME_NO_SANDBOX",
           "value": "1"
         },
         {
-          "name": "CRAWL4RS_BROWSERS",
+          "name": "OXCRAWL_BROWSERS",
           "value": "1"
         },
         {
@@ -553,15 +553,15 @@
       "mountPoints": [
         {
           "sourceVolume": "worker",
-          "containerPath": "/var/lib/crawl4rs",
+          "containerPath": "/var/lib/oxcrawl",
           "readOnly": false
         }
       ],
       "volumesFrom": [],
       "secrets": [
         {
-          "name": "CRAWL4RS_INTERNAL_TOKEN",
-          "valueFrom": "arn:aws:ssm:ap-northeast-1:123456789012:parameter/crawl4rs/internal-token"
+          "name": "OXCRAWL_INTERNAL_TOKEN",
+          "valueFrom": "arn:aws:ssm:ap-northeast-1:123456789012:parameter/oxcrawl/internal-token"
         }
       ],
       "dependsOn": [
@@ -570,14 +570,14 @@
           "condition": "START"
         }
       ],
-      "workingDirectory": "/var/lib/crawl4rs",
+      "workingDirectory": "/var/lib/oxcrawl",
       "extraHosts": [
         {
-          "hostname": "crawl4rs-pd-0.crawl4rs-pd",
+          "hostname": "oxcrawl-pd-0.oxcrawl-pd",
           "ipAddress": "127.0.0.1"
         },
         {
-          "hostname": "crawl4rs-tikv-0.crawl4rs-tikv",
+          "hostname": "oxcrawl-tikv-0.oxcrawl-tikv",
           "ipAddress": "127.0.0.1"
         }
       ],
@@ -591,22 +591,22 @@
       "logConfiguration": {
         "logDriver": "awslogs",
         "options": {
-          "awslogs-group": "/ecs/crawl4rs",
+          "awslogs-group": "/ecs/oxcrawl",
           "awslogs-region": "ap-northeast-1",
-          "awslogs-stream-prefix": "crawl4rs"
+          "awslogs-stream-prefix": "oxcrawl"
         }
       },
       "systemControls": []
     },
     {
       "name": "gateway",
-      "image": "123456789012.dkr.ecr.ap-northeast-1.amazonaws.com/crawl4rs-gateway@sha256:00b97554b6e2dd8c62aea4ec579e7cd5be028d48b58bebd64696b4d74a9c18a4",
+      "image": "123456789012.dkr.ecr.ap-northeast-1.amazonaws.com/oxcrawl-gateway@sha256:00b97554b6e2dd8c62aea4ec579e7cd5be028d48b58bebd64696b4d74a9c18a4",
       "cpu": 0,
       "memoryReservation": 64,
       "portMappings": [],
       "essential": true,
       "entryPoint": [
-        "crawl4rs-gateway",
+        "oxcrawl-gateway",
         "serve",
         "--bind",
         "127.0.0.1:8080"
@@ -626,7 +626,7 @@
         },
         {
           "name": "OXCRAWL_ADMIN_EMAIL",
-          "value": "admin@crawl4rs.local"
+          "value": "admin@oxcrawl.local"
         },
         {
           "name": "OXCRAWL_PUBLIC",
@@ -638,19 +638,19 @@
       "secrets": [
         {
           "name": "OXCRAWL_INTERNAL_TOKEN",
-          "valueFrom": "arn:aws:ssm:ap-northeast-1:123456789012:parameter/crawl4rs/internal-token"
+          "valueFrom": "arn:aws:ssm:ap-northeast-1:123456789012:parameter/oxcrawl/internal-token"
         },
         {
           "name": "OXCRAWL_API_TOKEN",
-          "valueFrom": "arn:aws:ssm:ap-northeast-1:123456789012:parameter/crawl4rs/api-token"
+          "valueFrom": "arn:aws:ssm:ap-northeast-1:123456789012:parameter/oxcrawl/api-token"
         },
         {
           "name": "OXCRAWL_DATABASE_URL",
-          "valueFrom": "arn:aws:ssm:ap-northeast-1:123456789012:parameter/crawl4rs/database-url"
+          "valueFrom": "arn:aws:ssm:ap-northeast-1:123456789012:parameter/oxcrawl/database-url"
         },
         {
           "name": "OXCRAWL_ADMIN_PASSWORD",
-          "valueFrom": "arn:aws:ssm:ap-northeast-1:123456789012:parameter/crawl4rs/admin-password"
+          "valueFrom": "arn:aws:ssm:ap-northeast-1:123456789012:parameter/oxcrawl/admin-password"
         }
       ],
       "dependsOn": [
@@ -666,16 +666,16 @@
       "logConfiguration": {
         "logDriver": "awslogs",
         "options": {
-          "awslogs-group": "/ecs/crawl4rs",
+          "awslogs-group": "/ecs/oxcrawl",
           "awslogs-region": "ap-northeast-1",
-          "awslogs-stream-prefix": "crawl4rs"
+          "awslogs-stream-prefix": "oxcrawl"
         }
       },
       "systemControls": []
     },
     {
       "name": "web",
-      "image": "123456789012.dkr.ecr.ap-northeast-1.amazonaws.com/crawl4rs-web@sha256:772f844906f7818bc2a0b6d638f7674e24e66f1cc4e3b7b27124cffc37b49781",
+      "image": "123456789012.dkr.ecr.ap-northeast-1.amazonaws.com/oxcrawl-web@sha256:772f844906f7818bc2a0b6d638f7674e24e66f1cc4e3b7b27124cffc37b49781",
       "cpu": 0,
       "memoryReservation": 64,
       "portMappings": [],
@@ -708,9 +708,9 @@
       "logConfiguration": {
         "logDriver": "awslogs",
         "options": {
-          "awslogs-group": "/ecs/crawl4rs",
+          "awslogs-group": "/ecs/oxcrawl",
           "awslogs-region": "ap-northeast-1",
-          "awslogs-stream-prefix": "crawl4rs"
+          "awslogs-stream-prefix": "oxcrawl"
         }
       },
       "systemControls": []
@@ -720,37 +720,37 @@
     {
       "name": "pd",
       "host": {
-        "sourcePath": "/mnt/crawl4rs/pd"
+        "sourcePath": "/mnt/oxcrawl/pd"
       }
     },
     {
       "name": "tikv",
       "host": {
-        "sourcePath": "/mnt/crawl4rs/tikv"
+        "sourcePath": "/mnt/oxcrawl/tikv"
       }
     },
     {
       "name": "postgres",
       "host": {
-        "sourcePath": "/mnt/crawl4rs/postgres"
+        "sourcePath": "/mnt/oxcrawl/postgres"
       }
     },
     {
       "name": "worker",
       "host": {
-        "sourcePath": "/var/lib/crawl4rs-worker"
+        "sourcePath": "/var/lib/oxcrawl-worker"
       }
     },
     {
       "name": "nginx-template",
       "host": {
-        "sourcePath": "/etc/crawl4rs/nginx/default.conf.template"
+        "sourcePath": "/etc/oxcrawl/nginx/default.conf.template"
       }
     },
     {
       "name": "nginx-certs",
       "host": {
-        "sourcePath": "/etc/crawl4rs/tls"
+        "sourcePath": "/etc/oxcrawl/tls"
       }
     }
   ]

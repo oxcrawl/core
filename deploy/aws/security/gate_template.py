@@ -7,7 +7,7 @@ def pause_template(original, fixture_marker=None):
     if 'core_security_pause' in text:
         raise ValueError('admission pause already present')
     rule='map "$request_method:$uri" $core_security_pause { default 0; ~^POST:/api/(v[12]/)?(pages?|fetch|crawl|scrape|batch|map|search|agent|monitor|preview|parse|mcp)s?(/|$) 1; }\n'
-    text,count=re.subn(r'(    server_name (?:oxcrawl\.com|crawl4rs\.ffgan\.com);)',r'\1\n    if ($core_security_pause) { return 503; }',text)
+    text,count=re.subn(r'(    server_name (?:oxcrawl\.com|oxcrawl\.ffgan\.com);)',r'\1\n    if ($core_security_pause) { return 503; }',text)
     if count!=4:raise ValueError('unexpected public domain server layout')
     if fixture_marker is not None:
         if not re.fullmatch('[0-9a-f]{32}',fixture_marker):raise ValueError('invalid controlled fixture marker')

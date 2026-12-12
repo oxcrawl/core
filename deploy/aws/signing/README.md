@@ -7,9 +7,9 @@ regression gate still reports 60 owned findings; strict mode must remain failing
 
 ## Scope and baseline
 
-Account `123456789012`, region `ap-northeast-1`, cluster `crawl4rs`.
-Current baseline: worker `crawl4rs-worker:7`, browser `crawl4rs-browser:7`, web
-`crawl4rs-web:7`. Gateway `:6` and data `:1` are outside the change.
+Account `123456789012`, region `ap-northeast-1`, cluster `oxcrawl`.
+Current baseline: worker `oxcrawl-worker:7`, browser `oxcrawl-browser:7`, web
+`oxcrawl-web:7`. Gateway `:6` and data `:1` are outside the change.
 Only one EC2 host is available; host-network replacements require a brief outage.
 The reserved EIP is `192.0.2.10`; do not change DNS, EIP, host, kernel or data tasks.
 There is no Singapore ECS cluster to roll out.
@@ -119,9 +119,9 @@ archive fencing failure, repeated crash or service health regression, stop the
 rollout. Change the public status to `suspended` before resuming any unsigned old
 worker; do not preserve an inaccurate active promise.
 
-Restore web task `crawl4rs-web:7` and backed-up host nginx configuration/public
-status files; test nginx before restart. Restore browser `crawl4rs-browser:7`
-and worker `crawl4rs-worker:7` independently using their captured desired counts
+Restore web task `oxcrawl-web:7` and backed-up host nginx configuration/public
+status files; test nginx before restart. Restore browser `oxcrawl-browser:7`
+and worker `oxcrawl-worker:7` independently using their captured desired counts
 and deployment settings. Wait for completed deployments and original pinned image
 digests. Verify gateway/data still match the baseline. Reopen admission only once
 health checks pass. Old workers may leave new evidence/index keys unused; no
@@ -176,7 +176,7 @@ public read route is reachable while management paths remain absent. All 25 serv
 tests and the I/O regression gate pass; the 60 existing findings remain.
 
 The live web parent mount is read-only. An empty mount-point directory at
-`/var/lib/crawl4rs-web/signing` is required before the nested read-only signing
+`/var/lib/oxcrawl-web/signing` is required before the nested read-only signing
 volume starts. Creating this directory resolved the initial web task start error;
 existing frontend files were not replaced. Rollback leaves this empty directory
 harmlessly in place. A temporary public admission gate and health-only wire log
@@ -211,7 +211,7 @@ Public endpoints:
 - https://oxcrawl.com/crawler-auth.txt
 
 Offline verification fixture runner:
-`OXCRAWL_VERIFY_CAPTURE=PRIVATE_CAPTURE cargo test -p crawl4rs-core --test deployed_receipt -- --ignored --nocapture`.
+`OXCRAWL_VERIFY_CAPTURE=PRIVATE_CAPTURE cargo test -p oxcrawl-core --test deployed_receipt -- --ignored --nocapture`.
 The capture contains `keys.json`, `wire.jsonl` and one `receipt-ID.json` per
 signed fixture request. It never includes crawler private keys or task credentials.
 

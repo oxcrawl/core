@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use crawl4rs::{
+use oxcrawl::{
     CrawlError, CrawlResult, Crawler, CrawlerRunConfig, FailureCode, FetchMode, FetchRequest,
     FetchedPage, Fetcher, RobotsPolicy, UrlMatcher,
 };
@@ -192,8 +192,8 @@ async fn closing_a_full_batch_stream_cancels_pending_pages_and_preserves_queued_
 async fn crawl_stream_waits_for_space_and_cancels_pending_fetch_in_all_modes() {
     for (deep, adaptive) in [
         (None, None),
-        (Some(crawl4rs::DeepCrawlConfig::default()), None),
-        (None, Some(crawl4rs::AdaptiveConfig::default())),
+        (Some(oxcrawl::DeepCrawlConfig::default()), None),
+        (None, Some(oxcrawl::AdaptiveConfig::default())),
     ] {
         let (crawler, stalled) = stalled_crawler();
         let (tx, mut rx) = mpsc::channel(1);
@@ -246,7 +246,7 @@ async fn deep_stream_pauses_sitemap_discovery_until_the_seed_is_read() {
     let crawler = Crawler::from_pipeline(pipeline);
     let (tx, mut rx) = mpsc::channel(1);
     let config = CrawlerRunConfig {
-        deep: Some(crawl4rs::DeepCrawlConfig {
+        deep: Some(oxcrawl::DeepCrawlConfig {
             max_pages: 2,
             ..Default::default()
         }),

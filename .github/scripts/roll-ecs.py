@@ -13,15 +13,15 @@ import uuid
 import urllib.request
 
 TARGETS = {
-    'crawl4rs-worker': {'admit', 'fetch-0', 'fetch-1'},
-    'crawl4rs-browser': {'browser'},
-    'crawl4rs-gateway': {'gateway'},
-    'crawl4rs-web': {'web'},
+    'oxcrawl-worker': {'admit', 'fetch-0', 'fetch-1'},
+    'oxcrawl-browser': {'browser'},
+    'oxcrawl-gateway': {'gateway'},
+    'oxcrawl-web': {'web'},
 }
 READ_ONLY = {'taskDefinitionArn', 'revision', 'status', 'requiresAttributes',
              'compatibilities', 'registeredAt', 'registeredBy', 'deregisteredAt'}
-CORE_SERVICES = {'crawl4rs-worker', 'crawl4rs-browser'}
-GATEWAY_SERVICE = 'crawl4rs-gateway'
+CORE_SERVICES = {'oxcrawl-worker', 'oxcrawl-browser'}
+GATEWAY_SERVICE = 'oxcrawl-gateway'
 MANIFEST = 'OXCRAWL_APPROVED_SOURCES'
 MANIFEST_REQUIRED = 'OXCRAWL_APPROVED_SOURCES_REQUIRED'
 FINGERPRINT = 'OXCRAWL_APPROVED_SOURCE_POLICY_FINGERPRINT'
@@ -30,7 +30,7 @@ GATEWAY_COMPACTION = 'OXCRAWL_COMPACT_BILLING_SUBMISSIONS'
 GATEWAY_REGION = 'OXCRAWL_GATEWAY_REGION'
 SOURCE_SETTINGS = {
     MANIFEST, MANIFEST_REQUIRED, FINGERPRINT, 'OXCRAWL_CLUSTER_REGION',
-    'OXCRAWL_ROLE', 'CRAWL4RS_ROLE', 'OXCRAWL_WORKER_ROLE', 'CRAWL4RS_WORKER_ROLE',
+    'OXCRAWL_ROLE', 'OXCRAWL_ROLE', 'OXCRAWL_WORKER_ROLE', 'OXCRAWL_WORKER_ROLE',
 }
 GATEWAY_DEPENDENCIES = {
     'OXCRAWL_WORKER_URL', 'OXCRAWL_INTERNAL_TOKEN',
@@ -91,11 +91,11 @@ def desired_task(task, service, image, io_policy=None, storage=None, expected_ma
         raise ValueError('IMAGE must be pinned by digest')
     if service in CORE_SERVICES:
         verify_source_manifest(task['containerDefinitions'], expected_manifest, expected_fingerprint)
-    if io_policy is not None and (service not in {'crawl4rs-worker', 'crawl4rs-browser'}
+    if io_policy is not None and (service not in {'oxcrawl-worker', 'oxcrawl-browser'}
                                   or io_policy not in {'strict', 'migration'}):
         raise ValueError('I/O policy overrides apply only to core worker/browser services')
     if storage is not None:
-        if service not in {'crawl4rs-worker', 'crawl4rs-browser'} or set(storage) != {'bucket', 'region', 'task_role_arn'} or not all(storage.values()):
+        if service not in {'oxcrawl-worker', 'oxcrawl-browser'} or set(storage) != {'bucket', 'region', 'task_role_arn'} or not all(storage.values()):
             raise ValueError('Regional S3 settings require a bucket, region and task role for core services')
     result = {k: copy.deepcopy(v) for k, v in task.items() if k not in READ_ONLY}
     if storage is not None:
@@ -119,18 +119,18 @@ def desired_task(task, service, image, io_policy=None, storage=None, expected_ma
             configured = {entry['name']: entry['value'] for entry in c.get('environment', [])}
             secret_names = {entry['name'] for entry in c.get('secrets', [])}
             def setting(suffix):
-                return configured.get('OXCRAWL_' + suffix, configured.get('CRAWL4RS_' + suffix))
+                return configured.get('OXCRAWL_' + suffix, configured.get('OXCRAWL_' + suffix))
 
             region = configured.get('OXCRAWL_CLUSTER_REGION')
             partitions = setting('PARTITIONS')
-            protected = {'OXCRAWL_CLUSTER_REGION', 'OXCRAWL_PARTITIONS', 'CRAWL4RS_PARTITIONS'}
+            protected = {'OXCRAWL_CLUSTER_REGION', 'OXCRAWL_PARTITIONS', 'OXCRAWL_PARTITIONS'}
             if (region not in {'ap-northeast-1', 'ap-southeast-1'}
                     or partitions not in {None, '256'}
                     or secret_names.intersection(protected) or setting('S3_REGION') != region):
                 raise ValueError(f"{c['name']} requires an existing explicit 256-partition regional contract and matching S3 region")
-            if not setting('S3_BUCKET') and not secret_names.intersection({'OXCRAWL_S3_BUCKET', 'CRAWL4RS_S3_BUCKET'}):
+            if not setting('S3_BUCKET') and not secret_names.intersection({'OXCRAWL_S3_BUCKET', 'OXCRAWL_S3_BUCKET'}):
                 raise ValueError('Production worker requires regional S3 before replacing healthy tasks')
-            if not setting('TIKV_PD') and not secret_names.intersection({'OXCRAWL_TIKV_PD', 'CRAWL4RS_TIKV_PD'}):
+            if not setting('TIKV_PD') and not secret_names.intersection({'OXCRAWL_TIKV_PD', 'OXCRAWL_TIKV_PD'}):
                 raise ValueError(f"{c['name']} requires the regional TiKV PD endpoints")
             process = setting('ROLE')
             if process not in {'admit', 'fetch'}:
@@ -305,7 +305,7 @@ def smoke_ok():
     if not url.startswith('https://'):
         raise ValueError('Public smoke checks must verify HTTPS')
     request = urllib.request.Request(url, headers={'Cache-Control': 'no-cache',
-                                                  'User-Agent': 'crawl4rs-deployment-health/1.0'})
+                                                  'User-Agent': 'oxcrawl-deployment-health/1.0'})
     try:
         with urllib.request.urlopen(request, timeout=5) as response:
             return response.status == 200
@@ -319,7 +319,7 @@ def main():
         raise ValueError('Application workflows cannot deploy data or the legacy service')
     region = os.environ['AWS_REGION']
     os.environ['AWS_DEFAULT_REGION'] = region
-    table = os.environ.get('LOCK_TABLE', 'crawl4rs-deploy-lock')
+    table = os.environ.get('LOCK_TABLE', 'oxcrawl-deploy-lock')
     key = json.dumps({'pk': {'S': 'ecs:' + name}})
     owner = os.environ.get('GITHUB_REPOSITORY', 'local') + ':' + str(uuid.uuid4())
     acquired = False

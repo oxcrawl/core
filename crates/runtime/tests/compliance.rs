@@ -1,6 +1,6 @@
 //! Local fixtures only: denied endpoints must receive zero content requests.
-use crawl4rs::{CacheMode, Crawler, CrawlerRunConfig, FetchMode, Options};
-use crawl4rs_core::{ContentPurpose, SavingMode};
+use oxcrawl::{CacheMode, Crawler, CrawlerRunConfig, FetchMode, Options};
+use oxcrawl_core::{ContentPurpose, SavingMode};
 use http_body_util::Full;
 use hyper::{Request, Response, body::Bytes, server::conn::http1, service::service_fn};
 use hyper_util::rt::TokioIo;
@@ -85,6 +85,8 @@ fn crawler(tag: &str, mode: FetchMode) -> (Crawler, std::path::PathBuf) {
         local_browser: mode == FetchMode::Browser,
         request_signer: None,
         require_request_signing: false,
+        sign_requests: true,
+        unpaced: false,
     })
     .unwrap();
     (c, dir)
@@ -121,7 +123,7 @@ async fn robots_file_403_falls_back_without_overriding_page_access_controls() {
 
 #[tokio::test]
 async fn unavailable_robots_budget_still_requires_page_budget() {
-    use crawl4rs_core::{CrawlError, OriginLimiter, request_signing::SigningLease};
+    use oxcrawl_core::{CrawlError, OriginLimiter, request_signing::SigningLease};
     use std::{
         sync::atomic::{AtomicUsize, Ordering},
         time::Duration,
@@ -185,7 +187,7 @@ async fn redirect_and_sitemap_denials_send_zero_content_requests() {
     let result = c.arun(&format!("{base}/redirect"), cfg()).await;
     assert!(!result[0].success, "{:?}", result[0]);
     assert!(
-        crawl4rs::seed_sitemaps(c.pipeline(), &base, &cfg())
+        oxcrawl::seed_sitemaps(c.pipeline(), &base, &cfg())
             .await
             .is_err()
     );
@@ -373,7 +375,7 @@ async fn origin_tdm_rules_block_requests_and_apply_the_first_matching_rule() {
     let mut conf = cfg();
     conf.content_purpose = ContentPurpose::AiTrain;
     let mut restricted = conf.clone();
-    restricted.site_policies.push(crawl4rs_core::SitePolicy {
+    restricted.site_policies.push(oxcrawl_core::SitePolicy {
         url_prefix: format!("{base}/.well-known/tdmrep.json"),
         prohibited: true,
         ..Default::default()

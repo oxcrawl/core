@@ -43,10 +43,10 @@ channel=$(python3 -c 'import sys,tomllib; print(tomllib.load(open(sys.argv[1], "
         . /etc/os-release
         test "$ID:$VERSION_ID" = ubuntu:26.04
         test ! -e "$CARGO_HOME"
-        cargo build --frozen --release -p crawl4rs-cli --jobs 4
+        cargo build --frozen --release -p oxcrawl-cli --jobs 4
         install -m 0755 "$CARGO_TARGET_DIR/release/oxcrawl-worker" /out/oxcrawl-worker
         /out/oxcrawl-worker --help >/dev/null
-        cargo tree --frozen --package crawl4rs-cli --edges normal,build \
+        cargo tree --frozen --package oxcrawl-cli --edges normal,build \
             --prefix none --color never --format "$(printf "{p}\t{l}")" \
             > /out/production-dependencies.tsv
         {

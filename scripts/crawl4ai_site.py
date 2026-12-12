@@ -116,7 +116,7 @@ async def main():
                     page_row(
                         flatten(value)[0],
                         elapsed,
-                        include_md=bool(os.environ.get("CRAWL4RS_SITE_OUT")),
+                        include_md=bool(os.environ.get("OXCRAWL_SITE_OUT")),
                     )
                 )
             runs.append(pages)

@@ -4,7 +4,7 @@ use aws_sigv4::{
     http_request::{SignableBody, SignableRequest, SigningSettings, sign},
     sign::v4,
 };
-use crawl4rs_core::{CrawlError, FetchRequest};
+use oxcrawl_core::{CrawlError, FetchRequest};
 use std::time::{Duration, SystemTime};
 
 pub(crate) fn signed_post(
