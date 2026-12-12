@@ -27,13 +27,15 @@ def pki(signer_ip):
     issuer=secret("oxcrawl/security/transport-issuer",json.dumps({"ca":pem(ca),"private_key":private(key)}))
     aws("secretsmanager","put-resource-policy",payload={"SecretId":issuer["ARN"],"BlockPublicPolicy":True,"ResourcePolicy":json.dumps(render.document([
         {"Effect":"Deny","Principal":"*","Action":"secretsmanager:*","Resource":"*","Condition":{"ArnNotEquals":{"aws:PrincipalArn":[render.ROOT,render.ADMIN]}}}]))})
-    source=secret("oxcrawl/security/source-transport",json.dumps(leaf("core-data-source","192.0.2.1")))
+    data_ip=render.config.data_tunnel_address
+    source=secret("oxcrawl/security/source-transport",json.dumps(leaf("core-data-source",data_ip)))
     signer=secret("oxcrawl/security/signer-transport",json.dumps(leaf("core-signer",signer_ip,True)))
     return save("transport-secrets.json",{"issuer":issuer,"source":source,"signer":signer,
         "ca_der":base64.b64encode(ca.public_bytes(serialization.Encoding.DER)).decode(),"leaf_expires":(now+datetime.timedelta(days=90)).isoformat(),"signer_ip":signer_ip})
 
 
 def configs(signer_ip):
+    data_ip=render.config.data_tunnel_address
     header="""foreground = yes
 pid =
 debug = notice
@@ -50,10 +52,10 @@ TIMEOUTidle = 600
 """
     source=header
     for label,port,backend in [("pd",9444,2379),("tikv",9445,20160)]:
-        source+=f"\n[{label}]\naccept = 192.0.2.1:{port}\nconnect = 127.0.0.1:{backend}\nverifyChain = yes\ncheckHost = core-signer\n"
+        source+=f"\n[{label}]\naccept = {data_ip}:{port}\nconnect = 127.0.0.1:{backend}\nverifyChain = yes\ncheckHost = core-signer\n"
     signer=header+f"\n[signer-https]\naccept = {signer_ip}:443\nconnect = 127.0.0.1:8090\n"
     for label,port,backend in [("pd",9444,2379),("tikv",9445,20160)]:
-        signer+=f"\n[{label}-client]\nclient = yes\naccept = 127.0.0.1:{backend}\nconnect = 192.0.2.1:{port}\nverifyChain = yes\ncheckHost = core-data-source\nsni = core-data-source\n"
+        signer+=f"\n[{label}-client]\nclient = yes\naccept = 127.0.0.1:{backend}\nconnect = {data_ip}:{port}\nverifyChain = yes\ncheckHost = core-data-source\nsni = core-data-source\n"
     return source,signer
 
 

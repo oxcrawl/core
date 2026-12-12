@@ -11,7 +11,7 @@ Account, region, and cluster come from `deploy/aws/production.local.env`. The re
 Current baseline: worker `oxcrawl-worker:7`, browser `oxcrawl-browser:7`, web
 `oxcrawl-web:7`. Gateway `:6` and data `:1` are outside the change.
 Only one EC2 host is available; host-network replacements require a brief outage.
-The reserved EIP is `192.0.2.10`; do not change DNS, EIP, host, kernel or data tasks.
+The reserved crawl egress address is `OXCRAWL_CRAWL_EGRESS`; do not change DNS, EIP, host, kernel or data tasks.
 There is no Singapore ECS cluster to roll out.
 
 Read-only capture tool:

@@ -41,7 +41,8 @@ fn deployed_wire_signatures_and_timestamp_receipts_verify_offline() {
                 .unwrap()
                 .starts_with("https://oxcrawl.com/health")
         );
-        assert_eq!(row["cf_client"], "192.0.2.10");
+        let client = row["cf_client"].as_str().unwrap();
+        assert!(client.parse::<std::net::Ipv4Addr>().is_ok(), "{client}");
         let mut headers = [
             "signature",
             "signature-input",

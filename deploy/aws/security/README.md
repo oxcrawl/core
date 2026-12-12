@@ -133,8 +133,8 @@ This is preventive hardening; the existing KMS key and public identity are retai
 The deployed topology uses the signer instance recorded as `OXCRAWL_SIGNER_INSTANCE`
 (`c7i-flex.large`, Tokyo), ECS cluster `oxcrawl-signing`, signer task `:3`,
 worker `:11` and browser `:10`. Gateway `:6`, web `:8` and data `:1` retain their
-captured definitions. The signer uses fixed AWS egress `192.0.2.11`; crawl egress
-remains `192.0.2.10`. The user subsequently authorized capacity expansion. The original host is resized
+captured definitions. Signer and crawl egress addresses are `OXCRAWL_SIGNER_EGRESS`
+and `OXCRAWL_CRAWL_EGRESS` in the local production env. The user subsequently authorized capacity expansion. The original host is resized
 from c7i-flex.large (4 GiB) to m7i-flex.large (8 GiB), keeping its four EBS volumes,
 instance/private IP/EIP and kernel. No public DNS or database schema migration
 is part of this rollout. The initially planned t3.medium was rejected

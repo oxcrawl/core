@@ -86,6 +86,12 @@ class Config:
         cidr = values.get("OXCRAWL_DATA_TUNNEL_CIDR", "")
         if not re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}/\d{1,2}", cidr):
             raise ValueError("OXCRAWL_DATA_TUNNEL_CIDR must be an IPv4 CIDR")
+        crawl_egress = values.get("OXCRAWL_CRAWL_EGRESS", "")
+        signer_egress = values.get("OXCRAWL_SIGNER_EGRESS", "")
+        if not re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", crawl_egress):
+            raise ValueError("OXCRAWL_CRAWL_EGRESS must be an IPv4 address")
+        if not re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", signer_egress):
+            raise ValueError("OXCRAWL_SIGNER_EGRESS must be an IPv4 address")
         self.account = account
         self.region = region
         self.source_instance = source
@@ -95,6 +101,9 @@ class Config:
         self.regional_cidr = values.get("OXCRAWL_REGIONAL_CIDR", "")
         self.capacity_security_group = group
         self.data_tunnel_cidr = cidr
+        self.data_tunnel_address = cidr.split("/", 1)[0]
+        self.crawl_egress = crawl_egress
+        self.signer_egress = signer_egress
         self.snapshot_volumes = volumes
         self.kms_key_id = key_id
         self.kms_key_arn = f"arn:aws:kms:{region}:{account}:key/{key_id}"
