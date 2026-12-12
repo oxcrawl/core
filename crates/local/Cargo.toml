@@ -21,8 +21,9 @@ path = "src/main.rs"
 [dependencies]
 axum = { workspace = true }
 clap = { workspace = true }
-compio = { workspace = true }
+compio = { workspace = true, features = ["net"] }
 oxcrawl-async = { workspace = true }
+futures-util = { workspace = true }
 http = { workspace = true }
 hyper = { workspace = true }
 hyper-util = { workspace = true, features = ["server-auto", "service"] }
@@ -34,23 +35,17 @@ tokio = { workspace = true, features = ["io-util", "macros", "rt", "sync", "time
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 url = { workspace = true }
-
-# The regional crawler and io_uring ingress stay on Linux. macOS and Windows
-# use the portable fetcher below.
-[target.'cfg(target_os = "linux")'.dependencies]
-async-trait = { workspace = true }
-compio = { workspace = true, features = ["net"] }
-oxcrawl = { workspace = true }
 oxcrawl-core = { workspace = true }
-oxcrawl-fetch-uring = { workspace = true }
 oxcrawl-html = { workspace = true }
-libc = { workspace = true }
 rustls = { workspace = true }
+webpki-roots = { workspace = true }
+tokio-tungstenite = { workspace = true }
 
-[target.'cfg(not(target_os = "linux"))'.dependencies]
-oxcrawl-core = { workspace = true }
-oxcrawl-html = { workspace = true }
-ureq = { version = "2.12.1", default-features = false, features = ["tls", "gzip"] }
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+io-uring = { workspace = true }
 
 [dev-dependencies]
 oxcrawl-core = { workspace = true }
@@ -60,4 +55,3 @@ http-body-util = { workspace = true }
 hyper = { workspace = true }
 hyper-util = { workspace = true }
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread"] }
-ureq = { version = "2.12.1", default-features = false, features = ["tls", "gzip"] }

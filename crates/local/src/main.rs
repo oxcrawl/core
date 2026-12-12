@@ -3,15 +3,15 @@
 
 use std::net::SocketAddr;
 use std::process::ExitCode;
+use std::time::Instant;
 
 use clap::{Parser, Subcommand};
 use oxcrawl_local::{
-    LocalMcp, LocalPage, PageQuery, bootstrap, listen_secret, page_timeout_ms, parse_fetch_mode,
-    serve_mcp_http, serve_stdio,
+    LocalFetchMode, LocalMcp, LocalPage, LocalPolicy, Overrides, PageQuery, bootstrap,
+    browser_requirement, browser_status, driver_label, fetch_page, listen_secret, page_timeout_ms,
+    parse_fetch_mode, serve_mcp_http, serve_stdio, visible_text,
 };
-#[cfg(not(target_os = "linux"))]
-use oxcrawl_local::{fetch_page, fetch_pages};
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 use oxcrawl_local::{
     fetch_resident, fetch_resident_many, resident_status, serve_resident, stop_resident,
 };
@@ -39,7 +39,7 @@ enum Command {
     /// Fetch one or more URLs.
     ///
     /// One URL prints Markdown. Several URLs run together and print a JSON array.
-    /// On Linux the crawler stays running and later fetches reuse it.
+    /// On Unix the crawler stays running and later fetches reuse it.
     Fetch {
         /// Public http or https URLs.
         #[arg(required = true, num_args = 1..)]
@@ -53,6 +53,14 @@ enum Command {
         /// Print a JSON array of page results, including a single URL.
         #[arg(long)]
         json: bool,
+        /// `oxcrawl_local`, `chrome`, `firefox`, or a raw User-Agent.
+        #[arg(long)]
+        user_agent: Option<String>,
+    },
+    /// Compare parallel Markdown fetch with sequential visible-text GET.
+    Bench {
+        /// Public http or https URLs. Defaults to a short public list.
+        urls: Vec<String>,
     },
     /// Show whether the local crawler is running.
     Status,
@@ -68,7 +76,7 @@ enum Command {
 
 #[cfg(target_os = "linux")]
 fn validate_policy(policy: &str) -> Result<(), String> {
-    oxcrawl::validate_io_policy(policy).map_err(|error| error.to_string())
+    oxcrawl_core::validate_io_policy(policy).map_err(|error| error.to_string())
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -144,46 +152,26 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
             fetch_mode,
             page_timeout_ms: timeout,
             json,
+            user_agent,
         }) => {
             let fetch_mode = parse_fetch_mode(&fetch_mode)?;
             let page_timeout_ms = page_timeout_ms(timeout)?;
+            let settings = LocalPolicy::load(Overrides { user_agent })?;
             let queries: Vec<PageQuery> = urls
                 .into_iter()
-                .map(|url| PageQuery {
-                    url,
-                    fetch_mode,
-                    page_timeout_ms,
-                })
+                .map(|url| PageQuery::from_policy(url, fetch_mode, page_timeout_ms, &settings))
                 .collect();
-            if queries.len() == 1 {
-                let query = queries.into_iter().next().expect("one url");
-                #[cfg(target_os = "linux")]
-                let page = fetch_resident(query).await?;
-                #[cfg(not(target_os = "linux"))]
-                let page = {
-                    oxcrawl_async::orchestrator::bind();
-                    let engine = bootstrap().await.map_err(|error| error.to_string())?;
-                    fetch_page(&engine, query).await
-                };
-                if json {
-                    return Ok(finish_pages(vec![page]));
-                }
-                return Ok(finish_page(page));
+            let pages = fetch_queries(queries).await?;
+            if pages.len() == 1 && !json {
+                return Ok(finish_page(pages.into_iter().next().expect("one page")));
             }
-            #[cfg(target_os = "linux")]
-            let pages = fetch_resident_many(queries).await?;
-            #[cfg(not(target_os = "linux"))]
-            let pages = {
-                oxcrawl_async::orchestrator::bind();
-                let engine = bootstrap().await.map_err(|error| error.to_string())?;
-                fetch_pages(&engine, queries).await
-            };
             Ok(finish_pages(pages))
         }
+        Some(Command::Bench { urls }) => run_bench(urls).await,
         Some(Command::Status) => Ok(print_status()),
         Some(Command::Stop) => stop_local().await,
         Some(Command::Resident { socket }) => {
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             {
                 oxcrawl_async::orchestrator::bind();
                 serve_resident(socket)
@@ -191,10 +179,10 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
                     .map_err(|error| error.to_string())?;
                 Ok(ExitCode::SUCCESS)
             }
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(unix))]
             {
                 let _ = socket;
-                Err("the resident crawler is only available on Linux".into())
+                Err("the resident crawler is only available on Unix".into())
             }
         }
         None => {
@@ -224,6 +212,40 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
     }
 }
 
+async fn fetch_queries(queries: Vec<PageQuery>) -> Result<Vec<LocalPage>, String> {
+    if queries.len() == 1 {
+        let query = queries.into_iter().next().expect("one url");
+        #[cfg(unix)]
+        {
+            return Ok(vec![fetch_resident(query).await?]);
+        }
+        #[cfg(not(unix))]
+        {
+            oxcrawl_async::orchestrator::bind();
+            let engine = bootstrap().await.map_err(|error| error.to_string())?;
+            return Ok(vec![fetch_page(&engine, query).await]);
+        }
+    }
+    #[cfg(unix)]
+    {
+        fetch_resident_many(queries).await
+    }
+    #[cfg(not(unix))]
+    {
+        oxcrawl_async::orchestrator::bind();
+        let engine = bootstrap().await.map_err(|error| error.to_string())?;
+        Ok(fetch_pages_local(&engine, queries).await)
+    }
+}
+
+#[cfg(not(unix))]
+async fn fetch_pages_local(
+    engine: &oxcrawl_local::LocalEngine,
+    queries: Vec<PageQuery>,
+) -> Vec<LocalPage> {
+    oxcrawl_local::fetch_pages(engine, queries).await
+}
+
 fn finish_pages(pages: Vec<LocalPage>) -> ExitCode {
     match serde_json::to_string(&pages) {
         Ok(json) => println!("{json}"),
@@ -241,7 +263,21 @@ fn finish_pages(pages: Vec<LocalPage>) -> ExitCode {
 
 fn print_status() -> ExitCode {
     println!("version: {}", env!("CARGO_PKG_VERSION"));
-    #[cfg(target_os = "linux")]
+    match LocalPolicy::load(Overrides::default()) {
+        Ok(policy) => {
+            println!("user_agent: {}", policy.user_agent);
+        }
+        Err(error) => {
+            eprintln!("oxcrawl-local: {error}");
+            return ExitCode::FAILURE;
+        }
+    }
+    let browser = browser_status();
+    println!("browser: {browser}");
+    if browser == "none" {
+        println!("{}", browser_requirement());
+    }
+    #[cfg(unix)]
     {
         match resident_status() {
             Ok(status) => {
@@ -255,7 +291,6 @@ fn print_status() -> ExitCode {
                     println!("resident: stopped");
                 }
                 println!("io: {}", status.backend);
-                println!("chromium: {}", if status.chromium { "yes" } else { "no" });
                 ExitCode::SUCCESS
             }
             Err(error) => {
@@ -264,25 +299,24 @@ fn print_status() -> ExitCode {
             }
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(unix))]
     {
         println!("resident: unavailable");
-        println!("io: portable");
-        println!("the resident crawler is only available on Linux");
+        println!("io: {}", driver_label());
         ExitCode::SUCCESS
     }
 }
 
 async fn stop_local() -> Result<ExitCode, String> {
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     {
         stop_resident().await.map_err(|error| error.to_string())?;
         println!("resident: stopped");
         Ok(ExitCode::SUCCESS)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(unix))]
     {
-        Err("the resident crawler is only available on Linux".into())
+        Err("the resident crawler is only available on Unix".into())
     }
 }
 
@@ -295,4 +329,95 @@ fn finish_page(page: LocalPage) -> ExitCode {
         eprintln!("{}: {code}: {}", page.url, page.message);
         ExitCode::from(1)
     }
+}
+
+async fn run_bench(urls: Vec<String>) -> Result<ExitCode, String> {
+    oxcrawl_async::orchestrator::bind();
+    let engine = bootstrap().await.map_err(|error| error.to_string())?;
+    let settings = LocalPolicy::load(Overrides::default())?;
+    let urls = if urls.is_empty() {
+        vec![
+            "https://example.com/".to_owned(),
+            "https://example.org/".to_owned(),
+            "https://httpbin.org/html".to_owned(),
+        ]
+    } else {
+        urls
+    };
+    let queries: Vec<PageQuery> = urls
+        .iter()
+        .cloned()
+        .map(|url| PageQuery::from_policy(url, LocalFetchMode::Http, 30_000, &settings))
+        .collect();
+    let mut sequential = Vec::with_capacity(queries.len());
+    let sequential_started = Instant::now();
+    for query in &queries {
+        let started = Instant::now();
+        visible_text(query)
+            .await
+            .map_err(|error| format!("{}: {error}", query.url))?;
+        sequential.push(millis(started.elapsed()));
+    }
+    let sequential_wall = millis(sequential_started.elapsed());
+
+    let mut parallel = Vec::with_capacity(queries.len());
+    let parallel_started = Instant::now();
+    let mut tasks = Vec::new();
+    for query in queries {
+        let engine = engine.clone();
+        tasks.push(compio::runtime::spawn(async move {
+            let started = Instant::now();
+            let page = fetch_page(&engine, query).await;
+            (millis(started.elapsed()), page.success)
+        }));
+    }
+    for task in tasks {
+        let (elapsed, success) = task.await.map_err(|error| format!("bench task: {error}"))?;
+        if !success {
+            return Err("bench page failed".into());
+        }
+        parallel.push(elapsed);
+    }
+    let parallel_wall = millis(parallel_started.elapsed());
+    let report = serde_json::json!({
+        "measured_at": "2026-12-12",
+        "system": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+        "driver": driver_label(),
+        "urls": urls,
+        "oxcrawl": latency_report(parallel_wall, &parallel),
+        "web_fetch_shaped": latency_report(sequential_wall, &sequential),
+        "note": "web_fetch_shaped is one GET at a time with tags removed, on this machine. A built-in web_fetch call also waits on the model provider, which this measurement does not include."
+    });
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&report).map_err(|error| error.to_string())?
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+fn latency_report(wall_ms: f64, samples: &[f64]) -> serde_json::Value {
+    serde_json::json!({
+        "wall_ms": round_ms(wall_ms),
+        "median_ms": round_ms(percentile(samples, 0.50)),
+        "p95_ms": round_ms(percentile(samples, 0.95)),
+    })
+}
+
+fn percentile(samples: &[f64], fraction: f64) -> f64 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let mut sorted = samples.to_vec();
+    sorted.sort_by(|left, right| left.total_cmp(right));
+    let index = ((sorted.len() - 1) as f64 * fraction).round() as usize;
+    sorted[index.min(sorted.len() - 1)]
+}
+
+fn millis(duration: std::time::Duration) -> f64 {
+    duration.as_secs_f64() * 1_000.0
+}
+
+fn round_ms(value: f64) -> f64 {
+    (value * 10.0).round() / 10.0
 }

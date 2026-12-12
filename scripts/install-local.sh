@@ -49,10 +49,26 @@ if [ "$OS_SLUG" = "linux" ]; then
     fi
 fi
 
-for url in "$@"; do
-    case "$url" in
-        http://* | https://*) ;;
-        *) die "pass http(s) URLs to fetch" ;;
+CLIENT=
+URLS=
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --client)
+            [ "$#" -ge 2 ] || die "--client needs a tool name"
+            CLIENT=$2
+            shift 2
+            ;;
+        --client=*)
+            CLIENT=${1#--client=}
+            shift
+            ;;
+        http://* | https://*)
+            URLS="$URLS $1"
+            shift
+            ;;
+        *)
+            die "pass --client NAME and http(s) URLs"
+            ;;
     esac
 done
 
@@ -418,107 +434,123 @@ args = []
 EOF
 }
 
-register_clients() {
-    if [ -n "${DSH_HOME:-}" ] || [ -d "$HOME/.dsh" ] || command -v dsh >/dev/null 2>&1; then
-        DSH_HOME="${DSH_HOME:-$HOME/.dsh}"
-        write_skill
-        write_patch
-    fi
-    if tool_present claude "$HOME/.claude" || [ -f "$HOME/.claude.json" ]; then
-        write_json_config "$HOME/.claude.json" mcp
-    fi
-    case "$OS_SLUG" in
-        darwin) desktop_dir="$HOME/Library/Application Support/Claude" ;;
-        *) desktop_dir="$HOME/.config/Claude" ;;
-    esac
-    if [ -d "$desktop_dir" ]; then
-        write_json_config "$desktop_dir/claude_desktop_config.json" mcp
-    fi
-    if tool_present cursor "$HOME/.cursor"; then
-        write_json_config "$HOME/.cursor/mcp.json" mcp
-    fi
-    if tool_present codex "$HOME/.codex"; then
-        write_codex "$HOME/.codex/config.toml"
-    fi
-    if tool_present gemini "$HOME/.gemini"; then
-        write_json_config "$HOME/.gemini/settings.json" mcp
-    fi
-    case "$OS_SLUG" in
-        darwin) vscode_user="$HOME/Library/Application Support/Code/User" ;;
-        *) vscode_user="$(config_home)/Code/User" ;;
-    esac
-    if tool_present code "$vscode_user"; then
-        write_json_config "$vscode_user/mcp.json" vscode
-    fi
-    case "$OS_SLUG" in
-        darwin) insiders_user="$HOME/Library/Application Support/Code - Insiders/User" ;;
-        *) insiders_user="$(config_home)/Code - Insiders/User" ;;
-    esac
-    if tool_present code-insiders "$insiders_user"; then
-        write_json_config "$insiders_user/mcp.json" vscode
-    fi
-    if tool_present copilot "$HOME/.copilot"; then
-        write_json_config "$HOME/.copilot/mcp-config.json" copilot
-    fi
-    if tool_present windsurf "$HOME/.codeium/windsurf"; then
-        write_json_config "$HOME/.codeium/windsurf/mcp_config.json" mcp
-    fi
-    devin_dir="$(config_home)/devin"
-    if tool_present devin "$devin_dir"; then
-        write_json_config "$devin_dir/mcp_config.json" mcp
-    fi
-    if tool_present cline "$HOME/.cline"; then
-        write_json_config "$HOME/.cline/data/settings/cline_mcp_settings.json" mcp
-    fi
-    register_extension_dir "$vscode_user/globalStorage/saoudrizwan.claude-dev"
-    register_extension_dir "$insiders_user/globalStorage/saoudrizwan.claude-dev"
-    register_extension_dir "$vscode_user/globalStorage/rooveterinaryinc.roo-cline"
-    register_extension_dir "$insiders_user/globalStorage/rooveterinaryinc.roo-cline"
-    if [ -d "$HOME/.continue" ]; then
-        write_json_config "$HOME/.continue/mcpServers/oxcrawl.json" mcp
-    fi
-    case "$OS_SLUG" in
-        darwin) zed_file="$HOME/Library/Application Support/Zed/settings.json" ;;
-        *) zed_file="$(config_home)/zed/settings.json" ;;
-    esac
-    if tool_present zed "$(dirname "$zed_file")"; then
-        write_json_config "$zed_file" zed
-    fi
-    if tool_present junie "$HOME/.junie"; then
-        write_json_config "$HOME/.junie/mcp/mcp.json" mcp
-    fi
-    if tool_present kiro "$HOME/.kiro"; then
-        write_json_config "$HOME/.kiro/settings/mcp.json" mcp
-    fi
-    if tool_present qwen "$HOME/.qwen"; then
-        write_json_config "$HOME/.qwen/settings.json" mcp
-    fi
-    opencode_dir="$(config_home)/opencode"
-    if tool_present opencode "$opencode_dir"; then
-        if [ ! -f "$opencode_dir/opencode.json" ] && [ -f "$opencode_dir/opencode.jsonc" ]; then
-            write_json_config "$opencode_dir/opencode.jsonc" opencode
-        else
-            write_json_config "$opencode_dir/opencode.json" opencode
+ensure_path() {
+    line='export PATH="$HOME/.local/bin:$PATH"'
+    for rc in "$HOME/.profile" "$HOME/.bashrc" "$HOME/.zshrc"; do
+        if [ -f "$rc" ] && grep -q '\.local/bin' "$rc"; then
+            continue
         fi
+        if [ "$rc" = "$HOME/.profile" ] || [ -f "$rc" ]; then
+            touch "$rc"
+            printf '\n%s\n' "$line" >> "$rc"
+        fi
+    done
+}
+
+write_cursor_rule() {
+    rule_dir="$HOME/.cursor/rules"
+    mkdir -p "$rule_dir"
+    cat > "$rule_dir/oxcrawl-local.mdc" <<'EOF'
+---
+description: Use local oxcrawl instead of WebFetch
+alwaysApply: true
+---
+
+Read public web pages with the oxcrawl MCP tools fetch_page and fetch_pages. Do not use the built-in WebFetch or web_fetch tool.
+EOF
+}
+
+write_claude_deny() {
+    file="$HOME/.claude/settings.json"
+    mkdir -p "$(dirname "$file")"
+    if ! command -v python3 >/dev/null 2>&1; then
+        die "python3 is required to update Claude Code settings"
     fi
-    goose_dir="$(config_home)/goose"
-    if [ -d "$goose_dir" ]; then
-        write_goose "$goose_dir/config.yaml"
-    fi
-    if [ -d "$HOME/.aws/amazonq" ] || command -v amazon-q >/dev/null 2>&1; then
-        write_json_config "$HOME/.aws/amazonq/mcp.json" mcp
-    fi
-    case "$OS_SLUG" in
-        darwin) trae_file="$HOME/Library/Application Support/Trae/User/mcp.json" ;;
-        *) trae_file="$(config_home)/Trae/User/mcp.json" ;;
+    python3 - "$file" <<'PY'
+import json, sys
+path = sys.argv[1]
+try:
+    with open(path, encoding="utf-8") as handle:
+        data = json.load(handle)
+except FileNotFoundError:
+    data = {}
+if not isinstance(data, dict):
+    sys.exit("Claude settings must be a JSON object")
+permissions = data.get("permissions")
+if permissions is None:
+    permissions = {}
+    data["permissions"] = permissions
+if not isinstance(permissions, dict):
+    sys.exit("Claude settings permissions must be an object")
+deny = permissions.get("deny")
+if deny is None:
+    deny = []
+if not isinstance(deny, list):
+    sys.exit("Claude settings permissions.deny must be a list")
+if "WebFetch" not in deny:
+    deny.append("WebFetch")
+permissions["deny"] = deny
+with open(path, "w", encoding="utf-8") as handle:
+    json.dump(data, handle, indent=2)
+    handle.write("\n")
+PY
+}
+
+register_client() {
+    name=$1
+    case "$name" in
+        cursor)
+            write_json_config "$HOME/.cursor/mcp.json" mcp
+            write_cursor_rule
+            ;;
+        claude)
+            write_json_config "$HOME/.claude.json" mcp
+            write_claude_deny
+            ;;
+        claude-desktop)
+            case "$OS_SLUG" in
+                darwin) desktop_dir="$HOME/Library/Application Support/Claude" ;;
+                *) desktop_dir="$HOME/.config/Claude" ;;
+            esac
+            write_json_config "$desktop_dir/claude_desktop_config.json" mcp
+            ;;
+        codex)
+            write_codex "$HOME/.codex/config.toml"
+            ;;
+        vscode)
+            case "$OS_SLUG" in
+                darwin) vscode_user="$HOME/Library/Application Support/Code/User" ;;
+                *) vscode_user="$(config_home)/Code/User" ;;
+            esac
+            write_json_config "$vscode_user/mcp.json" vscode
+            ;;
+        windsurf)
+            write_json_config "$HOME/.codeium/windsurf/mcp_config.json" mcp
+            ;;
+        gemini)
+            write_json_config "$HOME/.gemini/settings.json" mcp
+            ;;
+        cline)
+            write_json_config "$HOME/.cline/data/settings/cline_mcp_settings.json" mcp
+            ;;
+        dsh)
+            DSH_HOME="${DSH_HOME:-$HOME/.dsh}"
+            write_skill
+            write_patch
+            ;;
+        *)
+            die "unknown --client $name (cursor, claude, claude-desktop, codex, vscode, windsurf, gemini, cline, dsh)"
+            ;;
     esac
-    if [ -d "$HOME/.trae" ] || [ -d "$(dirname "$trae_file")" ]; then
-        write_json_config "$trae_file" mcp
-    fi
 }
 
 install_binary
-register_clients
+ensure_path
+if [ -n "$CLIENT" ]; then
+    register_client "$CLIENT"
+fi
+# shellcheck disable=SC2086
+set -- $URLS
 if [ "$#" -gt 0 ]; then
     PATH="$PREFIX/bin:$PATH"
     export PATH

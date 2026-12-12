@@ -1,9 +1,9 @@
-//! Resident crawler for Linux `fetch`.
+//! Resident crawler for Unix `fetch`.
 //!
-//! The first fetch starts a detached process that keeps the io_uring crawler.
-//! Later fetches send one length-prefixed JSON request over a Unix socket and
-//! print the Markdown. The resident process exits after ten idle minutes.
-//! The socket lives under `XDG_RUNTIME_DIR` when that directory is set.
+//! The first fetch starts a detached process. Later fetches send one
+//! length-prefixed JSON request over a compio Unix socket. The resident
+//! process exits after ten idle minutes. The socket lives under
+//! `XDG_RUNTIME_DIR` when that directory is set. Windows fetches in-process.
 
 use std::{
     ffi::CString,
@@ -15,13 +15,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-use tokio::io::DuplexStream;
-
 use crate::{
     LocalEngine, LocalFetchMode, LocalPage, MAX_LOCAL_URLS, PageQuery, bootstrap,
     fetch_page_bridged, fetch_pages_bridged, page_timeout_ms, parse_fetch_mode,
 };
 
+const CONNECTIONS: usize = 64;
 const MAX_FRAME: usize = 8 * 1024 * 1024;
 const IDLE: Duration = Duration::from_secs(10 * 60);
 const START_TIMEOUT: Duration = Duration::from_secs(60);
@@ -35,6 +34,12 @@ struct ResidentRequest {
     urls: Vec<String>,
     fetch_mode: String,
     page_timeout_ms: u64,
+    #[serde(default = "default_agent")]
+    user_agent: String,
+}
+
+fn default_agent() -> String {
+    "oxcrawl_local".to_owned()
 }
 
 fn mode_name(mode: LocalFetchMode) -> String {
@@ -52,6 +57,7 @@ impl ResidentRequest {
             urls: Vec::new(),
             fetch_mode: mode_name(query.fetch_mode),
             page_timeout_ms: query.page_timeout_ms,
+            user_agent: query.user_agent.clone(),
         }
     }
 
@@ -62,6 +68,7 @@ impl ResidentRequest {
             urls: queries.iter().map(|query| query.url.clone()).collect(),
             fetch_mode: mode_name(first.fetch_mode),
             page_timeout_ms: first.page_timeout_ms,
+            user_agent: first.user_agent.clone(),
         }
     }
 
@@ -127,6 +134,7 @@ impl ResidentRequest {
                 url,
                 fetch_mode,
                 page_timeout_ms,
+                user_agent: self.user_agent.clone(),
             })
             .collect())
     }
@@ -196,30 +204,30 @@ pub struct ResidentStatus {
     pub running: bool,
     pub pid: Option<u32>,
     pub backend: String,
-    pub chromium: bool,
+    pub browser: String,
 }
 
 /// Reports the resident pid, socket, and the I/O backend it is using.
 pub fn resident_status() -> io::Result<ResidentStatus> {
     let socket = socket_path()?;
-    let chromium = chromium_on_path();
+    let browser = crate::browser::status_line();
     if let Some(pid) = live_pid(&socket) {
-        let backend = read_text(&backend_file(&socket))
-            .unwrap_or_else(|| crate::local_io_label().unwrap_or("io_uring").to_owned());
+        let backend =
+            read_text(&backend_file(&socket)).unwrap_or_else(|| crate::driver_label().to_owned());
         return Ok(ResidentStatus {
             socket,
             running: true,
             pid: Some(pid),
             backend,
-            chromium,
+            browser,
         });
     }
     Ok(ResidentStatus {
         socket,
         running: false,
         pid: None,
-        backend: crate::local_io_label()?.to_owned(),
-        chromium,
+        backend: crate::driver_label().to_owned(),
+        browser,
     })
 }
 
@@ -254,24 +262,15 @@ pub async fn serve_resident(socket: Option<PathBuf>) -> io::Result<()> {
     let _cleanup = Removed {
         paths: vec![socket.clone(), pid_file(&socket), backend_file(&socket)],
     };
-    if engine.is_polling() {
-        let listener = compio::net::UnixListener::bind(&socket).await?;
-        mark_ready(&socket, &engine)?;
-        run_polling(listener, engine).await
-    } else {
-        let ingress = oxcrawl_fetch_uring::RingStreamIngress::start_unix(&socket)?;
-        mark_ready(&socket, &engine)?;
-        run_ring(ingress, engine).await
-    }
+    let listener = compio::net::UnixListener::bind(&socket).await?;
+    mark_ready(&socket, &engine)?;
+    run_polling(listener, engine).await
 }
 
 fn mark_ready(socket: &Path, engine: &LocalEngine) -> io::Result<()> {
     chmod(socket, 0o600)?;
     write_pid(&pid_file(socket))?;
-    write_text(
-        &backend_file(socket),
-        &format!("{}\n", engine.backend_name()),
-    )?;
+    write_text(&backend_file(socket), &format!("{}\n", engine.driver()))?;
     eprintln!("oxcrawl-local resident ready");
     Ok(())
 }
@@ -298,67 +297,10 @@ fn watch_stop() -> oxcrawl_async::sync::watch::Receiver<bool> {
     shutdown
 }
 
-async fn run_ring(
-    mut ingress: oxcrawl_fetch_uring::RingStreamIngress,
-    engine: LocalEngine,
-) -> io::Result<()> {
-    let mut shutdown = watch_stop();
-    oxcrawl_async::island::initialize();
-    let mut connections = oxcrawl_async::JoinSet::new();
-    while !*shutdown.borrow() {
-        let idle = oxcrawl_async::time::sleep(IDLE);
-        oxcrawl_async::select! {
-            biased;
-            result = shutdown.changed() => {
-                if result.is_ok() && *shutdown.borrow() {
-                    break;
-                }
-            }
-            Some(result) = connections.join_next(), if !connections.is_empty() => {
-                if let Err(error) = result {
-                    tracing::warn!(%error, "resident fetch task failed");
-                }
-            }
-            stream = ingress.accept(), if connections.len() < oxcrawl_fetch_uring::STREAM_INGRESS_CONNECTIONS => {
-                let Some(oxcrawl_fetch_uring::RingStreamConnection { io, closed: _ }) = stream else {
-                    break;
-                };
-                let engine = engine.clone();
-                connections.spawn(async move {
-                    oxcrawl_async::hyper_exec::serve_on_island(async move {
-                        if let Err(error) = conversation(io, engine).await {
-                            tracing::debug!(%error, "resident connection closed");
-                        }
-                    })
-                    .await;
-                });
-            }
-            _ = idle, if connections.is_empty() => break,
-        }
-    }
-
-    ingress.stop_accepting();
-    let drain = Duration::from_secs(5);
-    match oxcrawl_async::timeout(drain, async {
-        while connections.join_next().await.is_some() {}
-        ingress.join().await
-    })
-    .await
-    {
-        Ok(result) => result,
-        Err(_) => {
-            ingress.cancel();
-            connections.shutdown().await;
-            ingress.join().await
-        }
-    }
-}
-
 async fn run_polling(listener: compio::net::UnixListener, engine: LocalEngine) -> io::Result<()> {
     let mut shutdown = watch_stop();
     oxcrawl_async::island::initialize();
-    let (done_tx, mut done_rx) =
-        tokio::sync::mpsc::channel::<()>(oxcrawl_fetch_uring::STREAM_INGRESS_CONNECTIONS);
+    let (done_tx, mut done_rx) = tokio::sync::mpsc::channel::<()>(CONNECTIONS);
     let mut active = 0usize;
     while !*shutdown.borrow() {
         let idle = oxcrawl_async::time::sleep(IDLE);
@@ -372,7 +314,7 @@ async fn run_polling(listener: compio::net::UnixListener, engine: LocalEngine) -
             Some(()) = done_rx.recv() => {
                 active = active.saturating_sub(1);
             }
-            accepted = listener.accept(), if active < oxcrawl_fetch_uring::STREAM_INGRESS_CONNECTIONS => {
+            accepted = listener.accept(), if active < CONNECTIONS => {
                 let Ok((stream, _)) = accepted else {
                     break;
                 };
@@ -467,68 +409,6 @@ async fn write_compio_json(
     let frame = encode_frame(&payload)?;
     let written = stream.write_all(frame).await;
     written.0?;
-    Ok(())
-}
-
-async fn conversation(mut io: DuplexStream, engine: LocalEngine) -> io::Result<()> {
-    let request = match read_request(&mut io).await {
-        Ok(request) => request,
-        Err(error) => {
-            let page = LocalPage::failed("", "bad_request", "validation", error.to_string());
-            return write_json(&mut io, &page).await;
-        }
-    };
-    let batch = request.is_batch();
-    let queries = match request.into_queries() {
-        Ok(queries) => queries,
-        Err(page) => {
-            if batch {
-                return write_json(&mut io, &vec![*page]).await;
-            }
-            return write_json(&mut io, &page).await;
-        }
-    };
-    if batch {
-        let pages = fetch_pages_bridged(engine, queries).await;
-        return write_json(&mut io, &pages).await;
-    }
-    let query = queries
-        .into_iter()
-        .next()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing url"))?;
-    let page = fetch_page_bridged(engine, query).await;
-    write_json(&mut io, &page).await
-}
-
-async fn read_request(io: &mut DuplexStream) -> io::Result<ResidentRequest> {
-    let payload = match tokio::time::timeout(REQUEST_TIMEOUT, read_payload(io)).await {
-        Ok(payload) => payload?,
-        Err(_) => {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "resident request timed out",
-            ));
-        }
-    };
-    serde_json::from_slice(&payload)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
-}
-
-async fn read_payload(io: &mut DuplexStream) -> io::Result<Vec<u8>> {
-    use tokio::io::AsyncReadExt;
-    let mut len_buf = [0u8; 4];
-    io.read_exact(&mut len_buf).await?;
-    let len = frame_len(&len_buf)?;
-    let mut body = vec![0u8; len];
-    io.read_exact(&mut body).await?;
-    Ok(body)
-}
-
-async fn write_json(io: &mut DuplexStream, value: &impl serde::Serialize) -> io::Result<()> {
-    use tokio::io::AsyncWriteExt;
-    let payload = serde_json::to_vec(value).map_err(io::Error::other)?;
-    let frame = encode_frame(&payload)?;
-    io.write_all(&frame).await?;
     Ok(())
 }
 
@@ -635,6 +515,22 @@ fn runtime_dir() -> PathBuf {
     std::env::temp_dir().join(format!("oxcrawl-local-{user}"))
 }
 
+fn mtime_nsec(info: &libc::stat) -> i64 {
+    #[cfg(target_os = "linux")]
+    {
+        info.st_mtime_nsec
+    }
+    #[cfg(target_os = "macos")]
+    {
+        info.st_mtimespec.tv_nsec
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = info;
+        0
+    }
+}
+
 fn binary_stamp() -> u64 {
     let Ok(exe) = std::env::current_exe() else {
         return 0;
@@ -651,7 +547,7 @@ fn binary_stamp() -> u64 {
     let info = unsafe { info.assume_init() };
     (info.st_ino)
         ^ (info.st_mtime as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
-        ^ (info.st_mtime_nsec as u64)
+        ^ (mtime_nsec(&info) as u64)
         ^ (info.st_size as u64)
 }
 
@@ -792,40 +688,6 @@ fn read_text(path: &Path) -> Option<String> {
     } else {
         Some(text.to_owned())
     }
-}
-
-fn chromium_on_path() -> bool {
-    let Some(path) = std::env::var_os("PATH") else {
-        return false;
-    };
-    const NAMES: &[&str] = &[
-        "chromium",
-        "chromium-browser",
-        "google-chrome",
-        "google-chrome-stable",
-    ];
-    for directory in std::env::split_paths(&path) {
-        for name in NAMES {
-            if is_executable(&directory.join(name)) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn is_executable(path: &Path) -> bool {
-    let Ok(path) = path_cstr(path) else {
-        return false;
-    };
-    let mut info = std::mem::MaybeUninit::<libc::stat>::uninit();
-    // SAFETY: `path` is nul-terminated and `info` is written by stat before it is read.
-    if unsafe { libc::stat(path.as_ptr(), info.as_mut_ptr()) } != 0 {
-        return false;
-    }
-    // SAFETY: stat returned success, so `info` is initialized.
-    let info = unsafe { info.assume_init() };
-    info.st_mode & libc::S_IFMT == libc::S_IFREG && info.st_mode & 0o111 != 0
 }
 
 fn read_pid(path: &Path) -> Option<u32> {
@@ -992,8 +854,7 @@ mod tests {
     fn single_url_frames_stay_one_page_and_urls_are_a_batch() {
         let first = PageQuery {
             url: "https://example.com/a".into(),
-            fetch_mode: LocalFetchMode::Http,
-            page_timeout_ms: 30_000,
+            ..PageQuery::plain()
         };
         let single: ResidentRequest =
             serde_json::from_str(&serde_json::to_string(&ResidentRequest::one(&first)).unwrap())
@@ -1003,8 +864,7 @@ mod tests {
 
         let second = PageQuery {
             url: "https://example.org/b".into(),
-            fetch_mode: LocalFetchMode::Http,
-            page_timeout_ms: 30_000,
+            ..PageQuery::plain()
         };
         let batch: ResidentRequest = serde_json::from_str(
             &serde_json::to_string(&ResidentRequest::many(&[first, second])).unwrap(),

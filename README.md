@@ -25,33 +25,35 @@ the required io_uring operations.
 
 ## Local oxcrawl
 
-One install path puts `oxcrawl-local` on this machine and registers it with
-each MCP stdio client it can detect: dsh, Claude Code, Claude Desktop, Cursor,
-Codex, Gemini CLI, VS Code, VS Code Insiders, GitHub Copilot CLI, Windsurf,
-Devin Desktop, Cline, Roo Code, Continue, Zed, Junie, Kiro, Qwen Code,
-OpenCode, Goose, Amazon Q Developer, and Trae. Registration is user-level.
-A client that is not installed is left untouched. No account, API key, or login
-is required. The hosted API remains the Gateway: identity, quotas, and billing
-stay there. The snippets below are the manual entries for the original clients
-when automatic registration cannot merge an existing file.
+One install path puts `oxcrawl-local` on this machine. Pass `--client` to
+register exactly one tool: `cursor`, `claude`, `claude-desktop`, `codex`,
+`vscode`, `windsurf`, `gemini`, `cline`, or `dsh`. Other tools are left
+untouched. Without `--client` the script only installs the binary. No account,
+API key, or login is required. The hosted API remains the Gateway: identity,
+quotas, and billing stay there. The snippets below are the manual entries when
+you would rather edit a config file yourself.
 
-Linux uses the in-process io_uring crawler. When that ring cannot start, local
-fetch and `--listen` continue on compio's polling driver, which is epoll on
-Linux. `oxcrawl-local status` reports `io: io_uring` or `io: polling`. The
-regional worker still requires io_uring and does not use this fallback.
-`fetch_mode=browser` needs the io_uring crawler and Chromium. macOS and Windows
-use the portable fetcher in `oxcrawl-local`: HTTP GET and HTML to Markdown
-through `oxcrawl-html`. Local and LAN fetches do not check robots.txt, do not
+Local fetch, `--listen`, and browser debugging sockets use compio on every
+system. Linux uses compio's io_uring driver when the kernel allows a ring, and
+compio's polling driver otherwise. macOS uses kqueue. Windows uses IOCP.
+`oxcrawl-local status` reports `io: io_uring`, `io: polling`, `io: kqueue`, or
+`io: iocp`. The regional worker still requires fetch-uring and does not use
+this local driver. `fetch_mode=browser` launches a local Chrome, Edge, or
+Chromium and leaves Firefox and Safari unused. The default User-Agent is
+`oxcrawl_local`. Local and LAN fetches do not check robots.txt, do not
 apply a per-host rate, and are not signed. The regional worker still enforces
-robots.txt. A Linux LAN host runs the same image with `docker run`, Docker
-Compose, or Helm. See [LAN deployment](docs/lan.md).
+robots.txt, a stable crawler identity, and request signing. A Linux LAN host
+runs the same image with `docker run`, Docker Compose, or Helm. See
+[LAN deployment](docs/lan.md). That image includes Chromium. The hosted API
+remains the only Gateway.
 
 ```bash
+curl -fsSL https://oxcrawl.com/local/install | sh -s -- --client cursor
 curl -fsSL https://oxcrawl.com/local/install | sh -s -- https://example.com
 ```
 
 ```powershell
-irm https://oxcrawl.com/local/install.ps1 | iex
+iex "& { $(irm https://oxcrawl.com/local/install.ps1) } --client cursor"
 ```
 
 The POSIX installer is [scripts/install-local.sh](scripts/install-local.sh).

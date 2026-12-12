@@ -1,0 +1,482 @@
+//! Local browser rendering through a browser already installed on this machine.
+//!
+//! Chrome, Edge, and Chromium speak the DevTools protocol. The debugging
+//! socket stays on compio. Frame parsing runs on the Tokio island. Firefox and
+//! Safari are detected so the error can name them; they are not launched.
+//! The regional worker keeps its own Chromium lookup and does not call this.
+
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::Duration;
+
+use tokio_tungstenite::tungstenite::Message;
+use url::Url;
+
+use crate::polling::http_get;
+use crate::{LocalPage, PageQuery};
+
+const INSTALL: &str = "Browser rendering needs Google Chrome, Microsoft Edge, or Chromium installed on this computer. Install one of them, then retry fetch_mode=browser.";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstalledBrowser {
+    pub name: &'static str,
+    pub path: PathBuf,
+}
+
+/// First usable browser in the order Chrome, Edge, Chromium.
+pub fn find_browser() -> Option<InstalledBrowser> {
+    choose(&installed_candidates()).map(|browser| InstalledBrowser {
+        name: browser.name,
+        path: browser.path.clone(),
+    })
+}
+
+pub fn status_line() -> String {
+    match find_browser() {
+        Some(browser) => format!("{} {}", browser.name, browser.path.display()),
+        None => "none".to_owned(),
+    }
+}
+
+pub fn requirement_message() -> String {
+    if other_browser_installed() {
+        format!("Found Firefox or Safari. {INSTALL}")
+    } else {
+        INSTALL.to_owned()
+    }
+}
+
+pub async fn render(query: &PageQuery) -> LocalPage {
+    let Some(browser) = find_browser() else {
+        return LocalPage::failed(
+            &query.url,
+            "browser_unavailable",
+            "browser",
+            requirement_message(),
+        );
+    };
+    match render_html(&browser, query).await {
+        Ok((final_url, html)) => {
+            let markdown = crate::render::html_markdown(
+                &query.url,
+                &final_url,
+                200,
+                "text/html",
+                html.as_bytes(),
+            );
+            LocalPage {
+                url: query.url.clone(),
+                final_url,
+                success: true,
+                status_code: Some(200),
+                markdown,
+                failure_code: None,
+                failure_stage: None,
+                message: String::new(),
+            }
+        }
+        Err(error) => LocalPage::failed(&query.url, "fetch_failed", "browser", error),
+    }
+}
+
+struct Found {
+    name: &'static str,
+    path: PathBuf,
+}
+
+fn choose(found: &[Found]) -> Option<&Found> {
+    for name in ["chrome", "edge", "chromium"] {
+        if let Some(browser) = found.iter().find(|browser| browser.name == name) {
+            return Some(browser);
+        }
+    }
+    None
+}
+
+fn installed_candidates() -> Vec<Found> {
+    let mut found = Vec::new();
+    for (name, path) in search_paths() {
+        if executable(&path) {
+            found.push(Found { name, path });
+        }
+    }
+    found
+}
+
+fn other_browser_installed() -> bool {
+    search_paths_other().iter().any(|path| executable(path))
+}
+
+fn executable(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .map(|meta| meta.is_file())
+        .unwrap_or(false)
+}
+
+fn search_paths() -> Vec<(&'static str, PathBuf)> {
+    let mut paths = Vec::new();
+    #[cfg(windows)]
+    {
+        for root in program_roots() {
+            paths.push((
+                "chrome",
+                root.join("Google")
+                    .join("Chrome")
+                    .join("Application")
+                    .join("chrome.exe"),
+            ));
+            paths.push((
+                "edge",
+                root.join("Microsoft")
+                    .join("Edge")
+                    .join("Application")
+                    .join("msedge.exe"),
+            ));
+            paths.push((
+                "chromium",
+                root.join("Chromium").join("Application").join("chrome.exe"),
+            ));
+        }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            let local = PathBuf::from(local);
+            paths.push((
+                "chrome",
+                local
+                    .join("Google")
+                    .join("Chrome")
+                    .join("Application")
+                    .join("chrome.exe"),
+            ));
+            paths.push((
+                "chromium",
+                local
+                    .join("Chromium")
+                    .join("Application")
+                    .join("chrome.exe"),
+            ));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        for root in [PathBuf::from("/Applications"), home_applications()] {
+            paths.push((
+                "chrome",
+                root.join("Google Chrome.app/Contents/MacOS/Google Chrome"),
+            ));
+            paths.push((
+                "edge",
+                root.join("Microsoft Edge.app/Contents/MacOS/Microsoft Edge"),
+            ));
+            paths.push((
+                "chromium",
+                root.join("Chromium.app/Contents/MacOS/Chromium"),
+            ));
+        }
+    }
+    #[cfg(unix)]
+    {
+        for name in [
+            ("chrome", "google-chrome"),
+            ("chrome", "google-chrome-stable"),
+            ("edge", "microsoft-edge"),
+            ("edge", "microsoft-edge-stable"),
+            ("chromium", "chromium"),
+            ("chromium", "chromium-browser"),
+        ] {
+            if let Some(path) = which(name.1) {
+                paths.push((name.0, path));
+            }
+        }
+    }
+    paths
+}
+
+fn search_paths_other() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    #[cfg(windows)]
+    {
+        for root in program_roots() {
+            paths.push(root.join("Mozilla Firefox").join("firefox.exe"));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        for root in [PathBuf::from("/Applications"), home_applications()] {
+            paths.push(root.join("Firefox.app/Contents/MacOS/firefox"));
+            paths.push(root.join("Safari.app/Contents/MacOS/Safari"));
+        }
+    }
+    #[cfg(unix)]
+    {
+        if let Some(path) = which("firefox") {
+            paths.push(path);
+        }
+    }
+    paths
+}
+
+#[cfg(windows)]
+fn program_roots() -> Vec<PathBuf> {
+    ["ProgramFiles", "ProgramFiles(x86)"]
+        .into_iter()
+        .filter_map(|key| std::env::var_os(key).map(PathBuf::from))
+        .collect()
+}
+
+#[cfg(target_os = "macos")]
+fn home_applications() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(|home| PathBuf::from(home).join("Applications"))
+        .unwrap_or_else(|| PathBuf::from("/Applications"))
+}
+
+#[cfg(unix)]
+fn which(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    for directory in std::env::split_paths(&path) {
+        let candidate = directory.join(name);
+        if executable(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+struct Launched {
+    child: Child,
+    profile: PathBuf,
+}
+
+impl Drop for Launched {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.profile);
+    }
+}
+
+async fn render_html(
+    browser: &InstalledBrowser,
+    query: &PageQuery,
+) -> Result<(String, String), String> {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")
+        .map_err(|error| format!("debug port: {error}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|error| format!("debug port: {error}"))?
+        .port();
+    drop(listener);
+    let profile =
+        std::env::temp_dir().join(format!("oxcrawl-browser-{}-{port}", std::process::id()));
+    std::fs::create_dir_all(&profile).map_err(|error| format!("browser profile: {error}"))?;
+    let mut command = Command::new(&browser.path);
+    command
+        .env_clear()
+        .args([
+            "--headless=new",
+            "--disable-gpu",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-dev-shm-usage",
+            &format!("--remote-debugging-port={port}"),
+        ])
+        .arg(format!("--user-data-dir={}", profile.display()))
+        .arg(format!("--user-agent={}", query.user_agent))
+        .arg("about:blank")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    for key in [
+        "PATH",
+        "HOME",
+        "TMPDIR",
+        "TEMP",
+        "TMP",
+        "LANG",
+        "USER",
+        "SYSTEMROOT",
+        "WINDIR",
+        "LOCALAPPDATA",
+        "PROGRAMFILES",
+        "ProgramFiles(x86)",
+    ] {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
+    }
+    let child = command
+        .spawn()
+        .map_err(|error| format!("start {}: {error}", browser.path.display()))?;
+    let launched = Launched { child, profile };
+    let budget = Duration::from_millis(query.page_timeout_ms);
+    let version_url = format!("http://127.0.0.1:{port}/json/version");
+    let started = std::time::Instant::now();
+    loop {
+        if started.elapsed() > budget {
+            return Err(format!("{} did not open a debugging port", browser.name));
+        }
+        if http_get(&version_url).await.is_ok() {
+            break;
+        }
+        oxcrawl_async::time::sleep(Duration::from_millis(50)).await;
+    }
+    let encoded = urlencoding_query(&query.url);
+    let created = http_get(&format!("http://127.0.0.1:{port}/json/new?{encoded}")).await?;
+    let socket = websocket_path(&created)?;
+    let html = cdp_html(port, &socket, &query.url, budget).await?;
+    drop(launched);
+    Ok((query.url.clone(), html))
+}
+
+fn urlencoding_query(url: &str) -> String {
+    let mut out = String::new();
+    for byte in url.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char);
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+fn websocket_path(body: &str) -> Result<String, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(body).map_err(|error| format!("browser target: {error}"))?;
+    let url = value
+        .get("webSocketDebuggerUrl")
+        .and_then(|item| item.as_str())
+        .ok_or_else(|| "browser target has no debugging socket".to_owned())?;
+    let parsed = Url::parse(url).map_err(|error| format!("browser socket: {error}"))?;
+    let path = parsed.path();
+    if path.is_empty() {
+        return Err("browser socket has no path".into());
+    }
+    Ok(path.to_owned())
+}
+
+async fn cdp_html(
+    port: u16,
+    socket_path: &str,
+    page_url: &str,
+    budget: Duration,
+) -> Result<String, String> {
+    let stream = oxcrawl_async::timeout(
+        budget,
+        compio::net::TcpStream::connect(("127.0.0.1".to_owned(), port)),
+    )
+    .await
+    .map_err(|_| "browser debugging port timed out".to_owned())?
+    .map_err(|error| format!("browser debugging port: {error}"))?;
+    let (duplex, pump_io) = tokio::io::duplex(256 * 1024);
+    let pump = crate::bridge::pump_tcp(stream, pump_io);
+    let path = socket_path.to_owned();
+    let page_url = page_url.to_owned();
+    let talk = oxcrawl_async::hyper_exec::serve_on_island(async move {
+        read_html(duplex, port, &path, &page_url).await
+    });
+    oxcrawl_async::pin!(pump, talk);
+    let html = oxcrawl_async::select! {
+        result = &mut talk => result,
+        result = &mut pump => result.map(|_| String::new()).map_err(|error| error.to_string()),
+    }?;
+    if html.is_empty() {
+        return Err("browser closed before the page was read".into());
+    }
+    Ok(html)
+}
+
+async fn read_html(
+    stream: tokio::io::DuplexStream,
+    port: u16,
+    socket_path: &str,
+    page_url: &str,
+) -> Result<String, String> {
+    use futures_util::{SinkExt, StreamExt};
+    let request = format!("ws://127.0.0.1:{port}{socket_path}");
+    let (mut socket, _) = tokio_tungstenite::client_async(&request, stream)
+        .await
+        .map_err(|error| format!("browser socket: {error}"))?;
+    socket
+        .send(Message::Text(r#"{"id":1,"method":"Page.enable"}"#.into()))
+        .await
+        .map_err(|error| format!("browser command: {error}"))?;
+    let navigate = serde_json::json!({
+        "id": 2,
+        "method": "Page.navigate",
+        "params": {"url": page_url}
+    });
+    socket
+        .send(Message::Text(navigate.to_string().into()))
+        .await
+        .map_err(|error| format!("browser navigate: {error}"))?;
+    let evaluate = r#"{"id":3,"method":"Runtime.evaluate","params":{"expression":"document.documentElement.outerHTML","returnByValue":true}}"#;
+    let mut sent_evaluate = false;
+    while let Some(message) = socket.next().await {
+        let message = message.map_err(|error| format!("browser frame: {error}"))?;
+        let Message::Text(text) = message else {
+            continue;
+        };
+        let value: serde_json::Value = match serde_json::from_str(&text) {
+            Ok(value) => value,
+            Err(_) => continue,
+        };
+        if value.get("method").and_then(|item| item.as_str()) == Some("Page.loadEventFired")
+            && !sent_evaluate
+        {
+            socket
+                .send(Message::Text(evaluate.into()))
+                .await
+                .map_err(|error| format!("browser evaluate: {error}"))?;
+            sent_evaluate = true;
+        }
+        if value.get("id").and_then(|item| item.as_u64()) == Some(3) {
+            let html = value
+                .pointer("/result/result/value")
+                .and_then(|item| item.as_str())
+                .unwrap_or("")
+                .to_owned();
+            if html.is_empty() {
+                return Err("browser returned an empty document".into());
+            }
+            return Ok(html);
+        }
+    }
+    Err("browser closed before the document was read".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chrome_is_preferred_over_edge_and_chromium() {
+        let found = vec![
+            Found {
+                name: "chromium",
+                path: PathBuf::from("/chromium"),
+            },
+            Found {
+                name: "edge",
+                path: PathBuf::from("/edge"),
+            },
+            Found {
+                name: "chrome",
+                path: PathBuf::from("/chrome"),
+            },
+        ];
+        assert_eq!(choose(&found).unwrap().name, "chrome");
+        let edge = &found[..2];
+        assert_eq!(choose(edge).unwrap().name, "edge");
+        assert!(choose(&[]).is_none());
+    }
+
+    #[test]
+    fn missing_browser_tells_the_user_what_to_install() {
+        let message = requirement_message();
+        assert!(message.contains("Google Chrome"));
+        assert!(message.contains("Microsoft Edge"));
+        assert!(message.contains("Chromium"));
+    }
+}

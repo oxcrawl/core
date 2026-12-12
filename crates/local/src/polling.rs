@@ -1,9 +1,8 @@
-//! Local HTTP fetch on compio's polling driver.
+//! Local HTTP fetch on `compio::net`.
 //!
-//! Linux uses this when io_uring cannot start, or when `OXCRAWL_LOCAL_IO=polling`.
 //! The socket and the TLS handshake run on compio. HTML still goes through
-//! `oxcrawl-html`. This path does not fetch robots.txt, and it is not an
-//! io_uring engine. The regional worker does not call it.
+//! `oxcrawl-html`. This path does not fetch robots.txt and does not pace
+//! hosts. The regional worker does not call this module.
 
 use std::io::{ErrorKind, prelude::*};
 use std::sync::{Arc, OnceLock};
@@ -35,19 +34,14 @@ enum GetError {
 enum Link {
     Plain(compio::net::TcpStream),
     Tls {
-        stream: compio::net::TcpStream,
-        conn: ClientConnection,
+        stream: Box<compio::net::TcpStream>,
+        conn: Box<ClientConnection>,
     },
 }
 
 pub(crate) async fn fetch_one(query: &PageQuery) -> LocalPage {
     if query.fetch_mode == LocalFetchMode::Browser {
-        return LocalPage::failed(
-            &query.url,
-            "browser_unavailable",
-            "browser",
-            "fetch_mode=browser needs the io_uring crawler and Chromium",
-        );
+        return crate::browser::render(query).await;
     }
     let page_url = match Url::parse(&query.url) {
         Ok(url) if url.scheme() == "http" || url.scheme() == "https" => url,
@@ -61,7 +55,12 @@ pub(crate) async fn fetch_one(query: &PageQuery) -> LocalPage {
         }
     };
     let budget = Duration::from_millis(query.page_timeout_ms);
-    let response = match oxcrawl_async::timeout(budget, get(&page_url, MAX_REDIRECTS)).await {
+    let response = match oxcrawl_async::timeout(
+        budget,
+        get(&page_url, MAX_REDIRECTS, &query.user_agent),
+    )
+    .await
+    {
         Ok(Ok(response)) => response,
         Ok(Err(GetError::TooLarge)) => {
             return LocalPage::failed(
@@ -111,7 +110,7 @@ pub(crate) async fn fetch_many(queries: &[PageQuery]) -> Vec<LocalPage> {
     if queries.is_empty() {
         return Vec::new();
     }
-    let workers = queries.len().min(LOCAL_IN_FLIGHT).max(1);
+    let workers = queries.len().clamp(1, LOCAL_IN_FLIGHT);
     let owned: Vec<_> = queries.iter().cloned().enumerate().collect();
     let queue = Arc::new(std::sync::Mutex::new(owned.into_iter()));
     let mut handles = Vec::with_capacity(workers);
@@ -240,7 +239,72 @@ impl PollingJobs {
     }
 }
 
-async fn get(url: &Url, redirects_left: u32) -> Result<Got, GetError> {
+pub(crate) async fn http_get(url: &str) -> Result<String, String> {
+    let url = Url::parse(url).map_err(|error| error.to_string())?;
+    match get(&url, 0, "oxcrawl_local").await {
+        Ok(got) if (200..300).contains(&got.status) => {
+            Ok(String::from_utf8_lossy(&got.body).into_owned())
+        }
+        Ok(got) => Err(format!("HTTP {}", got.status)),
+        Err(GetError::Transport(error)) => Err(error),
+        Err(GetError::TooLarge) => Err("response exceeds the body limit".into()),
+    }
+}
+
+/// Sequential visible-text fetch used by `oxcrawl-local bench`.
+pub async fn visible_text(query: &PageQuery) -> Result<String, String> {
+    let page_url = Url::parse(&query.url).map_err(|error| error.to_string())?;
+    if page_url.scheme() != "http" && page_url.scheme() != "https" {
+        return Err("url must be an http or https URL".into());
+    }
+    let budget = Duration::from_millis(query.page_timeout_ms);
+    let response = oxcrawl_async::timeout(budget, get(&page_url, MAX_REDIRECTS, &query.user_agent))
+        .await
+        .map_err(|_| "page fetch timed out".to_owned())?
+        .map_err(|error| match error {
+            GetError::Transport(error) => error,
+            GetError::TooLarge => "response exceeds the body limit".into(),
+        })?;
+    Ok(strip_tags(&response.body))
+}
+
+pub fn strip_tags(body: &[u8]) -> String {
+    let text = String::from_utf8_lossy(body);
+    let lower = text.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut out = String::new();
+    let mut tag = false;
+    let mut skip = false;
+    let mut index = 0;
+    while index < text.len() {
+        if !skip
+            && (bytes[index..].starts_with(b"<script") || bytes[index..].starts_with(b"<style"))
+        {
+            skip = true;
+        }
+        if skip
+            && (bytes[index..].starts_with(b"</script") || bytes[index..].starts_with(b"</style"))
+        {
+            skip = false;
+            tag = true;
+        }
+        let ch = text[index..].chars().next().unwrap();
+        if !skip {
+            if ch == '<' {
+                tag = true;
+            } else if ch == '>' {
+                tag = false;
+                out.push(' ');
+            } else if !tag {
+                out.push(ch);
+            }
+        }
+        index += ch.len_utf8();
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+async fn get(url: &Url, redirects_left: u32, user_agent: &str) -> Result<Got, GetError> {
     let host = url
         .host_str()
         .ok_or_else(|| GetError::Transport("url has no host".into()))?;
@@ -258,11 +322,14 @@ async fn get(url: &Url, redirects_left: u32) -> Result<Got, GetError> {
         handshake(&mut stream, &mut conn)
             .await
             .map_err(|error| GetError::Transport(error.to_string()))?;
-        Link::Tls { stream, conn }
+        Link::Tls {
+            stream: Box::new(stream),
+            conn: Box::new(conn),
+        }
     } else {
         Link::Plain(stream)
     };
-    let request = request_bytes(url);
+    let request = request_bytes(url, user_agent);
     link.write_all(&request)
         .await
         .map_err(|error| GetError::Transport(error.to_string()))?;
@@ -277,7 +344,7 @@ async fn get(url: &Url, redirects_left: u32) -> Result<Got, GetError> {
         if next.scheme() != "http" && next.scheme() != "https" {
             return Err(GetError::Transport("redirect left http".into()));
         }
-        return Box::pin(get(&next, redirects_left - 1)).await;
+        return Box::pin(get(&next, redirects_left - 1, user_agent)).await;
     }
     let content_type = header_value(&headers, "content-type")
         .unwrap_or("")
@@ -294,21 +361,25 @@ fn tls_config() -> Arc<rustls::ClientConfig> {
     static CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
     CONFIG
         .get_or_init(|| {
-            let mut config = (*oxcrawl_fetch_uring::default_tls_config()).clone();
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+            let mut roots = rustls::RootCertStore::empty();
+            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            let mut config = rustls::ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
             config.alpn_protocols = vec![b"http/1.1".to_vec()];
             Arc::new(config)
         })
         .clone()
 }
 
-fn request_bytes(url: &Url) -> Vec<u8> {
+fn request_bytes(url: &Url, agent: &str) -> Vec<u8> {
     let target = match url.query() {
         Some(query) if !url.path().is_empty() => format!("{}?{query}", url.path()),
         Some(query) => format!("/?{query}"),
         None if url.path().is_empty() => "/".to_owned(),
         None => url.path().to_owned(),
     };
-    let agent = oxcrawl_core::default_user_agent();
     format!(
         "GET {target} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {agent}\r\nAccept: text/html,application/xhtml+xml,text/plain;q=0.8,*/*;q=0.5\r\nConnection: close\r\n\r\n",
         host_header(url)
@@ -597,7 +668,7 @@ async fn read_plain(
         return Ok(out.len() - before);
     }
     flush_tls(stream, conn).await?;
-    let room = (limit - out.len()).min(16 * 1024).max(1);
+    let room = (limit - out.len()).clamp(1, 16 * 1024);
     let buf = vec![0u8; room];
     let read = stream.read(buf).await;
     let buf = read.1;
@@ -756,8 +827,8 @@ mod tests {
         let port = port_rx.recv().unwrap();
         let page = runtime().block_on(fetch_one(&PageQuery {
             url: format!("http://127.0.0.1:{port}/"),
-            fetch_mode: LocalFetchMode::Http,
             page_timeout_ms: 5_000,
+            ..PageQuery::plain()
         }));
         assert!(page.success, "{page:?}");
         assert!(page.markdown.contains("Integration"), "{}", page.markdown);
@@ -772,13 +843,13 @@ mod tests {
         let pages = runtime().block_on(fetch_many(&[
             PageQuery {
                 url: format!("http://127.0.0.1:{port}/one"),
-                fetch_mode: LocalFetchMode::Http,
                 page_timeout_ms: 5_000,
+                ..PageQuery::plain()
             },
             PageQuery {
                 url: format!("http://127.0.0.1:{port}/two"),
-                fetch_mode: LocalFetchMode::Http,
                 page_timeout_ms: 5_000,
+                ..PageQuery::plain()
             },
         ]));
         assert!(
@@ -796,12 +867,12 @@ mod tests {
     }
 
     #[test]
-    fn browser_mode_stays_on_the_ring() {
-        let page = runtime().block_on(fetch_one(&PageQuery {
-            url: "https://example.com".into(),
-            fetch_mode: LocalFetchMode::Browser,
-            page_timeout_ms: 1_000,
-        }));
-        assert_eq!(page.failure_code.as_deref(), Some("browser_unavailable"));
+    fn visible_text_drops_tags_and_scripts() {
+        let text =
+            strip_tags(b"<html><script>secret</script><body><h1>Hello</h1> world</body></html>");
+        assert!(text.contains("Hello"));
+        assert!(text.contains("world"));
+        assert!(!text.contains("secret"));
+        assert!(!text.contains('<'));
     }
 }

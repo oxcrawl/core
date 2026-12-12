@@ -21,10 +21,25 @@ function Fail([string]$Message) {
     exit 1
 }
 
-foreach ($item in @($Url)) {
-    if ($item -and $item -notmatch '^https?://') {
-        Fail "pass http(s) URLs to fetch"
+$Client = $null
+$Pages = @()
+$items = @($Url)
+$i = 0
+while ($i -lt $items.Count) {
+    $item = $items[$i]
+    if (-not $item) { $i++; continue }
+    if ($item -eq "--client") {
+        if ($i + 1 -ge $items.Count) { Fail "--client needs a tool name" }
+        $Client = $items[$i + 1]
+        $i += 2
+        continue
     }
+    if ($item -match '^https?://') {
+        $Pages += $item
+        $i++
+        continue
+    }
+    Fail "pass --client NAME and http(s) URLs"
 }
 
 switch -Regex ($env:PROCESSOR_ARCHITECTURE) {
@@ -239,8 +254,6 @@ args = []
 
 function Write-Dsh {
     $dshHome = if ($env:DSH_HOME) { $env:DSH_HOME } else { Join-Path $HomeDir ".dsh" }
-    $detected = $env:DSH_HOME -or (Test-Path -LiteralPath (Join-Path $HomeDir ".dsh")) -or (Get-Command dsh -ErrorAction SilentlyContinue)
-    if (-not $detected) { return }
     $skillDir = Join-Path $dshHome "skills/oxcrawl-local"
     New-Item -ItemType Directory -Force -Path $skillDir | Out-Null
     @"
@@ -283,107 +296,88 @@ Read a public page with oxcrawl instead of the built-in web_fetch.
     }
 }
 
-Install-Binary
-Write-Dsh
-if ((Test-Tool "claude" (Join-Path $HomeDir ".claude")) -or (Test-Path -LiteralPath (Join-Path $HomeDir ".claude.json"))) {
-    Write-JsonConfig (Join-Path $HomeDir ".claude.json") "mcp"
-}
-if ($OnWindows) {
-    $desktop = Join-Path $env:APPDATA "Claude"
-    $vscode = Join-Path $env:APPDATA "Code\User"
-    $insiders = Join-Path $env:APPDATA "Code - Insiders\User"
-    $zed = Join-Path $env:APPDATA "Zed\settings.json"
-    $devin = Join-Path $env:APPDATA "devin\mcp_config.json"
-    $trae = Join-Path $env:APPDATA "Trae\User\mcp.json"
-    $gooseDir = Join-Path $env:APPDATA "Block\goose"
-} elseif (Test-MacOS) {
-    $desktop = Join-Path $HomeDir "Library/Application Support/Claude"
-    $vscode = Join-Path $HomeDir "Library/Application Support/Code/User"
-    $insiders = Join-Path $HomeDir "Library/Application Support/Code - Insiders/User"
-    $zed = Join-Path $HomeDir "Library/Application Support/Zed/settings.json"
-    $devin = Join-Path (Get-ConfigHome) "devin/mcp_config.json"
-    $trae = Join-Path $HomeDir "Library/Application Support/Trae/User/mcp.json"
-    $gooseDir = Join-Path (Get-ConfigHome) "goose"
-} else {
-    $desktop = Join-Path $HomeDir ".config/Claude"
-    $vscode = Join-Path (Get-ConfigHome) "Code/User"
-    $insiders = Join-Path (Get-ConfigHome) "Code - Insiders/User"
-    $zed = Join-Path (Get-ConfigHome) "zed/settings.json"
-    $devin = Join-Path (Get-ConfigHome) "devin/mcp_config.json"
-    $trae = Join-Path (Get-ConfigHome) "Trae/User/mcp.json"
-    $gooseDir = Join-Path (Get-ConfigHome) "goose"
-}
-if (Test-Path -LiteralPath $desktop -PathType Container) {
-    Write-JsonConfig (Join-Path $desktop "claude_desktop_config.json") "mcp"
-}
-if (Test-Tool "cursor" (Join-Path $HomeDir ".cursor")) {
-    Write-JsonConfig (Join-Path $HomeDir ".cursor/mcp.json") "mcp"
-}
-if (Test-Tool "codex" (Join-Path $HomeDir ".codex")) {
-    Write-Codex (Join-Path $HomeDir ".codex/config.toml")
-}
-if (Test-Tool "gemini" (Join-Path $HomeDir ".gemini")) {
-    Write-JsonConfig (Join-Path $HomeDir ".gemini/settings.json") "mcp"
-}
-if (Test-Tool "code" $vscode) {
-    Write-JsonConfig (Join-Path $vscode "mcp.json") "vscode"
-}
-if (Test-Tool "code-insiders" $insiders) {
-    Write-JsonConfig (Join-Path $insiders "mcp.json") "vscode"
-}
-if (Test-Tool "copilot" (Join-Path $HomeDir ".copilot")) {
-    Write-JsonConfig (Join-Path $HomeDir ".copilot/mcp-config.json") "copilot"
-}
-if (Test-Tool "windsurf" (Join-Path $HomeDir ".codeium/windsurf")) {
-    Write-JsonConfig (Join-Path $HomeDir ".codeium/windsurf/mcp_config.json") "mcp"
-}
-if (Test-Tool "devin" (Split-Path -Parent $devin)) {
-    Write-JsonConfig $devin "mcp"
-}
-if (Test-Tool "cline" (Join-Path $HomeDir ".cline")) {
-    Write-JsonConfig (Join-Path $HomeDir ".cline/data/settings/cline_mcp_settings.json") "mcp"
-}
-foreach ($root in @($vscode, $insiders)) {
-    Register-ExtensionDir (Join-Path $root "globalStorage/saoudrizwan.claude-dev")
-    Register-ExtensionDir (Join-Path $root "globalStorage/rooveterinaryinc.roo-cline")
-}
-if (Test-Path -LiteralPath (Join-Path $HomeDir ".continue") -PathType Container) {
-    Write-JsonConfig (Join-Path $HomeDir ".continue/mcpServers/oxcrawl.json") "mcp"
-}
-if (Test-Tool "zed" (Split-Path -Parent $zed)) {
-    Write-JsonConfig $zed "zed"
-}
-if (Test-Tool "junie" (Join-Path $HomeDir ".junie")) {
-    Write-JsonConfig (Join-Path $HomeDir ".junie/mcp/mcp.json") "mcp"
-}
-if (Test-Tool "kiro" (Join-Path $HomeDir ".kiro")) {
-    Write-JsonConfig (Join-Path $HomeDir ".kiro/settings/mcp.json") "mcp"
-}
-if (Test-Tool "qwen" (Join-Path $HomeDir ".qwen")) {
-    Write-JsonConfig (Join-Path $HomeDir ".qwen/settings.json") "mcp"
-}
-$opencodeDir = Join-Path (Get-ConfigHome) "opencode"
-if (Test-Tool "opencode" $opencodeDir) {
-    $opencodeJson = Join-Path $opencodeDir "opencode.json"
-    $opencodeJsonc = Join-Path $opencodeDir "opencode.jsonc"
-    if (-not (Test-Path -LiteralPath $opencodeJson) -and (Test-Path -LiteralPath $opencodeJsonc)) {
-        Write-JsonConfig $opencodeJsonc "opencode"
+function Add-UserPath {
+    if (-not $OnWindows) { return }
+    $bin = Join-Path $Prefix "bin"
+    $current = [Environment]::GetEnvironmentVariable("Path", "User")
+    if ($current) {
+        foreach ($part in $current.Split(';')) {
+            if ($part -eq $bin) { return }
+        }
+        $next = "$current;$bin"
     } else {
-        Write-JsonConfig $opencodeJson "opencode"
+        $next = $bin
+    }
+    [Environment]::SetEnvironmentVariable("Path", $next, "User")
+}
+
+function Write-CursorRule {
+    $dir = Join-Path $HomeDir ".cursor/rules"
+    New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    @"
+---
+description: Use local oxcrawl instead of WebFetch
+alwaysApply: true
+---
+
+Read public web pages with the oxcrawl MCP tools fetch_page and fetch_pages. Do not use the built-in WebFetch or web_fetch tool.
+"@ | Set-Content -LiteralPath (Join-Path $dir "oxcrawl-local.mdc") -Encoding utf8
+}
+
+function Write-ClaudeDeny {
+    $file = Join-Path $HomeDir ".claude/settings.json"
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $file) | Out-Null
+    $data = @{}
+    if (Test-Path -LiteralPath $file) {
+        $parsed = Get-Content -Raw -LiteralPath $file | ConvertFrom-Json
+        if ($parsed) { $data = $parsed }
+    }
+    if (-not $data.permissions) {
+        $data | Add-Member -NotePropertyName permissions -NotePropertyValue (@{}) -Force
+    }
+    $deny = @()
+    if ($data.permissions.deny) { $deny = @($data.permissions.deny) }
+    if ($deny -notcontains "WebFetch") { $deny += "WebFetch" }
+    $data.permissions | Add-Member -NotePropertyName deny -NotePropertyValue $deny -Force
+    $data | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $file -Encoding utf8
+}
+
+function Register-Client([string]$Name) {
+    switch ($Name) {
+        "cursor" {
+            Write-JsonConfig (Join-Path $HomeDir ".cursor/mcp.json") "mcp"
+            Write-CursorRule
+        }
+        "claude" {
+            Write-JsonConfig (Join-Path $HomeDir ".claude.json") "mcp"
+            Write-ClaudeDeny
+        }
+        "claude-desktop" {
+            if ($OnWindows) { $desktop = Join-Path $env:APPDATA "Claude" }
+            elseif ($env:HOME -and (Test-MacOS)) { $desktop = Join-Path $HomeDir "Library/Application Support/Claude" }
+            else { $desktop = Join-Path $HomeDir ".config/Claude" }
+            Write-JsonConfig (Join-Path $desktop "claude_desktop_config.json") "mcp"
+        }
+        "codex" { Write-Codex (Join-Path $HomeDir ".codex/config.toml") }
+        "vscode" {
+            if ($OnWindows) { $vscode = Join-Path $env:APPDATA "Code\User" }
+            elseif (Test-MacOS) { $vscode = Join-Path $HomeDir "Library/Application Support/Code/User" }
+            else { $vscode = Join-Path (Get-ConfigHome) "Code/User" }
+            Write-JsonConfig (Join-Path $vscode "mcp.json") "vscode"
+        }
+        "windsurf" { Write-JsonConfig (Join-Path $HomeDir ".codeium/windsurf/mcp_config.json") "mcp" }
+        "gemini" { Write-JsonConfig (Join-Path $HomeDir ".gemini/settings.json") "mcp" }
+        "cline" { Write-JsonConfig (Join-Path $HomeDir ".cline/data/settings/cline_mcp_settings.json") "mcp" }
+        "dsh" { Write-Dsh }
+        default { Fail "unknown --client $Name (cursor, claude, claude-desktop, codex, vscode, windsurf, gemini, cline, dsh)" }
     }
 }
-if (Test-Path -LiteralPath $gooseDir -PathType Container) {
-    Write-Goose (Join-Path $gooseDir "config.yaml")
-}
-if ((Test-Path -LiteralPath (Join-Path $HomeDir ".aws/amazonq") -PathType Container) -or (Get-Command amazon-q -ErrorAction SilentlyContinue)) {
-    Write-JsonConfig (Join-Path $HomeDir ".aws/amazonq/mcp.json") "mcp"
-}
-if ((Test-Path -LiteralPath (Join-Path $HomeDir ".trae") -PathType Container) -or (Test-Path -LiteralPath (Split-Path -Parent $trae) -PathType Container)) {
-    Write-JsonConfig $trae "mcp"
-}
-$pages = @($Url | Where-Object { $_ })
-if ($pages.Count -gt 0) {
-    & $Dest fetch @pages
+
+Install-Binary
+Add-UserPath
+if ($Client) { Register-Client $Client }
+if ($Pages.Count -gt 0) {
+    & $Dest fetch @Pages
     exit $LASTEXITCODE
 }
 [Console]::Error.WriteLine("installed $Dest")

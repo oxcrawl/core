@@ -24,7 +24,11 @@ wire/webhook Hyper clients. Optional `OXCRAWL_PIN_CORES=1` pins the
 orchestration thread after island/CPU/ring pools start, and pins ring shards
 for thread-per-core locality; measure before enabling in production.
 Orchestration itself may fall back to compio's polling driver when the host
-denies io_uring for that ring; owned payload I/O still requires fetch-uring.
+denies io_uring for that ring; owned payload I/O on the regional worker still
+requires fetch-uring. `oxcrawl-local` is a separate process: its sockets run on
+compio (io_uring on Linux when the kernel allows it, kqueue on macOS, IOCP on
+Windows) and are not part of the regional worker's fetch-uring gate. That local
+driver does not add a debt allowance and does not relax the worker contract.
 
 ## Approved dependency integrations
 
