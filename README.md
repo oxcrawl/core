@@ -2,6 +2,8 @@
 
 Rust crawling and task execution engine for oxcrawl. Core uses io_uring for its direct network and filesystem payload I/O.
 
+Source and releases for Core are published from [github.com/oxcrawl/core](https://github.com/oxcrawl/core).
+
 ## Quickstart
 
 Crawl a local HTML page and verify its Markdown output. This walkthrough uses
