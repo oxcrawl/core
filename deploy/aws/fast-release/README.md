@@ -147,7 +147,13 @@ and slot. Each root-managed slot directory under
 `/opt/oxcrawl/core/fetch-slots` points at a verified staged release.
 Provide a root-only environment file in `/etc/oxcrawl/native-fetch` with
 `OXCRAWL_SLOT_BIND`, the worker lane and its regional dependency settings.
-The unit starts in standby on every launch. With no pending release, the
+The unit starts in standby on every launch. `OXCRAWL_SLOT_INSTANCE` is the
+systemd instance name. When `/var/lib/oxcrawl-routing/admit-slot` names that
+instance's color, the process activates itself and claims work; the other
+color keeps waiting. A restart of the selected slot therefore recovers without
+a separate signal. `SIGUSR2` still activates a prepared candidate. The listener
+stays registered after activation, so a repeated `ensure` signal does not stop
+the process. With no pending release, the
 recovery timer calls `ensure` for the recorded native Browser, Worker and Admit
 slots. The adapter must start a missing instance, wait for readiness and
 activate it. Repeating `ensure` on an already active slot must be safe.

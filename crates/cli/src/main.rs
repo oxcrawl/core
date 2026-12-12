@@ -518,7 +518,7 @@ async fn run_worker(bind: String) -> Result<(), CommandError> {
         let mut shutdown = shutdown_rx.clone();
         oxcrawl_async::spawn(async move {
             if let Some(activation) = activation
-                && !wait_for_activation(activation, &mut shutdown).await
+                && !activate_standby(activation, &mut shutdown, SlotSelector::from_process()).await
             {
                 return;
             }
@@ -721,23 +721,172 @@ fn env(suffix: &str) -> Result<String, std::env::VarError> {
     }
 }
 
-// A pending shutdown takes precedence over a concurrently delivered activation.
-async fn wait_for_activation(
-    activation: impl std::future::Future<Output = std::io::Result<()>>,
-    shutdown: &mut oxcrawl_async::sync::watch::Receiver<bool>,
-) -> bool {
-    if *shutdown.borrow() {
-        return false;
+/// Admit selector. The color named here is the slot that may claim work.
+const DEFAULT_ADMIT_SLOT_FILE: &str = "/var/lib/oxcrawl-routing/admit-slot";
+
+struct SlotSelector {
+    instance: Option<String>,
+    path: std::path::PathBuf,
+    warned: bool,
+}
+
+impl SlotSelector {
+    fn from_process() -> Self {
+        let instance = std::env::var("OXCRAWL_SLOT_INSTANCE")
+            .ok()
+            .filter(|value| instance_slot(value).is_some())
+            .or_else(slot_instance_from_argv);
+        let path = std::env::var("OXCRAWL_ADMIT_SLOT_FILE")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| std::path::PathBuf::from(DEFAULT_ADMIT_SLOT_FILE));
+        Self {
+            instance,
+            path,
+            warned: false,
+        }
     }
-    oxcrawl_async::select! {
-        biased;
-        _ = shutdown.changed() => false,
-        signal = activation => {
-            match signal {
-                Ok(()) => true,
-                Err(error) => {
+
+    /// True when the selector file names this process's color.
+    fn is_selected(&mut self) -> bool {
+        let Some(color) = self
+            .instance
+            .as_deref()
+            .and_then(instance_slot)
+            .map(str::to_string)
+        else {
+            return false;
+        };
+        match std::fs::read_to_string(&self.path) {
+            Ok(contents) => selector_color(&contents) == Some(color.as_str()),
+            Err(_) => {
+                if !self.warned {
+                    self.warned = true;
+                    eprintln!(
+                        "Standby slot file {} is not readable; waiting for SIGUSR2",
+                        self.path.display()
+                    );
+                }
+                false
+            }
+        }
+    }
+}
+
+fn instance_slot(instance: &str) -> Option<&str> {
+    let color = instance.rsplit('-').next().unwrap_or(instance);
+    matches!(color, "blue" | "green").then_some(color)
+}
+
+fn selector_color(contents: &str) -> Option<&str> {
+    let color = contents.trim();
+    matches!(color, "blue" | "green").then_some(color)
+}
+
+fn slot_instance_from_argv() -> Option<String> {
+    let arg0 = std::env::args_os().next()?;
+    let parent = std::path::Path::new(&arg0)
+        .parent()?
+        .file_name()?
+        .to_str()?
+        .to_string();
+    instance_slot(&parent)?;
+    Some(parent)
+}
+
+// A pending shutdown takes precedence over the selector and over SIGUSR2.
+// The SIGUSR2 listener stays registered after activation: the release path
+// signals every ensured slot, and the default disposition would terminate it.
+async fn activate_standby(
+    signal: oxcrawl_async::signal::unix::Signal,
+    shutdown: &mut oxcrawl_async::sync::watch::Receiver<bool>,
+    mut slot: SlotSelector,
+) -> bool {
+    let decision = poll_standby(signal, shutdown, || slot.is_selected()).await;
+    match decision {
+        StandbyDecision::Selected(signal) => {
+            eprintln!(
+                "Standby slot {} is selected; activating",
+                slot.instance.as_deref().unwrap_or("unknown")
+            );
+            oxcrawl_async::spawn_detached(hold_activation_signal(signal, shutdown.clone()));
+            true
+        }
+        StandbyDecision::Signaled => {
+            eprintln!("Standby activated by SIGUSR2");
+            oxcrawl_async::spawn_detached(hold_activation_signal(
+                oxcrawl_async::signal::unix::signal(
+                    oxcrawl_async::signal::unix::SignalKind::user_defined2(),
+                ),
+                shutdown.clone(),
+            ));
+            true
+        }
+        StandbyDecision::Shutdown => false,
+        StandbyDecision::SignalFailed(error) => {
+            eprintln!("Standby activation signal failed: {error}");
+            false
+        }
+    }
+}
+
+enum StandbyDecision<S> {
+    Selected(S),
+    Signaled,
+    Shutdown,
+    SignalFailed(std::io::Error),
+}
+
+async fn poll_standby<S>(
+    mut signal: S,
+    shutdown: &mut oxcrawl_async::sync::watch::Receiver<bool>,
+    mut selected: impl FnMut() -> bool,
+) -> StandbyDecision<S>
+where
+    S: std::future::Future<Output = std::io::Result<()>> + Unpin,
+{
+    loop {
+        if *shutdown.borrow() {
+            return StandbyDecision::Shutdown;
+        }
+        if selected() {
+            return StandbyDecision::Selected(signal);
+        }
+        oxcrawl_async::select! {
+            biased;
+            _ = shutdown.changed() => return StandbyDecision::Shutdown,
+            _ = oxcrawl_async::sleep(std::time::Duration::from_millis(200)) => {}
+            result = &mut signal => {
+                return match result {
+                    Ok(()) => StandbyDecision::Signaled,
+                    Err(error) => StandbyDecision::SignalFailed(error),
+                };
+            }
+        }
+    }
+}
+
+async fn hold_activation_signal(
+    first: oxcrawl_async::signal::unix::Signal,
+    mut shutdown: oxcrawl_async::sync::watch::Receiver<bool>,
+) {
+    let mut pending = Some(first);
+    loop {
+        if *shutdown.borrow() {
+            return;
+        }
+        let wait = match pending.take() {
+            Some(wait) => wait,
+            None => oxcrawl_async::signal::unix::signal(
+                oxcrawl_async::signal::unix::SignalKind::user_defined2(),
+            ),
+        };
+        oxcrawl_async::select! {
+            biased;
+            _ = shutdown.changed() => return,
+            result = wait => {
+                if let Err(error) = result {
                     eprintln!("Standby activation signal failed: {error}");
-                    false
+                    return;
                 }
             }
         }
@@ -812,21 +961,27 @@ mod supervision_tests {
 
 #[cfg(test)]
 mod standby_tests {
-    use super::wait_for_activation;
+    use super::{SlotSelector, StandbyDecision, instance_slot, poll_standby, selector_color};
     use oxcrawl_async::sync::{oneshot, watch};
     use std::future::{pending, ready};
+    use std::pin::pin;
 
     #[compio::test]
     async fn standby_only_activates_after_signal() {
         let (_stop, mut shutdown) = watch::channel(false);
-        let (activate, signal) = oneshot::channel();
-        let mut waiting = std::pin::pin!(wait_for_activation(
-            async {
-                signal
-                    .await
-                    .map_err(|_| std::io::Error::other("activation channel closed"))
-            },
+        let (activate, mut signal) = oneshot::channel();
+        let mut waiting = pin!(poll_standby(
+            std::future::poll_fn(move |_| {
+                match signal.try_recv() {
+                    Ok(()) => std::task::Poll::Ready(Ok(())),
+                    Err(oneshot::error::TryRecvError::Empty) => std::task::Poll::Pending,
+                    Err(oneshot::error::TryRecvError::Closed) => std::task::Poll::Ready(Err(
+                        std::io::Error::other("activation channel closed"),
+                    )),
+                }
+            }),
             &mut shutdown,
+            || false,
         ));
         oxcrawl_async::select! {
             biased;
@@ -834,15 +989,53 @@ mod standby_tests {
             _ = ready(()) => {}
         }
         activate.send(()).unwrap();
-        assert!(waiting.await);
+        assert!(matches!(waiting.await, StandbyDecision::Signaled));
     }
 
     #[compio::test]
     async fn shutdown_prevents_activation_even_if_signal_is_ready() {
         let (stop, mut shutdown) = watch::channel(false);
         stop.send(true).unwrap();
-        assert!(!wait_for_activation(ready(Ok(())), &mut shutdown).await);
+        assert!(matches!(
+            poll_standby(ready(Ok(())), &mut shutdown, || true).await,
+            StandbyDecision::Shutdown
+        ));
         shutdown.borrow_and_update();
-        assert!(!wait_for_activation(pending::<std::io::Result<()>>(), &mut shutdown).await);
+        assert!(matches!(
+            poll_standby(pending::<std::io::Result<()>>(), &mut shutdown, || true).await,
+            StandbyDecision::Shutdown
+        ));
+    }
+
+    #[compio::test]
+    async fn selected_slot_activates_without_a_signal() {
+        let (_stop, mut shutdown) = watch::channel(false);
+        assert!(matches!(
+            poll_standby(pending::<std::io::Result<()>>(), &mut shutdown, || true).await,
+            StandbyDecision::Selected(_)
+        ));
+    }
+
+    #[test]
+    fn only_the_selector_color_matches_a_slot_instance() {
+        assert_eq!(instance_slot("fetch-0-blue"), Some("blue"));
+        assert_eq!(instance_slot("browser-green"), Some("green"));
+        assert_eq!(instance_slot("admit-ab-direct"), None);
+        assert_eq!(selector_color("blue\n"), Some("blue"));
+        assert_eq!(selector_color("ecs\n"), None);
+        let mut selected = SlotSelector {
+            instance: Some("fetch-1-blue".into()),
+            path: std::env::temp_dir().join(format!(
+                "oxcrawl-slot-{}-{}",
+                std::process::id(),
+                "selected"
+            )),
+            warned: false,
+        };
+        std::fs::write(&selected.path, "green\n").unwrap();
+        assert!(!selected.is_selected());
+        std::fs::write(&selected.path, "blue\n").unwrap();
+        assert!(selected.is_selected());
+        let _ = std::fs::remove_file(&selected.path);
     }
 }
