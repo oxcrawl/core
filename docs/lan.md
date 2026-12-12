@@ -4,7 +4,7 @@ LAN oxcrawl is `oxcrawl-local` listening on `/mcp` for AI tools. The same Linux 
 
 The container runs `oxcrawl-local --listen 0.0.0.0:8765`. A non-loopback listen address requires `OXCRAWL_LOCAL_TOKEN`. That value is a shared secret for the process, not an account. Send it as `Authorization: Bearer <token>` or `x-oxcrawl-local-token: <token>`.
 
-Tools are `fetch_page` and `fetch_pages`. Point an MCP client at `http://<host>:8765/mcp`.
+Tools are `fetch_page`, `fetch_pages`, and `crawl_site`. `fetch_page` and `fetch_pages` do not follow links. `crawl_site` follows same-host links and `sitemap.xml` from one URL. Point an MCP client at `http://<host>:8765/mcp`.
 
 Build the image from the repository root:
 

@@ -52,7 +52,7 @@ pub struct CrawlQuery {
     script: Option<std::sync::Arc<ScriptSite>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CrawlFinished {
     pub pending_urls: Vec<String>,
     pub stop_reason: String,
@@ -126,6 +126,46 @@ impl CrawlQuery {
             #[cfg(test)]
             script: None,
         })
+    }
+
+    pub(crate) fn url(&self) -> &str {
+        &self.url
+    }
+
+    pub(crate) fn mode_name(&self) -> &'static str {
+        match self.fetch_mode {
+            CrawlFetchMode::Http => "http",
+            CrawlFetchMode::Browser => "browser",
+            CrawlFetchMode::Auto => "auto",
+        }
+    }
+
+    pub(crate) fn page_timeout_ms(&self) -> u64 {
+        self.page_timeout_ms
+    }
+
+    pub(crate) fn user_agent(&self) -> &str {
+        &self.user_agent
+    }
+
+    pub(crate) fn max_depth(&self) -> u32 {
+        self.max_depth
+    }
+
+    pub(crate) fn max_pages(&self) -> usize {
+        self.max_pages
+    }
+
+    pub(crate) fn deadline_ms(&self) -> u64 {
+        self.deadline.as_millis() as u64
+    }
+
+    pub(crate) fn include_paths(&self) -> &[String] {
+        &self.include_paths
+    }
+
+    pub(crate) fn exclude_paths(&self) -> &[String] {
+        &self.exclude_paths
     }
 }
 

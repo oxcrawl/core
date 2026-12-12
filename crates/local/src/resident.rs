@@ -1,8 +1,9 @@
-//! Resident crawler for Unix `fetch`.
+//! Resident crawler for Unix `fetch` and `crawl`.
 //!
-//! The first fetch starts a detached process. Later fetches send one
-//! length-prefixed JSON request over a compio Unix socket. The resident
-//! process exits after ten idle minutes. The socket lives under
+//! The first command starts a detached process. Later commands send one
+//! length-prefixed JSON request over a compio Unix socket. A fetch returns
+//! one frame. A crawl returns one frame per page, then a final frame.
+//! The resident process exits after ten idle minutes. The socket lives under
 //! `XDG_RUNTIME_DIR` when that directory is set. Windows fetches in-process.
 
 use std::{
@@ -16,8 +17,9 @@ use std::{
 };
 
 use crate::{
-    LocalEngine, LocalFetchMode, LocalPage, MAX_LOCAL_URLS, PageQuery, bootstrap,
-    fetch_page_bridged, fetch_pages_bridged, page_timeout_ms, parse_fetch_mode,
+    CrawlFinished, CrawlQuery, LocalEngine, LocalFetchMode, LocalPage, MAX_LOCAL_URLS, PageQuery,
+    bootstrap, fetch_page_bridged, fetch_pages_bridged, page_timeout_ms, parse_crawl_fetch_mode,
+    parse_fetch_mode,
 };
 
 const CONNECTIONS: usize = 64;
@@ -28,6 +30,9 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct ResidentRequest {
+    /// Empty for a fetch. `crawl` follows same-host links on the resident.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    op: String,
     #[serde(default)]
     url: String,
     #[serde(default)]
@@ -36,6 +41,24 @@ struct ResidentRequest {
     page_timeout_ms: u64,
     #[serde(default = "default_agent")]
     user_agent: String,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    max_depth: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    max_pages: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    deadline_ms: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    include_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    exclude_paths: Vec<String>,
+}
+
+fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
+}
+
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
 }
 
 fn default_agent() -> String {
@@ -53,23 +76,70 @@ fn mode_name(mode: LocalFetchMode) -> String {
 impl ResidentRequest {
     fn one(query: &PageQuery) -> Self {
         Self {
+            op: String::new(),
             url: query.url.clone(),
             urls: Vec::new(),
             fetch_mode: mode_name(query.fetch_mode),
             page_timeout_ms: query.page_timeout_ms,
             user_agent: query.user_agent.clone(),
+            max_depth: 0,
+            max_pages: 0,
+            deadline_ms: 0,
+            include_paths: Vec::new(),
+            exclude_paths: Vec::new(),
         }
     }
 
     fn many(queries: &[PageQuery]) -> Self {
         let first = &queries[0];
         Self {
+            op: String::new(),
             url: String::new(),
             urls: queries.iter().map(|query| query.url.clone()).collect(),
             fetch_mode: mode_name(first.fetch_mode),
             page_timeout_ms: first.page_timeout_ms,
             user_agent: first.user_agent.clone(),
+            max_depth: 0,
+            max_pages: 0,
+            deadline_ms: 0,
+            include_paths: Vec::new(),
+            exclude_paths: Vec::new(),
         }
+    }
+
+    fn crawl(query: &CrawlQuery) -> Self {
+        Self {
+            op: "crawl".to_owned(),
+            url: query.url().to_owned(),
+            urls: Vec::new(),
+            fetch_mode: query.mode_name().to_owned(),
+            page_timeout_ms: query.page_timeout_ms(),
+            user_agent: query.user_agent().to_owned(),
+            max_depth: query.max_depth(),
+            max_pages: query.max_pages() as u64,
+            deadline_ms: query.deadline_ms(),
+            include_paths: query.include_paths().to_vec(),
+            exclude_paths: query.exclude_paths().to_vec(),
+        }
+    }
+
+    fn is_crawl(&self) -> bool {
+        self.op == "crawl"
+    }
+
+    fn into_crawl(self) -> Result<CrawlQuery, String> {
+        let fetch_mode = parse_crawl_fetch_mode(&self.fetch_mode)?;
+        CrawlQuery::new(
+            self.url,
+            fetch_mode,
+            self.page_timeout_ms,
+            self.user_agent,
+            self.max_depth,
+            self.max_pages as usize,
+            self.deadline_ms,
+            self.include_paths,
+            self.exclude_paths,
+        )
     }
 
     fn is_batch(&self) -> bool {
@@ -160,6 +230,39 @@ pub async fn fetch_resident_many(queries: Vec<PageQuery>) -> Result<Vec<LocalPag
         serde_json::to_vec(&ResidentRequest::many(&queries)).map_err(|error| error.to_string())?;
     let stream = open_resident().await?;
     exchange(stream, payload, budget).await
+}
+
+/// Runs a same-host crawl on the resident crawler, starting it when needed.
+///
+/// Each finished page is passed to `on_page` as the resident writes it.
+pub async fn crawl_resident(
+    query: CrawlQuery,
+    mut on_page: impl FnMut(LocalPage),
+) -> Result<CrawlFinished, String> {
+    let budget = Duration::from_millis(query.deadline_ms().saturating_add(30_000));
+    let payload =
+        serde_json::to_vec(&ResidentRequest::crawl(&query)).map_err(|error| error.to_string())?;
+    let mut stream = open_resident().await?;
+    let read = async {
+        write_frame(&mut stream, &payload).await?;
+        loop {
+            let bytes = read_frame(&mut stream).await?;
+            let value: serde_json::Value =
+                serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+            if value.get("stop_reason").is_some() && value.get("pending_urls").is_some() {
+                let finished: CrawlFinished =
+                    serde_json::from_value(value).map_err(|error| error.to_string())?;
+                return Ok(finished);
+            }
+            let page: LocalPage =
+                serde_json::from_value(value).map_err(|error| error.to_string())?;
+            on_page(page);
+        }
+    };
+    match oxcrawl_async::timeout(budget, read).await {
+        Ok(result) => result,
+        Err(_) => Err("resident crawl timed out".into()),
+    }
 }
 
 async fn open_resident() -> Result<compio::net::UnixStream, String> {
@@ -354,6 +457,9 @@ async fn conversation_polling(
             return write_compio_json(&mut stream, &page).await;
         }
     };
+    if request.is_crawl() {
+        return serve_crawl(stream, engine, request).await;
+    }
     let batch = request.is_batch();
     let queries = match request.into_queries() {
         Ok(queries) => queries,
@@ -374,6 +480,40 @@ async fn conversation_polling(
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing url"))?;
     let page = fetch_page_bridged(engine, query).await;
     write_compio_json(&mut stream, &page).await
+}
+
+async fn serve_crawl(
+    mut stream: compio::net::UnixStream,
+    engine: LocalEngine,
+    request: ResidentRequest,
+) -> io::Result<()> {
+    let url = request.url.clone();
+    let query = match request.into_crawl() {
+        Ok(query) => query,
+        Err(error) => {
+            let page = LocalPage::failed(&url, "invalid_options", "validation", error);
+            write_compio_json(&mut stream, &page).await?;
+            return write_compio_json(
+                &mut stream,
+                &CrawlFinished {
+                    pending_urls: Vec::new(),
+                    stop_reason: "frontier_empty".to_owned(),
+                    seed_success: false,
+                },
+            )
+            .await;
+        }
+    };
+    let (mut pages, done) = engine.jobs.begin_crawl(query).await;
+    while let Some(page) = pages.recv().await {
+        write_compio_json(&mut stream, &page).await?;
+    }
+    let finished = done.await.unwrap_or(CrawlFinished {
+        pending_urls: Vec::new(),
+        stop_reason: "frontier_empty".to_owned(),
+        seed_success: false,
+    });
+    write_compio_json(&mut stream, &finished).await
 }
 
 async fn read_compio_request(stream: &mut compio::net::UnixStream) -> io::Result<ResidentRequest> {
@@ -445,17 +585,27 @@ async fn round_trip<T: serde::de::DeserializeOwned>(
     mut stream: compio::net::UnixStream,
     payload: Vec<u8>,
 ) -> Result<T, String> {
-    use compio::io::{AsyncReadExt, AsyncWriteExt};
-    let frame = encode_frame(&payload).map_err(|error| error.to_string())?;
+    write_frame(&mut stream, &payload).await?;
+    let body = read_frame(&mut stream).await?;
+    serde_json::from_slice(&body).map_err(|error| error.to_string())
+}
+
+async fn write_frame(stream: &mut compio::net::UnixStream, payload: &[u8]) -> Result<(), String> {
+    use compio::io::AsyncWriteExt;
+    let frame = encode_frame(payload).map_err(|error| error.to_string())?;
     let written = stream.write_all(frame).await;
-    written.0.map_err(|error| error.to_string())?;
+    written.0.map_err(|error| error.to_string())
+}
+
+async fn read_frame(stream: &mut compio::net::UnixStream) -> Result<Vec<u8>, String> {
+    use compio::io::AsyncReadExt;
     let read = stream.read_exact([0u8; 4]).await;
     read.0.map_err(|error| error.to_string())?;
     let len = frame_len(&read.1).map_err(|error| error.to_string())?;
     let body: Box<[u8]> = vec![0u8; len].into_boxed_slice();
     let read = stream.read_exact(body).await;
     read.0.map_err(|error| error.to_string())?;
-    serde_json::from_slice(&read.1).map_err(|error| error.to_string())
+    Ok(read.1.into_vec())
 }
 
 fn encode_frame(payload: &[u8]) -> io::Result<Vec<u8>> {
@@ -859,6 +1009,7 @@ mod tests {
         let single: ResidentRequest =
             serde_json::from_str(&serde_json::to_string(&ResidentRequest::one(&first)).unwrap())
                 .unwrap();
+        assert!(!single.is_crawl());
         assert!(!single.is_batch());
         assert_eq!(single.into_queries().unwrap().len(), 1);
 
@@ -878,5 +1029,33 @@ mod tests {
             .map(|query| query.url)
             .collect();
         assert_eq!(urls, ["https://example.com/a", "https://example.org/b"]);
+    }
+
+    #[test]
+    fn crawl_request_keeps_same_host_limits() {
+        let query = CrawlQuery::new(
+            "https://example.com/docs".into(),
+            crate::CrawlFetchMode::Auto,
+            30_000,
+            "oxcrawl_local".into(),
+            2,
+            10,
+            120_000,
+            vec!["/docs".into()],
+            vec!["/docs/private".into()],
+        )
+        .unwrap();
+        let encoded = serde_json::to_string(&ResidentRequest::crawl(&query)).unwrap();
+        assert!(encoded.contains("\"op\":\"crawl\""));
+        let decoded: ResidentRequest = serde_json::from_str(&encoded).unwrap();
+        assert!(decoded.is_crawl());
+        let restored = decoded.into_crawl().unwrap();
+        assert_eq!(restored.url(), "https://example.com/docs");
+        assert_eq!(restored.mode_name(), "auto");
+        assert_eq!(restored.max_depth(), 2);
+        assert_eq!(restored.max_pages(), 10);
+        assert_eq!(restored.deadline_ms(), 120_000);
+        assert_eq!(restored.include_paths(), ["/docs"]);
+        assert_eq!(restored.exclude_paths(), ["/docs/private"]);
     }
 }

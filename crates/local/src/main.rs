@@ -6,15 +6,18 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use clap::{Parser, Subcommand};
+#[cfg(not(unix))]
+use oxcrawl_local::crawl_collect;
 use oxcrawl_local::{
     CrawlQuery, LocalFetchMode, LocalMcp, LocalPage, LocalPolicy, Overrides, PageQuery, bootstrap,
-    browser_requirement, browser_status, crawl_collect, crawl_limits, driver_label, fetch_page,
-    listen_secret, page_timeout_ms, parse_crawl_fetch_mode, parse_fetch_mode, serve_mcp_http,
-    serve_stdio, visible_text,
+    browser_requirement, browser_status, crawl_limits, driver_label, fetch_page, listen_secret,
+    page_timeout_ms, parse_crawl_fetch_mode, parse_fetch_mode, serve_mcp_http, serve_stdio,
+    visible_text,
 };
 #[cfg(unix)]
 use oxcrawl_local::{
-    fetch_resident, fetch_resident_many, resident_status, serve_resident, stop_resident,
+    crawl_resident, fetch_resident, fetch_resident_many, resident_status, serve_resident,
+    stop_resident,
 };
 
 #[derive(Parser)]
@@ -226,14 +229,18 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
                 include_paths,
                 exclude_paths,
             )?;
-            oxcrawl_async::orchestrator::bind();
-            let engine = bootstrap().await.map_err(|error| error.to_string())?;
-            let finished =
-                crawl_collect(&engine, query, |page| match serde_json::to_string(&page) {
-                    Ok(line) => println!("{line}"),
-                    Err(error) => eprintln!("oxcrawl-local: {error}"),
-                })
-                .await;
+            let on_page = |page: LocalPage| match serde_json::to_string(&page) {
+                Ok(line) => println!("{line}"),
+                Err(error) => eprintln!("oxcrawl-local: {error}"),
+            };
+            #[cfg(unix)]
+            let finished = crawl_resident(query, on_page).await?;
+            #[cfg(not(unix))]
+            let finished = {
+                oxcrawl_async::orchestrator::bind();
+                let engine = bootstrap().await.map_err(|error| error.to_string())?;
+                crawl_collect(&engine, query, on_page).await
+            };
             eprintln!("stop_reason: {}", finished.stop_reason);
             match serde_json::to_string(&finished.pending_urls) {
                 Ok(pending) => eprintln!("pending_urls: {pending}"),

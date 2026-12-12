@@ -72,12 +72,13 @@ the same time and print a JSON array of page results. The installer accepts
 the same list and passes it to `fetch`. Local fetches are not
 signed and are not rate limited: `OXCRAWL_REQUEST_SIGNING_REQUIRED` and
 `OXCRAWL_RPS` do not apply. A publisher 429 or 503 still applies its cooldown.
-On Linux the first fetch starts a background crawler and later fetches reuse
-it until it has been idle for 10 minutes. `oxcrawl-local status` prints the
-version, socket, resident pid, I/O backend, and whether Chromium is on `PATH`.
-`oxcrawl-local stop` stops that crawler. With no arguments the same binary
-speaks MCP on stdio. `fetch_page` fetches one URL. `fetch_pages` fetches many
-URLs in parallel and does not follow links. `oxcrawl-local --listen 127.0.0.1:8765`
+On Unix the first fetch or crawl starts a background crawler and later
+commands reuse it until it has been idle for 10 minutes. `oxcrawl-local status`
+prints the version, socket, resident pid, I/O backend, and whether Chromium is
+on `PATH`. `oxcrawl-local stop` stops that crawler. With no arguments the same
+binary speaks MCP on stdio. `fetch_page` fetches one URL. `fetch_pages` fetches
+many URLs in parallel and does not follow links. `crawl_site` follows same-host
+links and `sitemap.xml` from one URL. `oxcrawl-local --listen 127.0.0.1:8765`
 serves Streamable HTTP on `/mcp` with no token. A non-loopback address requires
 `--token` or `OXCRAWL_LOCAL_TOKEN`, which is a local shared secret, not an
 account.

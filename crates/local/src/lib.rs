@@ -35,8 +35,8 @@ pub use policy::{LocalPolicy, Overrides};
 pub use polling::visible_text;
 #[cfg(unix)]
 pub use resident::{
-    ResidentStatus, fetch_resident, fetch_resident_many, resident_status, serve_resident,
-    stop_resident,
+    ResidentStatus, crawl_resident, fetch_resident, fetch_resident_many, resident_status,
+    serve_resident, stop_resident,
 };
 
 /// Pages one local process may fetch at the same time.
