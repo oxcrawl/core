@@ -87,8 +87,8 @@ class SecurityRenderTests(unittest.TestCase):
         self.assertEqual(deny["Action"],"kms:Sign")
         self.assertTrue(any(s["Effect"]=="Deny" and "kms:ScheduleKeyDeletion" in s["Action"] for s in policy["Statement"]))
         self.assertFalse(any("kms:*" in s["Action"] for s in policy["Statement"]))
-        guard=render.key_policy("192.0.2.11")["Statement"][-1]
-        self.assertEqual(guard["Condition"]["NotIpAddress"]["aws:SourceIp"],"192.0.2.11/32")
+        guard=render.key_policy("1.2.3.4")["Statement"][-1]
+        self.assertEqual(guard["Condition"]["NotIpAddress"]["aws:SourceIp"],"1.2.3.4/32")
         with self.assertRaises(ValueError):render.key_policy("127.0.0.1")
 
     def test_private_host_tls_pins_ca_only_for_signer_clients(self):
