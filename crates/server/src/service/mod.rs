@@ -1,7 +1,7 @@
 //! Admit writes the frontier. Fetch replicas claim partitions and run one page
 //! at a time. Quotas stay on the gateway. This service only reports a finished page.
 //!
-//! The worker implementation lives in [`crawl`]. This module only declares the
+//! The worker implementation lives in `crawl`. This module only declares the
 //! pieces and re-exports them.
 
 pub(crate) mod direct_page;

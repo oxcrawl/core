@@ -25,8 +25,9 @@ trap 'rm -rf -- "$work"' EXIT
 cd "$work"
 chromium="chromium_${version}_${arch}.deb"
 common="chromium-common_${version}_${arch}.deb"
-curl -fsSL --retry 3 "$archive/$chromium" -o "$chromium"
-curl -fsSL --retry 3 "$archive/$common" -o "$common"
+# Launchpad can reset HTTP/2 streams during large package downloads.
+curl --http1.1 -fsSL --retry 3 "$archive/$chromium" -o "$chromium"
+curl --http1.1 -fsSL --retry 3 "$archive/$common" -o "$common"
 printf '%s  %s\n' "$chromium_hash" "$chromium" "$common_hash" "$common" | sha256sum -c -
 apt-get install -y --no-install-recommends "./$chromium" "./$common"
 printf '%s\n' '#!/bin/sh' 'exec /usr/bin/chromium --no-sandbox "$@"' > /usr/local/bin/chromium
