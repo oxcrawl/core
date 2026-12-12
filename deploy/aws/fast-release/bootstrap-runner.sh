@@ -45,18 +45,3 @@ ExecStop=/usr/sbin/nft delete table inet oxcrawl_runner
 WantedBy=multi-user.target
 UNIT
 systemctl enable --now oxcrawl-runner-firewall.service
-
-for lane in core gateway edge web; do
-    user="gha-$lane"
-    id "$user" >/dev/null 2>&1 || useradd --create-home --user-group --shell /bin/bash "$user"
-    if ! grep -q "^$user:" /etc/subuid; then
-        start=$((100000 + 65536 * ($(id -u "$user") - 1000)))
-        usermod --add-subuids "$start-$((start + 65535))" \
-            --add-subgids "$start-$((start + 65535))" "$user"
-    fi
-    loginctl enable-linger "$user"
-    install -d -m 0750 -o "$user" -g "$user" "/home/$user/actions-runner" "/home/$user/tool-cache"
-done
-
-install -d -m 0755 /var/lib/oxcrawl-build-runner
-touch /var/lib/oxcrawl-build-runner/bootstrapped

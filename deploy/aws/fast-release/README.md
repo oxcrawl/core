@@ -15,21 +15,17 @@ directories.
 ## Core runner pool
 
 Both Core jobs use the repository runner label `core-linux-x64`. Prepare an
-Ubuntu 26.04.1 LTS amd64 base VM with the GitHub Actions runner, Rust via rustup,
-Python 3.14 with venv support, rootless Podman, strace, binutils, GCC and G++,
-CMake, make, pkg-config, libclang development headers, mold, ccache and
-sccache. Install Rust from `rust-toolchain.toml` and put rustup and the build
-tools on the runner account's PATH. The native release uses that same Rust
-version inside the Ubuntu 26.04 toolchain image.
+Ubuntu 26.04.1 LTS amd64 base VM with Rust via rustup, Python 3.14 with venv
+support, rootless Podman, strace, binutils, GCC and G++, CMake, make,
+pkg-config, libclang development headers, mold, ccache and sccache. Install
+Rust from `rust-toolchain.toml` and put rustup and the build tools on the
+runner account's PATH. The native release uses that same Rust version inside
+the Ubuntu 26.04 toolchain image.
 
 The same laptop or EC2 host can run both jobs. Create a fresh VM from the
-trusted base for each job, register its GitHub runner for `oxcrawl/core`
-using `./config.sh --ephemeral --labels core-linux-x64` with the repository
-URL and a fresh registration token, then start `./run.sh`. Destroy the VM
-after the job. Keep writable workspaces, tool caches, and container storage
-inside the VM and keep host home directories, credentials, and container
-sockets outside it. Check runner access in GitHub settings before enabling
-the pool. [GitHub ephemeral runner guidance](https://docs.github.com/en/actions/reference/runners/self-hosted-runners#ephemeral-runners-for-autoscaling)
+trusted base for each job and destroy it after the job. Keep writable
+workspaces, tool caches, and container storage inside the VM and keep host
+home directories, credentials, and container sockets outside it.
 
 Before switching workflows, run `bash scripts/check-core-runner.sh` and
 `bash scripts/trace-worker-ingress-io.sh` from a Core checkout as the guest
@@ -71,19 +67,8 @@ then uses that S3 version.
 
 The dedicated builder runs in an isolated Tokyo VPC on Ubuntu 26.04. Use
 `bootstrap-runner.sh` as launch-template user data. It installs rootless
-Podman, prepares four independent Unix accounts and protects instance
-metadata from their build jobs. The builder uses an SSM-only instance
-profile and has no inbound security group rules.
-
-After SSM reports online, provision one short-lived GitHub repository
-registration token per lane as a SecureString under
-`/oxcrawl/build-runner/bootstrap/<lane>`. Grant the builder read access only
-to those four parameters during enrollment. Run `register-runner.sh`
-through SSM, then remove the parameter access and delete the tokens.
-The legacy bootstrap registers `oxcrawl-tokyo-core`, `oxcrawl-tokyo-gateway`,
-`oxcrawl-tokyo-edge` and `oxcrawl-tokyo-web`. Use the Core runner pool above
-for the Core workflows. Verify each remaining runner label and its permissions
-before registering a replacement.
+Podman and protects instance metadata from build jobs. The builder uses an
+SSM-only instance profile and has no inbound security group rules.
 The bootstrap validation uses a rootless container build with a persistent
 cache mount and verifies the native Edge Rust version.
 
