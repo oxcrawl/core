@@ -49,7 +49,6 @@ io-uring = { workspace = true }
 
 [dev-dependencies]
 oxcrawl-core = { workspace = true }
-rcgen = { workspace = true }
 serde_json = { workspace = true }
 oxcrawl-html = { workspace = true }
 http-body-util = { workspace = true }

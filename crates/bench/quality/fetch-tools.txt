@@ -1,42 +1,38 @@
-date: 2026-12-12
+date: 2026-12-11
 host: Linux 7.3.8-300.fc45.x86_64 x86_64; AMD Ryzen 9 7940HX with Radeon Graphics
 urls:
-  https://news.ycombinator.com/
-  https://github.com/
-  https://en.wikipedia.org/wiki/Main_Page
-  https://stackoverflow.com/
-  https://www.bbc.com/news
+  https://www.baidu.com/
+  https://news.sina.com.cn/
+  https://www.163.com/
+  https://www.ithome.com/
+  https://36kr.com/
 protocol: one warmup fetch, then two timed fetches; latency is the upper median
 oxcrawl-local: release CLI reuses a resident crawler after warmup; robots.txt is not fetched
 dsh web_fetch: default http provider plus tool markdown, in-process after the provider loads
 
 | Tool | Median latency | Markdown chars | Success | Time / oxcrawl-local |
 | --- | ---: | ---: | ---: | ---: |
-| oxcrawl-local | 2075.4 ms | 74733 | 4/5 | 1.00x |
-| dsh web_fetch | 411.0 ms | 49668 | 4/5 | 0.19x |
-| Crawl4AI | 509.4 ms | 132435 | 4/5 | 0.29x |
+| oxcrawl-local | 73.1 ms | 457841 | 5/5 | 1.00x |
+| dsh web_fetch | 71.3 ms | 92518 | 5/5 | 0.93x |
+| Crawl4AI | 121.7 ms | 218057 | 4/5 | 1.37x |
 
 ## oxcrawl-local
-https://news.ycombinator.com/  1940.7 ms  13105 chars  ok
-https://github.com/  2201.6 ms  10714 chars  ok
-https://en.wikipedia.org/wiki/Main_Page  2075.4 ms  27798 chars  ok
-https://stackoverflow.com/  2110.4 ms  0 chars  fail  https://stackoverflow.com/: http_status: HTTP 403
-https://www.bbc.com/news  1854.5 ms  23116 chars  ok
+https://www.baidu.com/  73.1 ms  262520 chars  ok
+https://news.sina.com.cn/  45.3 ms  76603 chars  ok
+https://www.163.com/  95.1 ms  58316 chars  ok
+https://www.ithome.com/  49.1 ms  60342 chars  ok
+https://36kr.com/  111.2 ms  60 chars  ok
 
 ## dsh web_fetch
-https://news.ycombinator.com/  330.4 ms  11169 chars  ok
-https://github.com/  441.9 ms  5350 chars  ok
-https://en.wikipedia.org/wiki/Main_Page  411.0 ms  32623 chars  ok
-https://stackoverflow.com/  480.8 ms  149 chars  fail  status 403
-https://www.bbc.com/news  272.5 ms  377 chars  ok
+https://www.baidu.com/  40.5 ms  120 chars  ok
+https://news.sina.com.cn/  28.6 ms  12848 chars  ok
+https://www.163.com/  71.3 ms  22257 chars  ok
+https://www.ithome.com/  87.0 ms  56132 chars  ok
+https://36kr.com/  118.4 ms  1161 chars  ok
 
 ## Crawl4AI
-https://news.ycombinator.com/  340.1 ms  15364 chars  ok
-https://github.com/  509.4 ms  18225 chars  ok
-https://en.wikipedia.org/wiki/Main_Page  561.8 ms  75049 chars  ok
-https://stackoverflow.com/  1240.5 ms  0 chars  fail  Unexpected error in _crawl_web at line 2869 in _handle_http (../../.cache/crawl4ai-venv/lib/python3.15/site-packages/crawl4ai/async_crawler_strategy.py):
-Error: HTTP request failed: HTTP 403: Unexpected status code for https://stackoverflow.com/
-
-Code context:
-2864                   await self.hooks
-https://www.bbc.com/news  323.2 ms  23797 chars  ok
+https://www.baidu.com/  20.7 ms  1 chars  fail  Blocked by anti-bot protection: Structural: minimal_text, no_content_elements, script_heavy_shell (227 bytes, 0 chars visible)
+https://news.sina.com.cn/  122.2 ms  95750 chars  ok
+https://www.163.com/  120.9 ms  60191 chars  ok
+https://www.ithome.com/  126.1 ms  62034 chars  ok
+https://36kr.com/  121.7 ms  81 chars  ok
