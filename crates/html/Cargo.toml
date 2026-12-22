@@ -13,7 +13,7 @@ workspace = true
 oxcrawl-core = { workspace = true }
 flate2 = { workspace = true }
 brotli = { workspace = true }
-htmd = { version = "0.7.0", default-features = false, features = ["rcdom"] }
+htmd = { version = "0.8.0", default-features = false, features = ["rcdom"] }
 memchr = { workspace = true }
 ruzstd = { workspace = true }
 scraper = { workspace = true }
