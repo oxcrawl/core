@@ -164,5 +164,6 @@ jobs:
           find release-files -type f -print
           test -n "$(find release-files -name '*.tar.gz' -print -quit)"
           gh release create "$GITHUB_REF_NAME" release-files/* \
+            --repo "$GITHUB_REPOSITORY" \
             --title "oxcrawl-local ${version}" \
             --notes "Local and LAN binaries for oxcrawl-local ${version}. The Linux image is ghcr.io/oxcrawl/oxcrawl-local:${version}."
