@@ -42,6 +42,8 @@ enum Link {
     Tls {
         stream: Box<compio::net::TcpStream>,
         conn: Box<ClientConnection>,
+        pending_plain: Vec<u8>,
+        tls_eof: bool,
     },
 }
 
@@ -406,12 +408,15 @@ async fn request(
             .map_err(|_| GetError::Transport(format!("invalid TLS server name {host}")))?;
         let mut conn = ClientConnection::new(tls_config(), server_name)
             .map_err(|error| GetError::Transport(error.to_string()))?;
-        handshake(&mut stream, &mut conn)
+        let mut pending_plain = Vec::new();
+        let tls_eof = handshake(&mut stream, &mut conn, &mut pending_plain)
             .await
             .map_err(|error| GetError::Transport(error.to_string()))?;
         Link::Tls {
             stream: Box::new(stream),
             conn: Box::new(conn),
+            pending_plain,
+            tls_eof,
         }
     } else {
         Link::Plain(stream)
@@ -656,9 +661,10 @@ async fn read_chunks(link: &mut Link, mut raw: Vec<u8>) -> Result<Vec<u8>, GetEr
         if decoded.len().saturating_add(size) > MAX_BODY_BYTES {
             return Err(GetError::TooLarge);
         }
-        while raw.len() < size + 2 {
+        let needed = size + 2;
+        while raw.len() < needed {
             let read = link
-                .read_some(&mut raw, MAX_BODY_BYTES + 1)
+                .read_some(&mut raw, needed.max(MAX_BODY_BYTES + 2))
                 .await
                 .map_err(|error| GetError::Transport(error.to_string()))?;
             if read == 0 {
@@ -666,7 +672,7 @@ async fn read_chunks(link: &mut Link, mut raw: Vec<u8>) -> Result<Vec<u8>, GetEr
             }
         }
         decoded.extend_from_slice(&raw[..size]);
-        raw.drain(..size + 2);
+        raw.drain(..needed);
     }
 }
 
@@ -677,7 +683,7 @@ impl Link {
                 let written = stream.write_all(data.to_vec()).await;
                 written.0
             }
-            Self::Tls { stream, conn } => write_plain(stream, conn, data).await,
+            Self::Tls { stream, conn, .. } => write_plain(stream, conn, data).await,
         }
     }
 
@@ -695,7 +701,12 @@ impl Link {
                 out.extend_from_slice(&buf[..read]);
                 Ok(read)
             }
-            Self::Tls { stream, conn } => read_plain(stream, conn, out, limit).await,
+            Self::Tls {
+                stream,
+                conn,
+                pending_plain,
+                tls_eof,
+            } => read_plain(stream, conn, pending_plain, tls_eof, out, limit).await,
         }
     }
 }
@@ -703,7 +714,9 @@ impl Link {
 async fn handshake(
     stream: &mut compio::net::TcpStream,
     conn: &mut ClientConnection,
-) -> std::io::Result<()> {
+    pending_plain: &mut Vec<u8>,
+) -> std::io::Result<bool> {
+    let mut tls_eof = false;
     while conn.is_handshaking() {
         flush_tls(stream, conn).await?;
         if !conn.is_handshaking() {
@@ -719,10 +732,12 @@ async fn handshake(
                 "tls handshake closed",
             ));
         }
-        feed_tls(conn, &buf[..read])?;
-        drain_plain(conn)?;
+        if feed_tls(conn, &buf[..read], pending_plain)? {
+            tls_eof = true;
+        }
     }
-    flush_tls(stream, conn).await
+    flush_tls(stream, conn).await?;
+    Ok(tls_eof)
 }
 
 async fn write_plain(
@@ -751,27 +766,38 @@ async fn write_plain(
 async fn read_plain(
     stream: &mut compio::net::TcpStream,
     conn: &mut ClientConnection,
+    pending_plain: &mut Vec<u8>,
+    tls_eof: &mut bool,
     out: &mut Vec<u8>,
     limit: usize,
 ) -> std::io::Result<usize> {
-    let before = out.len();
-    drain_plain_into(conn, out, limit)?;
-    if out.len() > before || out.len() >= limit {
-        return Ok(out.len() - before);
+    let moved = take_pending(pending_plain, out, limit);
+    if moved > 0 || out.len() >= limit {
+        return Ok(moved);
     }
-    flush_tls(stream, conn).await?;
-    let room = (limit - out.len()).clamp(1, 16 * 1024);
-    let buf = vec![0u8; room];
-    let read = stream.read(buf).await;
-    let buf = read.1;
-    let read = read.0?;
-    if read == 0 {
-        drain_plain_into(conn, out, limit)?;
-        return Ok(out.len() - before);
+    loop {
+        if *tls_eof {
+            return Ok(0);
+        }
+        flush_tls(stream, conn).await?;
+        let buf = vec![0u8; 16 * 1024];
+        let read = stream.read(buf).await;
+        let buf = read.1;
+        let read = read.0?;
+        if read == 0 {
+            conn.process_new_packets().map_err(std::io::Error::other)?;
+            let _ = drain_all_plain(conn, pending_plain)?;
+            *tls_eof = true;
+            return Ok(take_pending(pending_plain, out, limit));
+        }
+        if feed_tls(conn, &buf[..read], pending_plain)? {
+            *tls_eof = true;
+        }
+        let moved = take_pending(pending_plain, out, limit);
+        if moved > 0 {
+            return Ok(moved);
+        }
     }
-    feed_tls(conn, &buf[..read])?;
-    drain_plain_into(conn, out, limit)?;
-    Ok(out.len() - before)
 }
 
 async fn flush_tls(
@@ -790,38 +816,49 @@ async fn flush_tls(
     Ok(())
 }
 
-fn feed_tls(conn: &mut ClientConnection, bytes: &[u8]) -> std::io::Result<()> {
+fn feed_tls(
+    conn: &mut ClientConnection,
+    bytes: &[u8],
+    pending_plain: &mut Vec<u8>,
+) -> std::io::Result<bool> {
     let mut reader = SliceRead { bytes, at: 0 };
+    let mut eof = false;
     while reader.at < reader.bytes.len() {
         let taken = conn.read_tls(&mut reader)?;
+        conn.process_new_packets().map_err(std::io::Error::other)?;
+        if drain_all_plain(conn, pending_plain)? {
+            eof = true;
+        }
         if taken == 0 {
+            if reader.at < reader.bytes.len() {
+                return Err(std::io::Error::other("tls deframer buffer full"));
+            }
             break;
         }
     }
-    conn.process_new_packets().map_err(std::io::Error::other)?;
-    Ok(())
+    Ok(eof)
 }
 
-fn drain_plain(conn: &mut ClientConnection) -> std::io::Result<()> {
-    let mut ignored = Vec::new();
-    drain_plain_into(conn, &mut ignored, usize::MAX)
+fn take_pending(pending_plain: &mut Vec<u8>, out: &mut Vec<u8>, limit: usize) -> usize {
+    if pending_plain.is_empty() || out.len() >= limit {
+        return 0;
+    }
+    let count = (limit - out.len()).min(pending_plain.len());
+    out.extend_from_slice(&pending_plain[..count]);
+    pending_plain.drain(..count);
+    count
 }
 
-fn drain_plain_into(
+fn drain_all_plain(
     conn: &mut ClientConnection,
-    out: &mut Vec<u8>,
-    limit: usize,
-) -> std::io::Result<()> {
+    pending_plain: &mut Vec<u8>,
+) -> std::io::Result<bool> {
     let mut buf = [0u8; 8192];
     loop {
-        if out.len() >= limit {
-            return Ok(());
-        }
-        let room = (limit - out.len()).min(buf.len());
-        match Read::read(&mut conn.reader(), &mut buf[..room]) {
-            Ok(0) => return Ok(()),
-            Ok(read) => out.extend_from_slice(&buf[..read]),
-            Err(error) if error.kind() == ErrorKind::WouldBlock => return Ok(()),
+        match Read::read(&mut conn.reader(), &mut buf) {
+            Ok(0) => return Ok(true),
+            Ok(read) => pending_plain.extend_from_slice(&buf[..read]),
+            Err(error) if error.kind() == ErrorKind::WouldBlock => return Ok(false),
             Err(error) => return Err(error),
         }
     }
@@ -1007,5 +1044,49 @@ mod tests {
             .unwrap();
         assert!(created.contains("webSocketDebuggerUrl"), "{created}");
         server.join().unwrap();
+    }
+
+    #[test]
+    fn chunked_response_split_across_writes_decodes_completely() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = std::io::Read::read(&mut stream, &mut buf);
+            let parts: &[&[u8]] = &[
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                b"12;ext=1\r\n<html><body><h1>Ch",
+                b"\r\n15\r\nunked</h1><p>Complete",
+                b"\r\n12\r\n</p></body></html>\r\n0\r\n\r\n",
+            ];
+            for part in parts {
+                std::io::Write::write_all(&mut stream, part).unwrap();
+                std::io::Write::flush(&mut stream).unwrap();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        let page = runtime().block_on(fetch_one(&PageQuery {
+            url: format!("http://127.0.0.1:{port}/chunked"),
+            page_timeout_ms: 5_000,
+            ..PageQuery::plain()
+        }));
+        assert!(page.success, "{page:?}");
+        assert!(page.markdown.contains("Chunked"), "{}", page.markdown);
+        assert!(page.markdown.contains("Complete"), "{}", page.markdown);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn take_pending_respects_limit_and_preserves_remainder() {
+        let mut pending = b"hello world".to_vec();
+        let mut out = Vec::new();
+        assert_eq!(take_pending(&mut pending, &mut out, 5), 5);
+        assert_eq!(out, b"hello");
+        assert_eq!(pending, b" world");
+        assert_eq!(take_pending(&mut pending, &mut out, 5), 0);
+        assert_eq!(take_pending(&mut pending, &mut out, 20), 6);
+        assert_eq!(out, b"hello world");
+        assert!(pending.is_empty());
     }
 }
