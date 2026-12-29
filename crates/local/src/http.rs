@@ -43,65 +43,131 @@ async fn serve_polling(
         .header_read_timeout(Duration::from_secs(10));
     builder.http2().max_concurrent_streams(64);
     let builder = Arc::new(builder);
-    let (done_tx, mut done_rx) = tokio::sync::mpsc::channel::<()>(CONNECTIONS);
-    let mut active = 0usize;
+    let permits = Arc::new(tokio::sync::Semaphore::new(CONNECTIONS));
     while !*shutdown.borrow() {
-        oxcrawl_async::select! {
+        let permit = oxcrawl_async::select! {
             biased;
             _ = shutdown.changed() => break,
-            Some(()) = done_rx.recv() => {
-                active = active.saturating_sub(1);
+            permit = Arc::clone(&permits).acquire_owned() => {
+                let Ok(permit) = permit else { break };
+                permit
             }
-            accepted = listener.accept(), if active < CONNECTIONS => {
-                let Ok((stream, _)) = accepted else { break };
-                active += 1;
-                let (hyper_io, pump_io) = tokio::io::duplex(256 * 1024);
-                let builder = Arc::clone(&builder);
-                let service = TowerToHyperService::new(app.clone());
-                let mut signal = shutdown.clone();
-                let done_tx = done_tx.clone();
-                // The compio socket is not Send. This task stays on the runtime thread.
-                compio::runtime::spawn(async move {
-                    let pump = crate::bridge::pump_tcp(stream, pump_io);
-                    let talk = oxcrawl_async::hyper_exec::serve_on_island(async move {
-                        let connection = builder.serve_connection_with_upgrades(
-                            TokioIo::new(hyper_io),
-                            service,
-                        );
-                        oxcrawl_async::pin!(connection);
-                        let result = oxcrawl_async::select! {
-                            biased;
-                            _ = async {
-                                if !*signal.borrow() {
-                                    let _ = signal.changed().await;
-                                }
-                            } => {
-                                connection.as_mut().graceful_shutdown();
-                                connection.await
-                            }
-                            result = &mut connection => result,
-                        };
-                        if let Err(error) = result {
-                            tracing::trace!(%error, "local MCP connection closed");
+        };
+        let accepted = oxcrawl_async::select! {
+            biased;
+            _ = shutdown.changed() => break,
+            accepted = listener.accept() => accepted,
+        };
+        let Ok((stream, _)) = accepted else { break };
+        let (hyper_io, pump_io) = tokio::io::duplex(256 * 1024);
+        let builder = Arc::clone(&builder);
+        let service = TowerToHyperService::new(app.clone());
+        let mut signal = shutdown.clone();
+        // The compio socket is not Send. This task stays on the runtime thread.
+        compio::runtime::spawn(async move {
+            let _permit = permit;
+            let pump = crate::bridge::pump_tcp(stream, pump_io);
+            let talk = oxcrawl_async::hyper_exec::serve_on_island(async move {
+                let connection =
+                    builder.serve_connection_with_upgrades(TokioIo::new(hyper_io), service);
+                oxcrawl_async::pin!(connection);
+                let result = oxcrawl_async::select! {
+                    biased;
+                    _ = async {
+                        if !*signal.borrow() {
+                            let _ = signal.changed().await;
                         }
-                    });
-                    oxcrawl_async::pin!(pump, talk);
-                    let _ = oxcrawl_async::select! {
-                        result = &mut pump => result,
-                        _ = &mut talk => Ok(()),
-                    };
-                    let _ = done_tx.send(()).await;
-                })
-                .detach();
-            }
-        }
+                    } => {
+                        connection.as_mut().graceful_shutdown();
+                        connection.await
+                    }
+                    result = &mut connection => result,
+                };
+                if let Err(error) = result {
+                    tracing::trace!(%error, "local MCP connection closed");
+                }
+            });
+            oxcrawl_async::pin!(pump, talk);
+            let _ = oxcrawl_async::select! {
+                result = &mut pump => result,
+                _ = &mut talk => {
+                    // Hyper drops `hyper_io` as soon as a `Connection: close`
+                    // response is written to the duplex buffer. Let `pump`
+                    // finish flushing those bytes to the TCP socket.
+                    match oxcrawl_async::timeout(Duration::from_secs(5), pump).await {
+                        Ok(result) => result,
+                        Err(_) => Ok(()),
+                    }
+                }
+            };
+        })
+        .detach();
     }
-    let drain = std::time::Instant::now() + Duration::from_secs(5);
-    while active > 0 && std::time::Instant::now() < drain {
-        oxcrawl_async::select! {
-            Some(()) = done_rx.recv() => active = active.saturating_sub(1),
-            _ = oxcrawl_async::time::sleep(Duration::from_millis(50)) => {}
-        }
-    }
+    let _ = oxcrawl_async::timeout(
+        Duration::from_secs(5),
+        permits.acquire_many(CONNECTIONS as u32),
+    )
+    .await;
     Ok(bound)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+
+    use super::*;
+    use crate::bootstrap;
+
+    #[test]
+    fn healthz_with_connection_close_never_returns_empty_reply() {
+        let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr: SocketAddr = probe.local_addr().unwrap();
+        drop(probe);
+
+        let (shutdown_tx, shutdown_rx) = oxcrawl_async::sync::watch::channel(false);
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let server_thread = std::thread::spawn(move || {
+            let runtime = compio::runtime::Runtime::new().unwrap();
+            runtime.block_on(async move {
+                let engine = bootstrap().await.unwrap();
+                let server = LocalMcp::new(engine);
+                let _ = ready_tx.send(());
+                let _ = serve_mcp_http(addr, None, Vec::new(), server, shutdown_rx).await;
+            });
+        });
+        ready_rx.recv().unwrap();
+
+        // Wait until the compio listener is bound and accepting connections.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while TcpStream::connect(addr).is_err() {
+            assert!(std::time::Instant::now() < deadline, "server did not bind");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        for trial in 0..100 {
+            let mut stream = TcpStream::connect(addr).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let request =
+                format!("GET /healthz HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+            stream.write_all(request.as_bytes()).unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).unwrap();
+            assert!(
+                response.starts_with("HTTP/1.1 200 OK\r\n"),
+                "trial {trial} got unexpected response: {response:?}"
+            );
+            let (_, body) = response
+                .split_once("\r\n\r\n")
+                .unwrap_or_else(|| panic!("trial {trial} missing body separator: {response:?}"));
+            let json: serde_json::Value = serde_json::from_str(body)
+                .unwrap_or_else(|err| panic!("trial {trial} invalid json ({err}): {body:?}"));
+            assert_eq!(json["status"], "ok", "trial {trial}: {json}");
+        }
+
+        let _ = shutdown_tx.send(true);
+        server_thread.join().unwrap();
+    }
 }

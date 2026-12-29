@@ -26,25 +26,29 @@ where
     S: CompioRead + AsyncWriteExt + Unpin,
 {
     let (mut duplex_read, mut duplex_write) = tokio::io::split(duplex);
+    let mut peer_closed = false;
     loop {
         let mut from_duplex = vec![0u8; 16 * 1024];
         oxcrawl_async::select! {
-            read = stream.read(vec![0u8; 16 * 1024]) => {
-                let buf = read.1;
-                let read = read.0?;
-                if read == 0 {
-                    let _ = poll_fn(|cx| Pin::new(&mut duplex_write).poll_shutdown(cx)).await;
-                    return Ok(());
-                }
-                write_all(&mut duplex_write, &buf[..read]).await?;
-            }
+            biased;
             read = read_duplex(&mut duplex_read, &mut from_duplex) => {
                 let read = read?;
                 if read == 0 {
+                    let _ = stream.shutdown().await;
                     return Ok(());
                 }
                 let written = stream.write_all(from_duplex[..read].to_vec()).await;
                 written.0?;
+            }
+            read = stream.read(vec![0u8; 16 * 1024]), if !peer_closed => {
+                let buf = read.1;
+                let read = read.0?;
+                if read == 0 {
+                    peer_closed = true;
+                    let _ = poll_fn(|cx| Pin::new(&mut duplex_write).poll_shutdown(cx)).await;
+                } else {
+                    write_all(&mut duplex_write, &buf[..read]).await?;
+                }
             }
         }
     }
