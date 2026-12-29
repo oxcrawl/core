@@ -32,6 +32,10 @@ impl LocalMcp {
         }
     }
 
+    pub(crate) fn engine(&self) -> &LocalEngine {
+        &self.engine
+    }
+
     fn query(
         &self,
         url: String,

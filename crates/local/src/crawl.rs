@@ -186,15 +186,30 @@ pub async fn crawl_collect(
     query: CrawlQuery,
     mut on_page: impl FnMut(LocalPage),
 ) -> CrawlFinished {
+    let url = query.url.clone();
+    let started = Instant::now();
+    engine.stats().record_crawl_start();
     let (mut pages, done) = engine.jobs.begin_crawl(query).await;
+    let mut page_count = 0u64;
     while let Some(page) = pages.recv().await {
+        page_count += 1;
+        engine.stats().record_crawl_page();
         on_page(page);
     }
-    done.await.unwrap_or(CrawlFinished {
+    let finished = done.await.unwrap_or(CrawlFinished {
         pending_urls: Vec::new(),
         stop_reason: "frontier_empty".into(),
         seed_success: false,
-    })
+    });
+    tracing::info!(
+        url = %url,
+        pages = page_count,
+        seed_success = finished.seed_success,
+        stop_reason = %finished.stop_reason,
+        duration_ms = started.elapsed().as_millis() as u64,
+        "crawl completed"
+    );
+    finished
 }
 
 pub(crate) async fn execute_crawl(

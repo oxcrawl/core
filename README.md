@@ -1,12 +1,18 @@
 # oxcrawl
 
-`oxcrawl-local` turns public web pages into Markdown on one machine, or on a Linux host on the LAN.
+`oxcrawl-local` turns public web pages into Markdown on one machine or on a Linux host on the LAN — no account or API key required.
 
-<p align="center">
-  <i>Five live homepages, 2026-12-11, Linux x86_64, AMD Ryzen 9 7940HX. One warmup fetch, then two timed fetches. The latency is the slower of the two.</i>
-</p>
+## Highlights
 
-oxcrawl-local is the release CLI talking to a resident crawler. dsh `web_fetch` is the local HTTP provider in dsh 0.2.2-rc.5 plus that tool's HTML-to-Markdown conversion, timed after the provider is already loaded. That call stays on this machine.
+- **Single-machine or LAN**: run locally as a CLI / stdio MCP server, or on a LAN/Kubernetes host via Streamable HTTP MCP with Chromium.
+- **Fast local fetches**: `fetch` prints Markdown; batches run concurrently and reuse one resident crawler process on Unix.
+- **Observable**: exposes `/healthz`, `/stats` (JSON), and `/metrics` (Prometheus) in HTTP server mode, with structured logs.
+- **Cross-platform**: supports macOS, Linux, and Windows.
+
+<details>
+<summary>Live homepage benchmark (2026-12-11, Linux x86_64, AMD Ryzen 9 7940HX)</summary>
+
+Five live homepages; one warmup fetch, then two timed fetches (slower of the two). `oxcrawl-local` is the release CLI talking to a resident crawler; `dsh web_fetch` is the local HTTP provider in `dsh 0.2.2-rc.5` (which truncates HTML at 100k chars and caps Markdown at 200k chars).
 
 | Tool | Median latency | Markdown characters | Non-empty pages | Time / oxcrawl-local |
 | --- | ---: | ---: | ---: | ---: |
@@ -22,143 +28,70 @@ oxcrawl-local is the release CLI talking to a resident crawler. dsh `web_fetch` 
 | <https://www.ithome.com/> | 49.1 ms, 60,342 chars | 87.0 ms, 56,132 chars | 126.1 ms, 62,034 chars |
 | <https://36kr.com/> | 111.2 ms, 60 chars | 118.4 ms, 1,161 chars | 121.7 ms, 81 chars |
 
-A page counts as non-empty when the HTTP status is 2xx and the Markdown is not blank. On 36kr, oxcrawl-local returned 60 characters and still counts. On Baidu, dsh returned 120 characters and still counts. Crawl4AI's Baidu fetch was blocked and returned one character.
-
-dsh cuts the HTML at 100,000 characters before conversion and caps the Markdown at 200,000 characters. Character totals are the length of that output. The closest pair is IT Home: 60,342 characters for oxcrawl-local and 56,132 for dsh.
-
-On latency, dsh's total time was 0.93× oxcrawl-local. The oxcrawl-local number includes starting a CLI process that talks to the resident crawler. The dsh number is inside the process that already loaded the provider.
-
-## Highlights
-
-- A public URL goes in, and Markdown comes out, on this machine or on a Linux host on the LAN.
-- No account and no API key. Runtime files stay on the local filesystem.
-- Installs with `curl` or PowerShell, and can register one assistant.
-- `fetch` prints Markdown. Several URLs run together.
-- On Unix, the crawler stays running and later fetches reuse it.
-- Supports macOS, Linux, and Windows.
+</details>
 
 ## Installation
 
-Install oxcrawl-local with the standalone installers:
+### Local binary (macOS, Linux, Windows)
 
 ```bash
-# On macOS and Linux.
+# macOS and Linux
 curl -fsSL https://raw.githubusercontent.com/oxcrawl/core/v0.0.1/scripts/install-local.sh | sh
 ```
 
 ```powershell
-# On Windows.
+# Windows
 irm https://raw.githubusercontent.com/oxcrawl/core/v0.0.1/scripts/install-local.ps1 | iex
 ```
 
-These commands install the binary. Pass `--client` to write config for one assistant. See [Install into one tool](#install-into-one-tool).
-
-Or, run the image. It listens on port 8765. Set a shared secret before it is reachable beyond loopback.
+To also register MCP config for one assistant, pass `--client <name>` (`cursor`, `claude`, `claude-desktop`, `codex`, `vscode`, `windsurf`, `gemini`, `cline`, or `dsh`):
 
 ```bash
-docker run --rm -p 8765:8765 \
-  -e OXCRAWL_LOCAL_TOKEN=local-secret \
-  -v oxcrawl-local:/var/lib/oxcrawl \
-  --shm-size=1g --memory=3g \
-  ghcr.io/oxcrawl/oxcrawl-local:0.0.1
+# macOS / Linux example
+curl -fsSL https://raw.githubusercontent.com/oxcrawl/core/v0.0.1/scripts/install-local.sh | sh -s -- --client cursor
 ```
 
-See the [documentation](https://oxcrawl.github.io/) for LAN Compose, Helm, and other install paths.
+```powershell
+# Windows example
+iex "& { $(irm https://raw.githubusercontent.com/oxcrawl/core/v0.0.1/scripts/install-local.ps1) } --client cursor"
+```
 
-## Documentation
+### LAN / Kubernetes deployment
 
-Documentation is available at [oxcrawl.github.io](https://oxcrawl.github.io/).
+Two supported container deployment paths are included (both run `ghcr.io/oxcrawl/oxcrawl-local:0.0.1` with Chromium on port `8765`):
 
-## Features
+- **Docker Compose**: [deploy/local/compose.yaml](deploy/local/compose.yaml)
+  ```bash
+  OXCRAWL_LOCAL_TOKEN=local-secret \
+  OXCRAWL_LOCAL_ALLOWED_HOSTS=oxcrawl.lan \
+  docker compose -f deploy/local/compose.yaml up -d
+  ```
+- **Helm**: [deploy/charts/oxcrawl-local](deploy/charts/oxcrawl-local)
+  ```bash
+  helm install oxcrawl-local deploy/charts/oxcrawl-local \
+    --set token=local-secret \
+    --set 'allowedHosts={oxcrawl.lan}' \
+    --set persistence.enabled=true
+  ```
 
-### Fetch
+Set `OXCRAWL_LOCAL_TOKEN` (required for non-loopback listeners) and `OXCRAWL_LOCAL_ALLOWED_HOSTS` / `--allow-host` (or `allowedHosts` in Helm) to the hostname clients send in the `Host` header. Loopback hosts (`localhost`, `127.0.0.1`, `::1`) remain allowed by default.
 
-One URL prints Markdown:
+Full documentation is available at [oxcrawl.github.io](https://oxcrawl.github.io/).
+
+## Usage
 
 ```console
 $ oxcrawl-local fetch https://example.com
-```
-
-Several URLs run together and print a JSON array. On Unix the crawler stays running and later fetches reuse it.
-
-Follow same-host links and `sitemap.xml` from one URL:
-
-```console
 $ oxcrawl-local crawl https://example.com
+$ oxcrawl-local status
 ```
 
-Each finished page is one JSON object on stdout.
+In HTTP server mode (`--listen`), `oxcrawl-local` serves:
 
-### Install into one tool
-
-Each command installs the binary and writes MCP config for that one assistant. Other tools stay unchanged. The entry uses the installed absolute path and a rule that prefers `fetch_page` and `fetch_pages` over the built-in web fetch. For dsh that is `~/.dsh/skills/oxcrawl-local/SKILL.md` and a `cordis.patch.yml` entry.
-
-Cursor and VS Code can also open from a link. Those links use the `oxcrawl-local` command on `PATH`.
-
-- [Open in Cursor](cursor://anysphere.cursor-deeplink/mcp/install?name=oxcrawl&config=eyJjb21tYW5kIjoib3hjcmF3bC1sb2NhbCIsImFyZ3MiOltdfQ==)
-- [Open in VS Code](vscode:mcp/install?%7B%22name%22%3A%22oxcrawl%22%2C%22command%22%3A%22oxcrawl-local%22%2C%22args%22%3A%5B%5D%7D)
-
-Linux and macOS:
-
-```bash
-# Cursor
-curl -fsSL https://raw.githubusercontent.com/oxcrawl/core/v0.0.1/scripts/install-local.sh | sh -s -- --client cursor
-
-# Claude Code
-curl -fsSL https://raw.githubusercontent.com/oxcrawl/core/v0.0.1/scripts/install-local.sh | sh -s -- --client claude
-
-# Claude Desktop
-curl -fsSL https://raw.githubusercontent.com/oxcrawl/core/v0.0.1/scripts/install-local.sh | sh -s -- --client claude-desktop
-
-# Codex
-curl -fsSL https://raw.githubusercontent.com/oxcrawl/core/v0.0.1/scripts/install-local.sh | sh -s -- --client codex
-
-# VS Code
-curl -fsSL https://raw.githubusercontent.com/oxcrawl/core/v0.0.1/scripts/install-local.sh | sh -s -- --client vscode
-
-# Windsurf
-curl -fsSL https://raw.githubusercontent.com/oxcrawl/core/v0.0.1/scripts/install-local.sh | sh -s -- --client windsurf
-
-# Gemini CLI
-curl -fsSL https://raw.githubusercontent.com/oxcrawl/core/v0.0.1/scripts/install-local.sh | sh -s -- --client gemini
-
-# Cline
-curl -fsSL https://raw.githubusercontent.com/oxcrawl/core/v0.0.1/scripts/install-local.sh | sh -s -- --client cline
-
-# dsh
-curl -fsSL https://raw.githubusercontent.com/oxcrawl/core/v0.0.1/scripts/install-local.sh | sh -s -- --client dsh
-```
-
-Windows:
-
-```powershell
-# Cursor
-iex "& { $(irm https://raw.githubusercontent.com/oxcrawl/core/v0.0.1/scripts/install-local.ps1) } --client cursor"
-
-# Claude Code
-iex "& { $(irm https://raw.githubusercontent.com/oxcrawl/core/v0.0.1/scripts/install-local.ps1) } --client claude"
-
-# Claude Desktop
-iex "& { $(irm https://raw.githubusercontent.com/oxcrawl/core/v0.0.1/scripts/install-local.ps1) } --client claude-desktop"
-
-# Codex
-iex "& { $(irm https://raw.githubusercontent.com/oxcrawl/core/v0.0.1/scripts/install-local.ps1) } --client codex"
-
-# VS Code
-iex "& { $(irm https://raw.githubusercontent.com/oxcrawl/core/v0.0.1/scripts/install-local.ps1) } --client vscode"
-
-# Windsurf
-iex "& { $(irm https://raw.githubusercontent.com/oxcrawl/core/v0.0.1/scripts/install-local.ps1) } --client windsurf"
-
-# Gemini CLI
-iex "& { $(irm https://raw.githubusercontent.com/oxcrawl/core/v0.0.1/scripts/install-local.ps1) } --client gemini"
-
-# Cline
-iex "& { $(irm https://raw.githubusercontent.com/oxcrawl/core/v0.0.1/scripts/install-local.ps1) } --client cline"
-
-# dsh
-iex "& { $(irm https://raw.githubusercontent.com/oxcrawl/core/v0.0.1/scripts/install-local.ps1) } --client dsh"
-```
+- `POST /mcp` — Streamable HTTP MCP endpoint (authenticated when a token is configured)
+- `GET /healthz` — unauthenticated health probe (version, I/O driver, browser, uptime)
+- `GET /stats` — JSON runtime statistics (in-flight fetches, totals by mode/outcome, latency, bytes, crawls)
+- `GET /metrics` — Prometheus text exposition metrics
 
 ## Contributing
 

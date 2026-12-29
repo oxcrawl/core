@@ -17,22 +17,24 @@ const CONNECTIONS: usize = 64;
 pub async fn serve_mcp_http(
     addr: SocketAddr,
     token: Option<String>,
+    allowed_hosts: Vec<String>,
     server: LocalMcp,
     shutdown: oxcrawl_async::sync::watch::Receiver<bool>,
 ) -> std::io::Result<SocketAddr> {
-    serve_polling(addr, token, server, shutdown).await
+    serve_polling(addr, token, allowed_hosts, server, shutdown).await
 }
 
 async fn serve_polling(
     addr: SocketAddr,
     token: Option<String>,
+    allowed_hosts: Vec<String>,
     server: LocalMcp,
     mut shutdown: oxcrawl_async::sync::watch::Receiver<bool>,
 ) -> std::io::Result<SocketAddr> {
     let listener = compio::net::TcpListener::bind(addr).await?;
     let bound = listener.local_addr()?;
     eprintln!("oxcrawl-local listening on http://{bound}/mcp");
-    let app = mcp_router(server, token);
+    let app = mcp_router(server, token, allowed_hosts);
     oxcrawl_async::island::initialize();
     let mut builder = Builder::new(TokioExecutor::new());
     builder

@@ -50,6 +50,8 @@ ENV PATH="/usr/local/bin:${PATH}" \
     TMPDIR=/var/lib/oxcrawl/tmp \
     HOME=/var/lib/oxcrawl
 EXPOSE 8765
+HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
+    CMD curl -fsS http://127.0.0.1:8765/healthz >/dev/null || exit 1
 ENTRYPOINT ["oxcrawl-local-entrypoint"]
 CMD ["--listen", "0.0.0.0:8765"]
 LABEL org.opencontainers.image.source="https://github.com/oxcrawl/core" \

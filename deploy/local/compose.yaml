@@ -9,6 +9,7 @@ services:
       - "8765:8765"
     environment:
       OXCRAWL_LOCAL_TOKEN: ${OXCRAWL_LOCAL_TOKEN:?set OXCRAWL_LOCAL_TOKEN}
+      OXCRAWL_LOCAL_ALLOWED_HOSTS: ${OXCRAWL_LOCAL_ALLOWED_HOSTS:-}
     volumes:
       - oxcrawl-local:/var/lib/oxcrawl
     shm_size: 1gb

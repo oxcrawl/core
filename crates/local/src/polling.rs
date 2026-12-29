@@ -310,8 +310,16 @@ impl PollingJobs {
 }
 
 pub(crate) async fn http_get(url: &str) -> Result<String, String> {
+    http_method("GET", url).await
+}
+
+pub(crate) async fn http_put(url: &str) -> Result<String, String> {
+    http_method("PUT", url).await
+}
+
+async fn http_method(method: &str, url: &str) -> Result<String, String> {
     let url = Url::parse(url).map_err(|error| error.to_string())?;
-    match get(&url, 0, "oxcrawl_local").await {
+    match request(method, &url, 0, "oxcrawl_local").await {
         Ok(got) if (200..300).contains(&got.status) => {
             Ok(String::from_utf8_lossy(&got.body).into_owned())
         }
@@ -375,6 +383,15 @@ pub fn strip_tags(body: &[u8]) -> String {
 }
 
 async fn get(url: &Url, redirects_left: u32, user_agent: &str) -> Result<Got, GetError> {
+    request("GET", url, redirects_left, user_agent).await
+}
+
+async fn request(
+    method: &str,
+    url: &Url,
+    redirects_left: u32,
+    user_agent: &str,
+) -> Result<Got, GetError> {
     let host = url
         .host_str()
         .ok_or_else(|| GetError::Transport("url has no host".into()))?;
@@ -399,8 +416,8 @@ async fn get(url: &Url, redirects_left: u32, user_agent: &str) -> Result<Got, Ge
     } else {
         Link::Plain(stream)
     };
-    let request = request_bytes(url, user_agent);
-    link.write_all(&request)
+    let request_buf = request_bytes(method, url, user_agent);
+    link.write_all(&request_buf)
         .await
         .map_err(|error| GetError::Transport(error.to_string()))?;
     let (status, headers, body) = read_response(&mut link).await?;
@@ -414,7 +431,7 @@ async fn get(url: &Url, redirects_left: u32, user_agent: &str) -> Result<Got, Ge
         if next.scheme() != "http" && next.scheme() != "https" {
             return Err(GetError::Transport("redirect left http".into()));
         }
-        return Box::pin(get(&next, redirects_left - 1, user_agent)).await;
+        return Box::pin(request(method, &next, redirects_left - 1, user_agent)).await;
     }
     let content_type = header_value(&headers, "content-type")
         .unwrap_or("")
@@ -443,15 +460,20 @@ fn tls_config() -> Arc<rustls::ClientConfig> {
         .clone()
 }
 
-fn request_bytes(url: &Url, agent: &str) -> Vec<u8> {
+fn request_bytes(method: &str, url: &Url, agent: &str) -> Vec<u8> {
     let target = match url.query() {
         Some(query) if !url.path().is_empty() => format!("{}?{query}", url.path()),
         Some(query) => format!("/?{query}"),
         None if url.path().is_empty() => "/".to_owned(),
         None => url.path().to_owned(),
     };
+    let content_length = if method == "PUT" {
+        "Content-Length: 0\r\n"
+    } else {
+        ""
+    };
     format!(
-        "GET {target} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {agent}\r\nAccept: text/html,application/xhtml+xml,text/plain;q=0.8,*/*;q=0.5\r\nConnection: close\r\n\r\n",
+        "{method} {target} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {agent}\r\nAccept: text/html,application/xhtml+xml,text/plain;q=0.8,*/*;q=0.5\r\n{content_length}Connection: close\r\n\r\n",
         host_header(url)
     )
     .into_bytes()
@@ -944,5 +966,46 @@ mod tests {
         assert!(text.contains("world"));
         assert!(!text.contains("secret"));
         assert!(!text.contains('<'));
+    }
+
+    #[test]
+    fn http_put_sends_put_and_http_get_sends_get() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 2048];
+                let n = std::io::Read::read(&mut stream, &mut buf).unwrap();
+                let head = String::from_utf8_lossy(&buf[..n]);
+                let first_line = head.lines().next().unwrap_or("");
+                let (status, body) = if first_line.starts_with("PUT /json/new?") {
+                    (
+                        "200 OK",
+                        r#"{"webSocketDebuggerUrl":"ws://127.0.0.1/devtools/page/1"}"#,
+                    )
+                } else if first_line.starts_with("GET /json/version ") {
+                    ("200 OK", r#"{"Browser":"Chromium"}"#)
+                } else {
+                    ("405 Method Not Allowed", "method not allowed")
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = std::io::Write::write_all(&mut stream, response.as_bytes());
+            }
+        });
+        let version = runtime()
+            .block_on(http_get(&format!("http://127.0.0.1:{port}/json/version")))
+            .unwrap();
+        assert!(version.contains("Chromium"), "{version}");
+        let created = runtime()
+            .block_on(http_put(&format!(
+                "http://127.0.0.1:{port}/json/new?https%3A%2F%2Fexample.com"
+            )))
+            .unwrap();
+        assert!(created.contains("webSocketDebuggerUrl"), "{created}");
+        server.join().unwrap();
     }
 }

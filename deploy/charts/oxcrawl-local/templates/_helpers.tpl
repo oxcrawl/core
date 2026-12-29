@@ -35,3 +35,11 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- include "oxcrawl-local.fullname" . }}
 {{- end }}
 {{- end }}
+
+{{- define "oxcrawl-local.pvcName" -}}
+{{- if .Values.persistence.existingClaim }}
+{{- .Values.persistence.existingClaim }}
+{{- else }}
+{{- include "oxcrawl-local.fullname" . }}
+{{- end }}
+{{- end }}

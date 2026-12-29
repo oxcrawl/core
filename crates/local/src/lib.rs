@@ -18,8 +18,10 @@ mod polling;
 mod render;
 #[cfg(unix)]
 mod resident;
+mod stats;
 
 use std::net::SocketAddr;
+use std::sync::Arc;
 
 pub use browser::{
     browser_available, requirement_message as browser_requirement, status_line as browser_status,
@@ -38,6 +40,7 @@ pub use resident::{
     ResidentStatus, crawl_resident, fetch_resident, fetch_resident_many, resident_status,
     serve_resident, stop_resident,
 };
+pub use stats::{LocalStats, StatsSnapshot};
 
 /// Pages one local process may fetch at the same time.
 pub const LOCAL_IN_FLIGHT: usize = 256;
@@ -171,6 +174,39 @@ pub fn listen_secret(addr: SocketAddr, token: Option<&str>) -> Result<Option<Str
     Ok(token)
 }
 
+/// Validates additional `Host` header values allowed for Streamable HTTP MCP.
+///
+/// Entries may be comma-separated hostnames or `host:port` authorities (without
+/// scheme, path, whitespace, or wildcards). Loopback hosts remain allowed by
+/// default.
+pub fn parse_allowed_hosts(entries: &[String]) -> Result<Vec<String>, String> {
+    let mut hosts = Vec::new();
+    for raw in entries {
+        for part in raw.split(',') {
+            let host = part.trim();
+            if host.is_empty() {
+                continue;
+            }
+            if host.contains("://")
+                || host.contains('/')
+                || host.contains('*')
+                || host.chars().any(char::is_whitespace)
+            {
+                return Err(format!(
+                    "invalid allowed host `{host}`: pass a hostname or host:port without a scheme, path, or wildcard"
+                ));
+            }
+            if !hosts
+                .iter()
+                .any(|existing: &String| existing.eq_ignore_ascii_case(host))
+            {
+                hosts.push(host.to_owned());
+            }
+        }
+    }
+    Ok(hosts)
+}
+
 /// Compare two tokens without returning early on the first differing byte.
 pub fn tokens_match(expected: &str, provided: &str) -> bool {
     let expected = expected.as_bytes();
@@ -193,11 +229,20 @@ pub fn tokens_match(expected: &str, provided: &str) -> bool {
 pub struct LocalEngine {
     driver: &'static str,
     jobs: polling::PollingJobs,
+    stats: Arc<LocalStats>,
 }
 
 impl LocalEngine {
     pub fn driver(&self) -> &'static str {
         self.driver
+    }
+
+    pub fn stats(&self) -> &LocalStats {
+        &self.stats
+    }
+
+    pub fn stats_snapshot(&self) -> StatsSnapshot {
+        self.stats.snapshot(self.driver, browser_status())
     }
 }
 
@@ -209,15 +254,23 @@ pub async fn bootstrap() -> std::io::Result<LocalEngine> {
     Ok(LocalEngine {
         driver,
         jobs: polling::start_jobs(),
+        stats: Arc::new(LocalStats::new()),
     })
 }
 
 /// Fetches one page on the compio runtime.
 pub async fn fetch_page(engine: &LocalEngine, query: PageQuery) -> LocalPage {
-    if let Err(error) = require_http_url(&query.url) {
-        return LocalPage::failed(&query.url, "invalid_url", "validation", error);
-    }
-    engine.jobs.one(query).await
+    let mode = query.fetch_mode;
+    let guard = engine.stats.start_fetch();
+    let page = if let Err(error) = require_http_url(&query.url) {
+        LocalPage::failed(&query.url, "invalid_url", "validation", error)
+    } else {
+        engine.jobs.one(query).await
+    };
+    let duration_ms = guard.elapsed_ms();
+    engine.stats.record_fetch(mode, &page, duration_ms);
+    log_fetch(mode, &page, duration_ms);
+    page
 }
 
 /// Fetches many pages at once. The result order matches the input order.
@@ -236,7 +289,42 @@ pub async fn fetch_pages(engine: &LocalEngine, queries: Vec<PageQuery>) -> Vec<L
             error,
         )];
     }
-    engine.jobs.many(queries).await
+    let modes: Vec<LocalFetchMode> = queries.iter().map(|query| query.fetch_mode).collect();
+    let guard = engine.stats.start_fetch();
+    let pages = engine.jobs.many(queries).await;
+    let duration_ms = guard.elapsed_ms();
+    for (mode, page) in modes.into_iter().zip(&pages) {
+        engine.stats.record_fetch(mode, page, duration_ms);
+        log_fetch(mode, page, duration_ms);
+    }
+    pages
+}
+
+fn log_fetch(mode: LocalFetchMode, page: &LocalPage, duration_ms: u64) {
+    let mode_label = match mode {
+        LocalFetchMode::Http => "http",
+        LocalFetchMode::Browser => "browser",
+    };
+    if page.success {
+        tracing::info!(
+            mode = mode_label,
+            url = %page.url,
+            status_code = page.status_code.unwrap_or(0),
+            markdown_bytes = page.markdown.len(),
+            duration_ms,
+            "page fetched"
+        );
+    } else {
+        tracing::warn!(
+            mode = mode_label,
+            url = %page.url,
+            failure_code = page.failure_code.as_deref().unwrap_or("fetch_failed"),
+            failure_stage = page.failure_stage.as_deref().unwrap_or("unknown"),
+            message = %page.message,
+            duration_ms,
+            "page fetch failed"
+        );
+    }
 }
 
 /// Runs `fetch_page` for an MCP handler.

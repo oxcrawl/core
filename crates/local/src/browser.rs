@@ -12,7 +12,7 @@ use std::time::Duration;
 use tokio_tungstenite::tungstenite::Message;
 use url::Url;
 
-use crate::polling::http_get;
+use crate::polling::{http_get, http_put};
 use crate::{LocalPage, PageQuery};
 
 const INSTALL: &str = "Browser rendering needs Google Chrome, Microsoft Edge, or Chromium installed on this computer. Install one of them, then retry fetch_mode=browser.";
@@ -334,7 +334,7 @@ async fn render_html(
         oxcrawl_async::time::sleep(Duration::from_millis(50)).await;
     }
     let encoded = urlencoding_query(&query.url);
-    let created = http_get(&format!("http://127.0.0.1:{port}/json/new?{encoded}")).await?;
+    let created = http_put(&format!("http://127.0.0.1:{port}/json/new?{encoded}")).await?;
     let socket = websocket_path(&created)?;
     let html = cdp_html(port, &socket, &query.url, budget).await?;
     drop(launched);
@@ -390,10 +390,25 @@ async fn cdp_html(
         read_html(duplex, port, &path, &page_url).await
     });
     oxcrawl_async::pin!(pump, talk);
-    let html = oxcrawl_async::select! {
-        result = &mut talk => result,
-        result = &mut pump => result.map(|_| String::new()).map_err(|error| error.to_string()),
-    }?;
+    let html = oxcrawl_async::timeout(budget, async {
+        oxcrawl_async::select! {
+            result = &mut talk => result,
+            pump_result = &mut pump => {
+                // `read_html` drops `duplex` right before returning `Ok(html)`,
+                // which can let `pump` return `Ok(())` first. Wait for `talk`
+                // so a completed document is not mistaken for an early close.
+                match talk.await {
+                    Ok(html) => Ok(html),
+                    Err(talk_error) => match pump_result {
+                        Err(pump_error) => Err(pump_error.to_string()),
+                        Ok(()) => Err(talk_error),
+                    },
+                }
+            }
+        }
+    })
+    .await
+    .map_err(|_| "browser page timed out".to_owned())??;
     if html.is_empty() {
         return Err("browser closed before the page was read".into());
     }

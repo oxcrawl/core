@@ -11,8 +11,8 @@ use oxcrawl_local::crawl_collect;
 use oxcrawl_local::{
     CrawlQuery, LocalFetchMode, LocalMcp, LocalPage, LocalPolicy, Overrides, PageQuery, bootstrap,
     browser_requirement, browser_status, crawl_limits, driver_label, fetch_page, listen_secret,
-    page_timeout_ms, parse_crawl_fetch_mode, parse_fetch_mode, serve_mcp_http, serve_stdio,
-    visible_text,
+    page_timeout_ms, parse_allowed_hosts, parse_crawl_fetch_mode, parse_fetch_mode, serve_mcp_http,
+    serve_stdio, visible_text,
 };
 #[cfg(unix)]
 use oxcrawl_local::{
@@ -34,6 +34,11 @@ struct Cli {
     /// Falls back to OXCRAWL_LOCAL_TOKEN when omitted.
     #[arg(long)]
     token: Option<String>,
+    /// Additional Host header values allowed for Streamable HTTP MCP (for LAN or
+    /// Ingress hostnames). Repeat or separate with commas. Falls back to
+    /// OXCRAWL_LOCAL_ALLOWED_HOSTS when omitted. Loopback hosts stay allowed.
+    #[arg(long = "allow-host")]
+    allow_hosts: Vec<String>,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -170,14 +175,28 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
             .ok()
             .filter(|value| !value.is_empty())
     });
+    let raw_allowed_hosts = if !cli.allow_hosts.is_empty() {
+        cli.allow_hosts.clone()
+    } else if let Ok(value) = std::env::var("OXCRAWL_LOCAL_ALLOWED_HOSTS") {
+        vec![value]
+    } else {
+        Vec::new()
+    };
+    let allowed_hosts = parse_allowed_hosts(&raw_allowed_hosts)?;
     if let (None, Some(addr)) = (&cli.command, cli.listen) {
         listen_secret(addr, token.as_deref())?;
     }
+    let default_log = if cli.listen.is_some() {
+        "oxcrawl_local=info,warn"
+    } else {
+        "warn"
+    };
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_ansi(false)
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into()),
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| default_log.into()),
         )
         .init();
 
@@ -282,7 +301,7 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
                         let _ = shutdown_tx.send(true);
                     }
                 });
-                let _bound = serve_mcp_http(addr, token, server, shutdown_rx)
+                let _bound = serve_mcp_http(addr, token, allowed_hosts, server, shutdown_rx)
                     .await
                     .map_err(|error| error.to_string())?;
                 signal.abort();

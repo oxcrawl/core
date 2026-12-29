@@ -1,3 +1,12 @@
 MCP is served at http://{{ include "oxcrawl-local.fullname" . }}:{{ .Values.service.port }}/mcp
+Health check: /healthz (unauthenticated). Runtime stats: /stats (JSON) and /metrics (Prometheus), using the same shared secret.
 Send the shared secret as Authorization: Bearer or x-oxcrawl-local-token.
-The secret is not an account. Runtime files stay on the /var/lib/oxcrawl volume. This chart does not install object storage, TiKV, or a user system.
+{{- if not .Values.allowedHosts }}
+When exposing MCP over a LAN hostname or Ingress, set allowedHosts so Host validation accepts that hostname.
+{{- end }}
+{{- if or .Values.persistence.enabled .Values.persistence.existingClaim }}
+Runtime files at /var/lib/oxcrawl are stored on PersistentVolumeClaim {{ include "oxcrawl-local.pvcName" . }}.
+{{- else }}
+Runtime files at /var/lib/oxcrawl use an ephemeral emptyDir volume and reset when the Pod is replaced. Enable persistence.enabled or set persistence.existingClaim to keep them across restarts.
+{{- end }}
+The secret is not an account. This chart does not install object storage, TiKV, or a user system.

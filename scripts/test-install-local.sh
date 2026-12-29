@@ -227,7 +227,8 @@ grep -q 'oxcrawl-local.exe' "$root/scripts/package-oxcrawl-local.sh"
 grep -q 'aarch64-pc-windows-msvc' "$root/scripts/package-oxcrawl-local.sh"
 grep -q 'windows-11-arm' "$root/.github/workflows/release-oxcrawl-local.yml"
 grep -q 'ghcr.io/oxcrawl/oxcrawl-local' "$root/.github/workflows/release-oxcrawl-local.yml"
-grep -q 'core-linux-x64' "$root/.github/workflows/release-oxcrawl-local.yml"
+grep -q 'runs-on: ubuntu-26.04' "$root/.github/workflows/release-oxcrawl-local.yml"
+grep -q 'docker pull --platform linux/amd64' "$root/.github/workflows/release-oxcrawl-local.yml"
 grep -q 'package-oxcrawl-local.sh' "$root/.github/workflows/release-oxcrawl-local.yml"
 
 if ! command -v pwsh >/dev/null 2>&1; then

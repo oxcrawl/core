@@ -15,6 +15,15 @@ token: ""
 existingSecret: ""
 secretKey: token
 
+# Additional Host header values allowed by Streamable HTTP MCP (for LAN or
+# Ingress hostnames). Loopback hosts (localhost, 127.0.0.1, ::1) stay allowed.
+allowedHosts: []
+
+# Deployment rollout strategy. When left empty and persistence is enabled with
+# replicaCount: 1, the chart defaults to Recreate so two Pods do not mount an
+# exclusive ReadWriteOnce volume at the same time.
+strategy: {}
+
 # One Chromium process. The shm volume is memory and counts toward the limit.
 resources:
   requests:
@@ -25,3 +34,15 @@ resources:
 
 shm:
   sizeLimit: 1Gi
+
+# Runtime data at /var/lib/oxcrawl. The default volume is an ephemeral emptyDir
+# and resets when the Pod is replaced. Enable persistence to provision a PVC, or
+# set existingClaim to mount an existing PersistentVolumeClaim.
+persistence:
+  enabled: false
+  existingClaim: ""
+  storageClassName: ""
+  accessModes:
+    - ReadWriteOnce
+  size: 5Gi
+  annotations: {}

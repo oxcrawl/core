@@ -4,31 +4,60 @@ set -eu
 test "$ID:$VERSION_ID" = ubuntu:26.04
 export DEBIAN_FRONTEND=noninteractive
 
-# xtradeb publishes native Chromium packages built for Ubuntu Resolute.
-version=156.0.8078.129-1xtradeb1.2604.1
-archive=https://ppa.launchpadcontent.net/xtradeb/apps/ubuntu/pool/main/c/chromium
+# Official Chrome for Testing builds are permanently retained by version in GCS
+# for both linux64 (amd64) and linux-arm64 (arm64).
+version=161.0.8219.4
+archive="https://storage.googleapis.com/chrome-for-testing-public/${version}"
 arch=$(dpkg --print-architecture)
 case "$arch" in
     amd64)
-        chromium_hash=39454b83c269bca832e0b744375ca6025203d052afc2f4d7c579ada625bbaff9
-        common_hash=8f98aced490e367fe5bd6e58cdaef7d81547354f60f047ba8994a4cc8f6b366b
+        platform=linux64
+        bundle=chrome-linux64
+        sha256=bab3d35844e4db61a3393fef2347fb6c8f41d2e8a5eaafb2aa87e4696684d859
         ;;
     arm64)
-        chromium_hash=f25e9f857f528be6447f617b9a136150d754e193c28cdd0f9b30590bb0c9a292
-        common_hash=060231804cccd8e1f43128562bbe088b93706ac4264399c2fb113aefad882246
+        platform=linux-arm64
+        bundle=chrome-linux-arm64
+        sha256=bf01cb7c4e50570e919d53017cd5f546c65879fe7c68ff84698ef836b2944174
         ;;
     *) printf 'Unsupported Chromium architecture %s\n' "$arch" >&2; exit 1 ;;
 esac
 
+apt-get install -y --no-install-recommends \
+    libasound2t64 \
+    libatk-bridge2.0-0t64 \
+    libatk1.0-0t64 \
+    libatspi2.0-0t64 \
+    libcairo2 \
+    libcups2t64 \
+    libdbus-1-3 \
+    libdrm2 \
+    libexpat1 \
+    libfontconfig1 \
+    libgbm1 \
+    libglib2.0-0t64 \
+    libnspr4 \
+    libnss3 \
+    libpango-1.0-0 \
+    libx11-6 \
+    libxcb1 \
+    libxcomposite1 \
+    libxdamage1 \
+    libxext6 \
+    libxfixes3 \
+    libxkbcommon0 \
+    libxrandr2 \
+    unzip
+
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 cd "$work"
-chromium="chromium_${version}_${arch}.deb"
-common="chromium-common_${version}_${arch}.deb"
-# Launchpad can reset HTTP/2 streams during large package downloads.
-curl --http1.1 -fsSL --retry 3 "$archive/$chromium" -o "$chromium"
-curl --http1.1 -fsSL --retry 3 "$archive/$common" -o "$common"
-printf '%s  %s\n' "$chromium_hash" "$chromium" "$common_hash" "$common" | sha256sum -c -
-apt-get install -y --no-install-recommends "./$chromium" "./$common"
-printf '%s\n' '#!/bin/sh' 'exec /usr/bin/chromium --no-sandbox "$@"' > /usr/local/bin/chromium
+zipfile="${bundle}.zip"
+curl -fsSL --retry 3 "${archive}/${platform}/${zipfile}" -o "$zipfile"
+printf '%s  %s\n' "$sha256" "$zipfile" | sha256sum -c -
+rm -rf /opt/chromium
+mkdir -p /opt/chromium
+unzip -q "$zipfile" -d /opt/chromium
+chmod 0755 "/opt/chromium/${bundle}/chrome"
+printf '%s\n' '#!/bin/sh' "exec /opt/chromium/${bundle}/chrome --no-sandbox \"\$@\"" > /usr/local/bin/chromium
 chmod 0755 /usr/local/bin/chromium
