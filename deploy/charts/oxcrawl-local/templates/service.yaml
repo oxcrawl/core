@@ -12,3 +12,8 @@ spec:
     - name: mcp
       port: {{ .Values.service.port }}
       targetPort: mcp
+    {{- if .Values.metrics.enabled }}
+    - name: metrics
+      port: {{ .Values.metrics.port }}
+      targetPort: metrics
+    {{- end }}

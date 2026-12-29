@@ -12,6 +12,7 @@ mod browser;
 mod crawl;
 mod driver;
 mod http;
+mod logging;
 mod mcp;
 mod policy;
 mod polling;
@@ -31,18 +32,20 @@ pub use crawl::{
     parse_crawl_fetch_mode, trim_crawl_markdown,
 };
 pub use driver::label as driver_label;
-pub use http::serve_mcp_http;
+pub use http::{serve_mcp_http, serve_metrics_http};
+pub use logging::{LogFormat, init_logging, parse_log_format, resolve_log_format};
 pub use mcp::{LocalMcp, serve_stdio};
 pub use policy::{LocalPolicy, Overrides};
 pub use polling::visible_text;
 #[cfg(unix)]
 pub use resident::{
-    ResidentStatus, crawl_resident, fetch_resident, fetch_resident_many, resident_status,
-    serve_resident, stop_resident,
+    ResidentStatus, crawl_resident, fetch_resident, fetch_resident_many, resident_stats,
+    resident_status, serve_resident, stop_resident,
 };
 pub use stats::{
-    LocalStats, PERSIST_FLUSH_INTERVAL, PersistedCounters, STATS_FILE_NAME, StatsSnapshot,
-    resolve_data_dir,
+    FETCH_DURATION_BUCKETS_MS, HistogramSnapshot, HttpRoute, LocalStats, MAX_HTTP_CONNECTIONS,
+    McpTool, PERSIST_FLUSH_INTERVAL, PersistedCounters, PersistedHistogram, STATS_FILE_NAME,
+    StatsSnapshot, read_persisted_counters, resolve_data_dir,
 };
 
 /// Pages one local process may fetch at the same time.
@@ -310,12 +313,15 @@ pub async fn fetch_pages(engine: &LocalEngine, queries: Vec<PageQuery>) -> Vec<L
         )];
     }
     let modes: Vec<LocalFetchMode> = queries.iter().map(|query| query.fetch_mode).collect();
-    let guard = engine.stats.start_fetch();
-    let pages = engine.jobs.many(queries).await;
-    let duration_ms = guard.elapsed_ms();
-    for (mode, page) in modes.into_iter().zip(&pages) {
-        engine.stats.record_fetch(mode, page, duration_ms);
-        log_fetch(mode, page, duration_ms);
+    let results = engine
+        .jobs
+        .many(queries, Some(Arc::clone(&engine.stats)))
+        .await;
+    let mut pages = Vec::with_capacity(results.len());
+    for (mode, (page, duration_ms)) in modes.into_iter().zip(results) {
+        engine.stats.record_fetch(mode, &page, duration_ms);
+        log_fetch(mode, &page, duration_ms);
+        pages.push(page);
     }
     pages
 }

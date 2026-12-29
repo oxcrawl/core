@@ -6,7 +6,7 @@
 
 use std::io::{ErrorKind, prelude::*};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use compio::io::{AsyncRead, AsyncWriteExt};
 use oxcrawl_core::MAX_BODY_BYTES;
@@ -142,7 +142,10 @@ pub(crate) async fn fetch_text(
     Ok(String::from_utf8_lossy(&response.body).into_owned())
 }
 
-pub(crate) async fn fetch_many(queries: &[PageQuery]) -> Vec<LocalPage> {
+pub(crate) async fn fetch_many(
+    queries: &[PageQuery],
+    stats: Option<Arc<crate::LocalStats>>,
+) -> Vec<(LocalPage, u64)> {
     if queries.is_empty() {
         return Vec::new();
     }
@@ -152,6 +155,7 @@ pub(crate) async fn fetch_many(queries: &[PageQuery]) -> Vec<LocalPage> {
     let mut handles = Vec::with_capacity(workers);
     for _ in 0..workers {
         let queue = Arc::clone(&queue);
+        let stats = stats.clone();
         handles.push(compio::runtime::spawn(async move {
             let mut done = Vec::new();
             loop {
@@ -159,7 +163,11 @@ pub(crate) async fn fetch_many(queries: &[PageQuery]) -> Vec<LocalPage> {
                 let Some((index, query)) = next else {
                     break;
                 };
-                done.push((index, fetch_one(&query).await));
+                let started = Instant::now();
+                let _guard = stats.as_deref().map(crate::LocalStats::start_fetch);
+                let page = fetch_one(&query).await;
+                let duration_ms = started.elapsed().as_millis() as u64;
+                done.push((index, (page, duration_ms)));
             }
             done
         }));
@@ -167,15 +175,20 @@ pub(crate) async fn fetch_many(queries: &[PageQuery]) -> Vec<LocalPage> {
     let mut slots = vec![None; queries.len()];
     for handle in handles {
         if let Ok(done) = handle.await {
-            for (index, page) in done {
-                slots[index] = Some(page);
+            for (index, item) in done {
+                slots[index] = Some(item);
             }
         }
     }
     slots
         .into_iter()
-        .map(|page| {
-            page.unwrap_or_else(|| LocalPage::failed("", "fetch_failed", "acquisition", "no page"))
+        .map(|item| {
+            item.unwrap_or_else(|| {
+                (
+                    LocalPage::failed("", "fetch_failed", "acquisition", "no page"),
+                    0,
+                )
+            })
         })
         .collect()
 }
@@ -187,7 +200,8 @@ enum Job {
     },
     Many {
         queries: Vec<PageQuery>,
-        reply: tokio::sync::oneshot::Sender<Vec<LocalPage>>,
+        stats: Option<Arc<crate::LocalStats>>,
+        reply: tokio::sync::oneshot::Sender<Vec<(LocalPage, u64)>>,
     },
     Crawl {
         query: crate::crawl::CrawlQuery,
@@ -214,9 +228,13 @@ pub(crate) fn start_jobs() -> PollingJobs {
                     })
                     .detach();
                 }
-                Job::Many { queries, reply } => {
+                Job::Many {
+                    queries,
+                    stats,
+                    reply,
+                } => {
                     compio::runtime::spawn(async move {
-                        let _ = reply.send(fetch_many(&queries).await);
+                        let _ = reply.send(fetch_many(&queries, stats).await);
                     })
                     .detach();
                 }
@@ -258,7 +276,11 @@ impl PollingJobs {
         })
     }
 
-    pub(crate) async fn many(&self, queries: Vec<PageQuery>) -> Vec<LocalPage> {
+    pub(crate) async fn many(
+        &self,
+        queries: Vec<PageQuery>,
+        stats: Option<Arc<crate::LocalStats>>,
+    ) -> Vec<(LocalPage, u64)> {
         let label = queries
             .first()
             .map(|query| query.url.clone())
@@ -268,24 +290,31 @@ impl PollingJobs {
             .tx
             .send(Job::Many {
                 queries,
+                stats,
                 reply: reply_tx,
             })
             .await
             .is_err()
         {
-            return vec![LocalPage::failed(
-                &label,
-                "fetch_failed",
-                "acquisition",
-                "polling fetch stopped",
+            return vec![(
+                LocalPage::failed(
+                    &label,
+                    "fetch_failed",
+                    "acquisition",
+                    "polling fetch stopped",
+                ),
+                0,
             )];
         }
         reply_rx.await.unwrap_or_else(|_| {
-            vec![LocalPage::failed(
-                &label,
-                "fetch_failed",
-                "acquisition",
-                "polling fetch stopped",
+            vec![(
+                LocalPage::failed(
+                    &label,
+                    "fetch_failed",
+                    "acquisition",
+                    "polling fetch stopped",
+                ),
+                0,
             )]
         })
     }
@@ -969,29 +998,32 @@ mod tests {
         std::thread::spawn(move || serve_html(port_tx, true));
         let port = port_rx.recv().unwrap();
         let started = Instant::now();
-        let pages = runtime().block_on(fetch_many(&[
-            PageQuery {
-                url: format!("http://127.0.0.1:{port}/one"),
-                page_timeout_ms: 5_000,
-                ..PageQuery::plain()
-            },
-            PageQuery {
-                url: format!("http://127.0.0.1:{port}/two"),
-                page_timeout_ms: 5_000,
-                ..PageQuery::plain()
-            },
-        ]));
+        let pages = runtime().block_on(fetch_many(
+            &[
+                PageQuery {
+                    url: format!("http://127.0.0.1:{port}/one"),
+                    page_timeout_ms: 5_000,
+                    ..PageQuery::plain()
+                },
+                PageQuery {
+                    url: format!("http://127.0.0.1:{port}/two"),
+                    page_timeout_ms: 5_000,
+                    ..PageQuery::plain()
+                },
+            ],
+            None,
+        ));
         assert!(
             started.elapsed() < Duration::from_secs(3),
             "elapsed {:?}",
             started.elapsed()
         );
         assert_eq!(pages.len(), 2);
-        assert!(pages.iter().all(|page| page.success), "{pages:?}");
+        assert!(pages.iter().all(|(page, _)| page.success), "{pages:?}");
         assert!(
             pages
                 .iter()
-                .all(|page| page.markdown.contains("Integration"))
+                .all(|(page, _)| page.markdown.contains("Integration"))
         );
     }
 

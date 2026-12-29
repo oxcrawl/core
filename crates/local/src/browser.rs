@@ -7,6 +7,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use tokio_tungstenite::tungstenite::Message;
@@ -24,11 +25,19 @@ pub struct InstalledBrowser {
 }
 
 /// First usable browser in the order Chrome, Edge, Chromium.
+///
+/// The result is cached for the lifetime of the process so periodic `/healthz`
+/// and `/readyz` probes do not repeatedly scan `$PATH`.
 pub fn find_browser() -> Option<InstalledBrowser> {
-    choose(&installed_candidates()).map(|browser| InstalledBrowser {
-        name: browser.name,
-        path: browser.path.clone(),
-    })
+    static DETECTED: OnceLock<Option<InstalledBrowser>> = OnceLock::new();
+    DETECTED
+        .get_or_init(|| {
+            choose(&installed_candidates()).map(|browser| InstalledBrowser {
+                name: browser.name,
+                path: browser.path.clone(),
+            })
+        })
+        .clone()
 }
 
 pub fn status_line() -> String {

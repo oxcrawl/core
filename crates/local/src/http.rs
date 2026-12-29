@@ -4,16 +4,17 @@
 
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
+use axum::Router;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder;
 use hyper_util::service::TowerToHyperService;
 
-use crate::LocalMcp;
-use crate::app::mcp_router;
+use crate::app::{mcp_router, metrics_router};
+use crate::{LocalEngine, LocalMcp, MAX_HTTP_CONNECTIONS};
 
-const CONNECTIONS: usize = 64;
+const CONNECTIONS: usize = MAX_HTTP_CONNECTIONS;
 
-/// Serves `/mcp` until `shutdown` is set.
+/// Serves `/mcp`, `/stats`, `/metrics`, `/healthz`, and `/readyz` until `shutdown` is set.
 pub async fn serve_mcp_http(
     addr: SocketAddr,
     token: Option<String>,
@@ -21,21 +22,57 @@ pub async fn serve_mcp_http(
     server: LocalMcp,
     shutdown: oxcrawl_async::sync::watch::Receiver<bool>,
 ) -> std::io::Result<SocketAddr> {
-    serve_polling(addr, token, allowed_hosts, server, shutdown).await
+    let engine = server.engine().clone();
+    let app = mcp_router(server, token, allowed_hosts, shutdown.clone());
+    serve_router(addr, app, engine, shutdown, true, true, "/mcp").await
 }
 
-async fn serve_polling(
+/// Serves read-only `/metrics`, `/healthz`, and `/readyz` without authentication
+/// on a dedicated internal listener until `shutdown` is set.
+pub async fn serve_metrics_http(
     addr: SocketAddr,
-    token: Option<String>,
-    allowed_hosts: Vec<String>,
-    server: LocalMcp,
+    engine: LocalEngine,
+    shutdown: oxcrawl_async::sync::watch::Receiver<bool>,
+) -> std::io::Result<SocketAddr> {
+    let app = metrics_router(engine.clone(), shutdown.clone());
+    serve_router(addr, app, engine, shutdown, false, false, "/metrics").await
+}
+
+struct ActiveConnGuard {
+    engine: LocalEngine,
+    tracked: bool,
+}
+
+impl ActiveConnGuard {
+    fn new(engine: LocalEngine, tracked: bool) -> Self {
+        if tracked {
+            engine.stats().inc_http_connections();
+        }
+        Self { engine, tracked }
+    }
+}
+
+impl Drop for ActiveConnGuard {
+    fn drop(&mut self) {
+        if self.tracked {
+            self.engine.stats().dec_http_connections();
+        }
+    }
+}
+
+async fn serve_router(
+    addr: SocketAddr,
+    app: Router,
+    engine: LocalEngine,
     mut shutdown: oxcrawl_async::sync::watch::Receiver<bool>,
+    track_connections: bool,
+    flush_on_shutdown: bool,
+    banner_path: &str,
 ) -> std::io::Result<SocketAddr> {
     let listener = compio::net::TcpListener::bind(addr).await?;
     let bound = listener.local_addr()?;
-    eprintln!("oxcrawl-local listening on http://{bound}/mcp");
-    let engine = server.engine().clone();
-    let app = mcp_router(server, token, allowed_hosts);
+    eprintln!("oxcrawl-local listening on http://{bound}{banner_path}");
+    tracing::info!(addr = %bound, endpoint = banner_path, "http listener ready");
     oxcrawl_async::island::initialize();
     let mut builder = Builder::new(TokioExecutor::new());
     builder
@@ -64,9 +101,11 @@ async fn serve_polling(
         let builder = Arc::clone(&builder);
         let service = TowerToHyperService::new(app.clone());
         let mut signal = shutdown.clone();
+        let conn_guard = ActiveConnGuard::new(engine.clone(), track_connections);
         // The compio socket is not Send. This task stays on the runtime thread.
         compio::runtime::spawn(async move {
             let _permit = permit;
+            let _conn_guard = conn_guard;
             let pump = crate::bridge::pump_tcp(stream, pump_io);
             let talk = oxcrawl_async::hyper_exec::serve_on_island(async move {
                 let connection =
@@ -109,7 +148,7 @@ async fn serve_polling(
         permits.acquire_many(CONNECTIONS as u32),
     )
     .await;
-    if let Err(error) = engine.flush_stats().await {
+    if flush_on_shutdown && let Err(error) = engine.flush_stats().await {
         tracing::warn!(%error, "failed to flush runtime stats on shutdown");
     }
     Ok(bound)
@@ -422,5 +461,45 @@ mod tests {
         server2.join().unwrap();
         origin_handle.join().unwrap();
         let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn dedicated_metrics_listener_serves_unauthenticated_metrics_and_hides_mcp() {
+        let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr: SocketAddr = probe.local_addr().unwrap();
+        drop(probe);
+
+        let (shutdown_tx, shutdown_rx) = oxcrawl_async::sync::watch::channel(false);
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let runtime = compio::runtime::Runtime::new().unwrap();
+            runtime.block_on(async move {
+                let engine = bootstrap().await.unwrap();
+                let _ = ready_tx.send(());
+                let _ = serve_metrics_http(addr, engine, shutdown_rx).await;
+            });
+        });
+        ready_rx.recv().unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while TcpStream::connect(addr).is_err() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "metrics server did not bind"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let (code, body) = http_get(addr, "/metrics", None);
+        assert_eq!(code, 200);
+        assert!(body.contains("oxcrawl_local_build_info{"));
+        let (code, ready_body) = http_get(addr, "/readyz", None);
+        assert_eq!(code, 200);
+        assert!(ready_body.contains("\"status\":\"ready\""));
+        assert_eq!(http_get(addr, "/stats", None).0, 404);
+        assert_eq!(http_get(addr, "/mcp", None).0, 404);
+
+        let _ = shutdown_tx.send(true);
+        thread.join().unwrap();
     }
 }

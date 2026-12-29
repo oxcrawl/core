@@ -11,13 +11,14 @@ use oxcrawl_local::crawl_collect;
 use oxcrawl_local::{
     CrawlQuery, LocalFetchMode, LocalMcp, LocalPage, LocalPolicy, Overrides, PageQuery, bootstrap,
     bootstrap_with_data_dir, browser_requirement, browser_status, crawl_limits, driver_label,
-    fetch_page, listen_secret, page_timeout_ms, parse_allowed_hosts, parse_crawl_fetch_mode,
-    parse_fetch_mode, resolve_data_dir, serve_mcp_http, serve_stdio, visible_text,
+    fetch_page, init_logging, listen_secret, page_timeout_ms, parse_allowed_hosts,
+    parse_crawl_fetch_mode, parse_fetch_mode, read_persisted_counters, resolve_data_dir,
+    resolve_log_format, serve_mcp_http, serve_metrics_http, serve_stdio, visible_text,
 };
 #[cfg(unix)]
 use oxcrawl_local::{
-    crawl_resident, fetch_resident, fetch_resident_many, resident_status, serve_resident,
-    stop_resident,
+    crawl_resident, fetch_resident, fetch_resident_many, resident_stats, resident_status,
+    serve_resident, stop_resident,
 };
 
 #[derive(Parser)]
@@ -43,6 +44,15 @@ struct Cli {
     /// Falls back to OXCRAWL_LOCAL_DATA_DIR or the platform state directory.
     #[arg(long = "data-dir")]
     data_dir: Option<std::path::PathBuf>,
+    /// Optional dedicated read-only address for unauthenticated /metrics, /healthz,
+    /// and /readyz scraping (for internal LAN or Kubernetes Prometheus).
+    /// Falls back to OXCRAWL_LOCAL_METRICS_LISTEN when omitted.
+    #[arg(long = "metrics-listen")]
+    metrics_listen: Option<SocketAddr>,
+    /// Log output format: `text` (default) or `json` (NDJSON).
+    /// Falls back to OXCRAWL_LOCAL_LOG_FORMAT when omitted.
+    #[arg(long = "log-format")]
+    log_format: Option<String>,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -106,8 +116,12 @@ enum Command {
         /// Public http or https URLs. Defaults to a short public list.
         urls: Vec<String>,
     },
-    /// Show whether the local crawler is running.
-    Status,
+    /// Show whether the local crawler is running and print runtime metrics.
+    Status {
+        /// Print status and runtime metrics as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Stop the local crawler.
     Stop,
     /// Holds the local crawler for later fetch commands.
@@ -190,19 +204,29 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
     if let (None, Some(addr)) = (&cli.command, cli.listen) {
         listen_secret(addr, token.as_deref())?;
     }
-    let default_log = if cli.listen.is_some() {
-        "oxcrawl_local=info,warn"
-    } else {
-        "warn"
+    let metrics_listen = match cli.metrics_listen {
+        Some(addr) => Some(addr),
+        None => match std::env::var("OXCRAWL_LOCAL_METRICS_LISTEN") {
+            Ok(value) if !value.trim().is_empty() => Some(
+                value
+                    .trim()
+                    .parse::<SocketAddr>()
+                    .map_err(|error| format!("invalid OXCRAWL_LOCAL_METRICS_LISTEN: {error}"))?,
+            ),
+            _ => None,
+        },
     };
-    tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        .with_ansi(false)
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| default_log.into()),
-        )
-        .init();
+    if metrics_listen.is_some() && cli.listen.is_none() {
+        return Err("--metrics-listen requires --listen".into());
+    }
+    let log_format = resolve_log_format(cli.log_format.as_deref())?;
+    let default_log =
+        if cli.listen.is_some() || matches!(cli.command, Some(Command::Resident { .. })) {
+            "oxcrawl_local=info,warn"
+        } else {
+            "warn"
+        };
+    init_logging(log_format, default_log);
 
     match cli.command {
         Some(Command::Fetch {
@@ -276,7 +300,7 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
             })
         }
         Some(Command::Bench { urls }) => run_bench(urls).await,
-        Some(Command::Status) => Ok(print_status()),
+        Some(Command::Status { json }) => Ok(print_status(json, cli.data_dir.as_deref()).await),
         Some(Command::Stop) => stop_local().await,
         Some(Command::Resident { socket }) => {
             #[cfg(unix)]
@@ -307,10 +331,28 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
                     wait_for_shutdown_signal().await;
                     let _ = shutdown_tx.send(true);
                 });
-                let _bound = serve_mcp_http(addr, token, allowed_hosts, server, shutdown_rx)
-                    .await
-                    .map_err(|error| error.to_string())?;
+                let metrics_task = metrics_listen.map(|metrics_addr| {
+                    let metrics_engine = engine.clone();
+                    let metrics_shutdown = shutdown_rx.clone();
+                    compio::runtime::spawn(async move {
+                        serve_metrics_http(metrics_addr, metrics_engine, metrics_shutdown).await
+                    })
+                });
+                let main_result =
+                    serve_mcp_http(addr, token, allowed_hosts, server, shutdown_rx).await;
                 signal.abort();
+                if let Some(task) = metrics_task {
+                    match task.await {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(error)) => {
+                            tracing::warn!(%error, "metrics listener exited with error");
+                        }
+                        Err(error) => {
+                            tracing::warn!(?error, "metrics listener task failed");
+                        }
+                    }
+                }
+                let _bound = main_result.map_err(|error| error.to_string())?;
                 Ok(ExitCode::SUCCESS)
             } else {
                 let result = serve_stdio(server).await.map_err(|error| error.to_string());
@@ -373,50 +415,147 @@ fn finish_pages(pages: Vec<LocalPage>) -> ExitCode {
     }
 }
 
-fn print_status() -> ExitCode {
-    println!("version: {}", env!("CARGO_PKG_VERSION"));
-    match LocalPolicy::load(Overrides::default()) {
-        Ok(policy) => {
-            println!("user_agent: {}", policy.user_agent);
+async fn print_status(as_json: bool, explicit_data_dir: Option<&std::path::Path>) -> ExitCode {
+    let policy = match LocalPolicy::load(Overrides::default()) {
+        Ok(policy) => policy,
+        Err(error) => {
+            eprintln!("oxcrawl-local: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let browser = browser_status();
+    let data_dir = resolve_data_dir(explicit_data_dir);
+
+    #[cfg(unix)]
+    let (resident_info, live_stats) = match resident_status() {
+        Ok(status) => {
+            let live = if status.running {
+                resident_stats().await.ok().flatten()
+            } else {
+                None
+            };
+            (Some(status), live)
         }
         Err(error) => {
             eprintln!("oxcrawl-local: {error}");
             return ExitCode::FAILURE;
         }
+    };
+    #[cfg(not(unix))]
+    let live_stats: Option<oxcrawl_local::StatsSnapshot> = None;
+
+    let persisted = if live_stats.is_none()
+        && let Some(dir) = data_dir.as_deref()
+    {
+        read_persisted_counters(dir).await
+    } else {
+        None
+    };
+
+    if as_json {
+        #[cfg(unix)]
+        let resident_json = resident_info.as_ref().map(|status| {
+            serde_json::json!({
+                "running": status.running,
+                "pid": status.pid,
+                "socket": status.socket.display().to_string(),
+                "log_file": status.log_file.display().to_string(),
+                "io": status.backend,
+            })
+        });
+        #[cfg(not(unix))]
+        let resident_json = serde_json::json!({
+            "running": false,
+            "available": false,
+            "io": driver_label(),
+        });
+        let report = serde_json::json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "user_agent": policy.user_agent,
+            "browser": browser,
+            "browser_available": browser != "none",
+            "data_dir": data_dir.as_ref().map(|p| p.display().to_string()),
+            "resident": resident_json,
+            "stats": live_stats,
+            "persisted_stats": persisted,
+        });
+        match serde_json::to_string_pretty(&report) {
+            Ok(encoded) => {
+                println!("{encoded}");
+                return ExitCode::SUCCESS;
+            }
+            Err(error) => {
+                eprintln!("oxcrawl-local: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
     }
-    let browser = browser_status();
+
+    println!("version: {}", env!("CARGO_PKG_VERSION"));
+    println!("user_agent: {}", policy.user_agent);
     println!("browser: {browser}");
     if browser == "none" {
         println!("{}", browser_requirement());
     }
+    if let Some(dir) = &data_dir {
+        println!("data_dir: {}", dir.display());
+    }
     #[cfg(unix)]
-    {
-        match resident_status() {
-            Ok(status) => {
-                println!("socket: {}", status.socket.display());
-                if status.running {
-                    println!("resident: running");
-                    if let Some(pid) = status.pid {
-                        println!("pid: {pid}");
-                    }
-                } else {
-                    println!("resident: stopped");
-                }
-                println!("io: {}", status.backend);
-                ExitCode::SUCCESS
+    if let Some(status) = resident_info {
+        println!("socket: {}", status.socket.display());
+        println!("log_file: {}", status.log_file.display());
+        if status.running {
+            println!("resident: running");
+            if let Some(pid) = status.pid {
+                println!("pid: {pid}");
             }
-            Err(error) => {
-                eprintln!("oxcrawl-local: {error}");
-                ExitCode::FAILURE
-            }
+        } else {
+            println!("resident: stopped");
         }
+        println!("io: {}", status.backend);
     }
     #[cfg(not(unix))]
     {
         println!("resident: unavailable");
         println!("io: {}", driver_label());
-        ExitCode::SUCCESS
     }
+    if let Some(stats) = live_stats {
+        println!("uptime_secs: {}", stats.uptime_secs);
+        println!("in_flight_fetches: {}", stats.in_flight_fetches);
+        println!(
+            "fetches: total={} (http={} browser={} success={} error={})",
+            stats.fetch_total,
+            stats.fetch_http_total,
+            stats.fetch_browser_total,
+            stats.fetch_success_total,
+            stats.fetch_error_total
+        );
+        println!(
+            "fetch_latency_ms: avg={} http_p50={} http_p95={} browser_p95={}",
+            stats.fetch_avg_duration_ms,
+            stats.fetch_http_latency.p50_ms,
+            stats.fetch_http_latency.p95_ms,
+            stats.fetch_browser_latency.p95_ms
+        );
+        println!(
+            "crawls: total={} active={} pages={}",
+            stats.crawl_total, stats.active_crawls, stats.crawl_pages_total
+        );
+    } else if let Some(counters) = persisted {
+        println!(
+            "persisted_fetches: total={} (http={} browser={} success={} error={})",
+            counters.fetch_total,
+            counters.fetch_http_total,
+            counters.fetch_browser_total,
+            counters.fetch_success_total,
+            counters.fetch_error_total
+        );
+        println!(
+            "persisted_crawls: total={} pages={}",
+            counters.crawl_total, counters.crawl_pages_total
+        );
+    }
+    ExitCode::SUCCESS
 }
 
 async fn stop_local() -> Result<ExitCode, String> {

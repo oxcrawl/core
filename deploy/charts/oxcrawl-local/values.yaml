@@ -48,3 +48,26 @@ persistence:
     - ReadWriteOnce
   size: 5Gi
   annotations: {}
+
+# Logging configuration for container stderr output.
+logging:
+  # `json` (NDJSON) or `text`.
+  format: json
+  # RUST_LOG filter directive.
+  level: "oxcrawl_local=info,warn"
+
+# Additional annotations added to Pod templates (for example, custom scrape metadata).
+podAnnotations: {}
+
+# Optional dedicated unauthenticated internal listener for /metrics, /healthz,
+# and /readyz scraping. When disabled, /metrics remains available on the main
+# MCP port with OXCRAWL_LOCAL_TOKEN authentication.
+metrics:
+  enabled: false
+  port: 9090
+  podAnnotations: true
+  serviceMonitor:
+    enabled: false
+    interval: 15s
+    scrapeTimeout: 10s
+    labels: {}

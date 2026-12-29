@@ -1,6 +1,9 @@
 MCP is served at http://{{ include "oxcrawl-local.fullname" . }}:{{ .Values.service.port }}/mcp
-Health check: /healthz (unauthenticated). Runtime stats: /stats (JSON) and /metrics (Prometheus), using the same shared secret.
+Health/readiness probes: /healthz and /readyz (unauthenticated). Runtime stats: /stats (JSON) and /metrics (Prometheus), using the same shared secret.
 Send the shared secret as Authorization: Bearer or x-oxcrawl-local-token.
+{{- if .Values.metrics.enabled }}
+Internal unauthenticated metrics endpoint is enabled on port {{ .Values.metrics.port }} (/metrics, /healthz, /readyz).
+{{- end }}
 {{- if not .Values.allowedHosts }}
 When exposing MCP over a LAN hostname or Ingress, set allowedHosts so Host validation accepts that hostname.
 {{- end }}

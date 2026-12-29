@@ -20,6 +20,17 @@ spec:
     metadata:
       labels:
         {{- include "oxcrawl-local.selectorLabels" . | nindent 8 }}
+      {{- if or .Values.podAnnotations (and .Values.metrics.enabled .Values.metrics.podAnnotations) }}
+      annotations:
+        {{- if and .Values.metrics.enabled .Values.metrics.podAnnotations }}
+        prometheus.io/scrape: "true"
+        prometheus.io/port: {{ .Values.metrics.port | quote }}
+        prometheus.io/path: "/metrics"
+        {{- end }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- end }}
     spec:
       containers:
         - name: oxcrawl-local
@@ -38,12 +49,24 @@ spec:
                 secretKeyRef:
                   name: {{ include "oxcrawl-local.secretName" . }}
                   key: {{ .Values.secretKey }}
+            - name: OXCRAWL_LOCAL_LOG_FORMAT
+              value: {{ .Values.logging.format | quote }}
+            - name: RUST_LOG
+              value: {{ .Values.logging.level | quote }}
+            {{- if .Values.metrics.enabled }}
+            - name: OXCRAWL_LOCAL_METRICS_LISTEN
+              value: "0.0.0.0:{{ .Values.metrics.port }}"
+            {{- end }}
           ports:
             - name: mcp
               containerPort: {{ .Values.service.port }}
+            {{- if .Values.metrics.enabled }}
+            - name: metrics
+              containerPort: {{ .Values.metrics.port }}
+            {{- end }}
           readinessProbe:
             httpGet:
-              path: /healthz
+              path: /readyz
               port: mcp
             initialDelaySeconds: 2
             periodSeconds: 10

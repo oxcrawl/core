@@ -18,8 +18,8 @@ use std::{
 
 use crate::{
     CrawlFinished, CrawlQuery, LocalEngine, LocalFetchMode, LocalPage, MAX_LOCAL_URLS, PageQuery,
-    bootstrap, fetch_page_bridged, fetch_pages_bridged, page_timeout_ms, parse_crawl_fetch_mode,
-    parse_fetch_mode,
+    StatsSnapshot, bootstrap_with_data_dir, fetch_page_bridged, fetch_pages_bridged,
+    page_timeout_ms, parse_crawl_fetch_mode, parse_fetch_mode, resolve_data_dir,
 };
 
 const CONNECTIONS: usize = 64;
@@ -31,13 +31,16 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 #[derive(serde::Serialize, serde::Deserialize)]
 struct ResidentRequest {
     /// Empty for a fetch. `crawl` follows same-host links on the resident.
+    /// `stats` returns a live [`StatsSnapshot`].
     #[serde(default, skip_serializing_if = "String::is_empty")]
     op: String,
     #[serde(default)]
     url: String,
     #[serde(default)]
     urls: Vec<String>,
+    #[serde(default)]
     fetch_mode: String,
+    #[serde(default)]
     page_timeout_ms: u64,
     #[serde(default = "default_agent")]
     user_agent: String,
@@ -123,8 +126,28 @@ impl ResidentRequest {
         }
     }
 
+    fn stats() -> Self {
+        Self {
+            op: "stats".to_owned(),
+            url: String::new(),
+            urls: Vec::new(),
+            fetch_mode: String::new(),
+            page_timeout_ms: 0,
+            user_agent: default_agent(),
+            max_depth: 0,
+            max_pages: 0,
+            deadline_ms: 0,
+            include_paths: Vec::new(),
+            exclude_paths: Vec::new(),
+        }
+    }
+
     fn is_crawl(&self) -> bool {
         self.op == "crawl"
+    }
+
+    fn is_stats(&self) -> bool {
+        self.op == "stats"
     }
 
     fn into_crawl(self) -> Result<CrawlQuery, String> {
@@ -301,24 +324,41 @@ async fn open_resident() -> Result<compio::net::UnixStream, String> {
     }
 }
 
+/// Queries live runtime statistics from the running resident crawler.
+///
+/// Returns `Ok(None)` when the resident is not currently running.
+pub async fn resident_stats() -> Result<Option<StatsSnapshot>, String> {
+    let socket = socket_path().map_err(|error| error.to_string())?;
+    let Some(stream) = connect_socket(&socket).await? else {
+        return Ok(None);
+    };
+    let payload =
+        serde_json::to_vec(&ResidentRequest::stats()).map_err(|error| error.to_string())?;
+    let snapshot: StatsSnapshot = exchange(stream, payload, REQUEST_TIMEOUT).await?;
+    Ok(Some(snapshot))
+}
+
 /// Running or stopped resident, as seen from another process.
 pub struct ResidentStatus {
     pub socket: PathBuf,
+    pub log_file: PathBuf,
     pub running: bool,
     pub pid: Option<u32>,
     pub backend: String,
     pub browser: String,
 }
 
-/// Reports the resident pid, socket, and the I/O backend it is using.
+/// Reports the resident pid, socket, log file, and the I/O backend it is using.
 pub fn resident_status() -> io::Result<ResidentStatus> {
     let socket = socket_path()?;
+    let log_file = log_file_path(&socket);
     let browser = crate::browser::status_line();
     if let Some(pid) = live_pid(&socket) {
         let backend =
             read_text(&backend_file(&socket)).unwrap_or_else(|| crate::driver_label().to_owned());
         return Ok(ResidentStatus {
             socket,
+            log_file,
             running: true,
             pid: Some(pid),
             backend,
@@ -327,6 +367,7 @@ pub fn resident_status() -> io::Result<ResidentStatus> {
     }
     Ok(ResidentStatus {
         socket,
+        log_file,
         running: false,
         pid: None,
         backend: crate::driver_label().to_owned(),
@@ -361,7 +402,8 @@ pub async fn serve_resident(socket: Option<PathBuf>) -> io::Result<()> {
         None => socket_path()?,
     };
     prepare_socket(&socket)?;
-    let engine = bootstrap().await?;
+    let data_dir = resolve_data_dir(None);
+    let engine = bootstrap_with_data_dir(data_dir).await?;
     let _cleanup = Removed {
         paths: vec![socket.clone(), pid_file(&socket), backend_file(&socket)],
     };
@@ -443,6 +485,9 @@ async fn run_polling(listener: compio::net::UnixListener, engine: LocalEngine) -
             _ = oxcrawl_async::time::sleep(Duration::from_millis(50)) => {}
         }
     }
+    if let Err(error) = engine.flush_stats().await {
+        tracing::warn!(%error, "failed to flush resident stats on shutdown");
+    }
     Ok(())
 }
 
@@ -457,6 +502,9 @@ async fn conversation_polling(
             return write_compio_json(&mut stream, &page).await;
         }
     };
+    if request.is_stats() {
+        return write_compio_json(&mut stream, &engine.stats_snapshot()).await;
+    }
     if request.is_crawl() {
         return serve_crawl(stream, engine, request).await;
     }
@@ -504,8 +552,13 @@ async fn serve_crawl(
             .await;
         }
     };
+    let started = Instant::now();
+    let _active = engine.stats().start_crawl();
     let (mut pages, done) = engine.jobs.begin_crawl(query).await;
+    let mut page_count = 0u64;
     while let Some(page) = pages.recv().await {
+        page_count += 1;
+        engine.stats().record_crawl_page();
         write_compio_json(&mut stream, &page).await?;
     }
     let finished = done.await.unwrap_or(CrawlFinished {
@@ -513,6 +566,15 @@ async fn serve_crawl(
         stop_reason: "frontier_empty".to_owned(),
         seed_success: false,
     });
+    engine.stats().record_crawl_finish(&finished.stop_reason);
+    tracing::info!(
+        url = %url,
+        pages = page_count,
+        seed_success = finished.seed_success,
+        stop_reason = %finished.stop_reason,
+        duration_ms = started.elapsed().as_millis() as u64,
+        "resident crawl completed"
+    );
     write_compio_json(&mut stream, &finished).await
 }
 
@@ -806,6 +868,13 @@ fn backend_file(socket: &Path) -> PathBuf {
         .join("resident.backend")
 }
 
+fn log_file_path(socket: &Path) -> PathBuf {
+    socket
+        .parent()
+        .unwrap_or(Path::new("."))
+        .join("resident.log")
+}
+
 fn write_pid(path: &Path) -> io::Result<()> {
     write_text(path, &format!("{}\n", std::process::id()))
 }
@@ -1053,5 +1122,15 @@ mod tests {
         assert_eq!(restored.deadline_ms(), 120_000);
         assert_eq!(restored.include_paths(), ["/docs"]);
         assert_eq!(restored.exclude_paths(), ["/docs/private"]);
+    }
+
+    #[test]
+    fn stats_request_round_trips() {
+        let encoded = serde_json::to_string(&ResidentRequest::stats()).unwrap();
+        assert!(encoded.contains("\"op\":\"stats\""));
+        let decoded: ResidentRequest = serde_json::from_str(&encoded).unwrap();
+        assert!(decoded.is_stats());
+        assert!(!decoded.is_crawl());
+        assert!(!decoded.is_batch());
     }
 }

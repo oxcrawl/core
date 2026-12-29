@@ -1,0 +1,143 @@
+{
+  "uid": "oxcrawl-local-overview",
+  "title": "oxcrawl-local Observability",
+  "tags": ["oxcrawl", "local", "lan"],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "10s",
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Uptime (s)",
+      "gridPos": { "x": 0, "y": 0, "w": 4, "h": 4 },
+      "targets": [{ "expr": "oxcrawl_local_uptime_seconds", "refId": "A" }]
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Browser Available",
+      "gridPos": { "x": 4, "y": 0, "w": 4, "h": 4 },
+      "targets": [{ "expr": "oxcrawl_local_browser_available", "refId": "A" }]
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "In-Flight Fetches",
+      "gridPos": { "x": 8, "y": 0, "w": 4, "h": 4 },
+      "targets": [{ "expr": "oxcrawl_local_fetches_in_flight", "refId": "A" }]
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Active Crawls",
+      "gridPos": { "x": 12, "y": 0, "w": 4, "h": 4 },
+      "targets": [{ "expr": "oxcrawl_local_crawls_active", "refId": "A" }]
+    },
+    {
+      "id": 5,
+      "type": "stat",
+      "title": "Active HTTP Connections",
+      "gridPos": { "x": 16, "y": 0, "w": 4, "h": 4 },
+      "targets": [{ "expr": "oxcrawl_local_http_active_connections", "refId": "A" }]
+    },
+    {
+      "id": 6,
+      "type": "stat",
+      "title": "401 / 403 Rejections",
+      "gridPos": { "x": 20, "y": 0, "w": 4, "h": 4 },
+      "targets": [
+        { "expr": "oxcrawl_local_http_unauthorized_total + oxcrawl_local_http_forbidden_total", "refId": "A" }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Fetch Throughput by Mode (req/s)",
+      "gridPos": { "x": 0, "y": 4, "w": 12, "h": 8 },
+      "targets": [
+        {
+          "expr": "sum by (mode) (rate(oxcrawl_local_fetches_total[1m]))",
+          "legendFormat": "{{mode}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Fetch Latency P50 / P95 / P99 (s)",
+      "gridPos": { "x": 12, "y": 4, "w": 12, "h": 8 },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.50, sum by (le, mode) (rate(oxcrawl_local_fetch_duration_seconds_bucket[5m])))",
+          "legendFormat": "p50 {{mode}}",
+          "refId": "A"
+        },
+        {
+          "expr": "histogram_quantile(0.95, sum by (le, mode) (rate(oxcrawl_local_fetch_duration_seconds_bucket[5m])))",
+          "legendFormat": "p95 {{mode}}",
+          "refId": "B"
+        },
+        {
+          "expr": "histogram_quantile(0.99, sum by (le, mode) (rate(oxcrawl_local_fetch_duration_seconds_bucket[5m])))",
+          "legendFormat": "p99 {{mode}}",
+          "refId": "C"
+        }
+      ]
+    },
+    {
+      "id": 9,
+      "type": "timeseries",
+      "title": "Fetch Errors by Reason (rate/m)",
+      "gridPos": { "x": 0, "y": 12, "w": 12, "h": 8 },
+      "targets": [
+        {
+          "expr": "sum by (reason) (rate(oxcrawl_local_fetch_errors_total[5m])) * 60",
+          "legendFormat": "{{reason}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 10,
+      "type": "timeseries",
+      "title": "HTTP Requests by Route & Status Class (req/s)",
+      "gridPos": { "x": 12, "y": 12, "w": 12, "h": 8 },
+      "targets": [
+        {
+          "expr": "sum by (route, status_class) (rate(oxcrawl_local_http_requests_by_route_total[1m]))",
+          "legendFormat": "{{route}} {{status_class}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 11,
+      "type": "timeseries",
+      "title": "MCP Tool Calls (rate/m)",
+      "gridPos": { "x": 0, "y": 20, "w": 12, "h": 8 },
+      "targets": [
+        {
+          "expr": "sum by (tool, outcome) (rate(oxcrawl_local_mcp_tool_calls_total[5m])) * 60",
+          "legendFormat": "{{tool}} ({{outcome}})",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 12,
+      "type": "timeseries",
+      "title": "Markdown Output Rate (bytes/s)",
+      "gridPos": { "x": 12, "y": 20, "w": 12, "h": 8 },
+      "targets": [
+        {
+          "expr": "rate(oxcrawl_local_fetch_markdown_bytes_total[1m])",
+          "legendFormat": "bytes/s",
+          "refId": "A"
+        }
+      ]
+    }
+  ]
+}

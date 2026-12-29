@@ -188,7 +188,7 @@ pub async fn crawl_collect(
 ) -> CrawlFinished {
     let url = query.url.clone();
     let started = Instant::now();
-    engine.stats().record_crawl_start();
+    let _active = engine.stats().start_crawl();
     let (mut pages, done) = engine.jobs.begin_crawl(query).await;
     let mut page_count = 0u64;
     while let Some(page) = pages.recv().await {
@@ -201,6 +201,7 @@ pub async fn crawl_collect(
         stop_reason: "frontier_empty".into(),
         seed_success: false,
     });
+    engine.stats().record_crawl_finish(&finished.stop_reason);
     tracing::info!(
         url = %url,
         pages = page_count,
