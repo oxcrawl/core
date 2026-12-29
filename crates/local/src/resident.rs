@@ -666,13 +666,9 @@ fn runtime_dir() -> PathBuf {
 }
 
 fn mtime_nsec(info: &libc::stat) -> i64 {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         info.st_mtime_nsec
-    }
-    #[cfg(target_os = "macos")]
-    {
-        info.st_mtimespec.tv_nsec
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
@@ -958,7 +954,7 @@ fn remove_file(path: &Path) -> io::Result<()> {
 fn open_fd(path: &Path, flags: i32, mode: libc::mode_t) -> io::Result<OwnedFd> {
     let path = path_cstr(path)?;
     // SAFETY: `path` is nul-terminated. `flags` and `mode` are scalar.
-    let fd = unsafe { libc::open(path.as_ptr(), flags | libc::O_CLOEXEC, mode) };
+    let fd = unsafe { libc::open(path.as_ptr(), flags | libc::O_CLOEXEC, mode as libc::c_uint) };
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }

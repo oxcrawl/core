@@ -56,8 +56,16 @@ jobs:
           version="${GITHUB_REF_NAME#v}"
           image="ghcr.io/oxcrawl/oxcrawl-local:${version}"
           printf '%s' "$GITHUB_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          DOCKER_BUILDKIT=1 docker build -f Dockerfile.local -t "$image" .
-          docker push "$image"
+          DOCKER_BUILDKIT=1 docker build --provenance=false --sbom=false -f Dockerfile.local -t "$image" .
+          for attempt in 1 2 3; do
+            if docker push "$image"; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              exit 1
+            fi
+            sleep 5
+          done
       - name: Verify anonymous image pull
         shell: bash
         run: |
