@@ -71,6 +71,9 @@ async fn serve_router(
 ) -> std::io::Result<SocketAddr> {
     let listener = compio::net::TcpListener::bind(addr).await?;
     let bound = listener.local_addr()?;
+    if banner_path == "/mcp" {
+        eprintln!("oxcrawl-local web console: http://{bound}/");
+    }
     eprintln!("oxcrawl-local listening on http://{bound}{banner_path}");
     tracing::info!(addr = %bound, endpoint = banner_path, "http listener ready");
     oxcrawl_async::island::initialize();

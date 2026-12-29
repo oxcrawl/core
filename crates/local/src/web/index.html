@@ -1,0 +1,1555 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>oxcrawl-local Console</title>
+<style>
+  :root {
+    --bg: #0b0f17;
+    --panel: #121826;
+    --panel-2: #182133;
+    --border: #253149;
+    --text: #e6edf7;
+    --muted: #8ea0bd;
+    --accent: #38bdf8;
+    --accent-2: #818cf8;
+    --ok: #34d399;
+    --warn: #fbbf24;
+    --err: #f87171;
+    --c-queue: #64748b;
+    --c-tcp: #38bdf8;
+    --c-tls: #a78bfa;
+    --c-write: #22d3ee;
+    --c-ttfb: #fbbf24;
+    --c-body: #34d399;
+    --c-parse: #f472b6;
+    --c-launch: #fb923c;
+    --c-target: #facc15;
+    --c-load: #60a5fa;
+    --c-eval: #c084fc;
+    --c-http-init: #94a3b8;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    font-size: 14px;
+    line-height: 1.5;
+  }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  .topbar {
+    position: sticky;
+    top: 0;
+    z-index: 20;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 12px 20px;
+    background: rgba(11, 15, 23, 0.94);
+    backdrop-filter: blur(8px);
+    border-bottom: 1px solid var(--border);
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-weight: 700;
+    font-size: 16px;
+    letter-spacing: 0.2px;
+  }
+  .brand-dot {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    background: var(--ok);
+    box-shadow: 0 0 8px var(--ok);
+  }
+  .brand-dot.warn { background: var(--warn); box-shadow: 0 0 8px var(--warn); }
+  .brand-dot.err { background: var(--err); box-shadow: 0 0 8px var(--err); }
+  .chips {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+  .chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    color: var(--muted);
+    font-size: 12px;
+    font-family: var(--mono);
+  }
+  .chip strong { color: var(--text); font-weight: 600; }
+  .controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+  button, select, input, textarea {
+    font-family: inherit;
+    font-size: 13px;
+    color: var(--text);
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 6px 10px;
+    outline: none;
+  }
+  input:focus, select:focus, textarea:focus {
+    border-color: var(--accent);
+  }
+  button {
+    cursor: pointer;
+    transition: background 0.15s, border-color 0.15s;
+  }
+  button:hover { background: #212d45; border-color: #384a6b; }
+  button:disabled { opacity: 0.5; cursor: not-allowed; }
+  button.primary {
+    background: #0284c7;
+    border-color: #0ea5e9;
+    color: #fff;
+    font-weight: 600;
+  }
+  button.primary:hover { background: #0369a1; }
+  button.danger {
+    background: #7f1d1d;
+    border-color: #ef4444;
+    color: #fee2e2;
+  }
+  button.danger:hover { background: #991b1b; }
+  .container {
+    max-width: 1360px;
+    margin: 0 auto;
+    padding: 18px 20px 48px;
+  }
+  .auth-bar {
+    display: none;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 10px;
+    padding: 14px 16px;
+    margin-bottom: 16px;
+    border-radius: 10px;
+    background: rgba(251, 191, 36, 0.08);
+    border: 1px solid rgba(251, 191, 36, 0.35);
+  }
+  .auth-bar.visible { display: flex; }
+  .auth-bar input[type="password"] { min-width: 240px; flex: 1; max-width: 360px; }
+  .tabs {
+    display: flex;
+    gap: 6px;
+    margin-bottom: 16px;
+    border-bottom: 1px solid var(--border);
+    padding-bottom: 8px;
+  }
+  .tab {
+    padding: 7px 14px;
+    border-radius: 7px;
+    background: transparent;
+    border: 1px solid transparent;
+    color: var(--muted);
+    font-weight: 600;
+  }
+  .tab.active {
+    background: var(--panel-2);
+    border-color: var(--border);
+    color: var(--text);
+  }
+  .view { display: none; }
+  .view.active { display: block; }
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+    gap: 12px;
+    margin-bottom: 16px;
+  }
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 14px 16px;
+  }
+  .kpi-label { font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+  .kpi-value { font-size: 24px; font-weight: 700; font-family: var(--mono); }
+  .kpi-sub { font-size: 12px; color: var(--muted); margin-top: 4px; font-family: var(--mono); }
+  .grid-2 {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(380px, 1fr));
+    gap: 14px;
+    margin-bottom: 16px;
+  }
+  .section-title {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin: 0 0 12px;
+    font-size: 14px;
+    font-weight: 700;
+  }
+  .hist-bars {
+    display: flex;
+    align-items: flex-end;
+    gap: 6px;
+    height: 140px;
+    padding-top: 18px;
+  }
+  .hist-col {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    height: 100%;
+    justify-content: flex-end;
+    min-width: 0;
+  }
+  .hist-val { font-size: 10px; font-family: var(--mono); color: var(--muted); margin-bottom: 3px; }
+  .hist-bar {
+    width: 100%;
+    max-width: 34px;
+    background: linear-gradient(180deg, var(--accent), #0284c7);
+    border-radius: 4px 4px 0 0;
+    min-height: 2px;
+    transition: height 0.25s;
+  }
+  .hist-lbl {
+    font-size: 10px;
+    font-family: var(--mono);
+    color: var(--muted);
+    margin-top: 6px;
+    white-space: nowrap;
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 13px;
+  }
+  th, td {
+    text-align: left;
+    padding: 8px 10px;
+    border-bottom: 1px solid rgba(37, 49, 73, 0.7);
+    vertical-align: middle;
+  }
+  th {
+    color: var(--muted);
+    font-weight: 600;
+    font-size: 12px;
+    white-space: nowrap;
+  }
+  tr.clickable { cursor: pointer; }
+  tr.clickable:hover { background: rgba(56, 189, 248, 0.06); }
+  tr.detail-row td { background: #0e1420; padding: 12px 14px; }
+  .mono { font-family: var(--mono); }
+  .muted { color: var(--muted); }
+  .badge {
+    display: inline-block;
+    padding: 2px 7px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+    font-family: var(--mono);
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+  }
+  .badge.ok { color: var(--ok); border-color: rgba(52, 211, 153, 0.4); background: rgba(52, 211, 153, 0.08); }
+  .badge.err { color: var(--err); border-color: rgba(248, 113, 113, 0.4); background: rgba(248, 113, 113, 0.08); }
+  .badge.warn { color: var(--warn); border-color: rgba(251, 191, 36, 0.4); background: rgba(251, 191, 36, 0.08); }
+  .badge.info { color: var(--accent); border-color: rgba(56, 189, 248, 0.4); background: rgba(56, 189, 248, 0.08); }
+  .truncate {
+    max-width: 360px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    display: inline-block;
+    vertical-align: bottom;
+  }
+  .wf-stack {
+    display: flex;
+    width: 100%;
+    height: 20px;
+    border-radius: 5px;
+    overflow: hidden;
+    background: #1a2234;
+    border: 1px solid var(--border);
+  }
+  .wf-seg {
+    height: 100%;
+    min-width: 2px;
+    transition: width 0.2s;
+  }
+  .wf-legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px 16px;
+    margin-top: 8px;
+    font-size: 12px;
+    font-family: var(--mono);
+  }
+  .wf-item { display: inline-flex; align-items: center; gap: 6px; }
+  .wf-swatch { width: 10px; height: 10px; border-radius: 2px; display: inline-block; }
+  .gantt-track {
+    position: relative;
+    height: 16px;
+    background: #151d2e;
+    border-radius: 4px;
+    overflow: hidden;
+    min-width: 180px;
+  }
+  .gantt-bar {
+    position: absolute;
+    top: 2px;
+    bottom: 2px;
+    border-radius: 3px;
+    display: flex;
+    overflow: hidden;
+    min-width: 3px;
+  }
+  .form-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    align-items: center;
+    margin-bottom: 10px;
+  }
+  .form-row input[type="url"], .form-row input[type="text"].url-input {
+    flex: 1;
+    min-width: 260px;
+  }
+  .adv-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+    gap: 10px;
+    padding: 12px;
+    border-radius: 8px;
+    background: #0e1420;
+    border: 1px solid var(--border);
+    margin-bottom: 12px;
+  }
+  .field label {
+    display: block;
+    font-size: 11px;
+    color: var(--muted);
+    margin-bottom: 4px;
+  }
+  .field input, .field select { width: 100%; }
+  .stage-log {
+    max-height: 210px;
+    overflow-y: auto;
+    background: #0a0e16;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px 12px;
+    font-family: var(--mono);
+    font-size: 12px;
+    margin-top: 10px;
+  }
+  .stage-line {
+    display: flex;
+    gap: 10px;
+    padding: 2px 0;
+    border-bottom: 1px dashed rgba(37, 49, 73, 0.35);
+  }
+  .stage-line:last-child { border-bottom: none; }
+  .split-view {
+    display: grid;
+    grid-template-columns: minmax(280px, 380px) 1fr;
+    gap: 14px;
+    margin-top: 14px;
+  }
+  @media (max-width: 900px) {
+    .split-view { grid-template-columns: 1fr; }
+  }
+  .page-list {
+    max-height: 540px;
+    overflow-y: auto;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: #0e1420;
+  }
+  .page-item {
+    padding: 10px 12px;
+    border-bottom: 1px solid rgba(37, 49, 73, 0.6);
+    cursor: pointer;
+  }
+  .page-item:hover { background: rgba(56, 189, 248, 0.06); }
+  .page-item.selected { background: rgba(56, 189, 248, 0.14); border-left: 3px solid var(--accent); }
+  pre.output-box {
+    margin: 0;
+    padding: 14px;
+    background: #0a0e16;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    overflow: auto;
+    max-height: 520px;
+    font-family: var(--mono);
+    font-size: 12.5px;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .subtabs { display: flex; gap: 6px; margin-bottom: 10px; flex-wrap: wrap; }
+  .subtab {
+    padding: 5px 10px;
+    font-size: 12px;
+    border-radius: 6px;
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    color: var(--muted);
+  }
+  .subtab.active { color: var(--text); border-color: var(--accent); }
+  .empty { text-align: center; color: var(--muted); padding: 24px 12px; }
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <span id="statusDot" class="brand-dot"></span>
+    <span>oxcrawl-local</span>
+    <span id="versionChip" class="chip">v-</span>
+  </div>
+  <div class="chips">
+    <span class="chip"><span data-i18n="io">IO</span>: <strong id="ioDriver">-</strong></span>
+    <span class="chip"><span data-i18n="browser">Browser</span>: <strong id="browserStatus">-</strong></span>
+    <span class="chip"><span data-i18n="uptime">Uptime</span>: <strong id="uptimeVal">-</strong></span>
+    <span class="chip"><span data-i18n="inFlight">In-Flight</span>: <strong id="inFlightVal">0</strong></span>
+    <span class="chip"><span data-i18n="activeCrawls">Crawls</span>: <strong id="activeCrawlsVal">0</strong></span>
+  </div>
+  <div class="controls">
+    <select id="refreshSelect" title="Auto refresh">
+      <option value="2000">2s</option>
+      <option value="5000" selected>5s</option>
+      <option value="0" data-i18n="paused">Paused</option>
+    </select>
+    <button id="refreshBtn" data-i18n="refresh">Refresh</button>
+    <button id="langBtn">EN / 中</button>
+    <button id="lockBtn" style="display:none" data-i18n="clearToken">Lock</button>
+  </div>
+</header>
+
+<main class="container">
+  <section id="authBar" class="auth-bar">
+    <strong data-i18n="authRequiredTitle">Token Required (LAN Mode)</strong>
+    <input id="tokenInput" type="password" placeholder="OXCRAWL_LOCAL_TOKEN" autocomplete="off">
+    <label style="display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--muted);">
+      <input id="rememberToken" type="checkbox" checked>
+      <span data-i18n="rememberToken">Remember</span>
+    </label>
+    <button id="unlockBtn" class="primary" data-i18n="unlock">Unlock</button>
+    <span id="authErr" class="muted" style="color:var(--err);font-size:12px;"></span>
+  </section>
+
+  <nav class="tabs">
+    <button class="tab active" data-tab="stats" data-i18n="tabStats">Status &amp; Stats</button>
+    <button class="tab" data-tab="playground" data-i18n="tabPlayground">Fetch &amp; Crawl</button>
+  </nav>
+
+  <!-- TAB 1: STATUS & STATS -->
+  <section id="view-stats" class="view active">
+    <div class="kpi-grid">
+      <div class="card">
+        <div class="kpi-label" data-i18n="kpiTotalFetches">Total Fetches</div>
+        <div class="kpi-value" id="kpiFetchTotal">-</div>
+        <div class="kpi-sub" id="kpiFetchModes">HTTP - / Browser -</div>
+      </div>
+      <div class="card">
+        <div class="kpi-label" data-i18n="kpiSuccessRate">Success Rate</div>
+        <div class="kpi-value" id="kpiSuccessRate">-</div>
+        <div class="kpi-sub" id="kpiOutcomes">OK - / Err -</div>
+      </div>
+      <div class="card">
+        <div class="kpi-label" data-i18n="kpiHttpLatency">HTTP Latency (P50 / P95)</div>
+        <div class="kpi-value" id="kpiHttpLat">-</div>
+        <div class="kpi-sub" id="kpiHttpLatSub">Avg - / P99 -</div>
+      </div>
+      <div class="card">
+        <div class="kpi-label" data-i18n="kpiBrowserLatency">Browser Latency (P50 / P95)</div>
+        <div class="kpi-value" id="kpiBrowserLat">-</div>
+        <div class="kpi-sub" id="kpiBrowserLatSub">Avg - / P99 -</div>
+      </div>
+      <div class="card">
+        <div class="kpi-label" data-i18n="kpiCrawls">Site Crawls</div>
+        <div class="kpi-value" id="kpiCrawls">-</div>
+        <div class="kpi-sub" id="kpiCrawlPages">Pages -</div>
+      </div>
+      <div class="card">
+        <div class="kpi-label" data-i18n="kpiOutput">Markdown Output / Conns</div>
+        <div class="kpi-value" id="kpiMdBytes">-</div>
+        <div class="kpi-sub" id="kpiConns">HTTP conns - / -</div>
+      </div>
+    </div>
+
+    <div class="grid-2">
+      <div class="card">
+        <div class="section-title">
+          <span data-i18n="latencyDist">Fetch Latency Distribution</span>
+          <div class="subtabs" style="margin:0">
+            <button class="subtab active" data-hist="http">HTTP</button>
+            <button class="subtab" data-hist="browser">Browser</button>
+          </div>
+        </div>
+        <div id="histChart" class="hist-bars"></div>
+      </div>
+      <div class="card">
+        <div class="section-title">
+          <span data-i18n="breakdowns">Runtime Breakdowns</span>
+          <span class="muted mono" id="httpReqTotal" style="font-size:12px;"></span>
+        </div>
+        <div id="breakdownContent" style="display:grid;grid-template-columns:1fr 1fr;gap:12px;"></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="section-title">
+        <span data-i18n="recentHistory">Recent Fetches &amp; Crawls (Click row for full timing waterfall)</span>
+        <div style="display:flex;gap:8px;align-items:center;">
+          <span id="historyCount" class="muted mono" style="font-size:12px;">0</span>
+          <button id="clearHistoryBtn" data-i18n="clear">Clear</button>
+        </div>
+      </div>
+      <div style="overflow-x:auto;">
+        <table>
+          <thead>
+            <tr>
+              <th data-i18n="colTime">Time</th>
+              <th data-i18n="colSource">Source</th>
+              <th data-i18n="colType">Type</th>
+              <th data-i18n="colMode">Mode</th>
+              <th data-i18n="colUrl">URL</th>
+              <th data-i18n="colStatus">Status</th>
+              <th data-i18n="colPages">Pages</th>
+              <th data-i18n="colSize">Markdown</th>
+              <th data-i18n="colDuration">Total</th>
+            </tr>
+          </thead>
+          <tbody id="historyBody">
+            <tr><td colspan="9" class="empty" data-i18n="noHistory">No records yet</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 2: INTERACTIVE FETCH & CRAWL -->
+  <section id="view-playground" class="view">
+    <div class="card" style="margin-bottom:14px;">
+      <div class="section-title">
+        <div class="subtabs" style="margin:0">
+          <button class="subtab active" data-op="fetch" data-i18n="opFetch">Single Page Fetch</button>
+          <button class="subtab" data-op="crawl" data-i18n="opCrawl">Site Crawl</button>
+        </div>
+        <button id="toggleAdvBtn" data-i18n="advancedOpts">Advanced Options</button>
+      </div>
+
+      <form id="runForm">
+        <div class="form-row">
+          <input id="urlInput" class="url-input" type="url" required placeholder="https://example.com" />
+          <select id="modeSelect">
+            <option value="http">http</option>
+            <option value="browser">browser</option>
+          </select>
+          <button id="startBtn" type="submit" class="primary" data-i18n="startRun">Start</button>
+          <button id="cancelBtn" type="button" class="danger" style="display:none" data-i18n="cancel">Cancel</button>
+        </div>
+
+        <div id="advPanel" class="adv-grid" style="display:none;">
+          <div class="field">
+            <label data-i18n="optTimeout">Page Timeout (ms)</label>
+            <input id="optTimeout" type="number" min="1000" max="90000" value="30000">
+          </div>
+          <div class="field">
+            <label data-i18n="optUa">User-Agent</label>
+            <input id="optUa" type="text" placeholder="oxcrawl_local / chrome / firefox">
+          </div>
+          <div class="field crawl-only" style="display:none;">
+            <label data-i18n="optDepth">Max Depth (0-32)</label>
+            <input id="optDepth" type="number" min="0" max="32" value="2">
+          </div>
+          <div class="field crawl-only" style="display:none;">
+            <label data-i18n="optPages">Max Pages (1-500)</label>
+            <input id="optPages" type="number" min="1" max="500" value="20">
+          </div>
+          <div class="field crawl-only" style="display:none;">
+            <label data-i18n="optDeadline">Deadline (ms)</label>
+            <input id="optDeadline" type="number" min="1000" max="600000" value="120000">
+          </div>
+          <div class="field crawl-only" style="display:none;">
+            <label data-i18n="optInclude">Include Paths (comma)</label>
+            <input id="optInclude" type="text" placeholder="/docs, /blog">
+          </div>
+          <div class="field crawl-only" style="display:none;">
+            <label data-i18n="optExclude">Exclude Paths (comma)</label>
+            <input id="optExclude" type="text" placeholder="/login, /admin">
+          </div>
+        </div>
+      </form>
+    </div>
+
+    <!-- LIVE TIMING & PROGRESS PANEL -->
+    <div id="livePanel" class="card" style="display:none;margin-bottom:14px;">
+      <div class="section-title">
+        <div style="display:flex;align-items:center;gap:10px;">
+          <span id="liveBadge" class="badge info">RUNNING</span>
+          <span id="liveSummary" class="mono" style="font-size:13px;"></span>
+        </div>
+        <span id="liveTimer" class="mono" style="font-size:16px;font-weight:700;color:var(--accent);">0.0 ms</span>
+      </div>
+      <div id="liveWaterfall"></div>
+      <div id="stageLog" class="stage-log"></div>
+    </div>
+
+    <!-- RESULTS PANEL -->
+    <div id="resultPanel" class="card" style="display:none;">
+      <div class="section-title">
+        <span id="resultTitle" data-i18n="resultTitle">Result</span>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button id="copyMdBtn" data-i18n="copyMd">Copy Markdown</button>
+          <button id="downloadMdBtn" data-i18n="downloadMd">Download .md</button>
+          <button id="downloadJsonBtn" data-i18n="downloadJson">Download JSON</button>
+        </div>
+      </div>
+
+      <div id="crawlResultLayout" class="split-view" style="display:none;">
+        <div>
+          <div class="muted" style="font-size:12px;margin-bottom:6px;" id="crawlListHeader"></div>
+          <div id="crawlPageList" class="page-list"></div>
+        </div>
+        <div id="crawlDetailPane"></div>
+      </div>
+
+      <div id="singleResultLayout" style="display:none;"></div>
+    </div>
+  </section>
+</main>
+
+<script>
+(() => {
+  const I18N = {
+    zh: {
+      io: 'IO 驱动', browser: '浏览器', uptime: '运行时间', inFlight: '进行中', activeCrawls: '活跃爬取',
+      paused: '暂停', refresh: '刷新', clearToken: '锁定 / 清除 Token',
+      authRequiredTitle: '局域网鉴权：请输入访问 Token', rememberToken: '记住 Token', unlock: '解锁',
+      tabStats: '状态与统计', tabPlayground: '在线爬取',
+      kpiTotalFetches: '累计抓取次数', kpiSuccessRate: '抓取成功率',
+      kpiHttpLatency: 'HTTP 延迟 (P50 / P95)', kpiBrowserLatency: 'Browser 延迟 (P50 / P95)',
+      kpiCrawls: '整站爬取次数', kpiOutput: '产出 Markdown / 连接数',
+      latencyDist: '抓取耗时分布直方图', breakdowns: '运行明细分布',
+      recentHistory: '最近爬取记录与完整耗时（点击展开瀑布图）', clear: '清空',
+      colTime: '时间', colSource: '来源', colType: '类型', colMode: '模式', colUrl: 'URL',
+      colStatus: '状态', colPages: '页面', colSize: 'Markdown', colDuration: '总耗时',
+      noHistory: '暂无爬取记录',
+      opFetch: '单页抓取 (fetch)', opCrawl: '整站爬取 (crawl)', advancedOpts: '高级选项',
+      startRun: '开始爬取', cancel: '取消',
+      optTimeout: '单页超时 (ms)', optUa: 'User-Agent', optDepth: '最大深度 (0-32)',
+      optPages: '最大页面数 (1-500)', optDeadline: '总超时预算 (ms)',
+      optInclude: '仅包含路径 (逗号分隔)', optExclude: '排除路径 (逗号分隔)',
+      resultTitle: '爬取结果', copyMd: '复制 Markdown', downloadMd: '下载 .md', downloadJson: '下载 JSON',
+      copied: '已复制',
+      tabMd: 'Markdown', tabTiming: '完整耗时剖析', tabJson: '原始 JSON',
+      errReasons: '失败原因', stopReasons: 'Crawl 停止原因', mcpCalls: 'MCP 工具调用', httpRoutes: 'HTTP 路由统计',
+      none: '无',
+      stQueue: '排队等待', stTcp: 'DNS + TCP', stTls: 'TLS 握手', stWrite: '发送请求',
+      stTtfb: 'TTFB 响应头', stBody: 'Body 下载', stParse: 'HTML→MD',
+      stLaunch: '浏览器启动', stTarget: '建页 / WS', stLoad: '页面加载', stEval: 'DOM 提取',
+      stInitHttp: '首次 HTTP 尝试', stSitemap: 'Sitemap 发现',
+      hopsTitle: 'HTTP 请求跳点明细（含重定向）',
+      crawlPagesTitle: '爬取页面甘特瀑布图（点击任意行查看单页阶段耗时）',
+      pendingUrls: '未爬取待处理 URL',
+      running: '进行中', done: '已完成', cancelled: '已取消', failed: '失败',
+      authInvalid: 'Token 无效，请检查后重试',
+    },
+    en: {
+      io: 'IO', browser: 'Browser', uptime: 'Uptime', inFlight: 'In-Flight', activeCrawls: 'Crawls',
+      paused: 'Paused', refresh: 'Refresh', clearToken: 'Lock / Clear Token',
+      authRequiredTitle: 'LAN Auth Required: Enter Token', rememberToken: 'Remember', unlock: 'Unlock',
+      tabStats: 'Status & Stats', tabPlayground: 'Fetch & Crawl',
+      kpiTotalFetches: 'Total Fetches', kpiSuccessRate: 'Success Rate',
+      kpiHttpLatency: 'HTTP Latency (P50 / P95)', kpiBrowserLatency: 'Browser Latency (P50 / P95)',
+      kpiCrawls: 'Site Crawls', kpiOutput: 'Markdown Output / Conns',
+      latencyDist: 'Fetch Latency Distribution', breakdowns: 'Runtime Breakdowns',
+      recentHistory: 'Recent Fetches & Crawls (Click row for timing waterfall)', clear: 'Clear',
+      colTime: 'Time', colSource: 'Source', colType: 'Type', colMode: 'Mode', colUrl: 'URL',
+      colStatus: 'Status', colPages: 'Pages', colSize: 'Markdown', colDuration: 'Total',
+      noHistory: 'No records yet',
+      opFetch: 'Single Page Fetch', opCrawl: 'Site Crawl', advancedOpts: 'Advanced Options',
+      startRun: 'Start', cancel: 'Cancel',
+      optTimeout: 'Page Timeout (ms)', optUa: 'User-Agent', optDepth: 'Max Depth (0-32)',
+      optPages: 'Max Pages (1-500)', optDeadline: 'Deadline (ms)',
+      optInclude: 'Include Paths (comma)', optExclude: 'Exclude Paths (comma)',
+      resultTitle: 'Result', copyMd: 'Copy Markdown', downloadMd: 'Download .md', downloadJson: 'Download JSON',
+      copied: 'Copied',
+      tabMd: 'Markdown', tabTiming: 'Timing Breakdown', tabJson: 'Raw JSON',
+      errReasons: 'Error Reasons', stopReasons: 'Crawl Stop Reasons', mcpCalls: 'MCP Tool Calls', httpRoutes: 'HTTP Routes',
+      none: 'None',
+      stQueue: 'Queue Wait', stTcp: 'DNS + TCP', stTls: 'TLS Handshake', stWrite: 'Req Write',
+      stTtfb: 'TTFB Headers', stBody: 'Body Read', stParse: 'HTML→MD',
+      stLaunch: 'Browser Launch', stTarget: 'Target / WS', stLoad: 'Page Load', stEval: 'DOM Eval',
+      stInitHttp: 'Initial HTTP', stSitemap: 'Sitemap Discovery',
+      hopsTitle: 'HTTP Request Hops (incl. redirects)',
+      crawlPagesTitle: 'Crawl Page Waterfall (click row for page stage breakdown)',
+      pendingUrls: 'Pending URLs',
+      running: 'RUNNING', done: 'DONE', cancelled: 'CANCELLED', failed: 'FAILED',
+      authInvalid: 'Invalid token, please retry',
+    }
+  };
+
+  const BUCKET_LABELS = ['25ms','50ms','100ms','250ms','500ms','1s','2.5s','5s','10s','30s','90s','+Inf'];
+  const TOKEN_KEY = 'oxcrawl_local_token';
+
+  const state = {
+    lang: localStorage.getItem('oxcrawl_lang') || ((navigator.language || '').toLowerCase().startsWith('zh') ? 'zh' : 'en'),
+    authRequired: false,
+    token: '',
+    stats: null,
+    history: [],
+    expandedHistoryId: null,
+    expandedCrawlPageIdx: null,
+    histMode: 'http',
+    op: 'fetch',
+    abortCtrl: null,
+    timerId: null,
+    refreshTimer: null,
+    runResult: null,
+    selectedCrawlIdx: 0,
+    detailTab: 'md',
+    liveStages: [],
+    livePages: [],
+  };
+
+  const $ = (id) => document.getElementById(id);
+  const t = (key) => (I18N[state.lang] && I18N[state.lang][key]) || I18N.en[key] || key;
+
+  function esc(str) {
+    return String(str ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function fmtMs(v) {
+    if (v === null || v === undefined || Number.isNaN(v)) return '-';
+    if (v >= 1000) return `${(v / 1000).toFixed(2)} s`;
+    return `${Number(v).toFixed(1)} ms`;
+  }
+
+  function fmtBytes(b) {
+    if (!b) return '0 B';
+    if (b < 1024) return `${b} B`;
+    if (b < 1024 * 1024) return `${(b / 1024).toFixed(1)} KB`;
+    return `${(b / (1024 * 1024)).toFixed(2)} MB`;
+  }
+
+  function fmtUptime(s) {
+    if (s < 60) return `${s}s`;
+    if (s < 3600) return `${Math.floor(s / 60)}m ${s % 60}s`;
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    return `${h}h ${m}m`;
+  }
+
+  function fmtTime(unixMs) {
+    if (!unixMs) return '-';
+    const d = new Date(unixMs);
+    return d.toLocaleTimeString([], { hour12: false });
+  }
+
+  function applyI18n() {
+    document.documentElement.lang = state.lang === 'zh' ? 'zh-CN' : 'en';
+    document.querySelectorAll('[data-i18n]').forEach((el) => {
+      el.textContent = t(el.getAttribute('data-i18n'));
+    });
+    if (state.stats) renderStats();
+    renderHistory();
+    if (state.runResult) renderResults();
+  }
+
+  function loadStoredToken() {
+    // Support #token=... fragment (never sent to server/logs) and strip immediately.
+    const hash = window.location.hash || '';
+    const match = hash.match(/token=([^&]+)/);
+    if (match) {
+      const decoded = decodeURIComponent(match[1]);
+      sessionStorage.setItem(TOKEN_KEY, decoded);
+      history.replaceState(null, '', window.location.pathname + window.location.search);
+      return decoded;
+    }
+    return sessionStorage.getItem(TOKEN_KEY) || localStorage.getItem(TOKEN_KEY) || '';
+  }
+
+  function authHeaders(extra = {}) {
+    const headers = { ...extra };
+    if (state.token) {
+      headers['X-Oxcrawl-Local-Token'] = state.token;
+    }
+    return headers;
+  }
+
+  function updateAuthUi(showError = false) {
+    const needsUnlock = state.authRequired && !state.token;
+    $('authBar').classList.toggle('visible', needsUnlock || showError);
+    $('lockBtn').style.display = state.authRequired && state.token ? '' : 'none';
+    $('authErr').textContent = showError ? t('authInvalid') : '';
+    const dot = $('statusDot');
+    if (needsUnlock || showError) {
+      dot.className = 'brand-dot warn';
+    } else {
+      dot.className = 'brand-dot';
+    }
+  }
+
+  async function apiJson(url, opts = {}) {
+    const res = await fetch(url, {
+      ...opts,
+      headers: authHeaders(opts.headers || {}),
+    });
+    if (res.status === 401) {
+      state.token = '';
+      sessionStorage.removeItem(TOKEN_KEY);
+      localStorage.removeItem(TOKEN_KEY);
+      updateAuthUi(true);
+      throw new Error('Unauthorized');
+    }
+    if (!res.ok) {
+      let msg = `HTTP ${res.status}`;
+      try {
+        const body = await res.json();
+        if (body && body.error) msg = body.error;
+      } catch (_) {}
+      throw new Error(msg);
+    }
+    return res.json();
+  }
+
+  async function loadInfo() {
+    try {
+      const info = await fetch('/api/info').then((r) => r.json());
+      state.authRequired = Boolean(info.auth_required);
+      $('versionChip').textContent = `v${info.version || '-'}`;
+      $('ioDriver').textContent = info.io_driver || '-';
+      $('browserStatus').textContent = info.browser_available ? info.browser.split(' ')[0] : 'none';
+      $('uptimeVal').textContent = fmtUptime(info.uptime_secs || 0);
+      updateAuthUi(false);
+    } catch (_) {
+      $('statusDot').className = 'brand-dot err';
+    }
+  }
+
+  async function refreshAll() {
+    await loadInfo();
+    if (state.authRequired && !state.token) return;
+    try {
+      const [stats, hist] = await Promise.all([
+        apiJson('/stats'),
+        apiJson('/api/history'),
+      ]);
+      state.stats = stats;
+      state.history = hist.records || [];
+      renderStats();
+      renderHistory();
+    } catch (_) {}
+  }
+
+  function renderStats() {
+    const s = state.stats;
+    if (!s) return;
+    $('uptimeVal').textContent = fmtUptime(s.uptime_secs || 0);
+    $('inFlightVal').textContent = s.in_flight_fetches ?? 0;
+    $('activeCrawlsVal').textContent = s.active_crawls ?? 0;
+
+    $('kpiFetchTotal').textContent = s.fetch_total;
+    $('kpiFetchModes').textContent = `HTTP ${s.fetch_http_total} / Browser ${s.fetch_browser_total}`;
+
+    const rate = s.fetch_total > 0 ? ((s.fetch_success_total / s.fetch_total) * 100).toFixed(1) + '%' : '-';
+    $('kpiSuccessRate').textContent = rate;
+    $('kpiOutcomes').textContent = `OK ${s.fetch_success_total} / Err ${s.fetch_error_total}`;
+
+    const hl = s.fetch_http_latency || {};
+    $('kpiHttpLat').textContent = hl.count ? `${hl.p50_ms} / ${hl.p95_ms} ms` : '-';
+    $('kpiHttpLatSub').textContent = hl.count ? `Avg ${hl.avg_ms} ms / P99 ${hl.p99_ms} ms` : 'count 0';
+
+    const bl = s.fetch_browser_latency || {};
+    $('kpiBrowserLat').textContent = bl.count ? `${bl.p50_ms} / ${bl.p95_ms} ms` : '-';
+    $('kpiBrowserLatSub').textContent = bl.count ? `Avg ${bl.avg_ms} ms / P99 ${bl.p99_ms} ms` : 'count 0';
+
+    $('kpiCrawls').textContent = s.crawl_total;
+    $('kpiCrawlPages').textContent = `Pages ${s.crawl_pages_total} (active ${s.active_crawls})`;
+
+    $('kpiMdBytes').textContent = fmtBytes(s.fetch_markdown_bytes_total);
+    $('kpiConns').textContent = `HTTP conns ${s.http_active_connections} / ${s.http_max_connections}`;
+    $('httpReqTotal').textContent = `HTTP ${s.http_requests_total} (401: ${s.http_unauthorized_total}, 403: ${s.http_forbidden_total})`;
+
+    // Histogram
+    const hist = state.histMode === 'browser' ? bl : hl;
+    const buckets = hist.buckets && hist.buckets.length ? hist.buckets : new Array(12).fill(0);
+    const maxVal = Math.max(1, ...buckets);
+    $('histChart').innerHTML = buckets.map((cnt, i) => {
+      const h = cnt > 0 ? Math.max(6, Math.round((cnt / maxVal) * 96)) : 2;
+      return `<div class="hist-col" title="${BUCKET_LABELS[i]}: ${cnt}">
+        <div class="hist-val">${cnt || ''}</div>
+        <div class="hist-bar" style="height:${h}px;opacity:${cnt ? 1 : 0.2}"></div>
+        <div class="hist-lbl">${BUCKET_LABELS[i]}</div>
+      </div>`;
+    }).join('');
+
+    // Breakdowns
+    const mapBox = (title, obj) => {
+      const entries = Object.entries(obj || {});
+      const rows = entries.length
+        ? entries.map(([k, v]) => `<div style="display:flex;justify-content:space-between;padding:2px 0;font-family:var(--mono);font-size:12px;">
+            <span class="muted">${esc(k)}</span><strong>${v}</strong>
+          </div>`).join('')
+        : `<div class="muted" style="font-size:12px;">${t('none')}</div>`;
+      return `<div style="background:#0e1420;border:1px solid var(--border);border-radius:8px;padding:10px;">
+        <div style="font-size:12px;font-weight:600;margin-bottom:6px;color:var(--accent);">${esc(title)}</div>
+        ${rows}
+      </div>`;
+    };
+    $('breakdownContent').innerHTML =
+      mapBox(t('errReasons'), s.fetch_errors_by_reason) +
+      mapBox(t('stopReasons'), s.crawl_stop_reasons) +
+      mapBox(t('mcpCalls'), s.mcp_tool_calls) +
+      mapBox(t('httpRoutes'), s.http_requests_by_route);
+  }
+
+  function timingSegments(timing) {
+    if (!timing) return [];
+    const segs = [];
+    const push = (key, label, ms, color) => {
+      if (ms !== null && ms !== undefined && ms > 0) {
+        segs.push({ key, label, ms: Number(ms), color });
+      }
+    };
+    push('queue', t('stQueue'), timing.queue_wait_ms, 'var(--c-queue)');
+    if (timing.upgraded_from_http && timing.initial_http_ms) {
+      push('init_http', t('stInitHttp'), timing.initial_http_ms, 'var(--c-http-init)');
+    }
+    push('tcp', t('stTcp'), timing.tcp_connect_ms, 'var(--c-tcp)');
+    push('tls', t('stTls'), timing.tls_handshake_ms, 'var(--c-tls)');
+    push('write', t('stWrite'), timing.request_write_ms, 'var(--c-write)');
+    push('ttfb', t('stTtfb'), timing.ttfb_ms, 'var(--c-ttfb)');
+    push('body', t('stBody'), timing.body_read_ms, 'var(--c-body)');
+    push('launch', t('stLaunch'), timing.browser_launch_ms, 'var(--c-launch)');
+    push('target', t('stTarget'), timing.target_create_ms, 'var(--c-target)');
+    push('load', t('stLoad'), timing.page_load_ms, 'var(--c-load)');
+    push('eval', t('stEval'), timing.dom_eval_ms, 'var(--c-eval)');
+    push('parse', t('stParse'), timing.html_parse_ms, 'var(--c-parse)');
+    return segs;
+  }
+
+  function renderPageTimingCard(timing) {
+    if (!timing) return `<div class="muted">${t('none')}</div>`;
+    const segs = timingSegments(timing);
+    const sum = segs.reduce((acc, s) => acc + s.ms, 0) || timing.total_ms || 1;
+    const barHtml = segs.length
+      ? segs.map((s) => `<div class="wf-seg" style="width:${Math.max(1.5, (s.ms / sum) * 100)}%;background:${s.color}" title="${esc(s.label)}: ${fmtMs(s.ms)}"></div>`).join('')
+      : `<div class="wf-seg" style="width:100%;background:var(--accent)"></div>`;
+    const legendHtml = segs.map((s) => `<span class="wf-item">
+      <span class="wf-swatch" style="background:${s.color}"></span>
+      <span class="muted">${esc(s.label)}:</span>
+      <strong>${fmtMs(s.ms)}</strong>
+    </span>`).join('');
+
+    let hopsHtml = '';
+    if (timing.hops && timing.hops.length > 0) {
+      hopsHtml = `<div style="margin-top:12px;">
+        <div style="font-size:12px;font-weight:600;color:var(--muted);margin-bottom:6px;">${esc(t('hopsTitle'))} (${timing.hops.length})</div>
+        <table>
+          <thead><tr><th>#</th><th>Status</th><th>URL</th><th>TCP</th><th>TLS</th><th>Write</th><th>TTFB</th><th>Body</th><th>Size</th><th>Total</th></tr></thead>
+          <tbody>
+            ${timing.hops.map((h, i) => `<tr class="mono" style="font-size:12px;">
+              <td>${i + 1}</td>
+              <td><span class="badge ${h.status < 300 ? 'ok' : h.status < 400 ? 'warn' : 'err'}">${h.status}</span></td>
+              <td><span class="truncate" title="${esc(h.url)}">${esc(h.url)}</span></td>
+              <td>${fmtMs(h.tcp_connect_ms)}</td>
+              <td>${h.tls_handshake_ms !== undefined && h.tls_handshake_ms !== null ? fmtMs(h.tls_handshake_ms) : '-'}</td>
+              <td>${fmtMs(h.request_write_ms)}</td>
+              <td>${fmtMs(h.ttfb_ms)}</td>
+              <td>${fmtMs(h.body_read_ms)}</td>
+              <td>${fmtBytes(h.body_bytes)}</td>
+              <td><strong>${fmtMs(h.total_ms)}</strong></td>
+            </tr>`).join('')}
+          </tbody>
+        </table>
+      </div>`;
+    }
+
+    return `<div>
+      <div style="display:flex;flex-wrap:wrap;gap:12px;align-items:center;margin-bottom:8px;font-size:12px;" class="mono">
+        <span class="badge info">${esc(timing.mode)}</span>
+        <span>Total: <strong>${fmtMs(timing.total_ms)}</strong></span>
+        <span>Raw: <strong>${fmtBytes(timing.response_bytes)}</strong></span>
+        <span>Markdown: <strong>${fmtBytes(timing.markdown_bytes)}</strong></span>
+        <span>Links: <strong>${timing.links_found || 0}</strong></span>
+        ${timing.redirect_count ? `<span class="badge warn">Redirects: ${timing.redirect_count}</span>` : ''}
+        ${timing.upgraded_from_http ? `<span class="badge warn">Auto HTTP→Browser</span>` : ''}
+      </div>
+      <div class="wf-stack">${barHtml}</div>
+      <div class="wf-legend">${legendHtml}</div>
+      ${hopsHtml}
+    </div>`;
+  }
+
+  function renderCrawlWaterfall(summary, pages, containerIdPrefix) {
+    const totalMs = Math.max(1, (summary && summary.total_ms) || 1);
+    const header = summary
+      ? `<div style="display:flex;flex-wrap:wrap;gap:12px;margin-bottom:10px;font-size:12px;" class="mono">
+          <span>Total: <strong>${fmtMs(summary.total_ms)}</strong></span>
+          <span>${esc(t('stSitemap'))}: <strong>${fmtMs(summary.sitemap_ms)}</strong> (${summary.sitemap_urls_found || 0} urls)</span>
+          <span>Pages: <strong>${summary.pages_succeeded}/${summary.pages_total}</strong></span>
+          ${summary.upgraded_to_browser ? `<span class="badge warn">Upgraded: ${summary.upgraded_to_browser}</span>` : ''}
+        </div>`
+      : '';
+    const rows = (pages || []).map((p, idx) => {
+      const pTiming = p.timing || null;
+      const dur = pTiming ? pTiming.total_ms : 0;
+      const off = p.started_offset_ms || 0;
+      const leftPct = Math.min(98, (off / totalMs) * 100);
+      const widthPct = Math.max(1.5, Math.min(100 - leftPct, (dur / totalMs) * 100));
+      const segs = timingSegments(pTiming);
+      const segSum = segs.reduce((a, s) => a + s.ms, 0) || dur || 1;
+      const inner = segs.length
+        ? segs.map((s) => `<div style="width:${(s.ms / segSum) * 100}%;background:${s.color};height:100%;"></div>`).join('')
+        : `<div style="width:100%;background:${p.success ? 'var(--ok)' : 'var(--err)'};height:100%;"></div>`;
+      const isExp = state.expandedCrawlPageIdx === `${containerIdPrefix}-${idx}`;
+      return `<tr class="clickable" data-crawl-page="${containerIdPrefix}-${idx}">
+        <td class="mono">${idx + 1}</td>
+        <td class="mono">d${p.depth ?? 0}</td>
+        <td><span class="truncate" style="max-width:260px;" title="${esc(p.url)}">${esc(p.url)}</span></td>
+        <td><span class="badge ${p.success ? 'ok' : 'err'}">${p.status_code || (p.success ? 'OK' : esc(p.failure_code || 'ERR'))}</span></td>
+        <td class="mono" style="font-size:12px;">+${fmtMs(off)}</td>
+        <td>
+          <div class="gantt-track" title="+${fmtMs(off)} / ${fmtMs(dur)}">
+            <div class="gantt-bar" style="left:${leftPct}%;width:${widthPct}%;">${inner}</div>
+          </div>
+        </td>
+        <td class="mono"><strong>${fmtMs(dur)}</strong></td>
+      </tr>
+      ${isExp ? `<tr class="detail-row"><td colspan="7">${renderPageTimingCard(pTiming)}</td></tr>` : ''}`;
+    }).join('');
+
+    return `${header}
+      <div style="font-size:12px;color:var(--muted);margin-bottom:6px;">${esc(t('crawlPagesTitle'))}</div>
+      <table>
+        <thead><tr><th>#</th><th>Depth</th><th>URL</th><th>Status</th><th>Start</th><th>Waterfall</th><th>Duration</th></tr></thead>
+        <tbody>${rows || `<tr><td colspan="7" class="empty">${t('none')}</td></tr>`}</tbody>
+      </table>`;
+  }
+
+  function renderHistory() {
+    const body = $('historyBody');
+    $('historyCount').textContent = `${state.history.length} records`;
+    if (!state.history.length) {
+      body.innerHTML = `<tr><td colspan="9" class="empty">${esc(t('noHistory'))}</td></tr>`;
+      return;
+    }
+    body.innerHTML = state.history.map((r) => {
+      const statusBadge = r.success
+        ? `<span class="badge ok">${r.status_code || 'OK'}</span>`
+        : `<span class="badge err">${esc(r.failure_code || r.status_code || 'ERR')}</span>`;
+      const isExp = state.expandedHistoryId === r.id;
+      let detail = '';
+      if (isExp) {
+        if (r.timing) {
+          detail = renderPageTimingCard(r.timing);
+        } else if (r.crawl_detail) {
+          detail = renderCrawlWaterfall(r.crawl_detail.summary, r.crawl_detail.pages, `h${r.id}`);
+        } else {
+          detail = `<div class="muted">${t('none')}</div>`;
+        }
+      }
+      return `<tr class="clickable" data-hist-id="${r.id}">
+        <td class="mono" style="white-space:nowrap;">${fmtTime(r.started_at_unix_ms)}</td>
+        <td><span class="badge">${esc(r.source)}</span></td>
+        <td><span class="badge info">${esc(r.kind)}</span></td>
+        <td class="mono">${esc(r.mode)}</td>
+        <td><span class="truncate" title="${esc(r.url)}">${esc(r.url)}</span></td>
+        <td>${statusBadge}</td>
+        <td class="mono">${r.pages_succeeded}/${r.pages_total}</td>
+        <td class="mono">${fmtBytes(r.markdown_bytes)}</td>
+        <td class="mono"><strong>${fmtMs(r.total_ms)}</strong></td>
+      </tr>
+      ${isExp ? `<tr class="detail-row"><td colspan="9">${detail}</td></tr>` : ''}`;
+    }).join('');
+
+    body.querySelectorAll('tr[data-hist-id]').forEach((row) => {
+      row.addEventListener('click', () => {
+        const id = Number(row.getAttribute('data-hist-id'));
+        state.expandedHistoryId = state.expandedHistoryId === id ? null : id;
+        state.expandedCrawlPageIdx = null;
+        renderHistory();
+      });
+    });
+    body.querySelectorAll('tr[data-crawl-page]').forEach((row) => {
+      row.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        const key = row.getAttribute('data-crawl-page');
+        state.expandedCrawlPageIdx = state.expandedCrawlPageIdx === key ? null : key;
+        renderHistory();
+      });
+    });
+  }
+
+  // --- Interactive Fetch & Crawl ---
+  function updateModeOptions() {
+    const sel = $('modeSelect');
+    if (state.op === 'crawl') {
+      sel.innerHTML = '<option value="auto" selected>auto</option><option value="http">http</option><option value="browser">browser</option>';
+      document.querySelectorAll('.crawl-only').forEach((el) => (el.style.display = ''));
+    } else {
+      sel.innerHTML = '<option value="http" selected>http</option><option value="browser">browser</option>';
+      document.querySelectorAll('.crawl-only').forEach((el) => (el.style.display = 'none'));
+    }
+  }
+
+  function appendStageLog(ev) {
+    state.liveStages.push(ev);
+    const log = $('stageLog');
+    const line = document.createElement('div');
+    line.className = 'stage-line';
+    line.innerHTML = `<span class="muted">[+${fmtMs(ev.elapsed_ms)}]</span>
+      <span style="color:var(--accent);min-width:110px;">${esc(ev.stage)}</span>
+      <strong>${fmtMs(ev.stage_ms)}</strong>
+      <span class="muted truncate" style="max-width:460px;">${esc(ev.detail || ev.url || '')}</span>`;
+    log.appendChild(line);
+    log.scrollTop = log.scrollHeight;
+    renderLiveWaterfall();
+  }
+
+  function renderLiveWaterfall() {
+    const box = $('liveWaterfall');
+    if (state.op === 'fetch') {
+      const stageColor = {
+        tcp_connect: 'var(--c-tcp)',
+        tls_handshake: 'var(--c-tls)',
+        request_write: 'var(--c-write)',
+        ttfb: 'var(--c-ttfb)',
+        body_read: 'var(--c-body)',
+        html_parse: 'var(--c-parse)',
+        browser_launch: 'var(--c-launch)',
+        target_create: 'var(--c-target)',
+        page_load: 'var(--c-load)',
+        dom_eval: 'var(--c-eval)',
+      };
+      const segs = state.liveStages.filter((s) => s.stage_ms > 0 && stageColor[s.stage]);
+      if (!segs.length) {
+        box.innerHTML = '';
+        return;
+      }
+      const sum = segs.reduce((a, s) => a + s.stage_ms, 0) || 1;
+      box.innerHTML = `<div class="wf-stack">${segs.map((s) => `<div class="wf-seg" style="width:${Math.max(2, (s.stage_ms / sum) * 100)}%;background:${stageColor[s.stage]}" title="${esc(s.stage)}: ${fmtMs(s.stage_ms)}"></div>`).join('')}</div>
+        <div class="wf-legend">${segs.map((s) => `<span class="wf-item"><span class="wf-swatch" style="background:${stageColor[s.stage]}"></span><span class="muted">${esc(s.stage)}:</span><strong>${fmtMs(s.stage_ms)}</strong></span>`).join('')}</div>`;
+    } else if (state.livePages.length) {
+      const maxEnd = Math.max(1, ...state.livePages.map((p) => (p.started_offset_ms || 0) + ((p.page.timing && p.page.timing.total_ms) || 0)));
+      const summaries = state.livePages.map((p) => ({
+        url: p.page.url,
+        depth: p.depth,
+        started_offset_ms: p.started_offset_ms,
+        success: p.page.success,
+        status_code: p.page.status_code,
+        failure_code: p.page.failure_code,
+        timing: p.page.timing,
+      }));
+      box.innerHTML = renderCrawlWaterfall({
+        total_ms: maxEnd,
+        sitemap_ms: state.liveSitemapMs || 0,
+        sitemap_urls_found: state.liveSitemapUrls || 0,
+        pages_total: summaries.length,
+        pages_succeeded: summaries.filter((x) => x.success).length,
+      }, summaries, 'live');
+    }
+  }
+
+  async function consumeSse(response, onEvent) {
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let idx;
+      while ((idx = buffer.indexOf('\n\n')) !== -1) {
+        const block = buffer.slice(0, idx);
+        buffer = buffer.slice(idx + 2);
+        let eventName = 'message';
+        const dataLines = [];
+        for (const rawLine of block.split('\n')) {
+          const line = rawLine.replace(/\r$/, '');
+          if (line.startsWith('event:')) eventName = line.slice(6).trim();
+          else if (line.startsWith('data:')) dataLines.push(line.slice(5).trimStart());
+        }
+        if (dataLines.length) {
+          try {
+            onEvent(eventName, JSON.parse(dataLines.join('\n')));
+          } catch (_) {}
+        }
+      }
+    }
+  }
+
+  async function startRun(ev) {
+    ev.preventDefault();
+    if (state.authRequired && !state.token) {
+      updateAuthUi(true);
+      return;
+    }
+    const url = $('urlInput').value.trim();
+    if (!url) return;
+    const mode = $('modeSelect').value;
+    const timeoutVal = Number($('optTimeout').value) || 30000;
+    const ua = $('optUa').value.trim() || undefined;
+
+    const payload = state.op === 'fetch'
+      ? { url, fetch_mode: mode, page_timeout_ms: timeoutVal, user_agent: ua, stream: true }
+      : {
+          url,
+          fetch_mode: mode,
+          page_timeout_ms: timeoutVal,
+          user_agent: ua,
+          max_depth: Number($('optDepth').value),
+          max_pages: Number($('optPages').value),
+          deadline_ms: Number($('optDeadline').value),
+          include_paths: $('optInclude').value.split(',').map((s) => s.trim()).filter(Boolean),
+          exclude_paths: $('optExclude').value.split(',').map((s) => s.trim()).filter(Boolean),
+          stream: true,
+        };
+
+    if (state.abortCtrl) state.abortCtrl.abort();
+    state.abortCtrl = new AbortController();
+    state.liveStages = [];
+    state.livePages = [];
+    state.liveSitemapMs = 0;
+    state.liveSitemapUrls = 0;
+    state.runResult = null;
+    state.selectedCrawlIdx = 0;
+
+    $('startBtn').disabled = true;
+    $('cancelBtn').style.display = '';
+    $('livePanel').style.display = '';
+    $('resultPanel').style.display = 'none';
+    $('stageLog').innerHTML = '';
+    $('liveWaterfall').innerHTML = '';
+    $('liveBadge').className = 'badge info';
+    $('liveBadge').textContent = t('running');
+    $('liveSummary').textContent = `${state.op.toUpperCase()} (${mode}) ${url}`;
+
+    const startedAt = performance.now();
+    clearInterval(state.timerId);
+    state.timerId = setInterval(() => {
+      $('liveTimer').textContent = fmtMs(performance.now() - startedAt);
+    }, 50);
+
+    try {
+      const endpoint = state.op === 'fetch' ? '/api/fetch' : '/api/crawl';
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+        signal: state.abortCtrl.signal,
+      });
+      if (res.status === 401) {
+        state.token = '';
+        updateAuthUi(true);
+        throw new Error('Unauthorized');
+      }
+      if (!res.ok) {
+        let msg = `HTTP ${res.status}`;
+        try {
+          const j = await res.json();
+          if (j.error) msg = j.error;
+        } catch (_) {}
+        throw new Error(msg);
+      }
+
+      let donePayload = null;
+      await consumeSse(res, (eventName, data) => {
+        if (eventName === 'stage') {
+          if (data.stage === 'sitemap_done') {
+            state.liveSitemapMs = data.stage_ms || 0;
+            const m = String(data.detail || '').match(/(\d+)/);
+            state.liveSitemapUrls = m ? Number(m[1]) : 0;
+          }
+          appendStageLog(data);
+        } else if (eventName === 'page') {
+          state.livePages.push(data);
+          if (state.op === 'crawl') {
+            $('liveSummary').textContent = `CRAWL (${mode}) · ${state.livePages.length} pages`;
+            renderLiveWaterfall();
+          }
+        } else if (eventName === 'done') {
+          donePayload = data;
+        }
+      });
+
+      clearInterval(state.timerId);
+      const total = (donePayload && (donePayload.total_ms || (donePayload.timing && donePayload.timing.total_ms))) || (performance.now() - startedAt);
+      $('liveTimer').textContent = fmtMs(total);
+      $('liveBadge').className = 'badge ok';
+      $('liveBadge').textContent = t('done');
+
+      if (state.op === 'fetch') {
+        const page = state.livePages[0] ? state.livePages[0].page : null;
+        if (page) {
+          state.runResult = { kind: 'fetch', page };
+          if (page.timing) {
+            $('liveWaterfall').innerHTML = renderPageTimingCard(page.timing);
+          }
+          if (!page.success) {
+            $('liveBadge').className = 'badge err';
+            $('liveBadge').textContent = t('failed');
+          }
+        }
+      } else {
+        state.runResult = {
+          kind: 'crawl',
+          pages: state.livePages,
+          done: donePayload || {},
+        };
+      }
+      renderResults();
+      refreshAll();
+    } catch (err) {
+      clearInterval(state.timerId);
+      if (err && err.name === 'AbortError') {
+        $('liveBadge').className = 'badge warn';
+        $('liveBadge').textContent = t('cancelled');
+      } else {
+        $('liveBadge').className = 'badge err';
+        $('liveBadge').textContent = t('failed');
+        appendStageLog({ elapsed_ms: performance.now() - startedAt, stage: 'error', stage_ms: 0, detail: err.message });
+      }
+    } finally {
+      $('startBtn').disabled = false;
+      $('cancelBtn').style.display = 'none';
+      state.abortCtrl = null;
+    }
+  }
+
+  function renderSinglePageDetail(page) {
+    const statusBadge = page.success
+      ? `<span class="badge ok">HTTP ${page.status_code || 200}</span>`
+      : `<span class="badge err">${esc(page.failure_code || 'ERROR')}: ${esc(page.message || '')}</span>`;
+    const tabsHtml = `<div class="subtabs">
+      <button class="subtab ${state.detailTab === 'md' ? 'active' : ''}" data-dtab="md">${esc(t('tabMd'))} (${fmtBytes((page.markdown || '').length)})</button>
+      <button class="subtab ${state.detailTab === 'timing' ? 'active' : ''}" data-dtab="timing">${esc(t('tabTiming'))}</button>
+      <button class="subtab ${state.detailTab === 'json' ? 'active' : ''}" data-dtab="json">${esc(t('tabJson'))}</button>
+    </div>`;
+    let content = '';
+    if (state.detailTab === 'md') {
+      content = `<pre class="output-box">${esc(page.markdown || page.message || '')}</pre>`;
+    } else if (state.detailTab === 'timing') {
+      content = `<div style="padding:12px;background:#0a0e16;border:1px solid var(--border);border-radius:8px;">${renderPageTimingCard(page.timing)}</div>`;
+    } else {
+      content = `<pre class="output-box">${esc(JSON.stringify(page, null, 2))}</pre>`;
+    }
+    return `<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:10px;font-size:12px;" class="mono">
+      ${statusBadge}
+      <span class="muted">${esc(page.final_url || page.url)}</span>
+    </div>
+    ${tabsHtml}
+    ${content}`;
+  }
+
+  function bindDetailTabClicks(container) {
+    container.querySelectorAll('[data-dtab]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.detailTab = btn.getAttribute('data-dtab');
+        renderResults();
+      });
+    });
+  }
+
+  function renderResults() {
+    if (!state.runResult) return;
+    $('resultPanel').style.display = '';
+    if (state.runResult.kind === 'fetch') {
+      $('crawlResultLayout').style.display = 'none';
+      $('singleResultLayout').style.display = '';
+      $('resultTitle').textContent = `${t('resultTitle')} · ${state.runResult.page.url}`;
+      $('singleResultLayout').innerHTML = renderSinglePageDetail(state.runResult.page);
+      bindDetailTabClicks($('singleResultLayout'));
+    } else {
+      $('singleResultLayout').style.display = 'none';
+      $('crawlResultLayout').style.display = '';
+      const { pages, done } = state.runResult;
+      const stopReason = done.stop_reason || '-';
+      const pending = (done.pending_urls || []).length;
+      $('resultTitle').textContent = `${t('resultTitle')} · ${pages.length} pages (${stopReason})`;
+      $('crawlListHeader').textContent = `Pages: ${pages.length} · ${t('pendingUrls')}: ${pending}`;
+      $('crawlPageList').innerHTML = pages.map((item, idx) => {
+        const p = item.page;
+        const dur = p.timing ? fmtMs(p.timing.total_ms) : '-';
+        return `<div class="page-item ${idx === state.selectedCrawlIdx ? 'selected' : ''}" data-pidx="${idx}">
+          <div style="display:flex;justify-content:space-between;gap:6px;align-items:center;margin-bottom:3px;">
+            <span class="badge ${p.success ? 'ok' : 'err'}">${p.status_code || (p.success ? 'OK' : 'ERR')}</span>
+            <span class="mono muted" style="font-size:11px;">d${item.depth ?? 0} · +${fmtMs(item.started_offset_ms)} · <strong>${dur}</strong></span>
+          </div>
+          <div class="mono truncate" style="max-width:100%;font-size:12px;" title="${esc(p.url)}">${esc(p.url)}</div>
+        </div>`;
+      }).join('');
+      $('crawlPageList').querySelectorAll('[data-pidx]').forEach((el) => {
+        el.addEventListener('click', () => {
+          state.selectedCrawlIdx = Number(el.getAttribute('data-pidx'));
+          renderResults();
+        });
+      });
+      const active = pages[state.selectedCrawlIdx];
+      if (active) {
+        $('crawlDetailPane').innerHTML = renderSinglePageDetail(active.page);
+        bindDetailTabClicks($('crawlDetailPane'));
+      } else {
+        $('crawlDetailPane').innerHTML = `<div class="empty">${t('none')}</div>`;
+      }
+    }
+  }
+
+  function activePageForExport() {
+    if (!state.runResult) return null;
+    if (state.runResult.kind === 'fetch') return state.runResult.page;
+    const item = state.runResult.pages[state.selectedCrawlIdx];
+    return item ? item.page : null;
+  }
+
+  function downloadFile(filename, text, mime) {
+    const blob = new Blob([text], { type: mime });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = filename;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  }
+
+  function setupAutoRefresh() {
+    clearInterval(state.refreshTimer);
+    const ms = Number($('refreshSelect').value);
+    if (ms > 0) {
+      state.refreshTimer = setInterval(refreshAll, ms);
+    }
+  }
+
+  // Event bindings
+  document.querySelectorAll('.tab').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('.tab').forEach((b) => b.classList.remove('active'));
+      document.querySelectorAll('.view').forEach((v) => v.classList.remove('active'));
+      btn.classList.add('active');
+      $(`view-${btn.getAttribute('data-tab')}`).classList.add('active');
+    });
+  });
+
+  document.querySelectorAll('[data-hist]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('[data-hist]').forEach((b) => b.classList.remove('active'));
+      btn.classList.add('active');
+      state.histMode = btn.getAttribute('data-hist');
+      renderStats();
+    });
+  });
+
+  document.querySelectorAll('[data-op]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('[data-op]').forEach((b) => b.classList.remove('active'));
+      btn.classList.add('active');
+      state.op = btn.getAttribute('data-op');
+      updateModeOptions();
+    });
+  });
+
+  $('toggleAdvBtn').addEventListener('click', () => {
+    const p = $('advPanel');
+    p.style.display = p.style.display === 'none' ? '' : 'none';
+  });
+
+  $('runForm').addEventListener('submit', startRun);
+  $('cancelBtn').addEventListener('click', () => {
+    if (state.abortCtrl) state.abortCtrl.abort();
+  });
+
+  $('refreshBtn').addEventListener('click', refreshAll);
+  $('refreshSelect').addEventListener('change', setupAutoRefresh);
+  $('langBtn').addEventListener('click', () => {
+    state.lang = state.lang === 'zh' ? 'en' : 'zh';
+    localStorage.setItem('oxcrawl_lang', state.lang);
+    applyI18n();
+  });
+
+  $('unlockBtn').addEventListener('click', async () => {
+    const val = $('tokenInput').value.trim();
+    if (!val) return;
+    state.token = val;
+    if ($('rememberToken').checked) {
+      localStorage.setItem(TOKEN_KEY, val);
+    } else {
+      sessionStorage.setItem(TOKEN_KEY, val);
+      localStorage.removeItem(TOKEN_KEY);
+    }
+    $('tokenInput').value = '';
+    updateAuthUi(false);
+    await refreshAll();
+  });
+  $('tokenInput').addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter') $('unlockBtn').click();
+  });
+  $('lockBtn').addEventListener('click', () => {
+    state.token = '';
+    sessionStorage.removeItem(TOKEN_KEY);
+    localStorage.removeItem(TOKEN_KEY);
+    updateAuthUi(false);
+  });
+
+  $('clearHistoryBtn').addEventListener('click', async () => {
+    try {
+      await apiJson('/api/history/clear', { method: 'POST' });
+      state.history = [];
+      state.expandedHistoryId = null;
+      renderHistory();
+    } catch (_) {}
+  });
+
+  $('copyMdBtn').addEventListener('click', async () => {
+    const page = activePageForExport();
+    if (!page) return;
+    try {
+      await navigator.clipboard.writeText(page.markdown || '');
+      const prev = $('copyMdBtn').textContent;
+      $('copyMdBtn').textContent = t('copied');
+      setTimeout(() => ($('copyMdBtn').textContent = prev), 1200);
+    } catch (_) {}
+  });
+
+  $('downloadMdBtn').addEventListener('click', () => {
+    const page = activePageForExport();
+    if (!page) return;
+    downloadFile('oxcrawl-page.md', page.markdown || '', 'text/markdown;charset=utf-8');
+  });
+
+  $('downloadJsonBtn').addEventListener('click', () => {
+    if (!state.runResult) return;
+    const payload = state.runResult.kind === 'fetch' ? state.runResult.page : state.runResult;
+    downloadFile('oxcrawl-result.json', JSON.stringify(payload, null, 2), 'application/json;charset=utf-8');
+  });
+
+  // Init
+  state.token = loadStoredToken();
+  applyI18n();
+  updateModeOptions();
+  refreshAll();
+  setupAutoRefresh();
+})();
+</script>
+</body>
+</html>

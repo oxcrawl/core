@@ -12,7 +12,9 @@ use futures_util::stream::FuturesUnordered;
 use url::Url;
 
 use crate::browser::browser_available;
+use crate::history::{PageTraceSummary, now_unix_ms};
 use crate::polling::{self, PageDocument};
+use crate::timing::{CrawlTimingSummary, ProgressTx, elapsed_ms, emit_stage, round_tenths};
 use crate::{LOCAL_IN_FLIGHT, LocalFetchMode, LocalPage, PageQuery, require_http_url};
 
 pub const DEFAULT_CRAWL_DEPTH: u32 = 2;
@@ -52,11 +54,21 @@ pub struct CrawlQuery {
     script: Option<std::sync::Arc<ScriptSite>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+/// One crawled page with its link depth and start offset relative to the crawl start.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct CrawlPageEvent {
+    pub page: LocalPage,
+    pub depth: u32,
+    pub started_offset_ms: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CrawlFinished {
     pub pending_urls: Vec<String>,
     pub stop_reason: String,
     pub seed_success: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timing: Option<CrawlTimingSummary>,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
@@ -64,6 +76,8 @@ pub struct CrawlSiteResult {
     pub pages: Vec<LocalPage>,
     pub pending_urls: Vec<String>,
     pub stop_reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timing: Option<CrawlTimingSummary>,
 }
 
 pub fn parse_crawl_fetch_mode(value: &str) -> Result<CrawlFetchMode, String> {
@@ -186,22 +200,72 @@ pub async fn crawl_collect(
     query: CrawlQuery,
     mut on_page: impl FnMut(LocalPage),
 ) -> CrawlFinished {
+    crawl_collect_with_events(engine, query, "cli", None, |event| on_page(event.page)).await
+}
+
+pub async fn crawl_collect_with_events(
+    engine: &crate::LocalEngine,
+    query: CrawlQuery,
+    source: &str,
+    progress: Option<ProgressTx>,
+    mut on_page: impl FnMut(CrawlPageEvent),
+) -> CrawlFinished {
     let url = query.url.clone();
+    let mode = query.mode_name().to_owned();
+    let started_at_unix_ms = now_unix_ms();
     let started = Instant::now();
     let _active = engine.stats().start_crawl();
-    let (mut pages, done) = engine.jobs.begin_crawl(query).await;
+    let (mut pages, done) = engine.jobs.begin_crawl(query, progress).await;
     let mut page_count = 0u64;
-    while let Some(page) = pages.recv().await {
+    let mut trace_pages = Vec::new();
+    while let Some(event) = pages.recv().await {
         page_count += 1;
         engine.stats().record_crawl_page();
-        on_page(page);
+        trace_pages.push(PageTraceSummary {
+            url: event.page.url.clone(),
+            final_url: event.page.final_url.clone(),
+            depth: event.depth,
+            started_offset_ms: event.started_offset_ms,
+            success: event.page.success,
+            status_code: event.page.status_code,
+            failure_code: event.page.failure_code.clone(),
+            message: event.page.message.clone(),
+            markdown_bytes: event.page.markdown.len(),
+            timing: event.page.timing.clone(),
+        });
+        on_page(event);
     }
-    let finished = done.await.unwrap_or(CrawlFinished {
+    let total_ms = elapsed_ms(started);
+    let mut finished = done.await.unwrap_or(CrawlFinished {
         pending_urls: Vec::new(),
         stop_reason: "frontier_empty".into(),
         seed_success: false,
+        timing: None,
     });
+    let summary = finished.timing.clone().unwrap_or_else(|| {
+        let succeeded = trace_pages.iter().filter(|page| page.success).count();
+        CrawlTimingSummary {
+            total_ms,
+            sitemap_ms: 0.0,
+            sitemap_urls_found: 0,
+            pages_total: trace_pages.len(),
+            pages_succeeded: succeeded,
+            pages_failed: trace_pages.len().saturating_sub(succeeded),
+            upgraded_to_browser: 0,
+        }
+    });
+    finished.timing = Some(summary.clone());
     engine.stats().record_crawl_finish(&finished.stop_reason);
+    engine.stats().history().record_crawl(
+        source,
+        &url,
+        &mode,
+        finished.seed_success,
+        &finished.stop_reason,
+        summary,
+        trace_pages,
+        started_at_unix_ms,
+    );
     tracing::info!(
         url = %url,
         pages = page_count,
@@ -215,34 +279,72 @@ pub async fn crawl_collect(
 
 pub(crate) async fn execute_crawl(
     query: CrawlQuery,
-    page_tx: tokio::sync::mpsc::Sender<LocalPage>,
+    page_tx: tokio::sync::mpsc::Sender<CrawlPageEvent>,
+    progress: Option<ProgressTx>,
 ) -> CrawlFinished {
+    let crawl_started = Instant::now();
     let Some(frontier) = Frontier::new(&query) else {
         let _ = page_tx
-            .send(LocalPage::failed(
-                &query.url,
-                "invalid_url",
-                "validation",
-                "url must be an http or https URL",
-            ))
+            .send(CrawlPageEvent {
+                page: LocalPage::failed(
+                    &query.url,
+                    "invalid_url",
+                    "validation",
+                    "url must be an http or https URL",
+                ),
+                depth: 0,
+                started_offset_ms: 0.0,
+            })
             .await;
         return CrawlFinished {
             pending_urls: Vec::new(),
             stop_reason: "frontier_empty".into(),
             seed_success: false,
+            timing: Some(CrawlTimingSummary {
+                total_ms: elapsed_ms(crawl_started),
+                pages_total: 1,
+                pages_failed: 1,
+                ..CrawlTimingSummary::default()
+            }),
         };
     };
     let mut frontier = frontier;
     let deadline = Instant::now() + query.deadline;
-    let ctx = FetchCtx::from_query(&query);
+    let ctx = FetchCtx::from_query(&query, progress.clone());
     let mut seed_success = false;
     let mut cancelled = false;
+    let mut sitemap_ms = 0.0;
+    let mut sitemap_urls_found = 0usize;
+    let mut pages_total = 0usize;
+    let mut pages_succeeded = 0usize;
+    let mut pages_failed = 0usize;
+    let mut upgraded_to_browser = 0usize;
     loop {
         let deadline_hit = Instant::now() >= deadline;
         match frontier.next_wave(deadline_hit) {
             Wave::Stop => break,
             Wave::Sitemap => {
+                let sitemap_started = Instant::now();
+                let sm_url = sitemap_url(&frontier.seed);
+                emit_stage(
+                    progress.as_ref(),
+                    &sm_url,
+                    "sitemap_start",
+                    crawl_started,
+                    0.0,
+                    None,
+                );
                 let pages = sitemap_pages(&ctx, &frontier.seed, deadline).await;
+                sitemap_ms = elapsed_ms(sitemap_started);
+                sitemap_urls_found = pages.len();
+                emit_stage(
+                    progress.as_ref(),
+                    &sm_url,
+                    "sitemap_done",
+                    crawl_started,
+                    sitemap_ms,
+                    Some(format!("{sitemap_urls_found} urls")),
+                );
                 frontier.finish_sitemap(&pages);
             }
             Wave::Pages(wave) => {
@@ -255,18 +357,41 @@ pub(crate) async fn execute_crawl(
                     let ctx = ctx.clone();
                     let mode = initial_mode(query.fetch_mode);
                     let page_query = page_query(&query, item.url.clone(), mode);
+                    let started_offset_ms = elapsed_ms(crawl_started);
                     pending.push(async move {
                         let doc = fetch_one_page(ctx, page_query).await;
-                        (item.url, item.depth, doc)
+                        (item.url, item.depth, started_offset_ms, doc)
                     });
                 }
-                while let Some((url, depth, doc)) = pending.next().await {
+                while let Some((url, depth, started_offset_ms, doc)) = pending.next().await {
                     outstanding.retain(|(pending_url, _)| pending_url != &url);
                     if depth == 0 {
                         seed_success = doc.page.success;
                     }
+                    pages_total += 1;
+                    if doc.page.success {
+                        pages_succeeded += 1;
+                    } else {
+                        pages_failed += 1;
+                    }
+                    if doc
+                        .page
+                        .timing
+                        .as_ref()
+                        .is_some_and(|timing| timing.upgraded_from_http)
+                    {
+                        upgraded_to_browser += 1;
+                    }
                     let links = doc.links.clone();
-                    if page_tx.send(doc.page).await.is_err() {
+                    if page_tx
+                        .send(CrawlPageEvent {
+                            page: doc.page,
+                            depth,
+                            started_offset_ms,
+                        })
+                        .await
+                        .is_err()
+                    {
                         cancelled = true;
                         break;
                     }
@@ -286,6 +411,15 @@ pub(crate) async fn execute_crawl(
         pending_urls: frontier.pending(),
         stop_reason: frontier.stop.unwrap_or("frontier_empty").to_owned(),
         seed_success,
+        timing: Some(CrawlTimingSummary {
+            total_ms: elapsed_ms(crawl_started),
+            sitemap_ms,
+            sitemap_urls_found,
+            pages_total,
+            pages_succeeded,
+            pages_failed,
+            upgraded_to_browser,
+        }),
     }
 }
 
@@ -295,17 +429,19 @@ struct FetchCtx {
     browser_available: bool,
     user_agent: String,
     page_timeout_ms: u64,
+    progress: Option<ProgressTx>,
     #[cfg(test)]
     script: Option<std::sync::Arc<ScriptSite>>,
 }
 
 impl FetchCtx {
-    fn from_query(query: &CrawlQuery) -> Self {
+    fn from_query(query: &CrawlQuery, progress: Option<ProgressTx>) -> Self {
         Self {
             fetch_mode: query.fetch_mode,
             browser_available: query.browser_available,
             user_agent: query.user_agent.clone(),
             page_timeout_ms: query.page_timeout_ms,
+            progress,
             #[cfg(test)]
             script: query.script.clone(),
         }
@@ -331,10 +467,28 @@ fn page_query(query: &CrawlQuery, url: String, fetch_mode: LocalFetchMode) -> Pa
 async fn fetch_one_page(ctx: FetchCtx, query: PageQuery) -> PageDocument {
     let mut doc = load_page(&ctx, query.clone()).await;
     if should_upgrade(ctx.fetch_mode, &doc, ctx.browser_available) {
+        let initial_http_ms = doc.page.timing.as_ref().map(|timing| timing.total_ms);
+        let upgrade_started = Instant::now();
+        emit_stage(
+            ctx.progress.as_ref(),
+            &query.url,
+            "upgrade_browser",
+            upgrade_started,
+            0.0,
+            Some("thin markdown; retrying with browser".to_owned()),
+        );
         let mut retry = query;
         retry.fetch_mode = LocalFetchMode::Browser;
-        let upgraded = load_page(&ctx, retry).await;
+        let mut upgraded = load_page(&ctx, retry).await;
         if upgraded.page.success {
+            if let Some(timing) = upgraded.page.timing.as_mut() {
+                timing.mode = "http->browser".to_owned();
+                timing.upgraded_from_http = true;
+                timing.initial_http_ms = initial_http_ms;
+                if let Some(http_ms) = initial_http_ms {
+                    timing.total_ms = round_tenths(timing.total_ms + http_ms);
+                }
+            }
             doc = upgraded;
         }
     }
@@ -357,9 +511,7 @@ async fn load_page(ctx: &FetchCtx, query: PageQuery) -> PageDocument {
     if let Some(site) = &ctx.script {
         return site.render(&query).await;
     }
-    #[cfg(not(test))]
-    let _ = ctx;
-    polling::fetch_document(&query).await
+    polling::fetch_document_with_progress(&query, ctx.progress.clone()).await
 }
 
 async fn load_text(ctx: &FetchCtx, url: &str) -> Result<String, String> {
@@ -735,6 +887,7 @@ impl ScriptSite {
                 failure_code: None,
                 failure_stage: None,
                 message: String::new(),
+                timing: None,
             },
             links: links.clone(),
         }
@@ -747,11 +900,11 @@ fn run_script(mut query: CrawlQuery, site: ScriptSite) -> (Vec<LocalPage>, Crawl
     let runtime = compio::runtime::Runtime::new().expect("runtime");
     runtime.block_on(async {
         let (tx, mut rx) = tokio::sync::mpsc::channel(32);
-        let crawl = execute_crawl(query, tx);
+        let crawl = execute_crawl(query, tx, None);
         let collect = async {
             let mut pages = Vec::new();
-            while let Some(page) = rx.recv().await {
-                pages.push(page);
+            while let Some(event) = rx.recv().await {
+                pages.push(event.page);
             }
             pages
         };
@@ -939,6 +1092,7 @@ mod tests {
                 failure_code: None,
                 failure_stage: None,
                 message: String::new(),
+                timing: None,
             },
             LocalPage {
                 url: "https://example.com/b".into(),
@@ -949,6 +1103,7 @@ mod tests {
                 failure_code: None,
                 failure_stage: None,
                 message: String::new(),
+                timing: None,
             },
         ];
         trim_crawl_markdown(&mut pages);

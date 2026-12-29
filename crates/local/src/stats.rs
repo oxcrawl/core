@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use compio::io::AsyncWriteAtExt;
 
+use crate::history::TraceHistory;
 use crate::{LocalFetchMode, LocalPage};
 
 /// Filename inside the data directory used to persist cumulative counters.
@@ -46,6 +47,8 @@ pub enum HttpRoute {
     Metrics,
     Healthz,
     Readyz,
+    Ui,
+    Api,
     Other,
 }
 
@@ -61,6 +64,10 @@ impl HttpRoute {
             Self::Healthz
         } else if path == "/readyz" {
             Self::Readyz
+        } else if path == "/" || path == "/ui" {
+            Self::Ui
+        } else if path == "/api" || path.starts_with("/api/") {
+            Self::Api
         } else {
             Self::Other
         }
@@ -73,6 +80,8 @@ impl HttpRoute {
             Self::Metrics => "metrics",
             Self::Healthz => "healthz",
             Self::Readyz => "readyz",
+            Self::Ui => "ui",
+            Self::Api => "api",
             Self::Other => "other",
         }
     }
@@ -84,16 +93,20 @@ impl HttpRoute {
             Self::Metrics => 2,
             Self::Healthz => 3,
             Self::Readyz => 4,
-            Self::Other => 5,
+            Self::Ui => 5,
+            Self::Api => 6,
+            Self::Other => 7,
         }
     }
 
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 8] = [
         Self::Mcp,
         Self::Stats,
         Self::Metrics,
         Self::Healthz,
         Self::Readyz,
+        Self::Ui,
+        Self::Api,
         Self::Other,
     ];
 }
@@ -573,6 +586,7 @@ pub struct LocalStats {
     mcp_tool_calls: [AtomicU64; McpTool::ALL.len() * 2],
     /// Indexed by `route.index() * 4 + status_class.index()`.
     http_by_route: [AtomicU64; HttpRoute::ALL.len() * StatusClass::ALL.len()],
+    history: TraceHistory,
     persistence: Option<StatsPersistence>,
 }
 
@@ -653,6 +667,7 @@ impl LocalStats {
             crawl_stop_reasons,
             mcp_tool_calls,
             http_by_route,
+            history: TraceHistory::new(),
             persistence: path.map(StatsPersistence::new),
         }
     }
@@ -824,6 +839,10 @@ impl LocalStats {
 
     pub fn http_active_connections(&self) -> u64 {
         self.http_active_connections.load(Ordering::Relaxed)
+    }
+
+    pub fn history(&self) -> &TraceHistory {
+        &self.history
     }
 
     pub fn start_fetch(&self) -> FetchGuard<'_> {
@@ -1243,6 +1262,7 @@ mod tests {
                 failure_code: None,
                 failure_stage: None,
                 message: String::new(),
+                timing: None,
             };
             stats.record_fetch(LocalFetchMode::Http, &page, guard.elapsed_ms().max(42));
         }
@@ -1255,6 +1275,7 @@ mod tests {
             failure_code: Some("fetch_failed".into()),
             failure_stage: Some("acquisition".into()),
             message: "page fetch timed out".into(),
+            timing: None,
         };
         stats.record_fetch(LocalFetchMode::Browser, &timeout_page, 3_000);
         {
@@ -1331,6 +1352,7 @@ mod tests {
             },
             failure_stage: if success { None } else { Some("http".into()) },
             message: String::new(),
+            timing: None,
         }
     }
 

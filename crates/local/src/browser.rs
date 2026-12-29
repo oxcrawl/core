@@ -8,12 +8,13 @@
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio_tungstenite::tungstenite::Message;
 use url::Url;
 
 use crate::polling::{http_get, http_put};
+use crate::timing::{PageTiming, ProgressTx, elapsed_ms, emit_stage};
 use crate::{LocalPage, PageQuery};
 
 const INSTALL: &str = "Browser rendering needs Google Chrome, Microsoft Edge, or Chromium installed on this computer. Install one of them, then retry fetch_mode=browser.";
@@ -59,20 +60,41 @@ pub fn browser_available() -> bool {
     find_browser().is_some()
 }
 
-pub(crate) async fn render_document(query: &PageQuery) -> crate::polling::PageDocument {
+#[derive(Default)]
+struct BrowserTimingParts {
+    browser_launch_ms: Option<f64>,
+    target_create_ms: Option<f64>,
+    page_load_ms: Option<f64>,
+    dom_eval_ms: Option<f64>,
+}
+
+pub(crate) async fn render_document_with_progress(
+    query: &PageQuery,
+    progress: Option<&ProgressTx>,
+) -> crate::polling::PageDocument {
+    let overall_started = Instant::now();
     let Some(browser) = find_browser() else {
+        let mut page = LocalPage::failed(
+            &query.url,
+            "browser_unavailable",
+            "browser",
+            requirement_message(),
+        );
+        page.timing = Some(PageTiming {
+            mode: "browser".to_owned(),
+            total_ms: elapsed_ms(overall_started),
+            ..PageTiming::default()
+        });
         return crate::polling::PageDocument {
-            page: LocalPage::failed(
-                &query.url,
-                "browser_unavailable",
-                "browser",
-                requirement_message(),
-            ),
+            page,
             links: Vec::new(),
         };
     };
-    match render_html(&browser, query).await {
+    let mut parts = BrowserTimingParts::default();
+    match render_html(&browser, query, overall_started, progress, &mut parts).await {
         Ok((final_url, html)) => {
+            let response_bytes = html.len();
+            let parse_started = Instant::now();
             let (markdown, links) = crate::render::html_document(
                 &query.url,
                 &final_url,
@@ -80,6 +102,32 @@ pub(crate) async fn render_document(query: &PageQuery) -> crate::polling::PageDo
                 "text/html",
                 html.as_bytes(),
             );
+            let html_parse_ms = elapsed_ms(parse_started);
+            emit_stage(
+                progress,
+                &final_url,
+                "html_parse",
+                overall_started,
+                html_parse_ms,
+                Some(format!(
+                    "{} bytes markdown, {} links",
+                    markdown.len(),
+                    links.len()
+                )),
+            );
+            let timing = PageTiming {
+                mode: "browser".to_owned(),
+                total_ms: elapsed_ms(overall_started),
+                browser_launch_ms: parts.browser_launch_ms,
+                target_create_ms: parts.target_create_ms,
+                page_load_ms: parts.page_load_ms,
+                dom_eval_ms: parts.dom_eval_ms,
+                html_parse_ms: Some(html_parse_ms),
+                response_bytes,
+                markdown_bytes: markdown.len(),
+                links_found: links.len(),
+                ..PageTiming::default()
+            };
             crate::polling::PageDocument {
                 page: LocalPage {
                     url: query.url.clone(),
@@ -90,14 +138,27 @@ pub(crate) async fn render_document(query: &PageQuery) -> crate::polling::PageDo
                     failure_code: None,
                     failure_stage: None,
                     message: String::new(),
+                    timing: Some(timing),
                 },
                 links,
             }
         }
-        Err(error) => crate::polling::PageDocument {
-            page: LocalPage::failed(&query.url, "fetch_failed", "browser", error),
-            links: Vec::new(),
-        },
+        Err(error) => {
+            let mut page = LocalPage::failed(&query.url, "fetch_failed", "browser", error);
+            page.timing = Some(PageTiming {
+                mode: "browser".to_owned(),
+                total_ms: elapsed_ms(overall_started),
+                browser_launch_ms: parts.browser_launch_ms,
+                target_create_ms: parts.target_create_ms,
+                page_load_ms: parts.page_load_ms,
+                dom_eval_ms: parts.dom_eval_ms,
+                ..PageTiming::default()
+            });
+            crate::polling::PageDocument {
+                page,
+                links: Vec::new(),
+            }
+        }
     }
 }
 
@@ -280,7 +341,11 @@ impl Drop for Launched {
 async fn render_html(
     browser: &InstalledBrowser,
     query: &PageQuery,
+    overall_started: Instant,
+    progress: Option<&ProgressTx>,
+    parts: &mut BrowserTimingParts,
 ) -> Result<(String, String), String> {
+    let launch_started = Instant::now();
     let listener = std::net::TcpListener::bind("127.0.0.1:0")
         .map_err(|error| format!("debug port: {error}"))?;
     let port = listener
@@ -332,9 +397,10 @@ async fn render_html(
     let launched = Launched { child, profile };
     let budget = Duration::from_millis(query.page_timeout_ms);
     let version_url = format!("http://127.0.0.1:{port}/json/version");
-    let started = std::time::Instant::now();
+    let started = Instant::now();
     loop {
         if started.elapsed() > budget {
+            parts.browser_launch_ms = Some(elapsed_ms(launch_started));
             return Err(format!("{} did not open a debugging port", browser.name));
         }
         if http_get(&version_url).await.is_ok() {
@@ -342,10 +408,33 @@ async fn render_html(
         }
         oxcrawl_async::time::sleep(Duration::from_millis(50)).await;
     }
+    let launch_ms = elapsed_ms(launch_started);
+    parts.browser_launch_ms = Some(launch_ms);
+    emit_stage(
+        progress,
+        &query.url,
+        "browser_launch",
+        overall_started,
+        launch_ms,
+        Some(browser.name.to_owned()),
+    );
+    let target_started = Instant::now();
     let encoded = urlencoding_query(&query.url);
     let created = http_put(&format!("http://127.0.0.1:{port}/json/new?{encoded}")).await?;
     let socket = websocket_path(&created)?;
-    let html = cdp_html(port, &socket, &query.url, budget).await?;
+    let (html, target_ms, load_ms, eval_ms) = cdp_html(
+        port,
+        &socket,
+        &query.url,
+        budget,
+        target_started,
+        overall_started,
+        progress.cloned(),
+    )
+    .await?;
+    parts.target_create_ms = Some(target_ms);
+    parts.page_load_ms = Some(load_ms);
+    parts.dom_eval_ms = Some(eval_ms);
     drop(launched);
     Ok((query.url.clone(), html))
 }
@@ -383,7 +472,10 @@ async fn cdp_html(
     socket_path: &str,
     page_url: &str,
     budget: Duration,
-) -> Result<String, String> {
+    target_started: Instant,
+    overall_started: Instant,
+    progress: Option<ProgressTx>,
+) -> Result<(String, f64, f64, f64), String> {
     let stream = oxcrawl_async::timeout(
         budget,
         compio::net::TcpStream::connect(("127.0.0.1".to_owned(), port)),
@@ -396,10 +488,19 @@ async fn cdp_html(
     let path = socket_path.to_owned();
     let page_url = page_url.to_owned();
     let talk = oxcrawl_async::hyper_exec::serve_on_island(async move {
-        read_html(duplex, port, &path, &page_url).await
+        read_html(
+            duplex,
+            port,
+            &path,
+            &page_url,
+            target_started,
+            overall_started,
+            progress.as_ref(),
+        )
+        .await
     });
     oxcrawl_async::pin!(pump, talk);
-    let html = oxcrawl_async::timeout(budget, async {
+    let (html, target_ms, load_ms, eval_ms) = oxcrawl_async::timeout(budget, async {
         oxcrawl_async::select! {
             result = &mut talk => result,
             pump_result = &mut pump => {
@@ -421,7 +522,7 @@ async fn cdp_html(
     if html.is_empty() {
         return Err("browser closed before the page was read".into());
     }
-    Ok(html)
+    Ok((html, target_ms, load_ms, eval_ms))
 }
 
 async fn read_html(
@@ -429,12 +530,25 @@ async fn read_html(
     port: u16,
     socket_path: &str,
     page_url: &str,
-) -> Result<String, String> {
+    target_started: Instant,
+    overall_started: Instant,
+    progress: Option<&ProgressTx>,
+) -> Result<(String, f64, f64, f64), String> {
     use futures_util::{SinkExt, StreamExt};
     let request = format!("ws://127.0.0.1:{port}{socket_path}");
     let (mut socket, _) = tokio_tungstenite::client_async(&request, stream)
         .await
         .map_err(|error| format!("browser socket: {error}"))?;
+    let target_ms = elapsed_ms(target_started);
+    emit_stage(
+        progress,
+        page_url,
+        "target_create",
+        overall_started,
+        target_ms,
+        None,
+    );
+    let load_started = Instant::now();
     socket
         .send(Message::Text(r#"{"id":1,"method":"Page.enable"}"#.into()))
         .await
@@ -450,6 +564,8 @@ async fn read_html(
         .map_err(|error| format!("browser navigate: {error}"))?;
     let evaluate = r#"{"id":3,"method":"Runtime.evaluate","params":{"expression":"document.documentElement.outerHTML","returnByValue":true}}"#;
     let mut sent_evaluate = false;
+    let mut load_ms = 0.0;
+    let mut eval_started = Instant::now();
     while let Some(message) = socket.next().await {
         let message = message.map_err(|error| format!("browser frame: {error}"))?;
         let Message::Text(text) = message else {
@@ -462,6 +578,16 @@ async fn read_html(
         if value.get("method").and_then(|item| item.as_str()) == Some("Page.loadEventFired")
             && !sent_evaluate
         {
+            load_ms = elapsed_ms(load_started);
+            emit_stage(
+                progress,
+                page_url,
+                "page_load",
+                overall_started,
+                load_ms,
+                None,
+            );
+            eval_started = Instant::now();
             socket
                 .send(Message::Text(evaluate.into()))
                 .await
@@ -469,6 +595,15 @@ async fn read_html(
             sent_evaluate = true;
         }
         if value.get("id").and_then(|item| item.as_u64()) == Some(3) {
+            let eval_ms = elapsed_ms(eval_started);
+            emit_stage(
+                progress,
+                page_url,
+                "dom_eval",
+                overall_started,
+                eval_ms,
+                None,
+            );
             let html = value
                 .pointer("/result/result/value")
                 .and_then(|item| item.as_str())
@@ -477,7 +612,7 @@ async fn read_html(
             if html.is_empty() {
                 return Err("browser returned an empty document".into());
             }
-            return Ok(html);
+            return Ok((html, target_ms, load_ms, eval_ms));
         }
     }
     Err("browser closed before the document was read".into())

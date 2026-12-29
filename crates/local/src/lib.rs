@@ -11,6 +11,7 @@ mod bridge;
 mod browser;
 mod crawl;
 mod driver;
+mod history;
 mod http;
 mod logging;
 mod mcp;
@@ -20,18 +21,24 @@ mod render;
 #[cfg(unix)]
 mod resident;
 mod stats;
+mod timing;
+mod web;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Instant;
 
 pub use browser::{
     browser_available, requirement_message as browser_requirement, status_line as browser_status,
 };
 pub use crawl::{
-    CrawlFetchMode, CrawlFinished, CrawlQuery, CrawlSiteResult, crawl_collect, crawl_limits,
-    parse_crawl_fetch_mode, trim_crawl_markdown,
+    CrawlFetchMode, CrawlFinished, CrawlPageEvent, CrawlQuery, CrawlSiteResult, crawl_collect,
+    crawl_collect_with_events, crawl_limits, parse_crawl_fetch_mode, trim_crawl_markdown,
 };
 pub use driver::label as driver_label;
+pub use history::{
+    CrawlTraceDetail, MAX_RECENT_TRACES, PageTraceSummary, TraceHistory, TraceRecord,
+};
 pub use http::{serve_mcp_http, serve_metrics_http};
 pub use logging::{LogFormat, init_logging, parse_log_format, resolve_log_format};
 pub use mcp::{LocalMcp, serve_stdio};
@@ -47,6 +54,7 @@ pub use stats::{
     McpTool, PERSIST_FLUSH_INTERVAL, PersistedCounters, PersistedHistogram, STATS_FILE_NAME,
     StatsSnapshot, read_persisted_counters, resolve_data_dir,
 };
+pub use timing::{CrawlTimingSummary, HttpHopTiming, PageTiming, ProgressEvent, ProgressTx};
 
 /// Pages one local process may fetch at the same time.
 pub const LOCAL_IN_FLIGHT: usize = 256;
@@ -69,6 +77,8 @@ pub struct LocalPage {
     pub failure_stage: Option<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timing: Option<PageTiming>,
 }
 
 /// How a local fetch reads the page.
@@ -120,6 +130,7 @@ impl LocalPage {
             failure_code: Some(code.to_owned()),
             failure_stage: Some(stage.to_owned()),
             message: message.into(),
+            timing: None,
         }
     }
 }
@@ -283,15 +294,33 @@ pub async fn bootstrap_with_data_dir(
 
 /// Fetches one page on the compio runtime.
 pub async fn fetch_page(engine: &LocalEngine, query: PageQuery) -> LocalPage {
+    fetch_page_with_options(engine, query, "cli", None).await
+}
+
+/// Fetches one page on the compio runtime with an explicit trace source and optional
+/// live progress channel.
+pub async fn fetch_page_with_options(
+    engine: &LocalEngine,
+    query: PageQuery,
+    source: &str,
+    progress: Option<ProgressTx>,
+) -> LocalPage {
     let mode = query.fetch_mode;
+    let started_at_unix_ms = history::now_unix_ms();
+    let started = Instant::now();
     let guard = engine.stats.start_fetch();
     let page = if let Err(error) = require_http_url(&query.url) {
         LocalPage::failed(&query.url, "invalid_url", "validation", error)
     } else {
-        engine.jobs.one(query).await
+        engine.jobs.one_with_progress(query, progress).await
     };
     let duration_ms = guard.elapsed_ms();
+    let elapsed = timing::elapsed_ms(started);
     engine.stats.record_fetch(mode, &page, duration_ms);
+    engine
+        .stats
+        .history()
+        .record_single_fetch(source, mode, &page, elapsed, started_at_unix_ms);
     log_fetch(mode, &page, duration_ms);
     page
 }
@@ -300,6 +329,15 @@ pub async fn fetch_page(engine: &LocalEngine, query: PageQuery) -> LocalPage {
 ///
 /// An invalid URL becomes that input's failure and does not cancel the rest.
 pub async fn fetch_pages(engine: &LocalEngine, queries: Vec<PageQuery>) -> Vec<LocalPage> {
+    fetch_pages_with_source(engine, queries, "cli").await
+}
+
+/// Fetches many pages at once and records a trace under `source`.
+pub async fn fetch_pages_with_source(
+    engine: &LocalEngine,
+    queries: Vec<PageQuery>,
+    source: &str,
+) -> Vec<LocalPage> {
     if let Err(error) = batch_size(queries.len()) {
         let url = queries
             .first()
@@ -312,6 +350,12 @@ pub async fn fetch_pages(engine: &LocalEngine, queries: Vec<PageQuery>) -> Vec<L
             error,
         )];
     }
+    let started_at_unix_ms = history::now_unix_ms();
+    let started = Instant::now();
+    let batch_mode = queries
+        .first()
+        .map(|query| query.fetch_mode)
+        .unwrap_or(LocalFetchMode::Http);
     let modes: Vec<LocalFetchMode> = queries.iter().map(|query| query.fetch_mode).collect();
     let results = engine
         .jobs
@@ -323,6 +367,13 @@ pub async fn fetch_pages(engine: &LocalEngine, queries: Vec<PageQuery>) -> Vec<L
         log_fetch(mode, &page, duration_ms);
         pages.push(page);
     }
+    engine.stats.history().record_batch_fetch(
+        source,
+        batch_mode,
+        &pages,
+        timing::elapsed_ms(started),
+        started_at_unix_ms,
+    );
     pages
 }
 
@@ -438,6 +489,7 @@ mod tests {
             failure_code: None,
             failure_stage: None,
             message: String::new(),
+            timing: None,
         };
         let encoded = serde_json::to_string(&page).unwrap();
         assert!(encoded.contains("\"markdown\":\"# Hello\""));

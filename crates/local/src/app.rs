@@ -18,6 +18,7 @@ use rmcp::transport::streamable_http_server::tower::{
 };
 use tracing::Instrument as _;
 
+use crate::web::{web_protected_routes, web_public_routes};
 use crate::{HttpRoute, LocalEngine, LocalMcp, browser_status, tokens_match};
 
 const REQUEST_ID_HEADER: HeaderName = HeaderName::from_static("x-request-id");
@@ -48,6 +49,7 @@ pub(crate) fn mcp_router(
         Arc::new(LocalSessionManager::default()),
         config,
     );
+    let auth_required = token.is_some();
     let protected = Router::new()
         .nest_service("/mcp", mcp)
         .route(
@@ -70,6 +72,7 @@ pub(crate) fn mcp_router(
                 }
             }),
         )
+        .merge(web_protected_routes(engine.clone()))
         .layer(axum::middleware::from_fn({
             let engine = engine.clone();
             move |request: Request, next: Next| {
@@ -79,12 +82,16 @@ pub(crate) fn mcp_router(
             }
         }));
     let probes = probe_routes(engine.clone(), shutdown);
-    probes.merge(protected).layer(axum::middleware::from_fn(
-        move |request: Request, next: Next| {
-            let engine = engine.clone();
-            async move { observe_request(&engine, request, next).await }
-        },
-    ))
+    let public_ui = web_public_routes(engine.clone(), auth_required);
+    probes
+        .merge(public_ui)
+        .merge(protected)
+        .layer(axum::middleware::from_fn(
+            move |request: Request, next: Next| {
+                let engine = engine.clone();
+                async move { observe_request(&engine, request, next).await }
+            },
+        ))
 }
 
 /// Read-only router for `--metrics-listen`: exposes `/metrics`, `/healthz`, and `/readyz`

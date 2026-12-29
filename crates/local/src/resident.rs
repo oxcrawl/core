@@ -547,26 +547,65 @@ async fn serve_crawl(
                     pending_urls: Vec::new(),
                     stop_reason: "frontier_empty".to_owned(),
                     seed_success: false,
+                    timing: None,
                 },
             )
             .await;
         }
     };
+    let mode = query.mode_name().to_owned();
+    let started_at_unix_ms = crate::history::now_unix_ms();
     let started = Instant::now();
     let _active = engine.stats().start_crawl();
-    let (mut pages, done) = engine.jobs.begin_crawl(query).await;
+    let (mut pages, done) = engine.jobs.begin_crawl(query, None).await;
     let mut page_count = 0u64;
-    while let Some(page) = pages.recv().await {
+    let mut trace_pages = Vec::new();
+    while let Some(event) = pages.recv().await {
         page_count += 1;
         engine.stats().record_crawl_page();
-        write_compio_json(&mut stream, &page).await?;
+        trace_pages.push(crate::history::PageTraceSummary {
+            url: event.page.url.clone(),
+            final_url: event.page.final_url.clone(),
+            depth: event.depth,
+            started_offset_ms: event.started_offset_ms,
+            success: event.page.success,
+            status_code: event.page.status_code,
+            failure_code: event.page.failure_code.clone(),
+            message: event.page.message.clone(),
+            markdown_bytes: event.page.markdown.len(),
+            timing: event.page.timing.clone(),
+        });
+        write_compio_json(&mut stream, &event.page).await?;
     }
     let finished = done.await.unwrap_or(CrawlFinished {
         pending_urls: Vec::new(),
         stop_reason: "frontier_empty".to_owned(),
         seed_success: false,
+        timing: None,
     });
     engine.stats().record_crawl_finish(&finished.stop_reason);
+    let summary = finished.timing.clone().unwrap_or_else(|| {
+        let succeeded = trace_pages.iter().filter(|page| page.success).count();
+        crate::CrawlTimingSummary {
+            total_ms: crate::timing::elapsed_ms(started),
+            sitemap_ms: 0.0,
+            sitemap_urls_found: 0,
+            pages_total: trace_pages.len(),
+            pages_succeeded: succeeded,
+            pages_failed: trace_pages.len().saturating_sub(succeeded),
+            upgraded_to_browser: 0,
+        }
+    });
+    engine.stats().history().record_crawl(
+        "cli",
+        &url,
+        &mode,
+        finished.seed_success,
+        &finished.stop_reason,
+        summary,
+        trace_pages,
+        started_at_unix_ms,
+    );
     tracing::info!(
         url = %url,
         pages = page_count,

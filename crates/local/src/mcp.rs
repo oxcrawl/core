@@ -9,8 +9,9 @@ use tracing::Instrument as _;
 
 use crate::{
     CrawlQuery, CrawlSiteResult, LocalEngine, LocalPage, LocalPolicy, McpTool, Overrides,
-    PageQuery, crawl_collect, crawl_limits, fetch_page_bridged, fetch_pages_bridged,
-    page_timeout_ms, parse_crawl_fetch_mode, parse_fetch_mode, trim_crawl_markdown,
+    PageQuery, crawl_collect_with_events, crawl_limits, fetch_page_with_options,
+    fetch_pages_with_source, page_timeout_ms, parse_crawl_fetch_mode, parse_fetch_mode,
+    trim_crawl_markdown,
 };
 
 #[derive(Clone)]
@@ -163,7 +164,9 @@ impl LocalMcp {
                         page_timeout_ms,
                         args.user_agent,
                     ) {
-                        Ok(query) => fetch_page_bridged(self.engine.clone(), query).await,
+                        Ok(query) => {
+                            fetch_page_with_options(&self.engine, query, "mcp", None).await
+                        }
                         Err(error) => crate::LocalPage::failed(
                             &args.url,
                             "invalid_options",
@@ -221,7 +224,7 @@ impl LocalMcp {
                             }
                         }
                     }
-                    fetch_pages_bridged(self.engine.clone(), queries).await
+                    fetch_pages_with_source(&self.engine, queries, "mcp").await
                 }
                 (Err(error), _) | (_, Err(error)) => {
                     let url = args.urls.first().cloned().unwrap_or_default();
@@ -256,7 +259,10 @@ impl LocalMcp {
                 Ok(query) => {
                     let mut pages = Vec::new();
                     let finished =
-                        crawl_collect(&self.engine, query, |page| pages.push(page)).await;
+                        crawl_collect_with_events(&self.engine, query, "mcp", None, |event| {
+                            pages.push(event.page);
+                        })
+                        .await;
                     trim_crawl_markdown(&mut pages);
                     let ok = finished.seed_success;
                     (
@@ -264,6 +270,7 @@ impl LocalMcp {
                             pages,
                             pending_urls: finished.pending_urls,
                             stop_reason: finished.stop_reason,
+                            timing: finished.timing,
                         },
                         ok,
                     )
@@ -278,6 +285,7 @@ impl LocalMcp {
                         )],
                         pending_urls: Vec::new(),
                         stop_reason: "frontier_empty".into(),
+                        timing: None,
                     },
                     false,
                 ),

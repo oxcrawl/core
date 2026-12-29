@@ -14,6 +14,7 @@ use rustls::ClientConnection;
 use url::Url;
 
 use crate::render::html_document;
+use crate::timing::{HttpHopTiming, PageTiming, ProgressTx, elapsed_ms, emit_stage};
 use crate::{LOCAL_IN_FLIGHT, LocalFetchMode, LocalPage, PageQuery};
 
 /// One local fetch plus the absolute links extracted from its HTML.
@@ -48,16 +49,38 @@ enum Link {
 }
 
 pub(crate) async fn fetch_one(query: &PageQuery) -> LocalPage {
-    fetch_document(query).await.page
+    fetch_document_with_progress(query, None).await.page
 }
 
-pub(crate) async fn fetch_document(query: &PageQuery) -> PageDocument {
+pub(crate) async fn fetch_one_with_progress(
+    query: &PageQuery,
+    progress: Option<ProgressTx>,
+) -> LocalPage {
+    fetch_document_with_progress(query, progress).await.page
+}
+
+pub(crate) async fn fetch_document_with_progress(
+    query: &PageQuery,
+    progress: Option<ProgressTx>,
+) -> PageDocument {
     if query.fetch_mode == LocalFetchMode::Browser {
-        return crate::browser::render_document(query).await;
+        return crate::browser::render_document_with_progress(query, progress.as_ref()).await;
     }
-    let failed = |code: &str, stage: &str, message: String| PageDocument {
-        page: LocalPage::failed(&query.url, code, stage, message),
-        links: Vec::new(),
+    let started = Instant::now();
+    let failed = |code: &str, stage: &str, message: String, hops: Vec<HttpHopTiming>| {
+        let mut page = LocalPage::failed(&query.url, code, stage, message);
+        page.timing = Some(PageTiming::from_http_hops(
+            hops,
+            None,
+            0,
+            0,
+            0,
+            elapsed_ms(started),
+        ));
+        PageDocument {
+            page,
+            links: Vec::new(),
+        }
     };
     let page_url = match Url::parse(&query.url) {
         Ok(url) if url.scheme() == "http" || url.scheme() == "https" => url,
@@ -66,13 +89,23 @@ pub(crate) async fn fetch_document(query: &PageQuery) -> PageDocument {
                 "invalid_url",
                 "validation",
                 "url must be an http or https URL".into(),
+                Vec::new(),
             );
         }
     };
     let budget = Duration::from_millis(query.page_timeout_ms);
+    let mut hops = Vec::new();
     let response = match oxcrawl_async::timeout(
         budget,
-        get(&page_url, MAX_REDIRECTS, &query.user_agent),
+        request_timed(
+            "GET",
+            &page_url,
+            MAX_REDIRECTS,
+            &query.user_agent,
+            &mut hops,
+            started,
+            progress.as_ref(),
+        ),
     )
     .await
     {
@@ -82,15 +115,23 @@ pub(crate) async fn fetch_document(query: &PageQuery) -> PageDocument {
                 "incomplete_body",
                 "http",
                 "response exceeds the body limit".into(),
+                hops,
             );
         }
         Ok(Err(GetError::Transport(error))) => {
-            return failed("fetch_failed", "acquisition", error);
+            return failed("fetch_failed", "acquisition", error, hops);
         }
         Err(_) => {
-            return failed("fetch_failed", "acquisition", "page fetch timed out".into());
+            return failed(
+                "fetch_failed",
+                "acquisition",
+                "page fetch timed out".into(),
+                hops,
+            );
         }
     };
+    let response_bytes = response.body.len();
+    let parse_started = Instant::now();
     let (markdown, links) = html_document(
         &query.url,
         &response.final_url,
@@ -98,7 +139,28 @@ pub(crate) async fn fetch_document(query: &PageQuery) -> PageDocument {
         &response.content_type,
         &response.body,
     );
+    let html_parse_ms = elapsed_ms(parse_started);
+    emit_stage(
+        progress.as_ref(),
+        &response.final_url,
+        "html_parse",
+        started,
+        html_parse_ms,
+        Some(format!(
+            "{} bytes markdown, {} links",
+            markdown.len(),
+            links.len()
+        )),
+    );
     let success = (200..300).contains(&response.status);
+    let timing = PageTiming::from_http_hops(
+        hops,
+        Some(html_parse_ms),
+        response_bytes,
+        markdown.len(),
+        links.len(),
+        elapsed_ms(started),
+    );
     PageDocument {
         page: LocalPage {
             url: query.url.clone(),
@@ -113,6 +175,7 @@ pub(crate) async fn fetch_document(query: &PageQuery) -> PageDocument {
             } else {
                 format!("HTTP {}", response.status)
             },
+            timing: Some(timing),
         },
         links: if success { links } else { Vec::new() },
     }
@@ -196,6 +259,8 @@ pub(crate) async fn fetch_many(
 enum Job {
     One {
         query: PageQuery,
+        enqueued_at: Instant,
+        progress: Option<ProgressTx>,
         reply: tokio::sync::oneshot::Sender<LocalPage>,
     },
     Many {
@@ -205,7 +270,8 @@ enum Job {
     },
     Crawl {
         query: crate::crawl::CrawlQuery,
-        page_tx: tokio::sync::mpsc::Sender<LocalPage>,
+        page_tx: tokio::sync::mpsc::Sender<crate::crawl::CrawlPageEvent>,
+        progress: Option<ProgressTx>,
         done_tx: tokio::sync::oneshot::Sender<crate::crawl::CrawlFinished>,
     },
 }
@@ -222,9 +288,21 @@ pub(crate) fn start_jobs() -> PollingJobs {
     compio::runtime::spawn(async move {
         while let Some(job) = rx.recv().await {
             match job {
-                Job::One { query, reply } => {
+                Job::One {
+                    query,
+                    enqueued_at,
+                    progress,
+                    reply,
+                } => {
                     compio::runtime::spawn(async move {
-                        let _ = reply.send(fetch_one(&query).await);
+                        let queue_wait_ms = elapsed_ms(enqueued_at);
+                        let mut page = fetch_one_with_progress(&query, progress).await;
+                        if let Some(timing) = page.timing.as_mut() {
+                            timing.queue_wait_ms = queue_wait_ms;
+                            timing.total_ms =
+                                crate::timing::round_tenths(timing.total_ms + queue_wait_ms);
+                        }
+                        let _ = reply.send(page);
                     })
                     .detach();
                 }
@@ -241,10 +319,11 @@ pub(crate) fn start_jobs() -> PollingJobs {
                 Job::Crawl {
                     query,
                     page_tx,
+                    progress,
                     done_tx,
                 } => {
                     compio::runtime::spawn(async move {
-                        let finished = crate::crawl::execute_crawl(query, page_tx).await;
+                        let finished = crate::crawl::execute_crawl(query, page_tx, progress).await;
                         let _ = done_tx.send(finished);
                     })
                     .detach();
@@ -257,13 +336,19 @@ pub(crate) fn start_jobs() -> PollingJobs {
 }
 
 impl PollingJobs {
-    pub(crate) async fn one(&self, query: PageQuery) -> LocalPage {
+    pub(crate) async fn one_with_progress(
+        &self,
+        query: PageQuery,
+        progress: Option<ProgressTx>,
+    ) -> LocalPage {
         let url = query.url.clone();
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
         if self
             .tx
             .send(Job::One {
                 query,
+                enqueued_at: Instant::now(),
+                progress,
                 reply: reply_tx,
             })
             .await
@@ -322,8 +407,9 @@ impl PollingJobs {
     pub(crate) async fn begin_crawl(
         &self,
         query: crate::crawl::CrawlQuery,
+        progress: Option<ProgressTx>,
     ) -> (
-        tokio::sync::mpsc::Receiver<LocalPage>,
+        tokio::sync::mpsc::Receiver<crate::crawl::CrawlPageEvent>,
         tokio::sync::oneshot::Receiver<crate::crawl::CrawlFinished>,
     ) {
         let (page_tx, page_rx) = tokio::sync::mpsc::channel(32);
@@ -333,6 +419,7 @@ impl PollingJobs {
             .send(Job::Crawl {
                 query,
                 page_tx,
+                progress,
                 done_tx,
             })
             .await;
@@ -423,16 +510,52 @@ async fn request(
     redirects_left: u32,
     user_agent: &str,
 ) -> Result<Got, GetError> {
+    let mut hops = Vec::new();
+    request_timed(
+        method,
+        url,
+        redirects_left,
+        user_agent,
+        &mut hops,
+        Instant::now(),
+        None,
+    )
+    .await
+}
+
+async fn request_timed(
+    method: &str,
+    url: &Url,
+    redirects_left: u32,
+    user_agent: &str,
+    hops: &mut Vec<HttpHopTiming>,
+    overall_started: Instant,
+    progress: Option<&ProgressTx>,
+) -> Result<Got, GetError> {
+    let hop_started = Instant::now();
+    let url_str = url.as_str();
     let host = url
         .host_str()
         .ok_or_else(|| GetError::Transport("url has no host".into()))?;
     let port = url
         .port_or_known_default()
         .ok_or_else(|| GetError::Transport("url has no port".into()))?;
+    let connect_started = Instant::now();
     let mut stream = compio::net::TcpStream::connect((host.to_owned(), port))
         .await
         .map_err(|error| GetError::Transport(error.to_string()))?;
+    let tcp_connect_ms = elapsed_ms(connect_started);
+    emit_stage(
+        progress,
+        url_str,
+        "tcp_connect",
+        overall_started,
+        tcp_connect_ms,
+        Some(format!("{host}:{port}")),
+    );
+    let mut tls_handshake_ms = None;
     let mut link = if url.scheme() == "https" {
+        let tls_started = Instant::now();
         let server_name = rustls::pki_types::ServerName::try_from(host.to_owned())
             .map_err(|_| GetError::Transport(format!("invalid TLS server name {host}")))?;
         let mut conn = ClientConnection::new(tls_config(), server_name)
@@ -441,6 +564,16 @@ async fn request(
         let tls_eof = handshake(&mut stream, &mut conn, &mut pending_plain)
             .await
             .map_err(|error| GetError::Transport(error.to_string()))?;
+        let tls_ms = elapsed_ms(tls_started);
+        tls_handshake_ms = Some(tls_ms);
+        emit_stage(
+            progress,
+            url_str,
+            "tls_handshake",
+            overall_started,
+            tls_ms,
+            None,
+        );
         Link::Tls {
             stream: Box::new(stream),
             conn: Box::new(conn),
@@ -450,11 +583,33 @@ async fn request(
     } else {
         Link::Plain(stream)
     };
+    let write_started = Instant::now();
     let request_buf = request_bytes(method, url, user_agent);
     link.write_all(&request_buf)
         .await
         .map_err(|error| GetError::Transport(error.to_string()))?;
-    let (status, headers, body) = read_response(&mut link).await?;
+    let request_write_ms = elapsed_ms(write_started);
+    emit_stage(
+        progress,
+        url_str,
+        "request_write",
+        overall_started,
+        request_write_ms,
+        None,
+    );
+    let (status, headers, body, ttfb_ms, body_read_ms) =
+        read_response_timed(&mut link, url_str, overall_started, progress).await?;
+    hops.push(HttpHopTiming {
+        url: url_str.to_owned(),
+        status,
+        tcp_connect_ms,
+        tls_handshake_ms,
+        request_write_ms,
+        ttfb_ms,
+        body_read_ms,
+        body_bytes: body.len(),
+        total_ms: elapsed_ms(hop_started),
+    });
     if matches!(status, 301 | 302 | 303 | 307 | 308) {
         if redirects_left == 0 {
             return Err(GetError::Transport("too many redirects".into()));
@@ -465,7 +620,24 @@ async fn request(
         if next.scheme() != "http" && next.scheme() != "https" {
             return Err(GetError::Transport("redirect left http".into()));
         }
-        return Box::pin(request(method, &next, redirects_left - 1, user_agent)).await;
+        emit_stage(
+            progress,
+            url_str,
+            "redirect",
+            overall_started,
+            elapsed_ms(hop_started),
+            Some(format!("HTTP {status} -> {next}")),
+        );
+        return Box::pin(request_timed(
+            method,
+            &next,
+            redirects_left - 1,
+            user_agent,
+            hops,
+            overall_started,
+            progress,
+        ))
+        .await;
     }
     let content_type = header_value(&headers, "content-type")
         .unwrap_or("")
@@ -539,7 +711,13 @@ fn resolve_location(current: &Url, location: &str) -> Result<Url, GetError> {
         .map_err(|error| GetError::Transport(error.to_string()))
 }
 
-async fn read_response(link: &mut Link) -> Result<(u16, Vec<(String, String)>, Vec<u8>), GetError> {
+async fn read_response_timed(
+    link: &mut Link,
+    url_str: &str,
+    overall_started: Instant,
+    progress: Option<&ProgressTx>,
+) -> Result<(u16, Vec<(String, String)>, Vec<u8>, f64, f64), GetError> {
+    let ttfb_started = Instant::now();
     let mut raw = Vec::new();
     let header_end = loop {
         if let Some(end) = header_split(&raw) {
@@ -558,12 +736,21 @@ async fn read_response(link: &mut Link) -> Result<(u16, Vec<(String, String)>, V
             ));
         }
     };
+    let ttfb_ms = elapsed_ms(ttfb_started);
     let head = String::from_utf8_lossy(&raw[..header_end]).into_owned();
     let mut lines = head.split("\r\n");
     let status = lines
         .next()
         .and_then(parse_status)
         .ok_or_else(|| GetError::Transport("response status line is invalid".into()))?;
+    emit_stage(
+        progress,
+        url_str,
+        "ttfb",
+        overall_started,
+        ttfb_ms,
+        Some(format!("HTTP {status}")),
+    );
     let mut headers = Vec::new();
     for line in lines {
         if line.is_empty() {
@@ -575,6 +762,7 @@ async fn read_response(link: &mut Link) -> Result<(u16, Vec<(String, String)>, V
         headers.push((name.trim().to_ascii_lowercase(), value.trim().to_owned()));
     }
     raw.drain(..header_end + 4);
+    let body_started = Instant::now();
     let body = if header_is(&headers, "transfer-encoding", "chunked") {
         read_chunks(link, raw).await?
     } else if let Some(length) = content_length(&headers)? {
@@ -582,7 +770,16 @@ async fn read_response(link: &mut Link) -> Result<(u16, Vec<(String, String)>, V
     } else {
         read_until_close(link, raw).await?
     };
-    Ok((status, headers, body))
+    let body_read_ms = elapsed_ms(body_started);
+    emit_stage(
+        progress,
+        url_str,
+        "body_read",
+        overall_started,
+        body_read_ms,
+        Some(format!("{} bytes", body.len())),
+    );
+    Ok((status, headers, body, ttfb_ms, body_read_ms))
 }
 
 fn header_split(raw: &[u8]) -> Option<usize> {
