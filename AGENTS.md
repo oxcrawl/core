@@ -52,3 +52,5 @@ integration call sites and their limits are in scripts/io-contract.json.
 - Preserve unrelated worktree changes. No production AWS apply, service update,
   host upgrade or data migration before concrete plans, backups, rollback and
   user approval. Read-only inspection is allowed.
+- Direct commits and merges to `main` are allowed at the current stage; do not
+  create separate feature branches or pull requests unless explicitly requested.

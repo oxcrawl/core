@@ -1,5 +1,5 @@
 ---
-description: Develop directly on develop by default. Clear rustc warnings before committing. Before merging into main, pass CI and outperform Crawl4AI on speed, latency, content, and success rate. Compare the entire blog.ffgan.com site in every CI run.
+description: Develop and commit directly on main at the current stage without separate branches. Clear rustc warnings before committing. Before merging into main, pass CI and outperform Crawl4AI on speed, latency, content, and success rate. Compare the entire blog.ffgan.com site in every CI run.
 alwaysApply: true
 ---
 
@@ -9,7 +9,7 @@ This repository is a Rust implementation of Crawl4AI (`unclecode/crawl4ai`). Cra
 
 ## Branches
 
-Use `develop` for everyday changes and commits. Routine work stays off `feature/*` and `main`. Merge only release-ready changes into `main`.
+Direct commits and merges to `main` are allowed at the current stage. Do not create separate branches (`develop`, `feature/*`, etc.) or pull requests unless explicitly requested.
 
 ## Before committing
 
