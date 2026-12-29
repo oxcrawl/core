@@ -34,6 +34,7 @@ async fn serve_polling(
     let listener = compio::net::TcpListener::bind(addr).await?;
     let bound = listener.local_addr()?;
     eprintln!("oxcrawl-local listening on http://{bound}/mcp");
+    let engine = server.engine().clone();
     let app = mcp_router(server, token, allowed_hosts);
     oxcrawl_async::island::initialize();
     let mut builder = Builder::new(TokioExecutor::new());
@@ -108,6 +109,9 @@ async fn serve_polling(
         permits.acquire_many(CONNECTIONS as u32),
     )
     .await;
+    if let Err(error) = engine.flush_stats().await {
+        tracing::warn!(%error, "failed to flush runtime stats on shutdown");
+    }
     Ok(bound)
 }
 
@@ -169,5 +173,254 @@ mod tests {
 
         let _ = shutdown_tx.send(true);
         server_thread.join().unwrap();
+    }
+
+    fn http_get(addr: SocketAddr, path: &str, token: Option<&str>) -> (u16, String) {
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut request = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n");
+        if let Some(token) = token {
+            request.push_str(&format!("Authorization: Bearer {token}\r\n"));
+        }
+        request.push_str("\r\n");
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        let (head, body) = response
+            .split_once("\r\n\r\n")
+            .unwrap_or_else(|| panic!("missing HTTP header separator: {response:?}"));
+        let status = head
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|code| code.parse::<u16>().ok())
+            .unwrap_or_else(|| panic!("invalid status line: {head:?}"));
+        (status, body.to_owned())
+    }
+
+    fn start_fixture_origin() -> (SocketAddr, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            for stream in listener.incoming().take(2) {
+                let Ok(mut stream) = stream else { break };
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let body = "<html><body><h1>Fixture Page</h1><p>Hello world</p></body></html>";
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        (addr, handle)
+    }
+
+    #[test]
+    fn stats_and_metrics_persist_across_http_server_restarts() {
+        let data_dir =
+            std::env::temp_dir().join(format!("oxcrawl-local-http-restart-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data_dir);
+
+        let (origin_addr, origin_handle) = start_fixture_origin();
+        let ok_url = format!("http://{origin_addr}/ok");
+
+        // --- First server lifecycle ---
+        let probe1 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr1: SocketAddr = probe1.local_addr().unwrap();
+        drop(probe1);
+
+        let (shutdown_tx1, shutdown_rx1) = oxcrawl_async::sync::watch::channel(false);
+        let (ready_tx1, ready_rx1) = std::sync::mpsc::channel();
+        let dir1 = data_dir.clone();
+        let ok_url1 = ok_url.clone();
+        let server1 = std::thread::spawn(move || {
+            let runtime = compio::runtime::Runtime::new().unwrap();
+            runtime.block_on(async move {
+                let engine = crate::bootstrap_with_data_dir(Some(dir1)).await.unwrap();
+                let ok_query = crate::PageQuery::from_policy(
+                    ok_url1,
+                    crate::LocalFetchMode::Http,
+                    10_000,
+                    &crate::LocalPolicy::defaults(),
+                );
+                let ok_page = crate::fetch_page(&engine, ok_query).await;
+                assert!(ok_page.success, "fixture fetch failed: {ok_page:?}");
+
+                let bad_query = crate::PageQuery::from_policy(
+                    "file:///not-http".into(),
+                    crate::LocalFetchMode::Http,
+                    10_000,
+                    &crate::LocalPolicy::defaults(),
+                );
+                let bad_page = crate::fetch_page(&engine, bad_query).await;
+                assert!(!bad_page.success);
+
+                engine.stats().record_crawl_start();
+                engine.stats().record_crawl_page();
+
+                let server = LocalMcp::new(engine);
+                let _ = ready_tx1.send(());
+                let _ = serve_mcp_http(
+                    addr1,
+                    Some("secret".into()),
+                    Vec::new(),
+                    server,
+                    shutdown_rx1,
+                )
+                .await;
+            });
+        });
+        ready_rx1.recv().unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while TcpStream::connect(addr1).is_err() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "server 1 did not bind"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        assert_eq!(http_get(addr1, "/stats", None).0, 401);
+        let (code, stats_body1) = http_get(addr1, "/stats", Some("secret"));
+        assert_eq!(code, 200);
+        let stats1: serde_json::Value = serde_json::from_str(&stats_body1).unwrap();
+        assert_eq!(stats1["fetch_total"], 2);
+        assert_eq!(stats1["fetch_http_total"], 2);
+        assert_eq!(stats1["fetch_success_total"], 1);
+        assert_eq!(stats1["fetch_error_total"], 1);
+        assert_eq!(stats1["crawl_total"], 1);
+        assert_eq!(stats1["crawl_pages_total"], 1);
+        assert_eq!(stats1["http_unauthorized_total"], 1);
+        let bytes1 = stats1["fetch_markdown_bytes_total"].as_u64().unwrap();
+        assert!(bytes1 > 0);
+        let duration1 = stats1["fetch_duration_ms_total"].as_u64().unwrap();
+        let reqs1 = stats1["http_requests_total"].as_u64().unwrap();
+        assert!(reqs1 >= 2);
+
+        let (code, metrics_body1) = http_get(addr1, "/metrics", Some("secret"));
+        assert_eq!(code, 200);
+        assert!(
+            metrics_body1.contains("oxcrawl_local_fetch_results_total{outcome=\"success\"} 1\n")
+        );
+        assert!(metrics_body1.contains("oxcrawl_local_fetch_results_total{outcome=\"error\"} 1\n"));
+
+        let _ = shutdown_tx1.send(true);
+        server1.join().unwrap();
+
+        // --- Second server lifecycle (same data_dir) ---
+        let probe2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr2: SocketAddr = probe2.local_addr().unwrap();
+        drop(probe2);
+
+        let (shutdown_tx2, shutdown_rx2) = oxcrawl_async::sync::watch::channel(false);
+        let (ready_tx2, ready_rx2) = std::sync::mpsc::channel();
+        let (fetch_tx2, mut fetch_rx2) = oxcrawl_async::sync::watch::channel(false);
+        let (fetched_tx2, fetched_rx2) = std::sync::mpsc::channel();
+        let dir2 = data_dir.clone();
+        let server2 = std::thread::spawn(move || {
+            let runtime = compio::runtime::Runtime::new().unwrap();
+            runtime.block_on(async move {
+                let engine = crate::bootstrap_with_data_dir(Some(dir2)).await.unwrap();
+                let fetch_engine = engine.clone();
+                compio::runtime::spawn(async move {
+                    if fetch_rx2.changed().await.is_ok() && *fetch_rx2.borrow() {
+                        let query = crate::PageQuery::from_policy(
+                            ok_url,
+                            crate::LocalFetchMode::Http,
+                            10_000,
+                            &crate::LocalPolicy::defaults(),
+                        );
+                        let page = crate::fetch_page(&fetch_engine, query).await;
+                        assert!(page.success);
+                        let _ = fetched_tx2.send(());
+                    }
+                })
+                .detach();
+                let server = LocalMcp::new(engine);
+                let _ = ready_tx2.send(());
+                let _ = serve_mcp_http(
+                    addr2,
+                    Some("secret".into()),
+                    Vec::new(),
+                    server,
+                    shutdown_rx2,
+                )
+                .await;
+            });
+        });
+        ready_rx2.recv().unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while TcpStream::connect(addr2).is_err() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "server 2 did not bind"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        // Restored totals are visible immediately after restart.
+        let (code, stats_body2) = http_get(addr2, "/stats", Some("secret"));
+        assert_eq!(code, 200);
+        let stats2: serde_json::Value = serde_json::from_str(&stats_body2).unwrap();
+        assert_eq!(stats2["in_flight_fetches"], 0);
+        assert_eq!(stats2["fetch_total"], 2);
+        assert_eq!(stats2["fetch_http_total"], 2);
+        assert_eq!(stats2["fetch_success_total"], 1);
+        assert_eq!(stats2["fetch_error_total"], 1);
+        assert_eq!(stats2["fetch_duration_ms_total"], duration1);
+        assert_eq!(stats2["fetch_markdown_bytes_total"], bytes1);
+        assert_eq!(stats2["crawl_total"], 1);
+        assert_eq!(stats2["crawl_pages_total"], 1);
+        assert_eq!(stats2["http_unauthorized_total"], 1);
+        assert!(stats2["http_requests_total"].as_u64().unwrap() >= reqs1 + 2);
+
+        let (code, metrics_body2) = http_get(addr2, "/metrics", Some("secret"));
+        assert_eq!(code, 200);
+        assert!(metrics_body2.contains("oxcrawl_local_fetches_in_flight 0\n"));
+        assert!(metrics_body2.contains("oxcrawl_local_fetches_total{mode=\"http\"} 2\n"));
+        assert!(
+            metrics_body2.contains("oxcrawl_local_fetch_results_total{outcome=\"success\"} 1\n")
+        );
+        assert!(metrics_body2.contains("oxcrawl_local_fetch_results_total{outcome=\"error\"} 1\n"));
+        assert!(metrics_body2.contains(&format!(
+            "oxcrawl_local_fetch_markdown_bytes_total {bytes1}\n"
+        )));
+        assert!(metrics_body2.contains("oxcrawl_local_crawls_total 1\n"));
+        assert!(metrics_body2.contains("oxcrawl_local_crawl_pages_total 1\n"));
+        assert!(metrics_body2.contains("oxcrawl_local_http_unauthorized_total 1\n"));
+
+        // Perform new activity on the restarted server and verify increments.
+        let _ = fetch_tx2.send(true);
+        fetched_rx2.recv().unwrap();
+        assert_eq!(http_get(addr2, "/stats", None).0, 401);
+
+        let (code, stats_body3) = http_get(addr2, "/stats", Some("secret"));
+        assert_eq!(code, 200);
+        let stats3: serde_json::Value = serde_json::from_str(&stats_body3).unwrap();
+        assert_eq!(stats3["fetch_total"], 3);
+        assert_eq!(stats3["fetch_http_total"], 3);
+        assert_eq!(stats3["fetch_success_total"], 2);
+        assert_eq!(stats3["fetch_error_total"], 1);
+        assert_eq!(stats3["fetch_markdown_bytes_total"], bytes1 * 2);
+        assert_eq!(stats3["http_unauthorized_total"], 2);
+
+        let (code, metrics_body3) = http_get(addr2, "/metrics", Some("secret"));
+        assert_eq!(code, 200);
+        assert!(metrics_body3.contains("oxcrawl_local_fetches_total{mode=\"http\"} 3\n"));
+        assert!(
+            metrics_body3.contains("oxcrawl_local_fetch_results_total{outcome=\"success\"} 2\n")
+        );
+        assert!(metrics_body3.contains("oxcrawl_local_http_unauthorized_total 2\n"));
+
+        let _ = shutdown_tx2.send(true);
+        server2.join().unwrap();
+        origin_handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(&data_dir);
     }
 }

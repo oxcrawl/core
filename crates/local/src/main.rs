@@ -10,9 +10,9 @@ use clap::{Parser, Subcommand};
 use oxcrawl_local::crawl_collect;
 use oxcrawl_local::{
     CrawlQuery, LocalFetchMode, LocalMcp, LocalPage, LocalPolicy, Overrides, PageQuery, bootstrap,
-    browser_requirement, browser_status, crawl_limits, driver_label, fetch_page, listen_secret,
-    page_timeout_ms, parse_allowed_hosts, parse_crawl_fetch_mode, parse_fetch_mode, serve_mcp_http,
-    serve_stdio, visible_text,
+    bootstrap_with_data_dir, browser_requirement, browser_status, crawl_limits, driver_label,
+    fetch_page, listen_secret, page_timeout_ms, parse_allowed_hosts, parse_crawl_fetch_mode,
+    parse_fetch_mode, resolve_data_dir, serve_mcp_http, serve_stdio, visible_text,
 };
 #[cfg(unix)]
 use oxcrawl_local::{
@@ -39,6 +39,10 @@ struct Cli {
     /// OXCRAWL_LOCAL_ALLOWED_HOSTS when omitted. Loopback hosts stay allowed.
     #[arg(long = "allow-host")]
     allow_hosts: Vec<String>,
+    /// Directory for persistent runtime state (such as stats.json).
+    /// Falls back to OXCRAWL_LOCAL_DATA_DIR or the platform state directory.
+    #[arg(long = "data-dir")]
+    data_dir: Option<std::path::PathBuf>,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -291,15 +295,17 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
         }
         None => {
             oxcrawl_async::orchestrator::bind();
-            let engine = bootstrap().await.map_err(|error| error.to_string())?;
-            let server = LocalMcp::new(engine);
+            let data_dir = resolve_data_dir(cli.data_dir.as_deref());
+            let engine = bootstrap_with_data_dir(data_dir)
+                .await
+                .map_err(|error| error.to_string())?;
+            let server = LocalMcp::new(engine.clone());
             if let Some(addr) = cli.listen {
                 let token = listen_secret(addr, token.as_deref())?;
                 let (shutdown_tx, shutdown_rx) = oxcrawl_async::sync::watch::channel(false);
                 let signal = oxcrawl_async::spawn(async move {
-                    if oxcrawl_async::signal::ctrl_c().await.is_ok() {
-                        let _ = shutdown_tx.send(true);
-                    }
+                    wait_for_shutdown_signal().await;
+                    let _ = shutdown_tx.send(true);
                 });
                 let _bound = serve_mcp_http(addr, token, allowed_hosts, server, shutdown_rx)
                     .await
@@ -307,9 +313,11 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
                 signal.abort();
                 Ok(ExitCode::SUCCESS)
             } else {
-                serve_stdio(server)
-                    .await
-                    .map_err(|error| error.to_string())?;
+                let result = serve_stdio(server).await.map_err(|error| error.to_string());
+                if let Err(error) = engine.flush_stats().await {
+                    tracing::warn!(%error, "failed to flush runtime stats on shutdown");
+                }
+                result?;
                 Ok(ExitCode::SUCCESS)
             }
         }
@@ -524,4 +532,21 @@ fn millis(duration: std::time::Duration) -> f64 {
 
 fn round_ms(value: f64) -> f64 {
     (value * 10.0).round() / 10.0
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let terminate = oxcrawl_async::signal::unix::signal(
+            oxcrawl_async::signal::unix::SignalKind::terminate(),
+        );
+        oxcrawl_async::select! {
+            _ = oxcrawl_async::signal::ctrl_c() => {}
+            _ = terminate => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = oxcrawl_async::signal::ctrl_c().await;
+    }
 }

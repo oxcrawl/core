@@ -21,7 +21,7 @@ path = "src/main.rs"
 [dependencies]
 axum = { workspace = true }
 clap = { workspace = true }
-compio = { workspace = true, features = ["net"] }
+compio = { workspace = true, features = ["net", "fs"] }
 oxcrawl-async = { workspace = true }
 futures-util = { workspace = true }
 http = { workspace = true }

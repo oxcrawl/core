@@ -93,6 +93,8 @@ In HTTP server mode (`--listen`), `oxcrawl-local` serves:
 - `GET /stats` — JSON runtime statistics (in-flight fetches, totals by mode/outcome, latency, bytes, crawls)
 - `GET /metrics` — Prometheus text exposition metrics
 
+Cumulative `/stats` and `/metrics` counters are persisted to `stats.json` in the data directory (`--data-dir` or `OXCRAWL_LOCAL_DATA_DIR`, defaulting to `/var/lib/oxcrawl` in the container and the platform state directory locally) and restored on startup, while `uptime_secs` and `in_flight_fetches` remain scoped to the current process. Dirty counters are flushed atomically every 1 second and immediately on graceful shutdown (`SIGINT`/`SIGTERM`); an unclean shutdown (such as `SIGKILL` or power loss) can lose at most 1 second of recent counter updates.
+
 ## Contributing
 
 ```bash

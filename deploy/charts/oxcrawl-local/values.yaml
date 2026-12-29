@@ -35,9 +35,11 @@ resources:
 shm:
   sizeLimit: 1Gi
 
-# Runtime data at /var/lib/oxcrawl. The default volume is an ephemeral emptyDir
-# and resets when the Pod is replaced. Enable persistence to provision a PVC, or
-# set existingClaim to mount an existing PersistentVolumeClaim.
+# Runtime data at /var/lib/oxcrawl (including persisted /stats and /metrics
+# counters in stats.json, flushed every 1s and on graceful SIGTERM shutdown so
+# an unclean kill loses at most 1s of recent updates). The default volume is an
+# ephemeral emptyDir and resets when the Pod is replaced. Enable persistence to
+# provision a PVC, or set existingClaim to mount an existing PersistentVolumeClaim.
 persistence:
   enabled: false
   existingClaim: ""

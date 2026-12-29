@@ -40,7 +40,10 @@ pub use resident::{
     ResidentStatus, crawl_resident, fetch_resident, fetch_resident_many, resident_status,
     serve_resident, stop_resident,
 };
-pub use stats::{LocalStats, StatsSnapshot};
+pub use stats::{
+    LocalStats, PERSIST_FLUSH_INTERVAL, PersistedCounters, STATS_FILE_NAME, StatsSnapshot,
+    resolve_data_dir,
+};
 
 /// Pages one local process may fetch at the same time.
 pub const LOCAL_IN_FLIGHT: usize = 256;
@@ -244,17 +247,34 @@ impl LocalEngine {
     pub fn stats_snapshot(&self) -> StatsSnapshot {
         self.stats.snapshot(self.driver, browser_status())
     }
+
+    /// Flushes any dirty persisted runtime counters to disk.
+    pub async fn flush_stats(&self) -> std::io::Result<()> {
+        self.stats.flush().await
+    }
 }
 
-/// Starts the local engine on the current compio runtime.
+/// Starts the local engine on the current compio runtime with in-memory stats.
 pub async fn bootstrap() -> std::io::Result<LocalEngine> {
+    bootstrap_with_data_dir(None).await
+}
+
+/// Starts the local engine on the current compio runtime, optionally restoring
+/// and persisting cumulative stats in `data_dir`.
+pub async fn bootstrap_with_data_dir(
+    data_dir: Option<std::path::PathBuf>,
+) -> std::io::Result<LocalEngine> {
     driver::check_choice()?;
     let driver = driver::label();
     eprintln!("oxcrawl-local io: {driver}");
+    let stats = match data_dir {
+        Some(dir) => LocalStats::load_or_new(&dir).await,
+        None => Arc::new(LocalStats::new()),
+    };
     Ok(LocalEngine {
         driver,
         jobs: polling::start_jobs(),
-        stats: Arc::new(LocalStats::new()),
+        stats,
     })
 }
 
