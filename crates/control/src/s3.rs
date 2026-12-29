@@ -2,7 +2,6 @@ use crate::blob::BlobStore;
 use crate::error::ControlError;
 use async_trait::async_trait;
 use bytes::Bytes;
-use oxcrawl_core::MAX_STORED_OBJECT_BYTES;
 use futures_util::{StreamExt, TryStreamExt};
 use object_store::ClientOptions;
 use object_store::aws::AmazonS3Builder;
@@ -12,6 +11,7 @@ use object_store::client::{
 };
 use object_store::path::Path;
 use object_store::{GetResult, ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload};
+use oxcrawl_core::MAX_STORED_OBJECT_BYTES;
 use std::time::Instant;
 use std::{io, sync::Arc};
 

@@ -45,9 +45,9 @@ pub(crate) async fn wait_for_lane_work(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::poll;
     use oxcrawl_async::Instant;
     use oxcrawl_control::MemoryFrontier;
-    use futures_util::poll;
     use std::task::Poll;
 
     #[tokio::test]

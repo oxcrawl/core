@@ -1,9 +1,9 @@
 //! Local fixtures only: denied endpoints must receive zero content requests.
-use oxcrawl::{CacheMode, Crawler, CrawlerRunConfig, FetchMode, Options};
-use oxcrawl_core::{ContentPurpose, SavingMode};
 use http_body_util::Full;
 use hyper::{Request, Response, body::Bytes, server::conn::http1, service::service_fn};
 use hyper_util::rt::TokioIo;
+use oxcrawl::{CacheMode, Crawler, CrawlerRunConfig, FetchMode, Options};
+use oxcrawl_core::{ContentPurpose, SavingMode};
 use std::{
     convert::Infallible,
     sync::{Arc, Mutex},

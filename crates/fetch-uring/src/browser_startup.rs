@@ -1,7 +1,7 @@
 //! Bounded startup I/O for core's Chromium launcher.
 use crate::ingress::{operation, timed};
-use oxcrawl_async::sync::{Semaphore, oneshot};
 use io_uring::{IoUring, Probe, opcode, types};
+use oxcrawl_async::sync::{Semaphore, oneshot};
 use std::{
     ffi::CString,
     io,

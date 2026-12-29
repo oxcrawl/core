@@ -3,12 +3,12 @@
 //! The gateway does not link the crawler. The worker does not serve the public API.
 
 use bytes::Bytes;
-use oxcrawl_async::hyper_exec::IslandExecutor;
-use oxcrawl_control::{CrawlEvent, CrawlHeader, StoredPage};
-use oxcrawl_core::{CrawlResult, CrawlerRunConfig, MAX_STORED_OBJECT_BYTES, PageDocument};
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::body::{Body, Incoming};
 use hyper_util::client::legacy::Client;
+use oxcrawl_async::hyper_exec::IslandExecutor;
+use oxcrawl_control::{CrawlEvent, CrawlHeader, StoredPage};
+use oxcrawl_core::{CrawlResult, CrawlerRunConfig, MAX_STORED_OBJECT_BYTES, PageDocument};
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 

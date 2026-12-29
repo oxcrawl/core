@@ -1,10 +1,10 @@
 use crate::error::ControlError;
 use bytes::Bytes;
-use oxcrawl_async::hyper_exec::IslandExecutor;
 use hmac::{Hmac, KeyInit, Mac};
 use http_body_util::Full;
 use hyper::Request;
 use hyper_util::client::legacy::Client;
+use oxcrawl_async::hyper_exec::IslandExecutor;
 use sha2::Sha256;
 use std::{future::Future, io, time::Duration};
 

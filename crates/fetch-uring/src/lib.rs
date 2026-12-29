@@ -1341,8 +1341,8 @@ mod tests {
 
     #[tokio::test]
     async fn signed_https_redirects_and_repeated_fetches_have_fresh_wire_identities() {
-        use oxcrawl_core::request_signing::*;
         use http_body_util::BodyExt;
+        use oxcrawl_core::request_signing::*;
         use std::sync::{Arc, Mutex};
         #[derive(Default)]
         struct Audit(Mutex<Vec<RequestAuthorization>>);

@@ -1,12 +1,12 @@
 //! Crawl a local page through the composition root: scheduler, cache, HTML, and HTTP.
 
-use oxcrawl::{CacheMode, Crawler, CrawlerRunConfig, FetchMode, Options};
 use http_body_util::Full;
 use hyper::body::Bytes;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response};
 use hyper_util::rt::TokioIo;
+use oxcrawl::{CacheMode, Crawler, CrawlerRunConfig, FetchMode, Options};
 use std::convert::Infallible;
 
 const JSON_PAYLOAD: &str = "{\n  \"example\": \"<meta charset='windows-1252'><em>原始文字</em> &amp;\",\n  \"values\": [1, 2]\n}\n";
@@ -608,9 +608,7 @@ async fn compressed_http_documents_recover_and_preserve_complete_markdown() {
 
 #[tokio::test]
 async fn model_summary_accepts_complete_markdown_when_only_fit_html_is_capped() {
-    use oxcrawl_core::{
-        ContentPurpose, CrawlError, FetchRequest, FetchedPage, Fetcher, LlmClient,
-    };
+    use oxcrawl_core::{ContentPurpose, CrawlError, FetchRequest, FetchedPage, Fetcher, LlmClient};
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},

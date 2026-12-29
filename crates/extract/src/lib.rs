@@ -150,8 +150,7 @@ impl Extractor for StrategyExtractor {
                 let patterns = patterns.clone();
                 let custom = custom.clone();
                 Some(
-                    oxcrawl_core::run_cpu(move || extract_regex(&source, &patterns, &custom))
-                        .await,
+                    oxcrawl_core::run_cpu(move || extract_regex(&source, &patterns, &custom)).await,
                 )
             }
         };

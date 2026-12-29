@@ -6,6 +6,7 @@ use super::lane_assignments::{LaneAssignments, LanePull};
 pub(crate) use super::test_support::DelayedBlobs;
 pub(crate) use super::trial::{TRIAL_RESULT_BYTES, TrialResult};
 use super::trial::{Trial, TrialPeers};
+use futures_util::StreamExt;
 use oxcrawl::Crawler;
 use oxcrawl_async::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use oxcrawl_async::{JoinError, JoinSet};
@@ -21,7 +22,6 @@ use oxcrawl_core::{
     host_of_url, json_diff, line_diff, origin_of, screen_public_url_diagnosed, similar_key,
     wants_browser,
 };
-use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -959,9 +959,8 @@ impl CrawlService {
 
     async fn wake_lane(&self, lane: &str) {
         // The durable queue is the source of truth. A lost wake is recovered by polling.
-        let _ =
-            oxcrawl_async::timeout(Duration::from_millis(250), self.frontier.signal_work(lane))
-                .await;
+        let _ = oxcrawl_async::timeout(Duration::from_millis(250), self.frontier.signal_work(lane))
+            .await;
         self.kick_frontier();
     }
 
@@ -3669,8 +3668,8 @@ mod tests {
 
     #[tokio::test]
     async fn frontier_shutdown_joins_finished_and_cancelled_deliveries() {
-        use oxcrawl_core::{CrawlError, FetchRequest, FetchedPage, Fetcher};
         use futures_util::FutureExt;
+        use oxcrawl_core::{CrawlError, FetchRequest, FetchedPage, Fetcher};
 
         struct PausedFetch {
             inner: Arc<dyn Fetcher>,
@@ -4173,10 +4172,7 @@ mod tests {
             spec.config.content_purpose,
             oxcrawl_core::ContentPurpose::AiInput
         );
-        assert_eq!(
-            spec.config.saving_mode,
-            oxcrawl_core::SavingMode::Immediate
-        );
+        assert_eq!(spec.config.saving_mode, oxcrawl_core::SavingMode::Immediate);
         assert_eq!(spec.config.host_rps, Some(0.25));
         assert_eq!(spec.config.page_timeout_ms, 1_234);
         assert!(spec.config.session_id.is_none());

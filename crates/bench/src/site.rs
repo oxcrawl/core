@@ -309,9 +309,10 @@ async fn main() {
 
 fn body_comparison_unavailable(page: &oxcrawl::CrawlResult) -> bool {
     page.success
-        && page.policy.as_ref().is_some_and(|policy| {
-            policy.allowed && policy.saving_mode != oxcrawl::SavingMode::Full
-        })
+        && page
+            .policy
+            .as_ref()
+            .is_some_and(|policy| policy.allowed && policy.saving_mode != oxcrawl::SavingMode::Full)
 }
 
 fn cfg(ua: &str, deep: Option<DeepCrawlConfig>) -> CrawlerRunConfig {

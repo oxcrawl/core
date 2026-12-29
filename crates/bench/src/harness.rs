@@ -1,11 +1,11 @@
 //! Localhost comparisons of scans, gzip, and the fetch engines.
 
 use super::tokio_baseline::TokioFetcher;
+use flate2::Compression;
+use flate2::write::GzEncoder;
 use oxcrawl_core::Fetcher;
 use oxcrawl_fetch_uring::UringEngine;
 use oxcrawl_simd::{find_header_end, find_header_end_scalar, isa, xxh3};
-use flate2::Compression;
-use flate2::write::GzEncoder;
 use std::io::Write;
 use std::net::TcpListener;
 use std::time::Instant;

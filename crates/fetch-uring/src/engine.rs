@@ -10,11 +10,11 @@ use crate::http1::{HEAD_LIMIT, Http1, build_request};
 use crate::ktls::probe as ktls_probe;
 use async_trait::async_trait;
 use base64::Engine;
+use io_uring::{IoUring, cqueue, opcode, squeue, types};
 use oxcrawl_async::sync::mpsc::{self, Receiver, Sender};
 use oxcrawl_async::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use oxcrawl_core::{CrawlError, FailureCode, FetchRequest, FetchedPage, Fetcher};
 use oxcrawl_simd::xxh3;
-use io_uring::{IoUring, cqueue, opcode, squeue, types};
 use rustls::ClientConfig;
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -244,8 +244,7 @@ impl RingPage {
                         name.eq_ignore_ascii_case("content-encoding")
                             .then_some(value.as_str())
                     });
-                    match oxcrawl_html::decode_content_encodings(encodings, &page.body, limit + 1)
-                    {
+                    match oxcrawl_html::decode_content_encodings(encodings, &page.body, limit + 1) {
                         Ok(mut body) => {
                             page.truncated |= body.len() > limit;
                             body.truncate(limit);
@@ -909,13 +908,10 @@ impl UringEngine {
         // otherwise a full set of signed requests would deadlock its own signer RPCs.
         let _signing_permit = if req.signing.is_some() {
             Some(
-                oxcrawl_async::timeout_at(
-                    deadline,
-                    self.signing_admission.clone().acquire_owned(),
-                )
-                .await
-                .map_err(|_| CrawlError::fetch("signing admission timed out"))?
-                .map_err(|_| CrawlError::fetch("signing admission closed"))?,
+                oxcrawl_async::timeout_at(deadline, self.signing_admission.clone().acquire_owned())
+                    .await
+                    .map_err(|_| CrawlError::fetch("signing admission timed out"))?
+                    .map_err(|_| CrawlError::fetch("signing admission closed"))?,
             )
         } else {
             None

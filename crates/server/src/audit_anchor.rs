@@ -544,8 +544,7 @@ pub(crate) async fn search_audits(
                     if record.created < from || record.created > to {
                         return Ok(None);
                     }
-                    if oxcrawl_core::request_signing::authorization_matches_target(&record, &url)?
-                    {
+                    if oxcrawl_core::request_signing::authorization_matches_target(&record, &url)? {
                         Ok(Some(record))
                     } else {
                         Ok(None)

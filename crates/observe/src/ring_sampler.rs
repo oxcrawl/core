@@ -1,7 +1,7 @@
 //! One bounded, process-lifetime io_uring sampler; request threads only read snapshots.
 use crate::memory::{MemorySnapshot, cgroup_pressure, proc_pressure};
-use oxcrawl_async::sync::watch;
 use io_uring::{IoUring, Probe, opcode, squeue, types};
+use oxcrawl_async::sync::watch;
 use std::{
     io,
     sync::{OnceLock, mpsc},

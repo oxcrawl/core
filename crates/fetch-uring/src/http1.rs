@@ -1,8 +1,8 @@
 use crate::MAX_INFORMATIONAL_RESPONSES;
+use flate2::write::{DeflateDecoder, MultiGzDecoder};
 use oxcrawl_core::MAX_BODY_BYTES;
 use oxcrawl_html::{BodyOutput, BrotliDecoder, ZstdDecoder};
 use oxcrawl_simd::{HttpVersion, find_header_end, harvest_urls, parse_response_head};
-use flate2::write::{DeflateDecoder, MultiGzDecoder};
 
 pub(crate) const HEAD_LIMIT: usize = 64 * 1024;
 const CHUNK_LINE_LIMIT: usize = 8 * 1024;

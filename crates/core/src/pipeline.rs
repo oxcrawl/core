@@ -905,8 +905,7 @@ impl Pipeline {
                         && attempt < remaining_retries
                         && (limited
                             || RETRY_BACKOFF
-                                < deadline
-                                    .saturating_duration_since(oxcrawl_async::Instant::now()))
+                                < deadline.saturating_duration_since(oxcrawl_async::Instant::now()))
                     {
                         if !limited {
                             oxcrawl_async::sleep(RETRY_BACKOFF).await;

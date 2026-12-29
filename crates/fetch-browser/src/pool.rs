@@ -178,8 +178,7 @@ impl BrowserPool {
     async fn run_on_island(&self, req: &FetchRequest) -> Result<FetchedPage, CrawlError> {
         let deadline = Instant::now() + req.timeout;
         let mut stage = "admission";
-        match oxcrawl_async::timeout_at(deadline, self.run_until(req, deadline, &mut stage)).await
-        {
+        match oxcrawl_async::timeout_at(deadline, self.run_until(req, deadline, &mut stage)).await {
             Ok(result) => result,
             Err(_) => Err(CrawlError::fetch(format!(
                 "browser {stage} exceeded the request deadline"

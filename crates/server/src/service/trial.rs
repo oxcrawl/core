@@ -70,8 +70,7 @@ impl TrialPeers {
                 .as_ref()
                 .is_err_and(|error| error.retry_class() == oxcrawl_core::RetryClass::Transient)
             {
-                request.timeout =
-                    deadline.saturating_duration_since(oxcrawl_async::Instant::now());
+                request.timeout = deadline.saturating_duration_since(oxcrawl_async::Instant::now());
                 if !request.timeout.is_zero() {
                     tracing::info!("retrying provisional relay after transient transport failure");
                     return self.transport.fetch(request).await;

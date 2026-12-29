@@ -251,12 +251,7 @@ async fn dispatch(
                     frame(writer, 1, oxcrawl_wire::AdmitOutcome::Created { crawl_id }).await
                 }
                 Ok(AdmitOutcome::Existing { crawl_id }) => {
-                    frame(
-                        writer,
-                        1,
-                        oxcrawl_wire::AdmitOutcome::Existing { crawl_id },
-                    )
-                    .await
+                    frame(writer, 1, oxcrawl_wire::AdmitOutcome::Existing { crawl_id }).await
                 }
                 Err(error) => failure(writer, error).await,
             }

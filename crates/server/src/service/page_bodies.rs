@@ -1,8 +1,8 @@
 //! Store full page bodies as artifacts and restore them for result delivery.
 
+use futures_util::future::join_all;
 use oxcrawl_control::BlobStore;
 use oxcrawl_core::{ArtifactRef, CARD_MARKDOWN_CHARS, PageDocument, artifact_key, object_key};
-use futures_util::future::join_all;
 use serde_json::Value;
 
 const FIELDS: [(&str, &str); 3] = [

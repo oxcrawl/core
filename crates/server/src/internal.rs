@@ -11,6 +11,7 @@ use axum::middleware::{Next, from_fn, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
+use futures_util::stream::unfold;
 use oxcrawl_control::CrawlSummary;
 use oxcrawl_core::{CrawlResult, LlmClient};
 use oxcrawl_fetch_uring::{RingStreamConnection, RingStreamIngress, STREAM_INGRESS_CONNECTIONS};
@@ -20,7 +21,6 @@ use oxcrawl_wire::{
     MAX_LEGACY_JSON_RESPONSE_BYTES, MAX_PAGE_LIST_RESPONSE_BYTES, MapRequest, MapResponse,
     PageRequest, PageResponse, ParseRequest, ParseResponse, PreviewRequest, RunRequest,
 };
-use futures_util::stream::unfold;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::Duration;
@@ -254,12 +254,12 @@ async fn serve_ingress(
     mut shutdown: oxcrawl_async::sync::watch::Receiver<bool>,
     drain_time: Duration,
 ) -> std::io::Result<()> {
-    use oxcrawl_async::hyper_exec::serve_on_island;
     use hyper_util::{
         rt::{TokioExecutor, TokioIo, TokioTimer},
         server::conn::auto::Builder,
         service::TowerToHyperService,
     };
+    use oxcrawl_async::hyper_exec::serve_on_island;
 
     // Accept stays on the ring; Hyper's Tokio Io/timer/executor run on the island.
     oxcrawl_async::island::initialize();
@@ -2051,12 +2051,11 @@ mod readiness_tests {
                 // the test transport redirects it to a disposable fixture.
                 request.url = format!("http://{}/", self.address);
                 request.public_only = false;
-                request.network_policy = Some(oxcrawl_core::SharedNetworkPolicy(Arc::new(
-                    FixturePolicy {
+                request.network_policy =
+                    Some(oxcrawl_core::SharedNetworkPolicy(Arc::new(FixturePolicy {
                         origin: request.url.clone(),
                         slot: Arc::new(oxcrawl_async::sync::Mutex::new(std::time::Instant::now())),
-                    },
-                )));
+                    })));
                 request.origin_budget = None;
                 self.inner.fetch(request).await.inspect_err(|error| {
                     eprintln!("disposable origin fixture: {error}");

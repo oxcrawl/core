@@ -7,11 +7,11 @@
 //! and exits 0 either way.
 
 use bytes::Bytes;
-use oxcrawl::{CacheMode, Crawler, CrawlerRunConfig, FetchMode, Options, default_user_agent};
-use oxcrawl_async::hyper_exec::IslandExecutor;
 use http_body_util::{BodyExt, Full};
 use hyper_rustls::HttpsConnectorBuilder;
 use hyper_util::client::legacy::Client;
+use oxcrawl::{CacheMode, Crawler, CrawlerRunConfig, FetchMode, Options, default_user_agent};
+use oxcrawl_async::hyper_exec::IslandExecutor;
 use serde_json::{Value, json};
 use std::time::Instant;
 
@@ -270,28 +270,12 @@ impl DeepSeek {
             }
         };
         let client = self.client.clone();
-        let response =
-            match oxcrawl_async::island::spawn(async move { client.request(request).await }).await
-            {
-                Ok(response) => response,
-                Err(err) => {
-                    return Side {
-                        ms: started.elapsed().as_secs_f64() * 1000.0,
-                        ok: false,
-                        title: String::new(),
-                        markdown_chars: 0,
-                        cjk: 0,
-                        error: err.to_string(),
-                    };
-                }
-            };
-        let status = response.status();
-        let bytes = match oxcrawl_async::island::spawn(async move {
-            response.into_body().collect().await
-        })
+        let response = match oxcrawl_async::island::spawn(
+            async move { client.request(request).await },
+        )
         .await
         {
-            Ok(collected) => collected.to_bytes(),
+            Ok(response) => response,
             Err(err) => {
                 return Side {
                     ms: started.elapsed().as_secs_f64() * 1000.0,
@@ -303,6 +287,23 @@ impl DeepSeek {
                 };
             }
         };
+        let status = response.status();
+        let bytes =
+            match oxcrawl_async::island::spawn(async move { response.into_body().collect().await })
+                .await
+            {
+                Ok(collected) => collected.to_bytes(),
+                Err(err) => {
+                    return Side {
+                        ms: started.elapsed().as_secs_f64() * 1000.0,
+                        ok: false,
+                        title: String::new(),
+                        markdown_chars: 0,
+                        cjk: 0,
+                        error: err.to_string(),
+                    };
+                }
+            };
         let ms = started.elapsed().as_secs_f64() * 1000.0;
         if !status.is_success() {
             return Side {

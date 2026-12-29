@@ -1,6 +1,6 @@
 //! Run the public scrape-content CSV through the local crawler and retain metrics.
-use oxcrawl::{CacheMode, CrawlResult, Crawler, CrawlerRunConfig, FetchMode, Options};
 use futures_util::{StreamExt, stream};
+use oxcrawl::{CacheMode, CrawlResult, Crawler, CrawlerRunConfig, FetchMode, Options};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap, HashSet};

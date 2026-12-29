@@ -1,10 +1,10 @@
 use crate::filter::{Block, bm25, prune, split_blocks, word_count};
 use crate::token::Tok;
+use ego_tree::iter::Edge;
 use oxcrawl_core::{
     ContentFilterKind, CrawlerRunConfig, FetchedPage, Link, LinkSet, MarkdownBody, MarkdownSource,
     MediaItem, MediaSet, PageProcessor, ProcessedPage, TableData,
 };
-use ego_tree::iter::Edge;
 use std::collections::{BTreeMap, HashSet};
 use url::Url;
 
@@ -18,8 +18,7 @@ impl PageProcessor for HtmlProcessor {
             &page.final_url,
             &input,
         );
-        let json_input =
-            oxcrawl_core::json_media_format(page.header("content-type").unwrap_or(""));
+        let json_input = oxcrawl_core::json_media_format(page.header("content-type").unwrap_or(""));
         let plain_input = json_input.is_some()
             || (!native_markdown
                 && page

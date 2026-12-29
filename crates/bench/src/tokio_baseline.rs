@@ -3,15 +3,15 @@
 use async_trait::async_trait;
 use base64::Engine;
 use bytes::Bytes;
-use oxcrawl_core::{
-    CrawlError, FetchRequest, FetchedPage, Fetcher, header_value, redirect_location,
-};
-use oxcrawl_html::decode_full;
 use http_body_util::{BodyExt, Full};
 use hyper::Request;
 use hyper_rustls::HttpsConnectorBuilder;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
+use oxcrawl_core::{
+    CrawlError, FetchRequest, FetchedPage, Fetcher, header_value, redirect_location,
+};
+use oxcrawl_html::decode_full;
 use std::sync::Arc;
 
 pub struct TokioFetcher {

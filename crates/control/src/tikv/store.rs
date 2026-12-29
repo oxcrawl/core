@@ -248,8 +248,9 @@ fn check_signing_billing(
                 return Err(ControlError::msg("untrusted billing authorization"));
             }
             let raw = allocation.ok_or_else(|| ControlError::msg("page billing not allocated"))?;
-            let page: oxcrawl_core::publisher_billing::PageBilling = serde_json::from_slice(&raw)
-                .map_err(|_| ControlError::msg("invalid page billing"))?;
+            let page: oxcrawl_core::publisher_billing::PageBilling =
+                serde_json::from_slice(&raw)
+                    .map_err(|_| ControlError::msg("invalid page billing"))?;
             let expected = budget
                 .authorize(&page, &record.origin, auth.resource)
                 .map_err(|e| ControlError::msg(e.to_string()))?;
@@ -337,8 +338,7 @@ impl TikvStore {
     }
     async fn defer_budget(&self, origin: &str, duration_ms: u64) -> Result<(), ControlError> {
         if origin.len() > 512
-            || oxcrawl_core::origin(origin).map_err(|e| ControlError::msg(e.to_string()))?
-                != origin
+            || oxcrawl_core::origin(origin).map_err(|e| ControlError::msg(e.to_string()))? != origin
         {
             return Err(ControlError::msg("invalid origin"));
         }
@@ -380,8 +380,7 @@ impl TikvStore {
             return Err(ControlError::msg("invalid origin probe identifier"));
         }
         if origin.len() > 512
-            || oxcrawl_core::origin(origin).map_err(|e| ControlError::msg(e.to_string()))?
-                != origin
+            || oxcrawl_core::origin(origin).map_err(|e| ControlError::msg(e.to_string()))? != origin
         {
             return Err(ControlError::msg("invalid budget origin"));
         }

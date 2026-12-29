@@ -1,9 +1,9 @@
 //! Actual Chromium/TLS wire test, including a deliberately disconnected GET.
 use async_trait::async_trait;
 use base64::{Engine, engine::general_purpose::STANDARD};
+use http_body_util::BodyExt;
 use oxcrawl_core::{request_signing::*, *};
 use oxcrawl_fetch_browser::{BrowserPool, CdpFactory, find_browser};
-use http_body_util::BodyExt;
 use sha2::{Digest, Sha256};
 use std::{
     os::unix::fs::PermissionsExt,

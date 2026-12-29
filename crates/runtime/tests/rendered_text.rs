@@ -1,8 +1,8 @@
 //! Full document text must include external-script additions without a fixed delay.
-use oxcrawl::{Crawler, CrawlerRunConfig, FetchMode, Options};
 use http_body_util::Full;
 use hyper::{Request, Response, body::Bytes, server::conn::http1, service::service_fn};
 use hyper_util::rt::TokioIo;
+use oxcrawl::{Crawler, CrawlerRunConfig, FetchMode, Options};
 use std::{convert::Infallible, time::Duration};
 
 #[tokio::test]

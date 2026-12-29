@@ -1371,9 +1371,7 @@ mod tests {
             self.assignment_changed.notify_one();
             if self.fail_claim.load(Ordering::Relaxed) {
                 self.claim_rejected.notify_one();
-                return Err(oxcrawl_control::ControlError::msg(
-                    "injected claim failure",
-                ));
+                return Err(oxcrawl_control::ControlError::msg("injected claim failure"));
             }
             self.inner.claim(replica, lane).await
         }
@@ -1977,10 +1975,7 @@ mod tests {
                     "object store unavailable",
                 ))
             }
-            async fn get(
-                &self,
-                _: &str,
-            ) -> Result<Option<Vec<u8>>, oxcrawl_control::ControlError> {
+            async fn get(&self, _: &str) -> Result<Option<Vec<u8>>, oxcrawl_control::ControlError> {
                 Ok(None)
             }
             async fn delete(&self, _: &str) -> Result<(), oxcrawl_control::ControlError> {

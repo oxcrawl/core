@@ -326,10 +326,9 @@ impl RequestSigner for KmsSigner {
         let arn = self.settings.arn.clone();
         let region = self.settings.region.clone();
         let endpoint = self.settings.endpoint.clone();
-        let request = oxcrawl_core::run_cpu(move || {
-            kms_request(arn, region, credentials, message, endpoint)
-        })
-        .await?;
+        let request =
+            oxcrawl_core::run_cpu(move || kms_request(arn, region, credentials, message, endpoint))
+                .await?;
         let response = send_kms_sign(self.transport.as_ref(), request)
             .await
             .map_err(|error| {

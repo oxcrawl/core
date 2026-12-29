@@ -1,7 +1,7 @@
 //! Bounded process-lifetime DNS ring workers. Jobs own buffers through all CQEs.
 use crate::ingress::{operation, timed};
-use oxcrawl_async::sync::{Semaphore, oneshot};
 use io_uring::{IoUring, Probe, opcode, types};
+use oxcrawl_async::sync::{Semaphore, oneshot};
 use socket2::SockAddr;
 use std::{
     io,

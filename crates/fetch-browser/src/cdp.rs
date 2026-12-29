@@ -4,12 +4,12 @@
 use crate::pool::{BrowserFactory, BrowserSession};
 use async_trait::async_trait;
 use base64::Engine;
+use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use oxcrawl_core::latency::Phase;
 use oxcrawl_core::{
     BrowserConfig, BrowserKind, CrawlError, FetchRequest, FetchedPage, VirtualScrollConfig,
 };
 use oxcrawl_core::{NetworkLease, SharedNetworkPolicy};
-use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -2221,8 +2221,7 @@ async fn read_cdp(socket: &mut PolicySocket) -> Result<Value, CrawlError> {
                     .after_network(&url, status as u16, &headers, &[])
                     .await?;
                 let access_denied =
-                    oxcrawl_core::access_restriction_reason(status as u16, &headers, &[])
-                        .is_some();
+                    oxcrawl_core::access_restriction_reason(status as u16, &headers, &[]).is_some();
                 let content_allowed = policy.0.response_allowed(&headers);
                 if access_denied || !content_allowed {
                     socket
@@ -4500,9 +4499,8 @@ fn browser_signing_request(url: &str, request: &Value) -> Result<FetchRequest, C
         .collect::<Result<Vec<_>, CrawlError>>()?;
     if url::Url::parse(url).is_ok_and(|url| url.scheme() == "http") {
         // The continuation replaces Chrome's headers with this public subset.
-        headers.retain(|(name, value)| {
-            oxcrawl_core::request_signing::public_http_header(name, value)
-        });
+        headers
+            .retain(|(name, value)| oxcrawl_core::request_signing::public_http_header(name, value));
     }
     headers.push(("connection".into(), "close".into()));
     Ok(FetchRequest {

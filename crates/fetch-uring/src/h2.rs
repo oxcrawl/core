@@ -4,8 +4,8 @@
 
 use crate::MAX_INFORMATIONAL_RESPONSES;
 use bytes::BytesMut;
-use oxcrawl_core::MAX_BODY_BYTES;
 use hpack::{Decoder, encoder::encode_integer_into};
+use oxcrawl_core::MAX_BODY_BYTES;
 use std::collections::HashMap;
 
 pub const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
