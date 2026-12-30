@@ -24,7 +24,7 @@ jobs:
         include:
           - runner: ubuntu-26.04
             arch: amd64
-          - runner: ubuntu-24.04-arm
+          - runner: ubuntu-26.04-arm
             arch: arm64
     env:
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
