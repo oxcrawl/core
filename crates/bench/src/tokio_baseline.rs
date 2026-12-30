@@ -25,7 +25,8 @@ impl TokioFetcher {
     pub fn new() -> Self {
         rustls_provider();
         let https = HttpsConnectorBuilder::new()
-            .with_webpki_roots()
+            .with_provider_and_webpki_roots(rustls::crypto::aws_lc_rs::default_provider())
+            .expect("default TLS roots")
             .https_or_http()
             .enable_http1()
             .enable_http2()
@@ -229,9 +230,13 @@ fn proxy_tls() -> rustls::ClientConfig {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    rustls::ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth()
+    rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("default TLS versions")
+    .with_root_certificates(roots)
+    .with_no_client_auth()
 }
 
 fn proxy_addr(server: &str) -> Result<(String, u16), CrawlError> {

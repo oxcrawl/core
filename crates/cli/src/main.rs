@@ -727,7 +727,7 @@ const DEFAULT_ADMIT_SLOT_FILE: &str = "/var/lib/oxcrawl-routing/admit-slot";
 struct SlotSelector {
     instance: Option<String>,
     path: std::path::PathBuf,
-    warned: bool,
+    warned: std::sync::atomic::AtomicBool,
 }
 
 impl SlotSelector {
@@ -742,12 +742,12 @@ impl SlotSelector {
         Self {
             instance,
             path,
-            warned: false,
+            warned: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
     /// True when the selector file names this process's color.
-    fn is_selected(&mut self) -> bool {
+    async fn is_selected(&self) -> bool {
         let Some(color) = self
             .instance
             .as_deref()
@@ -756,11 +756,15 @@ impl SlotSelector {
         else {
             return false;
         };
-        match std::fs::read_to_string(&self.path) {
-            Ok(contents) => selector_color(&contents) == Some(color.as_str()),
-            Err(_) => {
-                if !self.warned {
-                    self.warned = true;
+        let path = self.path.clone();
+        let read = compio::runtime::spawn(async move { compio::fs::read(&path).await }).await;
+        match read {
+            Ok(Ok(bytes)) => {
+                let contents = String::from_utf8_lossy(&bytes);
+                selector_color(&contents) == Some(color.as_str())
+            }
+            Ok(Err(_)) | Err(_) => {
+                if !self.warned.swap(true, std::sync::atomic::Ordering::Relaxed) {
                     eprintln!(
                         "Standby slot file {} is not readable; waiting for SIGUSR2",
                         self.path.display()
@@ -799,7 +803,7 @@ fn slot_instance_from_argv() -> Option<String> {
 async fn activate_standby(
     signal: oxcrawl_async::signal::unix::Signal,
     shutdown: &mut oxcrawl_async::sync::watch::Receiver<bool>,
-    mut slot: SlotSelector,
+    slot: SlotSelector,
 ) -> bool {
     let decision = poll_standby(signal, shutdown, || slot.is_selected()).await;
     match decision {
@@ -836,19 +840,20 @@ enum StandbyDecision<S> {
     SignalFailed(std::io::Error),
 }
 
-async fn poll_standby<S>(
+async fn poll_standby<S, F>(
     mut signal: S,
     shutdown: &mut oxcrawl_async::sync::watch::Receiver<bool>,
-    mut selected: impl FnMut() -> bool,
+    mut selected: impl FnMut() -> F,
 ) -> StandbyDecision<S>
 where
     S: std::future::Future<Output = std::io::Result<()>> + Unpin,
+    F: std::future::Future<Output = bool>,
 {
     loop {
         if *shutdown.borrow() {
             return StandbyDecision::Shutdown;
         }
-        if selected() {
+        if selected().await {
             return StandbyDecision::Selected(signal);
         }
         oxcrawl_async::select! {
@@ -981,7 +986,7 @@ mod standby_tests {
                 }
             }),
             &mut shutdown,
-            || false,
+            || ready(false),
         ));
         oxcrawl_async::select! {
             biased;
@@ -997,12 +1002,15 @@ mod standby_tests {
         let (stop, mut shutdown) = watch::channel(false);
         stop.send(true).unwrap();
         assert!(matches!(
-            poll_standby(ready(Ok(())), &mut shutdown, || true).await,
+            poll_standby(ready(Ok(())), &mut shutdown, || ready(true)).await,
             StandbyDecision::Shutdown
         ));
         shutdown.borrow_and_update();
         assert!(matches!(
-            poll_standby(pending::<std::io::Result<()>>(), &mut shutdown, || true).await,
+            poll_standby(pending::<std::io::Result<()>>(), &mut shutdown, || {
+                ready(true)
+            })
+            .await,
             StandbyDecision::Shutdown
         ));
     }
@@ -1011,31 +1019,34 @@ mod standby_tests {
     async fn selected_slot_activates_without_a_signal() {
         let (_stop, mut shutdown) = watch::channel(false);
         assert!(matches!(
-            poll_standby(pending::<std::io::Result<()>>(), &mut shutdown, || true).await,
+            poll_standby(pending::<std::io::Result<()>>(), &mut shutdown, || {
+                ready(true)
+            })
+            .await,
             StandbyDecision::Selected(_)
         ));
     }
 
-    #[test]
-    fn only_the_selector_color_matches_a_slot_instance() {
+    #[compio::test]
+    async fn only_the_selector_color_matches_a_slot_instance() {
         assert_eq!(instance_slot("fetch-0-blue"), Some("blue"));
         assert_eq!(instance_slot("browser-green"), Some("green"));
         assert_eq!(instance_slot("admit-ab-direct"), None);
         assert_eq!(selector_color("blue\n"), Some("blue"));
         assert_eq!(selector_color("ecs\n"), None);
-        let mut selected = SlotSelector {
+        let selected = SlotSelector {
             instance: Some("fetch-1-blue".into()),
             path: std::env::temp_dir().join(format!(
                 "oxcrawl-slot-{}-{}",
                 std::process::id(),
                 "selected"
             )),
-            warned: false,
+            warned: std::sync::atomic::AtomicBool::new(false),
         };
         std::fs::write(&selected.path, "green\n").unwrap();
-        assert!(!selected.is_selected());
+        assert!(!selected.is_selected().await);
         std::fs::write(&selected.path, "blue\n").unwrap();
-        assert!(selected.is_selected());
+        assert!(selected.is_selected().await);
         let _ = std::fs::remove_file(&selected.path);
     }
 }

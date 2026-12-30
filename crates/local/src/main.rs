@@ -155,13 +155,15 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match runtime.block_on(run(cli)) {
+    let code = match runtime.block_on(run(cli)) {
         Ok(code) => code,
         Err(error) => {
             eprintln!("{error}");
             ExitCode::FAILURE
         }
-    }
+    };
+    oxcrawl_local::shutdown_shared_browser();
+    code
 }
 
 /// The default robots cache points at local Redis. Leave it unused unless the
@@ -238,7 +240,7 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
         }) => {
             let fetch_mode = parse_fetch_mode(&fetch_mode)?;
             let page_timeout_ms = page_timeout_ms(timeout)?;
-            let settings = LocalPolicy::load(Overrides { user_agent })?;
+            let settings = LocalPolicy::load(Overrides { user_agent }).await?;
             let queries: Vec<PageQuery> = urls
                 .into_iter()
                 .map(|url| PageQuery::from_policy(url, fetch_mode, page_timeout_ms, &settings))
@@ -264,7 +266,7 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
             let page_timeout_ms = page_timeout_ms(timeout)?;
             let (max_depth, max_pages, deadline_ms) =
                 crawl_limits(max_depth, max_pages, deadline_ms)?;
-            let settings = LocalPolicy::load(Overrides { user_agent })?;
+            let settings = LocalPolicy::load(Overrides { user_agent }).await?;
             let query = CrawlQuery::new(
                 url,
                 fetch_mode,
@@ -416,7 +418,7 @@ fn finish_pages(pages: Vec<LocalPage>) -> ExitCode {
 }
 
 async fn print_status(as_json: bool, explicit_data_dir: Option<&std::path::Path>) -> ExitCode {
-    let policy = match LocalPolicy::load(Overrides::default()) {
+    let policy = match LocalPolicy::load(Overrides::default()).await {
         Ok(policy) => policy,
         Err(error) => {
             eprintln!("oxcrawl-local: {error}");
@@ -585,7 +587,7 @@ fn finish_page(page: LocalPage) -> ExitCode {
 async fn run_bench(urls: Vec<String>) -> Result<ExitCode, String> {
     oxcrawl_async::orchestrator::bind();
     let engine = bootstrap().await.map_err(|error| error.to_string())?;
-    let settings = LocalPolicy::load(Overrides::default())?;
+    let settings = engine.policy().clone();
     let urls = if urls.is_empty() {
         vec![
             "https://example.com/".to_owned(),

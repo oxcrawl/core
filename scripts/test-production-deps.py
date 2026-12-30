@@ -72,7 +72,7 @@ libsqlite3-sys = { path = "../libsqlite3-sys" }
 
         result = self.run_gate()
         self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertIn("oxcrawl-cache, libsqlite3-sys", result.stderr)
+        self.assertIn("libsqlite3-sys, oxcrawl-cache", result.stderr)
 
     def test_permits_test_fixtures_and_matches_package_names_exactly(self):
         self.package("oxcrawl-cli", """
@@ -130,8 +130,8 @@ build-lib = { path = "../build-lib" }
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout), [
             {"package": "build-lib", "version": "0.1.0", "source": "path:build-lib", "license": None},
-            {"package": "oxcrawl-cli", "version": "0.1.0", "source": "path:.", "license": "UNLICENSED"},
             {"package": "normal-lib", "version": "0.1.0", "source": "path:normal-lib", "license": "MIT OR Apache-2.0"},
+            {"package": "oxcrawl-cli", "version": "0.1.0", "source": "path:.", "license": "UNLICENSED"},
         ])
 
     def test_captured_production_tree_uses_the_same_gate_as_live_resolution(self):

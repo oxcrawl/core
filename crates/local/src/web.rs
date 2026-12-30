@@ -18,10 +18,10 @@ use url::Url;
 use crate::history::{PageTraceSummary, now_unix_ms};
 use crate::timing::{CrawlTimingSummary, ProgressEvent, elapsed_ms};
 use crate::{
-    CrawlFinished, CrawlQuery, CrawlSiteResult, LocalEngine, LocalPolicy, Overrides, PageQuery,
-    batch_size, browser_status, crawl_collect_with_events, crawl_limits, fetch_page_with_options,
-    fetch_pages_with_source, page_timeout_ms, parse_crawl_fetch_mode, parse_fetch_mode,
-    require_http_url, trim_crawl_markdown,
+    CrawlFinished, CrawlQuery, CrawlSiteResult, LocalEngine, PageQuery, batch_size, browser_status,
+    crawl_collect_with_events, crawl_limits, fetch_page_with_options, fetch_pages_with_source,
+    page_timeout_ms, parse_crawl_fetch_mode, parse_fetch_mode, require_http_url,
+    trim_crawl_markdown,
 };
 
 const INDEX_HTML: &str = include_str!("web/index.html");
@@ -264,9 +264,7 @@ async fn handle_fetch(engine: LocalEngine, req: WebFetchRequest) -> Response {
         Ok(timeout) => timeout,
         Err(error) => return bad_request(error),
     };
-    let policy = match LocalPolicy::load(Overrides {
-        user_agent: req.user_agent,
-    }) {
+    let policy = match engine.policy().with_call(req.user_agent) {
         Ok(policy) => policy,
         Err(error) => return bad_request(error),
     };
@@ -409,9 +407,7 @@ async fn handle_crawl(engine: LocalEngine, req: WebCrawlRequest) -> Response {
             Ok(limits) => limits,
             Err(error) => return bad_request(error),
         };
-    let policy = match LocalPolicy::load(Overrides {
-        user_agent: req.user_agent,
-    }) {
+    let policy = match engine.policy().with_call(req.user_agent) {
         Ok(policy) => policy,
         Err(error) => return bad_request(error),
     };
