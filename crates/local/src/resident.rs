@@ -44,6 +44,14 @@ struct ResidentRequest {
     page_timeout_ms: u64,
     #[serde(default = "default_agent")]
     user_agent: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    user_agent_explicit: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    allow_private_ips: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    wait_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    wait_for_selector: Option<String>,
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     max_depth: u32,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
@@ -54,6 +62,10 @@ struct ResidentRequest {
     include_paths: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     exclude_paths: Vec<String>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 fn is_zero_u32(value: &u32) -> bool {
@@ -85,6 +97,10 @@ impl ResidentRequest {
             fetch_mode: mode_name(query.fetch_mode),
             page_timeout_ms: query.page_timeout_ms,
             user_agent: query.user_agent.clone(),
+            user_agent_explicit: query.user_agent_explicit,
+            allow_private_ips: query.allow_private_ips,
+            wait_ms: query.wait_ms,
+            wait_for_selector: query.wait_for_selector.clone(),
             max_depth: 0,
             max_pages: 0,
             deadline_ms: 0,
@@ -102,6 +118,10 @@ impl ResidentRequest {
             fetch_mode: mode_name(first.fetch_mode),
             page_timeout_ms: first.page_timeout_ms,
             user_agent: first.user_agent.clone(),
+            user_agent_explicit: first.user_agent_explicit,
+            allow_private_ips: first.allow_private_ips,
+            wait_ms: first.wait_ms,
+            wait_for_selector: first.wait_for_selector.clone(),
             max_depth: 0,
             max_pages: 0,
             deadline_ms: 0,
@@ -118,6 +138,10 @@ impl ResidentRequest {
             fetch_mode: query.mode_name().to_owned(),
             page_timeout_ms: query.page_timeout_ms(),
             user_agent: query.user_agent().to_owned(),
+            user_agent_explicit: query.user_agent_explicit(),
+            allow_private_ips: query.allow_private_ips(),
+            wait_ms: query.wait_ms(),
+            wait_for_selector: query.wait_for_selector().map(str::to_owned),
             max_depth: query.max_depth(),
             max_pages: query.max_pages() as u64,
             deadline_ms: query.deadline_ms(),
@@ -134,6 +158,10 @@ impl ResidentRequest {
             fetch_mode: String::new(),
             page_timeout_ms: 0,
             user_agent: default_agent(),
+            user_agent_explicit: false,
+            allow_private_ips: false,
+            wait_ms: None,
+            wait_for_selector: None,
             max_depth: 0,
             max_pages: 0,
             deadline_ms: 0,
@@ -152,7 +180,14 @@ impl ResidentRequest {
 
     fn into_crawl(self) -> Result<CrawlQuery, String> {
         let fetch_mode = parse_crawl_fetch_mode(&self.fetch_mode)?;
-        CrawlQuery::new(
+        let wait_ms = crate::parse_wait_ms(self.wait_ms)?;
+        let wait_for_selector = crate::parse_wait_for_selector(self.wait_for_selector)?;
+        let policy = crate::LocalPolicy {
+            user_agent: self.user_agent.clone(),
+            user_agent_explicit: self.user_agent_explicit,
+            allow_private_ips: self.allow_private_ips,
+        };
+        Ok(CrawlQuery::new(
             self.url,
             fetch_mode,
             self.page_timeout_ms,
@@ -162,7 +197,9 @@ impl ResidentRequest {
             self.deadline_ms,
             self.include_paths,
             self.exclude_paths,
-        )
+        )?
+        .with_policy(&policy)
+        .with_wait(wait_ms, wait_for_selector))
     }
 
     fn is_batch(&self) -> bool {
@@ -221,6 +258,28 @@ impl ResidentRequest {
                 format!("at most {MAX_LOCAL_URLS} urls"),
             )));
         }
+        let wait_ms = match crate::parse_wait_ms(self.wait_ms) {
+            Ok(wait_ms) => wait_ms,
+            Err(error) => {
+                return Err(Box::new(LocalPage::failed(
+                    &label,
+                    "invalid_options",
+                    "validation",
+                    error,
+                )));
+            }
+        };
+        let wait_for_selector = match crate::parse_wait_for_selector(self.wait_for_selector) {
+            Ok(selector) => selector,
+            Err(error) => {
+                return Err(Box::new(LocalPage::failed(
+                    &label,
+                    "invalid_options",
+                    "validation",
+                    error,
+                )));
+            }
+        };
         Ok(urls
             .into_iter()
             .map(|url| PageQuery {
@@ -228,6 +287,10 @@ impl ResidentRequest {
                 fetch_mode,
                 page_timeout_ms,
                 user_agent: self.user_agent.clone(),
+                user_agent_explicit: self.user_agent_explicit,
+                allow_private_ips: self.allow_private_ips,
+                wait_ms,
+                wait_for_selector: wait_for_selector.clone(),
             })
             .collect())
     }

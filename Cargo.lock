@@ -3042,8 +3042,11 @@ name = "oxcrawl-local"
 version = "0.0.1"
 dependencies = [
  "axum 0.8.9",
+ "base64 0.23.1",
+ "brotli",
  "clap",
  "compio",
+ "flate2",
  "futures-util",
  "http 1.6.0",
  "http-body-util",
@@ -3056,6 +3059,7 @@ dependencies = [
  "oxcrawl-html",
  "rmcp",
  "rustls 0.23.49",
+ "ruzstd",
  "schemars",
  "serde",
  "serde_json",

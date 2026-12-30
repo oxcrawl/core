@@ -1,6 +1,13 @@
 # LAN oxcrawl. One MCP listener with Chromium. Pulls the published image.
+# Copy deploy/local/.env.example to deploy/local/.env before running compose
+# commands (`up`, `ps`, `logs`) so required variables are always defined.
+#
 # Enable the optional Prometheus + Grafana stack with:
 #   docker compose -f deploy/local/compose.yaml --profile observability up -d
+#
+# To enable io_uring inside the container (Docker's default seccomp profile
+# blocks io_uring_setup), generate a deny-default seccomp profile with
+# `scripts/prepare-seccomp.py` and uncomment `security_opt` below.
 
 name: oxcrawl-local
 
@@ -10,12 +17,15 @@ services:
     ports:
       - "8765:8765"
     environment:
-      OXCRAWL_LOCAL_TOKEN: ${OXCRAWL_LOCAL_TOKEN:?set OXCRAWL_LOCAL_TOKEN}
+      OXCRAWL_LOCAL_TOKEN: ${OXCRAWL_LOCAL_TOKEN:?set OXCRAWL_LOCAL_TOKEN (see deploy/local/.env.example)}
       OXCRAWL_LOCAL_ALLOWED_HOSTS: ${OXCRAWL_LOCAL_ALLOWED_HOSTS:-}
       OXCRAWL_LOCAL_LOG_FORMAT: ${OXCRAWL_LOCAL_LOG_FORMAT:-json}
+      OXCRAWL_LOCAL_ALLOW_PRIVATE_IPS: ${OXCRAWL_LOCAL_ALLOW_PRIVATE_IPS:-false}
       RUST_LOG: ${RUST_LOG:-oxcrawl_local=info,warn}
       # Internal-only read-only metrics port (not published to host by default).
       OXCRAWL_LOCAL_METRICS_LISTEN: ${OXCRAWL_LOCAL_METRICS_LISTEN:-0.0.0.0:9090}
+    # security_opt:
+    #   - seccomp=./seccomp-io-uring.json
     volumes:
       - oxcrawl-local:/var/lib/oxcrawl
     shm_size: 1gb

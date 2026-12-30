@@ -60,17 +60,16 @@ iex "& { $(irm https://raw.githubusercontent.com/oxcrawl/core/v0.0.1/scripts/ins
 
 Two supported container deployment paths are included (both run `ghcr.io/oxcrawl/oxcrawl-local:0.0.1` with Chromium on port `8765`):
 
-- **Docker Compose**: [deploy/local/compose.yaml](deploy/local/compose.yaml)
+- **Docker Compose**: [deploy/local/compose.yaml](deploy/local/compose.yaml) (copy [deploy/local/.env.example](deploy/local/.env.example) to `deploy/local/.env` so `up`, `ps`, and `logs` share the same variables)
   ```bash
-  OXCRAWL_LOCAL_TOKEN=local-secret \
-  OXCRAWL_LOCAL_ALLOWED_HOSTS=oxcrawl.lan \
+  cp deploy/local/.env.example deploy/local/.env
+  # Edit deploy/local/.env with your token and allowed hosts, then:
   docker compose -f deploy/local/compose.yaml up -d
 
   # Optional: include Prometheus (127.0.0.1:9091) and Grafana (127.0.0.1:3000)
-  OXCRAWL_LOCAL_TOKEN=local-secret \
-  OXCRAWL_LOCAL_ALLOWED_HOSTS=oxcrawl.lan \
   docker compose -f deploy/local/compose.yaml --profile observability up -d
   ```
+  Docker's default seccomp profile blocks `io_uring_setup`, causing `/healthz` to report `"io_driver": "polling"`. To enable `io_uring` in the container, generate a deny-default seccomp profile from Docker's baseline with `python3 scripts/prepare-seccomp.py --baseline <docker-default.json> --output deploy/local/seccomp-io-uring.json` and uncomment `security_opt` in `deploy/local/compose.yaml`.
 - **Helm**: [deploy/charts/oxcrawl-local](deploy/charts/oxcrawl-local)
   ```bash
   helm install oxcrawl-local deploy/charts/oxcrawl-local \
@@ -96,12 +95,19 @@ $ oxcrawl-local status --json
 
 In HTTP server mode (`--listen`), `oxcrawl-local` serves:
 
+- `GET /` — built-in Web Console with live SSE fetch/crawl stage waterfalls (`tcp_connect` → `tls_handshake` → `request_write` → `ttfb` → `body_read` → `html_parse`), Markdown preview, and recent trace history
 - `POST /mcp` — Streamable HTTP MCP endpoint (authenticated when a token is configured)
 - `GET /healthz` — unauthenticated liveness probe (version, I/O driver, browser, uptime)
 - `GET /readyz` — unauthenticated readiness probe (returns `503` while draining on shutdown, plus in-flight fetches and active connections)
 - `GET /stats` — JSON runtime statistics (in-flight fetches, active crawls/connections, totals by mode/outcome, latency histograms & P50/P95/P99, failure reasons, MCP tool calls, HTTP route/status breakdowns)
 - `GET /metrics` — Prometheus text exposition metrics (pass `--metrics-listen` or `OXCRAWL_LOCAL_METRICS_LISTEN` for a dedicated internal unauthenticated `/metrics` + `/healthz` + `/readyz` port)
 - Structured logging via `--log-format text|json` (`OXCRAWL_LOCAL_LOG_FORMAT`) with `X-Request-Id` propagation across HTTP, MCP, fetch, and crawl logs
+
+**Security & networking defaults**:
+- **SSRF protection**: loopback, private (RFC 1918 / RFC 4193), link-local (`169.254.0.0/16`, `fe80::/10`), and internal hostnames (`localhost`, `*.local`, `*.internal`) are blocked by default for both HTTP and browser fetches (including redirects). Pass `--allow-private-ips` or set `OXCRAWL_LOCAL_ALLOW_PRIVATE_IPS=1` when intentionally fetching local/LAN targets.
+- **Compression & proxy**: HTTP fetches advertise `Accept-Encoding: gzip, deflate, br, zstd` and honor `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, and `NO_PROXY` (and forward them to headless Chromium).
+- **Documents & SPAs**: PDF, Office (DOCX/PPTX/XLSX/ODT/ODS), EPUB, and CSV responses are parsed to Markdown; unsupported binary types return a structured error. Browser mode waits for lightweight `networkIdle` and supports `--wait-ms` / `--wait-for-selector` (and `wait_ms` / `wait_for_selector` in MCP/HTTP API).
+- **Building from source**: requires Rust `1.99+` (`rust-toolchain.toml` pins `1.100.1` for CI/Docker reproducibility; override locally with `RUSTUP_TOOLCHAIN=<version> cargo build --release -p oxcrawl-local`).
 
 Cumulative `/stats` and `/metrics` counters are persisted to `stats.json` in the data directory (`--data-dir` or `OXCRAWL_LOCAL_DATA_DIR`, defaulting to `/var/lib/oxcrawl` in the container and the platform state directory locally) and restored on startup, while `uptime_secs` and `in_flight_fetches` remain scoped to the current process. Dirty counters are flushed atomically every 1 second and immediately on graceful shutdown (`SIGINT`/`SIGTERM`); an unclean shutdown (such as `SIGKILL` or power loss) can lose at most 1 second of recent counter updates.
 

@@ -44,6 +44,10 @@ pub struct CrawlQuery {
     fetch_mode: CrawlFetchMode,
     page_timeout_ms: u64,
     user_agent: String,
+    user_agent_explicit: bool,
+    allow_private_ips: bool,
+    wait_ms: Option<u64>,
+    wait_for_selector: Option<String>,
     max_depth: u32,
     max_pages: usize,
     deadline: Duration,
@@ -132,6 +136,10 @@ impl CrawlQuery {
             fetch_mode,
             page_timeout_ms,
             user_agent,
+            user_agent_explicit: false,
+            allow_private_ips: false,
+            wait_ms: None,
+            wait_for_selector: None,
             max_depth,
             max_pages,
             deadline: Duration::from_millis(deadline_ms),
@@ -141,6 +149,35 @@ impl CrawlQuery {
             #[cfg(test)]
             script: None,
         })
+    }
+
+    pub fn with_policy(mut self, policy: &crate::LocalPolicy) -> Self {
+        self.user_agent = policy.user_agent.clone();
+        self.user_agent_explicit = policy.user_agent_explicit;
+        self.allow_private_ips = policy.allow_private_ips;
+        self
+    }
+
+    pub fn with_wait(mut self, wait_ms: Option<u64>, wait_for_selector: Option<String>) -> Self {
+        self.wait_ms = wait_ms;
+        self.wait_for_selector = wait_for_selector;
+        self
+    }
+
+    pub(crate) fn user_agent_explicit(&self) -> bool {
+        self.user_agent_explicit
+    }
+
+    pub(crate) fn allow_private_ips(&self) -> bool {
+        self.allow_private_ips
+    }
+
+    pub(crate) fn wait_ms(&self) -> Option<u64> {
+        self.wait_ms
+    }
+
+    pub(crate) fn wait_for_selector(&self) -> Option<&str> {
+        self.wait_for_selector.as_deref()
     }
 
     pub(crate) fn url(&self) -> &str {
@@ -498,6 +535,7 @@ struct FetchCtx {
     fetch_mode: CrawlFetchMode,
     browser_available: bool,
     user_agent: String,
+    allow_private_ips: bool,
     page_timeout_ms: u64,
     progress: Option<ProgressTx>,
     #[cfg(test)]
@@ -510,6 +548,7 @@ impl FetchCtx {
             fetch_mode: query.fetch_mode,
             browser_available: query.browser_available,
             user_agent: query.user_agent.clone(),
+            allow_private_ips: query.allow_private_ips,
             page_timeout_ms: query.page_timeout_ms,
             progress,
             #[cfg(test)]
@@ -536,6 +575,10 @@ fn page_query(
         fetch_mode,
         page_timeout_ms,
         user_agent: query.user_agent.clone(),
+        user_agent_explicit: query.user_agent_explicit,
+        allow_private_ips: query.allow_private_ips,
+        wait_ms: query.wait_ms,
+        wait_for_selector: query.wait_for_selector.clone(),
     }
 }
 
@@ -599,7 +642,7 @@ async fn load_text(ctx: &FetchCtx, url: &str, timeout_ms: u64) -> Result<String,
             .cloned()
             .ok_or_else(|| "missing sitemap".into());
     }
-    polling::fetch_text(url, &ctx.user_agent, timeout_ms).await
+    polling::fetch_text(url, &ctx.user_agent, timeout_ms, ctx.allow_private_ips).await
 }
 
 fn sitemap_timeout_ms(ctx: &FetchCtx, deadline: Instant) -> Option<u64> {

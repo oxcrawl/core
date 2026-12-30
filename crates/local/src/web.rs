@@ -20,8 +20,8 @@ use crate::timing::{CrawlTimingSummary, ProgressEvent, elapsed_ms};
 use crate::{
     CrawlFinished, CrawlQuery, CrawlSiteResult, LocalEngine, PageQuery, batch_size, browser_status,
     crawl_collect_with_events, crawl_limits, fetch_page_with_options, fetch_pages_with_source,
-    page_timeout_ms, parse_crawl_fetch_mode, parse_fetch_mode, require_http_url,
-    trim_crawl_markdown,
+    page_timeout_ms, parse_crawl_fetch_mode, parse_fetch_mode, parse_wait_for_selector,
+    parse_wait_ms, require_http_url, trim_crawl_markdown,
 };
 
 const INDEX_HTML: &str = include_str!("web/index.html");
@@ -215,6 +215,10 @@ struct WebFetchRequest {
     page_timeout_ms: Option<u64>,
     #[serde(default)]
     user_agent: Option<String>,
+    #[serde(default)]
+    wait_ms: Option<u64>,
+    #[serde(default)]
+    wait_for_selector: Option<String>,
     #[serde(default = "default_true")]
     stream: bool,
 }
@@ -228,6 +232,10 @@ struct WebCrawlRequest {
     page_timeout_ms: Option<u64>,
     #[serde(default)]
     user_agent: Option<String>,
+    #[serde(default)]
+    wait_ms: Option<u64>,
+    #[serde(default)]
+    wait_for_selector: Option<String>,
     #[serde(default)]
     max_depth: Option<u32>,
     #[serde(default)]
@@ -264,6 +272,14 @@ async fn handle_fetch(engine: LocalEngine, req: WebFetchRequest) -> Response {
         Ok(timeout) => timeout,
         Err(error) => return bad_request(error),
     };
+    let wait_ms = match parse_wait_ms(req.wait_ms) {
+        Ok(wait_ms) => wait_ms,
+        Err(error) => return bad_request(error),
+    };
+    let wait_for_selector = match parse_wait_for_selector(req.wait_for_selector) {
+        Ok(selector) => selector,
+        Err(error) => return bad_request(error),
+    };
     let policy = match engine.policy().with_call(req.user_agent) {
         Ok(policy) => policy,
         Err(error) => return bad_request(error),
@@ -287,7 +303,10 @@ async fn handle_fetch(engine: LocalEngine, req: WebFetchRequest) -> Response {
 
     let queries: Vec<PageQuery> = urls
         .into_iter()
-        .map(|url| PageQuery::from_policy(url, fetch_mode, timeout, &policy))
+        .map(|url| {
+            PageQuery::from_policy(url, fetch_mode, timeout, &policy)
+                .with_wait(wait_ms, wait_for_selector.clone())
+        })
         .collect();
 
     if !req.stream {
@@ -402,6 +421,14 @@ async fn handle_crawl(engine: LocalEngine, req: WebCrawlRequest) -> Response {
         Ok(timeout) => timeout,
         Err(error) => return bad_request(error),
     };
+    let wait_ms = match parse_wait_ms(req.wait_ms) {
+        Ok(wait_ms) => wait_ms,
+        Err(error) => return bad_request(error),
+    };
+    let wait_for_selector = match parse_wait_for_selector(req.wait_for_selector) {
+        Ok(selector) => selector,
+        Err(error) => return bad_request(error),
+    };
     let (max_depth, max_pages, deadline_ms) =
         match crawl_limits(req.max_depth, req.max_pages, req.deadline_ms) {
             Ok(limits) => limits,
@@ -415,14 +442,16 @@ async fn handle_crawl(engine: LocalEngine, req: WebCrawlRequest) -> Response {
         req.url.trim().to_owned(),
         fetch_mode,
         timeout,
-        policy.user_agent,
+        policy.user_agent.clone(),
         max_depth,
         max_pages,
         deadline_ms,
         req.include_paths,
         req.exclude_paths,
     ) {
-        Ok(query) => query,
+        Ok(query) => query
+            .with_policy(&policy)
+            .with_wait(wait_ms, wait_for_selector),
         Err(error) => return bad_request(error),
     };
 
@@ -593,7 +622,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::{LocalMcp, bootstrap, serve_mcp_http};
+    use crate::{LocalMcp, serve_mcp_http};
 
     #[test]
     fn origin_matching_allows_same_host_and_rejects_cross_origin() {
@@ -725,7 +754,15 @@ mod tests {
         let server_thread = std::thread::spawn(move || {
             let runtime = compio::runtime::Runtime::new().unwrap();
             runtime.block_on(async move {
-                let engine = bootstrap().await.unwrap();
+                let engine = crate::bootstrap_with_options(
+                    None,
+                    crate::Overrides {
+                        user_agent: None,
+                        allow_private_ips: Some(true),
+                    },
+                )
+                .await
+                .unwrap();
                 let server = LocalMcp::new(engine);
                 let _ = ready_tx.send(());
                 let _ = serve_mcp_http(

@@ -440,7 +440,11 @@ pub fn ip_is_blocked(ip: IpAddr) -> bool {
             if let Some(v4) = v6.to_ipv4_mapped() {
                 return ipv4_is_blocked(v4);
             }
-            v6.is_loopback() || v6.is_unspecified() || is_unique_local(v6) || is_v6_link_local(v6)
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || is_unique_local(v6)
+                || is_v6_link_local(v6)
         }
     }
 }
@@ -453,7 +457,9 @@ fn ipv4_is_blocked(v4: Ipv4Addr) -> bool {
         || v4.is_broadcast()
         || v4.is_unspecified()
         || v4.is_documentation()
+        || v4.is_multicast()
         || a == 0
+        || a >= 240
         || (a == 100 && (b & 0b1100_0000) == 64)
 }
 
@@ -463,6 +469,10 @@ fn is_unique_local(v6: Ipv6Addr) -> bool {
 
 fn is_v6_link_local(v6: Ipv6Addr) -> bool {
     (v6.segments()[0] & 0xffc0) == 0xfe80
+}
+
+pub fn blocked_host_name(host: &str) -> bool {
+    blocked_name(host)
 }
 
 fn blocked_name(host: &str) -> bool {

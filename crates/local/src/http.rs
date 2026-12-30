@@ -283,11 +283,13 @@ mod tests {
             let runtime = compio::runtime::Runtime::new().unwrap();
             runtime.block_on(async move {
                 let engine = crate::bootstrap_with_data_dir(Some(dir1)).await.unwrap();
+                let mut allow_local = crate::LocalPolicy::defaults();
+                allow_local.allow_private_ips = true;
                 let ok_query = crate::PageQuery::from_policy(
                     ok_url1,
                     crate::LocalFetchMode::Http,
                     10_000,
-                    &crate::LocalPolicy::defaults(),
+                    &allow_local,
                 );
                 let ok_page = crate::fetch_page(&engine, ok_query).await;
                 assert!(ok_page.success, "fixture fetch failed: {ok_page:?}");
@@ -371,11 +373,13 @@ mod tests {
                 let fetch_engine = engine.clone();
                 compio::runtime::spawn(async move {
                     if fetch_rx2.changed().await.is_ok() && *fetch_rx2.borrow() {
+                        let mut allow_local = crate::LocalPolicy::defaults();
+                        allow_local.allow_private_ips = true;
                         let query = crate::PageQuery::from_policy(
                             ok_url,
                             crate::LocalFetchMode::Http,
                             10_000,
-                            &crate::LocalPolicy::defaults(),
+                            &allow_local,
                         );
                         let page = crate::fetch_page(&fetch_engine, query).await;
                         assert!(page.success);

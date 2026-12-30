@@ -5,6 +5,7 @@
 //! Safari are detected so the error can name them; they are not launched.
 //! The regional worker keeps its own Chromium lookup and does not call this.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::OnceLock;
@@ -13,7 +14,7 @@ use std::time::{Duration, Instant};
 use tokio_tungstenite::tungstenite::Message;
 use url::Url;
 
-use crate::polling::{http_get, http_put};
+use crate::polling::{http_get, http_put, validate_public_url};
 use crate::timing::{PageTiming, ProgressTx, elapsed_ms, emit_stage};
 use crate::{LocalPage, PageQuery};
 
@@ -73,6 +74,32 @@ pub(crate) async fn render_document_with_progress(
     progress: Option<&ProgressTx>,
 ) -> crate::polling::PageDocument {
     let overall_started = Instant::now();
+    let parsed_url = match Url::parse(&query.url) {
+        Ok(url) if url.scheme() == "http" || url.scheme() == "https" => url,
+        _ => {
+            return crate::polling::PageDocument {
+                page: LocalPage::failed(
+                    &query.url,
+                    "invalid_url",
+                    "validation",
+                    "url must be an http or https URL",
+                ),
+                links: Vec::new(),
+            };
+        }
+    };
+    if let Err(error) = validate_public_url(&parsed_url, query.allow_private_ips).await {
+        let mut page = LocalPage::failed(&query.url, "ssrf_blocked", "validation", error);
+        page.timing = Some(PageTiming {
+            mode: "browser".to_owned(),
+            total_ms: elapsed_ms(overall_started),
+            ..PageTiming::default()
+        });
+        return crate::polling::PageDocument {
+            page,
+            links: Vec::new(),
+        };
+    }
     let Some(browser) = find_browser() else {
         let mut page = LocalPage::failed(
             &query.url,
@@ -323,6 +350,37 @@ fn which(name: &str) -> Option<PathBuf> {
     None
 }
 
+const BROWSER_ENV_WHITELIST: &[&str] = &[
+    "PATH",
+    "HOME",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "LANG",
+    "USER",
+    "SYSTEMROOT",
+    "WINDIR",
+    "LOCALAPPDATA",
+    "PROGRAMFILES",
+    "ProgramFiles(x86)",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+];
+
+const NETWORK_IDLE_QUIET: Duration = Duration::from_millis(400);
+const NETWORK_IDLE_CAP: Duration = Duration::from_millis(5_000);
+const SELECTOR_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+fn should_override_user_agent(user_agent: &str, explicit: bool) -> bool {
+    explicit || (user_agent != "oxcrawl_local" && !user_agent.trim().is_empty())
+}
+
 pub(crate) const MAX_BROWSER_CONCURRENCY: usize = 8;
 
 struct Launched {
@@ -412,20 +470,7 @@ fn spawn_browser_process(browser: &InstalledBrowser, port: u16) -> Result<Launch
             });
         }
     }
-    for key in [
-        "PATH",
-        "HOME",
-        "TMPDIR",
-        "TEMP",
-        "TMP",
-        "LANG",
-        "USER",
-        "SYSTEMROOT",
-        "WINDIR",
-        "LOCALAPPDATA",
-        "PROGRAMFILES",
-        "ProgramFiles(x86)",
-    ] {
+    for key in BROWSER_ENV_WHITELIST {
         if let Some(value) = std::env::var_os(key) {
             command.env(key, value);
         }
@@ -546,8 +591,7 @@ async fn render_html(
     let result = cdp_html(
         port,
         &socket,
-        &query.url,
-        &query.user_agent,
+        query,
         remaining,
         target_started,
         overall_started,
@@ -590,12 +634,22 @@ fn target_info(body: &str) -> Result<(String, String), String> {
     Ok((id, path.to_owned()))
 }
 
+struct CdpOptions {
+    page_url: String,
+    user_agent_override: Option<String>,
+    allow_private_ips: bool,
+    wait_ms: Option<u64>,
+    wait_for_selector: Option<String>,
+    deadline: Instant,
+}
+
+type UrlCheckTx = tokio::sync::mpsc::Sender<(Url, tokio::sync::oneshot::Sender<bool>)>;
+
 #[allow(clippy::too_many_arguments)]
 async fn cdp_html(
     port: u16,
     socket_path: &str,
-    page_url: &str,
-    user_agent: &str,
+    query: &PageQuery,
     budget: Duration,
     target_started: Instant,
     overall_started: Instant,
@@ -611,15 +665,33 @@ async fn cdp_html(
     let (duplex, pump_io) = tokio::io::duplex(256 * 1024);
     let pump = crate::bridge::pump_tcp(stream, pump_io);
     let path = socket_path.to_owned();
-    let page_url = page_url.to_owned();
-    let user_agent = user_agent.to_owned();
+    let user_agent_override =
+        should_override_user_agent(&query.user_agent, query.user_agent_explicit)
+            .then(|| query.user_agent.clone());
+    let options = CdpOptions {
+        page_url: query.url.clone(),
+        user_agent_override,
+        allow_private_ips: query.allow_private_ips,
+        wait_ms: query.wait_ms,
+        wait_for_selector: query.wait_for_selector.clone(),
+        deadline: Instant::now() + budget,
+    };
+    let (url_check_tx, mut url_check_rx) =
+        tokio::sync::mpsc::channel::<(Url, tokio::sync::oneshot::Sender<bool>)>(64);
+    let allow_private = query.allow_private_ips;
+    let checker = compio::runtime::spawn(async move {
+        while let Some((url, reply)) = url_check_rx.recv().await {
+            let allowed = validate_public_url(&url, allow_private).await.is_ok();
+            let _ = reply.send(allowed);
+        }
+    });
     let talk = oxcrawl_async::hyper_exec::serve_on_island(async move {
         read_html(
             duplex,
             port,
             &path,
-            &page_url,
-            &user_agent,
+            options,
+            url_check_tx,
             target_started,
             overall_started,
             progress.as_ref(),
@@ -627,7 +699,7 @@ async fn cdp_html(
         .await
     });
     oxcrawl_async::pin!(pump, talk);
-    let (final_url, html, target_ms, load_ms, eval_ms) = oxcrawl_async::timeout(budget, async {
+    let outcome = oxcrawl_async::timeout(budget, async {
         oxcrawl_async::select! {
             result = &mut talk => result,
             pump_result = &mut pump => {
@@ -645,11 +717,22 @@ async fn cdp_html(
         }
     })
     .await
-    .map_err(|_| "browser page timed out".to_owned())??;
+    .map_err(|_| "browser page timed out".to_owned())?;
+    checker.detach();
+    let (final_url, html, target_ms, load_ms, eval_ms) = outcome?;
     if html.is_empty() {
         return Err("browser closed before the page was read".into());
     }
     Ok((final_url, html, target_ms, load_ms, eval_ms))
+}
+
+#[derive(PartialEq, Eq)]
+enum CdpPhase {
+    Loading,
+    NetworkIdle,
+    WaitSelector,
+    WaitExtra,
+    Evaluating,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -657,8 +740,8 @@ async fn read_html(
     stream: tokio::io::DuplexStream,
     port: u16,
     socket_path: &str,
-    page_url: &str,
-    user_agent: &str,
+    options: CdpOptions,
+    url_check_tx: UrlCheckTx,
     target_started: Instant,
     overall_started: Instant,
     progress: Option<&ProgressTx>,
@@ -671,115 +754,368 @@ async fn read_html(
     let target_ms = elapsed_ms(target_started);
     emit_stage(
         progress,
-        page_url,
+        &options.page_url,
         "target_create",
         overall_started,
         target_ms,
         None,
     );
+    let mut next_id = 1u64;
+    let mut alloc_id = || {
+        let id = next_id;
+        next_id += 1;
+        id
+    };
+
     let load_started = Instant::now();
+    let page_enable_id = alloc_id();
     socket
-        .send(Message::Text(r#"{"id":1,"method":"Page.enable"}"#.into()))
+        .send(Message::Text(
+            serde_json::json!({"id": page_enable_id, "method": "Page.enable"})
+                .to_string()
+                .into(),
+        ))
         .await
         .map_err(|error| format!("browser command: {error}"))?;
-    let set_ua = serde_json::json!({
-        "id": 2,
-        "method": "Emulation.setUserAgentOverride",
-        "params": {"userAgent": user_agent}
-    });
+
+    let net_enable_id = alloc_id();
     socket
-        .send(Message::Text(set_ua.to_string().into()))
+        .send(Message::Text(
+            serde_json::json!({"id": net_enable_id, "method": "Network.enable"})
+                .to_string()
+                .into(),
+        ))
         .await
-        .map_err(|error| format!("browser user-agent: {error}"))?;
+        .map_err(|error| format!("browser network enable: {error}"))?;
+
+    if !options.allow_private_ips {
+        let fetch_enable_id = alloc_id();
+        socket
+            .send(Message::Text(
+                serde_json::json!({
+                    "id": fetch_enable_id,
+                    "method": "Fetch.enable",
+                    "params": {"patterns": [{"urlPattern": "*"}]}
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .map_err(|error| format!("browser fetch enable: {error}"))?;
+    }
+
+    if let Some(ua) = &options.user_agent_override {
+        let ua_id = alloc_id();
+        let set_ua = serde_json::json!({
+            "id": ua_id,
+            "method": "Emulation.setUserAgentOverride",
+            "params": {"userAgent": ua}
+        });
+        socket
+            .send(Message::Text(set_ua.to_string().into()))
+            .await
+            .map_err(|error| format!("browser user-agent: {error}"))?;
+    }
+
+    let navigate_id = alloc_id();
     let navigate = serde_json::json!({
-        "id": 3,
+        "id": navigate_id,
         "method": "Page.navigate",
-        "params": {"url": page_url}
+        "params": {"url": options.page_url}
     });
     socket
         .send(Message::Text(navigate.to_string().into()))
         .await
         .map_err(|error| format!("browser navigate: {error}"))?;
-    let evaluate = r#"{"id":4,"method":"Runtime.evaluate","params":{"expression":"JSON.stringify({url:location.href,html:document.documentElement?document.documentElement.outerHTML:''})","returnByValue":true}}"#;
-    let mut sent_evaluate = false;
+
+    let mut phase = CdpPhase::Loading;
+    let mut in_flight: HashSet<String> = HashSet::new();
     let mut load_ms = 0.0;
+    let mut idle_cap_at = Instant::now();
+    let mut quiet_since: Option<Instant> = None;
+    let mut extra_wait_until = Instant::now();
+    let mut selector_eval_id: Option<u64> = None;
+    let mut last_selector_poll = Instant::now();
+    let mut final_eval_id: Option<u64> = None;
     let mut eval_started = Instant::now();
-    while let Some(message) = socket.next().await {
-        let message = message.map_err(|error| format!("browser frame: {error}"))?;
-        let Message::Text(text) = message else {
-            continue;
+    let selector_expr = options.wait_for_selector.as_ref().map(|selector| {
+        let escaped = serde_json::to_string(selector).unwrap_or_else(|_| "\"\"".to_owned());
+        format!("Boolean(document.querySelector({escaped}))")
+    });
+
+    loop {
+        let tick = match phase {
+            CdpPhase::Loading | CdpPhase::Evaluating => Duration::from_millis(250),
+            CdpPhase::NetworkIdle => Duration::from_millis(50),
+            CdpPhase::WaitSelector => SELECTOR_POLL_INTERVAL,
+            CdpPhase::WaitExtra => extra_wait_until
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(100))
+                .max(Duration::from_millis(10)),
         };
-        let value: serde_json::Value = match serde_json::from_str(&text) {
-            Ok(value) => value,
-            Err(_) => continue,
-        };
-        if value.get("id").and_then(|item| item.as_u64()) == Some(3) {
-            if let Some(error_text) = value
-                .pointer("/result/errorText")
-                .and_then(|item| item.as_str())
-                .filter(|text| !text.is_empty())
+
+        let incoming = tokio::time::timeout(tick, socket.next()).await;
+        if let Ok(Some(message)) = incoming {
+            let message = message.map_err(|error| format!("browser frame: {error}"))?;
+            if let Message::Text(text) = message
+                && let Ok(value) = serde_json::from_str::<serde_json::Value>(&text)
             {
-                return Err(format!("browser navigation failed: {error_text}"));
+                let msg_id = value.get("id").and_then(|item| item.as_u64());
+                let method = value.get("method").and_then(|item| item.as_str());
+
+                if msg_id == Some(navigate_id) {
+                    if let Some(error_text) = value
+                        .pointer("/result/errorText")
+                        .and_then(|item| item.as_str())
+                        .filter(|text| !text.is_empty())
+                    {
+                        return Err(format!("browser navigation failed: {error_text}"));
+                    }
+                    if let Some(error_msg) = value
+                        .pointer("/error/message")
+                        .and_then(|item| item.as_str())
+                    {
+                        return Err(format!("browser navigation failed: {error_msg}"));
+                    }
+                }
+
+                if method == Some("Fetch.requestPaused")
+                    && let Some(req_id) = value
+                        .pointer("/params/requestId")
+                        .and_then(|item| item.as_str())
+                {
+                    let req_url = value
+                        .pointer("/params/request/url")
+                        .and_then(|item| item.as_str())
+                        .unwrap_or("");
+                    let allowed = if options.allow_private_ips {
+                        true
+                    } else if let Ok(parsed) = Url::parse(req_url) {
+                        if matches!(parsed.scheme(), "http" | "https") {
+                            let (tx, rx) = tokio::sync::oneshot::channel();
+                            if url_check_tx.send((parsed, tx)).await.is_ok() {
+                                rx.await.unwrap_or(false)
+                            } else {
+                                false
+                            }
+                        } else {
+                            true
+                        }
+                    } else {
+                        true
+                    };
+                    let cmd_id = alloc_id();
+                    let cmd = if allowed {
+                        serde_json::json!({
+                            "id": cmd_id,
+                            "method": "Fetch.continueRequest",
+                            "params": {"requestId": req_id}
+                        })
+                    } else {
+                        serde_json::json!({
+                            "id": cmd_id,
+                            "method": "Fetch.failRequest",
+                            "params": {"requestId": req_id, "errorReason": "BlockedByClient"}
+                        })
+                    };
+                    socket
+                        .send(Message::Text(cmd.to_string().into()))
+                        .await
+                        .map_err(|error| format!("browser fetch reply: {error}"))?;
+                }
+
+                if method == Some("Network.requestWillBeSent") {
+                    let kind = value
+                        .pointer("/params/type")
+                        .and_then(|item| item.as_str())
+                        .unwrap_or("");
+                    if matches!(kind, "XHR" | "Fetch" | "Document" | "Script")
+                        && let Some(req_id) = value
+                            .pointer("/params/requestId")
+                            .and_then(|item| item.as_str())
+                    {
+                        in_flight.insert(req_id.to_owned());
+                        quiet_since = None;
+                    }
+                } else if matches!(
+                    method,
+                    Some("Network.loadingFinished" | "Network.loadingFailed")
+                ) && let Some(req_id) = value
+                    .pointer("/params/requestId")
+                    .and_then(|item| item.as_str())
+                {
+                    in_flight.remove(req_id);
+                }
+
+                if method == Some("Page.loadEventFired") && phase == CdpPhase::Loading {
+                    load_ms = elapsed_ms(load_started);
+                    emit_stage(
+                        progress,
+                        &options.page_url,
+                        "page_load",
+                        overall_started,
+                        load_ms,
+                        None,
+                    );
+                    let remaining = options.deadline.saturating_duration_since(Instant::now());
+                    idle_cap_at = Instant::now() + remaining.min(NETWORK_IDLE_CAP);
+                    quiet_since = in_flight.is_empty().then(Instant::now);
+                    phase = CdpPhase::NetworkIdle;
+                }
+
+                if selector_eval_id.is_some() && msg_id == selector_eval_id {
+                    selector_eval_id = None;
+                    let matched = value
+                        .pointer("/result/result/value")
+                        .and_then(|item| item.as_bool())
+                        .unwrap_or(false);
+                    if matched {
+                        phase = advance_after_selector(
+                            options.wait_ms,
+                            options.deadline,
+                            &mut extra_wait_until,
+                        );
+                    }
+                }
+
+                if final_eval_id.is_some() && msg_id == final_eval_id {
+                    let eval_ms = elapsed_ms(eval_started);
+                    emit_stage(
+                        progress,
+                        &options.page_url,
+                        "dom_eval",
+                        overall_started,
+                        eval_ms,
+                        None,
+                    );
+                    let raw = value
+                        .pointer("/result/result/value")
+                        .and_then(|item| item.as_str())
+                        .unwrap_or("");
+                    let parsed: serde_json::Value = serde_json::from_str(raw).unwrap_or_default();
+                    let final_url = parsed
+                        .get("url")
+                        .and_then(|item| item.as_str())
+                        .filter(|url| url.starts_with("http://") || url.starts_with("https://"))
+                        .unwrap_or(&options.page_url)
+                        .to_owned();
+                    let html = parsed
+                        .get("html")
+                        .and_then(|item| item.as_str())
+                        .unwrap_or("")
+                        .to_owned();
+                    if html.is_empty() {
+                        return Err("browser returned an empty document".into());
+                    }
+                    return Ok((final_url, html, target_ms, load_ms, eval_ms));
+                }
             }
-            if let Some(error_msg) = value
-                .pointer("/error/message")
-                .and_then(|item| item.as_str())
-            {
-                return Err(format!("browser navigation failed: {error_msg}"));
-            }
+        } else if matches!(incoming, Ok(None)) {
+            break;
         }
-        if value.get("method").and_then(|item| item.as_str()) == Some("Page.loadEventFired")
-            && !sent_evaluate
-        {
-            load_ms = elapsed_ms(load_started);
-            emit_stage(
-                progress,
-                page_url,
-                "page_load",
-                overall_started,
-                load_ms,
-                None,
-            );
+
+        let now = Instant::now();
+        match phase {
+            CdpPhase::NetworkIdle => {
+                if in_flight.is_empty() {
+                    let since = *quiet_since.get_or_insert(now);
+                    if now.duration_since(since) >= NETWORK_IDLE_QUIET || now >= idle_cap_at {
+                        phase = if selector_expr.is_some() {
+                            last_selector_poll =
+                                now.checked_sub(SELECTOR_POLL_INTERVAL).unwrap_or(now);
+                            CdpPhase::WaitSelector
+                        } else {
+                            advance_after_selector(
+                                options.wait_ms,
+                                options.deadline,
+                                &mut extra_wait_until,
+                            )
+                        };
+                    }
+                } else if now >= idle_cap_at {
+                    phase = if selector_expr.is_some() {
+                        last_selector_poll = now.checked_sub(SELECTOR_POLL_INTERVAL).unwrap_or(now);
+                        CdpPhase::WaitSelector
+                    } else {
+                        advance_after_selector(
+                            options.wait_ms,
+                            options.deadline,
+                            &mut extra_wait_until,
+                        )
+                    };
+                }
+            }
+            CdpPhase::WaitSelector => {
+                if options.deadline.saturating_duration_since(now) <= Duration::from_millis(500) {
+                    phase = advance_after_selector(
+                        options.wait_ms,
+                        options.deadline,
+                        &mut extra_wait_until,
+                    );
+                } else if selector_eval_id.is_none()
+                    && now.duration_since(last_selector_poll) >= SELECTOR_POLL_INTERVAL
+                    && let Some(expr) = &selector_expr
+                {
+                    let id = alloc_id();
+                    selector_eval_id = Some(id);
+                    last_selector_poll = now;
+                    let cmd = serde_json::json!({
+                        "id": id,
+                        "method": "Runtime.evaluate",
+                        "params": {"expression": expr, "returnByValue": true}
+                    });
+                    socket
+                        .send(Message::Text(cmd.to_string().into()))
+                        .await
+                        .map_err(|error| format!("browser selector wait: {error}"))?;
+                }
+            }
+            CdpPhase::WaitExtra => {
+                if now >= extra_wait_until {
+                    phase = CdpPhase::Evaluating;
+                }
+            }
+            CdpPhase::Loading | CdpPhase::Evaluating => {}
+        }
+
+        if phase == CdpPhase::Evaluating && final_eval_id.is_none() {
+            let id = alloc_id();
+            final_eval_id = Some(id);
             eval_started = Instant::now();
+            let evaluate = serde_json::json!({
+                "id": id,
+                "method": "Runtime.evaluate",
+                "params": {
+                    "expression": "JSON.stringify({url:location.href,html:document.documentElement?document.documentElement.outerHTML:''})",
+                    "returnByValue": true
+                }
+            });
             socket
-                .send(Message::Text(evaluate.into()))
+                .send(Message::Text(evaluate.to_string().into()))
                 .await
                 .map_err(|error| format!("browser evaluate: {error}"))?;
-            sent_evaluate = true;
-        }
-        if value.get("id").and_then(|item| item.as_u64()) == Some(4) {
-            let eval_ms = elapsed_ms(eval_started);
-            emit_stage(
-                progress,
-                page_url,
-                "dom_eval",
-                overall_started,
-                eval_ms,
-                None,
-            );
-            let raw = value
-                .pointer("/result/result/value")
-                .and_then(|item| item.as_str())
-                .unwrap_or("");
-            let parsed: serde_json::Value = serde_json::from_str(raw).unwrap_or_default();
-            let final_url = parsed
-                .get("url")
-                .and_then(|item| item.as_str())
-                .filter(|url| url.starts_with("http://") || url.starts_with("https://"))
-                .unwrap_or(page_url)
-                .to_owned();
-            let html = parsed
-                .get("html")
-                .and_then(|item| item.as_str())
-                .unwrap_or("")
-                .to_owned();
-            if html.is_empty() {
-                return Err("browser returned an empty document".into());
-            }
-            return Ok((final_url, html, target_ms, load_ms, eval_ms));
         }
     }
     Err("browser closed before the document was read".into())
+}
+
+fn advance_after_selector(
+    wait_ms: Option<u64>,
+    deadline: Instant,
+    extra_wait_until: &mut Instant,
+) -> CdpPhase {
+    if let Some(ms) = wait_ms.filter(|ms| *ms > 0) {
+        let now = Instant::now();
+        let remaining = deadline
+            .saturating_duration_since(now)
+            .saturating_sub(Duration::from_millis(500));
+        let wait = Duration::from_millis(ms).min(remaining);
+        if !wait.is_zero() {
+            *extra_wait_until = now + wait;
+            return CdpPhase::WaitExtra;
+        }
+    }
+    CdpPhase::Evaluating
 }
 
 #[cfg(test)]
@@ -814,5 +1150,31 @@ mod tests {
         assert!(message.contains("Google Chrome"));
         assert!(message.contains("Microsoft Edge"));
         assert!(message.contains("Chromium"));
+    }
+
+    #[test]
+    fn browser_ua_override_is_opt_in_and_proxy_envs_are_preserved() {
+        assert!(!should_override_user_agent("oxcrawl_local", false));
+        assert!(should_override_user_agent("oxcrawl_local", true));
+        assert!(should_override_user_agent("CustomAgent/1.0", false));
+        assert!(BROWSER_ENV_WHITELIST.contains(&"HTTP_PROXY"));
+        assert!(BROWSER_ENV_WHITELIST.contains(&"HTTPS_PROXY"));
+        assert!(BROWSER_ENV_WHITELIST.contains(&"NO_PROXY"));
+        assert!(BROWSER_ENV_WHITELIST.contains(&"http_proxy"));
+        assert!(BROWSER_ENV_WHITELIST.contains(&"https_proxy"));
+        assert!(BROWSER_ENV_WHITELIST.contains(&"no_proxy"));
+    }
+
+    #[test]
+    fn browser_mode_blocks_ssrf_before_launch() {
+        let mut query = PageQuery::plain();
+        query.url = "http://127.0.0.1:9090/metrics".to_owned();
+        query.fetch_mode = crate::LocalFetchMode::Browser;
+        query.allow_private_ips = false;
+        let doc = compio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(render_document_with_progress(&query, None));
+        assert!(!doc.page.success);
+        assert_eq!(doc.page.failure_code.as_deref(), Some("ssrf_blocked"));
     }
 }

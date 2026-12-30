@@ -15,9 +15,17 @@ concurrency:
 
 jobs:
   linux:
-    name: Linux x86_64 and image
-    runs-on: ubuntu-26.04
+    name: Linux ${{ matrix.arch }} and image
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-26.04
+            arch: amd64
+          - runner: ubuntu-26.04-arm
+            arch: arm64
     env:
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
     steps:
@@ -42,19 +50,19 @@ jobs:
           bash scripts/package-oxcrawl-local.sh "$version"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: archives-linux
+          name: archives-linux-${{ matrix.arch }}
           path: |
             dist/*.tar.gz
             dist/*.sha256
           if-no-files-found: error
-      - name: Publish the container image
+      - name: Publish the ${{ matrix.arch }} container image
         env:
           GITHUB_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           set -euo pipefail
           version="${GITHUB_REF_NAME#v}"
-          image="ghcr.io/oxcrawl/oxcrawl-local:${version}"
+          image="ghcr.io/oxcrawl/oxcrawl-local:${version}-${{ matrix.arch }}"
           printf '%s' "$GITHUB_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           DOCKER_BUILDKIT=1 docker build --provenance=false --sbom=false -f Dockerfile.local -t "$image" .
           for attempt in 1 2 3; do
@@ -66,7 +74,26 @@ jobs:
             fi
             sleep 5
           done
-      - name: Verify anonymous image pull
+
+  publish-image:
+    name: Multi-arch container manifest
+    needs: [linux]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - name: Assemble multi-arch manifest
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          image="ghcr.io/oxcrawl/oxcrawl-local:${version}"
+          printf '%s' "$GITHUB_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker buildx imagetools create -t "$image" \
+            "ghcr.io/oxcrawl/oxcrawl-local:${version}-amd64" \
+            "ghcr.io/oxcrawl/oxcrawl-local:${version}-arm64"
+      - name: Verify anonymous multi-arch image pull
         shell: bash
         run: |
           set -euo pipefail
@@ -74,8 +101,11 @@ jobs:
           image="ghcr.io/oxcrawl/oxcrawl-local:${version}"
           anon_config="$(mktemp -d)"
           trap 'rm -rf "$anon_config"' EXIT
-          DOCKER_CONFIG="$anon_config" docker manifest inspect "$image" >/dev/null
+          manifest="$(DOCKER_CONFIG="$anon_config" docker manifest inspect "$image")"
+          printf '%s\n' "$manifest" | grep -q '"architecture": "amd64"'
+          printf '%s\n' "$manifest" | grep -q '"architecture": "arm64"'
           DOCKER_CONFIG="$anon_config" docker pull --platform linux/amd64 "$image"
+          DOCKER_CONFIG="$anon_config" docker pull --platform linux/arm64 "$image"
 
   macos:
     name: macOS
@@ -145,7 +175,7 @@ jobs:
 
   release:
     name: GitHub Release
-    needs: [linux, macos, windows]
+    needs: [linux, publish-image, macos, windows]
     runs-on: ubuntu-26.04
     timeout-minutes: 10
     steps:
@@ -153,7 +183,7 @@ jobs:
         with:
           path: dist
           merge-multiple: true
-      - name: Publish the release
+      - name: Verify all expected platform assets and publish release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -161,9 +191,19 @@ jobs:
           version="${GITHUB_REF_NAME#v}"
           mkdir -p release-files
           find dist -type f \( -name '*.tar.gz' -o -name '*.sha256' \) -exec cp {} release-files/ \;
-          find release-files -type f -print
-          test -n "$(find release-files -name '*.tar.gz' -print -quit)"
+          find release-files -type f -print | sort
+          for slug in \
+            linux-x86_64 \
+            linux-aarch64 \
+            darwin-aarch64 \
+            darwin-x86_64 \
+            windows-x86_64 \
+            windows-aarch64; do
+            archive="release-files/oxcrawl-local-${version}-${slug}.tar.gz"
+            test -s "$archive" || { echo "missing release asset: $archive" >&2; exit 1; }
+            test -s "${archive}.sha256" || { echo "missing checksum: ${archive}.sha256" >&2; exit 1; }
+          done
           gh release create "$GITHUB_REF_NAME" release-files/* \
             --repo "$GITHUB_REPOSITORY" \
             --title "oxcrawl-local ${version}" \
-            --notes "Local and LAN binaries for oxcrawl-local ${version}. The Linux image is ghcr.io/oxcrawl/oxcrawl-local:${version}."
+            --notes "Local and LAN binaries for oxcrawl-local ${version}. The multi-arch Linux image (amd64 + arm64) is ghcr.io/oxcrawl/oxcrawl-local:${version}."
