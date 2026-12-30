@@ -7,8 +7,6 @@ use std::process::ExitCode;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand};
-#[cfg(not(unix))]
-use oxcrawl_local::crawl_collect;
 use oxcrawl_local::{
     CrawlQuery, LocalFetchMode, LocalMcp, LocalPage, LocalPolicy, Overrides, PageQuery,
     bootstrap_with_options, browser_requirement, browser_status, clear_caches, crawl_limits,
@@ -17,6 +15,8 @@ use oxcrawl_local::{
     read_persisted_counters, resolve_data_dir, resolve_log_format, serve_mcp_http,
     serve_metrics_http, serve_stdio, visible_text,
 };
+#[cfg(not(unix))]
+use oxcrawl_local::{bootstrap, crawl_collect};
 #[cfg(unix)]
 use oxcrawl_local::{
     crawl_resident, fetch_resident, fetch_resident_many, resident_stats, resident_status,
