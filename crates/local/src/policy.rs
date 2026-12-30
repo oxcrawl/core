@@ -45,10 +45,15 @@ impl LocalPolicy {
     }
 
     /// File, then environment, then `overrides`. Worker signing and `OXCRAWL_RPS` are ignored.
-    pub fn load(overrides: Overrides) -> Result<Self, String> {
+    pub async fn load(overrides: Overrides) -> Result<Self, String> {
         let text = match config_path() {
-            Some(path) if path.is_file() => std::fs::read_to_string(&path)
-                .map_err(|error| format!("reading {}: {error}", path.display()))?,
+            Some(path) if path.is_file() => {
+                let bytes = compio::fs::read(&path)
+                    .await
+                    .map_err(|error| format!("reading {}: {error}", path.display()))?;
+                String::from_utf8(bytes)
+                    .map_err(|error| format!("reading {}: {error}", path.display()))?
+            }
             _ => String::new(),
         };
         let mut env = HashMap::new();

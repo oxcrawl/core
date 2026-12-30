@@ -112,6 +112,7 @@ pub fn crawl_limits(
 }
 
 impl CrawlQuery {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         url: String,
         fetch_mode: CrawlFetchMode,
@@ -277,6 +278,9 @@ pub async fn crawl_collect_with_events(
     finished
 }
 
+const SITEMAP_CONCURRENCY: usize = 8;
+const SITEMAP_TIMEOUT_CAP_MS: u64 = 5_000;
+
 pub(crate) async fn execute_crawl(
     query: CrawlQuery,
     page_tx: tokio::sync::mpsc::Sender<CrawlPageEvent>,
@@ -311,30 +315,147 @@ pub(crate) async fn execute_crawl(
     let mut frontier = frontier;
     let deadline = Instant::now() + query.deadline;
     let ctx = FetchCtx::from_query(&query, progress.clone());
+    let in_flight_limit = match query.fetch_mode {
+        CrawlFetchMode::Browser => crate::browser::MAX_BROWSER_CONCURRENCY,
+        CrawlFetchMode::Http | CrawlFetchMode::Auto => LOCAL_IN_FLIGHT,
+    };
+
     let mut seed_success = false;
-    let mut cancelled = false;
     let mut sitemap_ms = 0.0;
     let mut sitemap_urls_found = 0usize;
     let mut pages_total = 0usize;
     let mut pages_succeeded = 0usize;
     let mut pages_failed = 0usize;
     let mut upgraded_to_browser = 0usize;
+
+    let mut in_flight: Vec<(String, u32)> = Vec::new();
+    let mut pending = FuturesUnordered::new();
+
+    // Start /sitemap.xml discovery concurrently with the seed fetch when max_depth > 0.
+    let mut sitemap_running = !frontier.sitemap_done && frontier.max_depth > 0;
+    let sm_url = sitemap_url(&frontier.seed);
+    let sitemap_started = Instant::now();
+    if sitemap_running {
+        emit_stage(
+            progress.as_ref(),
+            &sm_url,
+            "sitemap_start",
+            crawl_started,
+            0.0,
+            None,
+        );
+    }
+    let sitemap_ctx = ctx.clone();
+    let sitemap_seed = frontier.seed.clone();
+    let sitemap_fut = async move {
+        if sitemap_running {
+            sitemap_pages(&sitemap_ctx, &sitemap_seed, deadline).await
+        } else {
+            Vec::new()
+        }
+    };
+    oxcrawl_async::pin!(sitemap_fut);
+
     loop {
-        let deadline_hit = Instant::now() >= deadline;
-        match frontier.next_wave(deadline_hit) {
-            Wave::Stop => break,
-            Wave::Sitemap => {
-                let sitemap_started = Instant::now();
-                let sm_url = sitemap_url(&frontier.seed);
-                emit_stage(
-                    progress.as_ref(),
-                    &sm_url,
-                    "sitemap_start",
-                    crawl_started,
-                    0.0,
-                    None,
-                );
-                let pages = sitemap_pages(&ctx, &frontier.seed, deadline).await;
+        let now = Instant::now();
+        let deadline_hit = now >= deadline;
+        if deadline_hit && frontier.fetched > 0 {
+            for (url, depth) in in_flight.drain(..) {
+                frontier.requeue(url, depth);
+            }
+            frontier.stop_early();
+            break;
+        }
+
+        // Fill the sliding concurrency window up to `in_flight_limit` and `max_pages`.
+        while pending.len() < in_flight_limit
+            && frontier.fetched + pending.len() < frontier.max_pages
+        {
+            if frontier.fetched > 0 && Instant::now() >= deadline {
+                break;
+            }
+            let Some(item) = frontier.pop_next() else {
+                break;
+            };
+            let ctx = ctx.clone();
+            let mode = initial_mode(query.fetch_mode);
+            let remaining_ms = deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis() as u64;
+            let budget_ms = if frontier.fetched == 0 {
+                query.page_timeout_ms
+            } else {
+                query.page_timeout_ms.min(remaining_ms.max(1))
+            };
+            let page_query = page_query(&query, item.url.clone(), mode, budget_ms);
+            let started_offset_ms = elapsed_ms(crawl_started);
+            in_flight.push((item.url.clone(), item.depth));
+            pending.push(async move {
+                let doc = fetch_one_page(ctx, page_query).await;
+                (item.url, item.depth, started_offset_ms, doc)
+            });
+        }
+
+        if pending.is_empty() && !sitemap_running {
+            frontier.finish_stop();
+            break;
+        }
+
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() && frontier.fetched > 0 {
+            for (url, depth) in in_flight.drain(..) {
+                frontier.requeue(url, depth);
+            }
+            frontier.stop_early();
+            break;
+        }
+
+        let timer = oxcrawl_async::time::sleep(remaining);
+        oxcrawl_async::select! {
+            maybe_done = pending.next(), if !pending.is_empty() => {
+                let Some((url, depth, started_offset_ms, doc)) = maybe_done else {
+                    continue;
+                };
+                if let Some(pos) = in_flight.iter().position(|(pending_url, _)| pending_url == &url) {
+                    in_flight.swap_remove(pos);
+                }
+                if depth == 0 {
+                    seed_success = doc.page.success;
+                }
+                pages_total += 1;
+                if doc.page.success {
+                    pages_succeeded += 1;
+                } else {
+                    pages_failed += 1;
+                }
+                if doc
+                    .page
+                    .timing
+                    .as_ref()
+                    .is_some_and(|timing| timing.upgraded_from_http)
+                {
+                    upgraded_to_browser += 1;
+                }
+                let links = doc.links.clone();
+                if page_tx
+                    .send(CrawlPageEvent {
+                        page: doc.page,
+                        depth,
+                        started_offset_ms,
+                    })
+                    .await
+                    .is_err()
+                {
+                    for (url, depth) in in_flight.drain(..) {
+                        frontier.requeue(url, depth);
+                    }
+                    frontier.stop_early();
+                    break;
+                }
+                frontier.finish_page(depth, &links);
+            }
+            pages = &mut sitemap_fut, if sitemap_running => {
+                sitemap_running = false;
                 sitemap_ms = elapsed_ms(sitemap_started);
                 sitemap_urls_found = pages.len();
                 emit_stage(
@@ -347,63 +468,12 @@ pub(crate) async fn execute_crawl(
                 );
                 frontier.finish_sitemap(&pages);
             }
-            Wave::Pages(wave) => {
-                let mut outstanding: Vec<(String, u32)> = wave
-                    .iter()
-                    .map(|item| (item.url.clone(), item.depth))
-                    .collect();
-                let mut pending = FuturesUnordered::new();
-                for item in wave {
-                    let ctx = ctx.clone();
-                    let mode = initial_mode(query.fetch_mode);
-                    let page_query = page_query(&query, item.url.clone(), mode);
-                    let started_offset_ms = elapsed_ms(crawl_started);
-                    pending.push(async move {
-                        let doc = fetch_one_page(ctx, page_query).await;
-                        (item.url, item.depth, started_offset_ms, doc)
-                    });
+            _ = timer, if frontier.fetched > 0 => {
+                for (url, depth) in in_flight.drain(..) {
+                    frontier.requeue(url, depth);
                 }
-                while let Some((url, depth, started_offset_ms, doc)) = pending.next().await {
-                    outstanding.retain(|(pending_url, _)| pending_url != &url);
-                    if depth == 0 {
-                        seed_success = doc.page.success;
-                    }
-                    pages_total += 1;
-                    if doc.page.success {
-                        pages_succeeded += 1;
-                    } else {
-                        pages_failed += 1;
-                    }
-                    if doc
-                        .page
-                        .timing
-                        .as_ref()
-                        .is_some_and(|timing| timing.upgraded_from_http)
-                    {
-                        upgraded_to_browser += 1;
-                    }
-                    let links = doc.links.clone();
-                    if page_tx
-                        .send(CrawlPageEvent {
-                            page: doc.page,
-                            depth,
-                            started_offset_ms,
-                        })
-                        .await
-                        .is_err()
-                    {
-                        cancelled = true;
-                        break;
-                    }
-                    frontier.finish_page(depth, &links);
-                }
-                if cancelled {
-                    for (url, depth) in outstanding {
-                        frontier.requeue(url, depth);
-                    }
-                    frontier.stop_early();
-                    break;
-                }
+                frontier.stop_early();
+                break;
             }
         }
     }
@@ -455,11 +525,16 @@ fn initial_mode(mode: CrawlFetchMode) -> LocalFetchMode {
     }
 }
 
-fn page_query(query: &CrawlQuery, url: String, fetch_mode: LocalFetchMode) -> PageQuery {
+fn page_query(
+    query: &CrawlQuery,
+    url: String,
+    fetch_mode: LocalFetchMode,
+    page_timeout_ms: u64,
+) -> PageQuery {
     PageQuery {
         url,
         fetch_mode,
-        page_timeout_ms: query.page_timeout_ms,
+        page_timeout_ms,
         user_agent: query.user_agent.clone(),
     }
 }
@@ -514,52 +589,86 @@ async fn load_page(ctx: &FetchCtx, query: PageQuery) -> PageDocument {
     polling::fetch_document_with_progress(&query, ctx.progress.clone()).await
 }
 
-async fn load_text(ctx: &FetchCtx, url: &str) -> Result<String, String> {
+async fn load_text(ctx: &FetchCtx, url: &str, timeout_ms: u64) -> Result<String, String> {
     #[cfg(test)]
     if let Some(site) = &ctx.script {
+        let _ = timeout_ms;
         return site
             .texts
             .get(url)
             .cloned()
             .ok_or_else(|| "missing sitemap".into());
     }
-    polling::fetch_text(url, &ctx.user_agent, ctx.page_timeout_ms).await
+    polling::fetch_text(url, &ctx.user_agent, timeout_ms).await
+}
+
+fn sitemap_timeout_ms(ctx: &FetchCtx, deadline: Instant) -> Option<u64> {
+    let remaining_ms = deadline
+        .saturating_duration_since(Instant::now())
+        .as_millis() as u64;
+    if remaining_ms == 0 {
+        return None;
+    }
+    Some(
+        ctx.page_timeout_ms
+            .min(SITEMAP_TIMEOUT_CAP_MS)
+            .min(remaining_ms),
+    )
 }
 
 async fn sitemap_pages(ctx: &FetchCtx, seed: &Url, deadline: Instant) -> Vec<String> {
-    if Instant::now() >= deadline {
+    let Some(timeout_ms) = sitemap_timeout_ms(ctx, deadline) else {
         return Vec::new();
-    }
+    };
     let index_url = sitemap_url(seed);
-    let Ok(body) = load_text(ctx, &index_url).await else {
+    let Ok(body) = load_text(ctx, &index_url, timeout_ms).await else {
         return Vec::new();
     };
     let locs = xml_locs(&body);
     if !is_sitemap_index(&body) {
         return resolve_locs(&index_url, &locs);
     }
+    let child_urls: Vec<String> = locs
+        .into_iter()
+        .take(MAX_SITEMAP_CHILDREN)
+        .filter_map(|child| {
+            let child_url = resolve_loc(&index_url, &child)?;
+            let parsed = Url::parse(&child_url).ok()?;
+            same_site(&parsed, seed).then_some(child_url)
+        })
+        .collect();
+
     let mut pages = Vec::new();
-    for child in locs.into_iter().take(MAX_SITEMAP_CHILDREN) {
-        if Instant::now() >= deadline || pages.len() >= MAX_SITEMAP_LOCS {
+    let mut pending = FuturesUnordered::new();
+    let mut iter = child_urls.into_iter();
+    loop {
+        while pending.len() < SITEMAP_CONCURRENCY {
+            let Some(timeout_ms) = sitemap_timeout_ms(ctx, deadline) else {
+                break;
+            };
+            let Some(child_url) = iter.next() else {
+                break;
+            };
+            let ctx = ctx.clone();
+            pending.push(async move {
+                let body = load_text(&ctx, &child_url, timeout_ms).await;
+                (child_url, body)
+            });
+        }
+        if pending.is_empty() {
             break;
         }
-        let Some(child_url) = resolve_loc(&index_url, &child) else {
-            continue;
+        let Some((child_url, result)) = pending.next().await else {
+            break;
         };
-        let Ok(parsed) = Url::parse(&child_url) else {
-            continue;
-        };
-        if !same_site(&parsed, seed) {
-            continue;
-        }
-        let Ok(body) = load_text(ctx, &child_url).await else {
+        let Ok(body) = result else {
             continue;
         };
         if is_sitemap_index(&body) {
             continue;
         }
         pages.extend(resolve_locs(&child_url, &xml_locs(&body)));
-        if pages.len() > MAX_SITEMAP_LOCS {
+        if pages.len() >= MAX_SITEMAP_LOCS {
             pages.truncate(MAX_SITEMAP_LOCS);
             break;
         }
@@ -570,12 +679,6 @@ async fn sitemap_pages(ctx: &FetchCtx, seed: &Url, deadline: Instant) -> Vec<Str
 struct Queued {
     url: String,
     depth: u32,
-}
-
-enum Wave {
-    Pages(Vec<Queued>),
-    Sitemap,
-    Stop,
 }
 
 struct Frontier {
@@ -597,9 +700,7 @@ impl Frontier {
         if parsed.scheme() != "http" && parsed.scheme() != "https" {
             return None;
         }
-        if parsed.host_str().is_none() {
-            return None;
-        }
+        parsed.host_str()?;
         let url = canonical_url(&parsed);
         let mut seen = HashSet::new();
         seen.insert(url.clone());
@@ -619,40 +720,19 @@ impl Frontier {
         })
     }
 
-    fn next_wave(&mut self, deadline_hit: bool) -> Wave {
-        if deadline_hit && self.fetched > 0 {
-            let idle = self.queue.is_empty() && self.sitemap_done;
-            self.stop = Some(if idle { "frontier_empty" } else { "deadline" });
-            return Wave::Stop;
+    fn pop_next(&mut self) -> Option<Queued> {
+        self.queue.pop_front()
+    }
+
+    fn finish_stop(&mut self) {
+        if self.stop.is_some() {
+            return;
         }
-        if self.fetched > 0 && !self.sitemap_done && self.max_depth > 0 {
-            return Wave::Sitemap;
-        }
-        if self.fetched >= self.max_pages {
-            self.stop = Some(if self.queue.is_empty() {
-                "frontier_empty"
-            } else {
-                "max_pages"
-            });
-            return Wave::Stop;
-        }
-        if self.queue.is_empty() {
+        if self.fetched >= self.max_pages && !self.queue.is_empty() {
+            self.stop = Some("max_pages");
+        } else {
             self.stop = Some("frontier_empty");
-            return Wave::Stop;
         }
-        let depth = self.queue[0].depth;
-        let room = self.max_pages - self.fetched;
-        let mut wave = Vec::new();
-        while wave.len() < LOCAL_IN_FLIGHT && wave.len() < room {
-            let Some(item) = self.queue.front() else {
-                break;
-            };
-            if item.depth != depth {
-                break;
-            }
-            wave.push(self.queue.pop_front().expect("front item"));
-        }
-        Wave::Pages(wave)
     }
 
     fn finish_page(&mut self, depth: u32, links: &[String]) {
@@ -1118,5 +1198,42 @@ mod tests {
         assert_eq!(xml_locs(body), vec!["http://127.0.0.1/mapped".to_owned()]);
         assert!(!is_sitemap_index(body));
         assert!(is_sitemap_index("<sitemapindex></sitemapindex>"));
+    }
+
+    #[test]
+    fn deadline_interrupts_slow_in_flight_page_promptly() {
+        let seed = "http://127.0.0.1:9/";
+        let mut site = ScriptSite::new();
+        site.delay = Duration::from_millis(60);
+        site.pages.insert(
+            seed.into(),
+            page(
+                "Home page with enough text for the local crawl test body.",
+                &["http://127.0.0.1:9/slow1", "http://127.0.0.1:9/slow2"],
+            ),
+        );
+        site.pages
+            .insert("http://127.0.0.1:9/slow1".into(), page("Slow page 1", &[]));
+        site.pages
+            .insert("http://127.0.0.1:9/slow2".into(), page("Slow page 2", &[]));
+        let mut query = script_query(seed, CrawlFetchMode::Http, 10, 2);
+        // Seed takes 60ms; deadline at 80ms should cancel slow1/slow2 in flight at ~80ms
+        // rather than waiting the full 120ms for them to finish.
+        query.deadline = Duration::from_millis(80);
+        let started = Instant::now();
+        let (pages, finished) = run_script(query, site);
+        assert_eq!(pages.len(), 1, "{pages:?}");
+        assert_eq!(finished.stop_reason, "deadline");
+        assert!(
+            started.elapsed() < Duration::from_millis(115),
+            "crawl overshot deadline: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            finished.pending_urls.len(),
+            2,
+            "{:?}",
+            finished.pending_urls
+        );
     }
 }

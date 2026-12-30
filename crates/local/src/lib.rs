@@ -29,7 +29,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 pub use browser::{
-    browser_available, requirement_message as browser_requirement, status_line as browser_status,
+    browser_available, requirement_message as browser_requirement, shutdown_shared_browser,
+    status_line as browser_status,
 };
 pub use crawl::{
     CrawlFetchMode, CrawlFinished, CrawlPageEvent, CrawlQuery, CrawlSiteResult, crawl_collect,
@@ -247,6 +248,7 @@ pub struct LocalEngine {
     driver: &'static str,
     jobs: polling::PollingJobs,
     stats: Arc<LocalStats>,
+    policy: LocalPolicy,
 }
 
 impl LocalEngine {
@@ -256,6 +258,10 @@ impl LocalEngine {
 
     pub fn stats(&self) -> &LocalStats {
         &self.stats
+    }
+
+    pub fn policy(&self) -> &LocalPolicy {
+        &self.policy
     }
 
     pub fn stats_snapshot(&self) -> StatsSnapshot {
@@ -285,10 +291,17 @@ pub async fn bootstrap_with_data_dir(
         Some(dir) => LocalStats::load_or_new(&dir).await,
         None => Arc::new(LocalStats::new()),
     };
+    let policy = LocalPolicy::load(Overrides::default())
+        .await
+        .unwrap_or_else(|error| {
+            eprintln!("oxcrawl-local policy: {error}");
+            LocalPolicy::defaults()
+        });
     Ok(LocalEngine {
         driver,
         jobs: polling::start_jobs(),
         stats,
+        policy,
     })
 }
 

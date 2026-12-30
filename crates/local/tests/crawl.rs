@@ -126,13 +126,12 @@ fn crawl_prints_same_host_pages_and_stops_at_max_pages() {
 fn document(port: u16, path: &str) -> (u16, &'static str, Bytes) {
     let origin = format!("http://127.0.0.1:{port}");
     let body = match path {
-        "/" => format!(
-            "<html><body><h1>Home</h1><p>Integration</p>\
+        "/" => "<html><body><h1>Home</h1><p>Integration</p>\
              <a href=\"/a\">A</a>\
              <a href=\"https://example.com/out\">Out</a>\
              <a href=\"/cdn-cgi/l/email\">Hide</a>\
              <a href=\"/skip/secret\">Secret</a></body></html>"
-        ),
+            .to_owned(),
         "/a" => "<html><body><h1>A</h1><p>Page A</p><a href=\"/b\">B</a></body></html>".into(),
         "/b" => "<html><body><h1>B</h1><p>Page B</p></body></html>".into(),
         "/mapped" => "<html><body><h1>Mapped</h1><p>From sitemap</p></body></html>".into(),

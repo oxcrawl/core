@@ -73,7 +73,8 @@ async fn deliver_before_deadline(
 async fn post_event(url: &str, secret: Option<&str>, body: &[u8]) -> Result<u16, ControlError> {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let connector = hyper_rustls::HttpsConnectorBuilder::new()
-        .with_webpki_roots()
+        .with_provider_and_webpki_roots(rustls::crypto::aws_lc_rs::default_provider())
+        .map_err(|error| ControlError::msg(format!("webhook tls: {error}")))?
         .https_or_http()
         .enable_http1()
         .build();

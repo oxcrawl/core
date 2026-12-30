@@ -525,9 +525,13 @@ pub fn default_tls_config() -> Arc<ClientConfig> {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let mut config = ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let mut config = ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("default TLS versions")
+    .with_root_certificates(roots)
+    .with_no_client_auth();
     // Offer h2 first. A server that only speaks HTTP/1.1 selects that protocol,
     // or omits ALPN, and the connection stays on the keep-alive path.
     config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];

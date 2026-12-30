@@ -8,10 +8,9 @@ use serde::Deserialize;
 use tracing::Instrument as _;
 
 use crate::{
-    CrawlQuery, CrawlSiteResult, LocalEngine, LocalPage, LocalPolicy, McpTool, Overrides,
-    PageQuery, crawl_collect_with_events, crawl_limits, fetch_page_with_options,
-    fetch_pages_with_source, page_timeout_ms, parse_crawl_fetch_mode, parse_fetch_mode,
-    trim_crawl_markdown,
+    CrawlQuery, CrawlSiteResult, LocalEngine, LocalPage, LocalPolicy, McpTool, PageQuery,
+    crawl_collect_with_events, crawl_limits, fetch_page_with_options, fetch_pages_with_source,
+    page_timeout_ms, parse_crawl_fetch_mode, parse_fetch_mode, trim_crawl_markdown,
 };
 
 #[derive(Clone)]
@@ -23,10 +22,7 @@ pub struct LocalMcp {
 
 impl LocalMcp {
     pub fn new(engine: LocalEngine) -> Self {
-        let policy = LocalPolicy::load(Overrides::default()).unwrap_or_else(|error| {
-            eprintln!("oxcrawl-local policy: {error}");
-            LocalPolicy::defaults()
-        });
+        let policy = engine.policy().clone();
         Self {
             engine,
             policy,

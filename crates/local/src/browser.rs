@@ -191,9 +191,7 @@ fn other_browser_installed() -> bool {
 }
 
 fn executable(path: &Path) -> bool {
-    std::fs::metadata(path)
-        .map(|meta| meta.is_file())
-        .unwrap_or(false)
+    path.is_file()
 }
 
 fn search_paths() -> Vec<(&'static str, PathBuf)> {
@@ -325,27 +323,42 @@ fn which(name: &str) -> Option<PathBuf> {
     None
 }
 
+pub(crate) const MAX_BROWSER_CONCURRENCY: usize = 8;
+
 struct Launched {
     child: Child,
-    profile: PathBuf,
 }
 
 impl Drop for Launched {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        let _ = std::fs::remove_dir_all(&self.profile);
     }
 }
 
-async fn render_html(
-    browser: &InstalledBrowser,
-    query: &PageQuery,
-    overall_started: Instant,
-    progress: Option<&ProgressTx>,
-    parts: &mut BrowserTimingParts,
-) -> Result<(String, String), String> {
-    let launch_started = Instant::now();
+struct SharedBrowser {
+    port: u16,
+    launched: Launched,
+}
+
+fn shared_browser_slot() -> &'static tokio::sync::Mutex<Option<SharedBrowser>> {
+    static SLOT: OnceLock<tokio::sync::Mutex<Option<SharedBrowser>>> = OnceLock::new();
+    SLOT.get_or_init(|| tokio::sync::Mutex::new(None))
+}
+
+fn browser_permits() -> &'static tokio::sync::Semaphore {
+    static PERMITS: OnceLock<tokio::sync::Semaphore> = OnceLock::new();
+    PERMITS.get_or_init(|| tokio::sync::Semaphore::new(MAX_BROWSER_CONCURRENCY))
+}
+
+/// Stops the shared headless browser process, if running.
+pub fn shutdown_shared_browser() {
+    if let Ok(mut guard) = shared_browser_slot().try_lock() {
+        let _ = guard.take();
+    }
+}
+
+fn allocate_debug_port() -> Result<u16, String> {
     let listener = std::net::TcpListener::bind("127.0.0.1:0")
         .map_err(|error| format!("debug port: {error}"))?;
     let port = listener
@@ -353,9 +366,11 @@ async fn render_html(
         .map_err(|error| format!("debug port: {error}"))?
         .port();
     drop(listener);
-    let profile =
-        std::env::temp_dir().join(format!("oxcrawl-browser-{}-{port}", std::process::id()));
-    std::fs::create_dir_all(&profile).map_err(|error| format!("browser profile: {error}"))?;
+    Ok(port)
+}
+
+fn spawn_browser_process(browser: &InstalledBrowser, port: u16) -> Result<Launched, String> {
+    // Chromium owns and removes the implicit headless profile on exit.
     let mut command = Command::new(&browser.path);
     command
         .env_clear()
@@ -365,14 +380,38 @@ async fn render_html(
             "--no-first-run",
             "--no-default-browser-check",
             "--disable-dev-shm-usage",
+            "--disable-background-networking",
+            "--disable-sync",
+            "--disable-extensions",
+            "--disable-default-apps",
+            "--mute-audio",
+            "--disable-background-timer-throttling",
+            "--disable-renderer-backgrounding",
             &format!("--remote-debugging-port={port}"),
         ])
-        .arg(format!("--user-data-dir={}", profile.display()))
-        .arg(format!("--user-agent={}", query.user_agent))
         .arg("about:blank")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        // SAFETY: geteuid reads the effective user id without mutating process state.
+        if unsafe { libc::geteuid() } == 0 {
+            command.args(["--no-sandbox", "--disable-setuid-sandbox"]);
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: prctl(PR_SET_PDEATHSIG, SIGTERM) is async-signal-safe and ensures
+        // the headless browser exits if oxcrawl-local terminates unexpectedly.
+        unsafe {
+            command.pre_exec(|| {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                Ok(())
+            });
+        }
+    }
     for key in [
         "PATH",
         "HOME",
@@ -394,21 +433,81 @@ async fn render_html(
     let child = command
         .spawn()
         .map_err(|error| format!("start {}: {error}", browser.path.display()))?;
-    let launched = Launched { child, profile };
-    let budget = Duration::from_millis(query.page_timeout_ms);
+    Ok(Launched { child })
+}
+
+async fn ensure_shared_browser(
+    browser: &InstalledBrowser,
+    budget: Duration,
+) -> Result<(u16, bool), String> {
+    let mut guard = shared_browser_slot().lock().await;
+    if let Some(existing) = guard.as_mut() {
+        let alive = matches!(existing.launched.child.try_wait(), Ok(None));
+        if alive {
+            return Ok((existing.port, true));
+        }
+        *guard = None;
+    }
+    let port = allocate_debug_port()?;
+    let mut launched = spawn_browser_process(browser, port)?;
     let version_url = format!("http://127.0.0.1:{port}/json/version");
     let started = Instant::now();
     loop {
+        if let Ok(Some(status)) = launched.child.try_wait() {
+            return Err(format!(
+                "{} exited before opening a debugging port ({status})",
+                browser.name
+            ));
+        }
         if started.elapsed() > budget {
-            parts.browser_launch_ms = Some(elapsed_ms(launch_started));
             return Err(format!("{} did not open a debugging port", browser.name));
         }
         if http_get(&version_url).await.is_ok() {
             break;
         }
-        oxcrawl_async::time::sleep(Duration::from_millis(50)).await;
+        oxcrawl_async::time::sleep(Duration::from_millis(15)).await;
     }
-    let launch_ms = elapsed_ms(launch_started);
+    *guard = Some(SharedBrowser { port, launched });
+    Ok((port, false))
+}
+
+async fn invalidate_shared_browser(port: u16) {
+    let mut guard = shared_browser_slot().lock().await;
+    if guard.as_ref().is_some_and(|browser| browser.port == port) {
+        *guard = None;
+    }
+}
+
+async fn render_html(
+    browser: &InstalledBrowser,
+    query: &PageQuery,
+    overall_started: Instant,
+    progress: Option<&ProgressTx>,
+    parts: &mut BrowserTimingParts,
+) -> Result<(String, String), String> {
+    let budget = Duration::from_millis(query.page_timeout_ms);
+    let _permit = oxcrawl_async::timeout(budget, browser_permits().acquire())
+        .await
+        .map_err(|_| "browser concurrency queue timed out".to_owned())?
+        .map_err(|_| "browser pool closed".to_owned())?;
+
+    let launch_started = Instant::now();
+    let remaining = budget.saturating_sub(overall_started.elapsed());
+    if remaining.is_zero() {
+        return Err("browser page timed out".into());
+    }
+    let (mut port, reused) = match ensure_shared_browser(browser, remaining).await {
+        Ok(res) => res,
+        Err(error) => {
+            parts.browser_launch_ms = Some(elapsed_ms(launch_started));
+            return Err(error);
+        }
+    };
+    let launch_ms = if reused {
+        0.0
+    } else {
+        elapsed_ms(launch_started)
+    };
     parts.browser_launch_ms = Some(launch_ms);
     emit_stage(
         progress,
@@ -416,45 +515,69 @@ async fn render_html(
         "browser_launch",
         overall_started,
         launch_ms,
-        Some(browser.name.to_owned()),
+        Some(if reused {
+            format!("{} (reused)", browser.name)
+        } else {
+            browser.name.to_owned()
+        }),
     );
+
     let target_started = Instant::now();
-    let encoded = urlencoding_query(&query.url);
-    let created = http_put(&format!("http://127.0.0.1:{port}/json/new?{encoded}")).await?;
-    let socket = websocket_path(&created)?;
-    let (html, target_ms, load_ms, eval_ms) = cdp_html(
+    let created = match http_put(&format!("http://127.0.0.1:{port}/json/new?about:blank")).await {
+        Ok(body) => body,
+        Err(_) if reused => {
+            invalidate_shared_browser(port).await;
+            let remaining = budget.saturating_sub(overall_started.elapsed());
+            if remaining.is_zero() {
+                return Err("browser page timed out".into());
+            }
+            let (new_port, _) = ensure_shared_browser(browser, remaining).await?;
+            port = new_port;
+            http_put(&format!("http://127.0.0.1:{port}/json/new?about:blank")).await?
+        }
+        Err(error) => return Err(error),
+    };
+    let (target_id, socket) = target_info(&created)?;
+    let remaining = budget.saturating_sub(overall_started.elapsed());
+    if remaining.is_zero() {
+        close_target(port, &target_id).await;
+        return Err("browser page timed out".into());
+    }
+    let result = cdp_html(
         port,
         &socket,
         &query.url,
-        budget,
+        &query.user_agent,
+        remaining,
         target_started,
         overall_started,
         progress.cloned(),
     )
-    .await?;
+    .await;
+    close_target(port, &target_id).await;
+    let (final_url, html, target_ms, load_ms, eval_ms) = result?;
     parts.target_create_ms = Some(target_ms);
     parts.page_load_ms = Some(load_ms);
     parts.dom_eval_ms = Some(eval_ms);
-    drop(launched);
-    Ok((query.url.clone(), html))
+    Ok((final_url, html))
 }
 
-fn urlencoding_query(url: &str) -> String {
-    let mut out = String::new();
-    for byte in url.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(byte as char);
-            }
-            _ => out.push_str(&format!("%{byte:02X}")),
-        }
+async fn close_target(port: u16, target_id: &str) {
+    if target_id.is_empty() {
+        return;
     }
-    out
+    let close_url = format!("http://127.0.0.1:{port}/json/close/{target_id}");
+    let _ = oxcrawl_async::timeout(Duration::from_secs(2), http_get(&close_url)).await;
 }
 
-fn websocket_path(body: &str) -> Result<String, String> {
+fn target_info(body: &str) -> Result<(String, String), String> {
     let value: serde_json::Value =
         serde_json::from_str(body).map_err(|error| format!("browser target: {error}"))?;
+    let id = value
+        .get("id")
+        .and_then(|item| item.as_str())
+        .unwrap_or("")
+        .to_owned();
     let url = value
         .get("webSocketDebuggerUrl")
         .and_then(|item| item.as_str())
@@ -464,18 +587,20 @@ fn websocket_path(body: &str) -> Result<String, String> {
     if path.is_empty() {
         return Err("browser socket has no path".into());
     }
-    Ok(path.to_owned())
+    Ok((id, path.to_owned()))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn cdp_html(
     port: u16,
     socket_path: &str,
     page_url: &str,
+    user_agent: &str,
     budget: Duration,
     target_started: Instant,
     overall_started: Instant,
     progress: Option<ProgressTx>,
-) -> Result<(String, f64, f64, f64), String> {
+) -> Result<(String, String, f64, f64, f64), String> {
     let stream = oxcrawl_async::timeout(
         budget,
         compio::net::TcpStream::connect(("127.0.0.1".to_owned(), port)),
@@ -487,12 +612,14 @@ async fn cdp_html(
     let pump = crate::bridge::pump_tcp(stream, pump_io);
     let path = socket_path.to_owned();
     let page_url = page_url.to_owned();
+    let user_agent = user_agent.to_owned();
     let talk = oxcrawl_async::hyper_exec::serve_on_island(async move {
         read_html(
             duplex,
             port,
             &path,
             &page_url,
+            &user_agent,
             target_started,
             overall_started,
             progress.as_ref(),
@@ -500,7 +627,7 @@ async fn cdp_html(
         .await
     });
     oxcrawl_async::pin!(pump, talk);
-    let (html, target_ms, load_ms, eval_ms) = oxcrawl_async::timeout(budget, async {
+    let (final_url, html, target_ms, load_ms, eval_ms) = oxcrawl_async::timeout(budget, async {
         oxcrawl_async::select! {
             result = &mut talk => result,
             pump_result = &mut pump => {
@@ -522,18 +649,20 @@ async fn cdp_html(
     if html.is_empty() {
         return Err("browser closed before the page was read".into());
     }
-    Ok((html, target_ms, load_ms, eval_ms))
+    Ok((final_url, html, target_ms, load_ms, eval_ms))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn read_html(
     stream: tokio::io::DuplexStream,
     port: u16,
     socket_path: &str,
     page_url: &str,
+    user_agent: &str,
     target_started: Instant,
     overall_started: Instant,
     progress: Option<&ProgressTx>,
-) -> Result<(String, f64, f64, f64), String> {
+) -> Result<(String, String, f64, f64, f64), String> {
     use futures_util::{SinkExt, StreamExt};
     let request = format!("ws://127.0.0.1:{port}{socket_path}");
     let (mut socket, _) = tokio_tungstenite::client_async(&request, stream)
@@ -553,8 +682,17 @@ async fn read_html(
         .send(Message::Text(r#"{"id":1,"method":"Page.enable"}"#.into()))
         .await
         .map_err(|error| format!("browser command: {error}"))?;
-    let navigate = serde_json::json!({
+    let set_ua = serde_json::json!({
         "id": 2,
+        "method": "Emulation.setUserAgentOverride",
+        "params": {"userAgent": user_agent}
+    });
+    socket
+        .send(Message::Text(set_ua.to_string().into()))
+        .await
+        .map_err(|error| format!("browser user-agent: {error}"))?;
+    let navigate = serde_json::json!({
+        "id": 3,
         "method": "Page.navigate",
         "params": {"url": page_url}
     });
@@ -562,7 +700,7 @@ async fn read_html(
         .send(Message::Text(navigate.to_string().into()))
         .await
         .map_err(|error| format!("browser navigate: {error}"))?;
-    let evaluate = r#"{"id":3,"method":"Runtime.evaluate","params":{"expression":"document.documentElement.outerHTML","returnByValue":true}}"#;
+    let evaluate = r#"{"id":4,"method":"Runtime.evaluate","params":{"expression":"JSON.stringify({url:location.href,html:document.documentElement?document.documentElement.outerHTML:''})","returnByValue":true}}"#;
     let mut sent_evaluate = false;
     let mut load_ms = 0.0;
     let mut eval_started = Instant::now();
@@ -575,6 +713,21 @@ async fn read_html(
             Ok(value) => value,
             Err(_) => continue,
         };
+        if value.get("id").and_then(|item| item.as_u64()) == Some(3) {
+            if let Some(error_text) = value
+                .pointer("/result/errorText")
+                .and_then(|item| item.as_str())
+                .filter(|text| !text.is_empty())
+            {
+                return Err(format!("browser navigation failed: {error_text}"));
+            }
+            if let Some(error_msg) = value
+                .pointer("/error/message")
+                .and_then(|item| item.as_str())
+            {
+                return Err(format!("browser navigation failed: {error_msg}"));
+            }
+        }
         if value.get("method").and_then(|item| item.as_str()) == Some("Page.loadEventFired")
             && !sent_evaluate
         {
@@ -594,7 +747,7 @@ async fn read_html(
                 .map_err(|error| format!("browser evaluate: {error}"))?;
             sent_evaluate = true;
         }
-        if value.get("id").and_then(|item| item.as_u64()) == Some(3) {
+        if value.get("id").and_then(|item| item.as_u64()) == Some(4) {
             let eval_ms = elapsed_ms(eval_started);
             emit_stage(
                 progress,
@@ -604,15 +757,26 @@ async fn read_html(
                 eval_ms,
                 None,
             );
-            let html = value
+            let raw = value
                 .pointer("/result/result/value")
+                .and_then(|item| item.as_str())
+                .unwrap_or("");
+            let parsed: serde_json::Value = serde_json::from_str(raw).unwrap_or_default();
+            let final_url = parsed
+                .get("url")
+                .and_then(|item| item.as_str())
+                .filter(|url| url.starts_with("http://") || url.starts_with("https://"))
+                .unwrap_or(page_url)
+                .to_owned();
+            let html = parsed
+                .get("html")
                 .and_then(|item| item.as_str())
                 .unwrap_or("")
                 .to_owned();
             if html.is_empty() {
                 return Err("browser returned an empty document".into());
             }
-            return Ok((html, target_ms, load_ms, eval_ms));
+            return Ok((final_url, html, target_ms, load_ms, eval_ms));
         }
     }
     Err("browser closed before the document was read".into())

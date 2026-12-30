@@ -224,7 +224,8 @@ impl DeepSeek {
         oxcrawl_async::island::initialize();
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let https = HttpsConnectorBuilder::new()
-            .with_webpki_roots()
+            .with_provider_and_webpki_roots(rustls::crypto::aws_lc_rs::default_provider())
+            .expect("default TLS roots")
             .https_only()
             .enable_http1()
             .build();
