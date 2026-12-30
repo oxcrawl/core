@@ -230,6 +230,7 @@ fn polling_fetch_overlaps_one_host() {
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("OXCRAWL_ROBOTS_REDIS_URL", "")
         .env("OXCRAWL_IO_POLICY", "strict")
+        .env("OXCRAWL_LOCAL_ALLOW_PRIVATE_IPS", "1")
         .env("OXCRAWL_LOCAL_SOCKET", &socket)
         .env("OXCRAWL_LOCAL_IO", "polling")
         .args(["fetch", &one, &two]);
@@ -275,6 +276,7 @@ fn run_args(socket: &Path, args: &[&str]) -> std::process::Output {
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("OXCRAWL_ROBOTS_REDIS_URL", "")
         .env("OXCRAWL_IO_POLICY", "strict")
+        .env("OXCRAWL_LOCAL_ALLOW_PRIVATE_IPS", "1")
         .env("OXCRAWL_LOCAL_SOCKET", socket)
         .args(args)
         .output()
@@ -458,6 +460,7 @@ fn run_fetch_env(socket: &Path, args: &[&str]) -> std::process::Output {
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("OXCRAWL_ROBOTS_REDIS_URL", "")
         .env("OXCRAWL_IO_POLICY", "strict")
+        .env("OXCRAWL_LOCAL_ALLOW_PRIVATE_IPS", "1")
         .env("OXCRAWL_LOCAL_SOCKET", socket)
         .env("OXCRAWL_REQUEST_SIGNING_REQUIRED", "1")
         .env("OXCRAWL_RPS", "1")
@@ -474,6 +477,7 @@ fn public_listen_without_a_token_is_rejected() {
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("OXCRAWL_ROBOTS_REDIS_URL", "")
         .env("OXCRAWL_IO_POLICY", "strict")
+        .env("OXCRAWL_LOCAL_ALLOW_PRIVATE_IPS", "1")
         .args(["--listen", "0.0.0.0:9"]);
     let output = command.output().expect("run oxcrawl-local");
     assert!(!output.status.success());

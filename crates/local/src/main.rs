@@ -1,19 +1,21 @@
 //! Local oxcrawl. `fetch` prints Markdown. `fetch --json` and several URLs print JSON.
 //! No arguments serve MCP on stdio.
 
+use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::process::ExitCode;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand};
 #[cfg(not(unix))]
 use oxcrawl_local::crawl_collect;
 use oxcrawl_local::{
-    CrawlQuery, LocalFetchMode, LocalMcp, LocalPage, LocalPolicy, Overrides, PageQuery, bootstrap,
-    bootstrap_with_data_dir, browser_requirement, browser_status, crawl_limits, driver_label,
-    fetch_page, init_logging, listen_secret, page_timeout_ms, parse_allowed_hosts,
-    parse_crawl_fetch_mode, parse_fetch_mode, read_persisted_counters, resolve_data_dir,
-    resolve_log_format, serve_mcp_http, serve_metrics_http, serve_stdio, visible_text,
+    CrawlQuery, LocalFetchMode, LocalMcp, LocalPage, LocalPolicy, Overrides, PageQuery,
+    bootstrap_with_options, browser_requirement, browser_status, clear_caches, crawl_limits,
+    driver_label, fetch_page, init_logging, listen_secret, page_timeout_ms, parse_allowed_hosts,
+    parse_crawl_fetch_mode, parse_fetch_mode, parse_wait_for_selector, parse_wait_ms,
+    read_persisted_counters, resolve_data_dir, resolve_log_format, serve_mcp_http,
+    serve_metrics_http, serve_stdio, visible_text,
 };
 #[cfg(unix)]
 use oxcrawl_local::{
@@ -53,6 +55,11 @@ struct Cli {
     /// Falls back to OXCRAWL_LOCAL_LOG_FORMAT when omitted.
     #[arg(long = "log-format")]
     log_format: Option<String>,
+    /// Allow fetching loopback, private, and link-local IP addresses (opt-in for
+    /// local development/testing; blocked by default to prevent SSRF).
+    /// Falls back to OXCRAWL_LOCAL_ALLOW_PRIVATE_IPS when omitted.
+    #[arg(long = "allow-private-ips", global = true)]
+    allow_private_ips: bool,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -79,6 +86,12 @@ enum Command {
         /// `oxcrawl_local`, `chrome`, `firefox`, or a raw User-Agent.
         #[arg(long)]
         user_agent: Option<String>,
+        /// Extra milliseconds to wait after load in browser mode (0..=30000).
+        #[arg(long = "wait-ms")]
+        wait_ms: Option<u64>,
+        /// CSS selector to wait for in browser mode before extracting HTML.
+        #[arg(long = "wait-for-selector")]
+        wait_for_selector: Option<String>,
     },
     /// Follow same-host links and sitemap.xml from one URL.
     ///
@@ -95,6 +108,12 @@ enum Command {
         /// `oxcrawl_local`, `chrome`, `firefox`, or a raw User-Agent.
         #[arg(long)]
         user_agent: Option<String>,
+        /// Extra milliseconds to wait after load in browser mode (0..=30000).
+        #[arg(long = "wait-ms")]
+        wait_ms: Option<u64>,
+        /// CSS selector to wait for in browser mode before extracting HTML.
+        #[arg(long = "wait-for-selector")]
+        wait_for_selector: Option<String>,
         /// Link depth. Defaults to 2. Maximum is 32.
         #[arg(long)]
         max_depth: Option<u32>,
@@ -230,6 +249,8 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
         };
     init_logging(log_format, default_log);
 
+    let allow_private_override = cli.allow_private_ips.then_some(true);
+
     match cli.command {
         Some(Command::Fetch {
             urls,
@@ -237,13 +258,24 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
             page_timeout_ms: timeout,
             json,
             user_agent,
+            wait_ms,
+            wait_for_selector,
         }) => {
             let fetch_mode = parse_fetch_mode(&fetch_mode)?;
             let page_timeout_ms = page_timeout_ms(timeout)?;
-            let settings = LocalPolicy::load(Overrides { user_agent }).await?;
+            let wait_ms = parse_wait_ms(wait_ms)?;
+            let wait_for_selector = parse_wait_for_selector(wait_for_selector)?;
+            let settings = LocalPolicy::load(Overrides {
+                user_agent,
+                allow_private_ips: allow_private_override,
+            })
+            .await?;
             let queries: Vec<PageQuery> = urls
                 .into_iter()
-                .map(|url| PageQuery::from_policy(url, fetch_mode, page_timeout_ms, &settings))
+                .map(|url| {
+                    PageQuery::from_policy(url, fetch_mode, page_timeout_ms, &settings)
+                        .with_wait(wait_ms, wait_for_selector.clone())
+                })
                 .collect();
             let pages = fetch_queries(queries).await?;
             if pages.len() == 1 && !json {
@@ -256,6 +288,8 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
             fetch_mode,
             page_timeout_ms: timeout,
             user_agent,
+            wait_ms,
+            wait_for_selector,
             max_depth,
             max_pages,
             deadline_ms,
@@ -264,30 +298,56 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
         }) => {
             let fetch_mode = parse_crawl_fetch_mode(&fetch_mode)?;
             let page_timeout_ms = page_timeout_ms(timeout)?;
+            let wait_ms = parse_wait_ms(wait_ms)?;
+            let wait_for_selector = parse_wait_for_selector(wait_for_selector)?;
             let (max_depth, max_pages, deadline_ms) =
                 crawl_limits(max_depth, max_pages, deadline_ms)?;
-            let settings = LocalPolicy::load(Overrides { user_agent }).await?;
+            let settings = LocalPolicy::load(Overrides {
+                user_agent,
+                allow_private_ips: allow_private_override,
+            })
+            .await?;
             let query = CrawlQuery::new(
                 url,
                 fetch_mode,
                 page_timeout_ms,
-                settings.user_agent,
+                settings.user_agent.clone(),
                 max_depth,
                 max_pages,
                 deadline_ms,
                 include_paths,
                 exclude_paths,
-            )?;
-            let on_page = |page: LocalPage| match serde_json::to_string(&page) {
-                Ok(line) => println!("{line}"),
-                Err(error) => eprintln!("oxcrawl-local: {error}"),
+            )?
+            .with_policy(&settings)
+            .with_wait(wait_ms, wait_for_selector);
+            let broken_pipe = std::cell::Cell::new(false);
+            let on_page = |page: LocalPage| {
+                if broken_pipe.get() {
+                    return;
+                }
+                match serde_json::to_string(&page) {
+                    Ok(line) => {
+                        if !write_stdout_line(&line) {
+                            broken_pipe.set(true);
+                        }
+                    }
+                    Err(error) => eprintln!("oxcrawl-local: {error}"),
+                }
             };
             #[cfg(unix)]
             let finished = crawl_resident(query, on_page).await?;
             #[cfg(not(unix))]
             let finished = {
                 oxcrawl_async::orchestrator::bind();
-                let engine = bootstrap().await.map_err(|error| error.to_string())?;
+                let engine = bootstrap_with_options(
+                    None,
+                    Overrides {
+                        user_agent: None,
+                        allow_private_ips: allow_private_override,
+                    },
+                )
+                .await
+                .map_err(|error| error.to_string())?;
                 crawl_collect(&engine, query, on_page).await
             };
             eprintln!("stop_reason: {}", finished.stop_reason);
@@ -295,13 +355,13 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
                 Ok(pending) => eprintln!("pending_urls: {pending}"),
                 Err(error) => eprintln!("oxcrawl-local: {error}"),
             }
-            Ok(if finished.seed_success {
+            Ok(if finished.seed_success || broken_pipe.get() {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::from(1)
             })
         }
-        Some(Command::Bench { urls }) => run_bench(urls).await,
+        Some(Command::Bench { urls }) => run_bench(urls, allow_private_override).await,
         Some(Command::Status { json }) => Ok(print_status(json, cli.data_dir.as_deref()).await),
         Some(Command::Stop) => stop_local().await,
         Some(Command::Resident { socket }) => {
@@ -322,9 +382,15 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
         None => {
             oxcrawl_async::orchestrator::bind();
             let data_dir = resolve_data_dir(cli.data_dir.as_deref());
-            let engine = bootstrap_with_data_dir(data_dir)
-                .await
-                .map_err(|error| error.to_string())?;
+            let engine = bootstrap_with_options(
+                data_dir,
+                Overrides {
+                    user_agent: None,
+                    allow_private_ips: allow_private_override,
+                },
+            )
+            .await
+            .map_err(|error| error.to_string())?;
             let server = LocalMcp::new(engine.clone());
             if let Some(addr) = cli.listen {
                 let token = listen_secret(addr, token.as_deref())?;
@@ -402,9 +468,27 @@ async fn fetch_pages_local(
     oxcrawl_local::fetch_pages(engine, queries).await
 }
 
+fn write_stdout_line(line: &str) -> bool {
+    let mut out = std::io::stdout().lock();
+    match std::io::Write::write_all(&mut out, line.as_bytes())
+        .and_then(|()| std::io::Write::write_all(&mut out, b"\n"))
+    {
+        Ok(()) => true,
+        Err(error) if error.kind() == ErrorKind::BrokenPipe => false,
+        Err(error) => {
+            eprintln!("oxcrawl-local stdout: {error}");
+            false
+        }
+    }
+}
+
 fn finish_pages(pages: Vec<LocalPage>) -> ExitCode {
     match serde_json::to_string(&pages) {
-        Ok(json) => println!("{json}"),
+        Ok(json) => {
+            if !write_stdout_line(&json) {
+                return ExitCode::SUCCESS;
+            }
+        }
         Err(error) => {
             eprintln!("oxcrawl-local: {error}");
             return ExitCode::FAILURE;
@@ -483,7 +567,7 @@ async fn print_status(as_json: bool, explicit_data_dir: Option<&std::path::Path>
         });
         match serde_json::to_string_pretty(&report) {
             Ok(encoded) => {
-                println!("{encoded}");
+                let _ = write_stdout_line(&encoded);
                 return ExitCode::SUCCESS;
             }
             Err(error) => {
@@ -493,69 +577,76 @@ async fn print_status(as_json: bool, explicit_data_dir: Option<&std::path::Path>
         }
     }
 
-    println!("version: {}", env!("CARGO_PKG_VERSION"));
-    println!("user_agent: {}", policy.user_agent);
-    println!("browser: {browser}");
+    let mut lines = vec![
+        format!("version: {}", env!("CARGO_PKG_VERSION")),
+        format!("user_agent: {}", policy.user_agent),
+        format!("browser: {browser}"),
+    ];
     if browser == "none" {
-        println!("{}", browser_requirement());
+        lines.push(browser_requirement());
     }
     if let Some(dir) = &data_dir {
-        println!("data_dir: {}", dir.display());
+        lines.push(format!("data_dir: {}", dir.display()));
     }
     #[cfg(unix)]
     if let Some(status) = resident_info {
-        println!("socket: {}", status.socket.display());
-        println!("log_file: {}", status.log_file.display());
+        lines.push(format!("socket: {}", status.socket.display()));
+        lines.push(format!("log_file: {}", status.log_file.display()));
         if status.running {
-            println!("resident: running");
+            lines.push("resident: running".to_owned());
             if let Some(pid) = status.pid {
-                println!("pid: {pid}");
+                lines.push(format!("pid: {pid}"));
             }
         } else {
-            println!("resident: stopped");
+            lines.push("resident: stopped".to_owned());
         }
-        println!("io: {}", status.backend);
+        lines.push(format!("io: {}", status.backend));
     }
     #[cfg(not(unix))]
     {
-        println!("resident: unavailable");
-        println!("io: {}", driver_label());
+        lines.push("resident: unavailable".to_owned());
+        lines.push(format!("io: {}", driver_label()));
     }
     if let Some(stats) = live_stats {
-        println!("uptime_secs: {}", stats.uptime_secs);
-        println!("in_flight_fetches: {}", stats.in_flight_fetches);
-        println!(
+        lines.push(format!("uptime_secs: {}", stats.uptime_secs));
+        lines.push(format!("in_flight_fetches: {}", stats.in_flight_fetches));
+        lines.push(format!(
             "fetches: total={} (http={} browser={} success={} error={})",
             stats.fetch_total,
             stats.fetch_http_total,
             stats.fetch_browser_total,
             stats.fetch_success_total,
             stats.fetch_error_total
-        );
-        println!(
+        ));
+        lines.push(format!(
             "fetch_latency_ms: avg={} http_p50={} http_p95={} browser_p95={}",
             stats.fetch_avg_duration_ms,
             stats.fetch_http_latency.p50_ms,
             stats.fetch_http_latency.p95_ms,
             stats.fetch_browser_latency.p95_ms
-        );
-        println!(
+        ));
+        lines.push(format!(
             "crawls: total={} active={} pages={}",
             stats.crawl_total, stats.active_crawls, stats.crawl_pages_total
-        );
+        ));
     } else if let Some(counters) = persisted {
-        println!(
+        lines.push(format!(
             "persisted_fetches: total={} (http={} browser={} success={} error={})",
             counters.fetch_total,
             counters.fetch_http_total,
             counters.fetch_browser_total,
             counters.fetch_success_total,
             counters.fetch_error_total
-        );
-        println!(
+        ));
+        lines.push(format!(
             "persisted_crawls: total={} pages={}",
             counters.crawl_total, counters.crawl_pages_total
-        );
+        ));
+    }
+    for line in lines {
+        if !write_stdout_line(&line) {
+            break;
+        }
     }
     ExitCode::SUCCESS
 }
@@ -564,7 +655,7 @@ async fn stop_local() -> Result<ExitCode, String> {
     #[cfg(unix)]
     {
         stop_resident().await.map_err(|error| error.to_string())?;
-        println!("resident: stopped");
+        let _ = write_stdout_line("resident: stopped");
         Ok(ExitCode::SUCCESS)
     }
     #[cfg(not(unix))]
@@ -575,7 +666,7 @@ async fn stop_local() -> Result<ExitCode, String> {
 
 fn finish_page(page: LocalPage) -> ExitCode {
     if page.success {
-        println!("{}", page.markdown);
+        let _ = write_stdout_line(&page.markdown);
         ExitCode::SUCCESS
     } else {
         let code = page.failure_code.unwrap_or_else(|| "fetch_failed".into());
@@ -584,9 +675,43 @@ fn finish_page(page: LocalPage) -> ExitCode {
     }
 }
 
-async fn run_bench(urls: Vec<String>) -> Result<ExitCode, String> {
+fn current_utc_date() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    format_utc_date_from_days((secs / 86_400) as i64)
+}
+
+fn format_utc_date_from_days(days_since_epoch: i64) -> String {
+    // Howard Hinnant's civil-from-days algorithm (UTC, proleptic Gregorian).
+    let z = days_since_epoch + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    format!("{year:04}-{m:02}-{d:02}")
+}
+
+async fn run_bench(
+    urls: Vec<String>,
+    allow_private_override: Option<bool>,
+) -> Result<ExitCode, String> {
     oxcrawl_async::orchestrator::bind();
-    let engine = bootstrap().await.map_err(|error| error.to_string())?;
+    let engine = bootstrap_with_options(
+        None,
+        Overrides {
+            user_agent: None,
+            allow_private_ips: allow_private_override,
+        },
+    )
+    .await
+    .map_err(|error| error.to_string())?;
     let settings = engine.policy().clone();
     let urls = if urls.is_empty() {
         vec![
@@ -602,6 +727,9 @@ async fn run_bench(urls: Vec<String>) -> Result<ExitCode, String> {
         .cloned()
         .map(|url| PageQuery::from_policy(url, LocalFetchMode::Http, 30_000, &settings))
         .collect();
+
+    // Clear DNS and connection caches before each group so both measure cold-start fairly.
+    clear_caches();
     let mut sequential = Vec::with_capacity(queries.len());
     let sequential_started = Instant::now();
     for query in &queries {
@@ -613,6 +741,7 @@ async fn run_bench(urls: Vec<String>) -> Result<ExitCode, String> {
     }
     let sequential_wall = millis(sequential_started.elapsed());
 
+    clear_caches();
     let mut parallel = Vec::with_capacity(queries.len());
     let parallel_started = Instant::now();
     let mut tasks = Vec::new();
@@ -633,19 +762,17 @@ async fn run_bench(urls: Vec<String>) -> Result<ExitCode, String> {
     }
     let parallel_wall = millis(parallel_started.elapsed());
     let report = serde_json::json!({
-        "measured_at": "2026-12-12",
+        "measured_at": current_utc_date(),
         "system": std::env::consts::OS,
         "arch": std::env::consts::ARCH,
         "driver": driver_label(),
         "urls": urls,
         "oxcrawl": latency_report(parallel_wall, &parallel),
         "web_fetch_shaped": latency_report(sequential_wall, &sequential),
-        "note": "web_fetch_shaped is one GET at a time with tags removed, on this machine. A built-in web_fetch call also waits on the model provider, which this measurement does not include."
+        "note": "Both groups run with cleared DNS and connection caches. web_fetch_shaped is one GET at a time with tags removed, on this machine. A built-in web_fetch call also waits on the model provider, which this measurement does not include."
     });
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&report).map_err(|error| error.to_string())?
-    );
+    let encoded = serde_json::to_string_pretty(&report).map_err(|error| error.to_string())?;
+    let _ = write_stdout_line(&encoded);
     Ok(ExitCode::SUCCESS)
 }
 
@@ -689,5 +816,16 @@ async fn wait_for_shutdown_signal() {
     #[cfg(not(unix))]
     {
         let _ = oxcrawl_async::signal::ctrl_c().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_utc_date_from_days_matches_calendar() {
+        assert_eq!(format_utc_date_from_days(0), "1970-01-01");
+        assert_eq!(format_utc_date_from_days(20_817), "2026-12-30");
     }
 }

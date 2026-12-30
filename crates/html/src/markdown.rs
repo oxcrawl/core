@@ -34,7 +34,7 @@ pub(crate) fn convert_markdown(html: &str, base: &str) -> Result<String, String>
     };
     let converter = HtmlToMarkdown::builder()
         .options(options)
-        .skip_tags(vec!["title", "style", "noscript"])
+        .skip_tags(vec!["title", "style", "noscript", "textarea", "template"])
         .add_handler(
             vec!["a"],
             move |handlers: &dyn Handlers, element: &Element<'_>| {

@@ -44,7 +44,7 @@ pub use http::{serve_mcp_http, serve_metrics_http};
 pub use logging::{LogFormat, init_logging, parse_log_format, resolve_log_format};
 pub use mcp::{LocalMcp, serve_stdio};
 pub use policy::{LocalPolicy, Overrides};
-pub use polling::visible_text;
+pub use polling::{clear_caches, visible_text};
 #[cfg(unix)]
 pub use resident::{
     ResidentStatus, crawl_resident, fetch_resident, fetch_resident_many, resident_stats,
@@ -96,6 +96,10 @@ pub struct PageQuery {
     pub fetch_mode: LocalFetchMode,
     pub page_timeout_ms: u64,
     pub user_agent: String,
+    pub user_agent_explicit: bool,
+    pub allow_private_ips: bool,
+    pub wait_ms: Option<u64>,
+    pub wait_for_selector: Option<String>,
 }
 
 impl PageQuery {
@@ -110,12 +114,23 @@ impl PageQuery {
             fetch_mode,
             page_timeout_ms,
             user_agent: policy.user_agent.clone(),
+            user_agent_explicit: policy.user_agent_explicit,
+            allow_private_ips: policy.allow_private_ips,
+            wait_ms: None,
+            wait_for_selector: None,
         }
+    }
+
+    pub fn with_wait(mut self, wait_ms: Option<u64>, wait_for_selector: Option<String>) -> Self {
+        self.wait_ms = wait_ms;
+        self.wait_for_selector = wait_for_selector;
+        self
     }
 
     #[cfg(test)]
     pub(crate) fn plain() -> Self {
-        let policy = LocalPolicy::defaults();
+        let mut policy = LocalPolicy::defaults();
+        policy.allow_private_ips = true;
         Self::from_policy(String::new(), LocalFetchMode::Http, 30_000, &policy)
     }
 }
@@ -162,6 +177,32 @@ pub fn page_timeout_ms(value: Option<u64>) -> Result<u64, String> {
         None => Ok(30_000),
         Some(timeout) if (1_000..=90_000).contains(&timeout) => Ok(timeout),
         Some(_) => Err("page_timeout_ms must be between 1000 and 90000".into()),
+    }
+}
+
+/// Optional extra wait in browser mode, from 0 to 30_000 ms.
+pub fn parse_wait_ms(value: Option<u64>) -> Result<Option<u64>, String> {
+    match value {
+        None => Ok(None),
+        Some(ms) if ms <= 30_000 => Ok(Some(ms)),
+        Some(_) => Err("wait_ms must be between 0 and 30000".into()),
+    }
+}
+
+/// Optional CSS selector to wait for in browser mode.
+pub fn parse_wait_for_selector(value: Option<String>) -> Result<Option<String>, String> {
+    match value {
+        None => Ok(None),
+        Some(selector) => {
+            let trimmed = selector.trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            if trimmed.len() > 512 || trimmed.chars().any(char::is_control) {
+                return Err("wait_for_selector must be at most 512 printable characters".to_owned());
+            }
+            Ok(Some(trimmed.to_owned()))
+        }
     }
 }
 
@@ -276,13 +317,21 @@ impl LocalEngine {
 
 /// Starts the local engine on the current compio runtime with in-memory stats.
 pub async fn bootstrap() -> std::io::Result<LocalEngine> {
-    bootstrap_with_data_dir(None).await
+    bootstrap_with_options(None, Overrides::default()).await
 }
 
 /// Starts the local engine on the current compio runtime, optionally restoring
 /// and persisting cumulative stats in `data_dir`.
 pub async fn bootstrap_with_data_dir(
     data_dir: Option<std::path::PathBuf>,
+) -> std::io::Result<LocalEngine> {
+    bootstrap_with_options(data_dir, Overrides::default()).await
+}
+
+/// Starts the local engine on the current compio runtime with explicit policy overrides.
+pub async fn bootstrap_with_options(
+    data_dir: Option<std::path::PathBuf>,
+    overrides: Overrides,
 ) -> std::io::Result<LocalEngine> {
     driver::check_choice()?;
     let driver = driver::label();
@@ -291,12 +340,10 @@ pub async fn bootstrap_with_data_dir(
         Some(dir) => LocalStats::load_or_new(&dir).await,
         None => Arc::new(LocalStats::new()),
     };
-    let policy = LocalPolicy::load(Overrides::default())
-        .await
-        .unwrap_or_else(|error| {
-            eprintln!("oxcrawl-local policy: {error}");
-            LocalPolicy::defaults()
-        });
+    let policy = LocalPolicy::load(overrides).await.unwrap_or_else(|error| {
+        eprintln!("oxcrawl-local policy: {error}");
+        LocalPolicy::defaults()
+    });
     Ok(LocalEngine {
         driver,
         jobs: polling::start_jobs(),

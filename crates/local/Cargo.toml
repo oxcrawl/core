@@ -20,14 +20,18 @@ path = "src/main.rs"
 
 [dependencies]
 axum = { workspace = true }
+base64 = { workspace = true }
+brotli = { workspace = true }
 clap = { workspace = true }
 compio = { workspace = true, features = ["net", "fs"] }
+flate2 = { workspace = true }
 oxcrawl-async = { workspace = true }
 futures-util = { workspace = true }
 http = { workspace = true }
 hyper = { workspace = true }
 hyper-util = { workspace = true, features = ["server-auto", "service"] }
 rmcp = { version = "3.9.0", features = ["transport-io", "transport-streamable-http-server"] }
+ruzstd = { workspace = true }
 schemars = "1"
 serde = { workspace = true }
 serde_json = { workspace = true }

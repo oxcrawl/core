@@ -14,33 +14,45 @@ const CHROME_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/5
 const FIREFOX_UA: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) Gecko/20100101 Firefox/133.0";
 
-/// Resolved User-Agent for one local process or one call.
+/// Resolved local policy for one local process or one call.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LocalPolicy {
     pub user_agent: String,
+    pub user_agent_explicit: bool,
+    pub allow_private_ips: bool,
 }
 
-/// Per-call User-Agent replacement. Absent keeps the file and environment value.
+/// Per-call or CLI overrides. Absent keeps the file and environment value.
 #[derive(Debug, Clone, Default)]
 pub struct Overrides {
     pub user_agent: Option<String>,
+    pub allow_private_ips: Option<bool>,
 }
 
 #[derive(Debug, Default)]
 struct PartialPolicy {
     user_agent: Option<String>,
+    allow_private_ips: Option<bool>,
 }
 
 impl LocalPolicy {
     pub fn defaults() -> Self {
         Self {
             user_agent: DEFAULT_UA.to_owned(),
+            user_agent_explicit: false,
+            allow_private_ips: false,
         }
     }
 
     pub fn with_call(&self, user_agent: Option<String>) -> Result<Self, String> {
         let mut policy = self.clone();
-        apply(&mut policy, PartialPolicy { user_agent })?;
+        apply(
+            &mut policy,
+            PartialPolicy {
+                user_agent,
+                allow_private_ips: None,
+            },
+        )?;
         Ok(policy)
     }
 
@@ -57,8 +69,13 @@ impl LocalPolicy {
             _ => String::new(),
         };
         let mut env = HashMap::new();
-        if let Ok(value) = std::env::var("OXCRAWL_LOCAL_USER_AGENT") {
-            env.insert("OXCRAWL_LOCAL_USER_AGENT".to_owned(), value);
+        for key in [
+            "OXCRAWL_LOCAL_USER_AGENT",
+            "OXCRAWL_LOCAL_ALLOW_PRIVATE_IPS",
+        ] {
+            if let Ok(value) = std::env::var(key) {
+                env.insert(key.to_owned(), value);
+            }
         }
         resolve(&text, &env, overrides)
     }
@@ -93,6 +110,7 @@ fn resolve(
         &mut policy,
         PartialPolicy {
             user_agent: overrides.user_agent,
+            allow_private_ips: overrides.allow_private_ips,
         },
     )?;
     Ok(policy)
@@ -100,7 +118,12 @@ fn resolve(
 
 fn apply(policy: &mut LocalPolicy, partial: PartialPolicy) -> Result<(), String> {
     if let Some(value) = partial.user_agent {
+        let explicit = !value.trim().is_empty();
         policy.user_agent = resolve_user_agent(&value)?;
+        policy.user_agent_explicit = explicit;
+    }
+    if let Some(allow_private_ips) = partial.allow_private_ips {
+        policy.allow_private_ips = allow_private_ips;
     }
     Ok(())
 }
@@ -139,6 +162,13 @@ fn parse_file(text: &str) -> Result<PartialPolicy, String> {
         let value = unquote(value.trim());
         if key == "user_agent" {
             partial.user_agent = Some(value);
+        } else if key == "allow_private_ips" {
+            partial.allow_private_ips = Some(parse_bool(&value).ok_or_else(|| {
+                format!(
+                    "local.toml line {}: allow_private_ips must be true or false",
+                    index + 1
+                )
+            })?);
         }
     }
     Ok(partial)
@@ -149,7 +179,23 @@ fn parse_env(env: &HashMap<String, String>) -> Result<PartialPolicy, String> {
     if let Some(value) = env.get("OXCRAWL_LOCAL_USER_AGENT") {
         partial.user_agent = Some(value.clone());
     }
+    if let Some(value) = env.get("OXCRAWL_LOCAL_ALLOW_PRIVATE_IPS") {
+        let trimmed = value.trim();
+        if !trimmed.is_empty() {
+            partial.allow_private_ips = Some(parse_bool(trimmed).ok_or_else(|| {
+                "OXCRAWL_LOCAL_ALLOW_PRIVATE_IPS must be true/false or 1/0".to_owned()
+            })?);
+        }
+    }
     Ok(partial)
+}
+
+fn parse_bool(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" => Some(true),
+        "0" | "false" | "no" => Some(false),
+        _ => None,
+    }
 }
 
 fn strip_comment(line: &str) -> &str {
@@ -211,6 +257,7 @@ mod tests {
             &env,
             Overrides {
                 user_agent: Some("CustomCrawler/1".into()),
+                allow_private_ips: None,
             },
         )
         .unwrap();

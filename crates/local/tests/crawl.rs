@@ -162,6 +162,7 @@ fn run(args: &[&str]) -> std::process::Output {
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("OXCRAWL_ROBOTS_REDIS_URL", "")
         .env("OXCRAWL_IO_POLICY", "strict")
+        .env("OXCRAWL_LOCAL_ALLOW_PRIVATE_IPS", "1")
         .args(args)
         .output()
         .expect("run oxcrawl-local")

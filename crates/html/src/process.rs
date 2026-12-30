@@ -744,7 +744,10 @@ struct TableBuild {
 }
 
 fn is_dropped(name: &str) -> bool {
-    matches!(name, "script" | "style" | "noscript")
+    matches!(
+        name,
+        "script" | "style" | "noscript" | "textarea" | "template"
+    )
 }
 
 fn dropped_tag(name: &str, cfg: &CrawlerRunConfig) -> bool {
@@ -1569,8 +1572,10 @@ fn plain_from_tokens(toks: &[Tok<'_>]) -> String {
                 name,
                 attrs,
                 self_closing: false,
-            } if matches!(*name, "title" | "style" | "noscript")
-                || (*name == "script" && !crate::token::is_math_script(attrs)) =>
+            } if matches!(
+                *name,
+                "title" | "style" | "noscript" | "textarea" | "template"
+            ) || (*name == "script" && !crate::token::is_math_script(attrs)) =>
             {
                 skipped = 1;
                 continue;
@@ -2554,6 +2559,39 @@ A-->B</code></pre>
         assert!(!md.contains("Sign in"), "{md}");
         assert!(!md.contains("Star this repository"), "{md}");
         assert_eq!(processed.markdown.fit, processed.markdown.raw);
+    }
+
+    #[test]
+    fn textarea_and_template_style_blobs_do_not_leak_into_markdown() {
+        let html = r#"<html><body>
+            <textarea id="s_is_result_css" style="display:none;"><style data-for="result" type="text/css">body{color:red}.foo{display:block}</style></textarea>
+            <template><style>.hidden{opacity:0}</style><p>Template content</p></template>
+            <h1>Real Heading</h1>
+            <p>Actual article paragraph.</p>
+        </body></html>"#;
+        let processed = HtmlProcessor.process(&page_of(html), &CrawlerRunConfig::default());
+        let md = &processed.markdown.raw;
+        assert!(md.contains("Real Heading"), "{md}");
+        assert!(md.contains("Actual article paragraph."), "{md}");
+        assert!(!md.contains("data-for"), "{md}");
+        assert!(!md.contains("color:red"), "{md}");
+        assert!(!md.contains("Template content"), "{md}");
+    }
+
+    #[test]
+    fn example_domain_keeps_heading_and_learn_more_link() {
+        let html = r#"<!doctype html><html lang="en"><head><title>Example Domain</title><meta name="viewport" content="width=device-width, initial-scale=1"><style>body{background:#eee;width:60vw;margin:15vh auto;font-family:system-ui,sans-serif}h1{font-size:1.5em}div{opacity:0.8}a:link,a:visited{color:#348}</style><body><div><h1>Example Domain</h1><p>This domain is for use in documentation examples without needing permission. Avoid use in operations.<p><a href="https://iana.org/domains/example">Learn more</a></div></body></html>"#;
+        let processed = HtmlProcessor.process(&page_of(html), &CrawlerRunConfig::default());
+        let md = &processed.markdown.raw;
+        assert!(md.contains("Example Domain"), "{md}");
+        assert!(
+            md.contains("This domain is for use in documentation examples"),
+            "{md}"
+        );
+        assert!(
+            md.contains("[Learn more](https://iana.org/domains/example)"),
+            "{md}"
+        );
     }
 
     fn page_of(html: &str) -> FetchedPage {
