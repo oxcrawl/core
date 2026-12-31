@@ -1,1 +1,1 @@
-crawl4ai==0.9.6
+crawl4ai==0.9.7
