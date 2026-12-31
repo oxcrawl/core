@@ -203,9 +203,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "planned": jobs.len(), "completed": elapsed.len(),
             "scorable": scorable, "unscorable": jobs.len() - scorable,
             "nonempty_markdown": delivered.len(), "covered_at_10pct": covered,
-            "coverage": (scorable > 0).then(|| covered as f64 / scorable as f64),
-            "mean_recall": (scorable > 0).then(|| recall_sum / scorable as f64),
-            "mean_f1": (scorable > 0).then(|| f1_sum / scorable as f64),
+            "coverage": (scorable > 0).then_some(covered as f64 / scorable as f64),
+            "mean_recall": (scorable > 0).then_some(recall_sum / scorable as f64),
+            "mean_f1": (scorable > 0).then_some(f1_sum / scorable as f64),
             "noise_evaluable_deliveries": noise_evaluable, "noise_exact_matches": noise_matches,
             "p95_ms": p95(&elapsed), "nonempty_markdown_p95_ms": p95(&delivered),
             "failure_codes": failures, "wall_ms": run_start.elapsed().as_millis()
